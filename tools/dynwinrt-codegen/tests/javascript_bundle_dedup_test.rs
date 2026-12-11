@@ -395,6 +395,7 @@ export function DynWinRtMethodSig() {
 }
 export const DynWinRtArray = {};
 export const DynWinRtDelegate = {};
+export const DynWinRtDelegateMethod = {};
 export const DynWinRtInterfacePlan = { create: (...args) => ({ args }) };
 export const DynWinRtImplementation = {};
 export const DynWinRtImplementationHandle = {};
@@ -470,6 +471,7 @@ module.exports = {
   DynWinRtMethodSig,
   DynWinRtArray: {},
   DynWinRtDelegate: {},
+  DynWinRtDelegateMethod: {},
   DynWinRtInterfacePlan: { create: (...args) => ({ args }) },
   DynWinRtImplementation: {},
   DynWinRtImplementationHandle: {},
@@ -1362,4 +1364,471 @@ fn class_named_dunder_lg_avoids_duplicate_cjs_lazy_helper_declaration() {
         "node smoke failed:\n{}",
         String::from_utf8_lossy(&smoke.stderr)
     );
+}
+
+#[test]
+fn classes_named_like_lifetime_helpers_avoid_import_collisions_in_cjs_and_esm() {
+    let tmp = support::TempDir::new("bundle-dedup-helper-names");
+    let winmd = tmp.path().join("HelperNames.winmd");
+
+    let ns = "Contoso.HelperNames";
+    let mut file = writer::File::new("HelperNames");
+    let obj_ref = file.TypeRef("System", "Object");
+    let delegate_ref = file.TypeRef("System", "MulticastDelegate");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    // Shared >=3-method interface so classes implementing it invoke `installInterfaceMixin`
+    let ishared = file.TypeDef(
+        ns,
+        "ISharedThree",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ishared), 0x8101);
+    for getter in ["get_One", "get_Two", "get_Three"] {
+        file.MethodDef(
+            getter,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+    }
+
+    // Simple WinRT delegate `TickHandler` so `ev` and `PeerConsumer` emit `ev.sub/once/off`
+    let tick = file.TypeDef(
+        ns,
+        "TickHandler",
+        writer::TypeDefOrRef::TypeRef(delegate_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(tick), 0x8102);
+    file.MethodDef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::Object, Type::ISize],
+        },
+        MethodAttributes::Public | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("object", 1, ParamAttributes::In);
+    file.Param("method", 2, ParamAttributes::In);
+    file.MethodDef(
+        "Invoke",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I32],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.Param("code", 1, ParamAttributes::In);
+
+    // 1. Class named `installInterfaceMixin` implementing `ISharedThree` + self-returning method
+    let iinst = file.TypeDef(
+        ns,
+        "IInstallSelf",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iinst), 0x8103);
+    file.MethodDef(
+        "SelfRef",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "installInterfaceMixin"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    let inst_cls = file.TypeDef(
+        ns,
+        "installInterfaceMixin",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let inst_def = file.InterfaceImpl(inst_cls, &Type::named(ns, "IInstallSelf"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(inst_def));
+    file.InterfaceImpl(inst_cls, &Type::named(ns, "ISharedThree"));
+
+    // 2. Class named `ev` with event `Changed` (`ev.sub` / `ev.once` / `ev.off`) + self-returning method
+    let iev = file.TypeDef(ns, "IEvSelf", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iev), 0x8104);
+    file.MethodDef(
+        "add_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I64,
+            types: vec![Type::named(ns, "TickHandler")],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("handler", 1, ParamAttributes::In);
+    file.MethodDef(
+        "remove_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I64],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("token", 1, ParamAttributes::In);
+    file.MethodDef(
+        "SelfRef",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "ev"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    let ev_cls = file.TypeDef(
+        ns,
+        "ev",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let ev_def = file.InterfaceImpl(ev_cls, &Type::named(ns, "IEvSelf"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(ev_def));
+
+    // 3. Sibling class `PeerConsumer` importing `ev` from `./ev.js` AND emitting `ev` from `./lifetime.js`
+    //    AND importing `installInterfaceMixin` from `./installInterfaceMixin.js` AND using mixin helper!
+    let ipeer = file.TypeDef(
+        ns,
+        "IPeerConsumer",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ipeer), 0x8105);
+    file.MethodDef(
+        "GetEv",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "ev"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "GetInstaller",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "installInterfaceMixin"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "add_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I64,
+            types: vec![Type::named(ns, "TickHandler")],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("handler", 1, ParamAttributes::In);
+    file.MethodDef(
+        "remove_Changed",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![Type::I64],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("token", 1, ParamAttributes::In);
+    let peer_cls = file.TypeDef(
+        ns,
+        "PeerConsumer",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let peer_def = file.InterfaceImpl(peer_cls, &Type::named(ns, "IPeerConsumer"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(peer_def));
+    file.InterfaceImpl(peer_cls, &Type::named(ns, "ISharedThree"));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    for (format, is_esm) in [("cjs", false), ("esm", true)] {
+        let out = tmp.path().join(format!("gen_{format}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                ns,
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("run dynwinrt-codegen");
+        assert!(
+            run.status.success(),
+            "codegen ({format}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let ns_dir = out.join("contoso/helper-names");
+        for file_name in ["installInterfaceMixin.js", "ev.js", "PeerConsumer.js"] {
+            let p = ns_dir.join(file_name);
+            let src = fs::read_to_string(&p).unwrap();
+            assert!(
+                !src.contains("__DWRT_REF__"),
+                "{file_name} ({format}):\n{src}"
+            );
+            let check = Command::new("node")
+                .arg("--check")
+                .arg(&p)
+                .output()
+                .expect("run node --check");
+            assert!(
+                check.status.success(),
+                "node --check ({format}) failed on {file_name}:\n{}\n{src}",
+                String::from_utf8_lossy(&check.stderr)
+            );
+        }
+
+        // Live load + verify mixins and event helpers actually bind to lifetime.js, not the classes!
+        write_mock_runtime(&out, is_esm);
+        let script = if is_esm {
+            r#"
+import assert from 'node:assert/strict';
+import { installInterfaceMixin } from './contoso/helper-names/installInterfaceMixin.js';
+import { ev } from './contoso/helper-names/ev.js';
+import { PeerConsumer } from './contoso/helper-names/PeerConsumer.js';
+assert.equal(typeof installInterfaceMixin, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(installInterfaceMixin.prototype, 'one')?.get, 'function');
+assert.equal(typeof ev, 'function');
+assert.equal(typeof ev.prototype.onChanged, 'function');
+assert.equal(typeof PeerConsumer.prototype.onChanged, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(PeerConsumer.prototype, 'two')?.get, 'function');
+"#
+        } else {
+            r#"
+'use strict';
+const assert = require('node:assert/strict');
+const { installInterfaceMixin } = require('./contoso/helper-names/installInterfaceMixin.js');
+const { ev } = require('./contoso/helper-names/ev.js');
+const { PeerConsumer } = require('./contoso/helper-names/PeerConsumer.js');
+assert.equal(typeof installInterfaceMixin, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(installInterfaceMixin.prototype, 'one')?.get, 'function');
+assert.equal(typeof ev, 'function');
+assert.equal(typeof ev.prototype.onChanged, 'function');
+assert.equal(typeof PeerConsumer.prototype.onChanged, 'function');
+assert.equal(typeof Object.getOwnPropertyDescriptor(PeerConsumer.prototype, 'two')?.get, 'function');
+"#
+        };
+        let mut cmd = Command::new("node");
+        if is_esm {
+            cmd.arg("--input-type=module");
+        }
+        let node = cmd
+            .args(["-e", script])
+            .current_dir(&out)
+            .output()
+            .expect("run node");
+        assert!(
+            node.status.success(),
+            "Node smoke ({format}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&node.stdout),
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
+}
+
+#[test]
+fn shared_mixins_with_same_prototype_key_preserve_js_class_last_wins_precedence() {
+    let tmp = support::TempDir::new("bundle-dedup-mixin-precedence");
+    let winmd = tmp.path().join("MixinPrecedence.winmd");
+
+    let ns = "Contoso.MixinPrecedence";
+    let mut file = writer::File::new("MixinPrecedence");
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    // First >=3-method shared interface: defines METHOD `FindPeer` (`findPeer()`), plus `Alpha`, `Beta`
+    let ifirst = file.TypeDef(ns, "IFirst", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ifirst), 0x8201);
+    file.MethodDef(
+        "FindPeer",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    for getter in ["get_Alpha", "get_Beta"] {
+        file.MethodDef(
+            getter,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+    }
+
+    // Second >=3-method shared interface: defines PROPERTY `get_FindPeer` (`get findPeer()`), plus `Gamma`, `Delta`
+    let isecond = file.TypeDef(ns, "ISecond", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(isecond), 0x8202);
+    for getter in ["get_FindPeer", "get_Gamma", "get_Delta"] {
+        file.MethodDef(
+            getter,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+    }
+
+    // Default interface + class implementing IFirst then ISecond
+    let ihost = file.TypeDef(
+        ns,
+        "IDualMixinHost",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ihost), 0x8203);
+    file.MethodDef(
+        "get_OwnId",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    let host_cls = file.TypeDef(
+        ns,
+        "DualMixinHost",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let def_impl = file.InterfaceImpl(host_cls, &Type::named(ns, "IDualMixinHost"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(def_impl));
+    file.InterfaceImpl(host_cls, &Type::named(ns, "IFirst"));
+    file.InterfaceImpl(host_cls, &Type::named(ns, "ISecond"));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    for (format, is_esm) in [("cjs", false), ("esm", true)] {
+        let out = tmp.path().join(format!("gen_{format}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                ns,
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("run dynwinrt-codegen");
+        assert!(
+            run.status.success(),
+            "codegen ({format}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let host_js =
+            fs::read_to_string(out.join("contoso/mixin-precedence/DualMixinHost.js")).unwrap();
+        // Non-colliding members still reuse shared mixins!
+        assert!(host_js.contains("_castProto_IFirst"), "{host_js}");
+        assert!(host_js.contains("_castProto_ISecond"), "{host_js}");
+        // Colliding key `findPeer` remains inline so JS class last-wins precedence gives `get findPeer()`!
+        assert!(host_js.contains("get findPeer()"), "{host_js}");
+
+        write_mock_runtime(&out, is_esm);
+        let script = if is_esm {
+            r#"
+import assert from 'node:assert/strict';
+import { DualMixinHost } from './contoso/mixin-precedence/DualMixinHost.js';
+const desc = Object.getOwnPropertyDescriptor(DualMixinHost.prototype, 'findPeer');
+assert.ok(desc, 'findPeer descriptor must exist');
+assert.equal(typeof desc.get, 'function', 'last-wins property getter must win over earlier method');
+assert.equal(desc.value, undefined, 'findPeer must be an accessor, not a method');
+for (const prop of ['ownId', 'alpha', 'beta', 'gamma', 'delta']) {
+  const d = Object.getOwnPropertyDescriptor(DualMixinHost.prototype, prop);
+  assert.equal(typeof d?.get, 'function', `expected getter ${prop} on DualMixinHost.prototype`);
+}
+"#
+        } else {
+            r#"
+'use strict';
+const assert = require('node:assert/strict');
+const { DualMixinHost } = require('./contoso/mixin-precedence/DualMixinHost.js');
+const desc = Object.getOwnPropertyDescriptor(DualMixinHost.prototype, 'findPeer');
+assert.ok(desc, 'findPeer descriptor must exist');
+assert.equal(typeof desc.get, 'function', 'last-wins property getter must win over earlier method');
+assert.equal(desc.value, undefined, 'findPeer must be an accessor, not a method');
+for (const prop of ['ownId', 'alpha', 'beta', 'gamma', 'delta']) {
+  const d = Object.getOwnPropertyDescriptor(DualMixinHost.prototype, prop);
+  assert.equal(typeof d?.get, 'function', `expected getter ${prop} on DualMixinHost.prototype`);
+}
+"#
+        };
+        let mut cmd = Command::new("node");
+        if is_esm {
+            cmd.arg("--input-type=module");
+        }
+        let node = cmd
+            .args(["-e", script])
+            .current_dir(&out)
+            .output()
+            .expect("run node");
+        assert!(
+            node.status.success(),
+            "Node mixin-precedence test ({format}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&node.stdout),
+            String::from_utf8_lossy(&node.stderr)
+        );
+    }
 }

@@ -1450,6 +1450,11 @@ pub fn project_class(
     // merging while keeping `members` complete for `.d.ts` and `WritableProps`.
     let mut mixin_member_candidates: Vec<(usize, String, Option<String>)> = Vec::new();
     let mut mixin_iface_order: Vec<String> = Vec::new();
+    // Track every JS prototype key exported by each candidate shared mixin's
+    // `_castProto_<Iface>()` BEFORE flattening skips duplicates, so we never
+    // delegate any key touched by >= 2 mixins (or by an inline member + a mixin)
+    // and thus preserve exact JS `class` last-wins descriptor precedence.
+    let mut mixin_key_providers: HashMap<String, HashSet<String>> = HashMap::new();
 
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
@@ -1533,6 +1538,25 @@ pub fn project_class(
 
         // Merge overload names within the required interface members before flatten
         interface_aliases.extend(merge_overload_names(&mut ri_members));
+
+        if is_shared_mixin {
+            for member in &ri_members {
+                let in_cast_proto = match member {
+                    ProjectedMember::Property(p) => !p.is_static,
+                    ProjectedMember::Method(m) => !m.is_static && !m.js_only,
+                    ProjectedMember::Event(e) => !e.is_static,
+                    _ => false,
+                };
+                if in_cast_proto {
+                    for key in member_prototype_keys(member) {
+                        mixin_key_providers
+                            .entry(key)
+                            .or_default()
+                            .insert(req_iface.name.clone());
+                    }
+                }
+            }
+        }
 
         // Flatten: copy members onto the main class.
         // Always flatten, even when the interface is shared/imported — the
@@ -1652,59 +1676,58 @@ pub fn project_class(
     }
 
     // Decide which flattened required-interface members can be delegated to
-    // shared `_castProto_<Iface>()` mixins. Any instance method name
-    // contributed by more than one interface (or renamed by
-    // `merge_overload_names`, or overloaded with an inline required-interface
-    // wrapper) stays emitted directly on the class.
+    // shared `_castProto_<Iface>()` mixins. A candidate member is delegated
+    // ONLY when every JS prototype key it defines has that single mixin as its
+    // sole owner across the class's `members`, inline `required_ifaces`, and
+    // every candidate mixin's exported prototype keys — preserving exact JS
+    // `class` last-wins descriptor precedence whenever two interfaces share a
+    // key (e.g. method `findPeer()` followed by property `get findPeer()`).
     let candidate_owner_by_idx: HashMap<usize, (&str, Option<&str>)> = mixin_member_candidates
         .iter()
         .map(|(idx, iface_name, pre_name)| (*idx, (iface_name.as_str(), pre_name.as_deref())))
         .collect();
-    let mut method_owners: HashMap<String, HashSet<Option<&str>>> = HashMap::new();
+    let mut proto_key_owners: HashMap<String, HashSet<Option<&str>>> = HashMap::new();
     for (idx, member) in members.iter().enumerate() {
-        if let ProjectedMember::Method(method) = member
-            && !method.is_static
-            && !method.js_only
-        {
-            let owner = candidate_owner_by_idx
-                .get(&idx)
-                .map(|(iface_name, _)| *iface_name);
-            method_owners
-                .entry(method.name.clone())
-                .or_default()
-                .insert(owner);
+        let owner = candidate_owner_by_idx
+            .get(&idx)
+            .map(|(iface_name, _)| *iface_name);
+        for key in member_prototype_keys(member) {
+            proto_key_owners.entry(key).or_default().insert(owner);
         }
     }
     for ri in &required_ifaces {
         for member in &ri.members {
-            if let ProjectedMember::Method(method) = member
-                && !method.is_static
-                && !method.js_only
-            {
-                method_owners
-                    .entry(method.name.clone())
-                    .or_default()
-                    .insert(None);
+            for key in member_prototype_keys(member) {
+                proto_key_owners.entry(key).or_default().insert(None);
             }
+        }
+    }
+    for (key, providers) in &mixin_key_providers {
+        let entry = proto_key_owners.entry(key.clone()).or_default();
+        for iface_name in providers {
+            entry.insert(Some(iface_name.as_str()));
         }
     }
 
     let mut mixin_delegated_members: HashSet<usize> = HashSet::new();
     let mut active_mixins: HashSet<&str> = HashSet::new();
     for (idx, iface_name, pre_name) in &mixin_member_candidates {
-        let can_delegate = match &members[*idx] {
-            ProjectedMember::Property(p) => !p.is_static,
-            ProjectedMember::Event(e) => !e.is_static,
-            ProjectedMember::Method(m) => {
-                !m.is_static
-                    && !m.js_only
-                    && pre_name.as_deref() == Some(m.name.as_str())
-                    && method_owners
-                        .get(&m.name)
-                        .is_some_and(|owners| owners.len() == 1)
-            }
-            _ => false,
-        };
+        let keys = member_prototype_keys(&members[*idx]);
+        let sole_owner = !keys.is_empty()
+            && keys.iter().all(|key| {
+                proto_key_owners.get(key).is_some_and(|owners| {
+                    owners.len() == 1 && owners.contains(&Some(iface_name.as_str()))
+                })
+            });
+        let can_delegate = sole_owner
+            && match &members[*idx] {
+                ProjectedMember::Property(p) => !p.is_static,
+                ProjectedMember::Event(e) => !e.is_static,
+                ProjectedMember::Method(m) => {
+                    !m.is_static && !m.js_only && pre_name.as_deref() == Some(m.name.as_str())
+                }
+                _ => false,
+            };
         if can_delegate {
             mixin_delegated_members.insert(*idx);
             active_mixins.insert(iface_name.as_str());
@@ -4168,6 +4191,49 @@ fn async_inner_type(rt: Option<&TypeMeta>) -> Option<&TypeMeta> {
         Some(TypeMeta::AsyncOperation(i)) => Some(i),
         Some(TypeMeta::AsyncOperationWithProgress(i, _)) => Some(i),
         _ => None,
+    }
+}
+
+fn member_prototype_keys(member: &ProjectedMember) -> Vec<String> {
+    match member {
+        ProjectedMember::Method(m) if !m.is_static => vec![m.name.clone()],
+        ProjectedMember::Property(p) if !p.is_static => vec![p.name.clone()],
+        ProjectedMember::Event(e) if !e.is_static => {
+            let mut keys = Vec::new();
+            if !e.subscribe_name.is_empty() {
+                let event_name = e
+                    .subscribe_name
+                    .strip_prefix("on")
+                    .unwrap_or(&e.subscribe_name);
+                keys.push(e.subscribe_name.clone());
+                keys.push(format!("once{event_name}"));
+                if e.remove_vtable_index.is_some() {
+                    keys.push(format!("off{event_name}"));
+                }
+            } else if !e.unsubscribe_name.is_empty() {
+                keys.push(e.unsubscribe_name.clone());
+            }
+            keys
+        }
+        ProjectedMember::Symbol(s) => match &s.kind {
+            SymbolKind::ToString { .. } => vec!["toString".into()],
+            SymbolKind::CollectionLength => vec!["length".into()],
+            SymbolKind::CollectionAt { .. } => vec!["at".into()],
+            SymbolKind::CollectionToArray { .. } => vec!["toArray".into()],
+            SymbolKind::IteratorNext { .. } => vec!["next".into()],
+            SymbolKind::MapEntries { .. } => vec!["entries".into()],
+            SymbolKind::MapKeys { .. } => vec!["keys".into()],
+            SymbolKind::MapValues { .. } => vec!["values".into()],
+            SymbolKind::MapForEach { .. } => vec!["forEach".into()],
+            SymbolKind::ToPrimitive
+            | SymbolKind::ToStringTag { .. }
+            | SymbolKind::Iterator { .. }
+            | SymbolKind::MapIterator { .. } => Vec::new(),
+        },
+        ProjectedMember::Close { .. } => vec!["close".into()],
+        ProjectedMember::AsCast => vec!["as".into()],
+        ProjectedMember::WithByteView(_) => vec!["withByteView".into()],
+        _ => Vec::new(),
     }
 }
 

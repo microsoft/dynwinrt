@@ -244,6 +244,106 @@ const RUNTIME_CLASS_HELPER_SYMBOLS: &[&str] = &[
     "projectBorrowedClass",
 ];
 
+/// Internal runtime helper symbols emitted exclusively by `render/javascript/mod.rs`.
+/// Whenever a module declares or imports a WinRT symbol with one of these names
+/// (e.g. a custom class named `installInterfaceMixin` or `ev`), the helper is
+/// imported under a collision-free single-underscore alias (`_dwrt_<name>`) so
+/// neither ESM nor CJS produces duplicate declarations or shadowed bindings.
+const ALIASED_HELPER_SYMBOLS: &[&str] = &[
+    "installInterfaceMixin",
+    "ev",
+    "registerRuntimeClass",
+    "defineSymbolDispose",
+    "disposeComposedInstance",
+    "disposeClosableComposedInstance",
+    "iterateWinRtMap",
+];
+
+struct HelperAliasMap {
+    aliases: std::collections::HashMap<&'static str, String>,
+}
+
+impl HelperAliasMap {
+    fn for_file(file: &ProjectedFile) -> Self {
+        let mut bindings: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for sym in file.public_exports() {
+            bindings.insert(sym);
+        }
+        for sym in file.internal_exports() {
+            bindings.insert(sym);
+        }
+        for iid in &file.iid_consts {
+            bindings.insert(iid.name.clone());
+        }
+        for reg in &file.registrations {
+            bindings.insert(reg.accessor_name.clone());
+        }
+        for imp in &file.imports {
+            if !imp.dts_only {
+                for sym in &imp.symbols {
+                    bindings.insert(sym.clone());
+                }
+            }
+        }
+        for s in &file.structs {
+            bindings.insert(s.name.clone());
+            bindings.insert(format!("pack{}", s.name));
+            bindings.insert(format!("unpack{}", s.name));
+            bindings.insert(format!("{}_Type", s.name));
+        }
+        for c in &file.classes {
+            bindings.insert(c.name.clone());
+            for ri in &c.required_ifaces {
+                bindings.insert(ri.name.clone());
+            }
+        }
+        for i in &file.ifaces {
+            bindings.insert(i.name.clone());
+        }
+        for e in &file.enums {
+            bindings.insert(e.name.clone());
+        }
+        for d in &file.delegates {
+            bindings.insert(d.name.clone());
+        }
+
+        let mut aliases = std::collections::HashMap::new();
+        for &sym in ALIASED_HELPER_SYMBOLS {
+            if bindings.contains(sym) {
+                // Single leading underscore so the alias contains no `__`
+                // and remains compatible with `REF_MARKER_SUFFIX` (`"__"`).
+                let base = format!("_dwrt_{sym}");
+                let mut candidate = base.clone();
+                let mut suffix = 2usize;
+                while bindings.contains(&candidate) {
+                    candidate = format!("{base}_{suffix}");
+                    suffix += 1;
+                }
+                bindings.insert(candidate.clone());
+                aliases.insert(sym, candidate);
+            }
+        }
+        Self { aliases }
+    }
+
+    fn local_name<'a>(&'a self, raw: &'static str) -> &'a str {
+        self.aliases.get(raw).map(String::as_str).unwrap_or(raw)
+    }
+
+    fn marker(&self, raw: &'static str) -> String {
+        ref_marker(self.local_name(raw))
+    }
+
+    fn import_spec(&self, raw: &'static str) -> String {
+        let local = self.local_name(raw);
+        if local == raw {
+            raw.to_string()
+        } else {
+            format!("{raw} as {local}")
+        }
+    }
+}
+
 fn allocate_unique_helper_ident(
     reserved: &mut std::collections::HashSet<String>,
     base: &str,
@@ -712,7 +812,7 @@ fn deduplicate_sig_type_chunks(
     helpers
 }
 
-fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
+fn build_file_body(file: &ProjectedFile, is_cjs: bool, helper_aliases: &HelperAliasMap) -> String {
     let mut members_and_types = String::new();
     let mut impl_support_chunks: Vec<String> = Vec::new();
     for iface in &file.ifaces {
@@ -737,12 +837,12 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
 
     // Classes
     for class in &file.classes {
-        render_class_js(&mut members_and_types, class);
+        render_class_js(&mut members_and_types, class, helper_aliases);
 
         // Required interface inline wrappers
         for ri in &class.required_ifaces {
             members_and_types.push('\n');
-            render_required_iface_js(&mut members_and_types, ri);
+            render_required_iface_js(&mut members_and_types, ri, helper_aliases);
         }
     }
 
@@ -750,7 +850,7 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
     let mut iface_bodies: Vec<String> = Vec::with_capacity(file.ifaces.len());
     for iface in &file.ifaces {
         let mut iface_buf = String::new();
-        render_iface_class_js(&mut iface_buf, iface, file);
+        render_iface_class_js(&mut iface_buf, iface, file, helper_aliases);
         iface_bodies.push(iface_buf);
     }
 
@@ -814,6 +914,9 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
     }
     for iid in &file.iid_consts {
         file_reserved.insert(iid.name.clone());
+    }
+    for alias in helper_aliases.aliases.values() {
+        file_reserved.insert(alias.clone());
     }
 
     let mut regs_code = String::new();
@@ -970,10 +1073,11 @@ fn build_delegate_body(file: &ProjectedFile) -> String {
 /// zero `require()` calls, zero `__get_*` wrappers, and pruned unused imports.
 fn render_native_esm(file: &ProjectedFile) -> String {
     let is_delegate = !file.delegates.is_empty();
+    let helper_aliases = HelperAliasMap::for_file(file);
     let raw_body = if is_delegate {
         build_delegate_body(file)
     } else {
-        build_file_body(file, false)
+        build_file_body(file, false, &helper_aliases)
     };
     let body_markers = collect_ref_markers(&raw_body);
     let resolved_body = resolve_ref_markers(&raw_body, &std::collections::HashSet::new());
@@ -988,7 +1092,8 @@ fn render_native_esm(file: &ProjectedFile) -> String {
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
     let mut push_import = |from: &str, sym: &str| {
-        if !seen_symbols.insert(sym.to_string()) {
+        let (_, local) = commonjs::parse_import_specifier(sym);
+        if !seen_symbols.insert(local.to_string()) {
             return;
         }
         if let Some((_, existing)) = grouped.iter_mut().find(|(src, _)| src == from) {
@@ -1018,17 +1123,19 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         LIFETIME_HELPER_SYMBOLS
     };
     for symbol in lifetime_candidates {
-        if body_markers.contains(symbol)
+        let local = helper_aliases.local_name(symbol);
+        if body_markers.contains(local)
             || (is_delegate
                 && *symbol == "castProjectedValueBorrowed"
-                && used_idents.contains(symbol))
+                && used_idents.contains(local))
         {
-            push_import("./lifetime.js", symbol);
+            push_import("./lifetime.js", &helper_aliases.import_spec(symbol));
         }
     }
     for symbol in RUNTIME_CLASS_HELPER_SYMBOLS {
-        if body_markers.contains(symbol) {
-            push_import("./_runtime_classes.js", symbol);
+        let local = helper_aliases.local_name(symbol);
+        if body_markers.contains(local) {
+            push_import("./_runtime_classes.js", &helper_aliases.import_spec(symbol));
         }
     }
 
@@ -1066,7 +1173,8 @@ fn render_esm(file: &ProjectedFile) -> String {
 
     // Render the body first so we only import lifetime helpers and sibling
     // symbols that are actually referenced at runtime (matching native ESM).
-    let body = build_file_body(file, true);
+    let helper_aliases = HelperAliasMap::for_file(file);
+    let body = build_file_body(file, true, &helper_aliases);
     let body_markers = collect_ref_markers(&body);
     let resolved_body = resolve_ref_markers(&body, &std::collections::HashSet::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
@@ -1111,10 +1219,14 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     out.push('\n');
 
-    let mut lifetime = Vec::new();
+    let mut lifetime: Vec<String> = Vec::new();
     for symbol in LIFETIME_HELPER_SYMBOLS {
-        if body_markers.contains(symbol) && !lifetime.contains(symbol) {
-            lifetime.push(*symbol);
+        let local = helper_aliases.local_name(symbol);
+        if body_markers.contains(local) {
+            let spec = helper_aliases.import_spec(symbol);
+            if !lifetime.contains(&spec) {
+                lifetime.push(spec);
+            }
         }
     }
     if !lifetime.is_empty() {
@@ -1123,10 +1235,14 @@ fn render_esm(file: &ProjectedFile) -> String {
             lifetime.join(", ")
         ));
     }
-    let mut runtime_classes = Vec::new();
+    let mut runtime_classes: Vec<String> = Vec::new();
     for symbol in RUNTIME_CLASS_HELPER_SYMBOLS {
-        if body_markers.contains(symbol) && !runtime_classes.contains(symbol) {
-            runtime_classes.push(*symbol);
+        let local = helper_aliases.local_name(symbol);
+        if body_markers.contains(local) {
+            let spec = helper_aliases.import_spec(symbol);
+            if !runtime_classes.contains(&spec) {
+                runtime_classes.push(spec);
+            }
         }
     }
     if !runtime_classes.is_empty() {
@@ -1234,7 +1350,7 @@ fn render_struct_js(out: &mut String, s: &ProjectedStruct) {
     out.push_str(&format!("const _pack{0} = pack{0};\n", s.name));
 }
 
-fn render_class_js(out: &mut String, class: &ProjectedClass) {
+fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &HelperAliasMap) {
     if let Some(ref composable) = class.composable {
         if !composable.support_code.is_empty() {
             out.push_str(&composable.support_code);
@@ -1338,9 +1454,10 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
         &class.name,
         &overloaded_methods,
         false,
+        helper_aliases,
     );
     if !class.shared_mixins.is_empty() {
-        let install = ref_marker("installInterfaceMixin");
+        let install = helper_aliases.marker("installInterfaceMixin");
         let sources: Vec<String> = class
             .shared_mixins
             .iter()
@@ -1356,31 +1473,31 @@ fn render_class_js(out: &mut String, class: &ProjectedClass) {
             out.push_str(&method.js_body);
         }
         if composable.emit_dispose_method {
-            let dispose_composed = ref_marker("disposeComposedInstance");
+            let dispose_composed = helper_aliases.marker("disposeComposedInstance");
             out.push_str(&format!(
                 "    dispose() {{\n        {dispose_composed}(this);\n    }}\n"
             ));
         }
     }
     if class.is_closable && class.composable.is_some() {
-        let define_dispose = ref_marker("defineSymbolDispose");
-        let dispose_closable = ref_marker("disposeClosableComposedInstance");
+        let define_dispose = helper_aliases.marker("defineSymbolDispose");
+        let dispose_closable = helper_aliases.marker("disposeClosableComposedInstance");
         out.push_str(&format!(
             "    static {{ {define_dispose}(this, function () {{ {dispose_closable}(this); }}); }}\n"
         ));
     } else if class.is_closable {
-        let define_dispose = ref_marker("defineSymbolDispose");
+        let define_dispose = helper_aliases.marker("defineSymbolDispose");
         out.push_str(&format!("    static {{ {define_dispose}(this); }}\n"));
     } else if class.composable.is_some() {
-        let define_dispose = ref_marker("defineSymbolDispose");
-        let dispose_composed = ref_marker("disposeComposedInstance");
+        let define_dispose = helper_aliases.marker("defineSymbolDispose");
+        let dispose_composed = helper_aliases.marker("disposeComposedInstance");
         out.push_str(&format!(
             "    static {{ {define_dispose}(this, function () {{ {dispose_composed}(this); }}); }}\n"
         ));
     }
     if let Some(ref reg) = class.runtime_class_registration {
         let full_lit = serde_json::to_string(&reg.full_name).expect("fullName string");
-        let register = ref_marker("registerRuntimeClass");
+        let register = helper_aliases.marker("registerRuntimeClass");
         if reg.ancestor_classes.is_empty() {
             out.push_str(&format!("    static {{ {register}({full_lit}, this); }}\n"));
         } else {
@@ -1400,6 +1517,7 @@ fn render_members_with_overloads_js(
     class_name: &str,
     overloaded_methods: &std::collections::HashMap<(bool, String), Vec<(&ProjectedMethod, &str)>>,
     blank_line_between: bool,
+    helper_aliases: &HelperAliasMap,
 ) {
     let mut emitted_names: std::collections::HashSet<(bool, String)> =
         std::collections::HashSet::new();
@@ -1454,17 +1572,22 @@ fn render_members_with_overloads_js(
                 render_overload_dispatcher_js(out, method, overloads, class_name);
                 continue;
             }
-            render_member_js(out, member, class_name);
+            render_member_js(out, member, class_name, helper_aliases);
             continue;
         }
         if blank_line_between {
             out.push('\n');
         }
-        render_member_js(out, member, class_name);
+        render_member_js(out, member, class_name, helper_aliases);
     }
 }
 
-fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFile) {
+fn render_iface_class_js(
+    out: &mut String,
+    iface: &ProjectedIface,
+    _file: &ProjectedFile,
+    helper_aliases: &HelperAliasMap,
+) {
     if let Some(ref doc) = iface.doc {
         out.push_str(&render_jsdoc(doc, ""));
     }
@@ -1511,9 +1634,16 @@ fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &Proje
 
     // Members (including same-name overload dispatch on standalone interfaces)
     let no_extras = std::collections::HashMap::new();
-    render_members_with_overloads_js(out, &iface.members, &iface.name, &no_extras, true);
+    render_members_with_overloads_js(
+        out,
+        &iface.members,
+        &iface.name,
+        &no_extras,
+        true,
+        helper_aliases,
+    );
     if iface.is_closable {
-        let define_dispose = ref_marker("defineSymbolDispose");
+        let define_dispose = helper_aliases.marker("defineSymbolDispose");
         if let Some(ref direct) = iface.direct_closable_dispose {
             let with_cast = ref_marker("withTemporaryCast");
             let m_close = interface_method_call(&direct.reg_var, direct.vtable_index);
@@ -1545,12 +1675,23 @@ fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &Proje
             "\nvar {cache_name};\nexport function {export_name}() {{\n    return ({cache_name} ??= class {{\n"
         ));
         let no_extras = std::collections::HashMap::new();
-        render_members_with_overloads_js(out, &iface.shared_mixin_members, "", &no_extras, false);
+        render_members_with_overloads_js(
+            out,
+            &iface.shared_mixin_members,
+            "",
+            &no_extras,
+            false,
+            helper_aliases,
+        );
         out.push_str("    }.prototype);\n}\n");
     }
 }
 
-fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
+fn render_required_iface_js(
+    out: &mut String,
+    ri: &ProjectedRequiredIface,
+    helper_aliases: &HelperAliasMap,
+) {
     let tracker = ref_marker("trackProjectedValue");
     let caster = ref_marker("castProjectedValueBorrowed");
     out.push_str(&format!("export class {} {{\n", ri.name));
@@ -1566,15 +1707,20 @@ fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
         ri.name
     ));
     let no_extras = std::collections::HashMap::new();
-    render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true);
+    render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true, helper_aliases);
     if ri.is_closable {
-        let define_dispose = ref_marker("defineSymbolDispose");
+        let define_dispose = helper_aliases.marker("defineSymbolDispose");
         out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
     }
     out.push_str("}\n");
 }
 
-fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str) {
+fn render_member_js(
+    out: &mut String,
+    member: &ProjectedMember,
+    class_name: &str,
+    helper_aliases: &HelperAliasMap,
+) {
     match member {
         ProjectedMember::Constructor(ctor) => {
             let params_str = if ctor.overloads.is_empty() && ctor.protected_overloads.is_empty() {
@@ -1649,7 +1795,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
         ProjectedMember::Event(event) => {
             let static_kw = if event.is_static { "static " } else { "" };
             let receiver = if event.is_static { class_name } else { "this" };
-            let ev_ref = ref_marker("ev");
+            let ev_ref = helper_aliases.marker("ev");
             let add_accessor =
                 crate::codegen::winrt::javascript::signature::interface_method_accessor(
                     &event.add_iface_var,
@@ -1900,7 +2046,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     value_convert,
                     ..
                 } => {
-                    let iterate = ref_marker("iterateWinRtMap");
+                    let iterate = helper_aliases.marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
@@ -1913,7 +2059,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     key_convert,
                     ..
                 } => {
-                    let iterate = ref_marker("iterateWinRtMap");
+                    let iterate = helper_aliases.marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
@@ -1926,7 +2072,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     value_convert,
                     ..
                 } => {
-                    let iterate = ref_marker("iterateWinRtMap");
+                    let iterate = helper_aliases.marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }

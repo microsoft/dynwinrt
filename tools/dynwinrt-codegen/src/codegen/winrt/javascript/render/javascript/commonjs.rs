@@ -89,9 +89,13 @@ pub(super) fn convert_to_cjs_with_lazy(
         if deduped.is_empty() {
             continue;
         }
+        let formatted: Vec<String> = deduped
+            .iter()
+            .map(|spec| format_cjs_destructure_spec(spec))
+            .collect();
         out.push_str(&format!(
             "const {{ {} }} = require('{}');\n",
-            deduped.join(", "),
+            formatted.join(", "),
             source
         ));
     }
@@ -195,49 +199,49 @@ pub(super) fn convert_to_cjs_with_lazy(
     // Track every lazy symbol across every sibling so the body rewrite pass
     // knows what identifiers to rewrap.
     let mut all_lazy_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut single_lazy_modules: Vec<(&str, &str)> = Vec::new();
-    let mut multi_lazy_blocks: Vec<(&str, String, Vec<&String>)> = Vec::new();
+    let mut single_lazy_modules: Vec<(&str, &str, &str)> = Vec::new();
+    let mut multi_lazy_blocks: Vec<(&str, String, Vec<(&str, &str)>)> = Vec::new();
 
     for module in &sibling_order {
         let symbols = &sibling_symbols[module];
         let var_name = sanitize_ident(module);
 
-        let mut all_eager: Vec<&String> = Vec::new();
-        let mut eager: Vec<&String> = Vec::new();
-        let mut lazy: Vec<&String> = Vec::new();
-        for sym in symbols {
-            if is_eager_symbol(sym) {
-                let (has_marker, has_bare) =
-                    if !has_glued_marker && !sym.is_empty() && sym.bytes().all(is_js_ident_char) {
-                        (
-                            marked_refs.contains(sym.as_str()),
-                            bare_idents.contains(sym.as_str()),
-                        )
+        let mut all_eager: Vec<(&str, &str)> = Vec::new();
+        let mut eager: Vec<(&str, &str)> = Vec::new();
+        let mut lazy: Vec<(&str, &str)> = Vec::new();
+        for spec in symbols {
+            let (exported, local) = parse_import_specifier(spec);
+            if is_eager_symbol(exported) {
+                let (has_marker, has_bare) = if !has_glued_marker
+                    && !local.is_empty()
+                    && local.bytes().all(is_js_ident_char)
+                {
+                    (marked_refs.contains(local), bare_idents.contains(local))
+                } else {
+                    let marker = crate::codegen::winrt::javascript::signature::ref_marker(local);
+                    let has_marker = transformed_body.contains(&marker);
+                    let has_bare = if has_marker {
+                        contains_ident(&transformed_body.replace(&marker, ""), local)
                     } else {
-                        let marker = crate::codegen::winrt::javascript::signature::ref_marker(sym);
-                        let has_marker = transformed_body.contains(&marker);
-                        let has_bare = if has_marker {
-                            contains_ident(&transformed_body.replace(&marker, ""), sym)
-                        } else {
-                            contains_ident(&transformed_body, sym)
-                        };
-                        (has_marker, has_bare)
+                        contains_ident(&transformed_body, local)
                     };
+                    (has_marker, has_bare)
+                };
                 // Symbols referenced exclusively via `ref_marker(...)` (such as
                 // event delegate `IID_*` and `*_PARAM_TYPES`) are evaluated
                 // inside method bodies at runtime rather than at module load
                 // time; emit lazy `__get_*` accessors so CJS load-order cycles
                 // can never capture `undefined`.
                 if has_marker && !has_bare {
-                    lazy.push(sym);
+                    lazy.push((exported, local));
                 } else {
-                    all_eager.push(sym);
+                    all_eager.push((exported, local));
                     if has_bare {
-                        eager.push(sym);
+                        eager.push((exported, local));
                     }
                 }
             } else {
-                lazy.push(sym);
+                lazy.push((exported, local));
             }
         }
 
@@ -245,7 +249,13 @@ pub(super) fn convert_to_cjs_with_lazy(
         if !eager.is_empty() {
             let list = eager
                 .iter()
-                .map(|s| s.as_str())
+                .map(|(exported, local)| {
+                    if exported == local {
+                        (*exported).to_string()
+                    } else {
+                        format!("{exported}: {local}")
+                    }
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
@@ -261,12 +271,12 @@ pub(super) fn convert_to_cjs_with_lazy(
         if !lazy.is_empty() {
             let load_ident = format!("__load_{var_name}");
             if lazy.len() == 1 && !transformed_body.contains(&load_ident) {
-                let sym = lazy[0];
-                single_lazy_modules.push((module.as_str(), sym.as_str()));
-                all_lazy_symbols.insert(sym.to_string());
+                let (exported, local) = lazy[0];
+                single_lazy_modules.push((module.as_str(), exported, local));
+                all_lazy_symbols.insert(local.to_string());
             } else {
-                for sym in &lazy {
-                    all_lazy_symbols.insert((*sym).clone());
+                for &(_, local) in &lazy {
+                    all_lazy_symbols.insert(local.to_string());
                 }
                 multi_lazy_blocks.push((module.as_str(), var_name, lazy));
             }
@@ -284,17 +294,21 @@ pub(super) fn convert_to_cjs_with_lazy(
             reserved_idents.insert(name.clone());
         }
         for (symbols, _) in &runtime_imports {
-            for sym in symbols {
-                reserved_idents.insert(sym.clone());
+            for spec in symbols {
+                let (exported, local) = parse_import_specifier(spec);
+                reserved_idents.insert(exported.to_string());
+                reserved_idents.insert(local.to_string());
             }
         }
         for (module, symbols) in &sibling_symbols {
             let var_name = sanitize_ident(module);
             reserved_idents.insert(format!("__m_{var_name}"));
             reserved_idents.insert(format!("__load_{var_name}"));
-            for sym in symbols {
-                reserved_idents.insert(sym.clone());
-                reserved_idents.insert(format!("__get_{sym}"));
+            for spec in symbols {
+                let (exported, local) = parse_import_specifier(spec);
+                reserved_idents.insert(exported.to_string());
+                reserved_idents.insert(local.to_string());
+                reserved_idents.insert(format!("__get_{local}"));
             }
         }
         let lg_ident = if !reserved_idents.contains("__lg") {
@@ -312,16 +326,16 @@ pub(super) fn convert_to_cjs_with_lazy(
         out.push_str(&format!(
             "const {lg_ident} = (f, k) => {{ let m; return () => (m ??= f())[k]; }};\n"
         ));
-        for (module, sym) in single_lazy_modules {
+        for (module, exported, local) in single_lazy_modules {
             out.push_str(&format!(
-                "const __get_{sym} = {lg_ident}(() => require('./{module}.js'), '{sym}');\n"
+                "const __get_{local} = {lg_ident}(() => require('./{module}.js'), '{exported}');\n"
             ));
         }
     } else {
-        for (module, sym) in single_lazy_modules {
+        for (module, exported, local) in single_lazy_modules {
             let var_name = sanitize_ident(module);
             out.push_str(&format!(
-                "let __m_{var_name};\nconst __get_{sym} = () => (__m_{var_name} ??= require('./{module}.js')).{sym};\n"
+                "let __m_{var_name};\nconst __get_{local} = () => (__m_{var_name} ??= require('./{module}.js')).{exported};\n"
             ));
         }
     }
@@ -331,12 +345,11 @@ pub(super) fn convert_to_cjs_with_lazy(
             "const __load_{0} = () => (__m_{0} ??= require('./{1}.js'));\n",
             var_name, module
         ));
-        for sym in lazy {
+        for (exported, local) in lazy {
             // Per-symbol getter: returns the *real* value from the loaded
             // sibling module — no Proxy in sight.
             out.push_str(&format!(
-                "const __get_{0} = () => __load_{1}().{0};\n",
-                sym, var_name
+                "const __get_{local} = () => __load_{var_name}().{exported};\n"
             ));
         }
     }
@@ -418,9 +431,13 @@ pub(crate) fn convert_to_cjs_with_eager(
     for (symbols, source) in imports {
         let symbols = dedupe_preserving_order(&symbols);
         if !symbols.is_empty() {
+            let formatted: Vec<String> = symbols
+                .iter()
+                .map(|spec| format_cjs_destructure_spec(spec))
+                .collect();
             out.push_str(&format!(
                 "const {{ {} }} = require('{}');\n",
-                symbols.join(", "),
+                formatted.join(", "),
                 source
             ));
         }
@@ -428,9 +445,13 @@ pub(crate) fn convert_to_cjs_with_eager(
     for source in relative_order {
         let symbols = dedupe_preserving_order(&relative_symbols[&source]);
         if !symbols.is_empty() {
+            let formatted: Vec<String> = symbols
+                .iter()
+                .map(|spec| format_cjs_destructure_spec(spec))
+                .collect();
             out.push_str(&format!(
                 "const {{ {} }} = require('{}');\n",
-                symbols.join(", "),
+                formatted.join(", "),
                 source
             ));
         }
@@ -576,6 +597,61 @@ export class __lg {\n\
         assert!(cjs.contains("const __get_Bar = __lg1("), "{cjs}");
         assert!(cjs.contains("class __lg {"), "{cjs}");
         assert!(cjs.contains("exports.__lg = __lg;"), "{cjs}");
+    }
+
+    #[test]
+    fn aliased_esm_imports_convert_cleanly_in_cjs_lazy_and_eager_modes() {
+        let esm = "\
+import { ev } from './ev.js';\n\
+import { ev as _dwrt_ev, installInterfaceMixin as _dwrt_installInterfaceMixin } from './lifetime.js';\n\
+export class Host {\n\
+  onTick(cb) { return __DWRT_REF___dwrt_ev__.sub(cb); }\n\
+  getEv(v) { return new __DWRT_REF__ev__(v); }\n\
+  static { __DWRT_REF___dwrt_installInterfaceMixin__(this.prototype); }\n\
+}\n";
+
+        let cjs = convert_to_cjs_with_lazy(esm, &HashSet::new());
+        assert!(
+            cjs.contains("const __get_ev = () => (__m_ev ??= require('./ev.js')).ev;"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("const __get__dwrt_ev = () => __load_lifetime().ev;"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("const __get__dwrt_installInterfaceMixin = () => __load_lifetime().installInterfaceMixin;"),
+            "{cjs}"
+        );
+        assert!(cjs.contains("(__get__dwrt_ev()).sub(cb)"), "{cjs}");
+        assert!(cjs.contains("new (__get_ev())(v)"), "{cjs}");
+        assert!(
+            cjs.contains("(__get__dwrt_installInterfaceMixin())(this.prototype)"),
+            "{cjs}"
+        );
+    }
+}
+
+/// Parse an ESM named import specifier (`"Foo"` or `"Foo as Bar"`) into
+/// `(exported_name, local_name)`.
+pub(super) fn parse_import_specifier(spec: &str) -> (&str, &str) {
+    if let Some((exported, local)) = spec.split_once(" as ") {
+        let exported = exported.trim();
+        let local = local.trim();
+        if !exported.is_empty() && !local.is_empty() {
+            return (exported, local);
+        }
+    }
+    let name = spec.trim();
+    (name, name)
+}
+
+fn format_cjs_destructure_spec(spec: &str) -> String {
+    let (exported, local) = parse_import_specifier(spec);
+    if exported == local {
+        exported.to_string()
+    } else {
+        format!("{exported}: {local}")
     }
 }
 
