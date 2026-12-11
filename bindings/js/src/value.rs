@@ -218,6 +218,25 @@ impl DynWinRTValue {
   }
 }
 
+#[cfg(test)]
+impl std::fmt::Display for DynWinRTValue {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if let Some(automation) = self.automation() {
+      if let Ok(dynwinrt::com::Value::Bstr(value)) = automation.to_com_value() {
+        return f.write_str(value.as_deref().unwrap_or_default());
+      }
+    }
+    match &self.winrt {
+      dynwinrt::WinRTValue::HString(s) => write!(f, "{s}"),
+      dynwinrt::WinRTValue::I32(i) => write!(f, "{i}"),
+      dynwinrt::WinRTValue::I64(i) => write!(f, "{i}"),
+      dynwinrt::WinRTValue::Guid(g) => f.write_str(&crate::winrt_types::format_guid(g)),
+      dynwinrt::WinRTValue::Object(o) => write!(f, "Object: {o:?}"),
+      _ => f.write_str("Unsupported type"),
+    }
+  }
+}
+
 #[napi]
 impl DynWinRTValue {
   #[napi]
@@ -382,8 +401,8 @@ impl DynWinRTValue {
   }
 
   #[napi]
-  pub fn hstring(value: String) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::HString(HSTRING::from(value)))
+  pub fn hstring(#[napi(ts_arg_type = "string")] value: crate::utf16::JsHString) -> DynWinRTValue {
+    DynWinRTValue::new(dynwinrt::WinRTValue::HString(value.0))
   }
   #[napi]
   pub fn guid(value: &WinGUID) -> DynWinRTValue {
@@ -705,20 +724,22 @@ impl DynWinRTValue {
     Ok(())
   }
 
-  #[napi]
-  pub fn to_string(&self) -> String {
+  #[napi(js_name = "toString", ts_return_type = "string")]
+  pub fn to_js_string<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     if let Some(automation) = self.automation() {
       if let Ok(dynwinrt::com::Value::Bstr(value)) = automation.to_com_value() {
-        return value.as_deref().unwrap_or_default().to_string();
+        return crate::utf16::str_to_js(env, value.as_deref().unwrap_or_default());
       }
     }
     match &self.winrt {
-      dynwinrt::WinRTValue::HString(s) => s.to_string(),
-      dynwinrt::WinRTValue::I32(i) => i.to_string(),
-      dynwinrt::WinRTValue::I64(i) => i.to_string(),
-      dynwinrt::WinRTValue::Guid(g) => crate::winrt_types::format_guid(g),
-      dynwinrt::WinRTValue::Object(o) => format!("Object: {:?}", o),
-      _ => "Unsupported type".to_string(),
+      dynwinrt::WinRTValue::HString(s) => crate::utf16::hstring_to_js(env, s),
+      dynwinrt::WinRTValue::I32(i) => crate::utf16::str_to_js(env, &i.to_string()),
+      dynwinrt::WinRTValue::I64(i) => crate::utf16::str_to_js(env, &i.to_string()),
+      dynwinrt::WinRTValue::Guid(g) => {
+        crate::utf16::str_to_js(env, &crate::winrt_types::format_guid(g))
+      }
+      dynwinrt::WinRTValue::Object(o) => crate::utf16::str_to_js(env, &format!("Object: {:?}", o)),
+      _ => crate::utf16::str_to_js(env, "Unsupported type"),
     }
   }
 

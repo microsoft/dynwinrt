@@ -5,6 +5,8 @@ import vm from 'node:vm'
 import test, { type ExecutionContext } from 'ava'
 import {
   DynWinRtArray,
+  DynWinRtImplementation,
+  DynWinRtInterfacePlan,
   DynWinRtMethodSig,
   DynWinRtStruct,
   DynWinRtType,
@@ -19,7 +21,9 @@ import {
   isTypedPropertyValue,
   msToWinrtTimeSpan,
   objectValueView,
+  rawGetString,
   roInitialize,
+  sameWinrtObject,
   toWinrtObject,
   toWinrtObjectWithOwnership,
   typedPropertyValue,
@@ -966,6 +970,385 @@ test('toWinrtObject preserves async single-shot state, memory_buffer_parent, and
   t.throws(() => view.insert('bad', scalar), { message: /non-object/ })
   t.is(setCalls, 0)
   t.is(insertCalls, 0)
+})
+
+test('direct UTF-16 HSTRING bridge preserves empty, surrogate pairs, embedded NUL, and >512 code-unit strings', (t) => {
+  const pvStaticsIid = WinGuid.parse('629bdbc8-d932-4ff4-96b9-8d96c5c1e858')
+  const pvIid = WinGuid.parse('4bd682dd-7554-40e9-9a9b-82654ede7e62')
+  const createString = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring())
+    .addOut(DynWinRtType.object())
+    .bindSlot(18)
+  const getString = new DynWinRtMethodSig().addOut(DynWinRtType.hstring()).bindSlot(19)
+  const pvStatics = own(
+    t,
+    own(t, DynWinRtValue.activationFactory('Windows.Foundation.PropertyValue')).cast(pvStaticsIid),
+  )
+
+  const strStructType = DynWinRtType.structType('DynWinRT.Tests.Utf16Struct', [DynWinRtType.hstring()])
+  const strStruct = DynWinRtStruct.create(strStructType)
+  t.teardown(() => strStruct.release())
+
+  const samples = [
+    '',
+    'ascii',
+    '\0',
+    '\0\0\0',
+    'a\0b\0c',
+    '🚀𝄞👨‍👩‍👧‍👦 café 世界',
+    '\ud800',
+    'x'.repeat(254) + '🚀',
+    'x'.repeat(255),
+    'x'.repeat(255) + '🚀',
+    'x'.repeat(256),
+    'x'.repeat(256) + '🚀',
+    'x'.repeat(257),
+    'x'.repeat(258),
+    'x'.repeat(259),
+    'a'.repeat(512) + '\0🚀' + 'b'.repeat(512),
+    '\0'.repeat(300),
+  ]
+
+  for (const sample of samples) {
+    // DynWinRtValue.hstring + toString
+    const val = own(t, DynWinRtValue.hstring(sample))
+    const valStr = val.toString()
+    t.is(valStr.length, sample.length)
+    t.is(valStr, sample)
+
+    // DynWinRtStruct.setHstring + getHstring
+    strStruct.setHstring(0, sample)
+    const structStr = strStruct.getHstring(0)
+    t.is(structStr.length, sample.length)
+    t.is(structStr, sample)
+
+    // invokeHstring + getString + getStringOnIid + rawGetString through real PropertyValue
+    const boxed = own(t, createString.invokeHstring(pvStatics, sample))
+    const pvView = own(t, boxed.cast(pvIid))
+    t.is(getString.getString(pvView), sample)
+    t.is(rawGetString(getString, pvView), sample)
+    t.is(getString.getStringOnIid(boxed, pvIid), sample)
+  }
+
+  // Real WinRT setHstring via XmlDocument.LoadXml + invokeHstringToString via Uri.EscapeComponent + invoke2Hstring
+  const xmlIoIid = WinGuid.parse('6cd0e74e-ee65-4489-9ebf-ca43e87ba637')
+  const loadXml = new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).bindSlot(6)
+  const xmlIid = WinGuid.parse('f7f3a506-1e87-42d6-bcfb-b8c809fa5494')
+  const getXml = new DynWinRtMethodSig().addOut(DynWinRtType.hstring()).bindSlot(6)
+  const activate = new DynWinRtMethodSig().addOut(DynWinRtType.object()).bindSlot(6)
+  const xmlDoc = own(t, activate.invoke(own(t, DynWinRtValue.activationFactory('Windows.Data.Xml.Dom.XmlDocument')), []))
+  const xmlIo = own(t, xmlDoc.cast(xmlIoIid))
+  const xmlPayload = `<root>hello 🚀 世界 ${'z'.repeat(300)}</root>`
+  loadXml.setHstring(xmlIo, xmlPayload)
+  t.is(getXml.getStringOnIid(xmlDoc, WinGuid.parse('5cc5b382-e6dd-4991-abef-06d8d2e7bd0c')), xmlPayload)
+  t.false(own(t, xmlDoc.cast(xmlIid)).isNull())
+
+  const uriStaticsIid = WinGuid.parse('c1d432ba-c824-4452-a7fd-512bc3bbe9a1')
+  const escapeComponent = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring())
+    .addOut(DynWinRtType.hstring())
+    .bindSlot(7)
+  const uriStatics = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.Uri')).cast(uriStaticsIid))
+  t.is(escapeComponent.invokeHstringToString(uriStatics, 'hello 🚀'), 'hello%20%F0%9F%9A%80')
+
+  const uriFactoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const uriIid = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
+  const createWithRelative = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring())
+    .addIn(DynWinRtType.hstring())
+    .addOut(DynWinRtType.interface(uriIid))
+    .bindSlot(7)
+  const uriHost = new DynWinRtMethodSig().addOut(DynWinRtType.hstring()).bindSlot(11)
+  const uriFactory = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.Uri')).cast(uriFactoryIid))
+  const combined = own(t, createWithRelative.invoke2Hstring(uriFactory, 'https://example.com/a/', 'sub/page'))
+  t.is(uriHost.getString(combined), 'example.com')
+
+  // Non-string inputs must be rejected cleanly.
+  for (const invalid of [123, null, undefined, {}, true]) {
+    t.throws(() => DynWinRtValue.hstring(invalid as unknown as string))
+    t.throws(() => strStruct.setHstring(0, invalid as unknown as string))
+    t.throws(() => createString.invokeHstring(pvStatics, invalid as unknown as string))
+    t.throws(() => escapeComponent.invokeHstringToString(uriStatics, invalid as unknown as string))
+  }
+})
+
+test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and Async/MemoryBuffer lifetimes', async (t) => {
+  const pvStaticsIid = WinGuid.parse('629bdbc8-d932-4ff4-96b9-8d96c5c1e858')
+  const pvIid = WinGuid.parse('4bd682dd-7554-40e9-9a9b-82654ede7e62')
+
+  const createI32 = new DynWinRtMethodSig().addIn(DynWinRtType.i32()).addOut(DynWinRtType.object()).bindSlot(10)
+  const createU32 = new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.object()).bindSlot(11)
+  const createI64 = new DynWinRtMethodSig().addIn(DynWinRtType.i64()).addOut(DynWinRtType.object()).bindSlot(12)
+  const createU64 = new DynWinRtMethodSig().addIn(DynWinRtType.u64()).addOut(DynWinRtType.object()).bindSlot(13)
+  const createF32 = new DynWinRtMethodSig().addIn(DynWinRtType.f32()).addOut(DynWinRtType.object()).bindSlot(14)
+  const createF64 = new DynWinRtMethodSig().addIn(DynWinRtType.f64()).addOut(DynWinRtType.object()).bindSlot(15)
+  const createBool = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.boolType())
+    .addOut(DynWinRtType.object())
+    .bindSlot(17)
+  const createInspectable = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.object())
+    .addOut(DynWinRtType.object())
+    .bindSlot(19)
+
+  const getI32 = new DynWinRtMethodSig().addOut(DynWinRtType.i32()).bindSlot(11)
+  const getU32 = new DynWinRtMethodSig().addOut(DynWinRtType.u32()).bindSlot(12)
+  const getI64 = new DynWinRtMethodSig().addOut(DynWinRtType.i64()).bindSlot(13)
+  const getU64 = new DynWinRtMethodSig().addOut(DynWinRtType.u64()).bindSlot(14)
+  const getF32 = new DynWinRtMethodSig().addOut(DynWinRtType.f32()).bindSlot(15)
+  const getF64 = new DynWinRtMethodSig().addOut(DynWinRtType.f64()).bindSlot(16)
+  const getBool = new DynWinRtMethodSig().addOut(DynWinRtType.boolType()).bindSlot(18)
+
+  const pvStatics = own(
+    t,
+    own(t, DynWinRtValue.activationFactory('Windows.Foundation.PropertyValue')).cast(pvStaticsIid),
+  )
+
+  const boxedI32 = own(t, createI32.invokeI32(pvStatics, -12345))
+  const pvI32 = own(t, boxedI32.cast(pvIid))
+  t.is(getI32.getI32(pvI32), -12345)
+  t.is(getI32.getI32OnIid(boxedI32, pvIid), -12345)
+
+  const boxedU32 = own(t, createU32.invokeU32(pvStatics, 0xffffffff))
+  const pvU32 = own(t, boxedU32.cast(pvIid))
+  t.is(getU32.getU32(pvU32), 0xffffffff)
+  t.is(getU32.getU32OnIid(boxedU32, pvIid), 0xffffffff)
+
+  const i64Val = -(1n << 62n) - 7n
+  const boxedI64 = own(t, createI64.invoke(pvStatics, [own(t, DynWinRtValue.i64(i64Val))]))
+  const pvI64 = own(t, boxedI64.cast(pvIid))
+  t.is(getI64.getI64(pvI64), i64Val)
+
+  const u64Val = (1n << 63n) + 42n
+  const boxedU64 = own(t, createU64.invoke(pvStatics, [own(t, DynWinRtValue.u64(u64Val))]))
+  const pvU64 = own(t, boxedU64.cast(pvIid))
+  t.is(getU64.getU64(pvU64), u64Val)
+
+  const boxedF32 = own(t, createF32.invoke(pvStatics, [own(t, DynWinRtValue.f32(1.25))]))
+  const pvF32 = own(t, boxedF32.cast(pvIid))
+  t.is(getF32.getF32(pvF32), 1.25)
+
+  const boxedF64 = own(t, createF64.invokeF64(pvStatics, -3.625))
+  const pvF64 = own(t, boxedF64.cast(pvIid))
+  t.is(getF64.getF64(pvF64), -3.625)
+  t.is(getF64.getF64OnIid(boxedF64, pvIid), -3.625)
+
+  const boxedBool = own(t, createBool.invokeBool(pvStatics, true))
+  const pvBool = own(t, boxedBool.cast(pvIid))
+  t.is(getBool.getBool(pvBool), true)
+  t.is(getBool.getBoolOnIid(boxedBool, pvIid), true)
+
+  // invokeObj, invokeObjToBool, getStringOnIid, and getObjOnIid on Uri
+  const uriFactoryIid = WinGuid.parse('44a9796f-723e-4fdf-a218-033e75b0c084')
+  const uriIid = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
+  const uriCanonIid = WinGuid.parse('758d9661-221c-480f-a339-50656673f46f')
+  const createUri = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring())
+    .addOut(DynWinRtType.interface(uriIid))
+    .bindSlot(6)
+  const uriEquals = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.interface(uriIid))
+    .addOut(DynWinRtType.boolType())
+    .bindSlot(21)
+  const uriQueryParsed = new DynWinRtMethodSig().addOut(DynWinRtType.object()).bindSlot(15)
+  const uriAbsCanon = DynWinRtType.registerInterface('IUriAbsCanonFastPaths', uriCanonIid)
+    .addMethod('get_AbsoluteCanonicalUri', new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
+    .method(6)
+  const uriFactory = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.Uri')).cast(uriFactoryIid))
+  const uriA = own(t, createUri.invokeHstring(uriFactory, 'https://example.com:8080/p?a=1'))
+  const uriB = own(t, createUri.invokeHstring(uriFactory, 'https://example.com:8080/p?a=1'))
+  const uriC = own(t, createUri.invokeHstring(uriFactory, 'https://other.example/'))
+
+  const inspected = own(t, createInspectable.invokeObj(pvStatics, uriA))
+  t.true(sameWinrtObject(inspected, uriA))
+  t.true(uriEquals.invokeObjToBool(uriA, uriB))
+  t.false(uriEquals.invokeObjToBool(uriA, uriC))
+  const nullEqualsErr = t.throws(() =>
+    uriEquals.invokeObjToBool(uriA, own(t, DynWinRtValue.nullValue())),
+  ) as Error & { hresult?: number }
+  t.is(nullEqualsErr.hresult, -2147467261)
+  t.is(uriAbsCanon.getStringOnIid(uriA, uriCanonIid), 'https://example.com:8080/p?a=1')
+  const parsed = own(t, uriQueryParsed.getObjOnIid(uriA, uriIid))
+  t.false(parsed.isNull())
+
+  // Registered-IID mismatch fails closed BEFORE vtable dispatch.
+  t.throws(() => uriAbsCanon.getStringOnIid(uriA, uriIid), { message: /registered interface IID/ })
+  // Unsupported IID throws structured WinRT error with E_NOINTERFACE HRESULT.
+  const noIface = t.throws(() => getI32.getI32OnIid(uriA, pvIid)) as Error & { hresult?: number }
+  t.is(noIface.hresult, -2147467262)
+
+  // Wrong return type rejection on typed primitive invokes.
+  t.throws(() => createUri.invokeHstringToString(uriFactory, 'https://example.com'), {
+    message: /expected HString result/,
+  })
+  t.throws(() => createInspectable.invokeObjToBool(pvStatics, uriA), {
+    message: /expected Bool result/,
+  })
+
+  // setI64, setU64, setObj via local WinRT implementation round-trip.
+  const customIid = WinGuid.parse('b35a2d10-81e7-4c9a-9f60-2a41c8e70419')
+  let lastI64 = 0n
+  let lastU64 = 0n
+  let lastObjNull = false
+  let lastObjSameAsUri = false
+  const impl = DynWinRtImplementation.create(
+    [
+      DynWinRtInterfacePlan.create('ICustomFastSetters', DynWinRtType.interface(customIid), [
+        {
+          name: 'put_I64',
+          vtableIndex: 6,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.i64()),
+        },
+        {
+          name: 'put_U64',
+          vtableIndex: 7,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.u64()),
+        },
+        {
+          name: 'put_Obj',
+          vtableIndex: 8,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)),
+        },
+        {
+          name: 'is_Null_Obj',
+          vtableIndex: 9,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)).addOut(DynWinRtType.boolType()),
+        },
+        {
+          name: 'echo_Obj',
+          vtableIndex: 10,
+          signature: new DynWinRtMethodSig()
+            .addIn(DynWinRtType.interface(uriIid))
+            .addOut(DynWinRtType.interface(uriIid)),
+        },
+      ]),
+    ],
+    (_ifaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => {
+      if (vtableIndex === 6) {
+        lastI64 = args[0].toI64Bigint()
+      } else if (vtableIndex === 7) {
+        lastU64 = args[0].toU64Bigint()
+      } else if (vtableIndex === 8) {
+        lastObjNull = args[0].isNull()
+        lastObjSameAsUri = !lastObjNull && sameWinrtObject(args[0], uriA)
+      } else if (vtableIndex === 9) {
+        return [DynWinRtValue.boolValue(args[0].isNull())]
+      } else if (vtableIndex === 10) {
+        return [args[0]]
+      }
+      return []
+    },
+    'DynWinRT.Tests.FastSetterTarget',
+  )
+  t.teardown(() => impl.dispose())
+  const customRoot = own(t, impl.toValue())
+  const customView = own(t, customRoot.cast(customIid))
+  const customIface = DynWinRtType.registerInterface('ICustomFastSetters', customIid)
+    .addMethod('put_I64', new DynWinRtMethodSig().addIn(DynWinRtType.i64()))
+    .addMethod('put_U64', new DynWinRtMethodSig().addIn(DynWinRtType.u64()))
+    .addMethod('put_Obj', new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)))
+    .addMethod(
+      'is_Null_Obj',
+      new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)).addOut(DynWinRtType.boolType()),
+    )
+    .addMethod(
+      'echo_Obj',
+      new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)).addOut(DynWinRtType.interface(uriIid)),
+    )
+  customIface.method(6).setI64(customView, -(1n << 63n))
+  t.is(lastI64, -(1n << 63n))
+  customIface.method(6).setI64(customView, 42)
+  t.is(lastI64, 42n)
+  customIface.method(7).setU64(customView, (1n << 64n) - 1n)
+  t.is(lastU64, (1n << 64n) - 1n)
+  customIface.method(7).setU64(customView, 123)
+  t.is(lastU64, 123n)
+  customIface.method(8).setObj(customView, uriA)
+  t.false(lastObjNull)
+  t.true(lastObjSameAsUri)
+  customIface.method(8).setObj(customView, own(t, DynWinRtValue.nullValue()))
+  t.true(lastObjNull)
+  t.true(customIface.method(9).invokeObjToBool(customView, own(t, DynWinRtValue.nullValue())))
+  t.false(customIface.method(9).invokeObjToBool(customView, uriA))
+  t.true(own(t, customIface.method(10).invokeObj(customView, own(t, DynWinRtValue.nullValue()))).isNull())
+  t.true(sameWinrtObject(own(t, customIface.method(10).invokeObj(customView, uriA)), uriA))
+
+  // Async receiver borrowed safely across fast getter (closes dangling IUnknown hazard on Async).
+  const sfStaticsIid = WinGuid.parse('5984c710-daf2-43c8-8bb4-a4d3eacfd03f')
+  const sfIid = WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')
+  const getFileAsync = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.hstring())
+    .addOut(
+      DynWinRtType.iAsyncOperation(
+        DynWinRtType.runtimeClass('Windows.Storage.StorageFile', DynWinRtType.interface(sfIid)),
+      ),
+    )
+    .bindSlot(6)
+  const sfStatics = own(t, own(t, DynWinRtValue.activationFactory('Windows.Storage.StorageFile')).cast(sfStaticsIid))
+  const asyncOp = own(t, getFileAsync.invokeHstring(sfStatics, process.execPath))
+  const iAsyncInfoIid = WinGuid.parse('00000036-0000-0000-c000-000000000046')
+  const asyncInfoView = own(t, asyncOp.cast(iAsyncInfoIid))
+  const asyncGetId = new DynWinRtMethodSig().addOut(DynWinRtType.u32()).bindSlot(6)
+  const asyncGetStatus = new DynWinRtMethodSig().addOut(DynWinRtType.i32()).bindSlot(7)
+  t.is(asyncGetId.getU32(asyncInfoView), asyncOp.asyncId())
+  t.is(asyncGetId.getU32OnIid(asyncOp, iAsyncInfoIid), asyncOp.asyncId())
+  t.is(asyncGetStatus.getI32OnIid(asyncOp, iAsyncInfoIid), asyncOp.asyncStatus())
+  own(t, await asyncOp.toPromise())
+
+  // MemoryBuffer.CreateReference preserves attach_memory_buffer_parent across getObjOnIid and invoke.
+  const mbFactoryIid = WinGuid.parse('fbc4dd2b-245b-11e4-af98-689423260cf8')
+  const iMemoryBufferIid = WinGuid.parse('fbc4dd2a-245b-11e4-af98-689423260cf8')
+  const iMemRefIid = WinGuid.parse('fbc4dd29-245b-11e4-af98-689423260cf8')
+  const closableIid = WinGuid.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
+  const createMb = DynWinRtType.registerInterface('IMemoryBufferFactoryFastP2Test', mbFactoryIid)
+    .addMethod('Create', new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.object()))
+    .method(6)
+  const createRef = DynWinRtType.registerInterface('IMemoryBufferFastP2Test', iMemoryBufferIid)
+    .addMethod('CreateReference', new DynWinRtMethodSig().addOut(DynWinRtType.interface(iMemRefIid)))
+    .method(6)
+  const closableClose = DynWinRtType.registerInterface('IClosableFastP2Test', closableIid)
+    .addMethod('Close', new DynWinRtMethodSig())
+    .method(6)
+  const mbFactory = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.MemoryBuffer')).cast(mbFactoryIid))
+  const mb = own(t, createMb.invokeU32(mbFactory, 16))
+  const mbClosable = own(t, mb.cast(closableIid))
+  const refViaOnIid = own(t, createRef.getObjOnIid(mbClosable, iMemoryBufferIid))
+  const refClosable = own(t, refViaOnIid.cast(closableIid))
+  refViaOnIid.withByteView((view) => {
+    t.is(view.byteLength, 16)
+    t.throws(() => closableClose.invoke(mbClosable, []), {
+      message: /active|in use|memory buffer/i,
+    })
+  })
+  closableClose.invoke(refClosable, [])
+  closableClose.invoke(mbClosable, [])
+
+  // Strict declaration checks (positive and @ts-expect-error negative).
+  const typecheck = () => {
+    const u32Res: number = getU32.getU32(pvU32)
+    const i64Res: bigint = getI64.getI64(pvI64)
+    const u64Res: bigint = getU64.getU64(pvU64)
+    const f32Res: number = getF32.getF32(pvF32)
+    const f64Res: number = getF64.getF64(pvF64)
+    const strOnIid: string = uriAbsCanon.getStringOnIid(uriA, uriCanonIid)
+    const boolRes: boolean = uriEquals.invokeObjToBool(uriA, uriB)
+    // @ts-expect-error getI64 returns bigint, not number
+    const badI64: number = getI64.getI64(pvI64)
+    // @ts-expect-error getU64 returns bigint, not number
+    const badU64: number = getU64.getU64(pvU64)
+    // @ts-expect-error getStringOnIid requires a WinGuid, not a string
+    uriAbsCanon.getStringOnIid(uriA, '758d9661-221c-480f-a339-50656673f46f')
+    // @ts-expect-error setI64 rejects strings
+    customIface.method(6).setI64(customView, '42')
+    // @ts-expect-error invokeU32 requires number, not string
+    createU32.invokeU32(pvStatics, '42')
+    // @ts-expect-error invokeBool requires boolean, not number
+    createBool.invokeBool(pvStatics, 1)
+    // @ts-expect-error invokeObjToBool returns boolean, not number
+    const badBool: number = uriEquals.invokeObjToBool(uriA, uriB)
+    return [u32Res, i64Res, u64Res, f32Res, f64Res, strOnIid, boolRes, badI64, badU64, badBool]
+  }
+  t.is(typeof typecheck, 'function')
 })
 
 

@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{com_input, js_numbers::*, DynWinRTType, DynWinRTValue, WinGUID};
+use crate::{com_input, js_numbers::*, utf16::JsHString, DynWinRTType, DynWinRTValue, WinGUID};
 use napi::bindgen_prelude::{BigInt, Either};
 use napi_derive::napi;
 use std::mem;
-use windows::core::HSTRING;
 
 native_class! {
   pub struct DynWinRTStruct(
@@ -285,26 +284,30 @@ impl DynWinRTStruct {
 
   // -- Non-blittable field access --
 
-  #[napi]
-  pub fn get_hstring(&self, index: f64) -> napi::Result<String> {
+  #[napi(ts_return_type = "string")]
+  pub fn get_hstring(&self, index: f64) -> napi::Result<JsHString> {
     let index = self.checked_field_index(index, "getHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
     self
       .data()?
       .get_field_hstring(index)
-      .map(|value| value.to_string())
+      .map(JsHString)
       .map_err(|error| napi::Error::from_reason(error.message()))
   }
 
   #[napi]
-  pub fn set_hstring(&mut self, index: f64, value: String) -> napi::Result<()> {
+  pub fn set_hstring(
+    &mut self,
+    index: f64,
+    #[napi(ts_arg_type = "string")] value: JsHString,
+  ) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
     self
       .data_mut()?
-      .set_field_hstring(index, HSTRING::from(value))
+      .set_field_hstring(index, value.0)
       .map_err(|error| napi::Error::from_reason(error.message()))
   }
 
