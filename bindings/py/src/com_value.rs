@@ -27,6 +27,16 @@ use windows::Win32::System::Com::{CoTaskMemFree, IMalloc};
 use windows::core::{BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface as _, PCWSTR};
 
 use crate::com::{DynComType, map_com_error, map_com_windows_error};
+#[cfg(test)]
+use crate::com_automation::value_has_com_interfaces_off_gil;
+use crate::com_automation::{
+    AudioFormatHolderInner, AudioFormatLease, DispatchParamsHolderInner, DispatchParamsLease,
+    DynComAudioFormat, DynComDispatchParams, DynComExcepInfo, DynComFormatEtc, DynComPropVariant,
+    DynComSafeArray, DynComStatStg, DynComStgMedium, DynComVariant, FormatEtcHolderInner,
+    FormatEtcLease, NativeSend, PropVariantHolderInner, PropVariantLease, SafeArrayHolderInner,
+    SafeArrayLease, StgMediumHolderInner, StgMediumLease, VariantHolderInner, VariantLease,
+    drop_detached_if_attached, variant_has_com_interfaces_off_gil,
+};
 use crate::com_input::{
     encode_pstr, encode_pwstr, parse_bool_strict, parse_char16, parse_f32_strict, parse_f64_strict,
     parse_guid, parse_handle, parse_i8, parse_i16, parse_i32, parse_i64, parse_isize, parse_u8,
@@ -53,10 +63,20 @@ use crate::runtime::{
 // Per-thread COM apartment tracking, foreign-drop queue & owner drain
 // ======================================================================
 
+pub(crate) enum ForeignDropPayload {
+    ComObject {
+        raw_unk: usize,
+        imalloc_ptr: Option<usize>,
+    },
+    Variant(NativeSend<dynwinrt::com::VariantValue>),
+    SafeArray(NativeSend<dynwinrt::com::SafeArrayValue>),
+    DispatchParams(NativeSend<dynwinrt::com::DispatchParamsValue>),
+    ComBuffer(NativeSend<dynwinrt::com::ComBufferValue>),
+}
+
 pub(crate) struct ForeignComDropEntry {
     pub(crate) owner: ComOwner,
-    pub(crate) raw_unk: usize,
-    pub(crate) imalloc_ptr: Option<usize>,
+    pub(crate) payload: ForeignDropPayload,
     pub(crate) tracked: bool,
 }
 
@@ -101,7 +121,11 @@ impl Drop for ThreadComDropQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.owner_alive = false;
         let leaked = queue.pending.len();
-        queue.pending.clear();
+        // Never call COM Release / VariantClear / SafeArrayDestroy after the
+        // owner thread's apartment has already torn down during TLS exit.
+        for entry in queue.pending.drain(..) {
+            std::mem::forget(entry.payload);
+        }
         self.0.ready.notify_all();
         if leaked > 0 {
             log_unsafe_native_owner_drop();
@@ -142,6 +166,31 @@ pub(crate) fn decrement_tracked_handle(queue: &Option<Arc<ForeignComDropQueue>>)
     }
 }
 
+pub(crate) fn enqueue_foreign_payload(
+    queue: &Option<Arc<ForeignComDropQueue>>,
+    owner: ComOwner,
+    payload: ForeignDropPayload,
+    tracked: bool,
+) {
+    if let Some(queue) = queue {
+        let mut guard = queue
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.owner_alive {
+            guard.pending.push(ForeignComDropEntry {
+                owner,
+                payload,
+                tracked,
+            });
+            queue.ready.notify_all();
+            return;
+        }
+    }
+    std::mem::forget(payload);
+    log_unsafe_native_owner_drop();
+}
+
 pub(crate) fn enqueue_foreign_com_drop(
     queue: &Option<Arc<ForeignComDropQueue>>,
     owner: ComOwner,
@@ -180,23 +229,15 @@ fn enqueue_foreign_drop_impl(
         }
         return;
     }
-    if let Some(queue) = queue {
-        let mut guard = queue
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.owner_alive {
-            guard.pending.push(ForeignComDropEntry {
-                owner,
-                raw_unk: raw_unk as usize,
-                imalloc_ptr,
-                tracked,
-            });
-            queue.ready.notify_all();
-            return;
-        }
-    }
-    log_unsafe_native_owner_drop();
+    enqueue_foreign_payload(
+        queue,
+        owner,
+        ForeignDropPayload::ComObject {
+            raw_unk: raw_unk as usize,
+            imalloc_ptr,
+        },
+        tracked,
+    );
 }
 
 /// Drain COM objects dropped on foreign threads back onto this owning OS thread.
@@ -221,26 +262,49 @@ pub(crate) fn drain_foreign_com_drops(py: Option<Python<'_>>) -> usize {
         if entry.tracked {
             tracked_drained += 1;
         }
-        if entry.raw_unk == 0 {
-            continue;
-        }
         if entry.owner == current {
-            let unk = unsafe { IUnknown::from_raw(entry.raw_unk as *mut c_void) };
-            let imalloc_ptr = entry.imalloc_ptr;
-            let release_entry = move |unk: IUnknown| {
-                if let Some(alloc_ptr) = imalloc_ptr
-                    && let Ok(allocator) = unk.cast::<IMalloc>()
-                {
-                    unsafe { allocator.Free(Some(alloc_ptr as *mut c_void)) };
-                    drop(allocator);
+            match entry.payload {
+                ForeignDropPayload::ComObject {
+                    raw_unk,
+                    imalloc_ptr,
+                } => {
+                    if raw_unk == 0 {
+                        continue;
+                    }
+                    let unk = unsafe { IUnknown::from_raw(raw_unk as *mut c_void) };
+                    let release_entry = move |unk: IUnknown| {
+                        if let Some(alloc_ptr) = imalloc_ptr
+                            && let Ok(allocator) = unk.cast::<IMalloc>()
+                        {
+                            unsafe { allocator.Free(Some(alloc_ptr as *mut c_void)) };
+                            drop(allocator);
+                        }
+                        drop(unk);
+                    };
+                    match py {
+                        Some(py) => detach_native(py, unk, release_entry),
+                        None => release_entry(unk),
+                    }
                 }
-                drop(unk);
-            };
-            match py {
-                Some(py) => detach_native(py, unk, release_entry),
-                None => release_entry(unk),
+                ForeignDropPayload::Variant(v) => match py {
+                    Some(py) => detach_native(py, v, drop),
+                    None => drop(v),
+                },
+                ForeignDropPayload::SafeArray(sa) => match py {
+                    Some(py) => detach_native(py, sa, drop),
+                    None => drop(sa),
+                },
+                ForeignDropPayload::DispatchParams(dp) => match py {
+                    Some(py) => detach_native(py, dp, drop),
+                    None => drop(dp),
+                },
+                ForeignDropPayload::ComBuffer(buf) => match py {
+                    Some(py) => detach_native(py, buf, drop),
+                    None => drop(buf),
+                },
             }
         } else {
+            std::mem::forget(entry.payload);
             log_unsafe_native_owner_drop();
         }
     }
@@ -403,19 +467,25 @@ pub(crate) fn drain_com_apartment_values(py: Python<'_>) -> PyResult<bool> {
             return Ok(drained_any);
         }
 
-        // Preflight: fail closed before releasing if any value has an in-flight call.
+        // Preflight: fail closed before releasing if any value has an in-flight call or release.
         for weak in &batch {
-            if let Some(inner) = weak.upgrade()
-                && inner.lease.load(Ordering::Acquire) != 0
-            {
-                let _ = COM_APARTMENT_OWNED.try_with(|list| {
-                    if let Ok(mut entries) = list.try_borrow_mut() {
-                        entries.extend(batch);
-                    }
-                });
-                return Err(PyRuntimeError::new_err(
-                    "Cannot close ComApartment while a native COM invocation is in flight on this thread",
-                ));
+            if let Some(inner) = weak.upgrade() {
+                let busy = inner.lease.load(Ordering::Acquire) != 0
+                    || inner
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .releasing;
+                if busy {
+                    let _ = COM_APARTMENT_OWNED.try_with(|list| {
+                        if let Ok(mut entries) = list.try_borrow_mut() {
+                            entries.extend(batch);
+                        }
+                    });
+                    return Err(PyRuntimeError::new_err(
+                        "Cannot close ComApartment while a native COM invocation or release is in flight on this thread",
+                    ));
+                }
             }
         }
 
@@ -500,6 +570,13 @@ pub(crate) enum OwnedComStorage {
     NativeUnionRef(Arc<NativeUnionInner>),
     OwnedHandleRef(Arc<OwnedHandleInner>),
     AllocationRef(Arc<AllocationInner>),
+    VariantRef(Arc<VariantHolderInner>),
+    SafeArrayRef(Arc<SafeArrayHolderInner>),
+    PropVariantRef(Arc<PropVariantHolderInner>),
+    DispatchParamsRef(Arc<DispatchParamsHolderInner>),
+    FormatEtcRef(Arc<FormatEtcHolderInner>),
+    StgMediumRef(Arc<StgMediumHolderInner>),
+    AudioFormatRef(Arc<AudioFormatHolderInner>),
 }
 
 impl Drop for OwnedComStorage {
@@ -563,7 +640,14 @@ impl Drop for OwnedComStorage {
             | Self::NativeStructArrayRef { .. }
             | Self::NativeUnionRef(_)
             | Self::OwnedHandleRef(_)
-            | Self::AllocationRef(_) => {}
+            | Self::AllocationRef(_)
+            | Self::VariantRef(_)
+            | Self::SafeArrayRef(_)
+            | Self::PropVariantRef(_)
+            | Self::DispatchParamsRef(_)
+            | Self::FormatEtcRef(_)
+            | Self::StgMediumRef(_)
+            | Self::AudioFormatRef(_) => {}
         }
     }
 }
@@ -687,6 +771,15 @@ pub(crate) enum ComValueKind {
     NativeStructArray,
     NativeStructArrayPointer,
     NativeUnion,
+    Variant,
+    SafeArray,
+    PropVariant,
+    DispatchParams,
+    ExcepInfo,
+    StatStg,
+    FormatEtc,
+    StgMedium,
+    AudioFormat,
     ComObject,
 }
 
@@ -725,7 +818,18 @@ impl Drop for ComValueInner {
             && let Some(owner) = self.owner
         {
             if owner == ComOwner::current() {
-                drop(state.value.take());
+                let value = state.value.take();
+                let (native_storage, attached_storage) = match state.storage.take() {
+                    Some(s @ OwnedComStorage::ImmutableBytes(_)) => (None, Some(s)),
+                    other => (other, None),
+                };
+                if value.is_some() || native_storage.is_some() {
+                    drop_detached_if_attached(DetachedReleasePayload {
+                        value,
+                        storage: native_storage,
+                    });
+                }
+                drop(attached_storage);
                 if was_tracked {
                     decrement_tracked_handle(&self.foreign_drops);
                 }
@@ -785,6 +889,42 @@ impl Drop for ComValueInner {
                         }
                         return;
                     }
+                    Ok(ComValueHolder(dynwinrt::com::Value::Variant(v))) => {
+                        enqueue_foreign_payload(
+                            &self.foreign_drops,
+                            owner,
+                            ForeignDropPayload::Variant(NativeSend(v)),
+                            was_tracked,
+                        );
+                        return;
+                    }
+                    Ok(ComValueHolder(dynwinrt::com::Value::SafeArray(sa))) => {
+                        enqueue_foreign_payload(
+                            &self.foreign_drops,
+                            owner,
+                            ForeignDropPayload::SafeArray(NativeSend(sa)),
+                            was_tracked,
+                        );
+                        return;
+                    }
+                    Ok(ComValueHolder(dynwinrt::com::Value::DispatchParams(dp))) => {
+                        enqueue_foreign_payload(
+                            &self.foreign_drops,
+                            owner,
+                            ForeignDropPayload::DispatchParams(NativeSend(dp)),
+                            was_tracked,
+                        );
+                        return;
+                    }
+                    Ok(ComValueHolder(dynwinrt::com::Value::Buffer(buf))) => {
+                        enqueue_foreign_payload(
+                            &self.foreign_drops,
+                            owner,
+                            ForeignDropPayload::ComBuffer(NativeSend(buf)),
+                            was_tracked,
+                        );
+                        return;
+                    }
                     Ok(other) => {
                         std::mem::forget(other);
                     }
@@ -799,8 +939,25 @@ impl Drop for ComValueInner {
             if was_tracked {
                 decrement_tracked_handle(&self.foreign_drops);
             }
-        } else if was_tracked {
-            decrement_tracked_handle(&self.foreign_drops);
+        } else {
+            // Non-apartment-bound live values (e.g. PropVariant, scalar Variant/SafeArray,
+            // CoTaskMem, OwnedHandle) also run native cleanup detached from the Python GIL,
+            // while keeping Python-backed ImmutableBytes attached to Python.
+            let value = state.value.take();
+            let (native_storage, attached_storage) = match state.storage.take() {
+                Some(s @ OwnedComStorage::ImmutableBytes(_)) => (None, Some(s)),
+                other => (other, None),
+            };
+            if value.is_some() || native_storage.is_some() {
+                drop_detached_if_attached(DetachedReleasePayload {
+                    value,
+                    storage: native_storage,
+                });
+            }
+            drop(attached_storage);
+            if was_tracked {
+                decrement_tracked_handle(&self.foreign_drops);
+            }
         }
     }
 }
@@ -819,6 +976,13 @@ pub(crate) enum ExternalLease {
     NativeUnion(NativeUnionLease),
     OwnedHandle(OwnedHandleLease),
     Allocation(AllocationLease),
+    Variant(VariantLease),
+    SafeArray(SafeArrayLease),
+    PropVariant(PropVariantLease),
+    DispatchParams(DispatchParamsLease),
+    FormatEtc(FormatEtcLease),
+    StgMedium(StgMediumLease),
+    AudioFormat(AudioFormatLease),
 }
 
 /// RAII pin held for the duration of a detached native COM call so concurrent
@@ -1059,6 +1223,63 @@ impl ComValueInner {
                     pin,
                 ));
             }
+            Some(OwnedComStorage::VariantRef(inner)) => {
+                let (val, lease) = inner.acquire_dispatch(operation)?;
+                let pin = self.acquire_shared_lease(ExternalLease::Variant(lease))?;
+                return Ok((PinnedComArg::Owned(dynwinrt::com::Value::Variant(val)), pin));
+            }
+            Some(OwnedComStorage::SafeArrayRef(inner)) => {
+                let (val, lease) = inner.acquire_dispatch(operation)?;
+                let pin = self.acquire_shared_lease(ExternalLease::SafeArray(lease))?;
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::SafeArray(val)),
+                    pin,
+                ));
+            }
+            Some(OwnedComStorage::PropVariantRef(inner)) => {
+                let (val, lease) = inner.acquire_shared()?;
+                let pin = self.acquire_shared_lease(ExternalLease::PropVariant(lease))?;
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::PropVariant(val)),
+                    pin,
+                ));
+            }
+            Some(OwnedComStorage::DispatchParamsRef(inner)) => {
+                let (val, lease) = inner.acquire_dispatch(operation)?;
+                let pin = self.acquire_shared_lease(ExternalLease::DispatchParams(lease))?;
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::DispatchParams(val)),
+                    pin,
+                ));
+            }
+            Some(OwnedComStorage::FormatEtcRef(inner)) => {
+                let (val, lease) = inner.acquire_shared()?;
+                let pin = self.acquire_shared_lease(ExternalLease::FormatEtc(lease))?;
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::FormatEtc(val)),
+                    pin,
+                ));
+            }
+            Some(OwnedComStorage::StgMediumRef(inner)) => {
+                let (val, lease) = inner.acquire_lease(exclusive_hint)?;
+                let pin = if exclusive_hint {
+                    self.acquire_exclusive_lease(ExternalLease::StgMedium(lease))?
+                } else {
+                    self.acquire_shared_lease(ExternalLease::StgMedium(lease))?
+                };
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::StgMedium(val)),
+                    pin,
+                ));
+            }
+            Some(OwnedComStorage::AudioFormatRef(inner)) => {
+                let (val, lease) = inner.acquire_shared()?;
+                let pin = self.acquire_shared_lease(ExternalLease::AudioFormat(lease))?;
+                return Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::AudioFormat(val)),
+                    pin,
+                ));
+            }
             Some(OwnedComStorage::ImmutableBytes(_)) => {
                 let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
                 let pin = self.acquire_shared_lease(ExternalLease::None)?;
@@ -1179,6 +1400,7 @@ impl ComValueInner {
                     "Cannot release DynComValue while a native COM invocation is in flight",
                 ));
             }
+            state.releasing = true;
             state.lifecycle = Lifecycle::Released;
             state.kind = ComValueKind::Null;
             let was_tracked = std::mem::replace(&mut state.tracked, false);
@@ -1199,10 +1421,22 @@ impl ComValueInner {
                 was_tracked,
             )
         };
+        struct ResetReleasing<'a>(&'a Mutex<ComValueState>);
+        impl Drop for ResetReleasing<'_> {
+            fn drop(&mut self) {
+                let mut state = self
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state.releasing = false;
+            }
+        }
+        let _reset = ResetReleasing(&self.state);
         if payload.value.is_some() || payload.storage.is_some() {
             detach_native(py, payload, drop);
         }
         drop(attached_storage);
+        drop(_reset);
         if was_tracked {
             decrement_tracked_handle(&self.foreign_drops);
         }
@@ -1219,18 +1453,19 @@ enum AdoptedInvokeOutput {
     CoTaskMem(Option<OwnedComStorage>),
     CoTaskMemWideString(Option<OwnedComStorage>),
     OwnedHandle(Option<OwnedHandleGuard>),
-    Plain(dynwinrt::com::Value),
+    Plain(dynwinrt::com::Value, bool),
 }
 
 impl AdoptedInvokeOutput {
     fn adopt(
-        pair: (dynwinrt::com::Value, dynwinrt::com::PointerOutputKind),
+        triple: (dynwinrt::com::Value, dynwinrt::com::PointerOutputKind, bool),
         contract: PyOutputContract,
     ) -> Self {
-        match pair {
+        match triple {
             (
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
                 dynwinrt::com::PointerOutputKind::Bstr,
+                _,
             ) => {
                 if ptr.is_null() {
                     Self::Bstr(None)
@@ -1241,6 +1476,7 @@ impl AdoptedInvokeOutput {
             (
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
                 dynwinrt::com::PointerOutputKind::Com,
+                _,
             ) => {
                 if ptr.is_null() {
                     Self::Com(None)
@@ -1251,6 +1487,7 @@ impl AdoptedInvokeOutput {
             (
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
                 dynwinrt::com::PointerOutputKind::CoTaskMem,
+                _,
             ) => {
                 if ptr.is_null() {
                     if contract == PyOutputContract::CoTaskMemWideString {
@@ -1267,6 +1504,7 @@ impl AdoptedInvokeOutput {
             (
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
                 dynwinrt::com::PointerOutputKind::OwnedHandle(cleanup),
+                _,
             ) => {
                 if ptr.is_null() {
                     Self::OwnedHandle(None)
@@ -1274,7 +1512,7 @@ impl AdoptedInvokeOutput {
                     Self::OwnedHandle(Some(OwnedHandleGuard::new(ptr as usize, cleanup.into())))
                 }
             }
-            (value, _) => Self::Plain(value),
+            (value, _, has_com) => Self::Plain(value, has_com),
         }
     }
 
@@ -1345,7 +1583,7 @@ impl AdoptedInvokeOutput {
                     ComValueKind::OwnedHandle,
                 ))
             }
-            Self::Plain(value) => DynComValue::from_plain_value(value),
+            Self::Plain(value, has_com) => DynComValue::from_plain_value(value, has_com),
         }
     }
 }
@@ -1401,7 +1639,13 @@ impl DynComValue {
     }
 
     fn new_apartment_bound(value: dynwinrt::com::Value, kind: ComValueKind) -> PyResult<Self> {
-        let owner = ComOwner::require_initialized()?;
+        let owner = match ComOwner::require_initialized() {
+            Ok(owner) => owner,
+            Err(err) => {
+                drop_detached_if_attached(NativeSend(value));
+                return Err(err);
+            }
+        };
         let inner = Arc::new(ComValueInner {
             state: Mutex::new(ComValueState {
                 lifecycle: Lifecycle::Live,
@@ -1439,22 +1683,64 @@ impl DynComValue {
                 dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
                 ComValueKind::Null,
             )),
-            other => Self::from_plain_value(dynwinrt::com::Value::WinRt(other)),
+            other => Self::from_plain_value(dynwinrt::com::Value::WinRt(other), false),
         }
     }
 
     /// Adopt every raw native output into RAII guards before performing any
-    /// fallible conversion so an early conversion error never leaks later slots.
-    pub(crate) fn from_invoke_outputs(
-        results: Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind)>,
+    /// fallible conversion so an early conversion error never leaks later slots
+    /// and drops any remaining native resources off-GIL.
+    pub(crate) fn from_invoke_outputs_detached(
+        py: Python<'_>,
+        results: Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind, bool)>,
         contracts: &[PyOutputContract],
     ) -> PyResult<Vec<Self>> {
         let adopted: Vec<AdoptedInvokeOutput> = results
             .into_iter()
             .enumerate()
-            .map(|(index, pair)| {
+            .map(|(index, triple)| {
                 let contract = contracts.get(index).copied().unwrap_or_default();
-                AdoptedInvokeOutput::adopt(pair, contract)
+                AdoptedInvokeOutput::adopt(triple, contract)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(adopted.len());
+        let mut iter = adopted.into_iter();
+        while let Some(item) = iter.next() {
+            match item.into_dyn_com_value() {
+                Ok(val) => out.push(val),
+                Err(err) => {
+                    let rest: Vec<AdoptedInvokeOutput> = iter.collect();
+                    if !rest.is_empty() {
+                        detach_native(py, NativeSend(rest), drop);
+                    }
+                    for existing in out {
+                        let _ = existing.inner.release_detached(py);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_invoke_outputs(
+        results: Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind)>,
+        contracts: &[PyOutputContract],
+    ) -> PyResult<Vec<Self>> {
+        let with_flags: Vec<_> = results
+            .into_iter()
+            .map(|(v, k)| {
+                let has_com = value_has_com_interfaces_off_gil(&v);
+                (v, k, has_com)
+            })
+            .collect();
+        let adopted: Vec<AdoptedInvokeOutput> = with_flags
+            .into_iter()
+            .enumerate()
+            .map(|(index, triple)| {
+                let contract = contracts.get(index).copied().unwrap_or_default();
+                AdoptedInvokeOutput::adopt(triple, contract)
             })
             .collect();
         adopted
@@ -1463,7 +1749,7 @@ impl DynComValue {
             .collect()
     }
 
-    fn from_plain_value(value: dynwinrt::com::Value) -> PyResult<Self> {
+    fn from_plain_value(value: dynwinrt::com::Value, has_com: bool) -> PyResult<Self> {
         match value {
             dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)) => {
                 Self::from_com_object(object)
@@ -1544,14 +1830,57 @@ impl DynComValue {
                 dynwinrt::com::Value::NativeUnion(u),
                 ComValueKind::NativeUnion,
             )),
+            dynwinrt::com::Value::Variant(v) => {
+                let wrapped = dynwinrt::com::Value::Variant(v);
+                if has_com {
+                    Self::new_apartment_bound(wrapped, ComValueKind::Variant)
+                } else {
+                    Ok(Self::new_scalar(wrapped, ComValueKind::Variant))
+                }
+            }
+            dynwinrt::com::Value::SafeArray(sa) => {
+                let wrapped = dynwinrt::com::Value::SafeArray(sa);
+                if has_com {
+                    Self::new_apartment_bound(wrapped, ComValueKind::SafeArray)
+                } else {
+                    Ok(Self::new_scalar(wrapped, ComValueKind::SafeArray))
+                }
+            }
+            dynwinrt::com::Value::PropVariant(pv) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::PropVariant(pv),
+                ComValueKind::PropVariant,
+            )),
+            dynwinrt::com::Value::DispatchParams(dp) => {
+                let wrapped = dynwinrt::com::Value::DispatchParams(dp);
+                if has_com {
+                    Self::new_apartment_bound(wrapped, ComValueKind::DispatchParams)
+                } else {
+                    Ok(Self::new_scalar(wrapped, ComValueKind::DispatchParams))
+                }
+            }
+            dynwinrt::com::Value::ExcepInfo(ex) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::ExcepInfo(ex),
+                ComValueKind::ExcepInfo,
+            )),
+            dynwinrt::com::Value::StatStg(st) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::StatStg(st),
+                ComValueKind::StatStg,
+            )),
+            dynwinrt::com::Value::FormatEtc(fe) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::FormatEtc(fe),
+                ComValueKind::FormatEtc,
+            )),
+            dynwinrt::com::Value::StgMedium(sm) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::StgMedium(sm),
+                ComValueKind::StgMedium,
+            )),
+            dynwinrt::com::Value::AudioFormat(af) => Ok(Self::new_scalar(
+                dynwinrt::com::Value::AudioFormat(af),
+                ComValueKind::AudioFormat,
+            )),
             dynwinrt::com::Value::Buffer(buf) => {
-                let mut has_interfaces = false;
                 let wrapped = dynwinrt::com::Value::Buffer(buf);
-                let _ = wrapped.visit_interfaces(&mut |_| {
-                    has_interfaces = true;
-                    Ok(())
-                });
-                if has_interfaces {
+                if has_com {
                     Self::new_apartment_bound(wrapped, ComValueKind::Buffer)
                 } else {
                     Ok(Self::new_scalar(wrapped, ComValueKind::Buffer))
@@ -2300,6 +2629,124 @@ impl DynComValue {
         Self::new_scalar(dynwinrt::com::Value::Buffer(buf), ComValueKind::Buffer)
     }
 
+    // -- Automation & OLE value wrappers --
+
+    #[staticmethod]
+    fn from_variant(value: &DynComVariant) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::VariantRef(Arc::clone(&value.inner)),
+            ComValueKind::Variant,
+        )
+    }
+
+    #[staticmethod]
+    fn from_safe_array(value: &DynComSafeArray) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::SafeArrayRef(Arc::clone(&value.inner)),
+            ComValueKind::SafeArray,
+        )
+    }
+
+    #[staticmethod]
+    fn from_prop_variant(value: &DynComPropVariant) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::PropVariantRef(Arc::clone(&value.inner)),
+            ComValueKind::PropVariant,
+        )
+    }
+
+    #[staticmethod]
+    fn from_dispatch_params(value: &DynComDispatchParams) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::DispatchParamsRef(Arc::clone(&value.inner)),
+            ComValueKind::DispatchParams,
+        )
+    }
+
+    #[staticmethod]
+    fn from_format_etc(value: &DynComFormatEtc) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::FormatEtcRef(Arc::clone(&value.inner)),
+            ComValueKind::FormatEtc,
+        )
+    }
+
+    #[staticmethod]
+    fn from_stg_medium(value: &DynComStgMedium) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::StgMediumRef(Arc::clone(&value.inner)),
+            ComValueKind::StgMedium,
+        )
+    }
+
+    #[staticmethod]
+    fn from_audio_format(value: &DynComAudioFormat) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            OwnedComStorage::AudioFormatRef(Arc::clone(&value.inner)),
+            ComValueKind::AudioFormat,
+        )
+    }
+
+    #[staticmethod]
+    fn from_variant_array(py: Python<'_>, values: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if values.is_instance_of::<PyString>() || values.is_instance_of::<PyBytes>() {
+            return Err(PyTypeError::new_err(
+                "from_variant_array() values must be a sequence of DynComVariant",
+            ));
+        }
+        let seq = values.cast::<PySequence>().map_err(|_| {
+            PyTypeError::new_err("from_variant_array() values must be a sequence of DynComVariant")
+        })?;
+        let len = seq.len()?;
+        let mut variants = Vec::with_capacity(len);
+        let mut leases = Vec::with_capacity(len);
+        let mut has_com = false;
+        let gather_res: PyResult<()> = (|| {
+            for index in 0..len {
+                let item = seq.get_item(index)?;
+                let var = item.cast::<DynComVariant>().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "from_variant_array() element {index} must be a DynComVariant"
+                    ))
+                })?;
+                if var.get().inner.has_com_owner() {
+                    has_com = true;
+                }
+                let (v, lease) = var.get().inner.acquire_shared("from_variant_array()")?;
+                variants.push(v);
+                leases.push(lease);
+            }
+            Ok(())
+        })();
+        if let Err(err) = gather_res {
+            detach_native(py, (NativeSend(variants), NativeSend(leases)), drop);
+            return Err(err);
+        }
+        let buf = detach_native(
+            py,
+            (NativeSend(variants), NativeSend(leases)),
+            |(variants, leases)| {
+                let res = dynwinrt::com::ComBufferValue::variant_array(variants.0).map(NativeSend);
+                drop(leases);
+                res
+            },
+        )
+        .map_err(map_com_error)?;
+        let wrapped = dynwinrt::com::Value::Buffer(buf.0);
+        if has_com {
+            Self::new_apartment_bound(wrapped, ComValueKind::Buffer)
+        } else {
+            Ok(Self::new_scalar(wrapped, ComValueKind::Buffer))
+        }
+    }
+
     // -- WinRT bridge & QueryInterface --
 
     /// Bridge this live COM object into an independent `+1` `DynWinRTValue`.
@@ -2359,7 +2806,7 @@ impl DynComValue {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        matches!(state.lifecycle, Lifecycle::Released)
+        matches!(state.lifecycle, Lifecycle::Released) && !state.releasing
     }
 
     fn is_null(&self) -> bool {
@@ -2370,6 +2817,25 @@ impl DynComValue {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !matches!(state.lifecycle, Lifecycle::Live) {
             return true;
+        }
+        if matches!(
+            state.storage.as_ref(),
+            Some(
+                OwnedComStorage::NativeStructRef { .. }
+                    | OwnedComStorage::NativeStructArrayRef { .. }
+                    | OwnedComStorage::NativeUnionRef(_)
+                    | OwnedComStorage::OwnedHandleRef(_)
+                    | OwnedComStorage::AllocationRef(_)
+                    | OwnedComStorage::VariantRef(_)
+                    | OwnedComStorage::SafeArrayRef(_)
+                    | OwnedComStorage::PropVariantRef(_)
+                    | OwnedComStorage::DispatchParamsRef(_)
+                    | OwnedComStorage::FormatEtcRef(_)
+                    | OwnedComStorage::StgMediumRef(_)
+                    | OwnedComStorage::AudioFormatRef(_)
+            )
+        ) {
+            return false;
         }
         match state.value_ref() {
             None => true,
@@ -2561,6 +3027,13 @@ impl DynComValue {
                 | OwnedComStorage::NativeUnionRef(_)
                 | OwnedComStorage::OwnedHandleRef(_)
                 | OwnedComStorage::AllocationRef(_)
+                | OwnedComStorage::VariantRef(_)
+                | OwnedComStorage::SafeArrayRef(_)
+                | OwnedComStorage::PropVariantRef(_)
+                | OwnedComStorage::DispatchParamsRef(_)
+                | OwnedComStorage::FormatEtcRef(_)
+                | OwnedComStorage::StgMediumRef(_)
+                | OwnedComStorage::AudioFormatRef(_)
                 | OwnedComStorage::WideString { .. }
                 | OwnedComStorage::AnsiString { .. } => {}
             }
@@ -2908,6 +3381,522 @@ impl DynComValue {
             (raw_ptr, is_wide)
         };
         DynComAllocation::from_cotaskmem(ptr, None, wide_string)
+    }
+
+    // -- Automation & OLE output consumers --
+
+    fn take_variant(&self, py: Python<'_>) -> PyResult<DynComVariant> {
+        let (taken_value, was_tracked, had_owner) = {
+            let mut state = self.inner.lock_live_state("DynComValue.take_variant()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::Variant(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM VARIANT output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            let was_tracked = std::mem::replace(&mut state.tracked, false);
+            (taken, was_tracked, self.inner.owner.is_some())
+        };
+        let variant = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::Variant(v))) => v,
+            Ok(ComValueHolder(other)) => {
+                detach_native(py, NativeSend(other), drop);
+                if was_tracked {
+                    decrement_tracked_handle(&self.inner.foreign_drops);
+                }
+                return Err(PyTypeError::new_err("DynComValue is not a COM VARIANT"));
+            }
+            Err(shared) => {
+                let v = match &shared.0 {
+                    dynwinrt::com::Value::Variant(v) => v.clone(),
+                    _ => unreachable!("checked above"),
+                };
+                detach_native(py, NativeSend(shared), drop);
+                v
+            }
+        };
+        // Register the new DynComVariant BEFORE decrementing old tracked count.
+        let promoted = match DynComVariant::from_core(variant, had_owner) {
+            Ok(v) => v,
+            Err(err) => {
+                if was_tracked {
+                    decrement_tracked_handle(&self.inner.foreign_drops);
+                }
+                return Err(err);
+            }
+        };
+        if was_tracked {
+            decrement_tracked_handle(&self.inner.foreign_drops);
+        }
+        Ok(promoted)
+    }
+
+    fn take_safe_array(&self, py: Python<'_>) -> PyResult<DynComSafeArray> {
+        let (taken_value, was_tracked, had_owner) = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_safe_array()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::SafeArray(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM SAFEARRAY output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            let was_tracked = std::mem::replace(&mut state.tracked, false);
+            (taken, was_tracked, self.inner.owner.is_some())
+        };
+        let safe_array = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::SafeArray(sa))) => sa,
+            Ok(ComValueHolder(other)) => {
+                detach_native(py, NativeSend(other), drop);
+                if was_tracked {
+                    decrement_tracked_handle(&self.inner.foreign_drops);
+                }
+                return Err(PyTypeError::new_err("DynComValue is not a COM SAFEARRAY"));
+            }
+            Err(shared) => {
+                let sa = match &shared.0 {
+                    dynwinrt::com::Value::SafeArray(sa) => sa.clone(),
+                    _ => unreachable!("checked above"),
+                };
+                detach_native(py, NativeSend(shared), drop);
+                sa
+            }
+        };
+        let promoted = match DynComSafeArray::from_core(safe_array, had_owner) {
+            Ok(sa) => sa,
+            Err(err) => {
+                if was_tracked {
+                    decrement_tracked_handle(&self.inner.foreign_drops);
+                }
+                return Err(err);
+            }
+        };
+        if was_tracked {
+            decrement_tracked_handle(&self.inner.foreign_drops);
+        }
+        Ok(promoted)
+    }
+
+    fn take_nullable_safe_array(&self, py: Python<'_>) -> PyResult<Option<DynComSafeArray>> {
+        let is_null_slot = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_nullable_safe_array()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if matches!(
+                state.value_ref(),
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null))
+            ) && state.storage.is_none()
+            {
+                state.lifecycle = Lifecycle::Released;
+                state.kind = ComValueKind::Null;
+                state.value = None;
+                true
+            } else {
+                false
+            }
+        };
+        if is_null_slot {
+            return Ok(None);
+        }
+        self.take_safe_array(py).map(Some)
+    }
+
+    fn take_prop_variant(&self, py: Python<'_>) -> PyResult<DynComPropVariant> {
+        let taken_value = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_prop_variant()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(
+                state.value_ref(),
+                Some(dynwinrt::com::Value::PropVariant(_))
+            ) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM PROPVARIANT output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let pv = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::PropVariant(pv))) => pv,
+            Ok(ComValueHolder(other)) => {
+                detach_native(py, NativeSend(other), drop);
+                return Err(PyTypeError::new_err("DynComValue is not a COM PROPVARIANT"));
+            }
+            Err(shared) => {
+                let pv = match &shared.0 {
+                    dynwinrt::com::Value::PropVariant(pv) => pv.clone(),
+                    _ => unreachable!("checked above"),
+                };
+                detach_native(py, NativeSend(shared), drop);
+                pv
+            }
+        };
+        Ok(DynComPropVariant::from_core(pv))
+    }
+
+    fn take_excep_info(&self) -> PyResult<DynComExcepInfo> {
+        let taken_value = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_excep_info()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::ExcepInfo(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM EXCEPINFO output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let ex = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::ExcepInfo(ex))) => ex,
+            Err(shared) => match &shared.0 {
+                dynwinrt::com::Value::ExcepInfo(ex) => ex.clone(),
+                _ => unreachable!("checked above"),
+            },
+            _ => unreachable!("checked above"),
+        };
+        Ok(DynComExcepInfo::from_core(ex))
+    }
+
+    fn take_stat_stg(&self) -> PyResult<DynComStatStg> {
+        let taken_value = {
+            let mut state = self.inner.lock_live_state("DynComValue.take_stat_stg()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::StatStg(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM STATSTG output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let stat = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::StatStg(st))) => st,
+            Err(shared) => match &shared.0 {
+                dynwinrt::com::Value::StatStg(st) => st.clone(),
+                _ => unreachable!("checked above"),
+            },
+            _ => unreachable!("checked above"),
+        };
+        Ok(DynComStatStg::from_core(stat))
+    }
+
+    fn take_format_etc(&self) -> PyResult<DynComFormatEtc> {
+        let taken_value = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_format_etc()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::FormatEtc(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM FORMATETC output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let fe = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::FormatEtc(fe))) => fe,
+            Err(shared) => match &shared.0 {
+                dynwinrt::com::Value::FormatEtc(fe) => fe.clone(),
+                _ => unreachable!("checked above"),
+            },
+            _ => unreachable!("checked above"),
+        };
+        Ok(DynComFormatEtc::from_core(fe))
+    }
+
+    fn take_stg_medium(&self) -> PyResult<DynComStgMedium> {
+        let taken_value = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_stg_medium()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(state.value_ref(), Some(dynwinrt::com::Value::StgMedium(_))) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM STGMEDIUM output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let sm = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::StgMedium(sm))) => sm,
+            Err(shared) => match &shared.0 {
+                dynwinrt::com::Value::StgMedium(sm) => sm.clone(),
+                _ => unreachable!("checked above"),
+            },
+            _ => unreachable!("checked above"),
+        };
+        Ok(DynComStgMedium::from_core(sm))
+    }
+
+    fn take_audio_format(&self) -> PyResult<DynComAudioFormat> {
+        let taken_value = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_audio_format()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(
+                state.value_ref(),
+                Some(dynwinrt::com::Value::AudioFormat(_))
+            ) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not a COM WAVEFORMATEX output",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            taken
+        };
+        let af = match Arc::try_unwrap(taken_value) {
+            Ok(ComValueHolder(dynwinrt::com::Value::AudioFormat(af))) => af,
+            Err(shared) => match &shared.0 {
+                dynwinrt::com::Value::AudioFormat(af) => af.clone(),
+                _ => unreachable!("checked above"),
+            },
+            _ => unreachable!("checked above"),
+        };
+        Ok(DynComAudioFormat::from_core(af))
+    }
+
+    fn take_nullable_audio_format(&self) -> PyResult<Option<DynComAudioFormat>> {
+        let is_null_slot = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_nullable_audio_format()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if matches!(
+                state.value_ref(),
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null))
+            ) && state.storage.is_none()
+            {
+                state.lifecycle = Lifecycle::Released;
+                state.kind = ComValueKind::Null;
+                state.value = None;
+                true
+            } else {
+                false
+            }
+        };
+        if is_null_slot {
+            return Ok(None);
+        }
+        self.take_audio_format().map(Some)
+    }
+
+    /// Consume an owned VARIANT buffer (such as an `IEnumVARIANT::Next` result)
+    /// into independent apartment-tracked `DynComVariant` instances.
+    fn take_variant_list(&self, py: Python<'_>) -> PyResult<Vec<DynComVariant>> {
+        let parent_has_com = self.inner.owner.is_some();
+        let (taken_value, was_tracked) = {
+            let mut state = self
+                .inner
+                .lock_live_state("DynComValue.take_variant_list()")?;
+            if state.releasing {
+                return Err(PyRuntimeError::new_err(
+                    "DynComValue is currently being released",
+                ));
+            }
+            if self.inner.lease.load(Ordering::Acquire) != 0 {
+                return Err(PyRuntimeError::new_err(
+                    "Cannot consume DynComValue while a native COM invocation is in flight",
+                ));
+            }
+            if !matches!(
+                state.value_ref(),
+                Some(dynwinrt::com::Value::Buffer(buf)) if buf.has_variants()
+            ) {
+                return Err(PyTypeError::new_err(format!(
+                    "DynComValue of kind {:?} is not an owned VARIANT buffer",
+                    state.kind
+                )));
+            }
+            let taken = state.value.take().expect("checked above");
+            state.lifecycle = Lifecycle::Released;
+            state.kind = ComValueKind::Null;
+            let was_tracked = std::mem::replace(&mut state.tracked, false);
+            (taken, was_tracked)
+        };
+        let extracted = detach_native(py, NativeSend(taken_value), |taken| {
+            let res = match Arc::try_unwrap(taken.0) {
+                Ok(ComValueHolder(dynwinrt::com::Value::Buffer(buf))) => buf.into_variants(),
+                Ok(ComValueHolder(other)) => {
+                    drop(other);
+                    Err(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
+                    ))
+                }
+                Err(shared) => match &shared.0 {
+                    dynwinrt::com::Value::Buffer(buf) => buf.clone().into_variants(),
+                    _ => Err(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL),
+                    )),
+                },
+            };
+            res.map(|list| {
+                NativeSend(
+                    list.into_iter()
+                        .map(|v| {
+                            let has_com = parent_has_com && variant_has_com_interfaces_off_gil(&v);
+                            (v, has_com)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            })
+        })
+        .map_err(|err| {
+            if was_tracked {
+                decrement_tracked_handle(&self.inner.foreign_drops);
+            }
+            map_com_error(err)
+        })?
+        .0;
+
+        let mut out = Vec::with_capacity(extracted.len());
+        let mut iter = extracted.into_iter();
+        while let Some((var, has_com)) = iter.next() {
+            match DynComVariant::from_core(var, has_com) {
+                Ok(v) => out.push(v),
+                Err(err) => {
+                    let rest: Vec<_> = iter.collect();
+                    if !rest.is_empty() {
+                        detach_native(py, NativeSend(rest), drop);
+                    }
+                    for existing in out {
+                        let _ = existing.inner.release_detached(py);
+                    }
+                    if was_tracked {
+                        decrement_tracked_handle(&self.inner.foreign_drops);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if was_tracked {
+            decrement_tracked_handle(&self.inner.foreign_drops);
+        }
+        Ok(out)
     }
 
     /// Decode a NUL-terminated UTF-16LE string from a scratch buffer, PWSTR, or
