@@ -9,6 +9,14 @@ every timing loop, compares implicit MTA vs RoApartment + projected_lifetime_sco
 measures cold `import dynwinrt` subprocess startup, and outputs both a clean
 table and structured JSON.
 
+Environment variables:
+    DYNWINRT_CODEGEN        Explicit path to dynwinrt-codegen executable.
+    DYNWINRT_WINDOWS_WINMD  Explicit path to Windows.winmd (validated fail-fast).
+    DYNWINRT_TEST_PYTHON    Explicit Python interpreter to run benchmarks and
+                            cold-import subprocesses under (validated fail-fast;
+                            re-execs under the configured interpreter when it
+                            differs from the launching interpreter).
+
 Usage:
     python benchmarks/py/bench_generated.py [options]
 """
@@ -61,8 +69,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--codegen",
         type=str,
-        default=os.environ.get("DYNWINRT_CODEGEN"),
-        help="Path to dynwinrt-codegen executable",
+        default=None,
+        help="Path to dynwinrt-codegen executable (or DYNWINRT_CODEGEN)",
+    )
+    parser.add_argument(
+        "--winmd",
+        type=str,
+        default=None,
+        help="Path to Windows.winmd (or DYNWINRT_WINDOWS_WINMD)",
     )
     parser.add_argument(
         "--json",
@@ -91,18 +105,90 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def resolve_windows_winmd(explicit_path: str | None) -> Path | None:
+    if explicit_path is not None:
+        source = "--winmd"
+        raw = explicit_path
+    elif "DYNWINRT_WINDOWS_WINMD" in os.environ:
+        source = "DYNWINRT_WINDOWS_WINMD"
+        raw = os.environ["DYNWINRT_WINDOWS_WINMD"]
+    else:
+        return None
+
+    if not raw.strip():
+        raise FileNotFoundError(f"Configured {source} is empty.")
+    resolved = Path(raw).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"Configured {source} does not exist or is not a file: {resolved}"
+        )
+    return resolved
+
+
+def resolve_test_python() -> Path | None:
+    if "DYNWINRT_TEST_PYTHON" not in os.environ:
+        return None
+
+    raw = os.environ["DYNWINRT_TEST_PYTHON"]
+    if not raw.strip():
+        raise FileNotFoundError("Configured DYNWINRT_TEST_PYTHON is empty.")
+
+    has_sep = os.path.sep in raw or (os.path.altsep is not None and os.path.altsep in raw)
+    if has_sep:
+        candidate = Path(raw)
+        if not candidate.is_file():
+            raise FileNotFoundError(
+                f"Configured DYNWINRT_TEST_PYTHON does not exist or is not a file: {candidate}"
+            )
+        return Path(os.path.abspath(str(candidate)))
+
+    local_candidate = Path(raw)
+    if local_candidate.is_file():
+        return Path(os.path.abspath(str(local_candidate)))
+
+    resolved_on_path = shutil.which(raw)
+    if resolved_on_path is None:
+        raise FileNotFoundError(
+            f"Configured DYNWINRT_TEST_PYTHON does not exist or was not found on PATH: {raw}"
+        )
+    return Path(os.path.abspath(resolved_on_path))
+
+
+def resolve_cargo_target_root() -> Path:
+    configured = os.environ.get("CARGO_TARGET_DIR")
+    if configured and configured.strip():
+        p = Path(configured)
+        return p if p.is_absolute() else (REPO_ROOT / p).resolve()
+    return REPO_ROOT / "target"
+
+
 def resolve_codegen(explicit_path: str | None) -> tuple[list[str], str]:
-    if explicit_path:
-        resolved = Path(explicit_path).resolve()
+    if explicit_path is not None:
+        source = "--codegen"
+        raw: str | None = explicit_path
+    elif "DYNWINRT_CODEGEN" in os.environ:
+        source = "DYNWINRT_CODEGEN"
+        raw = os.environ["DYNWINRT_CODEGEN"]
+    else:
+        source = ""
+        raw = None
+
+    if raw is not None:
+        if not raw.strip():
+            raise FileNotFoundError(f"Configured {source} is empty.")
+        resolved = Path(raw).resolve()
         if not resolved.is_file():
-            raise FileNotFoundError(f"dynwinrt-codegen executable not found: {resolved}")
+            raise FileNotFoundError(
+                f"Configured {source} executable not found: {resolved}"
+            )
         return [str(resolved)], str(resolved)
 
+    target_root = resolve_cargo_target_root()
     for rel in (
-        Path("target") / "release" / "dynwinrt-codegen.exe",
-        Path("target") / "debug" / "dynwinrt-codegen.exe",
+        Path("release") / "dynwinrt-codegen.exe",
+        Path("debug") / "dynwinrt-codegen.exe",
     ):
-        candidate = REPO_ROOT / rel
+        candidate = target_root / rel
         if candidate.is_file():
             return [str(candidate)], str(candidate)
 
@@ -112,7 +198,9 @@ def resolve_codegen(explicit_path: str | None) -> tuple[list[str], str]:
     )
 
 
-def run_codegen(codegen_cmd: list[str], output_dir: Path) -> float:
+def run_codegen(
+    codegen_cmd: list[str], output_dir: Path, windows_winmd: Path | None
+) -> float:
     spec_path = output_dir.parent / "bench_spec.json"
     spec = {
         "version": 1,
@@ -126,16 +214,19 @@ def run_codegen(codegen_cmd: list[str], output_dir: Path) -> float:
     }
     spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
 
-    cmd = [
-        *codegen_cmd,
-        "generate",
-        "--spec",
-        str(spec_path),
-        "--lang",
-        "py",
-        "--output",
-        str(output_dir),
-    ]
+    cmd = [*codegen_cmd, "generate"]
+    if windows_winmd is not None:
+        cmd.extend(["--winmd", str(windows_winmd)])
+    cmd.extend(
+        [
+            "--spec",
+            str(spec_path),
+            "--lang",
+            "py",
+            "--output",
+            str(output_dir),
+        ]
+    )
     t0 = time.perf_counter_ns()
     proc = subprocess.run(
         cmd,
@@ -188,11 +279,13 @@ def bench_chunked(
     release_fn: Callable[[Any], None],
     batch_size: int = 500,
 ) -> dict[str, Any]:
-    warm_count = min(warmup, batch_size)
-    if warm_count > 0:
-        warm = [fn() for _ in range(warm_count)]
+    warm_remaining = warmup
+    while warm_remaining > 0:
+        count = min(warm_remaining, batch_size)
+        warm = [fn() for _ in range(count)]
         for item in warm:
             release_fn(item)
+        warm_remaining -= count
 
     total_ns = 0
     remaining = iterations
@@ -219,11 +312,13 @@ def bench_scoped_chunked(
     fn: Callable[[], Any],
     batch_size: int = 500,
 ) -> dict[str, Any]:
-    warm_count = min(warmup, batch_size)
-    if warm_count > 0:
+    warm_remaining = warmup
+    while warm_remaining > 0:
+        count = min(warm_remaining, batch_size)
         with scope_factory():
-            for _ in range(warm_count):
+            for _ in range(count):
                 fn()
+        warm_remaining -= count
 
     total_ns = 0
     remaining = iterations
@@ -240,9 +335,14 @@ def bench_scoped_chunked(
 
 
 def measure_cold_import(
-    name: str, runs: int, snippet: str, extra_pythonpath: Path | None = None
+    name: str,
+    runs: int,
+    snippet: str,
+    python_exe: str,
+    extra_pythonpath: Path | None = None,
 ) -> dict[str, Any]:
     env = os.environ.copy()
+    env.pop("_DYNWINRT_BENCH_PY_REEXEC", None)
     if extra_pythonpath is not None:
         existing = env.get("PYTHONPATH")
         env["PYTHONPATH"] = (
@@ -253,7 +353,7 @@ def measure_cold_import(
     extra_meta: dict[str, Any] = {}
     for _ in range(runs):
         proc = subprocess.run(
-            [sys.executable, "-c", snippet],
+            [python_exe, "-c", snippet],
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,
@@ -328,6 +428,22 @@ def print_table(report: dict[str, Any]) -> None:
 
 def main() -> None:
     args = parse_args()
+    windows_winmd = resolve_windows_winmd(args.winmd)
+    configured_python = resolve_test_python()
+    if configured_python is not None:
+        current_exe = os.path.normcase(os.path.abspath(sys.executable))
+        target_exe = os.path.normcase(os.path.abspath(str(configured_python)))
+        if current_exe != target_exe and os.environ.get("_DYNWINRT_BENCH_PY_REEXEC") != "1":
+            child_env = os.environ.copy()
+            child_env["_DYNWINRT_BENCH_PY_REEXEC"] = "1"
+            proc = subprocess.run(
+                [str(configured_python), str(Path(__file__).resolve()), *sys.argv[1:]],
+                env=child_env,
+                check=False,
+            )
+            sys.exit(proc.returncode)
+
+    python_exe = str(configured_python) if configured_python is not None else sys.executable
 
     try:
         import dynwinrt
@@ -344,7 +460,7 @@ def main() -> None:
     output_dir = temp_root / "bench_pkg"
 
     try:
-        codegen_ms = run_codegen(codegen_cmd, output_dir)
+        codegen_ms = run_codegen(codegen_cmd, output_dir, windows_winmd)
         src_dir = output_dir / "src"
         sys.path.insert(0, str(src_dir))
 
@@ -609,6 +725,7 @@ def main() -> None:
                         "dt = time.perf_counter_ns() - t0; "
                         "print(json.dumps({'elapsed_ns': dt, 'asyncio_loaded': 'asyncio' in sys.modules}))"
                     ),
+                    python_exe=python_exe,
                 )
             )
             startup.append(
@@ -623,6 +740,7 @@ def main() -> None:
                         "assert Uri is not None; "
                         "print(json.dumps({'elapsed_ns': dt}))"
                     ),
+                    python_exe=python_exe,
                     extra_pythonpath=src_dir,
                 )
             )
@@ -643,6 +761,8 @@ def main() -> None:
                 "warmup": args.warmup,
                 "startup_runs": args.startup_runs,
                 "codegen": codegen_label,
+                "windows_winmd": str(windows_winmd) if windows_winmd is not None else None,
+                "test_python": str(configured_python) if configured_python is not None else None,
             },
             "codegen_ms": round(codegen_ms, 2),
             "benchmarks": benchmarks,

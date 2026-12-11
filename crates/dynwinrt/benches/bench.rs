@@ -27,7 +27,10 @@ use dynwinrt::{MethodSignature, WinRTValue};
 // ======================================================================
 
 fn ensure_init() {
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok();
+    });
 }
 
 struct UriApi {

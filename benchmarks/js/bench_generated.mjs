@@ -16,7 +16,8 @@
  *   --warmup <N>               Warmup iterations per benchmark (default: 500)
  *   --startup-runs <N>         Cold-startup subprocess runs (default: 3, 0 to skip)
  *   --module-format <cjs|esm>  Generated JS module format (default: cjs)
- *   --codegen <path>           Path to dynwinrt-codegen executable
+ *   --codegen <path>           Path to dynwinrt-codegen executable (or DYNWINRT_CODEGEN)
+ *   --winmd <path>             Path to Windows.winmd (or DYNWINRT_WINDOWS_WINMD)
  *   --runtime <path>           Path to @microsoft/dynwinrt winrt.js entrypoint
  *   --json <path>              Write structured JSON report to <path>
  *   --json-only                Print only JSON to stdout (suppress table)
@@ -48,6 +49,7 @@ function parseCliArgs() {
       'startup-runs': { type: 'string', default: '3' },
       'module-format': { type: 'string', default: 'cjs' },
       codegen: { type: 'string' },
+      winmd: { type: 'string' },
       runtime: { type: 'string' },
       json: { type: 'string' },
       'json-only': { type: 'boolean', default: false },
@@ -67,7 +69,8 @@ function parseCliArgs() {
         '  --warmup <N>               Warmup iterations per benchmark (default: 500)',
         '  --startup-runs <N>         Cold-startup subprocess runs (default: 3, 0 to skip)',
         '  --module-format <cjs|esm>  Generated JS module format (default: cjs)',
-        '  --codegen <path>           Path to dynwinrt-codegen executable',
+        '  --codegen <path>           Path to dynwinrt-codegen executable (or DYNWINRT_CODEGEN)',
+        '  --winmd <path>             Path to Windows.winmd (or DYNWINRT_WINDOWS_WINMD)',
         '  --runtime <path>           Path to bindings/js/dist/winrt.js',
         '  --json <path>              Write JSON report to file',
         '  --json-only                Emit only JSON on stdout',
@@ -95,12 +98,19 @@ function parseCliArgs() {
     throw new Error(`--module-format must be "cjs" or "esm", got: ${moduleFormat}`)
   }
 
+  const hasEnvCodegen = Object.prototype.hasOwnProperty.call(process.env, 'DYNWINRT_CODEGEN')
+  const hasEnvWinmd = Object.prototype.hasOwnProperty.call(process.env, 'DYNWINRT_WINDOWS_WINMD')
+
   return {
     iterations,
     warmup,
     startupRuns,
     moduleFormat,
-    codegen: values.codegen ?? process.env.DYNWINRT_CODEGEN ?? null,
+    codegen: values.codegen !== undefined ? values.codegen : hasEnvCodegen ? process.env.DYNWINRT_CODEGEN : null,
+    codegenSource: values.codegen !== undefined ? '--codegen' : 'DYNWINRT_CODEGEN',
+    windowsWinmd:
+      values.winmd !== undefined ? values.winmd : hasEnvWinmd ? process.env.DYNWINRT_WINDOWS_WINMD : null,
+    windowsWinmdSource: values.winmd !== undefined ? '--winmd' : 'DYNWINRT_WINDOWS_WINMD',
     runtime: values.runtime ?? null,
     jsonPath: values.json ?? null,
     jsonOnly: values['json-only'],
@@ -108,21 +118,47 @@ function parseCliArgs() {
   }
 }
 
-function resolveCodegenInvocation(explicitPath) {
-  if (explicitPath) {
+function resolveWindowsWinmd(explicitPath, sourceLabel) {
+  if (explicitPath === null) {
+    return null
+  }
+  if (typeof explicitPath !== 'string' || explicitPath.trim() === '') {
+    throw new Error(`Configured ${sourceLabel} is empty.`)
+  }
+  const resolved = path.resolve(explicitPath)
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new Error(`Configured ${sourceLabel} does not exist or is not a file: ${resolved}`)
+  }
+  return resolved
+}
+
+function resolveCargoTargetRoot() {
+  const configured = process.env.CARGO_TARGET_DIR
+  if (configured && configured.trim() !== '') {
+    return path.isAbsolute(configured) ? configured : path.resolve(REPO_ROOT, configured)
+  }
+  return path.join(REPO_ROOT, 'target')
+}
+
+function resolveCodegenInvocation(explicitPath, sourceLabel) {
+  if (explicitPath !== null) {
+    if (typeof explicitPath !== 'string' || explicitPath.trim() === '') {
+      throw new Error(`Configured ${sourceLabel} is empty.`)
+    }
     const resolved = path.resolve(explicitPath)
-    if (!fs.existsSync(resolved)) {
-      throw new Error(`dynwinrt-codegen executable not found: ${resolved}`)
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      throw new Error(`Configured ${sourceLabel} executable not found: ${resolved}`)
     }
     return { command: resolved, prefixArgs: [], label: resolved }
   }
 
+  const targetRoot = resolveCargoTargetRoot()
   const candidates = [
-    path.join(REPO_ROOT, 'target', 'release', 'dynwinrt-codegen.exe'),
-    path.join(REPO_ROOT, 'target', 'debug', 'dynwinrt-codegen.exe'),
+    path.join(targetRoot, 'release', 'dynwinrt-codegen.exe'),
+    path.join(targetRoot, 'debug', 'dynwinrt-codegen.exe'),
   ]
   for (const candidate of candidates) {
-    if (fs.existsSync(candidate)) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
       return { command: candidate, prefixArgs: [], label: candidate }
     }
   }
@@ -168,7 +204,7 @@ function installLocalRuntimePackage(tempRoot, runtimePath) {
   return { cleanup: () => {} }
 }
 
-function runCodegen(codegen, generatedDir, moduleFormat) {
+function runCodegen(codegen, generatedDir, moduleFormat, windowsWinmd) {
   const specPath = path.join(path.dirname(generatedDir), 'bench_spec.json')
   const spec = {
     version: 1,
@@ -185,6 +221,7 @@ function runCodegen(codegen, generatedDir, moduleFormat) {
   const args = [
     ...codegen.prefixArgs,
     'generate',
+    ...(windowsWinmd ? ['--winmd', windowsWinmd] : []),
     '--spec',
     specPath,
     '--lang',
@@ -231,13 +268,15 @@ function benchTight(name, category, iterations, warmup, fn) {
 }
 
 function benchChunked(name, category, iterations, warmup, fn, cleanupBatch, batchSize = 500) {
-  const warmupCount = Math.min(warmup, batchSize)
-  if (warmupCount > 0) {
-    const warm = new Array(warmupCount)
-    for (let i = 0; i < warmupCount; i++) {
+  let warmRemaining = warmup
+  while (warmRemaining > 0) {
+    const count = Math.min(warmRemaining, batchSize)
+    const warm = new Array(count)
+    for (let i = 0; i < count; i++) {
       warm[i] = fn()
     }
     cleanupBatch(warm)
+    warmRemaining -= count
   }
 
   let totalNs = 0n
@@ -266,16 +305,18 @@ function benchScopedChunked(
   fn,
   batchSize = 500,
 ) {
-  const warmupCount = Math.min(warmup, batchSize)
-  if (warmupCount > 0) {
+  let warmRemaining = warmup
+  while (warmRemaining > 0) {
+    const count = Math.min(warmRemaining, batchSize)
     const scope = createScope()
     try {
-      for (let i = 0; i < warmupCount; i++) {
+      for (let i = 0; i < count; i++) {
         fn()
       }
     } finally {
       scope.dispose()
     }
+    warmRemaining -= count
   }
 
   let totalNs = 0n
@@ -401,7 +442,8 @@ function printTable(report) {
 
 async function main() {
   const opts = parseCliArgs()
-  const codegen = resolveCodegenInvocation(opts.codegen)
+  const windowsWinmd = resolveWindowsWinmd(opts.windowsWinmd, opts.windowsWinmdSource)
+  const codegen = resolveCodegenInvocation(opts.codegen, opts.codegenSource)
   const runtimePath = resolveRuntimePath(opts.runtime)
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dynwinrt-bench-js-'))
@@ -410,7 +452,7 @@ async function main() {
 
   try {
     runtimeLink = installLocalRuntimePackage(tempRoot, runtimePath)
-    const codegenMs = runCodegen(codegen, generatedDir, opts.moduleFormat)
+    const codegenMs = runCodegen(codegen, generatedDir, opts.moduleFormat, windowsWinmd)
 
     const requireFromTemp = createRequire(path.join(generatedDir, 'package.json'))
     const runtime = requireFromTemp(runtimePath)
@@ -696,6 +738,7 @@ async function main() {
           startup_runs: opts.startupRuns,
           module_format: opts.moduleFormat,
           codegen: codegen.label,
+          windows_winmd: windowsWinmd,
           runtime: runtimePath,
         },
         codegen_ms: Number(codegenMs.toFixed(2)),

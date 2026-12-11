@@ -9,8 +9,9 @@ Reproducible wall-clock, file-count, and output-size benchmark for dynwinrt-code
 .DESCRIPTION
 Times fresh `dynwinrt-codegen` CLI invocations into clean temporary directories
 (auto-cleaned on exit) across WinRT (`Uri`, `Windows.Foundation`, `Windows.UI.Xaml`
-in JS and Python) and Classic COM (`IStream` + `com-census`, when Windows.Win32.winmd
-is available via DYNWINRT_WIN32_WINMD or the local NuGet cache).
+in JS and Python; honors `DYNWINRT_WINDOWS_WINMD` / `-WindowsWinmd`) and Classic COM
+(`IStream` + `com-census`, when `Windows.Win32.winmd` is available via
+`DYNWINRT_WIN32_WINMD` / `-Win32Winmd` or `NUGET_PACKAGES` / `$HOME/.nuget/packages`).
 
 .EXAMPLE
 .\benchmarks\codegen\bench_codegen.ps1
@@ -21,6 +22,7 @@ is available via DYNWINRT_WIN32_WINMD or the local NuGet cache).
 
 param(
     [string]$Codegen = $env:DYNWINRT_CODEGEN,
+    [string]$WindowsWinmd = $env:DYNWINRT_WINDOWS_WINMD,
     [string]$Win32Winmd = $env:DYNWINRT_WIN32_WINMD,
     [ValidateRange(1, 100)]
     [int]$Runs = 3,
@@ -37,26 +39,76 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 
-function Resolve-CodegenExe {
-    param([string]$ExplicitPath, [switch]$AllowBuild)
+function Resolve-CargoTargetRoot {
+    if ($env:CARGO_TARGET_DIR -and $env:CARGO_TARGET_DIR.Trim()) {
+        if ([System.IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) {
+            return $env:CARGO_TARGET_DIR
+        }
+        return [System.IO.Path]::GetFullPath((Join-Path $repoRoot $env:CARGO_TARGET_DIR))
+    }
+    return (Join-Path $repoRoot "target")
+}
 
-    if ($ExplicitPath) {
+function Resolve-WindowsWinmd {
+    param(
+        [string]$ExplicitPath,
+        [bool]$WasConfigured
+    )
+
+    if (-not $WasConfigured -and -not $ExplicitPath) {
+        return $null
+    }
+    if (-not $ExplicitPath -or -not $ExplicitPath.Trim()) {
+        throw "Configured Windows metadata path (DYNWINRT_WINDOWS_WINMD / -WindowsWinmd) is empty."
+    }
+    if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
+        throw "Configured Windows metadata file not found (DYNWINRT_WINDOWS_WINMD / -WindowsWinmd): $ExplicitPath"
+    }
+    return (Resolve-Path -LiteralPath $ExplicitPath).Path
+}
+
+function Resolve-CodegenExe {
+    param(
+        [string]$ExplicitPath,
+        [bool]$WasConfigured,
+        [switch]$AllowBuild
+    )
+
+    if ($WasConfigured -or $ExplicitPath) {
+        if (-not $ExplicitPath -or -not $ExplicitPath.Trim()) {
+            throw "Configured dynwinrt-codegen path (DYNWINRT_CODEGEN / -Codegen) is empty."
+        }
         if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
             throw "dynwinrt-codegen executable not found: $ExplicitPath"
         }
         return (Resolve-Path -LiteralPath $ExplicitPath).Path
     }
 
+    $targetRoot = Resolve-CargoTargetRoot
+
     if ($AllowBuild) {
-        & cargo build -p dynwinrt-codegen --release
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to build dynwinrt-codegen --release (exit $LASTEXITCODE)"
+        $manifestPath = Join-Path $repoRoot "Cargo.toml"
+        Push-Location $repoRoot
+        try {
+            & cargo build --manifest-path $manifestPath -p dynwinrt-codegen --release | ForEach-Object {
+                [Console]::Error.WriteLine($_)
+            }
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to build dynwinrt-codegen --release (exit $LASTEXITCODE)"
+            }
+        } finally {
+            Pop-Location
         }
+        $builtExe = Join-Path $targetRoot "release\dynwinrt-codegen.exe"
+        if (-not (Test-Path -LiteralPath $builtExe -PathType Leaf)) {
+            throw "Built dynwinrt-codegen executable not found at expected target path: $builtExe"
+        }
+        return (Resolve-Path -LiteralPath $builtExe).Path
     }
 
     $candidates = @(
-        (Join-Path $repoRoot "target\release\dynwinrt-codegen.exe"),
-        (Join-Path $repoRoot "target\debug\dynwinrt-codegen.exe")
+        (Join-Path $targetRoot "release\dynwinrt-codegen.exe"),
+        (Join-Path $targetRoot "debug\dynwinrt-codegen.exe")
     )
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate -PathType Leaf) {
@@ -64,21 +116,34 @@ function Resolve-CodegenExe {
         }
     }
 
-    throw "dynwinrt-codegen.exe not found in target\release or target\debug. Build it with 'cargo build -p dynwinrt-codegen --release' or pass -Build / -Codegen <path>."
+    throw "dynwinrt-codegen.exe not found under $targetRoot (release or debug). Build it with 'cargo build -p dynwinrt-codegen --release' or pass -Build / -Codegen <path>."
 }
 
 function Find-Win32Winmd {
-    param([string]$ExplicitPath)
+    param(
+        [string]$ExplicitPath,
+        [bool]$WasConfigured
+    )
 
-    if ($ExplicitPath) {
+    if ($WasConfigured -or $ExplicitPath) {
+        if (-not $ExplicitPath -or -not $ExplicitPath.Trim()) {
+            throw "Configured Win32 metadata path (DYNWINRT_WIN32_WINMD / -Win32Winmd) is empty."
+        }
         if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
             throw "Specified Win32 metadata file not found: $ExplicitPath"
         }
         return (Resolve-Path -LiteralPath $ExplicitPath).Path
     }
 
-    $nugetPackages = Join-Path $env:USERPROFILE ".nuget\packages"
-    if (Test-Path -LiteralPath $nugetPackages -PathType Container) {
+    $nugetPackages = if ($env:NUGET_PACKAGES -and $env:NUGET_PACKAGES.Trim()) {
+        $env:NUGET_PACKAGES
+    } elseif ($HOME) {
+        Join-Path $HOME ".nuget\packages"
+    } else {
+        Join-Path $env:USERPROFILE ".nuget\packages"
+    }
+
+    if ($nugetPackages -and (Test-Path -LiteralPath $nugetPackages -PathType Container)) {
         $pkgDirs = Get-ChildItem -LiteralPath $nugetPackages -Directory -Filter "microsoft.windows.sdk.win32metadata*" -ErrorAction SilentlyContinue
         $candidates = foreach ($dir in $pkgDirs) {
             Get-ChildItem -LiteralPath $dir.FullName -Filter "Windows.Win32.winmd" -File -Recurse -ErrorAction SilentlyContinue
@@ -87,11 +152,6 @@ function Find-Win32Winmd {
         if ($latest) {
             return $latest.FullName
         }
-    }
-
-    $legacyPath = "C:\s\win32metadata\Windows.Win32.winmd"
-    if (Test-Path -LiteralPath $legacyPath -PathType Leaf) {
-        return $legacyPath
     }
 
     return $null
@@ -171,8 +231,13 @@ function Get-Median {
     return [math]::Round(($sorted[$mid - 1] + $sorted[$mid]) / 2.0, 2)
 }
 
-$codegenExe = Resolve-CodegenExe -ExplicitPath $Codegen -AllowBuild:$Build
-$resolvedWin32Winmd = Find-Win32Winmd -ExplicitPath $Win32Winmd
+$windowsWinmdConfigured = $PSBoundParameters.ContainsKey("WindowsWinmd") -or (Test-Path Env:DYNWINRT_WINDOWS_WINMD)
+$win32WinmdConfigured = $PSBoundParameters.ContainsKey("Win32Winmd") -or (Test-Path Env:DYNWINRT_WIN32_WINMD)
+$codegenConfigured = $PSBoundParameters.ContainsKey("Codegen") -or (Test-Path Env:DYNWINRT_CODEGEN)
+
+$resolvedWindowsWinmd = Resolve-WindowsWinmd -ExplicitPath $WindowsWinmd -WasConfigured $windowsWinmdConfigured
+$resolvedWin32Winmd = Find-Win32Winmd -ExplicitPath $Win32Winmd -WasConfigured $win32WinmdConfigured
+$codegenExe = Resolve-CodegenExe -ExplicitPath $Codegen -WasConfigured $codegenConfigured -AllowBuild:$Build
 
 $validTargetGroups = @("all", "uri", "foundation", "xaml", "com", "com_census")
 $normalizedTargets = @(
@@ -246,6 +311,9 @@ try {
         if ($def.RequiresWin32) {
             $baseArgs.Add("--winmd")
             $baseArgs.Add($resolvedWin32Winmd)
+        } elseif ($resolvedWindowsWinmd) {
+            $baseArgs.Add("--winmd")
+            $baseArgs.Add($resolvedWindowsWinmd)
         }
 
         # Warmup runs (unmeasured)
@@ -347,13 +415,17 @@ try {
             logical_cores = [System.Environment]::ProcessorCount
         }
         config         = [ordered]@{
-            codegen_exe = $codegenExe
-            win32_winmd = $resolvedWin32Winmd
-            runs        = $Runs
-            warmup      = $Warmup
-            targets     = $selectedGroups
+            codegen_exe   = $codegenExe
+            windows_winmd = $resolvedWindowsWinmd
+            win32_winmd   = $resolvedWin32Winmd
+            runs          = $Runs
+            warmup        = $Warmup
+            targets       = $selectedGroups
         }
         targets        = $results.ToArray()
+    }
+    if ($KeepGenerated) {
+        $report["kept_dir"] = $tempRoot
     }
 
     $jsonText = $report | ConvertTo-Json -Depth 6
@@ -372,6 +444,9 @@ try {
         Write-Host ""
         Write-Host "dynwinrt-codegen CLI Benchmark ($Runs timed runs, $Warmup warmup)" -ForegroundColor Cyan
         Write-Host "  Binary: $codegenExe"
+        if ($resolvedWindowsWinmd) {
+            Write-Host "  WinRT:  $resolvedWindowsWinmd"
+        }
         if ($resolvedWin32Winmd) {
             Write-Host "  Win32:  $resolvedWin32Winmd"
         } else {
@@ -408,6 +483,6 @@ try {
             Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
     } else {
-        Write-Host "Kept generated directory: $tempRoot" -ForegroundColor DarkYellow
+        [Console]::Error.WriteLine("Kept generated directory: $tempRoot")
     }
 }
