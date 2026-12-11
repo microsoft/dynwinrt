@@ -1468,6 +1468,73 @@ test('Win32 direct scalar fast paths bypass call-result allocation while enforci
     key.close()
   }
 
+  // v3 call-contract result-delivery admission fails closed BEFORE native dispatch
+  // (preventing consuming calls from committing side effects when return delivery is not guaranteed).
+  const v3Key = openKey()
+  try {
+    const deliveredPolicy = { kind: 'defined', ownership: { kind: 'value' }, delivery: 'deliver' }
+    const discardedPolicy = { kind: 'defined', ownership: { kind: 'value' }, delivery: 'discard' }
+    const undefinedPolicy = { kind: 'undefined' }
+    const makeCloseWithContract = (contract: Record<string, unknown>) =>
+      DynWin32Function.bind({
+        dll: 'advapi32.dll',
+        entryPoint: 'RegCloseKey',
+        parameters: [
+          {
+            type: 'handle',
+            direction: 'in',
+            consumesResource: true,
+            resourceCleanup: 'regCloseKey',
+          },
+        ],
+        returnType: 'i32',
+        successRule: 'zero',
+        callContractDescriptor: JSON.stringify(contract),
+      })
+
+    for (const nonGuaranteed of [
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: undefinedPolicy, onFailure: deliveredPolicy }],
+      },
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: deliveredPolicy, onFailure: undefinedPolicy }],
+      },
+      {
+        version: 3,
+        results: [{ target: { kind: 'return' }, onSuccess: discardedPolicy, onFailure: deliveredPolicy }],
+      },
+      {
+        version: 3,
+        results: [
+          {
+            target: { kind: 'return' },
+            onSuccess: deliveredPolicy,
+            onFailure: deliveredPolicy,
+            overrides: [{ when: { succeeded: false }, policy: undefinedPolicy }],
+          },
+        ],
+      },
+    ]) {
+      const blocked = makeCloseWithContract(nonGuaranteed)
+      t.throws(() => blocked.invokeI32([DynWin32.resource(v3Key, 'regCloseKey')]), {
+        message: /guarantees direct scalar return delivery/,
+      })
+      // Native RegCloseKey must NOT have executed and the handle must remain open.
+      t.false(v3Key.closed)
+    }
+
+    const guaranteed = makeCloseWithContract({
+      version: 3,
+      results: [{ target: { kind: 'return' }, onSuccess: deliveredPolicy, onFailure: deliveredPolicy }],
+    })
+    t.is(guaranteed.invokeI32([DynWin32.resource(v3Key, 'regCloseKey')]), 0)
+    t.true(v3Key.closed)
+  } finally {
+    v3Key.close()
+  }
+
   // Fail-closed pre-dispatch validation for return-type mismatch, non-zero outputs, and captureLastError.
   t.throws(() => getPid.invokeI32([]), { message: /i32 return type/ })
   t.throws(() => getPid.invokeBool32([]), { message: /bool32 return type/ })

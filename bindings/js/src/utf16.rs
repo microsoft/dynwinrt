@@ -91,6 +91,17 @@ pub(crate) unsafe fn raw_js_to_hstring(
   env: sys::napi_env,
   raw: sys::napi_value,
 ) -> napi::Result<HSTRING> {
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(env, raw, &mut value_type) },
+    "Failed to inspect JavaScript value type for UTF-16 string"
+  )?;
+  if value_type != sys::ValueType::napi_string {
+    return Err(crate::winrt_error::throw_type_error(
+      Env::from_raw(env),
+      "Expected a JavaScript string",
+    ));
+  }
   let mut stack = [MaybeUninit::<u16>::uninit(); STACK_UTF16_BUF_LEN];
   let mut written = 0usize;
   napi::check_status!(

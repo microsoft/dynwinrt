@@ -304,6 +304,7 @@ pub struct DynWin32Function {
   return_type: Option<dynwinrt::win32::Type>,
   has_return_aggregate: bool,
   capture_last_error: bool,
+  return_delivery_guaranteed: bool,
 }
 boundary::carrier!(DynWin32Function, 4, "DynWin32Function");
 
@@ -315,6 +316,7 @@ impl DynWin32Function {
       return_type: None,
       has_return_aggregate: false,
       capture_last_error: false,
+      return_delivery_guaranteed: false,
     }
   }
 
@@ -435,6 +437,13 @@ impl DynWin32Function {
         self.plan.entry_point(),
       )));
     }
+    if !self.return_delivery_guaranteed {
+      return Err(napi::Error::from_reason(format!(
+        "DynWin32Function {}!{}: {method} requires a call contract that guarantees direct scalar return delivery; use invoke() instead",
+        self.plan.dll(),
+        self.plan.entry_point(),
+      )));
+    }
     Ok(())
   }
 
@@ -460,7 +469,7 @@ impl DynWin32Function {
     if !args.iter().any(|value| value.pointer_owner.is_some()) {
       return match args.as_slice() {
         [] => self.dispatch_plan(env, &[]),
-        [a0] => self.dispatch_plan(env, std::slice::from_ref(&a0.value)),
+        [a0] => self.dispatch_plan(env, &[a0.value.clone()]),
         [a0, a1] => self.dispatch_plan(env, &[a0.value.clone(), a1.value.clone()]),
         [a0, a1, a2] => {
           self.dispatch_plan(env, &[a0.value.clone(), a1.value.clone(), a2.value.clone()])
@@ -2064,6 +2073,7 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
     .transpose()?
     .filter(|_| return_aggregate.is_none());
   let has_return_aggregate = return_aggregate.is_some();
+  let return_cleanup = parse_cleanup(spec.return_cleanup.as_deref().unwrap_or("none"))?;
   let capture_last_error = spec.capture_last_error.unwrap_or(false);
   let plan = unsafe {
     dynwinrt::win32::CallPlan::new_with_described_pointees(
@@ -2072,7 +2082,7 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
         entry_point: spec.entry_point,
         parameters,
         return_type,
-        return_cleanup: parse_cleanup(spec.return_cleanup.as_deref().unwrap_or("none"))?,
+        return_cleanup,
         success_rule: parse_success_rule(spec.success_rule.as_deref().unwrap_or("always"))?,
         capture_last_error,
         calling_convention: parse_calling_convention(
@@ -2086,12 +2096,64 @@ fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
     )
   }
   .map_err(|error| napi::Error::from_reason(error.message()))?;
+  let return_delivery_guaranteed = direct_scalar_return_delivery_guaranteed(
+    return_type,
+    has_return_aggregate,
+    return_cleanup,
+    spec.call_contract_descriptor.as_deref(),
+  )?;
   Ok(DynWin32Function {
     plan,
     return_type,
     has_return_aggregate,
     capture_last_error,
+    return_delivery_guaranteed,
   })
+}
+
+fn direct_scalar_return_delivery_guaranteed(
+  return_type: Option<dynwinrt::win32::Type>,
+  has_return_aggregate: bool,
+  return_cleanup: dynwinrt::win32::Cleanup,
+  call_contract_descriptor: Option<&str>,
+) -> napi::Result<bool> {
+  if has_return_aggregate || return_cleanup != dynwinrt::win32::Cleanup::None {
+    return Ok(false);
+  }
+  let Some(typ) = return_type else {
+    return Ok(true);
+  };
+  if !matches!(
+    typ,
+    dynwinrt::win32::Type::U32 | dynwinrt::win32::Type::I32 | dynwinrt::win32::Type::Bool32
+  ) {
+    return Ok(false);
+  }
+  let Some(descriptor) = call_contract_descriptor else {
+    return Ok(true);
+  };
+  let contract = dynwinrt::win32::CallContract::decode(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  if contract.version == 1 {
+    // Legacy v1 contracts only carry parameter output rules; scalar returns
+    // upgrade to Delivered(Value) on both success and failure.
+    return Ok(true);
+  }
+  Ok(
+    contract
+      .result(dynwinrt::win32::ResultTarget::Return {})
+      .is_some_and(|result| {
+        result.policies().all(|policy| {
+          matches!(
+            policy,
+            dynwinrt::win32::ResultPolicy::Defined {
+              ownership: dynwinrt::win32::ResultOwnership::Value {},
+              delivery: dynwinrt::win32::Delivery::Deliver,
+            }
+          )
+        })
+      }),
+  )
 }
 
 fn parse_type(value: &str) -> napi::Result<dynwinrt::win32::Type> {

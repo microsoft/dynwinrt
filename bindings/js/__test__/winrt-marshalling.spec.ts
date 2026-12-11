@@ -1063,12 +1063,21 @@ test('direct UTF-16 HSTRING bridge preserves empty, surrogate pairs, embedded NU
   const combined = own(t, createWithRelative.invoke2Hstring(uriFactory, 'https://example.com/a/', 'sub/page'))
   t.is(uriHost.getString(combined), 'example.com')
 
-  // Non-string inputs must be rejected cleanly.
+  // Non-string inputs must be rejected cleanly with TypeError.
   for (const invalid of [123, null, undefined, {}, true]) {
-    t.throws(() => DynWinRtValue.hstring(invalid as unknown as string))
-    t.throws(() => strStruct.setHstring(0, invalid as unknown as string))
-    t.throws(() => createString.invokeHstring(pvStatics, invalid as unknown as string))
-    t.throws(() => escapeComponent.invokeHstringToString(uriStatics, invalid as unknown as string))
+    t.throws(() => DynWinRtValue.hstring(invalid as unknown as string), { instanceOf: TypeError })
+    t.throws(() => strStruct.setHstring(0, invalid as unknown as string), { instanceOf: TypeError })
+    t.throws(() => loadXml.setHstring(xmlIo, invalid as unknown as string), { instanceOf: TypeError })
+    t.throws(() => createString.invokeHstring(pvStatics, invalid as unknown as string), { instanceOf: TypeError })
+    t.throws(() => escapeComponent.invokeHstringToString(uriStatics, invalid as unknown as string), {
+      instanceOf: TypeError,
+    })
+    t.throws(() => createWithRelative.invoke2Hstring(uriFactory, invalid as unknown as string, 'sub'), {
+      instanceOf: TypeError,
+    })
+    t.throws(() => createWithRelative.invoke2Hstring(uriFactory, 'https://example.com/', invalid as unknown as string), {
+      instanceOf: TypeError,
+    })
   }
 })
 
@@ -1287,13 +1296,179 @@ test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and 
   const sfStatics = own(t, own(t, DynWinRtValue.activationFactory('Windows.Storage.StorageFile')).cast(sfStaticsIid))
   const asyncOp = own(t, getFileAsync.invokeHstring(sfStatics, process.execPath))
   const iAsyncInfoIid = WinGuid.parse('00000036-0000-0000-c000-000000000046')
+  const asyncInfoRegistered = DynWinRtType.registerInterface('IAsyncInfoFastPathBoundTest', iAsyncInfoIid)
+    .addMethod('get_Id', new DynWinRtMethodSig().addOut(DynWinRtType.u32()))
+    .addMethod('get_Status', new DynWinRtMethodSig().addOut(DynWinRtType.i32()))
   const asyncInfoView = own(t, asyncOp.cast(iAsyncInfoIid))
   const asyncGetId = new DynWinRtMethodSig().addOut(DynWinRtType.u32()).bindSlot(6)
   const asyncGetStatus = new DynWinRtMethodSig().addOut(DynWinRtType.i32()).bindSlot(7)
+  // Registered interface handle binds Async receiver to exact interface_iid().
+  t.is(asyncInfoRegistered.method(6).getU32(asyncOp), asyncOp.asyncId())
+  t.is(asyncInfoRegistered.method(7).getI32(asyncOp), asyncOp.asyncStatus())
+  // Unbound bindSlot handle rejects raw Async receiver (must cast or use get*OnIid).
+  t.throws(() => asyncGetId.getU32(asyncOp), { message: /unbound MethodHandle/ })
+  // Registered handle for an unsupported interface rejects raw Async with E_NOINTERFACE.
+  const asyncWrongIface = t.throws(() => uriAbsCanon.getString(asyncOp)) as Error & { hresult?: number }
+  t.is(asyncWrongIface.hresult, -2147467262)
   t.is(asyncGetId.getU32(asyncInfoView), asyncOp.asyncId())
   t.is(asyncGetId.getU32OnIid(asyncOp, iAsyncInfoIid), asyncOp.asyncId())
   t.is(asyncGetStatus.getI32OnIid(asyncOp, iAsyncInfoIid), asyncOp.asyncStatus())
   own(t, await asyncOp.toPromise())
+
+  // Reentrant arg.release() inside synchronous JS callbacks must not invalidate native args,
+  // and multi-output WinRT signatures must invoke exactly once via invoke/invokeHstring/invokeI32.
+  const reentryIid = WinGuid.parse('e4f8c2a1-9b3d-4e70-a512-6c8f3d1e9a04')
+  let pendingReleaseArg: DynWinRtValue | null = null
+  let twoOutHstringCalls = 0
+  let twoOutI32Calls = 0
+  let invalidArgCalls = 0
+  const reentryImpl = DynWinRtImplementation.create(
+    [
+      DynWinRtInterfacePlan.create('IReentryAndMultiOutTest', DynWinRtType.interface(reentryIid), [
+        {
+          name: 'EchoStringReentry',
+          vtableIndex: 6,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()),
+        },
+        {
+          name: 'CheckObjReentry',
+          vtableIndex: 7,
+          signature: new DynWinRtMethodSig()
+            .addIn(DynWinRtType.interface(uriIid))
+            .addOut(DynWinRtType.boolType()),
+        },
+        {
+          name: 'SetObjReentry',
+          vtableIndex: 8,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)),
+        },
+        {
+          name: 'TwoOutFromHstring',
+          vtableIndex: 9,
+          signature: new DynWinRtMethodSig()
+            .addIn(DynWinRtType.hstring())
+            .addOut(DynWinRtType.i32())
+            .addOut(DynWinRtType.boolType()),
+        },
+        {
+          name: 'TwoOutFromI32',
+          vtableIndex: 10,
+          signature: new DynWinRtMethodSig()
+            .addIn(DynWinRtType.i32())
+            .addOut(DynWinRtType.hstring())
+            .addOut(DynWinRtType.boolType()),
+        },
+        {
+          name: 'ThrowInvalidArgOnce',
+          vtableIndex: 11,
+          signature: new DynWinRtMethodSig().addIn(DynWinRtType.i32()).addOut(DynWinRtType.i32()),
+        },
+      ]),
+    ],
+    (_ifaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => {
+      if (vtableIndex === 6) {
+        pendingReleaseArg?.release()
+        return [DynWinRtValue.hstring(`seen:${args[0].toString()}`)]
+      }
+      if (vtableIndex === 7) {
+        pendingReleaseArg?.release()
+        return [DynWinRtValue.boolValue(sameWinrtObject(args[0], uriA))]
+      }
+      if (vtableIndex === 8) {
+        pendingReleaseArg?.release()
+        t.true(sameWinrtObject(args[0], uriA))
+        return []
+      }
+      if (vtableIndex === 9) {
+        twoOutHstringCalls += 1
+        return [DynWinRtValue.i32(args[0].toString().length), DynWinRtValue.boolValue(true)]
+      }
+      if (vtableIndex === 10) {
+        twoOutI32Calls += 1
+        return [DynWinRtValue.hstring(`n=${args[0].toNumber()}`), DynWinRtValue.boolValue(true)]
+      }
+      if (vtableIndex === 11) {
+        invalidArgCalls += 1
+        const err = new Error('invoke_single requires a method with at most one output parameter') as Error & {
+          hresult?: number
+        }
+        err.hresult = -2147024809
+        throw err
+      }
+      return []
+    },
+    'DynWinRT.Tests.ReentryAndMultiOut',
+  )
+  t.teardown(() => reentryImpl.dispose())
+  const reentryRoot = own(t, reentryImpl.toValue())
+  const reentryView = own(t, reentryRoot.cast(reentryIid))
+  const reentryIface = DynWinRtType.registerInterface('IReentryAndMultiOutTest', reentryIid)
+    .addMethod(
+      'EchoStringReentry',
+      new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()),
+    )
+    .addMethod(
+      'CheckObjReentry',
+      new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)).addOut(DynWinRtType.boolType()),
+    )
+    .addMethod('SetObjReentry', new DynWinRtMethodSig().addIn(DynWinRtType.interface(uriIid)))
+    .addMethod(
+      'TwoOutFromHstring',
+      new DynWinRtMethodSig()
+        .addIn(DynWinRtType.hstring())
+        .addOut(DynWinRtType.i32())
+        .addOut(DynWinRtType.boolType()),
+    )
+    .addMethod(
+      'TwoOutFromI32',
+      new DynWinRtMethodSig()
+        .addIn(DynWinRtType.i32())
+        .addOut(DynWinRtType.hstring())
+        .addOut(DynWinRtType.boolType()),
+    )
+    .addMethod(
+      'ThrowInvalidArgOnce',
+      new DynWinRtMethodSig().addIn(DynWinRtType.i32()).addOut(DynWinRtType.i32()),
+    )
+
+  // Reentrant release of single HSTRING arg passed to invoke().
+  const strArg = DynWinRtValue.hstring('reentrant-payload-🚀')
+  pendingReleaseArg = strArg
+  t.is(own(t, reentryIface.method(6).invoke(reentryView, [strArg])).toString(), 'seen:reentrant-payload-🚀')
+  pendingReleaseArg = null
+
+  // Reentrant release of single Object arg across invoke(), invokeObj(), invokeObjToBool(), and setObj().
+  for (const call of [
+    (arg: DynWinRtValue) => t.true(own(t, reentryIface.method(7).invoke(reentryView, [arg])).toBool()),
+    (arg: DynWinRtValue) => t.true(own(t, reentryIface.method(7).invokeObj(reentryView, arg)).toBool()),
+    (arg: DynWinRtValue) => t.true(reentryIface.method(7).invokeObjToBool(reentryView, arg)),
+    (arg: DynWinRtValue) => reentryIface.method(8).setObj(reentryView, arg),
+  ]) {
+    const objArg = uriA.cast(uriIid)
+    pendingReleaseArg = objArg
+    call(objArg)
+    pendingReleaseArg = null
+  }
+
+  // Two-output signatures work across invoke(), invokeHstring(), and invokeI32() with single native call.
+  t.is(
+    own(t, reentryIface.method(9).invoke(reentryView, [own(t, DynWinRtValue.hstring('hello'))])).toNumber(),
+    5,
+  )
+  t.is(twoOutHstringCalls, 1)
+  t.is(own(t, reentryIface.method(9).invokeHstring(reentryView, 'world!')).toNumber(), 6)
+  t.is(twoOutHstringCalls, 2)
+  t.is(
+    own(t, reentryIface.method(10).invoke(reentryView, [own(t, DynWinRtValue.i32(42))])).toString(),
+    'n=42',
+  )
+  t.is(twoOutI32Calls, 1)
+  t.is(own(t, reentryIface.method(10).invokeI32(reentryView, 99)).toString(), 'n=99')
+  t.is(twoOutI32Calls, 2)
+
+  // A 1-output method returning E_INVALIDARG must NOT be retried.
+  t.throws(() => reentryIface.method(11).invoke(reentryView, [own(t, DynWinRtValue.i32(7))]))
+  t.is(invalidArgCalls, 1)
 
   // MemoryBuffer.CreateReference preserves attach_memory_buffer_parent across getObjOnIid and invoke.
   const mbFactoryIid = WinGuid.parse('fbc4dd2b-245b-11e4-af98-689423260cf8')
