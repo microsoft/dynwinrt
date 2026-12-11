@@ -6,18 +6,71 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
-import tempfile
+import struct
 from uuid import UUID
 
-from _helpers import make_capsule, setup_generated_imports
+from _helpers import make_capsule, setup_generated_imports, temp_directory
 
 CF_HDROP = 15
 DATADIR_GET = 1
 DATA_S_SAMEFORMATETC = 0x00040130
+_DROPFILES_FMT = "<IiiII"
 
 
-def _create_file_data_object(file_path: Path, iid_str: str) -> object:
+def _parse_hdrop_files(hdrop_bytes: bytes) -> list[str]:
+    """Decode the double-NUL-terminated file list from a CF_HDROP DROPFILES buffer."""
+    header_size = struct.calcsize(_DROPFILES_FMT)
+    assert len(hdrop_bytes) >= header_size, (
+        f"CF_HDROP buffer too small for DROPFILES header: {len(hdrop_bytes)}"
+    )
+    p_files, _pt_x, _pt_y, _f_nc, f_wide = struct.unpack_from(_DROPFILES_FMT, hdrop_bytes, 0)
+    assert header_size <= p_files <= len(hdrop_bytes), (
+        f"Invalid DROPFILES.pFiles offset {p_files} for {len(hdrop_bytes)}-byte buffer"
+    )
+    payload = hdrop_bytes[p_files:]
+    files: list[str] = []
+    if f_wide != 0:
+        offset = 0
+        limit = len(payload) - (len(payload) % 2)
+        while offset < limit:
+            end = offset
+            while end < limit and payload[end : end + 2] != b"\x00\x00":
+                end += 2
+            if end == offset:
+                break
+            files.append(payload[offset:end].decode("utf-16-le"))
+            offset = end + 2
+    else:
+        offset = 0
+        while offset < len(payload):
+            end = payload.find(b"\x00", offset)
+            if end == -1:
+                end = len(payload)
+            if end == offset:
+                break
+            files.append(payload[offset:end].decode("mbcs"))
+            offset = end + 1
+    return files
+
+
+def _noncanonical_path_spelling(file_path: Path) -> str:
+    """Return an alternate valid spelling (8.3 short path or swapped drive case) to exercise canonicalization."""
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetShortPathNameW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+    kernel32.GetShortPathNameW.restype = ctypes.c_uint
+    raw = str(file_path)
+    buf = ctypes.create_unicode_buffer(len(raw) + 260)
+    written = kernel32.GetShortPathNameW(raw, buf, len(buf))
+    if 0 < written < len(buf) and buf.value != raw:
+        return buf.value
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        return raw[0].swapcase() + raw[1:]
+    return raw
+
+
+def _create_file_data_object(file_path: str | Path, iid_str: str) -> object:
     shell32 = ctypes.WinDLL("shell32")
     ole32 = ctypes.WinDLL("ole32")
 
@@ -91,8 +144,8 @@ def main() -> None:
     )
     from com import IDataObject
 
-    with ComApartment(COINIT_APARTMENTTHREADED), tempfile.TemporaryDirectory() as td:
-        sample_file = Path(td) / "dynwinrt_data_object.txt"
+    with ComApartment(COINIT_APARTMENTTHREADED), temp_directory() as td:
+        sample_file = td / "dynwinrt_data_object.txt"
         sample_file.write_text("payload", encoding="utf-8")
 
         # Verify caller-constructed DynComStgMedium HGLOBAL round-trip too.
@@ -100,7 +153,10 @@ def main() -> None:
             assert local_med.tymed == 1
             assert local_med.to_bytes() == b"stgmedium-bytes"
 
-        cap = _create_file_data_object(sample_file, IDataObject.IID.to_string())
+        # Pass an alternate spelling (8.3 short path or swapped drive case) so we
+        # also prove CF_HDROP parsing handles Shell path canonicalization cleanly.
+        alt_spelling = _noncanonical_path_spelling(sample_file)
+        cap = _create_file_data_object(alt_spelling, IDataObject.IID.to_string())
         with from_capsule(cap, name="shell32.IDataObject", adopt=True) as raw_obj:
             with project_as(raw_obj, IDataObject) as data_obj:
                 with DynComFormatEtc.hglobal(CF_HDROP) as fmt:
@@ -108,7 +164,11 @@ def main() -> None:
 
                     with data_obj.get_data(fmt) as out_med:
                         raw_out = out_med.to_bytes()
-                        assert str(sample_file).encode("utf-16-le") in raw_out
+                        files = _parse_hdrop_files(raw_out)
+                        assert len(files) == 1, f"expected 1 CF_HDROP file, got {files!r}"
+                        assert os.path.samefile(files[0], sample_file), (
+                            f"CF_HDROP entry {files[0]!r} does not match {sample_file!r}"
+                        )
 
                     hr_canon, canon_fmt = data_obj.get_canonical_format_etc(fmt)
                     with canon_fmt:

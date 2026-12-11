@@ -165,6 +165,14 @@ if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang) {
 
 if ($Lang.Count -eq 0) { Write-Error "No languages available"; exit 1 }
 
+if ("py" -in $Lang -or "com-py" -in $Lang) {
+    $pyrightPreflight = Resolve-PyrightExecutable
+    if (-not $pyrightPreflight.Ok) {
+        Write-Error $pyrightPreflight.Error
+        exit 1
+    }
+}
+
 function Invoke-ProcessRunner([string]$executable, [string]$runnerPath, [string[]]$runnerArguments = @(), [int]$timeoutSeconds = 180) {
     $start = [System.Diagnostics.ProcessStartInfo]::new($executable)
     $start.UseShellExecute = $false

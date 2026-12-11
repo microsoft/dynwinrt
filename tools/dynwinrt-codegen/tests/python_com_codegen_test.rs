@@ -1470,6 +1470,68 @@ fn winrt_no_pyi_after_typed_classic_com_preserves_com_stubs_and_incremental_gene
     );
 }
 
+const RUNTIMELESS_COM_STUB_PREAMBLE: &str = r#"
+import sys, types
+
+def _install_stub_runtime():
+    dyn = types.ModuleType("dynwinrt")
+    class _FakeGuid:
+        def __init__(self, s): self._s = s
+        @staticmethod
+        def parse(s): return _FakeGuid(s)
+        def to_string(self): return self._s
+    dyn.WinGUID = _FakeGuid
+    dyn.DynWinRTValue = type("DynWinRTValue", (), {})
+    dyn._require_runtime_contract = lambda *a, **k: None
+    com_mod = types.ModuleType("dynwinrt.com")
+    com_mod.CLSCTX_INPROC_SERVER = 1
+    for _name in (
+        "DynComAllocation",
+        "DynComNativeStruct",
+        "DynComNativeStructArray",
+        "DynComNativeUnion",
+        "DynComOwnedHandle",
+        "DynComVariant",
+        "DynComSafeArrayBound",
+        "DynComSafeArray",
+        "DynComPropVariant",
+        "DynComDispatchParams",
+        "DynComExcepInfo",
+        "DynComDispatchInvokeResult",
+        "DynComStatStg",
+        "DynComFormatEtc",
+        "DynComStgMedium",
+        "DynComAudioFormat",
+    ):
+        setattr(com_mod, _name, type(_name, (), {}))
+    com_mod.from_winrt = lambda x: x
+    com_mod.project_as = lambda v, cls: v
+    unsafe_mod = types.ModuleType("dynwinrt.com.unsafe")
+    for _name in (
+        "DynComInterface",
+        "DynComMethodHandle",
+        "DynComMethodSig",
+        "DynComType",
+        "DynComValue",
+    ):
+        setattr(unsafe_mod, _name, type(_name, (), {}))
+    unsafe_mod.co_create_instance = lambda *a, **k: None
+    unsafe_mod.co_get_class_object = lambda *a, **k: None
+    unsafe_mod.co_get_malloc = lambda *a, **k: None
+    unsafe_mod.create_error_info = lambda *a, **k: None
+    unsafe_mod.get_error_info = lambda *a, **k: None
+    unsafe_mod.set_error_info = lambda *a, **k: None
+    unsafe_mod.adopt_owned_handle = lambda *a, **k: None
+    unsafe_mod.malloc_alloc = lambda *a, **k: None
+    unsafe_mod.malloc_get_size = lambda *a, **k: None
+    unsafe_mod.malloc_realloc = lambda *a, **k: None
+    unsafe_mod.projection_iid = lambda cls: getattr(cls, "IID", None)
+    unsafe_mod.register_projection = lambda cls, iid: None
+    sys.modules["dynwinrt"] = dyn
+    sys.modules["dynwinrt.com"] = com_mod
+    sys.modules["dynwinrt.com.unsafe"] = unsafe_mod
+"#;
+
 #[test]
 fn emit_wheel_supports_com_only_mixed_winrt_plus_com_no_pyi_and_venv_install() {
     let Some(win32_winmd) = resolve_win32_winmd() else {
@@ -1481,8 +1543,9 @@ fn emit_wheel_supports_com_only_mixed_winrt_plus_com_no_pyi_and_venv_install() {
     let python = common::resolve_python();
     let tmp = support::TempDir::new("py-com-emit-wheel");
 
-    // 1. Classic COM-only --emit-wheel: generates valid PEP 427 wheel containing com/,
-    //    excludes .dynwinrt-com-py-manifest.json, installs offline into a fresh venv, and imports cleanly.
+    // 1. Classic COM-only --emit-wheel: generates valid PEP 427 wheel namespaced under
+    //    <import_name>/com/, excludes .dynwinrt-com-py-manifest.json, installs offline
+    //    into a fresh venv, and imports cleanly (both runtime-less stub and native runtime).
     let com_only_out = tmp.path().join("com_only_pkg");
     let com_only = Command::new(codegen_bin())
         .args([
@@ -1512,12 +1575,15 @@ fn emit_wheel_supports_com_only_mixed_winrt_plus_com_no_pyi_and_venv_install() {
     );
     let com_pyproject = fs::read_to_string(com_only_out.join("pyproject.toml")).unwrap();
     assert!(
-        com_pyproject.contains("com-package-dir = \"com\""),
+        com_pyproject.contains("import-name = \"com_only_pkg\"")
+            && com_pyproject.contains("com-package-dir = \"com\""),
         "{com_pyproject}"
     );
     assert!(
-        !com_pyproject.contains("import-name ="),
-        "COM-only pyproject.toml must not declare a nonexistent WinRT import-name:\n{com_pyproject}"
+        !com_pyproject
+            .lines()
+            .any(|line| line.starts_with("package-dir =")),
+        "COM-only pyproject.toml must not declare WinRT package-dir:\n{com_pyproject}"
     );
     assert!(com_only_out.join("_dynwinrt_build.py").is_file());
 
@@ -1543,24 +1609,29 @@ expect_pyi = sys.argv[2] == "1"
 with zipfile.ZipFile(wheel) as zf:
     assert zf.testzip() is None
     names = set(zf.namelist())
-    assert "com/__init__.py" in names
-    assert "com/_com_runtime.py" in names
-    assert "com/windows/win32/ui/shell/taskbar_list.py" in names
-    assert "com/windows/win32/system/com/i_malloc.py" in names
-    assert "com/windows/win32/system/com/i_sequential_stream.py" in names
-    assert "com/.dynwinrt-com-py-manifest.json" not in names, names
+    assert "com_only_pkg/__init__.py" in names
+    assert "com_only_pkg/com/__init__.py" in names
+    assert "com_only_pkg/com/_com_runtime.py" in names
+    assert "com_only_pkg/com/windows/win32/ui/shell/taskbar_list.py" in names
+    assert "com_only_pkg/com/windows/win32/system/com/i_malloc.py" in names
+    assert "com_only_pkg/com/windows/win32/system/com/i_sequential_stream.py" in names
+    assert not any(n.startswith("com/") for n in names), f"must not occupy top-level com/: {names}"
+    assert "com_only_pkg/com/.dynwinrt-com-py-manifest.json" not in names, names
     assert not any(n.startswith(("src/", "_dynwinrt_build")) for n in names), names
     assert not any(n.endswith(".dist-info/entry_points.txt") for n in names), names
     if expect_pyi:
-        assert "com/py.typed" in names
-        assert "com/__init__.pyi" in names
-        assert "com/_com_runtime.pyi" in names
-        assert "com/windows/win32/ui/shell/taskbar_list.pyi" in names
+        assert "com_only_pkg/py.typed" in names
+        assert "com_only_pkg/__init__.pyi" in names
+        assert "com_only_pkg/com/py.typed" in names
+        assert "com_only_pkg/com/__init__.pyi" in names
+        assert "com_only_pkg/com/_com_runtime.pyi" in names
+        assert "com_only_pkg/com/windows/win32/ui/shell/taskbar_list.pyi" in names
     else:
-        assert "com/py.typed" not in names
+        assert "com_only_pkg/py.typed" not in names
+        assert "com_only_pkg/com/py.typed" not in names
         assert not any(n.endswith(".pyi") for n in names), names
     top_level = zf.read(next(n for n in names if n.endswith(".dist-info/top_level.txt"))).decode("utf-8")
-    assert top_level == "com\n", repr(top_level)
+    assert top_level == "com_only_pkg\n", repr(top_level)
     metadata = zf.read(next(n for n in names if n.endswith(".dist-info/METADATA"))).decode("utf-8")
     assert "Name: com-only-pkg\n" in metadata, metadata
     assert "Requires-Python: >=3.11,<3.16\n" in metadata, metadata
@@ -1614,9 +1685,7 @@ print("com-wheel-ok")
         String::from_utf8_lossy(&pip_install_com.stderr)
     );
 
-    // Detect if real dynwinrt.com runtime is installed in the test Python so we can
-    // exercise real runtime import inside the fresh venv; otherwise verify with a minimal
-    // in-memory stub so importability is always proven without touching generated source paths.
+    // Detect if real dynwinrt.com runtime is installed in the test Python.
     let runtime_site = Command::new(&python)
         .args([
             "-c",
@@ -1628,72 +1697,136 @@ print("com-wheel-ok")
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let import_com_probe = r#"
-import importlib.metadata, pathlib, sys, types
+    let import_com_probe = format!(
+        "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
+        r#"
+import importlib.metadata, pathlib
 
 runtime_site = sys.argv[1]
 if runtime_site:
     sys.path.append(runtime_site)
 else:
-    # Minimal stub for environments without a built native dynwinrt wheel.
-    dyn = types.ModuleType("dynwinrt")
-    class _FakeGuid:
-        def __init__(self, s): self._s = s
-        @staticmethod
-        def parse(s): return _FakeGuid(s)
-        def to_string(self): return self._s
-    dyn.WinGUID = _FakeGuid
-    dyn.DynWinRTValue = type("DynWinRTValue", (), {})
-    com_mod = types.ModuleType("dynwinrt.com")
-    com_mod.CLSCTX_INPROC_SERVER = 1
-    com_mod.DynComAllocation = type("DynComAllocation", (), {})
-    com_mod.DynComNativeStruct = type("DynComNativeStruct", (), {})
-    com_mod.DynComNativeStructArray = type("DynComNativeStructArray", (), {})
-    com_mod.DynComOwnedHandle = type("DynComOwnedHandle", (), {})
-    com_mod.from_winrt = lambda x: x
-    com_mod.project_as = lambda v, cls: v
-    unsafe_mod = types.ModuleType("dynwinrt.com.unsafe")
-    unsafe_mod.DynComInterface = type("DynComInterface", (), {})
-    unsafe_mod.DynComMethodHandle = type("DynComMethodHandle", (), {})
-    unsafe_mod.DynComMethodSig = type("DynComMethodSig", (), {})
-    unsafe_mod.DynComType = type("DynComType", (), {})
-    unsafe_mod.DynComValue = type("DynComValue", (), {})
-    unsafe_mod.co_create_instance = lambda *a, **k: None
-    unsafe_mod.projection_iid = lambda cls: getattr(cls, "IID", None)
-    unsafe_mod.register_projection = lambda cls, iid: None
-    sys.modules["dynwinrt"] = dyn
-    sys.modules["dynwinrt.com"] = com_mod
-    sys.modules["dynwinrt.com.unsafe"] = unsafe_mod
+    _install_stub_runtime()
+
+try:
+    import com  # type: ignore[import-not-found]
+    raise AssertionError(f"Packaged COM wheel must not pollute top-level 'com': {com}")
+except ModuleNotFoundError:
+    pass
 
 dist = importlib.metadata.distribution("com-only-pkg")
 assert dist.metadata["Name"] == "com-only-pkg"
-import com
-com_file = pathlib.Path(com.__file__).resolve()
-assert "site-packages" in com_file.parts, com_file
-assert not (com_file.parent / ".dynwinrt-com-py-manifest.json").exists()
-assert (com_file.parent / "py.typed").is_file()
+import com_only_pkg
+pkg_file = pathlib.Path(com_only_pkg.__file__).resolve()
+assert "site-packages" in pkg_file.parts, pkg_file
+assert (pkg_file.parent / "py.typed").is_file()
+assert not (pkg_file.parent / "com" / ".dynwinrt-com-py-manifest.json").exists()
+assert (pkg_file.parent / "com" / "py.typed").is_file()
 
-from com import IMalloc, ISequentialStream, ITaskbarList3, TaskbarList
-from com.windows.win32.ui.shell import ITaskbarList4
+from com_only_pkg import com as com_subpkg
+assert com_subpkg is com_only_pkg.com
+from com_only_pkg.com import IMalloc, ISequentialStream, ITaskbarList3, TaskbarList
+from com_only_pkg.com.windows.win32.ui.shell import ITaskbarList4
 assert TaskbarList.CLSID is not None
 assert ITaskbarList3.IID is not None
 assert ITaskbarList4.IID is not None
 assert IMalloc.IID is not None
 assert ISequentialStream.IID is not None
 print("venv-com-import-ok")
-"#;
-    let venv_import = Command::new(&com_venv_py)
-        .args(["-I", "-c", import_com_probe])
-        .arg(runtime_site.as_deref().unwrap_or(""))
-        .output()
-        .expect("import installed COM wheel in fresh venv");
-    assert!(
-        venv_import.status.success(),
-        "fresh venv COM wheel import failed:\n{}\n{}",
-        String::from_utf8_lossy(&venv_import.stdout),
-        String::from_utf8_lossy(&venv_import.stderr)
+"#
     );
-    assert!(String::from_utf8_lossy(&venv_import.stdout).contains("venv-com-import-ok"));
+    // Always verify the runtime-less fallback path (matches runtime-less CI),
+    // AND also verify with the real native runtime when installed!
+    let mut probe_modes = vec![""];
+    if let Some(ref rt_site) = runtime_site {
+        probe_modes.push(rt_site.as_str());
+    }
+    for rt in probe_modes {
+        let venv_import = Command::new(&com_venv_py)
+            .env_remove("PYTHONPATH")
+            .args(["-I", "-c", &import_com_probe, rt])
+            .output()
+            .expect("import installed COM wheel in fresh venv");
+        assert!(
+            venv_import.status.success(),
+            "fresh venv COM wheel import (runtime_site={rt:?}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&venv_import.stdout),
+            String::from_utf8_lossy(&venv_import.stderr)
+        );
+        assert!(String::from_utf8_lossy(&venv_import.stdout).contains("venv-com-import-ok"));
+    }
+
+    // Strict mypy + pyright check on generated _dynwinrt_build.py AND consumer importing from installed wheel!
+    let stubs_dir = tmp.path().join("wheel_runtime_stubs");
+    stage_python_runtime_stubs(&stubs_dir);
+    let wheel_consumer = tmp.path().join("wheel_consumer.py");
+    fs::write(
+        &wheel_consumer,
+        r#"from __future__ import annotations
+
+from com_only_pkg import com as com_pkg
+from com_only_pkg.com import IMalloc, ISequentialStream, ITaskbarList3, TaskbarList
+from com_only_pkg.com.windows.win32.ui.shell import ITaskbarList4
+
+
+def check(malloc: IMalloc, stream: ISequentialStream) -> None:
+    _ = (com_pkg, TaskbarList, ITaskbarList3, ITaskbarList4, malloc.alloc(16), stream.read(8))
+"#,
+    )
+    .unwrap();
+    let site_packages = com_venv.join("Lib/site-packages");
+    let wheel_mypy_path = std::env::join_paths([&site_packages, &stubs_dir]).unwrap();
+    if let Some(mypy_py) = common::resolve_mypy() {
+        let res = Command::new(&mypy_py)
+            .env("MYPYPATH", &wheel_mypy_path)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                tmp.path().join("wheel_mypy_cache").to_str().unwrap(),
+                com_only_out.join("_dynwinrt_build.py").to_str().unwrap(),
+                wheel_consumer.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mypy on _dynwinrt_build.py and installed COM wheel consumer");
+        assert!(
+            res.status.success(),
+            "mypy --strict failed on _dynwinrt_build.py / installed wheel:\n{}\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        let cfg = tmp.path().join("wheel_pyrightconfig.json");
+        fs::write(
+            &cfg,
+            serde_json::json!({
+                "extraPaths": [site_packages, stubs_dir],
+                "typeCheckingMode": "strict",
+                "reportUnnecessaryTypeIgnoreComment": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let res = Command::new(&pyright)
+            .args([
+                "-p",
+                cfg.to_str().unwrap(),
+                com_only_out.join("_dynwinrt_build.py").to_str().unwrap(),
+                wheel_consumer.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run pyright on _dynwinrt_build.py and installed COM wheel consumer");
+        assert!(
+            res.status.success(),
+            "pyright strict failed on _dynwinrt_build.py / installed wheel:\n{}\n{}",
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
 
     // Also verify offline PEP 517 sdist -> wheel rebuild via _dynwinrt_build.py for COM-only!
     let sdist_dir = tmp.path().join("com_sdist");
@@ -1793,7 +1926,7 @@ print("venv-com-import-ok")
         String::from_utf8_lossy(&check_no_pyi.stderr)
     );
 
-    // 3. Mixed WinRT + Classic COM via --spec + --emit-wheel packages BOTH WinRT and com/!
+    // 3. Mixed WinRT + Classic COM via --spec + --emit-wheel packages BOTH WinRT and <pkg>.com!
     let mixed_out = tmp.path().join("mixed_pkg");
     let spec_path = tmp.path().join("mixed_spec.json");
     fs::write(
@@ -1859,15 +1992,16 @@ with zipfile.ZipFile(wheel) as zf:
     assert "mixed_pkg/windows/foundation/uri.py" in names
     assert "mixed_pkg/windows/foundation/uri.pyi" in names
     assert "mixed_pkg/_pyinstaller/hook-mixed_pkg.py" in names
-    assert "com/__init__.py" in names
-    assert "com/__init__.pyi" in names
-    assert "com/_com_runtime.py" in names
-    assert "com/py.typed" in names
-    assert "com/windows/win32/system/com/i_sequential_stream.py" in names
-    assert "com/windows/win32/ui/shell/taskbar_list.py" in names
-    assert "com/.dynwinrt-com-py-manifest.json" not in names
+    assert "mixed_pkg/com/__init__.py" in names
+    assert "mixed_pkg/com/__init__.pyi" in names
+    assert "mixed_pkg/com/_com_runtime.py" in names
+    assert "mixed_pkg/com/py.typed" in names
+    assert "mixed_pkg/com/windows/win32/system/com/i_sequential_stream.py" in names
+    assert "mixed_pkg/com/windows/win32/ui/shell/taskbar_list.py" in names
+    assert not any(n.startswith("com/") for n in names), f"must not occupy top-level com/: {names}"
+    assert "mixed_pkg/com/.dynwinrt-com-py-manifest.json" not in names
     top_level = zf.read(next(n for n in names if n.endswith(".dist-info/top_level.txt"))).decode("utf-8")
-    assert set(top_level.splitlines()) == {"com", "mixed_pkg"}, repr(top_level)
+    assert top_level == "mixed_pkg\n", repr(top_level)
     ep = zf.read(next(n for n in names if n.endswith(".dist-info/entry_points.txt"))).decode("utf-8")
     assert "hook-dirs = mixed_pkg._pyinstaller:get_hook_dirs" in ep, ep
     record_name = next(n for n in names if n.endswith(".dist-info/RECORD"))
@@ -1897,7 +2031,7 @@ print("mixed-wheel-ok")
         String::from_utf8_lossy(&check_mixed.stderr)
     );
 
-    // Install mixed wheel offline into a fresh venv and verify BOTH mixed_pkg and com install!
+    // Install mixed wheel offline into a fresh venv and verify BOTH mixed_pkg WinRT and mixed_pkg.com install!
     let mixed_venv = tmp.path().join("mixed_venv");
     assert!(
         Command::new(&python)
@@ -1926,22 +2060,26 @@ print("mixed-wheel-ok")
     );
     assert!(
         mixed_venv
-            .join("Lib/site-packages/com/windows/win32/ui/shell/taskbar_list.py")
+            .join("Lib/site-packages/mixed_pkg/com/windows/win32/ui/shell/taskbar_list.py")
             .is_file()
     );
+    assert!(!mixed_venv.join("Lib/site-packages/com").exists());
     assert!(
         !mixed_venv
-            .join("Lib/site-packages/com/.dynwinrt-com-py-manifest.json")
+            .join("Lib/site-packages/mixed_pkg/com/.dynwinrt-com-py-manifest.json")
             .exists()
     );
     if let Some(ref rt_site) = runtime_site {
         let live_mixed = Command::new(&mixed_venv_py)
+            .env_remove("PYTHONPATH")
             .args([
                 "-I",
                 "-c",
                 "import sys; sys.path.append(sys.argv[1]); \
                  from mixed_pkg.windows.foundation import Uri; \
-                 from com import TaskbarList, ISequentialStream; \
+                 from mixed_pkg.com import TaskbarList, ISequentialStream; \
+                 from mixed_pkg import com as com_sub; \
+                 assert com_sub.TaskbarList is TaskbarList; \
                  assert Uri('https://example.com').host == 'example.com'; \
                  assert TaskbarList.CLSID is not None and ISequentialStream.IID is not None; \
                  print('mixed-live-import-ok')",
@@ -1957,8 +2095,140 @@ print("mixed-wheel-ok")
         );
     }
 
+    // Verify mixed editable install (-e) agrees on the exact same `mixed_pkg` + `mixed_pkg.com` import path!
+    let mixed_edit_venv = tmp.path().join("mixed_edit_venv");
+    assert!(
+        Command::new(&python)
+            .args(["-m", "venv"])
+            .arg(&mixed_edit_venv)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mixed_edit_py = mixed_edit_venv.join("Scripts/python.exe");
+    let pip_edit_mixed = Command::new(&mixed_edit_py)
+        .args(["-m", "pip", "install", "--no-deps", "--no-index", "-e"])
+        .arg(&mixed_out)
+        .output()
+        .expect("pip install -e mixed");
+    assert!(
+        pip_edit_mixed.status.success(),
+        "pip install -e mixed failed:\n{}",
+        String::from_utf8_lossy(&pip_edit_mixed.stderr)
+    );
+    let edit_mixed_stub_probe = format!(
+        "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
+        r#"
+_install_stub_runtime()
+try:
+    import com  # type: ignore[import-not-found]
+    raise AssertionError(f"Mixed editable install must not expose top-level com: {com}")
+except ModuleNotFoundError:
+    pass
+from mixed_pkg.com import TaskbarList, ISequentialStream
+assert TaskbarList.CLSID is not None and ISequentialStream.IID is not None
+print("mixed-editable-stub-ok")
+"#
+    );
+    let edit_stub_out = Command::new(&mixed_edit_py)
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &edit_mixed_stub_probe])
+        .output()
+        .expect("probe mixed editable install (runtime-less)");
+    assert!(
+        edit_stub_out.status.success(),
+        "mixed editable runtime-less probe failed:\n{}\n{}",
+        String::from_utf8_lossy(&edit_stub_out.stdout),
+        String::from_utf8_lossy(&edit_stub_out.stderr)
+    );
+    if let Some(ref rt_site) = runtime_site {
+        let edit_mixed_probe = Command::new(&mixed_edit_py)
+            .env_remove("PYTHONPATH")
+            .args([
+                "-I",
+                "-c",
+                "import sys; sys.path.append(sys.argv[1]); \
+                 from mixed_pkg.windows.foundation import Uri; \
+                 from mixed_pkg.com import TaskbarList, ISequentialStream; \
+                 from mixed_pkg import com as com_sub; \
+                 assert com_sub.ISequentialStream is ISequentialStream; \
+                 assert Uri('https://example.com').host == 'example.com'; \
+                 assert TaskbarList.CLSID is not None; \
+                 print('mixed-editable-ok')",
+                rt_site,
+            ])
+            .output()
+            .expect("probe mixed editable install");
+        assert!(
+            edit_mixed_probe.status.success(),
+            "mixed editable probe failed:\n{}\n{}",
+            String::from_utf8_lossy(&edit_mixed_probe.stdout),
+            String::from_utf8_lossy(&edit_mixed_probe.stderr)
+        );
+    }
+
+    // Verify mixed sdist -> wheel rebuild via _dynwinrt_build.py produces identical layout.
+    let mixed_sdist_dir = tmp.path().join("mixed_sdist");
+    let mixed_rebuilt_dir = tmp.path().join("mixed_rebuilt");
+    fs::create_dir_all(&mixed_sdist_dir).unwrap();
+    fs::create_dir_all(&mixed_rebuilt_dir).unwrap();
+    let mixed_sdist_out = Command::new(&python)
+        .current_dir(&mixed_out)
+        .args([
+            "-I",
+            "-c",
+            "import sys; sys.path.insert(0, '.'); import _dynwinrt_build; print(_dynwinrt_build.build_sdist(sys.argv[1]))",
+        ])
+        .arg(&mixed_sdist_dir)
+        .output()
+        .expect("build mixed sdist");
+    assert!(
+        mixed_sdist_out.status.success(),
+        "mixed sdist build failed:\n{}",
+        String::from_utf8_lossy(&mixed_sdist_out.stderr)
+    );
+    let mixed_sdist_tar = fs::read_dir(&mixed_sdist_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".tar.gz"))
+        .expect("mixed sdist tar.gz");
+    let mixed_rebuild = Command::new(&python)
+        .args([
+            "-m",
+            "pip",
+            "wheel",
+            "--no-deps",
+            "--no-index",
+            "--wheel-dir",
+        ])
+        .arg(&mixed_rebuilt_dir)
+        .arg(&mixed_sdist_tar)
+        .output()
+        .expect("rebuild mixed wheel from sdist");
+    assert!(
+        mixed_rebuild.status.success(),
+        "rebuild mixed wheel from sdist failed:\n{}",
+        String::from_utf8_lossy(&mixed_rebuild.stderr)
+    );
+    let mixed_rebuilt_whl = fs::read_dir(&mixed_rebuilt_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "whl"))
+        .expect("rebuilt mixed wheel");
+    let check_mixed_rebuilt = Command::new(&python)
+        .args(["-I", "-c", inspect_mixed_wheel])
+        .arg(&mixed_rebuilt_whl)
+        .output()
+        .expect("inspect rebuilt mixed wheel");
+    assert!(
+        check_mixed_rebuilt.status.success(),
+        "rebuilt mixed wheel check failed:\n{}",
+        String::from_utf8_lossy(&check_mixed_rebuilt.stderr)
+    );
+
     // 4. WinRT --no-pyi run into mixed directory MUST still preserve manifest-owned com/ stubs,
-    //    and re-emitting wheel MUST still contain both WinRT (without .pyi) and com/ (with .pyi)!
+    //    and re-emitting wheel MUST still contain both WinRT (without .pyi) and mixed_pkg/com (with .pyi)!
     let winrt_no_pyi_mixed = Command::new(codegen_bin())
         .args([
             "generate",
@@ -1994,7 +2264,7 @@ print("mixed-wheel-ok")
             .exists()
     );
 
-    // 4b. Incremental COM-after-WinRT --emit-wheel packages BOTH retained WinRT and new com/.
+    // 4b. Incremental COM-after-WinRT --emit-wheel packages BOTH retained WinRT and new <pkg>/com/.
     let inc_out = tmp.path().join("inc_winrt_then_com");
     let step_winrt = Command::new(codegen_bin())
         .args([
@@ -2048,8 +2318,9 @@ print("mixed-wheel-ok")
              zf = zipfile.ZipFile(pathlib.Path(sys.argv[1])); \
              names = set(zf.namelist()); \
              assert 'inc_winrt_then_com/windows/foundation/uri.py' in names, names; \
-             assert 'com/windows/win32/system/com/i_malloc.py' in names, names; \
-             assert 'com/.dynwinrt-com-py-manifest.json' not in names, names; \
+             assert 'inc_winrt_then_com/com/windows/win32/system/com/i_malloc.py' in names, names; \
+             assert not any(n.startswith('com/') for n in names), names; \
+             assert 'inc_winrt_then_com/com/.dynwinrt-com-py-manifest.json' not in names, names; \
              print('inc-mixed-ok')",
         ])
         .arg(&inc_wheel)
@@ -2061,30 +2332,57 @@ print("mixed-wheel-ok")
         String::from_utf8_lossy(&inc_check.stderr)
     );
 
-    // 5. Fail closed on --output .../com collision in mixed mode & hand-written pyproject.toml & long path!
-    let colliding_out = tmp.path().join("com");
+    // 5. Fail closed when a mixed WinRT package already contains a `com` module/subpackage
+    //    under src/<import_name>/, and fail closed on hand-written pyproject.toml!
+    let collision_out = tmp.path().join("colliding_mixed");
+    let seed_winrt = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            windows_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Foundation",
+            "--class-name",
+            "Uri",
+            "--lang",
+            "py",
+            "--output",
+            collision_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("seed WinRT for mixed com subpackage collision");
+    assert!(seed_winrt.status.success());
+    fs::create_dir_all(collision_out.join("src/colliding_mixed/com")).unwrap();
+    fs::write(
+        collision_out.join("src/colliding_mixed/com/__init__.py"),
+        "# WinRT com subpackage\n",
+    )
+    .unwrap();
     let colliding = Command::new(codegen_bin())
         .args([
             "generate",
             "--winmd",
-            &joined_winmd,
-            "--spec",
-            spec_path.to_str().unwrap(),
+            win32_winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
             "--lang",
             "py",
             "--emit-wheel",
             "--output",
-            colliding_out.to_str().unwrap(),
+            collision_out.to_str().unwrap(),
         ])
         .output()
-        .expect("run colliding --output .../com");
+        .expect("run colliding mixed WinRT+COM --emit-wheel");
     assert!(!colliding.status.success());
     assert!(
-        String::from_utf8_lossy(&colliding.stderr).contains("top-level `com` package"),
-        "expected collision error:\n{}",
+        String::from_utf8_lossy(&colliding.stderr)
+            .contains("collides with the packaged 'colliding_mixed.com' subpackage"),
+        "expected mixed subpackage collision error:\n{}",
         String::from_utf8_lossy(&colliding.stderr)
     );
-    assert!(!colliding_out.exists());
+    assert!(!collision_out.join("dist").exists());
 
     let handwritten_dir = tmp.path().join("handwritten_pyproject");
     fs::create_dir_all(&handwritten_dir).unwrap();
@@ -2217,6 +2515,216 @@ print("mixed-wheel-ok")
             .extension()
             .is_some_and(|ext| ext == "whl")),
         "expected wheel in long-path dist/"
+    );
+}
+
+#[test]
+fn independently_named_com_wheels_and_editable_installs_coexist_across_uninstall() {
+    let Some(win32_winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let python = common::resolve_python();
+    let tmp = support::TempDir::new("py-com-coinstall");
+
+    let alpha_dir = tmp.path().join("sample-alpha");
+    let beta_dir = tmp.path().join("sample-beta");
+
+    for (dir, class_name) in [
+        (&alpha_dir, "Windows.Win32.System.Com.IMalloc"),
+        (&beta_dir, "Windows.Win32.System.Com.ISequentialStream"),
+    ] {
+        let out = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                win32_winmd.to_str().unwrap(),
+                "--class-name",
+                class_name,
+                "--lang",
+                "py",
+                "--emit-wheel",
+                "--output",
+                dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("generate co-install wheel");
+        assert!(
+            out.status.success(),
+            "failed generating {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let alpha_wheel = fs::read_dir(alpha_dir.join("dist"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "whl"))
+        .expect("sample-alpha wheel");
+    let beta_wheel = fs::read_dir(beta_dir.join("dist"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "whl"))
+        .expect("sample-beta wheel");
+
+    let check_both_probe = format!(
+        "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
+        r#"
+_install_stub_runtime()
+try:
+    import com  # type: ignore[import-not-found]
+    raise AssertionError(f"unexpected top-level com module: {com}")
+except ModuleNotFoundError:
+    pass
+from sample_alpha.com import IMalloc
+from sample_beta.com import ISequentialStream
+assert IMalloc.IID is not None
+assert ISequentialStream.IID is not None
+print("coinstall-both-ok")
+"#
+    );
+    let check_beta_only_probe = format!(
+        "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
+        r#"
+_install_stub_runtime()
+try:
+    import sample_alpha  # type: ignore[import-not-found]
+    raise AssertionError(f"sample_alpha should be uninstalled: {sample_alpha}")
+except ModuleNotFoundError:
+    pass
+from sample_beta import com as beta_com
+from sample_beta.com import ISequentialStream
+assert beta_com.ISequentialStream is ISequentialStream
+assert ISequentialStream.IID is not None
+print("coinstall-beta-survived-ok")
+"#
+    );
+
+    // 1. Wheel co-install -> uninstall sample-alpha -> sample-beta remains intact & importable.
+    let wheel_venv = tmp.path().join("wheel_coinstall_venv");
+    assert!(
+        Command::new(&python)
+            .args(["-m", "venv"])
+            .arg(&wheel_venv)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let wheel_venv_py = wheel_venv.join("Scripts/python.exe");
+    let install_both = Command::new(&wheel_venv_py)
+        .args(["-m", "pip", "install", "--no-deps", "--no-index"])
+        .arg(&alpha_wheel)
+        .arg(&beta_wheel)
+        .output()
+        .expect("pip install both COM wheels");
+    assert!(
+        install_both.status.success(),
+        "co-installing alpha & beta wheels failed:\n{}",
+        String::from_utf8_lossy(&install_both.stderr)
+    );
+    let both_out = Command::new(&wheel_venv_py)
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &check_both_probe])
+        .output()
+        .expect("import both co-installed wheels");
+    assert!(
+        both_out.status.success(),
+        "both wheels import failed:\n{}\n{}",
+        String::from_utf8_lossy(&both_out.stdout),
+        String::from_utf8_lossy(&both_out.stderr)
+    );
+
+    let uninstall_alpha = Command::new(&wheel_venv_py)
+        .args(["-m", "pip", "uninstall", "-y", "sample-alpha"])
+        .output()
+        .expect("pip uninstall sample-alpha");
+    assert!(
+        uninstall_alpha.status.success(),
+        "pip uninstall sample-alpha failed:\n{}",
+        String::from_utf8_lossy(&uninstall_alpha.stderr)
+    );
+    assert!(!wheel_venv.join("Lib/site-packages/sample_alpha").exists());
+    assert!(
+        wheel_venv
+            .join("Lib/site-packages/sample_beta/__init__.py")
+            .is_file()
+    );
+    assert!(
+        wheel_venv
+            .join("Lib/site-packages/sample_beta/com/__init__.py")
+            .is_file()
+    );
+    assert!(
+        wheel_venv
+            .join(
+                "Lib/site-packages/sample_beta/com/windows/win32/system/com/i_sequential_stream.py"
+            )
+            .is_file()
+    );
+    let beta_out = Command::new(&wheel_venv_py)
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &check_beta_only_probe])
+        .output()
+        .expect("import sample-beta after uninstalling sample-alpha");
+    assert!(
+        beta_out.status.success(),
+        "sample-beta failed after uninstalling sample-alpha:\n{}\n{}",
+        String::from_utf8_lossy(&beta_out.stdout),
+        String::from_utf8_lossy(&beta_out.stderr)
+    );
+
+    // 2. Editable co-install (-e) -> uninstall sample-alpha -> sample-beta remains intact & importable.
+    let edit_venv = tmp.path().join("edit_coinstall_venv");
+    assert!(
+        Command::new(&python)
+            .args(["-m", "venv"])
+            .arg(&edit_venv)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let edit_venv_py = edit_venv.join("Scripts/python.exe");
+    for dir in [&alpha_dir, &beta_dir] {
+        let inst = Command::new(&edit_venv_py)
+            .args(["-m", "pip", "install", "--no-deps", "--no-index", "-e"])
+            .arg(dir)
+            .output()
+            .expect("pip install -e");
+        assert!(
+            inst.status.success(),
+            "pip install -e {} failed:\n{}",
+            dir.display(),
+            String::from_utf8_lossy(&inst.stderr)
+        );
+    }
+    let edit_both = Command::new(&edit_venv_py)
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &check_both_probe])
+        .output()
+        .expect("import both editable COM installs");
+    assert!(
+        edit_both.status.success(),
+        "editable co-install import failed:\n{}\n{}",
+        String::from_utf8_lossy(&edit_both.stdout),
+        String::from_utf8_lossy(&edit_both.stderr)
+    );
+    let edit_uninstall = Command::new(&edit_venv_py)
+        .args(["-m", "pip", "uninstall", "-y", "sample-alpha"])
+        .output()
+        .expect("uninstall editable sample-alpha");
+    assert!(edit_uninstall.status.success());
+    let edit_beta = Command::new(&edit_venv_py)
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &check_beta_only_probe])
+        .output()
+        .expect("import editable sample-beta after uninstalling sample-alpha");
+    assert!(
+        edit_beta.status.success(),
+        "editable sample-beta failed after uninstalling sample-alpha:\n{}\n{}",
+        String::from_utf8_lossy(&edit_beta.stdout),
+        String::from_utf8_lossy(&edit_beta.stderr)
     );
 }
 

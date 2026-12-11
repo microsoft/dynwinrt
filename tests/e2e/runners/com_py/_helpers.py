@@ -12,7 +12,10 @@ import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
+import shutil
 import sys
+import tempfile
+import time
 import uuid
 
 _WS_POPUP = 0x80000000
@@ -72,6 +75,24 @@ def make_capsule(raw_ptr: int, name: bytes) -> object:
     new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
     new_cap.restype = ctypes.py_object
     return new_cap(ctypes.c_void_p(raw_ptr), name, None)
+
+
+@contextmanager
+def temp_directory() -> Iterator[Path]:
+    """Temporary directory with brief Windows WinError 32 retry on teardown."""
+    path = Path(tempfile.mkdtemp(prefix="dynwinrt_com_py_"))
+    try:
+        yield path
+    finally:
+        for attempt in range(10):
+            try:
+                shutil.rmtree(path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    time.sleep(0.1)
 
 
 @contextmanager

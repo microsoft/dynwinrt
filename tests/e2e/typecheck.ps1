@@ -91,6 +91,46 @@ function Invoke-StrictTypeScriptTypecheck {
     return @{ Ok = $true; Error = $null }
 }
 
+function Resolve-PyrightExecutable {
+    if ($env:DYNWINRT_PYRIGHT) {
+        if (-not (Test-Path -LiteralPath $env:DYNWINRT_PYRIGHT -PathType Leaf)) {
+            return @{
+                Ok = $false
+                Executable = $null
+                Error = "Configured DYNWINRT_PYRIGHT does not exist: $($env:DYNWINRT_PYRIGHT)"
+            }
+        }
+        return @{
+            Ok = $true
+            Executable = (Resolve-Path -LiteralPath $env:DYNWINRT_PYRIGHT).Path
+            Error = $null
+        }
+    }
+
+    $pyrightCmd = Get-Command pyright -ErrorAction SilentlyContinue
+    if ($pyrightCmd) {
+        return @{
+            Ok = $true
+            Executable = $pyrightCmd.Source
+            Error = $null
+        }
+    }
+
+    if ($env:DYNWINRT_REQUIRE_PYRIGHT -eq "1") {
+        return @{
+            Ok = $false
+            Executable = $null
+            Error = "Python static type check requires pyright (DYNWINRT_REQUIRE_PYRIGHT=1). Set DYNWINRT_PYRIGHT or install pyright on PATH."
+        }
+    }
+
+    return @{
+        Ok = $true
+        Executable = $null
+        Error = $null
+    }
+}
+
 function Invoke-StrictPythonTypecheck {
     param(
         [Parameter(Mandatory = $true)][string]$PythonExe,
@@ -99,6 +139,12 @@ function Invoke-StrictPythonTypecheck {
         [Parameter(Mandatory = $true)][string]$WorkingDir,
         [switch]$UseExtendedMypyPath
     )
+
+    $pyrightResolution = Resolve-PyrightExecutable
+    if (-not $pyrightResolution.Ok) {
+        return @{ Ok = $false; Error = $pyrightResolution.Error }
+    }
+    $pyrightExe = $pyrightResolution.Executable
 
     $sourceRoot = Join-Path $GeneratedProjectDir "src"
     $packageDir = Join-Path $sourceRoot "python_bindings"
@@ -120,27 +166,7 @@ function Invoke-StrictPythonTypecheck {
         $env:MYPYPATH = $previousMypyPath
     }
 
-    $pyrightExe = $null
-    if ($env:DYNWINRT_PYRIGHT) {
-        if (-not (Test-Path -LiteralPath $env:DYNWINRT_PYRIGHT -PathType Leaf)) {
-            return @{
-                Ok = $false
-                Error = "Configured DYNWINRT_PYRIGHT does not exist: $($env:DYNWINRT_PYRIGHT)"
-            }
-        }
-        $pyrightExe = $env:DYNWINRT_PYRIGHT
-    } else {
-        $pyrightCmd = Get-Command pyright -ErrorAction SilentlyContinue
-        if ($pyrightCmd) { $pyrightExe = $pyrightCmd.Source }
-    }
-
     if (-not $pyrightExe) {
-        if ($env:DYNWINRT_REQUIRE_PYRIGHT -eq "1") {
-            return @{
-                Ok = $false
-                Error = "Python static type check requires pyright (DYNWINRT_REQUIRE_PYRIGHT=1). Set DYNWINRT_PYRIGHT or install pyright on PATH."
-            }
-        }
         Write-Host "  SKIP pyright (not installed; set DYNWINRT_PYRIGHT to enable)" -ForegroundColor DarkYellow
         return @{ Ok = $true; Error = $null }
     }
@@ -183,6 +209,12 @@ function Invoke-StrictPythonComTypecheck {
         [Parameter(Mandatory = $true)][string]$WorkingDir
     )
 
+    $pyrightResolution = Resolve-PyrightExecutable
+    if (-not $pyrightResolution.Ok) {
+        return @{ Ok = $false; Error = $pyrightResolution.Error }
+    }
+    $pyrightExe = $pyrightResolution.Executable
+
     $comPackageDir = Join-Path $GeneratedComRoot "com"
     if (-not (Test-Path -LiteralPath $comPackageDir -PathType Container)) {
         return @{ Ok = $false; Error = "Generated Python COM package directory does not exist: $comPackageDir" }
@@ -201,27 +233,7 @@ function Invoke-StrictPythonComTypecheck {
         $env:MYPYPATH = $previousMypyPath
     }
 
-    $pyrightExe = $null
-    if ($env:DYNWINRT_PYRIGHT) {
-        if (-not (Test-Path -LiteralPath $env:DYNWINRT_PYRIGHT -PathType Leaf)) {
-            return @{
-                Ok = $false
-                Error = "Configured DYNWINRT_PYRIGHT does not exist: $($env:DYNWINRT_PYRIGHT)"
-            }
-        }
-        $pyrightExe = $env:DYNWINRT_PYRIGHT
-    } else {
-        $pyrightCmd = Get-Command pyright -ErrorAction SilentlyContinue
-        if ($pyrightCmd) { $pyrightExe = $pyrightCmd.Source }
-    }
-
     if (-not $pyrightExe) {
-        if ($env:DYNWINRT_REQUIRE_PYRIGHT -eq "1") {
-            return @{
-                Ok = $false
-                Error = "Python Classic COM static type check requires pyright (DYNWINRT_REQUIRE_PYRIGHT=1). Set DYNWINRT_PYRIGHT or install pyright on PATH."
-            }
-        }
         Write-Host "  SKIP pyright (not installed; set DYNWINRT_PYRIGHT to enable)" -ForegroundColor DarkYellow
         return @{ Ok = $true; Error = $null }
     }

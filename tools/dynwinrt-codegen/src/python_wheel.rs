@@ -6,13 +6,16 @@
 //! Produces standard, deterministic DEFLATE-compressed ZIP wheels directly from a
 //! generated Python package directory without invoking Python or any external build frontend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec;
 use sha2::{Digest, Sha256};
 
-use dynwinrt_codegen::codegen::package::{PythonDistributionMetadata, normalize_pep440_version};
+use dynwinrt_codegen::codegen::package::{
+    PYTHON_COM_ROOT_INIT_PY, PYTHON_COM_ROOT_INIT_PYI, PythonDistributionMetadata,
+    normalize_pep440_version,
+};
 
 use crate::com_output_py::COM_PY_MANIFEST_FILE;
 use crate::output_tx::OutputView;
@@ -57,6 +60,7 @@ pub(crate) fn emit_wheel(
     };
 
     let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut seen_ci = BTreeSet::<String>::new();
     if metadata.has_winrt_package {
         let src_rel = PathBuf::from("src");
         let package_rel = src_rel.join(&metadata.import_name);
@@ -99,6 +103,9 @@ pub(crate) fn emit_wheel(
                 project_root.display_path(&init_rel).display()
             ));
         }
+        if metadata.include_com_package {
+            check_mixed_com_collision(project_root, &package_rel, &metadata.import_name)?;
+        }
         collect_package_files(
             project_root,
             &package_rel,
@@ -107,6 +114,7 @@ pub(crate) fn emit_wheel(
             &[],
             &[],
             &mut files,
+            &mut seen_ci,
         )?;
     }
 
@@ -154,15 +162,41 @@ pub(crate) fn emit_wheel(
                 ));
             }
         }
+        let com_prefix = format!("{}/com", metadata.import_name);
         collect_package_files(
             project_root,
             &com_rel,
             &com_rel,
-            "com",
+            &com_prefix,
             &[COM_PY_MANIFEST_FILE],
             &["unsafe"],
             &mut files,
+            &mut seen_ci,
         )?;
+        if !metadata.has_winrt_package {
+            insert_wheel_file(
+                &mut files,
+                &mut seen_ci,
+                format!("{}/__init__.py", metadata.import_name),
+                PYTHON_COM_ROOT_INIT_PY.as_bytes().to_vec(),
+            )?;
+            if files.contains_key(&format!("{com_prefix}/__init__.pyi")) {
+                insert_wheel_file(
+                    &mut files,
+                    &mut seen_ci,
+                    format!("{}/__init__.pyi", metadata.import_name),
+                    PYTHON_COM_ROOT_INIT_PYI.as_bytes().to_vec(),
+                )?;
+            }
+            if files.contains_key(&format!("{com_prefix}/py.typed")) {
+                insert_wheel_file(
+                    &mut files,
+                    &mut seen_ci,
+                    format!("{}/py.typed", metadata.import_name),
+                    Vec::new(),
+                )?;
+            }
+        }
     }
 
     let dist_info = format!("{dist}-{version}.dist-info");
@@ -286,14 +320,54 @@ pub(crate) fn emit_wheel(
     Ok(wheel_rel)
 }
 
+pub(crate) fn check_mixed_com_collision(
+    project_root: &OutputView<'_>,
+    package_rel: &Path,
+    import_name: &str,
+) -> Result<(), String> {
+    if !project_root.is_dir(package_rel) {
+        return Ok(());
+    }
+    for entry in project_root.read_dir(package_rel)? {
+        let name = entry.file_name.to_string_lossy();
+        if name.eq_ignore_ascii_case("com")
+            || name.eq_ignore_ascii_case("com.py")
+            || name.eq_ignore_ascii_case("com.pyi")
+        {
+            return Err(format!(
+                "Cannot package mixed WinRT + Classic COM bindings: WinRT package '{}' already \
+                 contains '{}', which collides with the packaged '{import_name}.com' subpackage",
+                project_root.display_path(package_rel).display(),
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn insert_wheel_file(
+    out: &mut BTreeMap<String, Vec<u8>>,
+    seen_ci: &mut BTreeSet<String>,
+    arcname: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    if !seen_ci.insert(arcname.to_ascii_lowercase()) || out.insert(arcname.clone(), data).is_some()
+    {
+        return Err(format!("Duplicate wheel archive entry '{arcname}'"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_package_files(
     project_root: &OutputView<'_>,
     package_root: &Path,
     current: &Path,
-    import_name: &str,
+    archive_prefix: &str,
     exclude_root_files: &[&str],
     exclude_root_dirs: &[&str],
     out: &mut BTreeMap<String, Vec<u8>>,
+    seen_ci: &mut BTreeSet<String>,
 ) -> Result<(), String> {
     let at_root = current == package_root;
     let entries = project_root.read_dir(current)?;
@@ -317,10 +391,11 @@ fn collect_package_files(
                 project_root,
                 package_root,
                 logical_rel,
-                import_name,
+                archive_prefix,
                 exclude_root_files,
                 exclude_root_dirs,
                 out,
+                seen_ci,
             )?;
         } else if entry.is_file {
             if name_str.ends_with(".pyc") || name_str.ends_with(".pyo") {
@@ -340,19 +415,19 @@ fn collect_package_files(
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            let arcname = format!("{import_name}/{rel_posix}");
+            let arcname = format!("{archive_prefix}/{rel_posix}");
             let data = project_root.read(logical_rel).map_err(|error| {
                 format!(
                     "Failed to read {}: {error}",
                     project_root.display_path(logical_rel).display()
                 )
             })?;
-            if out.insert(arcname.clone(), data).is_some() {
-                return Err(format!(
-                    "Duplicate wheel archive entry '{arcname}' while packaging '{}'",
+            insert_wheel_file(out, seen_ci, arcname, data).map_err(|error| {
+                format!(
+                    "{error} while packaging '{}'",
                     project_root.display_path(logical_rel).display()
-                ));
-            }
+                )
+            })?;
         }
     }
     Ok(())
@@ -624,7 +699,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_wheel_packages_com_only_excludes_manifest_and_rejects_mixed_com_collision() {
+    fn emit_wheel_packages_com_only_under_import_name_and_rejects_mixed_com_subpackage_collision() {
         let root = std::env::temp_dir().join(format!(
             "dynwinrt-wheel-com-only-{}-{}",
             std::process::id(),
@@ -635,6 +710,7 @@ mod tests {
         fs::create_dir_all(root.join("com/unsafe")).unwrap();
         fs::create_dir_all(root.join("com/__pycache__")).unwrap();
         fs::write(root.join("com/__init__.py"), "# Generated\n").unwrap();
+        fs::write(root.join("com/__init__.pyi"), "# Generated\n").unwrap();
         fs::write(root.join("com/_com_runtime.py"), "# Generated\n").unwrap();
         fs::write(root.join("com/py.typed"), "").unwrap();
         fs::write(
@@ -670,13 +746,16 @@ mod tests {
             "demo_com-0.1.0rc25-py3-none-any.whl"
         );
         assert!(com_meta.entry_points.is_empty());
-        assert_eq!(com_meta.top_level_packages().unwrap(), vec!["com"]);
+        assert_eq!(com_meta.top_level_packages().unwrap(), vec!["demo_com"]);
 
-        // Mixed WinRT + Classic COM where import_name == "com" must fail closed.
+        // Mixed WinRT + Classic COM where src/<import_name>/com already exists must fail closed.
+        fs::create_dir_all(root.join("src/demo_com/com")).unwrap();
+        fs::write(root.join("src/demo_com/__init__.py"), "# Generated\n").unwrap();
+        fs::write(root.join("src/demo_com/com/__init__.py"), "# WinRT Com\n").unwrap();
         let colliding = PythonDistributionMetadata::with_packages(
             &PythonPackageManifestInput {
-                distribution_name: "com",
-                import_name: "com",
+                distribution_name: "demo-com",
+                import_name: "demo_com",
                 package_version: "0.1.0",
                 runtime_version: "0.1.0",
                 namespace_packages: &[],
@@ -688,7 +767,7 @@ mod tests {
         );
         let err = emit_wheel(&view, &colliding, None).unwrap_err();
         assert!(
-            err.contains("occupy the top-level `com` package"),
+            err.contains("collides with the packaged 'demo_com.com' subpackage"),
             "expected collision diagnostic: {err}"
         );
 

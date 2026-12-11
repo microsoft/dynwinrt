@@ -6,9 +6,8 @@
 from __future__ import annotations
 
 from pathlib import Path
-import tempfile
 
-from _helpers import setup_generated_imports
+from _helpers import setup_generated_imports, temp_directory
 
 CLSID_SHELL_LINK = "00021401-0000-0000-C000-000000000046"
 
@@ -25,11 +24,12 @@ def main() -> None:
         create_win32_find_dataw,
     )
 
-    with ComApartment(COINIT_APARTMENTTHREADED), tempfile.TemporaryDirectory() as td:
-        target = Path(td) / "target_doc.txt"
+    with ComApartment(COINIT_APARTMENTTHREADED), temp_directory() as td_path:
+        td = str(td_path)
+        target = td_path / "target_doc.txt"
         payload = b"dynwinrt python classic com shell link payload"
         target.write_bytes(payload)
-        lnk_path = Path(td) / "roundtrip.lnk"
+        lnk_path = td_path / "roundtrip.lnk"
 
         raw = co_create_instance(CLSID_SHELL_LINK, IShellLinkW.IID)
         with IShellLinkW.from_value(raw) as link:

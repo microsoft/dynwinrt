@@ -1242,16 +1242,6 @@ fn run() -> Result<(), String> {
                     PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
                 let has_existing_winrt =
                     output_view.is_file(layout.package_prefix().join("__init__.py"));
-                if (has_winrt_selection || has_existing_winrt)
-                    && layout.import_name.eq_ignore_ascii_case("com")
-                {
-                    return Err(
-                        "Cannot package mixed WinRT + Classic COM bindings when --output leaf normalizes to \
-                         'com' because both WinRT (`src/com/`) and Classic COM (`com/`) would occupy the \
-                         top-level `com` package; choose a different --output directory name."
-                            .into(),
-                    );
-                }
                 if !has_winrt_selection && !has_existing_winrt && bootstrap.is_some() {
                     return Err(
                         "--winappsdk-version requires a WinRT package in src/<import_name>/; \
@@ -7078,6 +7068,9 @@ fn python_distribution_metadata_view(
     let pkg_prefix = layout.package_prefix();
     let include_com_package = is_manifest_owned_py_com_dir_view(output, Path::new("com"));
     let has_winrt_package = output.is_file(pkg_prefix.join("__init__.py")) || !include_com_package;
+    if has_winrt_package && include_com_package {
+        python_wheel::check_mixed_com_collision(output, &pkg_prefix, import_name)?;
+    }
     let namespace_packages = if has_winrt_package && output.is_dir(&pkg_prefix) {
         collect_python_namespace_packages_view(&output.scoped(&pkg_prefix))?
     } else {
