@@ -1058,3 +1058,308 @@ fn unemitted_enums_and_retained_interfaces_deduplicate_locally_without_importing
     );
     assert!(js.contains("const _et_Tone = () =>"), "{js}");
 }
+
+#[test]
+fn non_ascii_utf8_identifiers_and_jsdoc_with_repeated_descriptors_do_not_panic_and_parse_cleanly() {
+    let tmp = support::TempDir::new("bundle-dedup-utf8");
+    let winmd = tmp.path().join("Utf8Dedup.winmd");
+    let xml = tmp.path().join("Utf8Dedup.xml");
+
+    let ns = "Contoso.Utf8Dedup";
+    let mut file = writer::File::new("Utf8Dedup");
+    let obj_ref = file.TypeRef("System", "Object");
+    let vt_ref = file.TypeRef("System", "ValueType");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    add_enum(
+        &mut file,
+        ns,
+        "Tone",
+        false,
+        &[("Muted", Value::I32(-1)), ("Bright", Value::I32(1))],
+    );
+    add_enum(
+        &mut file,
+        ns,
+        "Caps",
+        true,
+        &[("None", Value::U32(0)), ("High", Value::U32(0x8000_0000))],
+    );
+
+    // Struct with primitive fields (type names are ASCII per JS identity rules;
+    // method names, parameter names, and JSDoc carry non-ASCII multi-byte UTF-8)
+    let _pt = file.TypeDef(
+        ns,
+        "CafePoint",
+        writer::TypeDefOrRef::TypeRef(vt_ref),
+        TypeAttributes::Public
+            | TypeAttributes::Sealed
+            | TypeAttributes::SequentialLayout
+            | TypeAttributes::WindowsRuntime,
+    );
+    file.Field("X", &Type::F64, FieldAttributes::Public);
+    file.Field("Y", &Type::F64, FieldAttributes::Public);
+
+    let tone_ty = Type::named(ns, "Tone");
+    let caps_ty = Type::named(ns, "Caps");
+    let pt_ty = Type::named(ns, "CafePoint");
+    let cls_ty = Type::named(ns, "CafeControl");
+
+    // Interface with accented and CJK method & parameter names repeating enum,
+    // struct, and runtimeClass descriptors so both hoisters scan across multi-byte UTF-8.
+    let icafe = file.TypeDef(
+        ns,
+        "ICafeControl",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(icafe), 0x6101);
+    for mname in ["Applé", "Café", "Résultat", "日本語Op"] {
+        file.MethodDef(
+            mname,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: cls_ty.clone(),
+                types: vec![tone_ty.clone(), caps_ty.clone(), pt_ty.clone()],
+            },
+            method_flags,
+            MethodImplAttributes::default(),
+        );
+        file.Param("caféTone", 1, ParamAttributes::In);
+        file.Param("caps", 2, ParamAttributes::In);
+        file.Param("point", 3, ParamAttributes::In);
+    }
+
+    let cdef = file.TypeDef(
+        ns,
+        "CafeControl",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let def_impl = file.InterfaceImpl(cdef, &Type::named(ns, "ICafeControl"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(def_impl));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+    fs::write(
+        &xml,
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<doc>
+  <members>
+    <member name="T:{ns}.CafeControl"><summary>Café control — テスト → non-ASCII JSDoc.</summary></member>
+    <member name="M:{ns}.CafeControl.Applé({ns}.Tone,{ns}.Caps,{ns}.CafePoint)"><summary>Applé — résume 日本語.</summary></member>
+  </members>
+</doc>
+"#
+        ),
+    )
+    .unwrap();
+
+    for format in ["cjs", "esm"] {
+        let out = tmp.path().join(format!("gen_{format}"));
+        let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                ns,
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("run dynwinrt-codegen on UTF-8 WinMD");
+        assert!(
+            run.status.success(),
+            "UTF-8 codegen ({format}) panicked or failed:\n{}\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let ns_dir = out.join("contoso/utf8-dedup");
+        let cafe_js = fs::read_to_string(ns_dir.join("CafeControl.js")).unwrap();
+        let icafe_js = fs::read_to_string(ns_dir.join("ICafeControl.js")).unwrap();
+        assert!(!cafe_js.contains("__DWRT_REF__"), "{cafe_js}");
+        assert!(!icafe_js.contains("__DWRT_REF__"), "{icafe_js}");
+        assert!(cafe_js.contains("applé("), "{cafe_js}");
+        assert!(cafe_js.contains("café("), "{cafe_js}");
+        assert!(cafe_js.contains("日本語Op("), "{cafe_js}");
+        assert!(cafe_js.contains("Café control — テスト"), "{cafe_js}");
+        assert!(icafe_js.contains("applé("), "{icafe_js}");
+        // Verify repeated enum & signature descriptors were hoisted across the non-ASCII module!
+        assert!(icafe_js.contains("const _et_Tone = () =>"), "{icafe_js}");
+        assert!(
+            icafe_js.contains("const _rt_CafeControl = () =>"),
+            "{icafe_js}"
+        );
+        assert!(
+            icafe_js.contains("const _st_CafePoint = () =>"),
+            "{icafe_js}"
+        );
+
+        for entry in fs::read_dir(&ns_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "js") {
+                let check = Command::new("node")
+                    .arg("--check")
+                    .arg(&p)
+                    .output()
+                    .expect("run node --check");
+                assert!(
+                    check.status.success(),
+                    "node --check ({format}) failed on {}:\n{}",
+                    p.display(),
+                    String::from_utf8_lossy(&check.stderr)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn class_named_dunder_lg_avoids_duplicate_cjs_lazy_helper_declaration() {
+    let tmp = support::TempDir::new("bundle-dedup-dunder-lg");
+    let winmd = tmp.path().join("DunderLg.winmd");
+
+    let ns = "Contoso.DunderLg";
+    let mut file = writer::File::new("DunderLg");
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    // Two distinct sibling classes (`PeerA`, `PeerB`) so `__lg.js` has >= 2
+    // single-symbol lazy sibling imports and triggers the lazy-getter helper!
+    for (idx, peer) in ["PeerA", "PeerB"].into_iter().enumerate() {
+        let ipeer = file.TypeDef(
+            ns,
+            &format!("I{peer}"),
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        add_guid(
+            &mut file,
+            writer::HasAttribute::TypeDef(ipeer),
+            0x7100 + idx as u32,
+        );
+        file.MethodDef(
+            "get_Id",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::I32,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+        let pcls = file.TypeDef(
+            ns,
+            peer,
+            writer::TypeDefOrRef::TypeRef(obj_ref),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let pimp = file.InterfaceImpl(pcls, &Type::named(ns, &format!("I{peer}")));
+        add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(pimp));
+    }
+
+    let ilg = file.TypeDef(ns, "I__lg", writer::TypeDefOrRef::default(), iface_flags);
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ilg), 0x7200);
+    file.MethodDef(
+        "GetA",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "PeerA"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "GetB",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::named(ns, "PeerB"),
+            types: vec![],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    let lg_cls = file.TypeDef(
+        ns,
+        "__lg",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let lg_imp = file.InterfaceImpl(lg_cls, &Type::named(ns, "I__lg"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(lg_imp));
+
+    fs::write(&winmd, file.into_stream()).unwrap();
+    let out = tmp.path().join("gen_cjs");
+    let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args(["--namespace", ns, "--lang", "js", "--output"])
+        .arg(&out)
+        .output()
+        .expect("run dynwinrt-codegen on __lg class");
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let lg_js_path = out.join("contoso/dunder-lg/__lg.js");
+    let lg_js = fs::read_to_string(&lg_js_path).unwrap();
+    assert!(
+        !lg_js.contains("const __lg ="),
+        "__lg.js must not emit conflicting `const __lg =`:\n{lg_js}"
+    );
+    assert!(
+        lg_js.contains("const __lg1 ="),
+        "__lg.js should emit non-colliding lazy helper `const __lg1 =`:\n{lg_js}"
+    );
+
+    let check = Command::new("node")
+        .arg("--check")
+        .arg(&lg_js_path)
+        .output()
+        .expect("run node --check on __lg.js");
+    assert!(
+        check.status.success(),
+        "node --check failed on __lg.js:\n{}\n{lg_js}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    write_mock_runtime(&out, false);
+    let smoke = Command::new("node")
+        .args([
+            "-e",
+            "const assert = require('node:assert/strict'); \
+             const { __lg } = require('./contoso/dunder-lg/__lg.js'); \
+             assert.equal(typeof __lg, 'function');",
+        ])
+        .current_dir(&out)
+        .output()
+        .expect("run node smoke on __lg.js");
+    assert!(
+        smoke.status.success(),
+        "node smoke failed:\n{}",
+        String::from_utf8_lossy(&smoke.stderr)
+    );
+}

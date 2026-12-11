@@ -119,21 +119,32 @@ pub(super) fn convert_to_cjs_with_lazy(
         byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
     }
 
+    fn is_js_ident_unicode_char(ch: char) -> bool {
+        ch.is_alphanumeric() || ch == '_' || ch == '$'
+    }
+
     fn contains_ident(haystack: &str, ident: &str) -> bool {
         if ident.is_empty() {
             return false;
         }
-        let bytes = haystack.as_bytes();
         let mut offset = 0;
         while let Some(pos) = haystack[offset..].find(ident) {
             let start = offset + pos;
             let end = start + ident.len();
-            let left_ok = start == 0 || !is_js_ident_char(bytes[start - 1]);
-            let right_ok = end == bytes.len() || !is_js_ident_char(bytes[end]);
+            let left_ok = start == 0
+                || !haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_js_ident_unicode_char);
+            let right_ok = end == haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_js_ident_unicode_char);
             if left_ok && right_ok {
                 return true;
             }
-            offset = start + 1;
+            offset = start + haystack[start..].chars().next().map_or(1, char::len_utf8);
         }
         false
     }
@@ -263,10 +274,47 @@ pub(super) fn convert_to_cjs_with_lazy(
     }
 
     if single_lazy_modules.len() >= 2 {
-        out.push_str("const __lg = (f, k) => { let m; return () => (m ??= f())[k]; };\n");
+        let mut reserved_idents: std::collections::HashSet<String> = bare_idents
+            .iter()
+            .copied()
+            .chain(marked_refs.iter().copied())
+            .map(str::to_string)
+            .collect();
+        for name in &exported_names {
+            reserved_idents.insert(name.clone());
+        }
+        for (symbols, _) in &runtime_imports {
+            for sym in symbols {
+                reserved_idents.insert(sym.clone());
+            }
+        }
+        for (module, symbols) in &sibling_symbols {
+            let var_name = sanitize_ident(module);
+            reserved_idents.insert(format!("__m_{var_name}"));
+            reserved_idents.insert(format!("__load_{var_name}"));
+            for sym in symbols {
+                reserved_idents.insert(sym.clone());
+                reserved_idents.insert(format!("__get_{sym}"));
+            }
+        }
+        let lg_ident = if !reserved_idents.contains("__lg") {
+            "__lg".to_string()
+        } else {
+            let mut suffix = 1usize;
+            loop {
+                let candidate = format!("__lg{suffix}");
+                if !reserved_idents.contains(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        };
+        out.push_str(&format!(
+            "const {lg_ident} = (f, k) => {{ let m; return () => (m ??= f())[k]; }};\n"
+        ));
         for (module, sym) in single_lazy_modules {
             out.push_str(&format!(
-                "const __get_{sym} = __lg(() => require('./{module}.js'), '{sym}');\n"
+                "const __get_{sym} = {lg_ident}(() => require('./{module}.js'), '{sym}');\n"
             ));
         }
     } else {
@@ -504,6 +552,31 @@ const IID_MyHandler2 = 'unrelated-prefix';\n";
             sanitize_ident("../../microsoft/ui/drag/drop/Widget")
         );
     }
+
+    #[test]
+    fn dunder_lg_helper_avoids_collision_with_class_named_dunder_lg() {
+        let esm = "\
+import { Foo } from './Foo.js';\n\
+import { Bar } from './Bar.js';\n\
+export class __lg {\n\
+  make() { return [__DWRT_REF__Foo__, __DWRT_REF__Bar__]; }\n\
+}\n";
+
+        let cjs = convert_to_cjs_with_lazy(esm, &HashSet::new());
+
+        assert!(
+            !cjs.contains("const __lg ="),
+            "must not redeclare __lg when class __lg exists:\n{cjs}"
+        );
+        assert!(
+            cjs.contains("const __lg1 = (f, k) =>"),
+            "expected fallback helper __lg1:\n{cjs}"
+        );
+        assert!(cjs.contains("const __get_Foo = __lg1("), "{cjs}");
+        assert!(cjs.contains("const __get_Bar = __lg1("), "{cjs}");
+        assert!(cjs.contains("class __lg {"), "{cjs}");
+        assert!(cjs.contains("exports.__lg = __lg;"), "{cjs}");
+    }
 }
 
 /// Parse `import { A, B } from 'source';` (single-line). Returns Some(symbols, source)
@@ -639,7 +712,7 @@ fn extract_export_decl_name(line: &str) -> Option<String> {
     // Take chars until whitespace, `(`, `=`, `{`, or end.
     let name: String = rest_after_kw
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$')
         .collect();
     if name.is_empty() { None } else { Some(name) }
 }
@@ -701,7 +774,7 @@ pub(super) fn resolve_ref_markers(
         let name_ok = !name.is_empty()
             && name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$');
         if !name_ok {
             // Not a real marker — emit prefix literally and continue scanning
             // after it. This lets us recover gracefully if a marker-like

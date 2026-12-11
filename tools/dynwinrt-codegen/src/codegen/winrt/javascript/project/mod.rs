@@ -1943,14 +1943,31 @@ fn finalize_projected_file_shared_imports(file: &mut ProjectedFile) {
             if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
                 let start = i;
                 i += 1;
-                while i < len
-                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-                {
-                    i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c < 0x80 {
+                        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    } else if let Some(ch) = text[i..].chars().next()
+                        && ch.is_alphanumeric()
+                    {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
                 }
                 let tok = &text[start..i];
                 if (tok.starts_with("_m") && tok.len() > 2) || tok.starts_with("_getIter_") {
                     accessors.insert(tok.to_string());
+                }
+            } else if b >= 0x80 {
+                if let Some(ch) = text[i..].chars().next() {
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
                 }
             } else {
                 i += 1;
@@ -1970,8 +1987,8 @@ fn finalize_projected_file_shared_imports(file: &mut ProjectedFile) {
             let name = &rest[..end];
             if !name.is_empty()
                 && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
             {
                 enums.insert(name.to_string());
                 cursor = start + end + REF_MARKER_SUFFIX.len();

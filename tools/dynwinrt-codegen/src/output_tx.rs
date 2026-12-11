@@ -1118,7 +1118,7 @@ impl<'a> OutputView<'a> {
 
         enum BatchClassification {
             Unchanged,
-            NeedsWrite { preexisting_in_stage: bool },
+            NeedsWrite { prior_staged_bytes: Option<Vec<u8>> },
         }
 
         // Phase 1: Deterministic path normalization, hygiene, and Windows
@@ -1285,25 +1285,73 @@ impl<'a> OutputView<'a> {
                 Ok(vec![WriteOutcome::Written; prepared.len()])
             }
             OutputViewInner::Transaction(tx) => {
-                // Reject any base symlink/reparse point along ancestor dirs or target files.
-                for (anc_key, anc_rel) in &all_ancestors {
-                    if tx.base_index.links.contains_key(anc_key) {
-                        return Err(format!(
-                            "Refusing to write through linked directory '{}'",
-                            tx.final_dir.join(anc_rel).display()
-                        ));
+                // Reject any base symlink/reparse point, untombstoned base file
+                // colliding with a parent directory, staged non-directory parent,
+                // or untombstoned base directory colliding with a target file.
+                {
+                    let tombstones = tx.tombstones.read().unwrap();
+                    for (anc_key, anc_rel) in &all_ancestors {
+                        if tx.base_index.links.contains_key(anc_key) {
+                            return Err(format!(
+                                "Refusing to write through linked directory '{}'",
+                                tx.final_dir.join(anc_rel).display()
+                            ));
+                        }
+                        let stage_p = tx.stage_dir.join(anc_rel);
+                        match fs::symlink_metadata(fs_path(&stage_p)) {
+                            Ok(meta) => {
+                                if is_link_or_reparse_point(&meta) {
+                                    return Err(format!(
+                                        "Refusing to write through linked directory '{}'",
+                                        stage_p.display()
+                                    ));
+                                }
+                                if !meta.is_dir() {
+                                    return Err(format!(
+                                        "Generated parent '{}' is not a directory",
+                                        stage_p.display()
+                                    ));
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                if tx.base_index.files.contains_key(anc_key)
+                                    && !tombstones.files.contains_key(anc_key)
+                                {
+                                    return Err(format!(
+                                        "Generated parent '{}' is not a directory",
+                                        tx.final_dir.join(anc_rel).display()
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                return Err(format!(
+                                    "Failed to inspect {}: {e}",
+                                    stage_p.display()
+                                ));
+                            }
+                        }
                     }
-                }
-                for entry in &prepared {
-                    if tx.base_index.links.contains_key(&entry.windows_key) {
-                        return Err(format!(
-                            "Refusing to write through linked file '{}'",
-                            tx.final_dir.join(&entry.full_rel).display()
-                        ));
+                    for entry in &prepared {
+                        if tx.base_index.links.contains_key(&entry.windows_key) {
+                            return Err(format!(
+                                "Refusing to write through linked file '{}'",
+                                tx.final_dir.join(&entry.full_rel).display()
+                            ));
+                        }
+                        if tx.base_index.dirs.contains_key(&entry.windows_key)
+                            && !tombstones.dirs.contains_key(&entry.windows_key)
+                        {
+                            return Err(format!(
+                                "Refusing to overwrite existing directory '{}' with a file",
+                                tx.final_dir.join(&entry.full_rel).display()
+                            ));
+                        }
                     }
                 }
 
                 // Phase 2: Read-only classification against stage_dir and immutable final_dir.
+                // Any pre-existing staged file that will be overwritten has its prior bytes
+                // snapshotted here so a mid-batch failure can restore stage_dir completely.
                 let classify_one =
                     |entry: &PreparedBatchEntry<'_>| -> Result<BatchClassification, String> {
                         let stage_target = tx.stage_dir.join(&entry.full_rel);
@@ -1315,15 +1363,20 @@ impl<'a> OutputView<'a> {
                                         stage_target.display()
                                     ));
                                 }
-                                if meta.is_file()
-                                    && meta.len() == entry.bytes.len() as u64
-                                    && fs::read(fs_path(&stage_target)).ok().as_deref()
-                                        == Some(entry.bytes)
-                                {
+                                if meta.is_dir() {
+                                    return Err(format!(
+                                        "Refusing to overwrite staged directory '{}' with a file",
+                                        stage_target.display()
+                                    ));
+                                }
+                                let existing = fs::read(fs_path(&stage_target)).map_err(|e| {
+                                    format!("Failed to read {}: {e}", stage_target.display())
+                                })?;
+                                if existing == entry.bytes {
                                     return Ok(BatchClassification::Unchanged);
                                 }
                                 Ok(BatchClassification::NeedsWrite {
-                                    preexisting_in_stage: true,
+                                    prior_staged_bytes: Some(existing),
                                 })
                             }
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1341,7 +1394,7 @@ impl<'a> OutputView<'a> {
                                     }
                                 }
                                 Ok(BatchClassification::NeedsWrite {
-                                    preexisting_in_stage: false,
+                                    prior_staged_bytes: None,
                                 })
                             }
                             Err(e) => {
@@ -1369,20 +1422,24 @@ impl<'a> OutputView<'a> {
 
                 // Phase 3: Deterministically pre-create unique staged parent
                 // directories ONLY for entries that will be written to stage_dir.
+                struct StageWriteTask<'b> {
+                    target: PathBuf,
+                    display: &'b str,
+                    windows_key: &'b str,
+                    bytes: &'b [u8],
+                    prior_staged_bytes: Option<Vec<u8>>,
+                }
+
                 let mut parents_to_create: BTreeMap<String, PathBuf> = BTreeMap::new();
-                let mut write_tasks: Vec<(usize, PathBuf, &str, &str, &[u8], bool)> = Vec::new();
+                let mut write_tasks: Vec<StageWriteTask<'_>> = Vec::new();
                 let mut outcomes = Vec::with_capacity(prepared.len());
 
-                for (idx, (entry, classification)) in
-                    prepared.iter().zip(classifications.iter()).enumerate()
-                {
+                for (entry, classification) in prepared.iter().zip(classifications.into_iter()) {
                     match classification {
                         BatchClassification::Unchanged => {
                             outcomes.push(WriteOutcome::Unchanged);
                         }
-                        BatchClassification::NeedsWrite {
-                            preexisting_in_stage,
-                        } => {
+                        BatchClassification::NeedsWrite { prior_staged_bytes } => {
                             if let Some(parent) = entry.full_rel.parent()
                                 && !parent.as_os_str().is_empty()
                             {
@@ -1391,14 +1448,13 @@ impl<'a> OutputView<'a> {
                                     .entry(parent_key)
                                     .or_insert_with(|| parent.to_path_buf());
                             }
-                            write_tasks.push((
-                                idx,
-                                tx.stage_dir.join(&entry.full_rel),
-                                entry.display.as_str(),
-                                entry.windows_key.as_str(),
-                                entry.bytes,
-                                *preexisting_in_stage,
-                            ));
+                            write_tasks.push(StageWriteTask {
+                                target: tx.stage_dir.join(&entry.full_rel),
+                                display: entry.display.as_str(),
+                                windows_key: entry.windows_key.as_str(),
+                                bytes: entry.bytes,
+                                prior_staged_bytes,
+                            });
                             outcomes.push(WriteOutcome::Written);
                         }
                     }
@@ -1407,20 +1463,15 @@ impl<'a> OutputView<'a> {
                 let created_parents = create_unique_parents(&tx.stage_dir, &parents_to_create)?;
 
                 // Phase 4: Execute staged file writes (parallel above threshold).
-                let execute_write = |(_, target, display, windows_key, bytes, _): &(
-                    usize,
-                    PathBuf,
-                    &str,
-                    &str,
-                    &[u8],
-                    bool,
-                )|
-                 -> Result<(), String> {
-                    if fail_on_windows_key.is_some_and(|key| key == *windows_key) {
-                        return Err(format!("Injected staged write failure for '{display}'"));
+                let execute_write = |task: &StageWriteTask<'_>| -> Result<(), String> {
+                    if fail_on_windows_key.is_some_and(|key| key == task.windows_key) {
+                        return Err(format!(
+                            "Injected staged write failure for '{}'",
+                            task.display
+                        ));
                     }
-                    fs::write(fs_path(target), bytes)
-                        .map_err(|e| format!("Failed to write {}: {e}", target.display()))
+                    fs::write(fs_path(&task.target), task.bytes)
+                        .map_err(|e| format!("Failed to write {}: {e}", task.target.display()))
                 };
 
                 let write_results: Vec<Result<(), String>> =
@@ -1439,14 +1490,16 @@ impl<'a> OutputView<'a> {
                     .iter()
                     .find_map(|res| res.as_ref().err().cloned());
                 if let Some(err) = first_error {
-                    // Clean up any newly staged files and empty parent directories
-                    // created by this failed batch before returning the error;
-                    // tombstones and final_dir remain untouched.
-                    for ((_, target, _, _, _, preexisting), res) in
-                        write_tasks.iter().zip(write_results.iter())
-                    {
-                        if !*preexisting && res.is_ok() {
-                            let _ = fs::remove_file(fs_path(target));
+                    // Restore any pre-existing staged files to their prior bytes,
+                    // remove all newly staged targets (including any partially
+                    // written target whose write returned an error), and remove
+                    // newly created empty parent directories deepest-first;
+                    // tombstones and final_dir remain completely untouched.
+                    for task in &write_tasks {
+                        if let Some(prior_bytes) = &task.prior_staged_bytes {
+                            let _ = fs::write(fs_path(&task.target), prior_bytes);
+                        } else {
+                            let _ = fs::remove_file(fs_path(&task.target));
                         }
                     }
                     for dir in created_parents.iter().rev() {
@@ -5195,6 +5248,109 @@ mod tests {
             ensure_no_orphaned_transaction_artifacts(&parent, &leaf).is_ok(),
             "no orphaned transaction artifacts may remain after failed parallel batch rollback"
         );
+        assert_eq!(snapshot_files(&output), before);
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn parallel_staged_batch_failure_restores_preexisting_staged_files() {
+        let output = tx_test_dir("batch-restore-preexisting");
+        fs::create_dir_all(&output).unwrap();
+
+        let tx = OutputTransaction::begin(&output).unwrap();
+        let stage_dir = tx.stage_dir().to_path_buf();
+        {
+            let view = tx.view();
+            // Pre-stage a file before the failing parallel batch runs.
+            view.write_str("ns/PreStaged.js", "prior staged content\n")
+                .unwrap();
+
+            // Build a parallel batch (>= 16 files) that overwrites `ns/PreStaged.js`
+            // and also adds new files, with a sibling write failing mid-batch.
+            let mut batch: Vec<(String, String)> = (0..24)
+                .map(|i| {
+                    (
+                        format!("new_ns/sub_{}/File{i:02}.js", i % 3),
+                        format!("// new file {i}\n"),
+                    )
+                })
+                .collect();
+            batch.insert(
+                0,
+                (
+                    "ns/PreStaged.js".to_string(),
+                    "corrupted replacement from failing batch\n".to_string(),
+                ),
+            );
+
+            let err = view
+                .write_bytes_batch_impl(&batch, 4, Some("new_ns/sub_1/file13.js"))
+                .unwrap_err();
+            assert!(err.contains("Injected staged write failure"), "{err}");
+
+            // Pre-existing staged file must be restored to its exact prior bytes.
+            assert_eq!(
+                fs::read_to_string(stage_dir.join("ns/PreStaged.js")).unwrap(),
+                "prior staged content\n"
+            );
+            // Newly staged files and parent dirs created by the failing batch must be gone.
+            assert!(
+                !stage_dir.join("new_ns").exists(),
+                "newly created staged directory must be cleaned up on batch failure"
+            );
+        }
+
+        // Committing the transaction must publish only the intact pre-staged file.
+        tx.commit().unwrap();
+        let committed = snapshot_files(&output);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            String::from_utf8(committed["ns/PreStaged.js"].clone()).unwrap(),
+            "prior staged content\n"
+        );
+        fs::remove_dir_all(&output).unwrap();
+    }
+
+    #[test]
+    fn parallel_staged_batch_rejects_untombstoned_base_file_parent_and_base_dir_target() {
+        let output = tx_test_dir("batch-base-conflicts");
+        fs::create_dir_all(output.join("existing_dir")).unwrap();
+        fs::write(output.join("existing_dir/Item.js"), "item\n").unwrap();
+        fs::write(output.join("blocked_parent"), "not a directory\n").unwrap();
+        let before = snapshot_files(&output);
+
+        let tx = OutputTransaction::begin(&output).unwrap();
+        let stage_dir = tx.stage_dir().to_path_buf();
+        {
+            let view = tx.view();
+
+            // 1. Ancestor collides with an untombstoned regular file in base_dir.
+            let parent_conflict = vec![("ok/A.js", "a"), ("blocked_parent/Child.js", "child")];
+            let err = view.write_str_batch(&parent_conflict).unwrap_err();
+            assert!(err.contains("is not a directory"), "{err}");
+            assert!(!stage_dir.join("ok").exists());
+
+            // 2. Target file collides with an untombstoned directory in base_dir.
+            let dir_conflict = vec![("ok/A.js", "a"), ("existing_dir", "file")];
+            let err = view.write_str_batch(&dir_conflict).unwrap_err();
+            assert!(err.contains("existing directory"), "{err}");
+            assert!(!stage_dir.join("ok").exists());
+
+            // 3. Target file collides with a previously staged directory.
+            view.create_dir_all("staged_dir").unwrap();
+            let staged_dir_conflict = vec![("ok/A.js", "a"), ("staged_dir", "file")];
+            let err = view.write_str_batch(&staged_dir_conflict).unwrap_err();
+            assert!(err.contains("staged directory"), "{err}");
+            assert!(!stage_dir.join("ok").exists());
+
+            // 4. Once `blocked_parent` is tombstoned, writing under it succeeds cleanly.
+            view.remove_file("blocked_parent").unwrap();
+            let outcomes = view.write_str_batch(&parent_conflict).unwrap();
+            assert_eq!(outcomes, vec![WriteOutcome::Written, WriteOutcome::Written]);
+        }
+
+        // Abort so final_dir stays untouched and verify rollback.
+        drop(tx);
         assert_eq!(snapshot_files(&output), before);
         fs::remove_dir_all(&output).unwrap();
     }

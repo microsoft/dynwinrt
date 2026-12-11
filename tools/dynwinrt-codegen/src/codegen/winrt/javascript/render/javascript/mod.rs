@@ -37,8 +37,8 @@ fn collect_ref_markers(body: &str) -> std::collections::HashSet<&str> {
         let name = &rest[..suffix_pos];
         if !name.is_empty()
             && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
         {
             found.insert(name);
             cursor = name_start + suffix_pos + suffix.len();
@@ -49,9 +49,21 @@ fn collect_ref_markers(body: &str) -> std::collections::HashSet<&str> {
     found
 }
 
+/// Returns true if `i` (which MUST already be a valid UTF-8 char boundary, e.g.
+/// after matching an ASCII prefix on `bytes[i..]`) is not immediately preceded
+/// by a JS identifier character.
+fn is_left_ident_boundary(text: &str, i: usize) -> bool {
+    i == 0
+        || !text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
 /// Collect JS identifier tokens appearing in executable code (skipping `//` and
-/// `/* ... */` comments while respecting string literals) so native ESM output
-/// only imports symbols that are genuinely referenced by the rendered body.
+/// `/* ... */` comments while respecting string literals) so native ESM and CJS
+/// output only import symbols that are genuinely referenced by the rendered body.
+/// Fully UTF-8 safe for non-ASCII comments, strings, and Unicode identifiers.
 fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
     let mut idents = std::collections::HashSet::new();
     let bytes = code.as_bytes();
@@ -95,13 +107,52 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
             let start = i;
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
+            while i < len {
+                let c = bytes[i];
+                if c < 0x80 {
+                    if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else if let Some(ch) = code[i..].chars().next()
+                    && ch.is_alphanumeric()
+                {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             idents.insert(&code[start..i]);
             continue;
+        }
+        if b >= 0x80 {
+            if let Some(ch) = code[i..].chars().next() {
+                if ch.is_alphanumeric() {
+                    let start = i;
+                    i += ch.len_utf8();
+                    while i < len {
+                        let c = bytes[i];
+                        if c < 0x80 {
+                            if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        } else if let Some(next_ch) = code[i..].chars().next()
+                            && next_ch.is_alphanumeric()
+                        {
+                            i += next_ch.len_utf8();
+                        } else {
+                            break;
+                        }
+                    }
+                    idents.insert(&code[start..i]);
+                    continue;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
         }
         i += 1;
     }
@@ -242,7 +293,10 @@ fn short_enum_ident_from_inline_call(expr: &str) -> String {
 /// Deduplicate repeated inline `DynWinRtType.enumType(...)` calls and repeated
 /// cross-module `__DWRT_REF___enumType_<Name>__(DynWinRtType)` calls within a
 /// single module into lazy helpers declared once above the body.
-fn deduplicate_module_enum_types(body: &str) -> (String, String) {
+fn deduplicate_module_enum_types(
+    body: &str,
+    extra_reserved: &std::collections::HashSet<String>,
+) -> (String, String) {
     const INLINE_PREFIX: &str = "DynWinRtType.enumType(";
     let shared_prefix = format!("{REF_MARKER_PREFIX}_enumType_");
     let shared_tail = format!("{REF_MARKER_SUFFIX}(DynWinRtType)");
@@ -257,6 +311,8 @@ fn deduplicate_module_enum_types(body: &str) -> (String, String) {
     }
 
     let bytes = body.as_bytes();
+    let inline_prefix_bytes = INLINE_PREFIX.as_bytes();
+    let shared_prefix_bytes = shared_prefix.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut spans: Vec<(usize, usize, MatchKind)> = Vec::new();
@@ -299,12 +355,8 @@ fn deduplicate_module_enum_types(body: &str) -> (String, String) {
             }
             continue;
         }
-        let left_boundary = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric()
-                || bytes[i - 1] == b'_'
-                || bytes[i - 1] == b'$');
-        if left_boundary && body[i..].starts_with(INLINE_PREFIX) {
-            let mut j = i + INLINE_PREFIX.len();
+        if bytes[i..].starts_with(inline_prefix_bytes) && is_left_ident_boundary(body, i) {
+            let mut j = i + inline_prefix_bytes.len();
             let mut depth = 1usize;
             while j < len && depth > 0 {
                 let c = bytes[j];
@@ -342,14 +394,14 @@ fn deduplicate_module_enum_types(body: &str) -> (String, String) {
                 continue;
             }
         }
-        if left_boundary && body[i..].starts_with(&shared_prefix) {
-            let name_start = i + shared_prefix.len();
+        if bytes[i..].starts_with(shared_prefix_bytes) && is_left_ident_boundary(body, i) {
+            let name_start = i + shared_prefix_bytes.len();
             if let Some(rel_tail) = body[name_start..].find(&shared_tail) {
                 let name = &body[name_start..name_start + rel_tail];
                 if !name.is_empty()
                     && name
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$')
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
                 {
                     let end = name_start + rel_tail + shared_tail.len();
                     let entry = shared_counts.entry(name.to_string()).or_insert_with(|| {
@@ -372,10 +424,12 @@ fn deduplicate_module_enum_types(body: &str) -> (String, String) {
         return (String::new(), body.to_string());
     }
 
-    let mut reserved: std::collections::HashSet<String> = collect_js_code_identifiers(body)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let mut reserved: std::collections::HashSet<String> = extra_reserved.clone();
+    reserved.extend(
+        collect_js_code_identifiers(body)
+            .into_iter()
+            .map(str::to_string),
+    );
     for marker in collect_ref_markers(body) {
         reserved.insert(marker.to_string());
     }
@@ -399,8 +453,16 @@ fn deduplicate_module_enum_types(body: &str) -> (String, String) {
         std::collections::HashMap::new();
     for name in shared_order {
         if shared_counts[&name] >= 2 {
-            let (helper, _) =
-                allocate_unique_helper_ident(&mut reserved, &format!("_et_{name}"), false);
+            let short: String = name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let base = if short.is_empty() {
+                "_et_Enum".to_string()
+            } else {
+                format!("_et_{short}")
+            };
+            let (helper, _) = allocate_unique_helper_ident(&mut reserved, &base, false);
             let marker = ref_marker(&enum_type_export_name(&name));
             helpers.push_str(&format!("const {helper} = () => {marker}(DynWinRtType);\n"));
             shared_replacements.insert(name, format!("{helper}()"));
@@ -512,11 +574,7 @@ fn deduplicate_sig_type_chunks(
                     }
                     continue;
                 }
-                let left_boundary = i == 0
-                    || !(bytes[i - 1].is_ascii_alphanumeric()
-                        || bytes[i - 1] == b'_'
-                        || bytes[i - 1] == b'$');
-                if left_boundary && chunk[i..].starts_with(prefix) {
+                if bytes[i..].starts_with(prefix.as_bytes()) && is_left_ident_boundary(chunk, i) {
                     let open_paren = chunk[i..].find('(').unwrap();
                     let mut j = i + open_paren + 1;
                     let mut depth = 1usize;
@@ -727,6 +785,37 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
             .map(str::to_string),
     );
 
+    let mut file_reserved: std::collections::HashSet<String> = member_idents.clone();
+    for marker in collect_ref_markers(&members_and_types) {
+        file_reserved.insert(marker.to_string());
+    }
+    for b in &iface_bodies {
+        for marker in collect_ref_markers(b) {
+            file_reserved.insert(marker.to_string());
+        }
+    }
+    for s in &impl_support_chunks {
+        for marker in collect_ref_markers(s) {
+            file_reserved.insert(marker.to_string());
+        }
+    }
+    for imp in &file.imports {
+        if !imp.dts_only {
+            for sym in &imp.symbols {
+                file_reserved.insert(sym.clone());
+            }
+        }
+    }
+    for sym in file.public_exports() {
+        file_reserved.insert(sym);
+    }
+    for sym in file.internal_exports() {
+        file_reserved.insert(sym);
+    }
+    for iid in &file.iid_consts {
+        file_reserved.insert(iid.name.clone());
+    }
+
     let mut regs_code = String::new();
     for reg in &file.registrations {
         if !reg.exported && !member_idents.contains(reg.accessor_name.as_str()) {
@@ -738,7 +827,8 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
                     .accessor_name
                     .strip_prefix("_m")
                     .unwrap_or(&reg.accessor_name);
-                let cache = format!("_rm_{base}");
+                let (cache, _) =
+                    allocate_unique_helper_ident(&mut file_reserved, &format!("_rm_{base}"), false);
                 let marker = ref_marker(&reg.accessor_name);
                 regs_code.push_str(&format!(
                     "let {cache};\nconst {} = (s) => ({cache} ??= {marker})(s);\n\n",
@@ -753,19 +843,18 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
 
     // Deduplicate repeated runtimeClass/structType/parameterized/interface
     // descriptors across registrations + interface implementation plans.
-    let mut sig_reserved = member_idents;
-    sig_reserved.extend(
+    file_reserved.extend(
         collect_js_code_identifiers(&regs_code)
             .into_iter()
             .map(str::to_string),
     );
-    for iid in &file.iid_consts {
-        sig_reserved.insert(iid.name.clone());
+    for marker in collect_ref_markers(&regs_code) {
+        file_reserved.insert(marker.to_string());
     }
     let mut sig_chunks = Vec::with_capacity(1 + impl_support_chunks.len());
     sig_chunks.push(regs_code);
     sig_chunks.extend(impl_support_chunks);
-    let sig_helpers = deduplicate_sig_type_chunks(&mut sig_chunks, &mut sig_reserved);
+    let sig_helpers = deduplicate_sig_type_chunks(&mut sig_chunks, &mut file_reserved);
     let mut sig_iter = sig_chunks.into_iter();
     let mut regs_code = sig_iter.next().unwrap();
 
@@ -777,7 +866,8 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
             let full_accessor = format!("_m{}", iface.name);
             let call_needle = format!("{full_accessor}(");
             if body_chunk.matches(&call_needle).count() >= 3 {
-                let (short_alias, _) = allocate_unique_helper_ident(&mut sig_reserved, "_m", false);
+                let (short_alias, _) =
+                    allocate_unique_helper_ident(&mut file_reserved, "_m", false);
                 *body_chunk = body_chunk.replace(&call_needle, &format!("{short_alias}("));
                 regs_code.push_str(&format!("const {short_alias} = {full_accessor};\n\n"));
             }
@@ -824,7 +914,7 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool) -> String {
     }
     body.push_str(&rest);
 
-    let (enum_helpers, rewritten_body) = deduplicate_module_enum_types(&body);
+    let (enum_helpers, rewritten_body) = deduplicate_module_enum_types(&body, &file_reserved);
     if enum_helpers.is_empty() {
         rewritten_body
     } else {
@@ -851,7 +941,21 @@ fn build_delegate_body(file: &ProjectedFile) -> String {
         body.push_str(&d.projection.support_code);
         body.push_str(&d.projection.factory_body);
     }
-    let (enum_helpers, rewritten_body) = deduplicate_module_enum_types(&body);
+    let mut extra_reserved = std::collections::HashSet::new();
+    for imp in &file.imports {
+        if !imp.dts_only {
+            for sym in &imp.symbols {
+                extra_reserved.insert(sym.clone());
+            }
+        }
+    }
+    for sym in file.public_exports() {
+        extra_reserved.insert(sym);
+    }
+    for sym in file.internal_exports() {
+        extra_reserved.insert(sym);
+    }
+    let (enum_helpers, rewritten_body) = deduplicate_module_enum_types(&body, &extra_reserved);
     if enum_helpers.is_empty() {
         rewritten_body
     } else {
@@ -1425,7 +1529,16 @@ fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &Proje
     out.push_str("}\n");
     if !iface.shared_mixin_members.is_empty() {
         let export_name = interface_mixin_export_name(&iface.name);
-        let cache_name = format!("_cp_{}", iface.name);
+        let mut cp_reserved: std::collections::HashSet<String> = _file
+            .imports
+            .iter()
+            .filter(|imp| !imp.dts_only)
+            .flat_map(|imp| imp.symbols.iter().cloned())
+            .collect();
+        cp_reserved.extend(_file.public_exports());
+        cp_reserved.extend(_file.internal_exports());
+        let (cache_name, _) =
+            allocate_unique_helper_ident(&mut cp_reserved, &format!("_cp_{}", iface.name), false);
         // `var` + hoisted `export function` avoid ESM TDZ when circular
         // `Class <-> Interface` graphs evaluate the class before this interface.
         out.push_str(&format!(
@@ -1901,5 +2014,52 @@ fn render_enum_js(out: &mut String, en: &ProjectedEnum) {
             "let {cache_name};\nexport const {export_name} = (T) => ({cache_name} ??= {});\n",
             en.type_expr
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn descriptor_hoisters_handle_multibyte_utf8_without_panicking() {
+        let body = "\
+// Café — テスト\n\
+class Café {\n\
+  applé() {\n\
+    const a = DynWinRtType.enumType('Contoso.Tone', ['A'], [1]);\n\
+    const b = DynWinRtType.enumType('Contoso.Tone', ['A'], [1]);\n\
+    const c = __DWRT_REF___enumType_Caps__(DynWinRtType);\n\
+    const d = __DWRT_REF___enumType_Caps__(DynWinRtType);\n\
+    const notMatched = CaféDynWinRtType.enumType('Contoso.Tone', ['A'], [1]);\n\
+    return [a, b, c, d, notMatched, `日本語 — ${a}`];\n\
+  }\n\
+}\n";
+        let (helpers, rewritten) = deduplicate_module_enum_types(body, &HashSet::new());
+        assert!(helpers.contains("const _et_Tone = () =>"), "{helpers}");
+        assert!(helpers.contains("const _et_Caps = () =>"), "{helpers}");
+        assert!(rewritten.contains("const a = _et_Tone();"), "{rewritten}");
+        assert!(rewritten.contains("const c = _et_Caps();"), "{rewritten}");
+        assert!(
+            rewritten.contains("CaféDynWinRtType.enumType("),
+            "Unicode identifier prefix must not split as a left boundary:\n{rewritten}"
+        );
+
+        let mut chunks = vec![
+            "/* Café — 日本語 */ const applé = [DynWinRtType.runtimeClass('Contoso.Foo', DynWinRtType.i32()), DynWinRtType.runtimeClass('Contoso.Foo', DynWinRtType.i32()), DynWinRtType.structType('Contoso.Pt', [DynWinRtType.f64()]), DynWinRtType.structType('Contoso.Pt', [DynWinRtType.f64()])];".to_string(),
+        ];
+        let mut reserved = HashSet::from(["_T".to_string(), "_sig".to_string()]);
+        let sig_helpers = deduplicate_sig_type_chunks(&mut chunks, &mut reserved);
+        assert!(
+            sig_helpers.contains("const _rt_Foo = () =>"),
+            "{sig_helpers}"
+        );
+        assert!(
+            sig_helpers.contains("const _st_Pt = () =>"),
+            "{sig_helpers}"
+        );
+        assert!(chunks[0].contains("_rt_Foo()"), "{}", chunks[0]);
+        assert!(chunks[0].contains("_st_Pt()"), "{}", chunks[0]);
     }
 }
