@@ -398,6 +398,11 @@ pub(crate) struct NativeInvocationLeases {
   _raw_com: Vec<crate::com_raw::RawComInvocationLease>,
 }
 
+enum PointerOwnerLeaseSource {
+  RawMemory(std::sync::Arc<crate::com_raw::RawAllocation>),
+  RawCom(std::sync::Arc<crate::com_raw::RawComReference>),
+}
+
 impl NativePointerOwner {
   pub(crate) fn validate(&self) -> napi::Result<()> {
     match self {
@@ -877,21 +882,41 @@ impl DynWinRTValue {
     if self.released.get() {
       return Ok(());
     }
-    if let Some(storage) = self.state.borrow().storage.as_ref() {
-      storage.validate()?;
+    let _guard = self.acquire_borrow_guard()?;
+    let ptr: *const CallStorage = {
+      let state = self.state.borrow();
+      match state.storage.as_ref() {
+        Some(storage) => storage as *const _,
+        None => return Ok(()),
+      }
+    };
+    // Safety: `_guard` pins `state` immutably with `Ref` dropped before N-API revalidation.
+    unsafe { &*ptr }.validate()
+  }
+
+  fn pointer_owner_lease_source(&self) -> Option<PointerOwnerLeaseSource> {
+    if self.released.get() {
+      return None;
     }
-    Ok(())
+    let state = self.state.borrow();
+    match state.com.pointer.owner.as_ref() {
+      Some(NativePointerOwner::RawMemory(allocation)) => {
+        Some(PointerOwnerLeaseSource::RawMemory(allocation.clone()))
+      }
+      Some(NativePointerOwner::RawCom(reference)) => {
+        Some(PointerOwnerLeaseSource::RawCom(reference.clone()))
+      }
+      Some(NativePointerOwner::CoTaskMem(_) | NativePointerOwner::Guid(_)) | None => None,
+    }
   }
 
   pub(crate) fn validate_pointer_owner(&self) -> napi::Result<()> {
     self.validate_call_storage()?;
-    if self.released.get() {
-      return Ok(());
+    match self.pointer_owner_lease_source() {
+      Some(PointerOwnerLeaseSource::RawMemory(allocation)) => allocation.validate_live(),
+      Some(PointerOwnerLeaseSource::RawCom(reference)) => reference.validate_live(),
+      None => Ok(()),
     }
-    if let Some(owner) = self.state.borrow().com.pointer.owner.as_ref() {
-      owner.validate()?;
-    }
-    Ok(())
   }
 
   pub(crate) fn has_native_struct(&self) -> bool {
@@ -1642,22 +1667,14 @@ pub(crate) fn collect_invocation_leases(
   let mut raw_com = Vec::new();
   for arg in args {
     arg.validate_call_storage()?;
-    if arg.released.get() {
-      continue;
-    }
-    let state = arg.state.borrow();
-    if let Some(owner) = state.com.pointer.owner.as_ref() {
-      match owner {
-        NativePointerOwner::RawMemory(allocation) => {
-          raw_memory.push(allocation.acquire_invocation_lease()?);
-        }
-        NativePointerOwner::RawCom(reference) => {
-          raw_com.push(reference.acquire_invocation_lease()?);
-        }
-        _ => {
-          owner.validate()?;
-        }
+    match arg.pointer_owner_lease_source() {
+      Some(PointerOwnerLeaseSource::RawMemory(allocation)) => {
+        raw_memory.push(allocation.acquire_invocation_lease()?);
       }
+      Some(PointerOwnerLeaseSource::RawCom(reference)) => {
+        raw_com.push(reference.acquire_invocation_lease()?);
+      }
+      None => {}
     }
   }
   Ok(NativeInvocationLeases {
