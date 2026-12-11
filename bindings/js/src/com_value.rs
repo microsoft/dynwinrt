@@ -8,7 +8,7 @@ use crate::{
   com, com_input, com_raw, js_storage::CallStorage, value::DynWinRTValueState,
   winui_dispatcher_loop_exited, DynWinRTValue,
 };
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Cell, Ref, RefCell};
 use std::mem;
 use windows::core::{IUnknown, Interface, GUID};
 
@@ -664,6 +664,21 @@ impl DynWinRTValue {
     })
   }
 
+  /// Inspect the logical `WinRTValue` while pinning `state` via
+  /// `ActiveBorrowGuard` with zero `RefCell` borrow held inside `f`.
+  #[inline]
+  pub(crate) fn with_winrt<R>(
+    &self,
+    f: impl FnOnce(&dynwinrt::WinRTValue) -> R,
+  ) -> napi::Result<R> {
+    if self.released.get() {
+      return Ok(f(&NULL_WINRT));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    // Safety: `_guard` pins `state` immutably with zero `borrow_mut()`.
+    Ok(f(unsafe { &(&*self.state.as_ptr()).winrt }))
+  }
+
   /// Clone the logical `WinRTValue` without holding a `RefCell` borrow across
   /// COM `AddRef`/`QueryInterface`.
   pub(crate) fn clone_winrt(&self) -> dynwinrt::WinRTValue {
@@ -707,11 +722,53 @@ impl DynWinRTValue {
     ))
   }
 
+  #[cfg(test)]
   pub(crate) fn input_bindings(&self) -> Option<Ref<'_, com_input::InputBindings>> {
     if self.released.get() {
       return None;
     }
     Ref::filter_map(self.state.borrow(), |state| state.com.inputs.as_ref()).ok()
+  }
+
+  pub(crate) fn has_input_bindings(&self) -> bool {
+    !self.released.get() && self.state.borrow().com.inputs.is_some()
+  }
+
+  pub(crate) fn has_apartment_bound_inputs(&self) -> bool {
+    !self.released.get()
+      && self
+        .state
+        .borrow()
+        .com
+        .inputs
+        .as_ref()
+        .is_some_and(com_input::InputBindings::is_apartment_bound)
+  }
+
+  pub(crate) fn copy_input_bindings(&self) -> Option<com_input::InputBindings> {
+    if self.released.get() {
+      return None;
+    }
+    self
+      .state
+      .borrow()
+      .com
+      .inputs
+      .as_ref()
+      .map(com_input::InputBindings::copy_bookkeeping)
+  }
+
+  pub(crate) fn pin_input_bindings(&self) -> Option<napi::Result<com_input::InputBindings>> {
+    if self.released.get() {
+      return None;
+    }
+    self
+      .state
+      .borrow()
+      .com
+      .inputs
+      .as_ref()
+      .map(com_input::InputBindings::pin)
   }
 
   pub(crate) fn set_input_bindings(&self, inputs: Option<com_input::InputBindings>) {
@@ -783,6 +840,7 @@ impl DynWinRTValue {
     dst.com.inputs = inputs;
   }
 
+  #[cfg(test)]
   pub(crate) fn pointer_owner(&self) -> Option<Ref<'_, NativePointerOwner>> {
     if self.released.get() {
       return None;
@@ -791,13 +849,6 @@ impl DynWinRTValue {
       state.com.pointer.owner.as_ref()
     })
     .ok()
-  }
-
-  pub(crate) fn call_storage(&self) -> Option<Ref<'_, CallStorage>> {
-    if self.released.get() {
-      return None;
-    }
-    Ref::filter_map(self.state.borrow(), |state| state.storage.as_ref()).ok()
   }
 
   pub(crate) fn has_pointer_owner(&self) -> bool {
@@ -823,7 +874,10 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn validate_call_storage(&self) -> napi::Result<()> {
-    if let Some(storage) = self.call_storage() {
+    if self.released.get() {
+      return Ok(());
+    }
+    if let Some(storage) = self.state.borrow().storage.as_ref() {
       storage.validate()?;
     }
     Ok(())
@@ -831,32 +885,60 @@ impl DynWinRTValue {
 
   pub(crate) fn validate_pointer_owner(&self) -> napi::Result<()> {
     self.validate_call_storage()?;
-    if let Some(owner) = self.pointer_owner() {
+    if self.released.get() {
+      return Ok(());
+    }
+    if let Some(owner) = self.state.borrow().com.pointer.owner.as_ref() {
       owner.validate()?;
     }
     Ok(())
   }
 
-  pub(crate) fn native_struct(&self) -> Option<Ref<'_, dynwinrt::com::NativeStructValue>> {
-    if self.released.get() {
-      return None;
-    }
-    Ref::filter_map(self.state.borrow(), |state| match &state.com.payload {
-      ComPayload::NativeStruct(value) => Some(value),
-      _ => None,
-    })
-    .ok()
+  pub(crate) fn has_native_struct(&self) -> bool {
+    !self.released.get() && matches!(self.state.borrow().com.payload, ComPayload::NativeStruct(_))
   }
 
-  pub(crate) fn com_buffer(&self) -> Option<Ref<'_, dynwinrt::com::ComBufferValue>> {
+  pub(crate) fn with_native_struct<R>(
+    &self,
+    error: &str,
+    f: impl FnOnce(&dynwinrt::com::NativeStructValue) -> R,
+  ) -> napi::Result<R> {
     if self.released.get() {
-      return None;
+      return Err(napi::Error::from_reason(error));
     }
-    Ref::filter_map(self.state.borrow(), |state| match &state.com.payload {
-      ComPayload::Buffer(value) => Some(value),
-      _ => None,
-    })
-    .ok()
+    let _guard = self.acquire_borrow_guard()?;
+    let ptr: *const dynwinrt::com::NativeStructValue = {
+      let state = self.state.borrow();
+      match &state.com.payload {
+        ComPayload::NativeStruct(value) => value as *const _,
+        _ => return Err(napi::Error::from_reason(error)),
+      }
+    };
+    // Safety: `_guard` pins `state` immutably with `Ref` dropped before `f`.
+    Ok(f(unsafe { &*ptr }))
+  }
+
+  /// Access the `ComBufferValue` payload while pinning `state` via
+  /// `ActiveBorrowGuard` with zero `RefCell` borrow held across `f` (for
+  /// example `element_count()` calling `VariantCopy`/`VariantClear`).
+  pub(crate) fn inspect_com_buffer<R>(
+    &self,
+    error: &str,
+    f: impl FnOnce(&dynwinrt::com::ComBufferValue) -> R,
+  ) -> napi::Result<R> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason(error));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    let ptr: *const dynwinrt::com::ComBufferValue = {
+      let state = self.state.borrow();
+      match &state.com.payload {
+        ComPayload::Buffer(value) => value as *const _,
+        _ => return Err(napi::Error::from_reason(error)),
+      }
+    };
+    // Safety: `_guard` pins `state` immutably with `Ref` dropped before `f`.
+    Ok(f(unsafe { &*ptr }))
   }
 
   pub(crate) fn take_com_buffer(&self) -> Option<dynwinrt::com::ComBufferValue> {
@@ -866,35 +948,61 @@ impl DynWinRTValue {
     self.state.borrow_mut().take_com_buffer_inner()
   }
 
-  pub(crate) fn automation(&self) -> Option<Ref<'_, AutomationValue>> {
+  pub(crate) fn has_automation(&self) -> bool {
+    !self.released.get() && matches!(self.state.borrow().com.payload, ComPayload::Automation(_))
+  }
+
+  pub(crate) fn with_automation<R>(
+    &self,
+    error: &str,
+    f: impl FnOnce(&AutomationValue) -> R,
+  ) -> napi::Result<R> {
+    if self.released.get() {
+      return Err(napi::Error::from_reason(error));
+    }
+    let _guard = self.acquire_borrow_guard()?;
+    let ptr: *const AutomationValue = {
+      let state = self.state.borrow();
+      match &state.com.payload {
+        ComPayload::Automation(value) => value as *const _,
+        _ => return Err(napi::Error::from_reason(error)),
+      }
+    };
+    // Safety: `_guard` pins `state` immutably with `Ref` dropped before `f`.
+    Ok(f(unsafe { &*ptr }))
+  }
+
+  pub(crate) fn with_automation_opt<R>(&self, f: impl FnOnce(&AutomationValue) -> R) -> Option<R> {
     if self.released.get() {
       return None;
     }
-    Ref::filter_map(self.state.borrow(), |state| match &state.com.payload {
-      ComPayload::Automation(value) => Some(value),
-      _ => None,
-    })
-    .ok()
+    let _guard = self.acquire_borrow_guard().ok()?;
+    let ptr: *const AutomationValue = {
+      let state = self.state.borrow();
+      match &state.com.payload {
+        ComPayload::Automation(value) => value as *const _,
+        _ => return None,
+      }
+    };
+    // Safety: `_guard` pins `state` immutably with `Ref` dropped before `f`.
+    Some(f(unsafe { &*ptr }))
   }
 
-  pub(crate) fn automation_mut(&self) -> Option<RefMut<'_, AutomationValue>> {
+  pub(crate) fn take_automation_with<R>(
+    &self,
+    error: &str,
+    f: impl FnOnce(&mut AutomationValue) -> napi::Result<R>,
+  ) -> napi::Result<R> {
     if self.released.get() || self.active_borrows.get() > 0 {
-      return None;
-    }
-    RefMut::filter_map(self.state.borrow_mut(), |state| {
-      state.automation_mut_inner()
-    })
-    .ok()
-  }
-
-  pub(crate) fn clear_automation(&self) {
-    if self.active_borrows.get() > 0 {
-      return;
+      return Err(napi::Error::from_reason(error));
     }
     let mut state = self.state.borrow_mut();
-    if matches!(state.com.payload, ComPayload::Automation(_)) {
-      state.com.payload = ComPayload::None;
-    }
+    let result = state
+      .automation_mut_inner()
+      .ok_or_else(|| napi::Error::from_reason(error))
+      .and_then(f)?;
+    state.com.payload = ComPayload::None;
+    Ok(result)
   }
 
   pub(crate) fn has_com_payload(&self) -> bool {
@@ -1534,8 +1642,12 @@ pub(crate) fn collect_invocation_leases(
   let mut raw_com = Vec::new();
   for arg in args {
     arg.validate_call_storage()?;
-    if let Some(owner) = arg.pointer_owner() {
-      match &*owner {
+    if arg.released.get() {
+      continue;
+    }
+    let state = arg.state.borrow();
+    if let Some(owner) = state.com.pointer.owner.as_ref() {
+      match owner {
         NativePointerOwner::RawMemory(allocation) => {
           raw_memory.push(allocation.acquire_invocation_lease()?);
         }
@@ -1583,8 +1695,8 @@ mod tests {
       unsafe { dynwinrt::com::ComBufferValue::borrowed(pointer, bytes.len(), 1, true, true) }
         .unwrap();
     let mut value = DynWinRTValue::with_com_buffer(buffer, CallStorage::Bytes(bytes));
-    assert!(value.native_struct().is_none());
-    assert!(value.automation().is_none());
+    assert!(!value.has_native_struct());
+    assert!(!value.has_automation());
     assert!(value.take_com_buffer().is_some());
     assert!(value.take_com_buffer().is_none());
     assert!(value.has_pointer_owner());
@@ -1611,7 +1723,12 @@ mod tests {
       dynwinrt::com::PointerOutputKind::None,
     );
     assert!(value.take_com_buffer().is_none());
-    assert!(value.automation_mut().unwrap().take_safe_array().is_err());
+    assert!(value
+      .take_automation_with(
+        "Value is not a COM SAFEARRAY",
+        AutomationValue::take_safe_array
+      )
+      .is_err());
     assert_eq!(value.to_string(), "retained");
     assert!(!value.is_null());
     value.release().unwrap();

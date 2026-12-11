@@ -1194,18 +1194,18 @@ impl DynComRawStructLayout {
 
   #[napi]
   pub fn read_value_bytes(&self, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let Some(value) = value.native_struct() else {
-      return Err(napi::Error::from_reason(
-        "Raw struct value does not contain native struct storage",
-      ));
-    };
-    if value.layout() != &self.layout {
-      return Err(napi::Error::from_reason(format!(
-        "Raw struct value identity mismatch: expected `{}`",
-        self.layout.name()
-      )));
-    }
-    Ok(Buffer::from(value.bytes().to_vec()))
+    value.with_native_struct(
+      "Raw struct value does not contain native struct storage",
+      |value| {
+        if value.layout() != &self.layout {
+          return Err(napi::Error::from_reason(format!(
+            "Raw struct value identity mismatch: expected `{}`",
+            self.layout.name()
+          )));
+        }
+        Ok(Buffer::from(value.bytes().to_vec()))
+      },
+    )?
   }
 }
 
@@ -1325,23 +1325,23 @@ impl DynComRawUnionLayout {
 
   #[napi]
   pub fn read_value_bytes(&self, value: &DynWinRTValue) -> napi::Result<Buffer> {
-    let Some(automation) = value.automation() else {
-      return Err(napi::Error::from_reason(
-        "Raw union value does not contain native union storage",
-      ));
-    };
-    let Some(value) = automation.native_union()? else {
-      return Err(napi::Error::from_reason(
-        "Raw union value does not contain native union storage",
-      ));
-    };
-    if value.layout() != &self.layout {
-      return Err(napi::Error::from_reason(format!(
-        "Raw union value identity mismatch: expected `{}`",
-        self.layout.name()
-      )));
-    }
-    Ok(Buffer::from(value.bytes().to_vec()))
+    value.with_automation(
+      "Raw union value does not contain native union storage",
+      |automation| {
+        let Some(value) = automation.native_union()? else {
+          return Err(napi::Error::from_reason(
+            "Raw union value does not contain native union storage",
+          ));
+        };
+        if value.layout() != &self.layout {
+          return Err(napi::Error::from_reason(format!(
+            "Raw union value identity mismatch: expected `{}`",
+            self.layout.name()
+          )));
+        }
+        Ok(Buffer::from(value.bytes().to_vec()))
+      },
+    )?
   }
 
   #[napi]

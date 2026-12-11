@@ -538,19 +538,23 @@ impl DynWinRTValue {
 #[cfg(test)]
 impl std::fmt::Display for DynWinRTValue {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    if let Some(automation) = self.automation() {
-      if let Some(text) = automation.bstr_text() {
-        return f.write_str(text);
+    if let Some(result) =
+      self.with_automation_opt(|automation| automation.bstr_text().map(|text| f.write_str(text)))
+    {
+      if let Some(result) = result {
+        return result;
       }
     }
-    match &*self.winrt() {
-      dynwinrt::WinRTValue::HString(s) => write!(f, "{s}"),
-      dynwinrt::WinRTValue::I32(i) => write!(f, "{i}"),
-      dynwinrt::WinRTValue::I64(i) => write!(f, "{i}"),
-      dynwinrt::WinRTValue::Guid(g) => f.write_str(&crate::winrt_types::format_guid(g)),
-      dynwinrt::WinRTValue::Object(o) => write!(f, "Object: {o:?}"),
-      _ => f.write_str("Unsupported type"),
-    }
+    self
+      .with_winrt(|winrt| match winrt {
+        dynwinrt::WinRTValue::HString(s) => write!(f, "{s}"),
+        dynwinrt::WinRTValue::I32(i) => write!(f, "{i}"),
+        dynwinrt::WinRTValue::I64(i) => write!(f, "{i}"),
+        dynwinrt::WinRTValue::Guid(g) => f.write_str(&crate::winrt_types::format_guid(g)),
+        dynwinrt::WinRTValue::Object(o) => write!(f, "Object: {o:?}"),
+        _ => f.write_str("Unsupported type"),
+      })
+      .unwrap_or_else(|_| f.write_str("Unsupported type"))
   }
 }
 
@@ -747,7 +751,7 @@ impl DynWinRTValue {
     let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
     let result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(vector));
-    if result.input_bindings().is_some() {
+    if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }
     Ok(result)
@@ -783,7 +787,7 @@ impl DynWinRTValue {
     let map = dynwinrt::map::create_map_from_values(&entries, &key_type.0, &value_type.0, iids)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
     let result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(map));
-    if result.input_bindings().is_some() {
+    if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }
     Ok(result)
@@ -1016,12 +1020,14 @@ impl DynWinRTValue {
 
   #[napi(js_name = "toString", ts_return_type = "string")]
   pub fn to_js_string<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
-    if let Some(automation) = self.automation() {
-      if let Some(text) = automation.bstr_text() {
-        return crate::utf16::str_to_js(env, text);
-      }
+    if let Some(Some(result)) = self.with_automation_opt(|automation| {
+      automation
+        .bstr_text()
+        .map(|text| crate::utf16::str_to_js(env, text))
+    }) {
+      return result;
     }
-    match &*self.winrt() {
+    self.with_winrt(|winrt| match winrt {
       dynwinrt::WinRTValue::HString(s) => crate::utf16::hstring_to_js(env, s),
       dynwinrt::WinRTValue::I32(i) => crate::utf16::str_to_js(env, &i.to_string()),
       dynwinrt::WinRTValue::I64(i) => crate::utf16::str_to_js(env, &i.to_string()),
@@ -1030,7 +1036,7 @@ impl DynWinRTValue {
       }
       dynwinrt::WinRTValue::Object(o) => crate::utf16::str_to_js(env, &format!("Object: {:?}", o)),
       _ => crate::utf16::str_to_js(env, "Unsupported type"),
-    }
+    })?
   }
 
   #[napi]
@@ -1198,21 +1204,14 @@ impl DynWinRTValue {
   #[napi]
   pub fn array_values(&self) -> napi::Result<Vec<DynWinRTValue>> {
     let data = self.checked_array_data()?;
-    let inputs = self
-      .input_bindings()
-      .map(|inputs| inputs.copy_bookkeeping());
+    let inputs = self.copy_input_bindings();
     crate::winrt_array::array_values(&data, inputs.as_ref())
   }
 
   #[napi]
   pub fn as_array(&self) -> napi::Result<DynWinRTArray> {
     let data = self.checked_array_data()?;
-    Ok(DynWinRTArray(
-      data,
-      self
-        .input_bindings()
-        .map(|inputs| inputs.copy_bookkeeping()),
-    ))
+    Ok(DynWinRTArray(data, self.copy_input_bindings()))
   }
 
   #[napi]
@@ -1223,9 +1222,7 @@ impl DynWinRTValue {
   #[napi]
   pub fn as_struct(&self) -> napi::Result<DynWinRTStruct> {
     let data = self.checked_struct_data()?;
-    let inputs = self
-      .input_bindings()
-      .map(|inputs| inputs.copy_bookkeeping());
+    let inputs = self.copy_input_bindings();
     Ok(DynWinRTStruct::from_data(data, inputs.as_ref()))
   }
 }

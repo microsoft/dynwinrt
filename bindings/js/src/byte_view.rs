@@ -485,10 +485,7 @@ pub fn with_byte_view<'env>(
   let lease = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), value.raw(), |raw| {
       let winrt = raw.clone_checked_winrt_value()?;
-      let apartment_bound = raw.com_binding().is_some()
-        || raw
-          .input_bindings()
-          .is_some_and(|inputs| inputs.is_apartment_bound());
+      let apartment_bound = raw.com_binding().is_some() || raw.has_apartment_bound_inputs();
       match dynwinrt::acquire_ibuffer_lease(&winrt) {
         Ok(lease) => Ok(CheckedByteLease::IBuffer(CheckedIBufferLease {
           lease,

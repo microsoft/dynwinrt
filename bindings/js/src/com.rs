@@ -916,13 +916,10 @@ fn take_array_bytes(
   value: &DynWinRTValue,
   width: usize,
 ) -> napi::Result<Vec<u8>> {
-  let snapshot = {
-    let buffer = value
-      .com_buffer()
-      .ok_or_else(|| napi::Error::from_reason("Value is not an owned COM array result"))?;
-    buffer.snapshot_bytes()
-  };
-  let bytes = snapshot
+  let bytes = value
+    .inspect_com_buffer("Value is not an owned COM array result", |buffer| {
+      buffer.snapshot_bytes()
+    })?
     .map_err(|error| com_error_opt(env, error))?
     .ok_or_else(|| napi::Error::from_reason("Borrowed COM arrays cannot be consumed"))?;
   if width == 0 || bytes.len() % width != 0 {
@@ -1507,8 +1504,7 @@ impl ComInputGuard {
     Ok(Self {
       pins: args
         .iter()
-        .filter_map(|arg| arg.input_bindings())
-        .map(|inputs| inputs.pin())
+        .filter_map(|arg| arg.pin_input_bindings())
         .collect::<napi::Result<Vec<_>>>()?,
       bindings: args.iter().filter_map(|arg| arg.com_binding()).collect(),
     })
@@ -6349,7 +6345,7 @@ impl DynCom {
 
   #[napi]
   pub fn is_null_native_struct_pointer(value: &DynWinRTValue) -> bool {
-    value.native_struct().is_none() && value.winrt().is_null_object()
+    !value.has_native_struct() && value.winrt().is_null_object()
   }
 
   #[napi]
@@ -6723,10 +6719,9 @@ impl DynCom {
 
   #[napi]
   pub fn buffer_count(value: &DynWinRTValue) -> napi::Result<BigInt> {
-    value
-      .com_buffer()
-      .map(|buffer| BigInt::from(buffer.count() as u64))
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer result"))
+    value.inspect_com_buffer("Value is not a COM buffer result", |buffer| {
+      BigInt::from(buffer.count() as u64)
+    })
   }
 
   #[napi]
@@ -6735,15 +6730,7 @@ impl DynCom {
     value: &DynWinRTValue,
     element_type: &DynComType,
   ) -> napi::Result<BigInt> {
-    let count = {
-      let buffer = value
-        .com_buffer()
-        .ok_or_else(|| napi::Error::from_reason("Value is not a COM buffer"))?;
-      buffer.element_count(&element_type.0)
-    };
-    count
-      .map(|count| BigInt::from(count as u64))
-      .map_err(|error| com_error_in(env, error))
+    Self::buffer_element_count_impl(Some(env), value, element_type)
   }
 
   #[napi]
@@ -6801,20 +6788,17 @@ impl DynCom {
     value: &DynWinRTValue,
   ) -> napi::Result<DynComNativeStruct> {
     let expected = native_struct_layout(&descriptor)?;
-    let value = value
-      .native_struct()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a native COM struct"))?;
-    if value.layout() != &expected {
-      return Err(napi::Error::from_reason(format!(
-        "Native struct type mismatch: expected `{}`, received `{}`",
-        expected.name(),
-        value.layout().name()
-      )));
-    }
-    Ok(DynComNativeStruct {
-      descriptor,
-      bytes: value.bytes().to_vec(),
-    })
+    let bytes = value.with_native_struct("Value is not a native COM struct", |value| {
+      if value.layout() != &expected {
+        return Err(napi::Error::from_reason(format!(
+          "Native struct type mismatch: expected `{}`, received `{}`",
+          expected.name(),
+          value.layout().name()
+        )));
+      }
+      Ok(value.bytes().to_vec())
+    })??;
+    Ok(DynComNativeStruct { descriptor, bytes })
   }
 
   #[napi(js_name = "createNativeUnion")]
@@ -6925,7 +6909,7 @@ impl DynCom {
     env: Env,
     value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComSafeArray>> {
-    if value.automation().is_none() && value.winrt().is_null_object() {
+    if !value.has_automation() && value.winrt().is_null_object() {
       return Ok(None);
     }
     Self::take_safe_array_js(env, value).map(Some)
@@ -6933,61 +6917,55 @@ impl DynCom {
 
   #[napi]
   pub fn take_prop_variant(value: &DynWinRTValue) -> napi::Result<DynComPropVariant> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM PROPVARIANT"))?
-      .take_prop_variant()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM PROPVARIANT",
+      crate::com_value::AutomationValue::take_prop_variant,
+    )?;
     Ok(DynComPropVariant::new(result))
   }
 
   #[napi]
   pub fn take_excep_info(value: &DynWinRTValue) -> napi::Result<DynComExcepInfo> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM EXCEPINFO"))?
-      .take_excep_info()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not COM EXCEPINFO",
+      crate::com_value::AutomationValue::take_excep_info,
+    )?;
     Ok(DynComExcepInfo::new(result))
   }
 
   #[napi]
   pub fn take_stat_stg(value: &DynWinRTValue) -> napi::Result<DynComStatStg> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM STATSTG"))?
-      .take_stat_stg()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not COM STATSTG",
+      crate::com_value::AutomationValue::take_stat_stg,
+    )?;
     Ok(DynComStatStg::new(result))
   }
 
   #[napi]
   pub fn take_format_etc(value: &DynWinRTValue) -> napi::Result<DynComFormatEtc> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM FORMATETC"))?
-      .take_format_etc()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not COM FORMATETC",
+      crate::com_value::AutomationValue::take_format_etc,
+    )?;
     Ok(DynComFormatEtc { value: result })
   }
 
   #[napi]
   pub fn take_stg_medium(value: &DynWinRTValue) -> napi::Result<DynComStgMedium> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not COM STGMEDIUM"))?
-      .take_stg_medium()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not COM STGMEDIUM",
+      crate::com_value::AutomationValue::take_stg_medium,
+    )?;
     Ok(DynComStgMedium { value: result })
   }
 
   #[napi]
   pub fn take_audio_format(value: &DynWinRTValue) -> napi::Result<DynComAudioFormat> {
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM WAVEFORMATEX"))?
-      .take_audio_format()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM WAVEFORMATEX",
+      crate::com_value::AutomationValue::take_audio_format,
+    )?;
     Ok(DynComAudioFormat { value: result })
   }
 
@@ -6995,7 +6973,7 @@ impl DynCom {
   pub fn take_nullable_audio_format(
     value: &DynWinRTValue,
   ) -> napi::Result<Option<DynComAudioFormat>> {
-    if value.automation().is_none() && value.winrt().is_null_object() {
+    if !value.has_automation() && value.winrt().is_null_object() {
       return Ok(None);
     }
     Self::take_audio_format(value).map(Some)
@@ -7249,13 +7227,25 @@ impl DynCom {
     Ok(DynComNativeUnion { descriptor, value })
   }
 
+  fn buffer_element_count_impl(
+    env: Option<Env>,
+    value: &DynWinRTValue,
+    element_type: &DynComType,
+  ) -> napi::Result<BigInt> {
+    value
+      .inspect_com_buffer("Value is not a COM buffer", |buffer| {
+        buffer.element_count(&element_type.0)
+      })?
+      .map(|count| BigInt::from(count as u64))
+      .map_err(|error| com_error_opt(env, error))
+  }
+
   fn take_variant_impl(env: Option<Env>, value: &DynWinRTValue) -> napi::Result<DynComVariant> {
     value.admit_com_input_opt(env)?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM VARIANT"))?
-      .take_variant()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM VARIANT",
+      crate::com_value::AutomationValue::take_variant,
+    )?;
     let result = DynComVariant::new(result);
     value.set_input_bindings(None);
     Ok(result)
@@ -7266,11 +7256,10 @@ impl DynCom {
     value: &DynWinRTValue,
   ) -> napi::Result<DynComSafeArray> {
     value.admit_com_input_opt(env)?;
-    let result = value
-      .automation_mut()
-      .ok_or_else(|| napi::Error::from_reason("Value is not a COM SAFEARRAY"))?
-      .take_safe_array()?;
-    value.clear_automation();
+    let result = value.take_automation_with(
+      "Value is not a COM SAFEARRAY",
+      crate::com_value::AutomationValue::take_safe_array,
+    )?;
     let result = DynComSafeArray::new(result);
     value.set_input_bindings(None);
     Ok(result)
@@ -8369,5 +8358,122 @@ mod tests {
       pa, pb,
       "each iid_pointer call must own its own boxed GUID, not share a static one"
     );
+  }
+
+  #[test]
+  fn buffer_element_count_allows_reentrant_release_inside_variant_addref_and_release() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use windows::core::{IUnknown, Interface, GUID, HRESULT};
+
+    #[repr(C)]
+    struct ReentrantUnknownVtbl {
+      qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct ReentrantUnknown {
+      vtbl: *const ReentrantUnknownVtbl,
+      refs: AtomicU32,
+      destroyed: Rc<AtomicUsize>,
+      on_add_ref: RefCell<Option<Box<dyn FnOnce()>>>,
+      on_release: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    unsafe extern "system" fn qi(
+      this: *mut c_void,
+      iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      if *iid == IUnknown::IID {
+        add_ref(this);
+        *out = this;
+        HRESULT(0)
+      } else {
+        *out = std::ptr::null_mut();
+        HRESULT(0x80004002u32 as i32)
+      }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      let next = obj.refs.fetch_add(1, Ordering::Relaxed) + 1;
+      let hook = obj.on_add_ref.borrow_mut().take();
+      if let Some(hook) = hook {
+        hook();
+      }
+      next
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      let prev = obj.refs.fetch_sub(1, Ordering::Release);
+      if prev > 1 {
+        let hook = obj.on_release.borrow_mut().take();
+        if let Some(hook) = hook {
+          hook();
+        }
+      }
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        obj.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(Box::from_raw(this as *mut ReentrantUnknown));
+      }
+      prev - 1
+    }
+
+    static VTBL: ReentrantUnknownVtbl = ReentrantUnknownVtbl {
+      qi,
+      add_ref,
+      release,
+    };
+
+    for hook_on_release in [false, true] {
+      let destroyed = Rc::new(AtomicUsize::new(0));
+      let raw = Box::into_raw(Box::new(ReentrantUnknown {
+        vtbl: &VTBL,
+        refs: AtomicU32::new(1),
+        destroyed: destroyed.clone(),
+        on_add_ref: RefCell::new(None),
+        on_release: RefCell::new(None),
+      }));
+      let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+      let variant = DynComVariant::new(dynwinrt::com::VariantValue::from_unknown(Some(&unknown)));
+      drop(unknown);
+      let array = Rc::new(DynCom::variant_array(vec![&variant]).unwrap());
+      drop(variant);
+      // Buffer holds the sole COM reference to `ReentrantUnknown`.
+      assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+      let fired = Rc::new(AtomicUsize::new(0));
+      let array_for_hook = array.clone();
+      let fired_for_hook = fired.clone();
+      let hook: Box<dyn FnOnce()> = Box::new(move || {
+        fired_for_hook.fetch_add(1, Ordering::SeqCst);
+        array_for_hook.release().unwrap();
+      });
+      unsafe {
+        if hook_on_release {
+          *(*raw).on_release.borrow_mut() = Some(hook);
+        } else {
+          *(*raw).on_add_ref.borrow_mut() = Some(hook);
+        }
+      }
+
+      let count = DynCom::buffer_element_count_impl(
+        None,
+        &array,
+        &DynComType(dynwinrt::com::Type::variant()),
+      )
+      .unwrap();
+      assert_eq!(count.get_u64(), (false, 1, true));
+      assert_eq!(fired.load(Ordering::SeqCst), 1);
+      assert!(array.is_released());
+      assert!(!array.has_com_payload());
+      assert_eq!(destroyed.load(Ordering::SeqCst), 1);
+    }
   }
 }

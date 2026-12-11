@@ -408,7 +408,7 @@ impl DynWinRTStruct {
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
     let value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
-    if value.input_bindings().is_some() {
+    if value.has_input_bindings() {
       value.set_input_bindings(Some(com_input::InputBindings::fields(&self.1)));
     }
     Ok(value)
