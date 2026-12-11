@@ -198,24 +198,59 @@ impl RawComReference {
 
   fn transfer_to_memory(&self, memory: &RawAllocation, offset: usize) -> napi::Result<()> {
     self.ensure_owner_thread()?;
-    let slot = {
+    let leased_slot = {
       let mut value = self.lock_value()?;
-      let address = value
-        .as_ref()
-        .map(|slot| slot.value.as_raw() as usize)
-        .ok_or_else(|| {
-          napi::Error::from_reason("Raw COM reference has been consumed or released")
-        })?;
-      memory.write_usize(offset, address)?;
-      value
-        .take()
-        .expect("validated live COM reference remains present")
+      let Some(slot) = value.as_ref() else {
+        return Err(napi::Error::from_reason(
+          "Raw COM reference has been consumed or released",
+        ));
+      };
+      if Arc::strong_count(slot) == 1 {
+        let address = slot.value.as_raw() as usize;
+        memory.write_usize(offset, address)?;
+        let slot = value
+          .take()
+          .expect("validated live COM reference remains present");
+        drop(value);
+        match Arc::try_unwrap(slot) {
+          Ok(slot) => std::mem::forget(slot.into_inner()),
+          Err(_) => {
+            unreachable!("unique RawComSlot on owner thread cannot gain a lease under lock")
+          }
+        }
+        return Ok(());
+      }
+      slot.clone()
     };
-    match Arc::try_unwrap(slot) {
-      Ok(slot) => std::mem::forget(slot.into_inner()),
-      Err(slot) => std::mem::forget((*slot.value).clone()),
+
+    // An invocation lease is active: acquire the destination's `+1` COM
+    // reference outside the mutex before publishing to memory or disarming `self`.
+    let transferred = (*leased_slot.value).clone();
+    let result = {
+      let mut value = self.lock_value()?;
+      match value.as_ref() {
+        Some(current) if Arc::ptr_eq(current, &leased_slot) => {
+          let address = transferred.as_raw() as usize;
+          memory.write_usize(offset, address).map(|()| value.take())
+        }
+        _ => Err(napi::Error::from_reason(
+          "Raw COM reference has been consumed or released",
+        )),
+      }
+    };
+    match result {
+      Ok(disarmed) => {
+        std::mem::forget(transferred);
+        drop(disarmed);
+        drop(leased_slot);
+        Ok(())
+      }
+      Err(error) => {
+        drop(transferred);
+        drop(leased_slot);
+        Err(error)
+      }
     }
-    Ok(())
   }
 
   fn finalize_owner(&self) {
@@ -6985,6 +7020,113 @@ mod tests {
       assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
       assert!(arg.is_released());
       managed.release().unwrap();
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4a. Leased transfer_to_memory acquires destination's +1 BEFORE publishing
+    // to memory or disarming owner; releasing adopted destination leaves lease intact.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = Rc::new(raw_memory(
+        std::mem::size_of::<usize>(),
+        std::mem::align_of::<usize>(),
+      ));
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let mem_hook = slot_mem.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          assert_eq!(
+            mem_hook
+              .read_pointer(number(0))
+              .unwrap()
+              .address_bits()
+              .unwrap(),
+            0,
+            "destination memory must not be published before AddRef completes"
+          );
+          assert!(
+            !owner_hook.released().unwrap(),
+            "owner must not be disarmed before AddRef completes"
+          );
+        }));
+      }
+      owner.transfer_to(&slot_mem, None).unwrap();
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(owner.released().unwrap());
+      let mut transferred_ptr = slot_mem.read_pointer(number(0)).unwrap();
+      assert_eq!(transferred_ptr.address_bits().unwrap(), raw as usize);
+      let adopted =
+        DynComRawOwnedComPointer::assume_transferred(&mut transferred_ptr, None).unwrap();
+      adopted.release().unwrap();
+      assert_eq!(
+        destroyed.load(AtomicOrdering::SeqCst),
+        0,
+        "releasing adopted destination must not consume the active lease's reference"
+      );
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4b. Reentrant owner.release() inside leased transfer_to_memory AddRef fails
+    // without publishing destination memory or double-releasing the lease's reference.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = raw_memory(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+      let fired = Rc::new(AtomicUsize::new(0));
+      let owner_hook = owner.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          owner_hook.release().unwrap();
+        }));
+      }
+      assert!(owner.transfer_to(&slot_mem, None).is_err());
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert_eq!(
+        slot_mem
+          .read_pointer(number(0))
+          .unwrap()
+          .address_bits()
+          .unwrap(),
+        0
+      );
+      assert!(owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      drop(leases);
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    // 4c. Reentrant destination memory release inside leased transfer_to_memory AddRef
+    // fails cleanly, returns the extra +1, and leaves owner armed.
+    {
+      let (raw, owner, arg, destroyed) = make_owner();
+      let leases = crate::com_value::collect_invocation_leases(&[&arg]).unwrap();
+      let slot_mem = Rc::new(raw_memory(
+        std::mem::size_of::<usize>(),
+        std::mem::align_of::<usize>(),
+      ));
+      let fired = Rc::new(AtomicUsize::new(0));
+      let mem_hook = slot_mem.clone();
+      let fired_hook = fired.clone();
+      unsafe {
+        *(*raw).on_add_ref.borrow_mut() = Some(Box::new(move || {
+          fired_hook.fetch_add(1, AtomicOrdering::SeqCst);
+          mem_hook.release().unwrap();
+        }));
+      }
+      assert!(owner.transfer_to(&slot_mem, None).is_err());
+      assert_eq!(fired.load(AtomicOrdering::SeqCst), 1);
+      assert!(!owner.released().unwrap());
+      assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
+      owner.release().unwrap();
       assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 0);
       drop(leases);
       assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
