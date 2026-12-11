@@ -3844,8 +3844,13 @@ impl CallbackMethodPlan {
                     } if parameter.direction == ComParameterDirection::CallerOutputBuffer
                         && matches!(buffer.element.kind, BufferElementKind::Plain) =>
                     {
-                        let capacity_value =
-                            unsafe { self.read_callback_parameter_input(args, *capacity_param)? };
+                        let capacity_value = unsafe {
+                            self.read_callback_parameter_input(
+                                args,
+                                *capacity_param,
+                                SinkDispatchOptions::default(),
+                            )?
+                        };
                         let capacity =
                             count_from_value(&capacity_value).map_err(|_| SINK_E_FAIL)?;
                         prepared.caller_capacities[index] = Some(capacity);
@@ -3969,7 +3974,11 @@ impl CallbackMethodPlan {
         }
     }
 
-    unsafe fn callback_inputs(&self, args: *const *const c_void) -> Result<Vec<Value>, HRESULT> {
+    unsafe fn callback_inputs(
+        &self,
+        args: *const *const c_void,
+        options: SinkDispatchOptions,
+    ) -> Result<Vec<Value>, HRESULT> {
         let hidden = self.callback_hidden_params();
         let mut values = Vec::new();
         for (index, parameter) in self.parameters.iter().enumerate() {
@@ -3994,7 +4003,7 @@ impl CallbackMethodPlan {
                     return Err(SINK_E_FAIL);
                 }
                 let count_value =
-                    unsafe { self.read_callback_parameter_input(args, *count_param)? };
+                    unsafe { self.read_callback_parameter_input(args, *count_param, options)? };
                 let count = count_from_value(&count_value).map_err(|_| SINK_E_FAIL)?;
                 let byte_len = match *unit {
                     BufferCountUnit::Bytes => count,
@@ -4021,9 +4030,8 @@ impl CallbackMethodPlan {
                 continue;
             }
             match parameter.direction {
-                ComParameterDirection::In | ComParameterDirection::InOut => {
-                    values.push(unsafe { self.read_callback_parameter_input(args, index)? })
-                }
+                ComParameterDirection::In | ComParameterDirection::InOut => values
+                    .push(unsafe { self.read_callback_parameter_input(args, index, options)? }),
                 _ => {}
             }
         }
@@ -4034,6 +4042,7 @@ impl CallbackMethodPlan {
         &self,
         args: *const *const c_void,
         index: usize,
+        options: SinkDispatchOptions,
     ) -> Result<Value, HRESULT> {
         let parameter = self.parameters.get(index).ok_or(SINK_E_FAIL)?;
         let argument = unsafe { *args.add(index + 1) };
@@ -4048,9 +4057,10 @@ impl CallbackMethodPlan {
             _ => return Err(SINK_E_FAIL),
         };
         unsafe {
-            Self::read_callback_input_with_nullability(
+            Self::read_callback_input_with_options(
                 &parameter.typ.abi,
                 parameter.nullable,
+                options,
                 value,
             )
         }
@@ -4061,12 +4071,20 @@ impl CallbackMethodPlan {
         typ: &ParameterType,
         value: *const c_void,
     ) -> Result<Value, HRESULT> {
-        unsafe { Self::read_callback_input_with_nullability(typ, false, value) }
+        unsafe {
+            Self::read_callback_input_with_options(
+                typ,
+                false,
+                SinkDispatchOptions::default(),
+                value,
+            )
+        }
     }
 
-    unsafe fn read_callback_input_with_nullability(
+    unsafe fn read_callback_input_with_options(
         typ: &ParameterType,
         nullable: bool,
+        options: SinkDispatchOptions,
         value: *const c_void,
     ) -> Result<Value, HRESULT> {
         if value.is_null() {
@@ -4141,17 +4159,21 @@ impl CallbackMethodPlan {
                 winrt(WinRTValue::RawPtr(unsafe { *value.cast::<*mut c_void>() }))
             }
             ParameterType::Variant => {
-                let raw = unsafe { *value.cast::<*const c_void>() };
-                if raw.is_null() {
-                    if nullable {
-                        Ok(Value::WinRt(WinRTValue::Null))
+                if options.copies_variant_inputs() {
+                    let raw = unsafe { *value.cast::<*const c_void>() };
+                    if raw.is_null() {
+                        if nullable {
+                            Ok(Value::WinRt(WinRTValue::Null))
+                        } else {
+                            Err(SINK_E_POINTER)
+                        }
                     } else {
-                        Err(SINK_E_POINTER)
+                        unsafe { automation::copy_variant_slot(raw) }
+                            .map(Value::Variant)
+                            .map_err(|_| SINK_E_FAIL)
                     }
                 } else {
-                    unsafe { automation::copy_variant_slot(raw) }
-                        .map(Value::Variant)
-                        .map_err(|_| SINK_E_FAIL)
+                    winrt(WinRTValue::RawPtr(unsafe { *value.cast::<*mut c_void>() }))
                 }
             }
             ParameterType::NativeUnionPointer { nullable, .. } => {
@@ -7525,6 +7547,34 @@ impl CallbackContract {
 pub type SinkCallback =
     Arc<dyn Fn(GUID, usize, &[Value], CallbackContract) -> SinkCallbackResult + Send + Sync>;
 
+/// Explicit input-decoding options for dynamic COM sinks and COM objects.
+///
+/// By default, `VARIANT*` inputs are delivered as raw borrowed pointers
+/// (`WinRTValue::RawPtr`) to preserve existing raw-pointer/passthrough
+/// contracts (including unmodeled `VARTYPE`s). Callers that want owned
+/// `VariantValue` copies opt in via [`Self::with_owned_variant_inputs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SinkDispatchOptions {
+    copy_variant_inputs: bool,
+}
+
+impl SinkDispatchOptions {
+    pub const fn new() -> Self {
+        Self {
+            copy_variant_inputs: false,
+        }
+    }
+
+    pub const fn with_owned_variant_inputs(mut self, enabled: bool) -> Self {
+        self.copy_variant_inputs = enabled;
+        self
+    }
+
+    pub const fn copies_variant_inputs(self) -> bool {
+        self.copy_variant_inputs
+    }
+}
+
 /// Disconnectable controller for a dynamic COM sink or COM object.
 ///
 /// Calling `disconnect()` drops the captured callback immediately even while
@@ -7641,6 +7691,7 @@ struct DynamicComInterfaceView {
 struct DynamicComSink {
     vtable: *const windows_core::IUnknown_Vtbl,
     control: Arc<ComSinkControl>,
+    dispatch_options: SinkDispatchOptions,
     // Each view must keep a stable address after its owner pointer is published.
     #[allow(clippy::vec_box)]
     interfaces: Vec<Box<DynamicComInterfaceView>>,
@@ -7759,12 +7810,18 @@ impl DynamicComSink {
         native_signal: bool,
     ) -> result::Result<IUnknown> {
         let control = ComSinkControl::new(callback, None);
-        Self::create_with_control(interfaces, control, native_signal)
+        Self::create_with_control(
+            interfaces,
+            control,
+            SinkDispatchOptions::default(),
+            native_signal,
+        )
     }
 
     fn create_with_control(
         interfaces: Vec<CallbackInterfaceDefinition>,
         control: Arc<ComSinkControl>,
+        dispatch_options: SinkDispatchOptions,
         native_signal: bool,
     ) -> result::Result<IUnknown> {
         if interfaces.is_empty() {
@@ -7839,6 +7896,7 @@ impl DynamicComSink {
         let mut sink = Box::new(Self {
             vtable: &Self::IDENTITY_VTABLE,
             control,
+            dispatch_options,
             interfaces: views,
             iids,
             iid_map,
@@ -8108,7 +8166,7 @@ impl DynamicComSink {
             if this.is_null() {
                 return Err(SINK_E_POINTER);
             }
-            let (_in_flight, callback, plan, iid) = {
+            let (_in_flight, callback, plan, iid, dispatch_options) = {
                 let view = unsafe { Self::view_from_ptr(this) };
                 let in_flight = unsafe { Self::pin_in_flight(view.owner) };
                 let sink = unsafe { &*view.owner };
@@ -8124,13 +8182,14 @@ impl DynamicComSink {
                     sink.control.active_callback()?,
                     plan.clone(),
                     sink.iids[view.interface_index],
+                    sink.dispatch_options,
                 )
             };
             if signature.parameters().len() != plan.parameters.len() {
                 return Err(SINK_E_FAIL);
             }
             let prepared = unsafe { plan.prepare_callback_outputs(args)? };
-            let values = unsafe { plan.callback_inputs(args)? };
+            let values = unsafe { plan.callback_inputs(args, dispatch_options)? };
             let callback_result = callback(
                 iid,
                 slot,
@@ -8209,8 +8268,26 @@ pub fn create_sink_handle(
     owner_thread: Option<ThreadId>,
     make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
 ) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
-    let (identity, control) =
-        create_object_handle(std::slice::from_ref(interface), owner_thread, make_callback)?;
+    create_sink_handle_with_options(
+        interface,
+        owner_thread,
+        SinkDispatchOptions::default(),
+        make_callback,
+    )
+}
+
+pub fn create_sink_handle_with_options(
+    interface: &Interface,
+    owner_thread: Option<ThreadId>,
+    options: SinkDispatchOptions,
+    make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
+) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
+    let (identity, control) = create_object_handle_with_options(
+        std::slice::from_ref(interface),
+        owner_thread,
+        options,
+        make_callback,
+    )?;
     let mut view = std::ptr::null_mut();
     unsafe { identity.query(&interface.iid(), &mut view) }
         .ok()
@@ -8229,6 +8306,20 @@ pub fn create_object_handle(
     owner_thread: Option<ThreadId>,
     make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
 ) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
+    create_object_handle_with_options(
+        interfaces,
+        owner_thread,
+        SinkDispatchOptions::default(),
+        make_callback,
+    )
+}
+
+pub fn create_object_handle_with_options(
+    interfaces: &[Interface],
+    owner_thread: Option<ThreadId>,
+    options: SinkDispatchOptions,
+    make_callback: impl FnOnce(std::sync::Weak<ComSinkControl>) -> SinkCallback,
+) -> result::Result<(IUnknown, Arc<ComSinkControl>)> {
     let interfaces = interfaces
         .iter()
         .map(Interface::callback_backends)
@@ -8245,13 +8336,14 @@ pub fn create_object_handle(
         .callback
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
-    let identity = match DynamicComSink::create_with_control(interfaces, control.clone(), false) {
-        Ok(identity) => identity,
-        Err(error) => {
-            control.disconnect();
-            return Err(error);
-        }
-    };
+    let identity =
+        match DynamicComSink::create_with_control(interfaces, control.clone(), options, false) {
+            Ok(identity) => identity,
+            Err(error) => {
+                control.disconnect();
+                return Err(error);
+            }
+        };
     Ok((identity, control))
 }
 
@@ -17596,42 +17688,46 @@ mod tests {
         })?;
         let payload_raw = payload_unk.as_raw() as usize;
 
-        let sink = create_sink(
+        let (sink, _ctrl) = create_sink_handle_with_options(
             &iface,
-            Arc::new(move |_, slot, values, contract| match slot {
-                3 => {
-                    assert_eq!(contract, CallbackContract::hresult(1));
-                    let [Value::Variant(input)] = values else {
-                        panic!("expected VARIANT input");
-                    };
-                    match input.data().unwrap() {
-                        VariantData::Bstr(text) => SinkCallbackResult::with_output(
-                            HRESULT(0),
-                            Value::Variant(
-                                VariantValue::from_bstr(&format!("echo:{text}")).unwrap(),
+            None,
+            SinkDispatchOptions::new().with_owned_variant_inputs(true),
+            move |_| {
+                Arc::new(move |_, slot, values, contract| match slot {
+                    3 => {
+                        assert_eq!(contract, CallbackContract::hresult(1));
+                        let [Value::Variant(input)] = values else {
+                            panic!("expected owned VARIANT input");
+                        };
+                        match input.data().unwrap() {
+                            VariantData::Bstr(text) => SinkCallbackResult::with_output(
+                                HRESULT(0),
+                                Value::Variant(
+                                    VariantValue::from_bstr(&format!("echo:{text}")).unwrap(),
+                                ),
                             ),
-                        ),
-                        other => panic!("unexpected VARIANT input: {other:?}"),
+                            other => panic!("unexpected VARIANT input: {other:?}"),
+                        }
                     }
-                }
-                4 => {
-                    assert_eq!(contract, CallbackContract::hresult(2));
-                    let raw = payload_raw as *mut c_void;
-                    let unk = unsafe { IUnknown::from_raw_borrowed(&raw) }
-                        .expect("payload object")
-                        .clone();
-                    // First output is a valid VARIANT(VT_UNKNOWN); second output has wrong type
-                    // (BSTR instead of i32), forcing fail-closed rollback of the first VARIANT!
-                    SinkCallbackResult::with_outputs(
-                        HRESULT(0),
-                        vec![
-                            Value::Variant(VariantValue::from_unknown(Some(&unk))),
-                            Value::Bstr(BstrValue::new("wrong-type")),
-                        ],
-                    )
-                }
-                _ => unreachable!(),
-            }),
+                    4 => {
+                        assert_eq!(contract, CallbackContract::hresult(2));
+                        let raw = payload_raw as *mut c_void;
+                        let unk = unsafe { IUnknown::from_raw_borrowed(&raw) }
+                            .expect("payload object")
+                            .clone();
+                        // First output is a valid VARIANT(VT_UNKNOWN); second output has wrong type
+                        // (BSTR instead of i32), forcing fail-closed rollback of the first VARIANT!
+                        SinkCallbackResult::with_outputs(
+                            HRESULT(0),
+                            vec![
+                                Value::Variant(VariantValue::from_unknown(Some(&unk))),
+                                Value::Bstr(BstrValue::new("wrong-type")),
+                            ],
+                        )
+                    }
+                    _ => unreachable!(),
+                })
+            },
         )?;
 
         let echo = iface.method(3).unwrap();
@@ -17666,6 +17762,53 @@ mod tests {
         );
         drop(payload_unk);
         assert_eq!(payload_ctrl.native_ref_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_com_sink_default_preserves_raw_variant_pointer_contract() -> result::Result<()> {
+        let iid = GUID::from_u128(0x284e7c9f_8c11_4c68_9f61_0e3e7a48a113);
+        let table = MetadataTable::new();
+        let iface = register_interface(
+            &table,
+            "Tests.IRawVariantInputSink",
+            iid,
+            InterfaceBase::IUnknown,
+        )
+        .add_method(
+            "Inspect",
+            MethodSignature::new(&table).add_in(Type::variant()),
+        );
+
+        let observed_ptr = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&observed_ptr);
+        let (sink, _control) = create_sink_handle(&iface, None, move |_| {
+            Arc::new(move |_, slot, values, contract| {
+                assert_eq!(slot, 3);
+                assert_eq!(contract, CallbackContract::hresult(0));
+                match values {
+                    [Value::WinRt(WinRTValue::RawPtr(ptr))] => {
+                        seen.store(*ptr as usize, Ordering::SeqCst);
+                        SinkCallbackResult::hresult(HRESULT(0))
+                    }
+                    other => panic!("default sink must deliver RawPtr for VARIANT*, got {other:?}"),
+                }
+            })
+        })?;
+
+        // Pass an unmodeled VARTYPE (VT_DATE = 7) directly through the native vtable
+        // to prove default sinks preserve raw pointer passthrough without rejecting it.
+        let mut raw_date = unsafe { windows::Win32::System::Variant::VariantInit() };
+        unsafe { automation::set_variant_vartype_for_test(&mut raw_date, 7) };
+        let expected_addr = (&raw_date as *const windows::Win32::System::Variant::VARIANT) as usize;
+        let vtable = unsafe { *(sink.as_raw() as *const *const *const c_void) };
+        let invoke: unsafe extern "system" fn(
+            *mut c_void,
+            *const windows::Win32::System::Variant::VARIANT,
+        ) -> HRESULT = unsafe { std::mem::transmute(*vtable.add(3)) };
+        assert_eq!(unsafe { invoke(sink.as_raw(), &raw_date) }, HRESULT(0));
+        assert_eq!(observed_ptr.load(Ordering::SeqCst), expected_addr);
+        let _ = unsafe { windows::Win32::System::Variant::VariantClear(&mut raw_date) };
         Ok(())
     }
 

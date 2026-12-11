@@ -33,7 +33,9 @@ use std::sync::{
 };
 use std::thread;
 
-use dynwinrt::com::{CallbackContract, CallbackReturnKind, ComSinkControl, SinkCallbackResult};
+use dynwinrt::com::{
+    CallbackContract, CallbackReturnKind, ComSinkControl, SinkCallbackResult, SinkDispatchOptions,
+};
 use pyo3::exceptions::{PyOSError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
@@ -1359,15 +1361,39 @@ fn create_com_sink_with_interpreter(
         }
     };
 
-    let (object, control) = if include_iid {
-        dynwinrt::com::create_object_handle(&interfaces, Some(owner_thread), make_callback)
-    } else {
-        dynwinrt::com::create_sink_handle(&interfaces[0], Some(owner_thread), make_callback)
-    }
-    .map_err(|err| {
-        cell.clear();
-        map_com_error(err)
-    })?;
+    // Keep `cell` alive on the Python stack across `detach_native` so any
+    // error-path `control.disconnect()` inside core only decrements the Arc
+    // count off-GIL; `cell.clear()` then releases the Python callback on-GIL.
+    let dispatch_options = SinkDispatchOptions::new().with_owned_variant_inputs(true);
+    let created = detach_native(
+        py,
+        NativeSend((interfaces, make_callback)),
+        move |NativeSend((interfaces, make_callback))| {
+            let res = if include_iid {
+                dynwinrt::com::create_object_handle_with_options(
+                    &interfaces,
+                    Some(owner_thread),
+                    dispatch_options,
+                    make_callback,
+                )
+            } else {
+                dynwinrt::com::create_sink_handle_with_options(
+                    &interfaces[0],
+                    Some(owner_thread),
+                    dispatch_options,
+                    make_callback,
+                )
+            };
+            res.map(NativeSend)
+        },
+    );
+    let (object, control) = match created {
+        Ok(NativeSend(pair)) => pair,
+        Err(err) => {
+            cell.clear();
+            return Err(map_com_error(err));
+        }
+    };
 
     if let Err(err) = interpreter.register_com_sink(&control, &cell) {
         control.disconnect();

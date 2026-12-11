@@ -33,6 +33,7 @@ from dynwinrt.com import (
     COINIT_MULTITHREADED,
     ComApartment,
     DynComNativeStruct,
+    DynComOwnedHandle,
     DynComSinkHandle,
     DynComVariant,
     to_capsule,
@@ -42,6 +43,7 @@ from dynwinrt.com.unsafe import (
     DynComMethodSig,
     DynComType,
     DynComValue,
+    adopt_owned_handle,
     co_create_instance,
     copy_callback_ansi_string,
     copy_callback_bstr,
@@ -261,20 +263,52 @@ def test_sink_exports_isolated_from_winrt_root() -> None:
 
 
 def test_sink_creation_requires_initialized_com_apartment() -> None:
-    def worker() -> None:
-        iface = DynComInterface.register_iunknown(
-            "Tests.INoAptSink", "90123456-1111-4000-8000-000000000001"
-        ).add_method_at(3, "Ping", DynComMethodSig())
+    """Verify sink/object creation fails closed with CO_E_NOTINITIALIZED in a
+    truly uninitialized process (isolated subprocess so process-wide implicit
+    MTA from earlier WinRT tests cannot mask uninitialized-apartment behavior)."""
+    script = f"""
+import ctypes
+import dynwinrt.com.unsafe as u
 
-        with pytest.raises(OSError) as exc_info:
-            create_sink_handle(iface, lambda slot: 0)
-        assert exc_info.value.winerror == CO_E_NOTINITIALIZED
+CO_E_NOTINITIALIZED = {CO_E_NOTINITIALIZED}
+ole32 = ctypes.WinDLL("ole32")
+ole32.CoGetApartmentType.argtypes = [
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int),
+]
+ole32.CoGetApartmentType.restype = ctypes.c_long
 
-        with pytest.raises(OSError) as exc_info2:
-            create_object_handle([iface], lambda iid, slot: 0)
-        assert exc_info2.value.winerror == CO_E_NOTINITIALIZED
+apt_type = ctypes.c_int()
+apt_qual = ctypes.c_int()
+assert ole32.CoGetApartmentType(ctypes.byref(apt_type), ctypes.byref(apt_qual)) == CO_E_NOTINITIALIZED
 
-    _run_in_thread(worker)
+iface = u.DynComInterface.register_iunknown(
+    "Tests.INoAptSink", "90123456-1111-4000-8000-000000000001"
+).add_method_at(3, "Ping", u.DynComMethodSig())
+
+for label, fn in (
+    ("create_sink_handle", lambda: u.create_sink_handle(iface, lambda slot: 0)),
+    ("create_object_handle", lambda: u.create_object_handle([iface], lambda iid, slot: 0)),
+):
+    try:
+        fn()
+    except OSError as exc:
+        assert exc.winerror == CO_E_NOTINITIALIZED, (label, exc)
+    else:
+        raise AssertionError(f"{{label}} did not raise OSError(CO_E_NOTINITIALIZED)")
+
+assert ole32.CoGetApartmentType(ctypes.byref(apt_type), ctypes.byref(apt_qual)) == CO_E_NOTINITIALIZED
+print("uninitialized-com-sink-ok")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "uninitialized-com-sink-ok" in proc.stdout
 
 
 # ======================================================================
@@ -696,9 +730,50 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                     "RawPtrOut",
                     DynComMethodSig().add_out(DynComType.data_pointer()),
                 )
+                # Slot 5: Out handle_value (rejects owned handles without transfer contract)
+                .add_method_at(
+                    5,
+                    "HandleOut",
+                    DynComMethodSig().add_out(DynComType.handle_value()),
+                )
+                # Slot 6: Direct handle_value return (rejects owned handles too)
+                .add_method_at(
+                    6,
+                    "DirectHandleOut",
+                    DynComMethodSig().direct(DynComType.handle_value()),
+                )
+                # Slot 7: Helper producing an OwnedComStorage::OwnedHandle DynComValue
+                .add_method_at(
+                    7,
+                    "ProduceOwnedGdiHandle",
+                    DynComMethodSig().add_out(DynComType.delete_object_handle()),
+                )
             )
 
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateEventW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_wchar_p,
+            ]
+            kernel32.CreateEventW.restype = ctypes.c_void_p
+            kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+            kernel32.SetEvent.restype = ctypes.c_int
+
+            gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+            gdi32.CreateRectRgn.argtypes = [
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+            ]
+            gdi32.CreateRectRgn.restype = ctypes.c_void_p
+
             mode = ["bad_third"]
+            owned_event_box: list[DynComOwnedHandle] = []
+            owned_gdi_val_box: list[DynComValue] = []
+            raw_gdi_handle = [0]
             unraisable: list[Any] = []
             prev_hook = sys.unraisablehook
             sys.unraisablehook = unraisable.append
@@ -726,6 +801,15 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                         if slot == 4:
                             # Temporary PWSTR storage must be rejected so no dangling pointer escapes.
                             return (S_OK, DynComValue.from_pwstr("dangling"))
+                        if slot == 5:
+                            if mode[0] == "owned_handle_ref":
+                                return (S_OK, DynComValue.from_owned_handle(owned_event_box[0]))
+                            if mode[0] == "owned_handle_val":
+                                return (S_OK, owned_gdi_val_box[0])
+                        if slot == 6:
+                            return DynComValue.from_owned_handle(owned_event_box[0])
+                        if slot == 7:
+                            return (S_OK, DynComValue.from_handle(raw_gdi_handle[0]))
                         return E_FAIL
 
                     with create_sink_handle(sink_iface, cb) as sink:
@@ -760,6 +844,47 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                         assert exc_info4.value.winerror == E_FAIL
                         err_msg = sink.take_error()
                         assert err_msg is not None and "temporary local storage" in err_msg
+
+                        # 5. Returning DynComOwnedHandle (OwnedHandleRef) as out or direct return fails closed
+                        #    without closing the handle or leaking a dangling handle address!
+                        raw_ev = kernel32.CreateEventW(None, 1, 0, None)
+                        assert raw_ev
+                        with adopt_owned_handle(int(raw_ev), "CloseHandle") as owned_ev:
+                            owned_event_box.append(owned_ev)
+                            mode[0] = "owned_handle_ref"
+                            with pytest.raises(OSError) as exc_info5:
+                                sink_iface.method(5).invoke(view, [])
+                            assert exc_info5.value.winerror == E_FAIL
+                            err5 = sink.take_error()
+                            assert err5 is not None and "owned Win32 handle" in err5
+                            # Handle is still live and owned exclusively by `owned_ev`
+                            assert not owned_ev.is_released
+                            assert kernel32.SetEvent(owned_ev.value) != 0
+
+                            # Direct return path also rejects OwnedHandleRef (zeros native return)
+                            direct_res = sink_iface.method(6).invoke(view, [])
+                            assert direct_res is not None and direct_res.to_handle() == 0
+                            err6 = sink.take_error()
+                            assert err6 is not None and "owned Win32 handle" in err6
+                            assert not owned_ev.is_released
+                            owned_event_box.clear()
+
+                        # 6. Returning OwnedComStorage::OwnedHandle DynComValue also fails closed
+                        rgn = gdi32.CreateRectRgn(0, 0, 10, 10)
+                        assert rgn
+                        raw_gdi_handle[0] = int(rgn)
+                        owned_gdi_val = sink_iface.method(7).invoke(view, [])
+                        assert owned_gdi_val is not None
+                        with owned_gdi_val:
+                            owned_gdi_val_box.append(owned_gdi_val)
+                            mode[0] = "owned_handle_val"
+                            with pytest.raises(OSError) as exc_info7:
+                                sink_iface.method(5).invoke(view, [])
+                            assert exc_info7.value.winerror == E_FAIL
+                            err7 = sink.take_error()
+                            assert err7 is not None and "owned Win32 handle" in err7
+                            assert not owned_gdi_val.is_released()
+                            owned_gdi_val_box.clear()
 
                         view.release()
                     payload_view.release()

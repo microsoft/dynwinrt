@@ -1348,23 +1348,14 @@ impl ComValueInner {
                 let pin = self.acquire_shared_lease(ExternalLease::Variant(lease))?;
                 Ok((PinnedComArg::Owned(dynwinrt::com::Value::Variant(val)), pin))
             }
-            Some(OwnedComStorage::OwnedHandleRef(inner)) => {
-                let (addr, lease) = inner.pin_handle()?;
-                let pin = self.acquire_shared_lease(ExternalLease::OwnedHandle(lease))?;
-                Ok((
-                    PinnedComArg::Owned(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
-                        std::ptr::with_exposed_provenance_mut(addr),
-                    ))),
-                    pin,
-                ))
+            Some(OwnedComStorage::OwnedHandleRef(_) | OwnedComStorage::OwnedHandle { .. }) => {
+                Err(PyTypeError::new_err(format!(
+                    "{operation}: cannot return an owned Win32 handle (DynComOwnedHandle / OwnedHandle) \
+                     as a generic COM sink pointer/handle output because COM sink outputs do not transfer \
+                     Win32 handle ownership; return a borrowed numeric handle via DynComValue.from_handle() instead"
+                )))
             }
-            Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) => {
-                check_owned_handle_thread(*owner_thread, operation)?;
-                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
-                let pin = self.acquire_shared_lease(ExternalLease::None)?;
-                Ok((PinnedComArg::Shared(value), pin))
-            }
-            Some(OwnedComStorage::ImmutableBytes(_)) => {
+            Some(OwnedComStorage::ImmutableBytes(_)) if state.kind == ComValueKind::Buffer => {
                 let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
                 let pin = self.acquire_shared_lease(ExternalLease::None)?;
                 Ok((PinnedComArg::Shared(value), pin))
