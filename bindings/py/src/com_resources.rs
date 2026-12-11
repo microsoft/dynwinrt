@@ -1348,22 +1348,36 @@ fn extract_imalloc(
     value: &Bound<'_, DynComValue>,
     op: &str,
 ) -> PyResult<(IMalloc, usize, crate::com_value::ComInvocationPin)> {
-    let (raw_unk, pin) = value.get().pin_receiver_raw(op)?;
-    let (imalloc, identity, pin) =
-        detach_native(py, (RawComPtr(raw_unk), pin), move |(ptr, pin)| {
+    enum ExtractIMallocError {
+        Context(dynwinrt::Error),
+        NotIMalloc(windows::core::Error),
+    }
+
+    let (raw_unk, pin, slot) = value.get().pin_receiver_with_context(op)?;
+    let (imalloc, identity, pin) = detach_native(
+        py,
+        (RawComPtr(raw_unk), pin, slot),
+        move |(ptr, pin, slot)| {
             let res = (|| {
                 let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
+                    ExtractIMallocError::NotIMalloc(windows::core::Error::from_hresult(
+                        windows::Win32::Foundation::E_POINTER,
+                    ))
                 })?;
-                let allocator: IMalloc = borrowed.cast()?;
-                let canonical: IUnknown = allocator.cast()?;
+                slot.ensure_tracked_idle_off_gil(borrowed)
+                    .map_err(ExtractIMallocError::Context)?;
+                let allocator: IMalloc =
+                    borrowed.cast().map_err(ExtractIMallocError::NotIMalloc)?;
+                let canonical: IUnknown =
+                    allocator.cast().map_err(ExtractIMallocError::NotIMalloc)?;
                 let identity = canonical.as_raw() as usize;
                 drop(canonical);
-                Ok::<(SameThreadIMalloc, usize), windows::core::Error>((
+                Ok::<(SameThreadIMalloc, usize), ExtractIMallocError>((
                     SameThreadIMalloc(allocator),
                     identity,
                 ))
             })();
+            drop(slot);
             match res {
                 Ok((allocator, identity)) => Ok((allocator, identity, pin)),
                 Err(err) => {
@@ -1371,10 +1385,14 @@ fn extract_imalloc(
                     Err(err)
                 }
             }
-        })
-        .map_err(|err| {
+        },
+    )
+    .map_err(|err| match err {
+        ExtractIMallocError::Context(err) => crate::com::map_com_error(err),
+        ExtractIMallocError::NotIMalloc(err) => {
             PyTypeError::new_err(format!("{op} requires a live IMalloc DynComValue ({err})"))
-        })?;
+        }
+    })?;
     Ok((imalloc.0, identity, pin))
 }
 

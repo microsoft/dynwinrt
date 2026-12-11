@@ -159,6 +159,16 @@ pub struct Identity {
     inner: Rc<IdentityInner>,
 }
 
+/// Pure-Rust idle state classification that never constructs `windows_core::Error`
+/// or invokes COM error-info APIs (`RoOriginateErrorW` / `GetErrorInfo`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextIdleStatus {
+    Idle,
+    WrongThread,
+    Busy,
+    Poisoned,
+}
+
 type AudioOwner = (Identity, Rc<IUnknown>);
 
 impl Identity {
@@ -220,16 +230,16 @@ impl Identity {
         Ok(())
     }
 
-    pub fn ensure_idle(&self) -> result::Result<()> {
-        self.ensure_thread()?;
+    /// Pure-Rust idle check safe to call anywhere on the owner thread without
+    /// constructing `windows_core::Error` or invoking `RoOriginateErrorW`.
+    pub fn idle_status(&self) -> ContextIdleStatus {
+        if self.owner != thread::current().id() {
+            return ContextIdleStatus::WrongThread;
+        }
         match self.inner.state.get() {
             State::Idle => {}
-            State::Poisoned => return Err(error("Borrowed-copy context is poisoned")),
-            _ => {
-                return Err(error(
-                    "Borrowed-copy context is busy (reentrant operation rejected)",
-                ));
-            }
+            State::Poisoned => return ContextIdleStatus::Poisoned,
+            _ => return ContextIdleStatus::Busy,
         }
         let origin = self
             .inner
@@ -238,9 +248,22 @@ impl Identity {
             .as_ref()
             .map(|origin| origin.client.clone());
         if let Some(origin) = origin {
-            origin.ensure_idle()?;
+            return origin.idle_status();
         }
-        Ok(())
+        ContextIdleStatus::Idle
+    }
+
+    pub fn ensure_idle(&self) -> result::Result<()> {
+        match self.idle_status() {
+            ContextIdleStatus::Idle => Ok(()),
+            ContextIdleStatus::WrongThread => Err(error(
+                "Borrowed-copy context used from a different apartment thread",
+            )),
+            ContextIdleStatus::Poisoned => Err(error("Borrowed-copy context is poisoned")),
+            ContextIdleStatus::Busy => Err(error(
+                "Borrowed-copy context is busy (reentrant operation rejected)",
+            )),
+        }
     }
 
     fn matches(&self, other: &Self) -> bool {

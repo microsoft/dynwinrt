@@ -1698,7 +1698,7 @@ def returns_coro(slot):
                 )
                 .unwrap();
                 let view = handle.inner.to_value(py, "test").unwrap();
-                let (raw, pin) = view.pin_receiver_raw("test").unwrap();
+                let (raw, pin, slot) = view.pin_receiver_with_context("test").unwrap();
 
                 let captured = PyList::empty(py);
                 let sys = py.import("sys").unwrap();
@@ -1707,11 +1707,13 @@ def returns_coro(slot):
                     .unwrap();
 
                 let method = iface.method(3).unwrap();
-                let invoke_res = detach_native(py, (RawComPtr(raw), pin), move |(ptr, pin)| {
-                    let res = unsafe { method.invoke(ptr.0, &[]) };
-                    drop(pin);
-                    res
-                });
+                let invoke_res =
+                    detach_native(py, (RawComPtr(raw), pin, slot), move |(ptr, pin, slot)| {
+                        let res = unsafe { method.invoke(ptr.0, &[]) };
+                        drop(slot);
+                        drop(pin);
+                        res
+                    });
 
                 sys.setattr("unraisablehook", prev_hook).unwrap();
 
@@ -1769,7 +1771,7 @@ def boom(slot):
                 )
                 .unwrap();
                 let view = handle.inner.to_value(py, "test").unwrap();
-                let (raw, pin) = view.pin_receiver_raw("test").unwrap();
+                let (raw, pin, slot) = view.pin_receiver_with_context("test").unwrap();
 
                 let captured = PyList::empty(py);
                 let sys = py.import("sys").unwrap();
@@ -1778,11 +1780,13 @@ def boom(slot):
                     .unwrap();
 
                 let method = iface.method(3).unwrap();
-                let invoke_res = detach_native(py, (RawComPtr(raw), pin), move |(ptr, pin)| {
-                    let res = unsafe { method.invoke(ptr.0, &[]) };
-                    drop(pin);
-                    res
-                });
+                let invoke_res =
+                    detach_native(py, (RawComPtr(raw), pin, slot), move |(ptr, pin, slot)| {
+                        let res = unsafe { method.invoke(ptr.0, &[]) };
+                        drop(slot);
+                        drop(pin);
+                        res
+                    });
 
                 sys.setattr("unraisablehook", prev_hook).unwrap();
 
@@ -1797,14 +1801,18 @@ def boom(slot):
                 interp.shutdown();
                 assert!(handle.inner.is_disconnected());
 
-                let (raw2, pin2) = view.pin_receiver_raw("test").unwrap();
+                let (raw2, pin2, slot2) = view.pin_receiver_with_context("test").unwrap();
                 let method2 = iface.method(3).unwrap();
-                let post_shutdown =
-                    detach_native(py, (RawComPtr(raw2), pin2), move |(ptr, pin)| {
+                let post_shutdown = detach_native(
+                    py,
+                    (RawComPtr(raw2), pin2, slot2),
+                    move |(ptr, pin, slot)| {
                         let res = unsafe { method2.invoke(ptr.0, &[]) };
+                        drop(slot);
                         drop(pin);
                         res
-                    });
+                    },
+                );
                 match post_shutdown {
                     Err(dynwinrt::Error::WindowsError(e)) => assert_eq!(e.code(), E_FAIL),
                     other => panic!("expected E_FAIL after shutdown, got {other:?}"),
@@ -1859,7 +1867,7 @@ def tick(slot, v):
                 )
                 .unwrap();
                 let view = handle.inner.to_value(py, "test").unwrap();
-                let (raw, pin) = view.pin_receiver_raw("test").unwrap();
+                let (raw, pin, slot) = view.pin_receiver_with_context("test").unwrap();
 
                 let barrier = Arc::new(Barrier::new(2));
                 let b_worker = Arc::clone(&barrier);
@@ -1877,7 +1885,7 @@ def tick(slot, v):
                 let failed_closed = Arc::new(AtomicUsize::new(0));
                 let s_clone = Arc::clone(&succeeded);
                 let f_clone = Arc::clone(&failed_closed);
-                detach_native(py, (RawComPtr(raw), pin), move |(ptr, pin)| {
+                detach_native(py, (RawComPtr(raw), pin, slot), move |(ptr, pin, slot)| {
                     barrier.wait();
                     for i in 0..200 {
                         let res = unsafe {
@@ -1898,6 +1906,7 @@ def tick(slot, v):
                             }
                         }
                     }
+                    drop(slot);
                     drop(pin);
                 });
 
@@ -2000,9 +2009,11 @@ class Handler:
 
                 // Verify QI canonical IUnknown identity and both interface dispatch paths.
                 let identity = handle.borrow(py).inner.to_value(py, "test").unwrap();
-                let (id_raw, id_pin) = identity.pin_receiver_raw("test").unwrap();
-                let (add_res, mul_res, same_identity) =
-                    detach_native(py, (RawComPtr(id_raw), id_pin), move |(ptr, pin)| {
+                let (id_raw, id_pin, id_slot) = identity.pin_receiver_with_context("test").unwrap();
+                let (add_res, mul_res, same_identity) = detach_native(
+                    py,
+                    (RawComPtr(id_raw), id_pin, id_slot),
+                    move |(ptr, pin, slot)| {
                         let unk = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.unwrap();
                         let mut ptr_a = std::ptr::null_mut();
                         let mut ptr_b = std::ptr::null_mut();
@@ -2041,9 +2052,11 @@ class Handler:
                         .unwrap();
                         drop(view_a);
                         drop(view_b);
+                        drop(slot);
                         drop(pin);
                         (r_a, r_b, same)
-                    });
+                    },
+                );
                 assert!(same_identity);
                 assert!(matches!(
                     add_res[0].0,

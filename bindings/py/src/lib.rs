@@ -9,6 +9,8 @@ mod array_buffer;
 mod async_runtime;
 mod com;
 mod com_automation;
+mod com_borrowed;
+mod com_completion;
 mod com_input;
 mod com_resources;
 mod com_sink;
