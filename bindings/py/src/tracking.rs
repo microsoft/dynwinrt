@@ -148,7 +148,7 @@ fn get_active_scope<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>>
 }
 
 // ======================================================================
-// WeakTableInner — bounded amortized-O(1) weakref table
+// WeakTableInner — O(1) indexed, insertion-ordered weakref table
 // ======================================================================
 
 struct WeakEntry {
@@ -156,17 +156,182 @@ struct WeakEntry {
     weakref: Py<PyAny>,
 }
 
+/// Insertion-ordered weakref registry backed by append-only tombstone slots and
+/// a `key -> slot` index.
+///
+/// Matches Python `WeakValueDictionary` semantics:
+/// - Re-registering an existing live key (`A, B, A`) updates its slot in place,
+///   preserving `[A, B]` order so LIFO teardown releases `B` then `A`.
+/// - Reusing a key whose previous weakref is already dead tombstones the dead
+///   slot and appends at the end.
+/// - Lookup, pop, and per-item drain removal are O(1); full drain and compaction
+///   are O(N).
 struct WeakTableInner {
-    entries: Vec<WeakEntry>,
+    entries: Vec<Option<WeakEntry>>,
+    key_to_slot: HashMap<usize, usize>,
+    occupied: usize,
     compact_threshold: usize,
 }
 
+enum InsertPrep {
+    Done {
+        displaced: Option<Py<PyAny>>,
+        needs_compact: bool,
+    },
+    CheckExisting {
+        existing_wref: Py<PyAny>,
+        new_wref: Py<PyAny>,
+    },
+}
+
 impl WeakTableInner {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             entries: Vec::new(),
+            key_to_slot: HashMap::new(),
+            occupied: 0,
             compact_threshold: INITIAL_COMPACT_THRESHOLD,
         }
+    }
+
+    #[inline]
+    fn needs_compact(&self) -> bool {
+        self.occupied >= self.compact_threshold
+            || (self.entries.len() >= INITIAL_COMPACT_THRESHOLD
+                && self.occupied.saturating_mul(2) <= self.entries.len())
+    }
+
+    fn append_new(&mut self, key: usize, weakref: Py<PyAny>) -> bool {
+        let slot = self.entries.len();
+        self.entries.push(Some(WeakEntry { key, weakref }));
+        self.key_to_slot.insert(key, slot);
+        self.occupied += 1;
+        self.needs_compact()
+    }
+
+    fn prepare_insert(&mut self, py: Python<'_>, key: usize, new_wref: Py<PyAny>) -> InsertPrep {
+        if let Some(&slot) = self.key_to_slot.get(&key)
+            && let Some(existing) = self.entries[slot].as_ref()
+        {
+            // CPython interns callback-less `PyWeakref_NewRef(obj, NULL)`, so
+            // re-registering the same live object hits this O(1) pointer match
+            // and keeps its original slot position (`A, B, A` -> `[A, B]`).
+            if existing.weakref.as_ptr() == new_wref.as_ptr() {
+                return InsertPrep::Done {
+                    displaced: Some(new_wref),
+                    needs_compact: false,
+                };
+            }
+            return InsertPrep::CheckExisting {
+                existing_wref: existing.weakref.clone_ref(py),
+                new_wref,
+            };
+        }
+        let needs_compact = self.append_new(key, new_wref);
+        InsertPrep::Done {
+            displaced: None,
+            needs_compact,
+        }
+    }
+
+    fn finish_insert_after_probe(
+        &mut self,
+        key: usize,
+        existing_wref_ptr: *mut ffi::PyObject,
+        existing_alive: bool,
+        new_wref: Py<PyAny>,
+    ) -> (Option<Py<PyAny>>, bool) {
+        if let Some(&slot) = self.key_to_slot.get(&key) {
+            let same_existing = self.entries[slot]
+                .as_ref()
+                .is_some_and(|e| e.weakref.as_ptr() == existing_wref_ptr);
+            if same_existing && !existing_alive {
+                // Dead previous referent (e.g., GC'd address reused): tombstone
+                // old slot and append at the tail to match WeakValueDictionary.
+                let displaced = self.entries[slot].take().map(|e| e.weakref);
+                self.key_to_slot.remove(&key);
+                self.occupied -= 1;
+                let needs_compact = self.append_new(key, new_wref);
+                return (displaced, needs_compact);
+            }
+            // Existing entry is still live (or was concurrently replaced): update in place.
+            let displaced = self.entries[slot]
+                .replace(WeakEntry {
+                    key,
+                    weakref: new_wref,
+                })
+                .map(|e| e.weakref);
+            return (displaced, self.needs_compact());
+        }
+        let needs_compact = self.append_new(key, new_wref);
+        (None, needs_compact)
+    }
+
+    fn get_wref(&self, py: Python<'_>, key: usize) -> Option<Py<PyAny>> {
+        let &slot = self.key_to_slot.get(&key)?;
+        self.entries[slot].as_ref().map(|e| e.weakref.clone_ref(py))
+    }
+
+    fn remove_by_key(&mut self, key: usize) -> Option<Py<PyAny>> {
+        let slot = self.key_to_slot.remove(&key)?;
+        let entry = self.entries[slot].take()?;
+        self.occupied -= 1;
+        Some(entry.weakref)
+    }
+
+    /// O(1) removal verifying that `key` still points to the exact `wref_ptr`
+    /// that was drained, so a reentrantly re-inserted newer object at the same
+    /// key is never accidentally removed.
+    fn remove_if_matching(&mut self, key: usize, wref_ptr: usize) -> Option<Py<PyAny>> {
+        let &slot = self.key_to_slot.get(&key)?;
+        let matches = self.entries[slot]
+            .as_ref()
+            .is_some_and(|e| e.weakref.as_ptr() as usize == wref_ptr);
+        if !matches {
+            return None;
+        }
+        self.key_to_slot.remove(&key);
+        let entry = self.entries[slot].take()?;
+        self.occupied -= 1;
+        Some(entry.weakref)
+    }
+
+    fn take_all_entries(&mut self) -> Vec<WeakEntry> {
+        let old = std::mem::take(&mut self.entries);
+        self.key_to_slot.clear();
+        self.occupied = 0;
+        old.into_iter().flatten().collect()
+    }
+
+    /// Merge `kept` (earlier order) ahead of any entries reentrantly added to
+    /// `self` while unlocked, rebuilding `entries` and `key_to_slot` in O(N).
+    fn merge_compacted(&mut self, kept: Vec<WeakEntry>) -> Vec<Py<PyAny>> {
+        let reentrant = self.take_all_entries();
+        let mut displaced = Vec::new();
+        self.entries.reserve(kept.len() + reentrant.len());
+        self.key_to_slot.reserve(kept.len() + reentrant.len());
+        for entry in kept.into_iter().chain(reentrant) {
+            if let Some(&slot) = self.key_to_slot.get(&entry.key) {
+                if let Some(old) = self.entries[slot].replace(entry) {
+                    displaced.push(old.weakref);
+                }
+            } else {
+                let slot = self.entries.len();
+                self.key_to_slot.insert(entry.key, slot);
+                self.entries.push(Some(entry));
+                self.occupied += 1;
+            }
+        }
+        self.compact_threshold = (self.occupied.saturating_mul(2)).max(INITIAL_COMPACT_THRESHOLD);
+        displaced
+    }
+
+    fn snapshot_raw(&self, py: Python<'_>) -> Vec<(usize, Py<PyAny>)> {
+        let mut out = Vec::with_capacity(self.occupied);
+        for entry in self.entries.iter().flatten() {
+            out.push((entry.key, entry.weakref.clone_ref(py)));
+        }
+        out
     }
 }
 
@@ -177,7 +342,9 @@ impl Drop for WeakTableInner {
         }
         if interpreter_shutting_down() {
             let entries = std::mem::take(&mut self.entries);
-            for entry in entries {
+            self.key_to_slot.clear();
+            self.occupied = 0;
+            for entry in entries.into_iter().flatten() {
                 std::mem::forget(entry.weakref);
             }
         }
@@ -211,28 +378,23 @@ fn filter_live_entries(
 }
 
 /// Upgrade a cloned snapshot of `(key, weakref)` outside any borrow/lock into
-/// deduplicated live `(key, wref_ptr, strong_obj)` entries in insertion order.
+/// live `(key, wref_ptr, strong_obj)` entries in exact insertion order, along
+/// with any dead `(key, wref_ptr)` pairs discovered.
 fn upgrade_live_snapshot(
     py: Python<'_>,
     snapshot: Vec<(usize, Py<PyAny>)>,
-) -> PyResult<Vec<(usize, usize, Py<PyAny>)>> {
-    // Keep only the latest live entry per `key`, preserving original first-seen order
-    // (or latest position) matching WeakValueDictionary semantics.
+) -> PyResult<(Vec<(usize, usize, Py<PyAny>)>, Vec<(usize, usize)>)> {
     let mut live: Vec<(usize, usize, Py<PyAny>)> = Vec::with_capacity(snapshot.len());
-    let mut seen_idx: HashMap<usize, usize> = HashMap::new();
+    let mut dead: Vec<(usize, usize)> = Vec::new();
     for (key, wref) in snapshot {
         let wref_ptr = wref.as_ptr() as usize;
         if let Some(strong) = upgrade_weakref(py, &wref)? {
-            if let Some(&existing_pos) = seen_idx.get(&key) {
-                live[existing_pos] = (key, wref_ptr, strong.unbind());
-            } else {
-                let pos = live.len();
-                seen_idx.insert(key, pos);
-                live.push((key, wref_ptr, strong.unbind()));
-            }
+            live.push((key, wref_ptr, strong.unbind()));
+        } else {
+            dead.push((key, wref_ptr));
         }
     }
-    Ok(live)
+    Ok((live, dead))
 }
 
 // ======================================================================
@@ -241,113 +403,121 @@ fn upgrade_live_snapshot(
 
 thread_local! {
     static APARTMENT_NATIVE_REGISTRY: RefCell<WeakTableInner> =
-        const { RefCell::new(WeakTableInner::new()) };
+        RefCell::new(WeakTableInner::new());
 }
 
 fn apartment_compact_if_needed(py: Python<'_>, force: bool) -> PyResult<()> {
     let taken = APARTMENT_NATIVE_REGISTRY
         .try_with(|cell| {
             let mut inner = cell.borrow_mut();
-            if inner.entries.is_empty() || (!force && inner.entries.len() < inner.compact_threshold)
-            {
+            if inner.entries.is_empty() || (!force && !inner.needs_compact()) {
                 return None;
             }
-            Some(std::mem::take(&mut inner.entries))
+            Some(inner.take_all_entries())
         })
         .unwrap_or(None);
 
     let Some(old) = taken else {
         return Ok(());
     };
-    let (mut kept, result) = match filter_live_entries(py, old) {
+    let (kept, result) = match filter_live_entries(py, old) {
         Ok(kept) => (kept, Ok(())),
         Err((restored, err)) => (restored, Err(err)),
     };
+    let mut displaced = Vec::new();
     let _ = APARTMENT_NATIVE_REGISTRY.try_with(|cell| {
-        let mut inner = cell.borrow_mut();
-        kept.append(&mut inner.entries);
-        inner.entries = kept;
-        inner.compact_threshold =
-            (inner.entries.len().saturating_mul(2)).max(INITIAL_COMPACT_THRESHOLD);
+        displaced = cell.borrow_mut().merge_compacted(kept);
     });
+    drop(displaced);
     result
 }
 
 pub(crate) fn track_apartment_native(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     let key = obj.as_ptr() as usize;
-    apartment_insert_key(py, key, obj, false)
+    apartment_insert_key(py, key, obj)
 }
 
-fn apartment_insert_key(
-    py: Python<'_>,
-    key: usize,
-    obj: &Bound<'_, PyAny>,
-    dedup_key: bool,
-) -> PyResult<()> {
+fn apartment_insert_key(py: Python<'_>, key: usize, obj: &Bound<'_, PyAny>) -> PyResult<()> {
     let weakref = create_weakref(py, obj)?;
-    let mut replaced = Vec::new();
-    let needs_compact = APARTMENT_NATIVE_REGISTRY
-        .try_with(|cell| {
-            let mut inner = cell.borrow_mut();
-            if dedup_key {
-                let mut i = 0;
-                while i < inner.entries.len() {
-                    if inner.entries[i].key == key {
-                        replaced.push(inner.entries.remove(i).weakref);
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            inner.entries.push(WeakEntry { key, weakref });
-            inner.entries.len() >= inner.compact_threshold
-        })
+    let prep = APARTMENT_NATIVE_REGISTRY
+        .try_with(|cell| cell.borrow_mut().prepare_insert(py, key, weakref))
         .map_err(|_| {
             PyRuntimeError::new_err(
                 "owner-thread apartment registry is unavailable during teardown",
             )
         })?;
-    drop(replaced);
+    let needs_compact = match prep {
+        InsertPrep::Done {
+            displaced,
+            needs_compact,
+        } => {
+            drop(displaced);
+            needs_compact
+        }
+        InsertPrep::CheckExisting {
+            existing_wref,
+            new_wref,
+        } => {
+            let existing_ptr = existing_wref.as_ptr();
+            let existing_alive = upgrade_weakref(py, &existing_wref)?.is_some();
+            drop(existing_wref);
+            let (displaced, needs_compact) = APARTMENT_NATIVE_REGISTRY
+                .try_with(|cell| {
+                    cell.borrow_mut().finish_insert_after_probe(
+                        key,
+                        existing_ptr,
+                        existing_alive,
+                        new_wref,
+                    )
+                })
+                .map_err(|_| {
+                    PyRuntimeError::new_err(
+                        "owner-thread apartment registry is unavailable during teardown",
+                    )
+                })?;
+            drop(displaced);
+            needs_compact
+        }
+    };
     if needs_compact {
         apartment_compact_if_needed(py, false)?;
     }
     Ok(())
 }
 
-fn apartment_remove_by_wref(wref_ptr: usize) {
-    let mut removed = Vec::new();
+fn apartment_remove_if_matching(key: usize, wref_ptr: usize) {
+    let mut removed = None;
     let _ = APARTMENT_NATIVE_REGISTRY.try_with(|cell| {
-        let mut inner = cell.borrow_mut();
-        let mut i = 0;
-        while i < inner.entries.len() {
-            if inner.entries[i].weakref.as_ptr() as usize == wref_ptr {
-                removed.push(inner.entries.remove(i).weakref);
-            } else {
-                i += 1;
-            }
-        }
+        removed = cell.borrow_mut().remove_if_matching(key, wref_ptr);
     });
     drop(removed);
 }
 
 fn apartment_snapshot_live(py: Python<'_>) -> PyResult<Vec<(usize, usize, Py<PyAny>)>> {
     let raw_snapshot = APARTMENT_NATIVE_REGISTRY
-        .try_with(|cell| {
-            let inner = cell.borrow();
-            inner
-                .entries
-                .iter()
-                .map(|e| (e.key, e.weakref.clone_ref(py)))
-                .collect::<Vec<_>>()
-        })
+        .try_with(|cell| cell.borrow().snapshot_raw(py))
         .unwrap_or_default();
     if raw_snapshot.is_empty() {
         return Ok(Vec::new());
     }
-    let live = upgrade_live_snapshot(py, raw_snapshot)?;
-    if live.is_empty() {
-        // Prune all dead entries so subsequent checks see an empty table.
-        apartment_compact_if_needed(py, true)?;
+    let (live, dead) = upgrade_live_snapshot(py, raw_snapshot)?;
+    if !dead.is_empty() {
+        let mut removed = Vec::with_capacity(dead.len());
+        let needs_compact = APARTMENT_NATIVE_REGISTRY
+            .try_with(|cell| {
+                let mut inner = cell.borrow_mut();
+                for (k, wp) in dead {
+                    if let Some(w) = inner.remove_if_matching(k, wp) {
+                        removed.push(w);
+                    }
+                }
+                inner.needs_compact() || (inner.occupied == 0 && !inner.entries.is_empty())
+            })
+            .unwrap_or(false);
+        drop(removed);
+        if needs_compact {
+            apartment_compact_if_needed(py, true)?;
+        }
     }
     Ok(live)
 }
@@ -356,7 +526,7 @@ pub(crate) fn clear_current_thread_tracking_caches_for_atexit(_py: Python<'_>) {
     // `_py` is attached during `atexit`, so dropping taken weakrefs frees them
     // cleanly before `Py_FinalizeEx` tears down interpreter state.
     let apt_entries = APARTMENT_NATIVE_REGISTRY
-        .try_with(|cell| std::mem::take(&mut cell.borrow_mut().entries))
+        .try_with(|cell| cell.borrow_mut().take_all_entries())
         .unwrap_or_default();
     drop(apt_entries);
 
@@ -464,10 +634,11 @@ pub(crate) fn _dynwinrt_drain_apartment_owners_native(py: Python<'_>) -> PyResul
         for (_, _, obj) in &live {
             check_apartment_release_obj(py, obj.bind(py))?;
         }
-        for (_, wref_ptr, obj) in live.into_iter().rev() {
+        for (key, wref_ptr, obj) in live.into_iter().rev() {
             release_apartment_owner_obj(py, obj.bind(py))?;
-            apartment_remove_by_wref(wref_ptr);
+            apartment_remove_if_matching(key, wref_ptr);
         }
+        apartment_compact_if_needed(py, false)?;
     }
     Err(PyRuntimeError::new_err(
         "COM apartment cleanup did not settle; retry on the owner thread.",
@@ -481,73 +652,47 @@ pub(crate) struct ApartmentRegistryView;
 #[pymethods]
 impl ApartmentRegistryView {
     fn __setitem__(&self, py: Python<'_>, key: usize, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        apartment_insert_key(py, key, value, true)
+        apartment_insert_key(py, key, value)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: usize) -> PyResult<Py<PyAny>> {
-        let candidates = APARTMENT_NATIVE_REGISTRY
-            .try_with(|cell| {
-                cell.borrow()
-                    .entries
-                    .iter()
-                    .filter(|e| e.key == key)
-                    .map(|e| e.weakref.clone_ref(py))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for wref in candidates.into_iter().rev() {
+        let candidate = APARTMENT_NATIVE_REGISTRY
+            .try_with(|cell| cell.borrow().get_wref(py, key))
+            .unwrap_or(None);
+        if let Some(wref) = candidate {
+            let wref_ptr = wref.as_ptr() as usize;
             if let Some(strong) = upgrade_weakref(py, &wref)? {
                 return Ok(strong.unbind());
             }
+            apartment_remove_if_matching(key, wref_ptr);
         }
         Err(PyKeyError::new_err(key))
     }
 
     fn __delitem__(&self, py: Python<'_>, key: usize) -> PyResult<()> {
         let removed = APARTMENT_NATIVE_REGISTRY
-            .try_with(|cell| {
-                let mut inner = cell.borrow_mut();
-                let mut out = Vec::new();
-                let mut i = 0;
-                while i < inner.entries.len() {
-                    if inner.entries[i].key == key {
-                        out.push(inner.entries.remove(i).weakref);
-                    } else {
-                        i += 1;
-                    }
-                }
-                out
-            })
-            .unwrap_or_default();
-        let mut found_live = false;
-        for wref in removed {
-            if let Some(strong) = upgrade_weakref(py, &wref)? {
-                drop(strong);
-                found_live = true;
-            }
+            .try_with(|cell| cell.borrow_mut().remove_by_key(key))
+            .unwrap_or(None);
+        if let Some(wref) = removed
+            && let Some(strong) = upgrade_weakref(py, &wref)?
+        {
+            drop(strong);
+            return Ok(());
         }
-        if !found_live {
-            return Err(PyKeyError::new_err(key));
-        }
-        Ok(())
+        Err(PyKeyError::new_err(key))
     }
 
     fn __contains__(&self, py: Python<'_>, key: usize) -> PyResult<bool> {
-        let candidates = APARTMENT_NATIVE_REGISTRY
-            .try_with(|cell| {
-                cell.borrow()
-                    .entries
-                    .iter()
-                    .filter(|e| e.key == key)
-                    .map(|e| e.weakref.clone_ref(py))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        for wref in candidates.into_iter().rev() {
+        let candidate = APARTMENT_NATIVE_REGISTRY
+            .try_with(|cell| cell.borrow().get_wref(py, key))
+            .unwrap_or(None);
+        if let Some(wref) = candidate {
+            let wref_ptr = wref.as_ptr() as usize;
             if let Some(strong) = upgrade_weakref(py, &wref)? {
                 drop(strong);
                 return Ok(true);
             }
+            apartment_remove_if_matching(key, wref_ptr);
         }
         Ok(false)
     }
@@ -574,28 +719,12 @@ impl ApartmentRegistryView {
             None
         };
         let removed = APARTMENT_NATIVE_REGISTRY
-            .try_with(|cell| {
-                let mut inner = cell.borrow_mut();
-                let mut out = Vec::new();
-                let mut i = 0;
-                while i < inner.entries.len() {
-                    if inner.entries[i].key == key {
-                        out.push(inner.entries.remove(i).weakref);
-                    } else {
-                        i += 1;
-                    }
-                }
-                out
-            })
-            .unwrap_or_default();
-        let mut live_result = None;
-        for wref in removed {
-            if let Some(strong) = upgrade_weakref(py, &wref)? {
-                live_result = Some(strong.unbind());
-            }
-        }
-        if let Some(value) = live_result {
-            return Ok(value);
+            .try_with(|cell| cell.borrow_mut().remove_by_key(key))
+            .unwrap_or(None);
+        if let Some(wref) = removed
+            && let Some(strong) = upgrade_weakref(py, &wref)?
+        {
+            return Ok(strong.unbind());
         }
         match default {
             Some(d) => Ok(d),
@@ -674,49 +803,48 @@ impl NativeWeakRegistry {
     fn compact_if_needed(&self, py: Python<'_>, force: bool) -> PyResult<()> {
         let taken = {
             let mut inner = self.lock_inner();
-            if inner.entries.is_empty() || (!force && inner.entries.len() < inner.compact_threshold)
-            {
+            if inner.entries.is_empty() || (!force && !inner.needs_compact()) {
                 return Ok(());
             }
-            std::mem::take(&mut inner.entries)
+            inner.take_all_entries()
         };
-        let (mut kept, result) = match filter_live_entries(py, taken) {
+        let (kept, result) = match filter_live_entries(py, taken) {
             Ok(kept) => (kept, Ok(())),
             Err((restored, err)) => (restored, Err(err)),
         };
-        let mut inner = self.lock_inner();
-        kept.append(&mut inner.entries);
-        inner.entries = kept;
-        inner.compact_threshold =
-            (inner.entries.len().saturating_mul(2)).max(INITIAL_COMPACT_THRESHOLD);
+        let displaced = self.lock_inner().merge_compacted(kept);
+        drop(displaced);
         result
     }
 
-    fn insert_key(
-        &self,
-        py: Python<'_>,
-        key: usize,
-        obj: &Bound<'_, PyAny>,
-        dedup_key: bool,
-    ) -> PyResult<()> {
+    fn insert_key(&self, py: Python<'_>, key: usize, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         let weakref = create_weakref(py, obj)?;
-        let mut replaced = Vec::new();
-        let needs_compact = {
-            let mut inner = self.lock_inner();
-            if dedup_key {
-                let mut i = 0;
-                while i < inner.entries.len() {
-                    if inner.entries[i].key == key {
-                        replaced.push(inner.entries.remove(i).weakref);
-                    } else {
-                        i += 1;
-                    }
-                }
+        let prep = self.lock_inner().prepare_insert(py, key, weakref);
+        let needs_compact = match prep {
+            InsertPrep::Done {
+                displaced,
+                needs_compact,
+            } => {
+                drop(displaced);
+                needs_compact
             }
-            inner.entries.push(WeakEntry { key, weakref });
-            inner.entries.len() >= inner.compact_threshold
+            InsertPrep::CheckExisting {
+                existing_wref,
+                new_wref,
+            } => {
+                let existing_ptr = existing_wref.as_ptr();
+                let existing_alive = upgrade_weakref(py, &existing_wref)?.is_some();
+                drop(existing_wref);
+                let (displaced, needs_compact) = self.lock_inner().finish_insert_after_probe(
+                    key,
+                    existing_ptr,
+                    existing_alive,
+                    new_wref,
+                );
+                drop(displaced);
+                needs_compact
+            }
         };
-        drop(replaced);
         if needs_compact {
             self.compact_if_needed(py, false)?;
         }
@@ -724,54 +852,36 @@ impl NativeWeakRegistry {
     }
 
     fn remove_key_silent(&self, key: usize) {
-        let removed = {
-            let mut inner = self.lock_inner();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].key == key {
-                    out.push(inner.entries.remove(i).weakref);
-                } else {
-                    i += 1;
-                }
-            }
-            out
-        };
+        let removed = self.lock_inner().remove_by_key(key);
         drop(removed);
     }
 
-    fn remove_by_wref(&self, wref_ptr: usize) {
-        let removed = {
-            let mut inner = self.lock_inner();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].weakref.as_ptr() as usize == wref_ptr {
-                    out.push(inner.entries.remove(i).weakref);
-                } else {
-                    i += 1;
-                }
-            }
-            out
-        };
+    fn remove_if_matching(&self, key: usize, wref_ptr: usize) {
+        let removed = self.lock_inner().remove_if_matching(key, wref_ptr);
         drop(removed);
     }
 
     fn snapshot_live(&self, py: Python<'_>) -> PyResult<Vec<(usize, usize, Py<PyAny>)>> {
-        let raw_snapshot = {
-            let inner = self.lock_inner();
-            inner
-                .entries
-                .iter()
-                .map(|e| (e.key, e.weakref.clone_ref(py)))
-                .collect::<Vec<_>>()
-        };
+        let raw_snapshot = self.lock_inner().snapshot_raw(py);
         if raw_snapshot.is_empty() {
             return Ok(Vec::new());
         }
-        let live = upgrade_live_snapshot(py, raw_snapshot)?;
-        if live.is_empty() {
-            self.compact_if_needed(py, true)?;
+        let (live, dead) = upgrade_live_snapshot(py, raw_snapshot)?;
+        if !dead.is_empty() {
+            let mut removed = Vec::with_capacity(dead.len());
+            let needs_compact = {
+                let mut inner = self.lock_inner();
+                for (k, wp) in dead {
+                    if let Some(w) = inner.remove_if_matching(k, wp) {
+                        removed.push(w);
+                    }
+                }
+                inner.needs_compact() || (inner.occupied == 0 && !inner.entries.is_empty())
+            };
+            drop(removed);
+            if needs_compact {
+                self.compact_if_needed(py, true)?;
+            }
         }
         Ok(live)
     }
@@ -821,9 +931,9 @@ impl NativeWeakRegistry {
     fn _drain_scope_release(&self, py: Python<'_>) -> PyResult<()> {
         let live = self.snapshot_live(py)?;
         let mut first_error: Option<PyErr> = None;
-        for (_, wref_ptr, obj) in live.into_iter().rev() {
+        for (key, wref_ptr, obj) in live.into_iter().rev() {
             match release_scoped_native_obj(py, obj.bind(py)) {
-                Ok(()) => self.remove_by_wref(wref_ptr),
+                Ok(()) => self.remove_if_matching(key, wref_ptr),
                 Err(err) => {
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -831,6 +941,7 @@ impl NativeWeakRegistry {
                 }
             }
         }
+        self.compact_if_needed(py, false)?;
         if let Some(err) = first_error {
             return Err(err);
         }
@@ -838,69 +949,41 @@ impl NativeWeakRegistry {
     }
 
     fn __setitem__(&self, py: Python<'_>, key: usize, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.insert_key(py, key, value, true)
+        self.insert_key(py, key, value)
     }
 
     fn __getitem__(&self, py: Python<'_>, key: usize) -> PyResult<Py<PyAny>> {
-        let candidates = {
-            let inner = self.lock_inner();
-            inner
-                .entries
-                .iter()
-                .filter(|e| e.key == key)
-                .map(|e| e.weakref.clone_ref(py))
-                .collect::<Vec<_>>()
-        };
-        for wref in candidates.into_iter().rev() {
+        let candidate = self.lock_inner().get_wref(py, key);
+        if let Some(wref) = candidate {
+            let wref_ptr = wref.as_ptr() as usize;
             if let Some(strong) = upgrade_weakref(py, &wref)? {
                 return Ok(strong.unbind());
             }
+            self.remove_if_matching(key, wref_ptr);
         }
         Err(PyKeyError::new_err(key))
     }
 
     fn __delitem__(&self, py: Python<'_>, key: usize) -> PyResult<()> {
-        let removed = {
-            let mut inner = self.lock_inner();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].key == key {
-                    out.push(inner.entries.remove(i).weakref);
-                } else {
-                    i += 1;
-                }
-            }
-            out
-        };
-        let mut found_live = false;
-        for wref in removed {
-            if let Some(strong) = upgrade_weakref(py, &wref)? {
-                drop(strong);
-                found_live = true;
-            }
+        let removed = self.lock_inner().remove_by_key(key);
+        if let Some(wref) = removed
+            && let Some(strong) = upgrade_weakref(py, &wref)?
+        {
+            drop(strong);
+            return Ok(());
         }
-        if !found_live {
-            return Err(PyKeyError::new_err(key));
-        }
-        Ok(())
+        Err(PyKeyError::new_err(key))
     }
 
     fn __contains__(&self, py: Python<'_>, key: usize) -> PyResult<bool> {
-        let candidates = {
-            let inner = self.lock_inner();
-            inner
-                .entries
-                .iter()
-                .filter(|e| e.key == key)
-                .map(|e| e.weakref.clone_ref(py))
-                .collect::<Vec<_>>()
-        };
-        for wref in candidates.into_iter().rev() {
+        let candidate = self.lock_inner().get_wref(py, key);
+        if let Some(wref) = candidate {
+            let wref_ptr = wref.as_ptr() as usize;
             if let Some(strong) = upgrade_weakref(py, &wref)? {
                 drop(strong);
                 return Ok(true);
             }
+            self.remove_if_matching(key, wref_ptr);
         }
         Ok(false)
     }
@@ -926,27 +1009,11 @@ impl NativeWeakRegistry {
         } else {
             None
         };
-        let removed = {
-            let mut inner = self.lock_inner();
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < inner.entries.len() {
-                if inner.entries[i].key == key {
-                    out.push(inner.entries.remove(i).weakref);
-                } else {
-                    i += 1;
-                }
-            }
-            out
-        };
-        let mut live_result = None;
-        for wref in removed {
-            if let Some(strong) = upgrade_weakref(py, &wref)? {
-                live_result = Some(strong.unbind());
-            }
-        }
-        if let Some(value) = live_result {
-            return Ok(value);
+        let removed = self.lock_inner().remove_by_key(key);
+        if let Some(wref) = removed
+            && let Some(strong) = upgrade_weakref(py, &wref)?
+        {
+            return Ok(strong.unbind());
         }
         match default {
             Some(d) => Ok(d),
@@ -983,7 +1050,7 @@ pub(crate) fn track_fresh_dynwinrt_value(
     let any = value.as_any();
     let key = any.as_ptr() as usize;
     if in_apartment {
-        apartment_insert_key(py, key, any, false)?;
+        apartment_insert_key(py, key, any)?;
     }
     if has_scopes && let Some(scope) = get_active_scope(py)? {
         if let Ok(refs_attr) = scope.getattr(intern!(py, "_native_refs"))
@@ -992,7 +1059,7 @@ pub(crate) fn track_fresh_dynwinrt_value(
             let reg_ref = reg.get();
             if reg_ref.is_active() {
                 reg_ref.require_owner_thread("track values in")?;
-                reg_ref.insert_key(py, key, any, false)?;
+                reg_ref.insert_key(py, key, any)?;
                 if has_async_state {
                     value.get().register_lifetime_scope_fast(reg_ref.scope_id);
                 }
@@ -1020,7 +1087,7 @@ pub(crate) fn track_native_owner_bound(
     }
     let key = obj.as_ptr() as usize;
     if in_apartment {
-        apartment_insert_key(py, key, obj, check_existing_registry)?;
+        apartment_insert_key(py, key, obj)?;
     }
     if has_scopes && let Some(scope) = get_active_scope(py)? {
         if let Ok(refs_attr) = scope.getattr(intern!(py, "_native_refs"))
@@ -1039,7 +1106,7 @@ pub(crate) fn track_native_owner_bound(
                     false
                 };
                 if !already_promoted {
-                    reg_ref.insert_key(py, key, obj, check_existing_registry)?;
+                    reg_ref.insert_key(py, key, obj)?;
                 }
                 if let Ok(val) = obj.cast::<DynWinRTValue>() {
                     val.get().register_lifetime_scope_fast(reg_ref.scope_id);
@@ -1624,18 +1691,17 @@ mod tests {
             // Keep 2 live objects bracketing 200 short-lived temporaries.
             let first = cls.call0().unwrap();
             let first_id = first.as_ptr() as usize;
-            reg.insert_key(py, first_id, &first, false).unwrap();
+            reg.insert_key(py, first_id, &first).unwrap();
 
             for _ in 0..200 {
                 let temp = cls.call0().unwrap();
-                reg.insert_key(py, temp.as_ptr() as usize, &temp, false)
-                    .unwrap();
+                reg.insert_key(py, temp.as_ptr() as usize, &temp).unwrap();
                 drop(temp);
             }
 
             let last = cls.call0().unwrap();
             let last_id = last.as_ptr() as usize;
-            reg.insert_key(py, last_id, &last, false).unwrap();
+            reg.insert_key(py, last_id, &last).unwrap();
 
             // Compaction kept entries bounded far below 200 and retained exact order.
             let raw_len = reg.lock_inner().entries.len();
@@ -1647,6 +1713,56 @@ mod tests {
             assert_eq!(live.len(), 2);
             assert_eq!(live[0].0, first_id);
             assert_eq!(live[1].0, last_id);
+        });
+    }
+
+    #[test]
+    fn weak_registry_preserves_insertion_order_on_reregistration_and_replaces_dead_at_tail() {
+        Python::initialize();
+        Python::attach(|py| {
+            let reg = NativeWeakRegistry::new(2);
+            let cls = py
+                .eval(c"type('WeakOrderObj', (), {})", None, None)
+                .unwrap();
+            let a = cls.call0().unwrap();
+            let b = cls.call0().unwrap();
+            let a_id = a.as_ptr() as usize;
+            let b_id = b.as_ptr() as usize;
+
+            // A, B, A -> must remain [A, B] so LIFO drain releases B then A.
+            reg.insert_key(py, a_id, &a).unwrap();
+            reg.insert_key(py, b_id, &b).unwrap();
+            reg.insert_key(py, a_id, &a).unwrap();
+            let live = reg.snapshot_live(py).unwrap();
+            assert_eq!(
+                live.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+                vec![a_id, b_id]
+            );
+
+            // Different live object stored under existing live key updates in place.
+            let a_replacement = cls.call0().unwrap();
+            reg.insert_key(py, a_id, &a_replacement).unwrap();
+            let live = reg.snapshot_live(py).unwrap();
+            assert_eq!(
+                live.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+                vec![a_id, b_id]
+            );
+            assert_eq!(live[0].2.as_ptr(), a_replacement.as_ptr());
+
+            // Dead previous referent at custom key 999 -> new insert moves to tail.
+            let temp = cls.call0().unwrap();
+            reg.insert_key(py, 999, &temp).unwrap();
+            drop(temp);
+            let c = cls.call0().unwrap();
+            let c_id = c.as_ptr() as usize;
+            reg.insert_key(py, c_id, &c).unwrap();
+            let d = cls.call0().unwrap();
+            reg.insert_key(py, 999, &d).unwrap();
+            let live = reg.snapshot_live(py).unwrap();
+            assert_eq!(
+                live.iter().map(|(k, _, _)| *k).collect::<Vec<_>>(),
+                vec![a_id, b_id, c_id, 999]
+            );
         });
     }
 }

@@ -5,13 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio as _asyncio
 import threading as _threading
 from collections.abc import Awaitable as _Awaitable, Callable as _Callable
 from types import TracebackType as _TracebackType
-from typing import TYPE_CHECKING as _TYPE_CHECKING, ParamSpec as _ParamSpec, final as _final
-
-if _TYPE_CHECKING:
-    import asyncio as _asyncio
+from typing import ParamSpec as _ParamSpec, final as _final
 
 _Args = _ParamSpec("_Args")
 
@@ -27,31 +25,25 @@ class AsyncEventScope:
     """
 
     def __init__(self, *, loop: _asyncio.AbstractEventLoop) -> None:
-        import asyncio as _asyncio_mod
-
         self._loop = loop
         self._thread = _threading.current_thread()
-        self._group = _asyncio_mod.TaskGroup()
+        self._group = _asyncio.TaskGroup()
         self._state = "new"
         self._owner_task: _asyncio.Task[object] | None = None
         self._subscriptions: list[_Callable[[], None]] = []
 
     def _check_owner(self) -> None:
-        import asyncio as _asyncio_mod
-
         if _threading.current_thread() is not self._thread:
             raise RuntimeError("AsyncEventScope requires its owner OS thread")
-        if _asyncio_mod.get_running_loop() is not self._loop:
+        if _asyncio.get_running_loop() is not self._loop:
             raise RuntimeError("AsyncEventScope requires its running asyncio loop")
 
     async def __aenter__(self) -> AsyncEventScope:
-        import asyncio as _asyncio_mod
-
         self._check_owner()
         if self._state != "new":
             raise RuntimeError("AsyncEventScope cannot be re-entered or reused")
         await self._group.__aenter__()
-        self._owner_task = _asyncio_mod.current_task()
+        self._owner_task = _asyncio.current_task()
         self._state = "active"
         return self
 
@@ -121,12 +113,10 @@ class AsyncEventScope:
         exc_value: BaseException | None,
         traceback: _TracebackType | None,
     ) -> None:
-        import asyncio as _asyncio_mod
-
         self._check_owner()
         if self._state != "active":
             raise RuntimeError("AsyncEventScope is not active")
-        if _asyncio_mod.current_task() is not self._owner_task:
+        if _asyncio.current_task() is not self._owner_task:
             raise RuntimeError("AsyncEventScope must exit in the task that entered it")
         self._state = "closing"
         errors: list[BaseException] = []
@@ -137,7 +127,7 @@ class AsyncEventScope:
                 errors.append(error)
         if errors:
             # TaskGroup handles cancellation separately from ordinary errors.
-            if exc_value is not None and not isinstance(exc_value, _asyncio_mod.CancelledError):
+            if exc_value is not None and not isinstance(exc_value, _asyncio.CancelledError):
                 errors.insert(0, exc_value)
             exc_value = BaseExceptionGroup("AsyncEventScope unsubscribe failed", errors)
             exc_type = type(exc_value)

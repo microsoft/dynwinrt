@@ -95,6 +95,27 @@ def test_import_dynwinrt_and_sync_calls_do_not_load_asyncio():
 
 
 def test_lazy_asyncio_still_works_for_async_event_scope_and_winrt_coroutines():
+    out = _run_subprocess(
+        """
+        import sys
+        import typing
+        import dynwinrt
+
+        assert "asyncio" not in sys.modules
+        assert "AsyncEventScope" in dynwinrt.__all__
+        assert "AsyncEventScope" in dir(dynwinrt)
+
+        from dynwinrt import AsyncEventScope
+        import asyncio
+
+        hints = typing.get_type_hints(AsyncEventScope.__init__)
+        assert hints["loop"] is asyncio.AbstractEventLoop, hints
+        assert hints["return"] is type(None), hints
+        print("OK")
+        """
+    )
+    assert out.strip() == "OK"
+
     async def _run() -> None:
         loop = asyncio.get_running_loop()
         async with AsyncEventScope(loop=loop) as events:
@@ -450,6 +471,113 @@ def test_all_fast_setters_and_released_arg_rejection():
         obj.release()
 
 
+def test_unbound_method_handle_rejects_raw_async_receiver_before_dispatch(tmp_path):
+    iid_storage_file = WinGUID.parse("fa3f6186-4214-428c-a64c-14c9ac7315ea")
+    iid_storage_statics = WinGUID.parse("5984c710-daf2-43c8-8bb4-a4d3eacfd03f")
+    iid_async_info = WinGUID.parse("00000036-0000-0000-c000-000000000046")
+
+    storage_type = DynWinRTType.runtime_class(
+        "Windows.Storage.StorageFile",
+        DynWinRTType.interface(iid_storage_file),
+    )
+    statics = DynWinRTType.register_interface(
+        "IP5UnboundAsyncGuardStatics", iid_storage_statics
+    ).add_method(
+        "GetFileFromPathAsync",
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_out(DynWinRTType.i_async_operation(storage_type)),
+    )
+    bound_async_info = DynWinRTType.register_interface(
+        "IP5BoundAsyncInfo", iid_async_info
+    ).add_method(
+        "get_Id", DynWinRTMethodSig().add_out(DynWinRTType.u32_type())
+    )
+
+    unbound_get_u32 = DynWinRTMethodSig().add_out(DynWinRTType.u32_type())._bind_slot(6)
+    unbound_get_i32 = DynWinRTMethodSig().add_out(DynWinRTType.i32_type())._bind_slot(6)
+    unbound_get_str = DynWinRTMethodSig().add_out(DynWinRTType.hstring())._bind_slot(6)
+    unbound_get_bool = DynWinRTMethodSig().add_out(DynWinRTType.bool_type())._bind_slot(6)
+    unbound_get_f64 = DynWinRTMethodSig().add_out(DynWinRTType.f64_type())._bind_slot(6)
+    unbound_get_obj = DynWinRTMethodSig().add_out(DynWinRTType.object())._bind_slot(6)
+    unbound_set_i32 = DynWinRTMethodSig().add_in(DynWinRTType.i32_type())._bind_slot(6)
+    unbound_set_str = DynWinRTMethodSig().add_in(DynWinRTType.hstring())._bind_slot(6)
+    unbound_set_obj = DynWinRTMethodSig().add_in(DynWinRTType.object())._bind_slot(6)
+    unbound_inv_str = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_out(DynWinRTType.object())
+        ._bind_slot(6)
+    )
+    unbound_inv_2str = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_in(DynWinRTType.hstring())
+        .add_out(DynWinRTType.object())
+        ._bind_slot(6)
+    )
+    unbound_inv_str_str = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.hstring())
+        .add_out(DynWinRTType.hstring())
+        ._bind_slot(6)
+    )
+    unbound_inv_i32 = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.i32_type())
+        .add_out(DynWinRTType.object())
+        ._bind_slot(6)
+    )
+    unbound_inv_obj = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.object())
+        .add_out(DynWinRTType.object())
+        ._bind_slot(6)
+    )
+    unbound_inv_obj_bool = (
+        DynWinRTMethodSig()
+        .add_in(DynWinRTType.object())
+        .add_out(DynWinRTType.bool_type())
+        ._bind_slot(6)
+    )
+
+    with RoApartment(), projected_lifetime_scope():
+        factory = DynWinRTValue._cached_activation_factory(
+            "Windows.Storage.StorageFile", iid_storage_statics
+        )
+        op = statics.method(6).invoke_hstring(factory, str(tmp_path / "missing.txt"))
+        released_arg = DynWinRTValue.from_i32(1)
+        released_arg.release()
+        try:
+            for call in (
+                lambda: unbound_get_u32.get_u32(op),
+                lambda: unbound_get_i32.get_i32(op),
+                lambda: unbound_get_str.get_string(op),
+                lambda: unbound_get_bool.get_bool(op),
+                lambda: unbound_get_f64.get_f64(op),
+                lambda: unbound_get_obj.get_obj(op),
+                lambda: unbound_set_i32.set_i32(op, 1),
+                lambda: unbound_set_str.set_hstring(op, "x"),
+                lambda: unbound_set_obj.set_obj(op, released_arg),
+                lambda: unbound_inv_str.invoke_hstring(op, "x"),
+                lambda: unbound_inv_2str.invoke_2_hstring(op, "x", "y"),
+                lambda: unbound_inv_str_str.invoke_hstring_to_str(op, "x"),
+                lambda: unbound_inv_i32.invoke_i32(op, 1),
+                lambda: unbound_inv_obj.invoke_obj(op, released_arg),
+                lambda: unbound_inv_obj_bool.invoke_obj_to_bool(op, released_arg),
+            ):
+                with pytest.raises(TypeError, match="unbound MethodHandle"):
+                    call()
+
+            # Explicit IID via get_*_on_iid and bound interface handles remain valid.
+            op_id_on_iid = unbound_get_u32.get_u32_on_iid(op, iid_async_info)
+            op_id_bound = bound_async_info.method(6).get_u32(op)
+            assert op_id_on_iid == op_id_bound
+        finally:
+            op.cancel()
+            op.wait_terminal(5.0)
+
+
 # ======================================================================
 # 4. Apartment-scoped activation factory cache lifecycle
 # ======================================================================
@@ -548,6 +676,147 @@ def test_rust_weakref_scope_tracking_compacts_temporaries_and_drains_live():
         assert id(kept) in scope._native_refs
     assert kept.is_released()
     assert not scope._native_refs
+
+
+def test_weak_registry_reregistration_preserves_lifo_order_in_scope_and_apartment():
+    from dynwinrt.dynwinrt import _dynwinrt_track_native
+
+    class _Tracked:
+        def __init__(self, label: str, log: list[str]) -> None:
+            self.label = label
+            self.log = log
+
+        def release(self) -> None:
+            self.log.append(self.label)
+
+    # ProjectedLifetimeScope: A, B, A -> reverse drain must be B, A.
+    scope_log: list[str] = []
+    a = _Tracked("A", scope_log)
+    b = _Tracked("B", scope_log)
+    with projected_lifetime_scope() as scope:
+        scope.track_native(a)
+        scope.track_native(b)
+        scope.track_native(a)
+    assert scope_log == ["B", "A"]
+
+    # RoApartment: A, B, A -> reverse drain must be B, A.
+    apt_log: list[str] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            a2 = _Tracked("A", apt_log)
+            b2 = _Tracked("B", apt_log)
+            with RoApartment(RO_INIT_SINGLETHREADED):
+                _dynwinrt_track_native(a2)
+                _dynwinrt_track_native(b2)
+                _dynwinrt_track_native(a2)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=15)
+    assert not t.is_alive() and not errors, errors
+    assert apt_log == ["B", "A"]
+
+
+def test_weak_registry_failed_retry_reentrant_insert_and_linear_5000_drain():
+    from dynwinrt.dynwinrt import _dynwinrt_track_native
+
+    # 1. Failed release retry + reentrant insert during drain.
+    events: list[str] = []
+    spawned: list[object] = []
+
+    class _FlakyOwner:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def release(self) -> None:
+            self.attempts += 1
+            if self.attempts == 1:
+                events.append("flaky-fail")
+                raise RuntimeError("transient release error")
+            events.append("flaky-ok")
+
+    class _SpawningOwner:
+        def release(self) -> None:
+            events.append("spawner")
+            child = _ChildOwner()
+            spawned.append(child)
+            _dynwinrt_track_native(child)
+
+    class _ChildOwner:
+        def release(self) -> None:
+            events.append("child")
+
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            apt = RoApartment(RO_INIT_SINGLETHREADED)
+            apt.__enter__()
+            flaky = _FlakyOwner()
+            spawner = _SpawningOwner()
+            _dynwinrt_track_native(flaky)
+            _dynwinrt_track_native(spawner)
+            with pytest.raises(RuntimeError, match="transient release error"):
+                apt.close()
+            # spawner released & removed, flaky failed & remained, child spawned & queued.
+            apt.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join(timeout=15)
+    assert not t.is_alive() and not errors, errors
+    assert events == ["spawner", "flaky-fail", "child", "flaky-ok"]
+
+    # 2. Linear O(N) drain for 5,000 owners in both scope and apartment.
+    order: list[int] = []
+
+    class _IndexedOwner:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def release(self) -> None:
+            order.append(self.idx)
+
+    count = 5000
+    owners = [_IndexedOwner(i) for i in range(count)]
+    with projected_lifetime_scope() as scope:
+        for owner in owners:
+            scope.track_native(owner)
+    assert len(order) == count
+    assert order[0] == count - 1 and order[-1] == 0
+    assert order == list(reversed(range(count)))
+
+    apt_order: list[int] = []
+
+    class _AptIndexedOwner:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+
+        def release(self) -> None:
+            apt_order.append(self.idx)
+
+    apt_errors: list[BaseException] = []
+
+    def apt_worker() -> None:
+        try:
+            apt_owners = [_AptIndexedOwner(i) for i in range(count)]
+            with RoApartment(RO_INIT_SINGLETHREADED):
+                for owner in apt_owners:
+                    _dynwinrt_track_native(owner)
+        except BaseException as exc:  # noqa: BLE001
+            apt_errors.append(exc)
+
+    t2 = threading.Thread(target=apt_worker)
+    t2.start()
+    t2.join(timeout=15)
+    assert not t2.is_alive() and not apt_errors, apt_errors
+    assert apt_order == list(reversed(range(count)))
 
 
 def test_projected_from_native_exact_wraps_caches_tracks_and_fails_closed():
