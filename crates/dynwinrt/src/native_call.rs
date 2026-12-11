@@ -501,9 +501,11 @@ impl ParameterType {
     }
 
     pub(crate) fn default_struct_value(&self) -> crate::metadata_table::ValueTypeData {
-        self.as_winrt()
-            .expect("native pointer is not a struct")
-            .default_value()
+        // `call.rs` captures `val.as_ptr()` before moving `val` into `struct_out_values`,
+        // so `Libffi` struct output slots require move-stable heap storage.
+        crate::metadata_table::ValueTypeData::new_heap_backed(
+            self.as_winrt().expect("native pointer is not a struct"),
+        )
     }
 
     pub(crate) fn default_value(&self) -> WinRTValue {
@@ -654,6 +656,7 @@ pub enum ParamKind {
 #[derive(Debug, Clone)]
 pub struct Parameter {
     pub(crate) typ: ParameterType,
+    pub(crate) expected_iid: Option<GUID>,
     pub(crate) output_cleanup: OutputCleanup,
     pub(crate) canonical_format_input: Option<usize>,
     /// Index in the method result vector for out and FillArray parameters.
@@ -753,9 +756,11 @@ impl AbiMethodSignature {
     pub(crate) fn add_in_type(mut self, typ: ParameterType) -> Self {
         let input_index = self.input_count;
         self.input_count += 1;
+        let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
             kind: ParamKind::In,
             typ,
+            expected_iid,
             output_cleanup: OutputCleanup::None,
             canonical_format_input: None,
             value_index: input_index,
@@ -778,6 +783,7 @@ impl AbiMethodSignature {
         self.parameters.push(Parameter {
             kind: ParamKind::Out,
             typ,
+            expected_iid: None,
             output_cleanup,
             canonical_format_input: None,
             value_index: self.out_count,
@@ -797,6 +803,7 @@ impl AbiMethodSignature {
         self.parameters.push(Parameter {
             kind: ParamKind::OptionalOut,
             typ,
+            expected_iid: None,
             output_cleanup,
             canonical_format_input: None,
             value_index: self.out_count,
@@ -823,9 +830,11 @@ impl AbiMethodSignature {
         );
         let input_index = self.input_count;
         self.input_count += 1;
+        let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
             kind: ParamKind::InOut,
             typ,
+            expected_iid,
             output_cleanup,
             canonical_format_input: None,
             value_index: self.out_count,
@@ -841,6 +850,7 @@ impl AbiMethodSignature {
         self.parameters.push(Parameter {
             kind: ParamKind::OutFillArray,
             typ,
+            expected_iid: None,
             output_cleanup: OutputCleanup::None,
             canonical_format_input: None,
             value_index: self.out_count,
@@ -850,7 +860,7 @@ impl AbiMethodSignature {
         self
     }
 
-    pub(crate) fn build(self, index: usize) -> Method {
+    fn compute_call_strategy(&self) -> CallStrategy {
         use libffi::middle::Type;
         let mut types: Vec<Type> = Vec::with_capacity(self.parameters.len() + 1);
         types.push(Type::pointer()); // com object's this pointer
@@ -919,75 +929,76 @@ impl AbiMethodSignature {
         let scalar_out_count = self.out_count - fill_out_count - array_out_count;
 
         let returns_hresult = matches!(self.return_kind, MethodReturn::HResult);
-        let strategy =
-            if returns_hresult && !has_complex_param && in_count == 0 && self.out_count == 1 {
-                CallStrategy::Direct0In1Out
-            } else if returns_hresult && !has_complex_param && in_count == 0 && self.out_count == 0
-            {
-                CallStrategy::Direct0In0Out
-            } else if returns_hresult && simple_in && self.out_count == 0 {
-                CallStrategy::Direct1In0Out
-            } else if returns_hresult && simple_in && self.out_count == 1 {
-                CallStrategy::Direct1In1Out
-            // ReceiveArray only: fn(this, *mut u32, *mut *mut c_void) -> HRESULT
-            } else if returns_hresult
-                && scalar_in_count == 0
-                && array_in_count == 0
-                && array_out_count == 1
-                && fill_out_count == 0
-                && scalar_out_count == 0
-            {
-                CallStrategy::DirectReceiveArray
-            // PassArray + 0 out: fn(this, u32, *const u8) -> HRESULT
-            } else if returns_hresult
-                && self.parameters.len() == 1
-                && scalar_in_count == 0
-                && array_in_count == 1
-                && array_out_count == 0
-                && fill_out_count == 0
-                && scalar_out_count == 0
-            {
-                CallStrategy::DirectPassArray0Out
-            // PassArray + 1 out: fn(this, u32, *const u8, out) -> HRESULT
-            } else if returns_hresult
-                && scalar_in_count == 0
-                && array_in_count == 1
-                && array_out_count == 0
-                && fill_out_count == 0
-                && scalar_out_count == 1
-            {
-                CallStrategy::DirectPassArray1Out
-            // FillArray only: fn(this, u32, *mut u8, *mut u32) -> HRESULT
-            } else if returns_hresult
-                && scalar_in_count == 0
-                && array_in_count == 0
-                && fill_out_count == 1
-                && array_out_count == 0
-                && scalar_out_count == 0
-            {
-                CallStrategy::DirectFillArray
-            // 1 scalar in + FillArray: fn(this, val, u32, *mut u8, *mut u32) -> HRESULT
-            } else if returns_hresult
-                && scalar_in_count == 1
-                && array_in_count == 0
-                && fill_out_count == 1
-                && array_out_count == 0
-                && scalar_out_count == 0
-            {
-                let in_param = self
-                    .parameters
-                    .iter()
-                    .find(|p| p.is_input() && !p.typ.is_array())
-                    .unwrap();
-                if !in_param.typ.is_hstring() && !in_param.typ.is_struct() {
-                    CallStrategy::Direct1InFillArray
-                } else {
-                    CallStrategy::Libffi(system_cif(types, self.return_kind.libffi_type()))
-                }
+        if returns_hresult && !has_complex_param && in_count == 0 && self.out_count == 1 {
+            CallStrategy::Direct0In1Out
+        } else if returns_hresult && !has_complex_param && in_count == 0 && self.out_count == 0 {
+            CallStrategy::Direct0In0Out
+        } else if returns_hresult && simple_in && self.out_count == 0 {
+            CallStrategy::Direct1In0Out
+        } else if returns_hresult && simple_in && self.out_count == 1 {
+            CallStrategy::Direct1In1Out
+        // ReceiveArray only: fn(this, *mut u32, *mut *mut c_void) -> HRESULT
+        } else if returns_hresult
+            && scalar_in_count == 0
+            && array_in_count == 0
+            && array_out_count == 1
+            && fill_out_count == 0
+            && scalar_out_count == 0
+        {
+            CallStrategy::DirectReceiveArray
+        // PassArray + 0 out: fn(this, u32, *const u8) -> HRESULT
+        } else if returns_hresult
+            && self.parameters.len() == 1
+            && scalar_in_count == 0
+            && array_in_count == 1
+            && array_out_count == 0
+            && fill_out_count == 0
+            && scalar_out_count == 0
+        {
+            CallStrategy::DirectPassArray0Out
+        // PassArray + 1 out: fn(this, u32, *const u8, out) -> HRESULT
+        } else if returns_hresult
+            && scalar_in_count == 0
+            && array_in_count == 1
+            && array_out_count == 0
+            && fill_out_count == 0
+            && scalar_out_count == 1
+        {
+            CallStrategy::DirectPassArray1Out
+        // FillArray only: fn(this, u32, *mut u8, *mut u32) -> HRESULT
+        } else if returns_hresult
+            && scalar_in_count == 0
+            && array_in_count == 0
+            && fill_out_count == 1
+            && array_out_count == 0
+            && scalar_out_count == 0
+        {
+            CallStrategy::DirectFillArray
+        // 1 scalar in + FillArray: fn(this, val, u32, *mut u8, *mut u32) -> HRESULT
+        } else if returns_hresult
+            && scalar_in_count == 1
+            && array_in_count == 0
+            && fill_out_count == 1
+            && array_out_count == 0
+            && scalar_out_count == 0
+        {
+            let in_param = self
+                .parameters
+                .iter()
+                .find(|p| p.is_input() && !p.typ.is_array())
+                .unwrap();
+            if !in_param.typ.is_hstring() && !in_param.typ.is_struct() {
+                CallStrategy::Direct1InFillArray
             } else {
                 CallStrategy::Libffi(system_cif(types, self.return_kind.libffi_type()))
-            };
+            }
+        } else {
+            CallStrategy::Libffi(system_cif(types, self.return_kind.libffi_type()))
+        }
+    }
 
+    pub(crate) fn build(self, index: usize) -> Method {
+        let strategy = self.compute_call_strategy();
         Method::from_parts(
             MethodInfo {
                 index,
@@ -998,6 +1009,49 @@ impl AbiMethodSignature {
             },
             Arc::new(PreparedCall(strategy)),
         )
+    }
+
+    /// Build a table-free, immutable `Arc<PreparedMethod>` for WinRT `MethodHandle`s.
+    ///
+    /// Retains zero `Arc<MetadataTable>` references so storing it inside `MetadataTable`
+    /// never creates reference cycles.
+    pub(crate) fn build_prepared(self, index: usize) -> Arc<PreparedMethod> {
+        debug_assert!(matches!(self.return_kind, MethodReturn::HResult));
+        let strategy = self.compute_call_strategy();
+        let parameters = self
+            .parameters
+            .into_iter()
+            .map(|parameter| {
+                debug_assert!(matches!(
+                    parameter.kind,
+                    ParamKind::In | ParamKind::Out | ParamKind::OutFillArray
+                ));
+                debug_assert!(parameter.canonical_format_input.is_none());
+                let typ = parameter.typ.as_winrt().expect("WinRT signature parameter");
+                let array_element = typ.is_array().then(|| typ.array_element_type());
+                PreparedParameter {
+                    typ: typ.kind(),
+                    underlying_kind: typ.underlying_kind(),
+                    expected_iid: parameter.expected_iid,
+                    array_element_kind: array_element.as_ref().map(TypeHandle::kind),
+                    array_element_expected_iid: array_element
+                        .as_ref()
+                        .and_then(try_expected_object_iid),
+                    kind: parameter.kind,
+                    output_cleanup: parameter.output_cleanup,
+                    value_index: parameter.value_index,
+                    input_index: parameter.input_index,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Arc::new(PreparedMethod {
+            index,
+            parameters,
+            input_count: self.input_count,
+            out_count: self.out_count,
+            strategy: Arc::new(PreparedCall(strategy)),
+        })
     }
 }
 
@@ -1080,12 +1134,84 @@ pub(crate) struct PreparedCall(CallStrategy);
 unsafe impl Send for PreparedCall {}
 unsafe impl Sync for PreparedCall {}
 
+/// Immutable, table-free WinRT parameter descriptor stored inside `PreparedMethod`.
+#[derive(Debug)]
+pub(crate) struct PreparedParameter {
+    pub(crate) typ: TypeKind,
+    pub(crate) underlying_kind: TypeKind,
+    pub(crate) expected_iid: Option<GUID>,
+    pub(crate) array_element_kind: Option<TypeKind>,
+    pub(crate) array_element_expected_iid: Option<GUID>,
+    pub(crate) kind: ParamKind,
+    pub(crate) output_cleanup: OutputCleanup,
+    pub(crate) value_index: usize,
+    pub(crate) input_index: Option<usize>,
+}
+
+impl PreparedParameter {
+    #[inline]
+    fn is_input(&self) -> bool {
+        matches!(self.kind, ParamKind::In)
+    }
+
+    #[inline]
+    fn is_out(&self) -> bool {
+        matches!(self.kind, ParamKind::Out | ParamKind::OutFillArray)
+    }
+
+    #[inline]
+    fn is_fill_array(&self) -> bool {
+        self.kind == ParamKind::OutFillArray
+    }
+
+    fn bind(&self, table: &Arc<MetadataTable>) -> Parameter {
+        Parameter {
+            typ: ParameterType::winrt(table.make(self.typ)),
+            expected_iid: self.expected_iid,
+            output_cleanup: self.output_cleanup,
+            canonical_format_input: None,
+            value_index: self.value_index,
+            input_index: self.input_index,
+            kind: self.kind,
+        }
+    }
+}
+
+/// Immutable, table-free prepared WinRT method shared across `MethodHandle`s.
+///
+/// Holds zero `Arc<MetadataTable>` references so storing `Arc<PreparedMethod>`
+/// inside `MetadataTable` cannot create reference cycles.
+#[derive(Debug)]
+pub(crate) struct PreparedMethod {
+    pub(crate) index: usize,
+    pub(crate) parameters: Box<[PreparedParameter]>,
+    pub(crate) input_count: usize,
+    pub(crate) out_count: usize,
+    pub(crate) strategy: Arc<PreparedCall>,
+}
+
 #[derive(Debug)]
 pub struct Method {
     info: MethodInfo,
     strategy: Arc<PreparedCall>,
     needs_gdi_cleanup: bool,
     com_error_info: bool,
+}
+
+fn try_expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
+    match typ.kind() {
+        TypeKind::Object => Some(IInspectable::IID),
+        TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
+        TypeKind::IAsyncAction => Some(crate::metadata_table::IASYNC_ACTION),
+        TypeKind::RuntimeClass(_)
+        | TypeKind::Parameterized(_)
+        | TypeKind::IAsyncActionWithProgress(_)
+        | TypeKind::IAsyncOperation(_)
+        | TypeKind::IAsyncOperationWithProgress(_) => {
+            typ.table().try_iid_kind(typ.kind()).ok().flatten()
+        }
+        _ => None,
+    }
 }
 
 fn expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
@@ -1103,16 +1229,12 @@ fn expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
     }
 }
 
-pub(crate) fn coerce_input_object(
-    expected: &TypeHandle,
+fn query_object_for_iid(
+    iid: &GUID,
+    expected_sig: impl FnOnce() -> String,
     value: &WinRTValue,
-) -> windows_core::Result<Option<WinRTValue>> {
-    let Some(iid) = expected_object_iid(expected) else {
-        return Ok(None);
-    };
-    // Null objects are always allowed (`WinRTValue::Null` and the
-    // Object-typed null variant both project as "no coercion needed" — the
-    // ABI receives a null pointer directly).
+) -> windows_core::Result<Option<windows_core::IUnknown>> {
+    // Null objects are always allowed (`WinRTValue::Null` projects as a null pointer).
     if value.is_null_object() {
         return Ok(None);
     }
@@ -1121,36 +1243,64 @@ pub(crate) fn coerce_input_object(
     if matches!(value, WinRTValue::RawPtr(_)) {
         return Err(windows_core::Error::new(
             windows_core::HRESULT(0x80070057u32 as i32),
-            &format!(
+            format!(
                 "Refusing to pass a raw pointer as a typed COM parameter ({}). \
                  Use a Pointer signature for native pointers and handles; for \
                  COM parameters pass a real object (or one obtained via `.cast(IID)`).",
-                expected.signature_string(),
+                expected_sig(),
             ),
         ));
     }
 
-    let object = value.as_object().ok_or_else(|| {
-        windows_core::Error::new(
-            windows_core::HRESULT(0x80070057u32 as i32),
-            &format!(
-                "Expected object argument for {}, found {:?}",
-                expected.signature_string(),
-                value.get_type_kind()
-            ),
-        )
-    })?;
-
-    WinRTValue::Object(object)
-        .cast(&iid)
-        .map(Some)
-        .map_err(|error| match error {
-            crate::result::Error::WindowsError(error) => error,
-            other => windows_core::Error::new(
+    let mut queried = std::ptr::null_mut();
+    let hr = match value {
+        WinRTValue::Object(object) if !object.as_raw().is_null() => unsafe {
+            object.query(iid, &mut queried)
+        },
+        WinRTValue::Async(async_info) if !async_info.info.as_raw().is_null() => unsafe {
+            async_info.info.query(iid, &mut queried)
+        },
+        _ => {
+            return Err(windows_core::Error::new(
                 windows_core::HRESULT(0x80070057u32 as i32),
-                &other.message(),
-            ),
-        })
+                format!(
+                    "Expected object argument for {}, found {:?}",
+                    expected_sig(),
+                    value.get_type_kind()
+                ),
+            ));
+        }
+    };
+    if hr.is_err() {
+        if !queried.is_null() {
+            unsafe { drop(windows_core::IUnknown::from_raw(queried)) };
+        }
+        hr.ok()?;
+    }
+    if queried.is_null() {
+        return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+            0x80004002u32 as i32,
+        )));
+    }
+    Ok(Some(unsafe { windows_core::IUnknown::from_raw(queried) }))
+}
+
+fn coerce_input_object_with_iid(
+    iid: &GUID,
+    expected_sig: impl FnOnce() -> String,
+    value: &WinRTValue,
+) -> windows_core::Result<Option<WinRTValue>> {
+    query_object_for_iid(iid, expected_sig, value).map(|obj| obj.map(WinRTValue::Object))
+}
+
+pub(crate) fn coerce_input_object(
+    expected: &TypeHandle,
+    value: &WinRTValue,
+) -> windows_core::Result<Option<WinRTValue>> {
+    let Some(iid) = expected_object_iid(expected) else {
+        return Ok(None);
+    };
+    coerce_input_object_with_iid(&iid, || expected.signature_string(), value)
 }
 
 pub(crate) fn array_element_types_match(expected: &TypeHandle, actual: &TypeHandle) -> bool {
@@ -1168,6 +1318,14 @@ fn coerce_input_array(
     expected: &TypeHandle,
     value: &WinRTValue,
 ) -> windows_core::Result<Option<WinRTValue>> {
+    coerce_input_array_with_element_iid(expected, None, value)
+}
+
+fn coerce_input_array_with_element_iid(
+    expected: &TypeHandle,
+    precomputed_element_iid: Option<GUID>,
+    value: &WinRTValue,
+) -> windows_core::Result<Option<WinRTValue>> {
     if !expected.is_array() {
         return Ok(None);
     }
@@ -1183,7 +1341,8 @@ fn coerce_input_array(
             ),
         )
     })?;
-    let is_object_array = expected_object_iid(&element_type).is_some();
+    let object_iid = precomputed_element_iid.or_else(|| expected_object_iid(&element_type));
+    let is_object_array = object_iid.is_some();
     let element_type_matches = array_element_types_match(&element_type, &array.element_type);
     if !is_object_array && !element_type_matches {
         return Err(windows_core::Error::new(
@@ -1196,7 +1355,7 @@ fn coerce_input_array(
         ));
     }
 
-    if !is_object_array {
+    let Some(element_iid) = object_iid else {
         // Raw and CoTaskMem arrays are already ABI-formatted for their
         // validated element_type, so matching element types need no per-element scan.
         if array.is_raw_or_cotaskmem() {
@@ -1209,14 +1368,15 @@ fn coerce_input_array(
             validate_array_element(&element_type, &value, index)?;
         }
         return Ok(None);
-    }
+    };
 
     let mut values = Vec::with_capacity(array.len());
     let mut changed = false;
     for index in 0..array.len() {
         let value = array.get(index);
-        validate_array_element(&element_type, &value, index)?;
-        if let Some(coerced) = coerce_input_object(&element_type, &value)? {
+        if let Some(coerced) =
+            coerce_input_object_with_iid(&element_iid, || element_type.signature_string(), &value)?
+        {
             values.push(coerced);
             changed = true;
         } else {
@@ -1571,6 +1731,304 @@ impl call::ArgumentList for ComInvocationArgs<'_> {
     }
 }
 
+#[inline]
+fn check_native_hresult(
+    hr: windows_core::HRESULT,
+    com_error_info: bool,
+) -> windows_core::Result<()> {
+    if hr.is_ok() {
+        Ok(())
+    } else if com_error_info {
+        Err(crate::com::com_error_from_hresult(hr))
+    } else {
+        hr.ok()
+    }
+}
+
+#[inline]
+fn call_raw_getter_scalar<T: Default>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    com_error_info: bool,
+) -> windows_core::Result<T> {
+    let mut out = T::default();
+    let hr = call::call_winrt_method_1(index, obj, &mut out as *mut T as *mut std::ffi::c_void);
+    check_native_hresult(hr, com_error_info)?;
+    Ok(out)
+}
+
+#[inline]
+fn call_raw_getter_hstring(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    com_error_info: bool,
+) -> windows_core::Result<windows_core::HSTRING> {
+    let mut out = windows_core::HSTRING::new();
+    let hr = call::call_winrt_method_1(
+        index,
+        obj,
+        &mut out as *mut windows_core::HSTRING as *mut std::ffi::c_void,
+    );
+    check_native_hresult(hr, com_error_info)?;
+    Ok(out)
+}
+
+#[inline]
+fn call_raw_getter_object(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    com_error_info: bool,
+) -> windows_core::Result<WinRTValue> {
+    let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr = call::call_winrt_method_1(index, obj, &mut out as *mut _ as *mut std::ffi::c_void);
+    if hr.is_err() {
+        let err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+        if !out.is_null() {
+            drop(unsafe { windows_core::IUnknown::from_raw(out) });
+        }
+        if let Some(err) = err {
+            return Err(err);
+        }
+        hr.ok()?;
+    }
+    if out.is_null() {
+        Ok(WinRTValue::Null)
+    } else {
+        Ok(WinRTValue::Object(unsafe {
+            windows_core::IUnknown::from_raw(out)
+        }))
+    }
+}
+
+#[inline]
+fn call_raw_setter_object(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    iid: &GUID,
+    expected_sig: impl FnOnce() -> String,
+    value: &WinRTValue,
+    com_error_info: bool,
+) -> windows_core::Result<()> {
+    let queried = query_object_for_iid(iid, expected_sig, value)?;
+    let raw = queried
+        .as_ref()
+        .map_or(std::ptr::null_mut(), windows_core::Interface::as_raw);
+    check_native_hresult(call::call_winrt_method_1(index, obj, raw), com_error_info)
+}
+
+fn call_direct_receive_array<F>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    elem_type: TypeHandle,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<WinRTValue>
+where
+    F: FnOnce() -> windows_core::Result<()>,
+{
+    let mut length: u32 = 0;
+    let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let fptr = call::get_vtable_function_ptr(obj, index);
+    mark_dispatched()?;
+    let hr: windows_core::HRESULT = unsafe {
+        let method: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *mut u32,
+            *mut *mut std::ffi::c_void,
+        ) -> windows_core::HRESULT = std::mem::transmute(fptr);
+        method(obj, &mut length, &mut data_ptr)
+    };
+    if hr.is_err() {
+        let com_err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+        if !data_ptr.is_null() {
+            unsafe {
+                crate::array::free_cotaskmem_buffer(&elem_type, data_ptr, length as usize);
+            }
+        }
+        if let Some(err) = com_err {
+            return Err(err);
+        }
+        hr.ok()?;
+    }
+    let array = if data_ptr.is_null() || length == 0 {
+        if !data_ptr.is_null() {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(data_ptr));
+            }
+        }
+        crate::array::ArrayData::empty(elem_type)
+    } else {
+        crate::array::ArrayData::from_cotaskmem(elem_type, data_ptr, length as usize)
+    };
+    Ok(WinRTValue::Array(array))
+}
+
+fn call_direct_pass_array_0out<F>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    array_data: &crate::array::ArrayData,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<()>
+where
+    F: FnOnce() -> windows_core::Result<()>,
+{
+    let length = u32::try_from(array_data.len())
+        .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
+    let buffer = array_data.as_abi_bytes();
+    let fptr = call::get_vtable_function_ptr(obj, index);
+    mark_dispatched()?;
+    let hr: windows_core::HRESULT = unsafe {
+        let method: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            u32,
+            *const u8,
+        ) -> windows_core::HRESULT = std::mem::transmute(fptr);
+        method(obj, length, buffer.as_ptr())
+    };
+    check_native_hresult(hr, com_error_info)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_direct_pass_array_1out<F, O>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    array_data: &crate::array::ArrayData,
+    mut out: WinRTValue,
+    cleanup: OutputCleanup,
+    from_out: O,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<WinRTValue>
+where
+    F: FnOnce() -> windows_core::Result<()>,
+    O: FnOnce(*mut std::ffi::c_void) -> windows_core::Result<WinRTValue>,
+{
+    let length = u32::try_from(array_data.len())
+        .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
+    let buffer = array_data.as_abi_bytes();
+    let fptr = call::get_vtable_function_ptr(obj, index);
+    mark_dispatched()?;
+    let hr: windows_core::HRESULT = unsafe {
+        let method: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            u32,
+            *const u8,
+            *mut std::ffi::c_void,
+        ) -> windows_core::HRESULT = std::mem::transmute(fptr);
+        method(obj, length, buffer.as_ptr(), out.out_ptr())
+    };
+    if hr.is_err() {
+        let err = com_error_info.then(|| crate::com::com_error_from_hresult(hr));
+        if let WinRTValue::RawPtr(ptr) = &mut out {
+            unsafe { cleanup.cleanup(*ptr) };
+            *ptr = std::ptr::null_mut();
+        }
+        if let Some(err) = err {
+            return Err(err);
+        }
+        hr.ok()?;
+    }
+    if let WinRTValue::RawPtr(raw_ptr) = out {
+        out = from_out(raw_ptr)?;
+    }
+    out.sanitize_null_object();
+    Ok(out)
+}
+
+fn alloc_fill_array_guard(
+    elem_type: TypeHandle,
+    len: usize,
+) -> windows_core::Result<(u32, *mut u8, crate::array::CoTaskMemAllocGuard)> {
+    let capacity =
+        u32::try_from(len).map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
+    let total_bytes = (capacity as usize)
+        .checked_mul(elem_type.element_size())
+        .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
+    let buffer_ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
+    assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
+    unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
+    let guard =
+        crate::array::CoTaskMemAllocGuard::new(elem_type, buffer_ptr as _, capacity as usize);
+    Ok((capacity, buffer_ptr, guard))
+}
+
+fn call_direct_fill_array<F>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    elem_type: TypeHandle,
+    len: usize,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<WinRTValue>
+where
+    F: FnOnce() -> windows_core::Result<()>,
+{
+    let fptr = call::get_vtable_function_ptr(obj, index);
+    let (capacity, buffer_ptr, guard) = alloc_fill_array_guard(elem_type, len)?;
+    mark_dispatched()?;
+    let hr: windows_core::HRESULT = unsafe {
+        let method: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            u32,
+            *mut u8,
+        ) -> windows_core::HRESULT = std::mem::transmute(fptr);
+        method(obj, capacity, buffer_ptr)
+    };
+    check_native_hresult(hr, com_error_info)?;
+    Ok(WinRTValue::Array(guard.into_array_data()))
+}
+
+fn call_direct_1in_fill_array<F>(
+    index: usize,
+    obj: *mut std::ffi::c_void,
+    elem_type: TypeHandle,
+    in_value: &WinRTValue,
+    len: usize,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<WinRTValue>
+where
+    F: FnOnce() -> windows_core::Result<()>,
+{
+    let (capacity, buffer_ptr, guard) = alloc_fill_array_guard(elem_type, len)?;
+    let fptr = call::get_vtable_function_ptr(obj, index);
+    mark_dispatched()?;
+    let hr = call::call_fill_array_1in(fptr, obj, in_value, capacity, buffer_ptr);
+    check_native_hresult(hr, com_error_info)?;
+    Ok(WinRTValue::Array(guard.into_array_data()))
+}
+
+fn unwrap_winrt_call_values(values: Vec<NativeCallValue>) -> windows_core::Result<Vec<WinRTValue>> {
+    values
+        .into_iter()
+        .map(|value| match value {
+            NativeCallValue::WinRt(value) => Ok(value),
+            NativeCallValue::NativeStruct(_) | NativeCallValue::NativeUnion(_) => Err(
+                invalid_argument("native POD result reached the WinRT invocation path"),
+            ),
+            _ => Err(invalid_argument(
+                "COM-local result reached the WinRT invocation path",
+            )),
+        })
+        .collect()
+}
+
+fn unwrap_single_winrt_call_value(
+    values: Vec<NativeCallValue>,
+) -> windows_core::Result<Option<WinRTValue>> {
+    match values.into_iter().next() {
+        None => Ok(None),
+        Some(NativeCallValue::WinRt(value)) => Ok(Some(value)),
+        Some(NativeCallValue::NativeStruct(_) | NativeCallValue::NativeUnion(_)) => Err(
+            invalid_argument("native POD result reached the WinRT invocation path"),
+        ),
+        Some(_) => Err(invalid_argument(
+            "COM-local result reached the WinRT invocation path",
+        )),
+    }
+}
+
 impl Method {
     fn prepare_output_cleanup(&self) -> windows_core::Result<()> {
         if self.needs_gdi_cleanup {
@@ -1584,6 +2042,7 @@ impl Method {
         &self.strategy
     }
 
+    #[cfg(test)]
     pub(crate) fn into_parts(self) -> (MethodInfo, Arc<PreparedCall>) {
         (self.info, self.strategy)
     }
@@ -1722,27 +2181,43 @@ impl Method {
     /// Getter → i32 (0 in, 1 out). Writes directly to stack i32.
     pub fn call_getter_i32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i32> {
         self.validate_fast_getter("get_i32", |kind| matches!(kind, TypeKind::I32))?;
-        let mut out: i32 = 0;
-        let hr = call::call_winrt_method_1(
-            self.info.index,
-            obj,
-            &mut out as *mut i32 as *mut std::ffi::c_void,
-        );
-        hr.ok()?;
-        Ok(out)
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
+    }
+
+    /// Getter → u32 (0 in, 1 out). Writes directly to stack u32.
+    pub fn call_getter_u32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u32> {
+        self.validate_fast_getter("get_u32", |kind| matches!(kind, TypeKind::U32))?;
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
+    }
+
+    /// Getter → i64 (0 in, 1 out). Writes directly to stack i64.
+    pub fn call_getter_i64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i64> {
+        self.validate_fast_getter("get_i64", |kind| matches!(kind, TypeKind::I64))?;
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
+    }
+
+    /// Getter → u64 (0 in, 1 out). Writes directly to stack u64.
+    pub fn call_getter_u64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u64> {
+        self.validate_fast_getter("get_u64", |kind| matches!(kind, TypeKind::U64))?;
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
+    }
+
+    /// Getter → f32 (0 in, 1 out). Writes directly to stack f32.
+    pub fn call_getter_f32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f32> {
+        self.validate_fast_getter("get_f32", |kind| matches!(kind, TypeKind::F32))?;
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
+    }
+
+    /// Getter → f64 (0 in, 1 out). Writes directly to stack f64.
+    pub fn call_getter_f64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f64> {
+        self.validate_fast_getter("get_f64", |kind| matches!(kind, TypeKind::F64))?;
+        call_raw_getter_scalar(self.info.index, obj, self.com_error_info)
     }
 
     /// Getter → bool (0 in, 1 out). Writes directly to stack bool.
     pub fn call_getter_bool(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<bool> {
         self.validate_fast_getter("get_bool", |kind| matches!(kind, TypeKind::Bool))?;
-        let mut out: u8 = 0;
-        let hr = call::call_winrt_method_1(
-            self.info.index,
-            obj,
-            &mut out as *mut u8 as *mut std::ffi::c_void,
-        );
-        hr.ok()?;
-        Ok(out != 0)
+        call_raw_getter_scalar::<u8>(self.info.index, obj, self.com_error_info).map(|out| out != 0)
     }
 
     /// Getter → HSTRING (0 in, 1 out). Writes directly to stack HSTRING ptr.
@@ -1751,15 +2226,7 @@ impl Method {
         obj: *mut std::ffi::c_void,
     ) -> windows_core::Result<windows_core::HSTRING> {
         self.validate_fast_getter("get_hstring", |kind| matches!(kind, TypeKind::HString))?;
-        // HSTRING is a pointer-sized handle on ABI. Let WinRT write it directly.
-        let mut out = windows_core::HSTRING::new();
-        let hr = call::call_winrt_method_1(
-            self.info.index,
-            obj,
-            &mut out as *mut windows_core::HSTRING as *mut std::ffi::c_void,
-        );
-        self.check_hresult(hr)?;
-        Ok(out)
+        call_raw_getter_hstring(self.info.index, obj, self.com_error_info)
     }
 
     /// Getter → COM object (0 in, 1 out). Writes directly to stack pointer.
@@ -1777,25 +2244,7 @@ impl Method {
                     | TypeKind::Parameterized(_)
             )
         })?;
-        let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hr = call::call_winrt_method_1(
-            self.info.index,
-            obj,
-            &mut out as *mut _ as *mut std::ffi::c_void,
-        );
-        if hr.is_err() {
-            if !out.is_null() {
-                drop(unsafe { windows_core::IUnknown::from_raw(out) });
-            }
-            hr.ok()?;
-        }
-        if out.is_null() {
-            Ok(WinRTValue::Null)
-        } else {
-            Ok(WinRTValue::Object(unsafe {
-                windows_core::IUnknown::from_raw(out)
-            }))
-        }
+        call_raw_getter_object(self.info.index, obj, self.com_error_info)
     }
 
     // --- Fast setter paths: zero Vec/WinRTValue allocation ---
@@ -1806,9 +2255,8 @@ impl Method {
         value: &windows_core::HSTRING,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_hstring", |kind| matches!(kind, TypeKind::HString))?;
-        // Pass the HSTRING handle value, not a pointer to the Rust wrapper.
         let raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(value) };
-        call::call_winrt_method_1(self.info.index, obj, raw).ok()
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, raw))
     }
 
     pub fn call_setter_bool(
@@ -1817,7 +2265,11 @@ impl Method {
         value: bool,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_bool", |kind| matches!(kind, TypeKind::Bool))?;
-        call::call_winrt_method_1(self.info.index, obj, u8::from(value)).ok()
+        self.check_hresult(call::call_winrt_method_1(
+            self.info.index,
+            obj,
+            u8::from(value),
+        ))
     }
 
     pub fn call_setter_i32(
@@ -1826,7 +2278,7 @@ impl Method {
         value: i32,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_i32", |kind| matches!(kind, TypeKind::I32))?;
-        call::call_winrt_method_1(self.info.index, obj, value).ok()
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
     }
 
     pub fn call_setter_u32(
@@ -1835,7 +2287,25 @@ impl Method {
         value: u32,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_u32", |kind| matches!(kind, TypeKind::U32))?;
-        call::call_winrt_method_1(self.info.index, obj, value).ok()
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
+    }
+
+    pub fn call_setter_i64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: i64,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_i64", |kind| matches!(kind, TypeKind::I64))?;
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
+    }
+
+    pub fn call_setter_u64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: u64,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_u64", |kind| matches!(kind, TypeKind::U64))?;
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
     }
 
     pub fn call_setter_f32(
@@ -1844,7 +2314,7 @@ impl Method {
         value: f32,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_f32", |kind| matches!(kind, TypeKind::F32))?;
-        call::call_winrt_method_1(self.info.index, obj, value).ok()
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
     }
 
     pub fn call_setter_f64(
@@ -1853,7 +2323,31 @@ impl Method {
         value: f64,
     ) -> windows_core::Result<()> {
         self.validate_fast_setter("set_f64", |kind| matches!(kind, TypeKind::F64))?;
-        call::call_winrt_method_1(self.info.index, obj, value).ok()
+        self.check_hresult(call::call_winrt_method_1(self.info.index, obj, value))
+    }
+
+    pub fn call_setter_object(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: &WinRTValue,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_object", |kind| kind.is_com_pointer())?;
+        let parameter = &self.info.parameters[0];
+        let typ = parameter.typ.as_winrt().expect("validated WinRT setter");
+        let iid = parameter
+            .expected_iid
+            .or_else(|| expected_object_iid(typ))
+            .ok_or_else(|| {
+                invalid_argument("set_object requires a COM interface parameter with a valid IID")
+            })?;
+        call_raw_setter_object(
+            self.info.index,
+            obj,
+            &iid,
+            || typ.signature_string(),
+            value,
+            self.com_error_info,
+        )
     }
 
     pub fn call_dynamic(
@@ -1864,15 +2358,35 @@ impl Method {
         self.call_dynamic_tracked(obj, args, || Ok(()))
     }
 
-    pub(crate) fn call_dynamic_tracked<F>(
+    /// Invoke a 0-output or 1-output method without allocating a `Vec<WinRTValue>` on direct paths.
+    pub fn call_dynamic_single(
         &self,
         obj: *mut std::ffi::c_void,
         args: &[WinRTValue],
-        mark_dispatched: F,
-    ) -> windows_core::Result<Vec<WinRTValue>>
-    where
-        F: FnOnce() -> windows_core::Result<()>,
-    {
+    ) -> windows_core::Result<Option<WinRTValue>> {
+        let total_outputs = match &self.info.return_kind {
+            MethodReturn::HResult | MethodReturn::Void => self.info.out_count,
+            MethodReturn::SemanticHResult
+            | MethodReturn::PreservedHResult
+            | MethodReturn::Value { .. } => self.info.out_count + 1,
+            MethodReturn::CapturedHResult(_) => {
+                return Err(invalid_argument(
+                    "invoke_single does not support captured HRESULT methods",
+                ));
+            }
+        };
+        if total_outputs > 1 {
+            return Err(invalid_argument(
+                "invoke_single requires a method with at most one output parameter",
+            ));
+        }
+        self.call_dynamic_single_tracked(obj, args, || Ok(()))
+    }
+
+    fn prepare_winrt_invocation_args<'a>(
+        &self,
+        args: &'a [WinRTValue],
+    ) -> windows_core::Result<InvocationArgs<'a>> {
         if args.len() != self.info.input_count {
             return Err(invalid_argument(&format!(
                 "Argument count mismatch: expected {}, received {}",
@@ -1888,10 +2402,25 @@ impl Method {
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
-                } else if expected_object_iid(typ).is_some() {
+                } else if let Some(iid) = parameter.expected_iid {
+                    coerce_input_object_with_iid(&iid, || typ.signature_string(), value)?
+                } else if typ.kind().is_com_pointer() {
                     coerce_input_object(typ, value)?
                 } else {
-                    coerce_scalar_input(typ, value)?
+                    let coerced = coerce_scalar_input(typ, value)?;
+                    if parameter.is_in_out() && parameter.typ.is_struct() {
+                        // `call.rs` clones `InOut` struct inputs and captures `val.as_ptr()`
+                        // before pushing into `struct_out_values`, so stage a move-stable buffer.
+                        let source = coerced.as_ref().unwrap_or(value);
+                        Some(WinRTValue::Struct(
+                            source
+                                .as_struct()
+                                .expect("validated struct input")
+                                .clone_heap_backed_for_ffi(),
+                        ))
+                    } else {
+                        coerced
+                    }
                 }
             } else {
                 validate_pointer_input(value)?;
@@ -1901,6 +2430,19 @@ impl Method {
                 args.replace(input_index, value);
             }
         }
+        Ok(args)
+    }
+
+    fn call_dynamic_single_tracked<F>(
+        &self,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+        mark_dispatched: F,
+    ) -> windows_core::Result<Option<WinRTValue>>
+    where
+        F: FnOnce() -> windows_core::Result<()>,
+    {
+        let args = self.prepare_winrt_invocation_args(args)?;
         let mut mark_dispatched = Some(mark_dispatched);
         let mut mark_dispatched = || {
             self.prepare_output_cleanup()?;
@@ -1911,69 +2453,59 @@ impl Method {
 
         match &self.strategy.0 {
             CallStrategy::Direct0In0Out => {
-                // 0 in + 0 out: fn(this) -> HRESULT
                 mark_dispatched()?;
                 let hr = call::call_winrt_method_0(self.info.index, obj);
                 self.check_hresult(hr)?;
-                Ok(vec![])
+                Ok(None)
             }
             CallStrategy::Direct0In1Out => {
-                // 0 in + 1 out: fn(this, out) -> HRESULT
                 let param = &self.info.parameters[0];
                 let mut out = param.typ.default_value();
                 mark_dispatched()?;
                 let hr = call::call_winrt_method_1(self.info.index, obj, out.out_ptr());
                 if hr.is_err() {
-                    if self.com_error_info {
-                        let err = crate::com::com_error_from_hresult(hr);
-                        if let WinRTValue::RawPtr(ptr) = &mut out {
-                            unsafe { param.cleanup_failed_pointer(*ptr) };
-                            *ptr = std::ptr::null_mut();
-                        }
-                        return Err(err);
-                    }
+                    let err = self
+                        .com_error_info
+                        .then(|| crate::com::com_error_from_hresult(hr));
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
                     }
+                    if let Some(err) = err {
+                        return Err(err);
+                    }
                     hr.ok()?;
                 }
-                // COM pointer types use RawPtr(null) as buffer to avoid IUnknown::from_raw(null) UB.
-                // After COM writes the pointer, convert via from_out.
                 if let WinRTValue::RawPtr(raw_ptr) = out {
                     out = param.typ.from_out(raw_ptr).map_err(|e| {
                         windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
                     })?;
                 }
                 out.sanitize_null_object();
-                Ok(vec![out])
+                Ok(Some(out))
             }
             CallStrategy::Direct1In0Out => {
-                // 1 in + 0 out: fn(this, val) -> HRESULT
                 mark_dispatched()?;
                 let hr = call::call_1in(self.info.index, obj, args.get_value(0));
                 self.check_hresult(hr)?;
-                Ok(vec![])
+                Ok(None)
             }
             CallStrategy::Direct1In1Out => {
-                // 1 in + 1 out: fn(this, val, out) -> HRESULT
                 let out_param = self.info.parameters.iter().find(|p| p.is_out()).unwrap();
                 let mut out = out_param.typ.default_value();
                 mark_dispatched()?;
                 let hr =
                     call::call_1in_1out(self.info.index, obj, args.get_value(0), out.out_ptr());
                 if hr.is_err() {
-                    if self.com_error_info {
-                        let err = crate::com::com_error_from_hresult(hr);
-                        if let WinRTValue::RawPtr(ptr) = &mut out {
-                            unsafe { out_param.cleanup_failed_pointer(*ptr) };
-                            *ptr = std::ptr::null_mut();
-                        }
-                        return Err(err);
-                    }
+                    let err = self
+                        .com_error_info
+                        .then(|| crate::com::com_error_from_hresult(hr));
                     if let WinRTValue::RawPtr(ptr) = &mut out {
                         unsafe { out_param.cleanup_failed_pointer(*ptr) };
                         *ptr = std::ptr::null_mut();
+                    }
+                    if let Some(err) = err {
+                        return Err(err);
                     }
                     hr.ok()?;
                 }
@@ -1983,171 +2515,73 @@ impl Method {
                     })?;
                 }
                 out.sanitize_null_object();
-                Ok(vec![out])
+                Ok(Some(out))
             }
-            CallStrategy::DirectReceiveArray => {
-                // fn(this, *mut u32, *mut *mut c_void) -> HRESULT
-                let param = &self.info.parameters[0];
-                let elem_type = param.typ.array_element_type();
-                let mut length: u32 = 0;
-                let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
-                mark_dispatched()?;
-                let hr: windows_core::HRESULT = unsafe {
-                    let method: unsafe extern "system" fn(
-                        *mut std::ffi::c_void,
-                        *mut u32,
-                        *mut *mut std::ffi::c_void,
-                    )
-                        -> windows_core::HRESULT = std::mem::transmute(fptr);
-                    method(obj, &mut length, &mut data_ptr)
-                };
-                if hr.is_err() {
-                    let com_err = self
-                        .com_error_info
-                        .then(|| crate::com::com_error_from_hresult(hr));
-                    // Callee may have allocated a buffer before returning failure.
-                    // Free without reading/normalizing uninitialized blittable bytes.
-                    if !data_ptr.is_null() {
-                        unsafe {
-                            crate::array::free_cotaskmem_buffer(
-                                &elem_type,
-                                data_ptr,
-                                length as usize,
-                            );
-                        }
-                    }
-                    if let Some(err) = com_err {
-                        return Err(err);
-                    }
-                    hr.ok()?;
-                }
-                let array = if data_ptr.is_null() || length == 0 {
-                    if !data_ptr.is_null() {
-                        unsafe {
-                            windows::Win32::System::Com::CoTaskMemFree(Some(data_ptr));
-                        }
-                    }
-
-                    crate::array::ArrayData::empty(elem_type)
-                } else {
-                    crate::array::ArrayData::from_cotaskmem(elem_type, data_ptr, length as usize)
-                };
-                Ok(vec![WinRTValue::Array(array)])
-            }
+            CallStrategy::DirectReceiveArray => call_direct_receive_array(
+                self.info.index,
+                obj,
+                self.info.parameters[0].typ.array_element_type(),
+                self.com_error_info,
+                mark_dispatched,
+            )
+            .map(Some),
             CallStrategy::DirectPassArray0Out => {
-                // fn(this, u32, *const u8) -> HRESULT
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
                 let array_data = args.get_value(in_param.value_index).as_array().unwrap();
-                let length = u32::try_from(array_data.len())
-                    .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
-                let buffer = array_data.as_abi_bytes();
-                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
-                mark_dispatched()?;
-                let hr: windows_core::HRESULT = unsafe {
-                    let method: unsafe extern "system" fn(
-                        *mut std::ffi::c_void,
-                        u32,
-                        *const u8,
-                    )
-                        -> windows_core::HRESULT = std::mem::transmute(fptr);
-                    method(obj, length, buffer.as_ptr())
-                };
-                self.check_hresult(hr)?;
-                Ok(vec![])
+                call_direct_pass_array_0out(
+                    self.info.index,
+                    obj,
+                    array_data,
+                    self.com_error_info,
+                    mark_dispatched,
+                )?;
+                Ok(None)
             }
             CallStrategy::DirectPassArray1Out => {
-                // fn(this, u32, *const u8, out) -> HRESULT
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
                 let out_param = self.info.parameters.iter().find(|p| p.is_out()).unwrap();
                 let array_data = args.get_value(in_param.value_index).as_array().unwrap();
-                let length = u32::try_from(array_data.len())
-                    .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
-                let buffer = array_data.as_abi_bytes();
-                let mut out = out_param.typ.default_value();
-                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
-                mark_dispatched()?;
-                let hr: windows_core::HRESULT = unsafe {
-                    let method: unsafe extern "system" fn(
-                        *mut std::ffi::c_void,
-                        u32,
-                        *const u8,
-                        *mut std::ffi::c_void,
-                    )
-                        -> windows_core::HRESULT = std::mem::transmute(fptr);
-                    method(obj, length, buffer.as_ptr(), out.out_ptr())
-                };
-                if hr.is_err() {
-                    if self.com_error_info {
-                        let err = crate::com::com_error_from_hresult(hr);
-                        if let WinRTValue::RawPtr(ptr) = &mut out {
-                            unsafe { out_param.cleanup_failed_pointer(*ptr) };
-                            *ptr = std::ptr::null_mut();
-                        }
-                        return Err(err);
-                    }
-                    if let WinRTValue::RawPtr(ptr) = &mut out {
-                        unsafe { out_param.cleanup_failed_pointer(*ptr) };
-                        *ptr = std::ptr::null_mut();
-                    }
-                    hr.ok()?;
-                }
-                if let WinRTValue::RawPtr(raw_ptr) = out {
-                    out = out_param.typ.from_out(raw_ptr).map_err(|e| {
-                        windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
-                    })?;
-                }
-                out.sanitize_null_object();
-                Ok(vec![out])
+                call_direct_pass_array_1out(
+                    self.info.index,
+                    obj,
+                    array_data,
+                    out_param.typ.default_value(),
+                    out_param.output_cleanup,
+                    |raw_ptr| {
+                        out_param.typ.from_out(raw_ptr).map_err(|e| {
+                            windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))
+                        })
+                    },
+                    self.com_error_info,
+                    mark_dispatched,
+                )
+                .map(Some)
             }
             CallStrategy::DirectFillArray => {
-                // fn(this, u32, *mut u8) -> HRESULT
-                // FillArray: caller provides buffer of known capacity, callee fills it.
                 let param = &self.info.parameters[0];
-                let elem_type = param.typ.array_element_type();
-                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
-
                 assert!(
                     param
                         .input_index
-                        .is_some_and(|index| { args.get_value(index).as_array().is_some() }),
+                        .is_some_and(|index| args.get_value(index).as_array().is_some()),
                     "DirectFillArray requires a pre-allocated array argument with the desired capacity. \
                      Pass an ArrayData with the expected number of elements."
                 );
-                let array_data = args
+                let len = args
                     .get_value(param.input_index.unwrap())
                     .as_array()
-                    .unwrap();
-                let capacity = u32::try_from(array_data.len())
-                    .map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
-                let total_bytes = (capacity as usize)
-                    .checked_mul(elem_type.element_size())
-                    .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
-                let buffer_ptr =
-                    unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
-                assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
-                unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
-                let guard = crate::array::CoTaskMemAllocGuard::new(
-                    elem_type,
-                    buffer_ptr as _,
-                    capacity as usize,
-                );
-                mark_dispatched()?;
-                let hr: windows_core::HRESULT = unsafe {
-                    let method: unsafe extern "system" fn(
-                        *mut std::ffi::c_void,
-                        u32,
-                        *mut u8,
-                    )
-                        -> windows_core::HRESULT = std::mem::transmute(fptr);
-                    method(obj, capacity, buffer_ptr)
-                };
-                self.check_hresult(hr)?;
-                let array = guard.into_array_data();
-                Ok(vec![WinRTValue::Array(array)])
+                    .unwrap()
+                    .len();
+                call_direct_fill_array(
+                    self.info.index,
+                    obj,
+                    param.typ.array_element_type(),
+                    len,
+                    self.com_error_info,
+                    mark_dispatched,
+                )
+                .map(Some)
             }
             CallStrategy::Direct1InFillArray => {
-                // fn(this, val, u32, *mut u8) -> HRESULT
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
                 let fill_param = self
                     .info
@@ -2155,37 +2589,21 @@ impl Method {
                     .iter()
                     .find(|p| p.is_fill_array())
                     .unwrap();
-                let array_data = args
+                let len = args
                     .get_value(fill_param.input_index.unwrap())
                     .as_array()
-                    .unwrap();
-                let elem_type = fill_param.typ.array_element_type();
-                let capacity = u32::try_from(array_data.len())
-                    .map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
-                let total_bytes = (capacity as usize)
-                    .checked_mul(elem_type.element_size())
-                    .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
-                let buffer_ptr =
-                    unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
-                assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
-                unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
-                let guard = crate::array::CoTaskMemAllocGuard::new(
-                    elem_type,
-                    buffer_ptr as _,
-                    capacity as usize,
-                );
-                let fptr = call::get_vtable_function_ptr(obj, self.info.index);
-                mark_dispatched()?;
-                let hr = call::call_fill_array_1in(
-                    fptr,
+                    .unwrap()
+                    .len();
+                call_direct_1in_fill_array(
+                    self.info.index,
                     obj,
+                    fill_param.typ.array_element_type(),
                     args.get_value(in_param.value_index),
-                    capacity,
-                    buffer_ptr,
-                );
-                self.check_hresult(hr)?;
-                let array = guard.into_array_data();
-                Ok(vec![WinRTValue::Array(array)])
+                    len,
+                    self.com_error_info,
+                    mark_dispatched,
+                )
+                .map(Some)
             }
             CallStrategy::Libffi(cif) => call::call_method_dynamic(
                 self.info.index,
@@ -2198,28 +2616,49 @@ impl Method {
                 self.com_error_info,
                 mark_dispatched,
             )
-            .and_then(|values| {
-                values
-                    .into_iter()
-                    .map(|value| match value {
-                        NativeCallValue::WinRt(value) => Ok(value),
-                        NativeCallValue::NativeStruct(_) | NativeCallValue::NativeUnion(_) => Err(
-                            invalid_argument("native POD result reached the WinRT invocation path"),
-                        ),
-                        NativeCallValue::Variant(_)
-                        | NativeCallValue::SafeArray(_)
-                        | NativeCallValue::PropVariant(_)
-                        | NativeCallValue::ExcepInfo(_)
-                        | NativeCallValue::StatStg(_)
-                        | NativeCallValue::FormatEtc(_)
-                        | NativeCallValue::StgMedium(_)
-                        | NativeCallValue::AudioFormat(_) => Err(invalid_argument(
-                            "COM-local result reached the WinRT invocation path",
-                        )),
-                    })
-                    .collect()
-            }),
+            .and_then(unwrap_single_winrt_call_value),
         }
+    }
+
+    pub(crate) fn call_dynamic_tracked<F>(
+        &self,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+        mark_dispatched: F,
+    ) -> windows_core::Result<Vec<WinRTValue>>
+    where
+        F: FnOnce() -> windows_core::Result<()>,
+    {
+        if !matches!(self.strategy.0, CallStrategy::Libffi(_)) {
+            return self
+                .call_dynamic_single_tracked(obj, args, mark_dispatched)
+                .map(|result| result.map_or_else(Vec::new, |value| vec![value]));
+        }
+
+        let args = self.prepare_winrt_invocation_args(args)?;
+        let mut mark_dispatched = Some(mark_dispatched);
+        let mark_dispatched = || {
+            self.prepare_output_cleanup()?;
+            mark_dispatched
+                .take()
+                .expect("native dispatch marker must run exactly once")()
+        };
+
+        let CallStrategy::Libffi(cif) = &self.strategy.0 else {
+            unreachable!()
+        };
+        call::call_method_dynamic(
+            self.info.index,
+            obj,
+            &self.info.parameters,
+            &args,
+            self.info.out_count,
+            &self.info.return_kind,
+            cif,
+            self.com_error_info,
+            mark_dispatched,
+        )
+        .and_then(unwrap_winrt_call_values)
     }
 
     fn prepare_com_invocation_args<'a>(
@@ -2446,10 +2885,23 @@ impl Method {
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
-                } else if expected_object_iid(typ).is_some() {
+                } else if let Some(iid) = parameter.expected_iid {
+                    coerce_input_object_with_iid(&iid, || typ.signature_string(), value)?
+                } else if typ.kind().is_com_pointer() {
                     coerce_input_object(typ, value)?
                 } else {
-                    coerce_scalar_input(typ, value)?
+                    let coerced = coerce_scalar_input(typ, value)?;
+                    if parameter.is_in_out() && parameter.typ.is_struct() {
+                        let source = coerced.as_ref().unwrap_or(value);
+                        Some(WinRTValue::Struct(
+                            source
+                                .as_struct()
+                                .expect("validated struct input")
+                                .clone_heap_backed_for_ffi(),
+                        ))
+                    } else {
+                        coerced
+                    }
                 }
             } else {
                 validate_pointer_input(value)?;
@@ -2544,6 +2996,633 @@ impl Method {
                 before_dispatch()
             },
         )
+    }
+}
+
+fn default_value_for_kind(table: &Arc<MetadataTable>, kind: TypeKind) -> WinRTValue {
+    match kind {
+        TypeKind::Bool => WinRTValue::Bool(false),
+        TypeKind::I8 => WinRTValue::I8(0),
+        TypeKind::U8 => WinRTValue::U8(0),
+        TypeKind::I16 => WinRTValue::I16(0),
+        TypeKind::U16 | TypeKind::Char16 => WinRTValue::U16(0),
+        TypeKind::I32 => WinRTValue::I32(0),
+        TypeKind::U32 => WinRTValue::U32(0),
+        TypeKind::I64 => WinRTValue::I64(0),
+        TypeKind::U64 => WinRTValue::U64(0),
+        TypeKind::F32 => WinRTValue::F32(0.0),
+        TypeKind::F64 => WinRTValue::F64(0.0),
+        TypeKind::HString => WinRTValue::HString(windows_core::HSTRING::new()),
+        TypeKind::Guid => WinRTValue::Guid(windows_core::GUID::zeroed()),
+        TypeKind::HResult => WinRTValue::HResult(windows_core::HRESULT(0)),
+        TypeKind::Object
+        | TypeKind::Interface(_)
+        | TypeKind::Delegate(_)
+        | TypeKind::RuntimeClass(_)
+        | TypeKind::Parameterized(_)
+        | TypeKind::IAsyncAction
+        | TypeKind::IAsyncActionWithProgress(_)
+        | TypeKind::IAsyncOperation(_)
+        | TypeKind::IAsyncOperationWithProgress(_) => WinRTValue::RawPtr(std::ptr::null_mut()),
+        _ => table.make(kind).default_winrt_value(),
+    }
+}
+
+fn from_out_for_kind(
+    table: &Arc<MetadataTable>,
+    kind: TypeKind,
+    raw_ptr: *mut std::ffi::c_void,
+) -> windows_core::Result<WinRTValue> {
+    match kind {
+        TypeKind::Object
+        | TypeKind::Interface(_)
+        | TypeKind::Delegate(_)
+        | TypeKind::RuntimeClass(_) => {
+            if raw_ptr.is_null() {
+                Ok(WinRTValue::Null)
+            } else {
+                Ok(WinRTValue::Object(unsafe {
+                    windows_core::IUnknown::from_raw(raw_ptr)
+                }))
+            }
+        }
+        _ => table
+            .make(kind)
+            .from_out(raw_ptr)
+            .map_err(|e| windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))),
+    }
+}
+
+fn coerce_prepared_scalar_input(
+    table: &Arc<MetadataTable>,
+    expected_kind: TypeKind,
+    underlying_kind: TypeKind,
+    value: &WinRTValue,
+) -> windows_core::Result<Option<WinRTValue>> {
+    match (expected_kind, value) {
+        (TypeKind::Bool, WinRTValue::Bool(_))
+        | (TypeKind::I8, WinRTValue::I8(_))
+        | (TypeKind::U8, WinRTValue::U8(_))
+        | (TypeKind::I16, WinRTValue::I16(_))
+        | (TypeKind::U16 | TypeKind::Char16, WinRTValue::U16(_))
+        | (TypeKind::I32, WinRTValue::I32(_))
+        | (TypeKind::U32, WinRTValue::U32(_))
+        | (TypeKind::I64, WinRTValue::I64(_))
+        | (TypeKind::U64, WinRTValue::U64(_))
+        | (TypeKind::F32, WinRTValue::F32(_))
+        | (TypeKind::F64, WinRTValue::F64(_))
+        | (TypeKind::Guid, WinRTValue::Guid(_))
+        | (TypeKind::HString, WinRTValue::HString(_))
+        | (TypeKind::HResult, WinRTValue::HResult(_) | WinRTValue::I32(_)) => Ok(None),
+        (TypeKind::Enum(_), WinRTValue::I32(_)) if underlying_kind == TypeKind::I32 => Ok(None),
+        (TypeKind::Enum(_), WinRTValue::U32(_)) if underlying_kind == TypeKind::U32 => Ok(None),
+        (TypeKind::Enum(_), WinRTValue::Enum { value, type_handle })
+            if Arc::ptr_eq(table, type_handle.table()) && type_handle.kind() == expected_kind =>
+        {
+            if underlying_kind == TypeKind::U32 {
+                Ok(Some(WinRTValue::U32(*value as u32)))
+            } else {
+                Ok(None)
+            }
+        }
+        (TypeKind::Struct(_), WinRTValue::Struct(actual))
+            if Arc::ptr_eq(table, actual.type_handle().table())
+                && actual.type_handle().kind() == expected_kind =>
+        {
+            Ok(None)
+        }
+        // Projected aliases and error paths fall through to the canonical helper.
+        _ => coerce_scalar_input(&table.make(expected_kind), value),
+    }
+}
+
+impl PreparedMethod {
+    #[cfg(test)]
+    pub(crate) fn prepared_call(&self) -> &Arc<PreparedCall> {
+        &self.strategy
+    }
+
+    #[inline]
+    fn validate_fast_getter(
+        &self,
+        label: &str,
+        accepts: impl FnOnce(TypeKind) -> bool,
+    ) -> windows_core::Result<()> {
+        let valid = self.input_count == 0
+            && self.out_count == 1
+            && self.parameters.len() == 1
+            && self.parameters[0].kind == ParamKind::Out
+            && accepts(self.parameters[0].underlying_kind);
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid_argument(&format!(
+                "{label} requires a zero-input, one-output WinRT getter with the expected ABI type",
+            )))
+        }
+    }
+
+    #[inline]
+    fn validate_fast_setter(
+        &self,
+        label: &str,
+        accepts: impl FnOnce(TypeKind) -> bool,
+    ) -> windows_core::Result<()> {
+        let valid = self.input_count == 1
+            && self.out_count == 0
+            && self.parameters.len() == 1
+            && self.parameters[0].kind == ParamKind::In
+            && accepts(self.parameters[0].underlying_kind);
+        if valid {
+            Ok(())
+        } else {
+            Err(invalid_argument(&format!(
+                "{label} requires a one-input, zero-output WinRT setter with the expected ABI type",
+            )))
+        }
+    }
+
+    pub(crate) fn call_getter_i32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i32> {
+        self.validate_fast_getter("get_i32", |kind| matches!(kind, TypeKind::I32))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_u32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u32> {
+        self.validate_fast_getter("get_u32", |kind| matches!(kind, TypeKind::U32))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_i64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<i64> {
+        self.validate_fast_getter("get_i64", |kind| matches!(kind, TypeKind::I64))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_u64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<u64> {
+        self.validate_fast_getter("get_u64", |kind| matches!(kind, TypeKind::U64))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_f32(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f32> {
+        self.validate_fast_getter("get_f32", |kind| matches!(kind, TypeKind::F32))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_f64(&self, obj: *mut std::ffi::c_void) -> windows_core::Result<f64> {
+        self.validate_fast_getter("get_f64", |kind| matches!(kind, TypeKind::F64))?;
+        call_raw_getter_scalar(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_bool(
+        &self,
+        obj: *mut std::ffi::c_void,
+    ) -> windows_core::Result<bool> {
+        self.validate_fast_getter("get_bool", |kind| matches!(kind, TypeKind::Bool))?;
+        call_raw_getter_scalar::<u8>(self.index, obj, false).map(|out| out != 0)
+    }
+
+    pub(crate) fn call_getter_hstring(
+        &self,
+        obj: *mut std::ffi::c_void,
+    ) -> windows_core::Result<windows_core::HSTRING> {
+        self.validate_fast_getter("get_hstring", |kind| matches!(kind, TypeKind::HString))?;
+        call_raw_getter_hstring(self.index, obj, false)
+    }
+
+    pub(crate) fn call_getter_object(
+        &self,
+        obj: *mut std::ffi::c_void,
+    ) -> windows_core::Result<WinRTValue> {
+        self.validate_fast_getter("get_object", |kind| {
+            matches!(
+                kind,
+                TypeKind::Object
+                    | TypeKind::Interface(_)
+                    | TypeKind::Delegate(_)
+                    | TypeKind::RuntimeClass(_)
+                    | TypeKind::Parameterized(_)
+            )
+        })?;
+        call_raw_getter_object(self.index, obj, false)
+    }
+
+    pub(crate) fn call_setter_hstring(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: &windows_core::HSTRING,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_hstring", |kind| matches!(kind, TypeKind::HString))?;
+        let raw: *mut std::ffi::c_void = unsafe { std::mem::transmute_copy(value) };
+        call::call_winrt_method_1(self.index, obj, raw).ok()
+    }
+
+    pub(crate) fn call_setter_bool(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: bool,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_bool", |kind| matches!(kind, TypeKind::Bool))?;
+        call::call_winrt_method_1(self.index, obj, u8::from(value)).ok()
+    }
+
+    pub(crate) fn call_setter_i32(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: i32,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_i32", |kind| matches!(kind, TypeKind::I32))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_u32(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: u32,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_u32", |kind| matches!(kind, TypeKind::U32))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_i64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: i64,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_i64", |kind| matches!(kind, TypeKind::I64))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_u64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: u64,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_u64", |kind| matches!(kind, TypeKind::U64))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_f32(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: f32,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_f32", |kind| matches!(kind, TypeKind::F32))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_f64(
+        &self,
+        obj: *mut std::ffi::c_void,
+        value: f64,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_f64", |kind| matches!(kind, TypeKind::F64))?;
+        call::call_winrt_method_1(self.index, obj, value).ok()
+    }
+
+    pub(crate) fn call_setter_object(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+        value: &WinRTValue,
+    ) -> windows_core::Result<()> {
+        self.validate_fast_setter("set_object", |kind| kind.is_com_pointer())?;
+        let parameter = &self.parameters[0];
+        let iid = parameter
+            .expected_iid
+            .or_else(|| expected_object_iid(&table.make(parameter.typ)))
+            .ok_or_else(|| {
+                invalid_argument("set_object requires a COM interface parameter with a valid IID")
+            })?;
+        call_raw_setter_object(
+            self.index,
+            obj,
+            &iid,
+            || table.signature_string_kind(parameter.typ),
+            value,
+            false,
+        )
+    }
+
+    fn prepare_invocation_args<'a>(
+        &self,
+        table: &Arc<MetadataTable>,
+        args: &'a [WinRTValue],
+    ) -> windows_core::Result<InvocationArgs<'a>> {
+        if args.len() != self.input_count {
+            return Err(invalid_argument(&format!(
+                "Argument count mismatch: expected {}, received {}",
+                self.input_count,
+                args.len()
+            )));
+        }
+
+        let mut args = InvocationArgs::new(args);
+        for parameter in self.parameters.iter().filter(|p| p.is_input()) {
+            let input_index = parameter.input_index.expect("input parameter index");
+            let value = args.get_value(input_index);
+            let coerced = if parameter.array_element_kind.is_some() {
+                coerce_input_array_with_element_iid(
+                    &table.make(parameter.typ),
+                    parameter.array_element_expected_iid,
+                    value,
+                )?
+            } else if let Some(iid) = parameter.expected_iid {
+                coerce_input_object_with_iid(
+                    &iid,
+                    || table.signature_string_kind(parameter.typ),
+                    value,
+                )?
+            } else if parameter.typ.is_com_pointer() {
+                coerce_input_object(&table.make(parameter.typ), value)?
+            } else {
+                coerce_prepared_scalar_input(
+                    table,
+                    parameter.typ,
+                    parameter.underlying_kind,
+                    value,
+                )?
+            };
+            if let Some(value) = coerced {
+                args.replace(input_index, value);
+            }
+        }
+        Ok(args)
+    }
+
+    #[inline]
+    fn call_direct_0in_1out(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+    ) -> windows_core::Result<WinRTValue> {
+        let param = &self.parameters[0];
+        macro_rules! direct_out {
+            ($ty:ty, $ctor:expr) => {{
+                let v: $ty = call_raw_getter_scalar(self.index, obj, false)?;
+                Ok($ctor(v))
+            }};
+        }
+        match param.typ {
+            TypeKind::Bool => direct_out!(u8, |v| WinRTValue::Bool(v != 0)),
+            TypeKind::I8 => direct_out!(i8, WinRTValue::I8),
+            TypeKind::U8 => direct_out!(u8, WinRTValue::U8),
+            TypeKind::I16 => direct_out!(i16, WinRTValue::I16),
+            TypeKind::U16 | TypeKind::Char16 => direct_out!(u16, WinRTValue::U16),
+            TypeKind::I32 => direct_out!(i32, WinRTValue::I32),
+            TypeKind::U32 => direct_out!(u32, WinRTValue::U32),
+            TypeKind::I64 => direct_out!(i64, WinRTValue::I64),
+            TypeKind::U64 => direct_out!(u64, WinRTValue::U64),
+            TypeKind::F32 => direct_out!(f32, WinRTValue::F32),
+            TypeKind::F64 => direct_out!(f64, WinRTValue::F64),
+            TypeKind::HString => {
+                call_raw_getter_hstring(self.index, obj, false).map(WinRTValue::HString)
+            }
+            TypeKind::HResult => {
+                direct_out!(i32, |hr| WinRTValue::HResult(windows_core::HRESULT(hr)))
+            }
+            TypeKind::Guid => {
+                let mut g = windows_core::GUID::zeroed();
+                call::call_winrt_method_1(
+                    self.index,
+                    obj,
+                    &mut g as *mut windows_core::GUID as *mut std::ffi::c_void,
+                )
+                .ok()?;
+                Ok(WinRTValue::Guid(g))
+            }
+            kind if kind.is_com_pointer() => {
+                let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+                let hr = call::call_winrt_method_1(
+                    self.index,
+                    obj,
+                    &mut raw as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
+                );
+                if hr.is_err() {
+                    unsafe { param.output_cleanup.cleanup(raw) };
+                    hr.ok()?;
+                }
+                let mut out = from_out_for_kind(table, param.typ, raw)?;
+                out.sanitize_null_object();
+                Ok(out)
+            }
+            _ => {
+                let mut out = default_value_for_kind(table, param.typ);
+                let hr = call::call_winrt_method_1(self.index, obj, out.out_ptr());
+                if hr.is_err() {
+                    if let WinRTValue::RawPtr(ptr) = &mut out {
+                        unsafe { param.output_cleanup.cleanup(*ptr) };
+                        *ptr = std::ptr::null_mut();
+                    }
+                    hr.ok()?;
+                }
+                if let WinRTValue::RawPtr(raw_ptr) = out {
+                    out = from_out_for_kind(table, param.typ, raw_ptr)?;
+                }
+                out.sanitize_null_object();
+                Ok(out)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn call_dynamic_single(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+    ) -> windows_core::Result<Option<WinRTValue>> {
+        match &self.strategy.0 {
+            CallStrategy::Direct0In1Out if args.is_empty() => {
+                self.call_direct_0in_1out(table, obj).map(Some)
+            }
+            CallStrategy::Direct0In0Out if args.is_empty() => {
+                call::call_winrt_method_0(self.index, obj).ok()?;
+                Ok(None)
+            }
+            _ => self.call_dynamic_single_slow(table, obj, args),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_dynamic_single_slow(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+    ) -> windows_core::Result<Option<WinRTValue>> {
+        if self.out_count > 1 {
+            return Err(invalid_argument(
+                "invoke_single requires a method with at most one output parameter",
+            ));
+        }
+
+        let args = self.prepare_invocation_args(table, args)?;
+        match &self.strategy.0 {
+            CallStrategy::Direct0In0Out => {
+                call::call_winrt_method_0(self.index, obj).ok()?;
+                Ok(None)
+            }
+            CallStrategy::Direct0In1Out => self.call_direct_0in_1out(table, obj).map(Some),
+            CallStrategy::Direct1In0Out => {
+                call::call_1in(self.index, obj, args.get_value(0)).ok()?;
+                Ok(None)
+            }
+            CallStrategy::Direct1In1Out => {
+                let out_param = self.parameters.iter().find(|p| p.is_out()).unwrap();
+                let mut out = default_value_for_kind(table, out_param.typ);
+                let hr = call::call_1in_1out(self.index, obj, args.get_value(0), out.out_ptr());
+                if hr.is_err() {
+                    if let WinRTValue::RawPtr(ptr) = &mut out {
+                        unsafe { out_param.output_cleanup.cleanup(*ptr) };
+                        *ptr = std::ptr::null_mut();
+                    }
+                    hr.ok()?;
+                }
+                if let WinRTValue::RawPtr(raw_ptr) = out {
+                    out = from_out_for_kind(table, out_param.typ, raw_ptr)?;
+                }
+                out.sanitize_null_object();
+                Ok(Some(out))
+            }
+            CallStrategy::DirectReceiveArray => call_direct_receive_array(
+                self.index,
+                obj,
+                table.make(
+                    self.parameters[0]
+                        .array_element_kind
+                        .expect("ReceiveArray element kind"),
+                ),
+                false,
+                || Ok(()),
+            )
+            .map(Some),
+            CallStrategy::DirectPassArray0Out => {
+                let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
+                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                call_direct_pass_array_0out(self.index, obj, array_data, false, || Ok(()))?;
+                Ok(None)
+            }
+            CallStrategy::DirectPassArray1Out => {
+                let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
+                let out_param = self.parameters.iter().find(|p| p.is_out()).unwrap();
+                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                call_direct_pass_array_1out(
+                    self.index,
+                    obj,
+                    array_data,
+                    default_value_for_kind(table, out_param.typ),
+                    out_param.output_cleanup,
+                    |raw_ptr| from_out_for_kind(table, out_param.typ, raw_ptr),
+                    false,
+                    || Ok(()),
+                )
+                .map(Some)
+            }
+            CallStrategy::DirectFillArray => {
+                let param = &self.parameters[0];
+                assert!(
+                    param
+                        .input_index
+                        .is_some_and(|index| args.get_value(index).as_array().is_some()),
+                    "DirectFillArray requires a pre-allocated array argument with the desired capacity. \
+                     Pass an ArrayData with the expected number of elements."
+                );
+                let len = args
+                    .get_value(param.input_index.unwrap())
+                    .as_array()
+                    .unwrap()
+                    .len();
+                call_direct_fill_array(
+                    self.index,
+                    obj,
+                    table.make(param.array_element_kind.expect("FillArray element kind")),
+                    len,
+                    false,
+                    || Ok(()),
+                )
+                .map(Some)
+            }
+            CallStrategy::Direct1InFillArray => {
+                let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
+                let fill_param = self.parameters.iter().find(|p| p.is_fill_array()).unwrap();
+                let len = args
+                    .get_value(fill_param.input_index.unwrap())
+                    .as_array()
+                    .unwrap()
+                    .len();
+                call_direct_1in_fill_array(
+                    self.index,
+                    obj,
+                    table.make(
+                        fill_param
+                            .array_element_kind
+                            .expect("FillArray element kind"),
+                    ),
+                    args.get_value(in_param.value_index),
+                    len,
+                    false,
+                    || Ok(()),
+                )
+                .map(Some)
+            }
+            CallStrategy::Libffi(cif) => {
+                let bound: Vec<Parameter> = self.parameters.iter().map(|p| p.bind(table)).collect();
+                call::call_method_dynamic(
+                    self.index,
+                    obj,
+                    &bound,
+                    &args,
+                    self.out_count,
+                    &MethodReturn::HResult,
+                    cif,
+                    false,
+                    || Ok(()),
+                )
+                .and_then(unwrap_single_winrt_call_value)
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn call_dynamic(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+    ) -> windows_core::Result<Vec<WinRTValue>> {
+        if self.out_count <= 1 {
+            return self
+                .call_dynamic_single(table, obj, args)
+                .map(|result| result.map_or_else(Vec::new, |value| vec![value]));
+        }
+        self.call_dynamic_multi_out(table, obj, args)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_dynamic_multi_out(
+        &self,
+        table: &Arc<MetadataTable>,
+        obj: *mut std::ffi::c_void,
+        args: &[WinRTValue],
+    ) -> windows_core::Result<Vec<WinRTValue>> {
+        let args = self.prepare_invocation_args(table, args)?;
+        let CallStrategy::Libffi(cif) = &self.strategy.0 else {
+            unreachable!("multi-output methods must lower to CallStrategy::Libffi")
+        };
+        let bound: Vec<Parameter> = self.parameters.iter().map(|p| p.bind(table)).collect();
+        call::call_method_dynamic(
+            self.index,
+            obj,
+            &bound,
+            &args,
+            self.out_count,
+            &MethodReturn::HResult,
+            cif,
+            false,
+            || Ok(()),
+        )
+        .and_then(unwrap_winrt_call_values)
     }
 }
 
@@ -3200,6 +4279,395 @@ mod tests {
                 .as_raw(),
             expected_interface.as_raw()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn all_new_fast_getters_setters_and_invoke_single_roundtrip_and_reject_bad_shapes()
+    -> windows_core::Result<()> {
+        use std::cell::Cell;
+        use std::ffi::c_void;
+        use windows_core::HRESULT;
+
+        #[repr(C)]
+        struct FastAccessorTarget {
+            vtable: *const [*mut c_void; 19],
+            calls: AtomicU32,
+            u32_val: Cell<u32>,
+            i64_val: Cell<i64>,
+            u64_val: Cell<u64>,
+            f32_val: Cell<f32>,
+            f64_val: Cell<f64>,
+            obj_ptr: Cell<*mut c_void>,
+        }
+
+        unsafe extern "system" fn get_u32(this: *mut c_void, out: *mut u32) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = t.u32_val.get() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn get_i64(this: *mut c_void, out: *mut i64) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = t.i64_val.get() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn get_u64(this: *mut c_void, out: *mut u64) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = t.u64_val.get() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn get_f32(this: *mut c_void, out: *mut f32) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = t.f32_val.get() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn get_f64(this: *mut c_void, out: *mut f64) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = t.f64_val.get() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn set_i64(this: *mut c_void, value: i64) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            t.i64_val.set(value);
+            HRESULT(0)
+        }
+        unsafe extern "system" fn set_u64(this: *mut c_void, value: u64) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            t.u64_val.set(value);
+            HRESULT(0)
+        }
+        unsafe extern "system" fn set_obj(this: *mut c_void, value: *mut c_void) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            t.obj_ptr.set(value);
+            HRESULT(0)
+        }
+        unsafe extern "system" fn noop_0_0(this: *mut c_void) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            HRESULT(0)
+        }
+        unsafe extern "system" fn add_one_i32(this: *mut c_void, x: i32, out: *mut i32) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe { *out = x + 1 };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn two_outs(
+            this: *mut c_void,
+            out1: *mut i32,
+            out2: *mut u32,
+        ) -> HRESULT {
+            let t = unsafe { &*(this.cast::<FastAccessorTarget>()) };
+            t.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                *out1 = 11;
+                *out2 = 22;
+            }
+            HRESULT(0)
+        }
+
+        let vtable: [*mut c_void; 19] = [
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            get_u32 as *mut c_void,     // 6
+            get_i64 as *mut c_void,     // 7
+            get_u64 as *mut c_void,     // 8
+            get_f32 as *mut c_void,     // 9
+            get_f64 as *mut c_void,     // 10
+            set_i64 as *mut c_void,     // 11
+            set_u64 as *mut c_void,     // 12
+            set_obj as *mut c_void,     // 13 (IStringable)
+            set_obj as *mut c_void,     // 14 (Object / IInspectable)
+            noop_0_0 as *mut c_void,    // 15 (0-in 0-out)
+            add_one_i32 as *mut c_void, // 16 (1-in 1-out)
+            two_outs as *mut c_void,    // 17 (0-in 2-out)
+            get_u32 as *mut c_void,     // 18 (U32-backed Enum getter)
+        ];
+        let mut target = FastAccessorTarget {
+            vtable: &vtable,
+            calls: AtomicU32::new(0),
+            u32_val: Cell::new(0xCAFE_BABEu32),
+            i64_val: Cell::new(-123_456_789_012_345i64),
+            u64_val: Cell::new(0xFEDC_BA98_7654_3210u64),
+            f32_val: Cell::new(-123.5f32),
+            f64_val: Cell::new(std::f64::consts::PI),
+            obj_ptr: Cell::new(std::ptr::null_mut()),
+        };
+        let raw = (&mut target as *mut FastAccessorTarget).cast::<c_void>();
+
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        let uri = Uri::CreateUri(h!("https://example.com/fast"))?;
+        let uri_default: IUriRuntimeClass = uri.cast()?;
+        let uri_stringable: IStringable = uri.cast()?;
+        let uri_inspectable: IInspectable = uri.cast()?;
+        assert_ne!(uri_default.as_raw(), uri_stringable.as_raw());
+
+        let table = MetadataTable::new();
+        let u32_enum = table
+            .enum_type_with_underlying("Test.FastU32Flags", vec![("Max".into(), -1)], TypeKind::U32)
+            .unwrap();
+        let test_iid = GUID::from_u128(0x7777_8888_9999_aaaa_bbbb_cccc_dddd_eeee);
+        let iface = table
+            .register_interface("IFastAccessors", test_iid)
+            .add_method(
+                "GetU32",
+                crate::MethodSignature::new(&table).add_out(table.u32_type()),
+            )
+            .add_method(
+                "GetI64",
+                crate::MethodSignature::new(&table).add_out(table.i64_type()),
+            )
+            .add_method(
+                "GetU64",
+                crate::MethodSignature::new(&table).add_out(table.u64_type()),
+            )
+            .add_method(
+                "GetF32",
+                crate::MethodSignature::new(&table).add_out(table.f32_type()),
+            )
+            .add_method(
+                "GetF64",
+                crate::MethodSignature::new(&table).add_out(table.f64_type()),
+            )
+            .add_method(
+                "SetI64",
+                crate::MethodSignature::new(&table).add_in(table.i64_type()),
+            )
+            .add_method(
+                "SetU64",
+                crate::MethodSignature::new(&table).add_in(table.u64_type()),
+            )
+            .add_method(
+                "SetStringable",
+                crate::MethodSignature::new(&table).add_in(table.interface(IStringable::IID)),
+            )
+            .add_method(
+                "SetObject",
+                crate::MethodSignature::new(&table).add_in(table.object()),
+            )
+            .add_method("Noop", crate::MethodSignature::new(&table))
+            .add_method(
+                "AddOne",
+                crate::MethodSignature::new(&table)
+                    .add_in(table.i32_type())
+                    .add_out(table.i32_type()),
+            )
+            .add_method(
+                "TwoOuts",
+                crate::MethodSignature::new(&table)
+                    .add_out(table.i32_type())
+                    .add_out(table.u32_type()),
+            )
+            .add_method(
+                "GetU32Enum",
+                crate::MethodSignature::new(&table).add_out(u32_enum.clone()),
+            );
+
+        // Positive getter tests via MethodHandle (PreparedMethod).
+        let h_u32 = iface.method(6).unwrap();
+        let h_i64 = iface.method(7).unwrap();
+        let h_u64 = iface.method(8).unwrap();
+        let h_f32 = iface.method(9).unwrap();
+        let h_f64 = iface.method(10).unwrap();
+        let h_set_i64 = iface.method(11).unwrap();
+        let h_set_u64 = iface.method(12).unwrap();
+        let h_set_str = iface.method(13).unwrap();
+        let h_set_obj = iface.method(14).unwrap();
+        let h_noop = iface.method(15).unwrap();
+        let h_add_one = iface.method(16).unwrap();
+        let h_two_outs = iface.method(17).unwrap();
+        let h_enum_u32 = iface.method(18).unwrap();
+
+        assert_eq!(h_u32.call_getter_u32(raw).unwrap(), 0xCAFE_BABEu32);
+        assert_eq!(h_i64.call_getter_i64(raw).unwrap(), -123_456_789_012_345i64);
+        assert_eq!(
+            h_u64.call_getter_u64(raw).unwrap(),
+            0xFEDC_BA98_7654_3210u64
+        );
+        assert_eq!(h_f32.call_getter_f32(raw).unwrap(), -123.5f32);
+        assert_eq!(h_f64.call_getter_f64(raw).unwrap(), std::f64::consts::PI);
+        assert_eq!(h_enum_u32.call_getter_u32(raw).unwrap(), 0xCAFE_BABEu32);
+
+        // Positive setter tests via MethodHandle.
+        h_set_i64.call_setter_i64(raw, i64::MIN).unwrap();
+        assert_eq!(h_i64.call_getter_i64(raw).unwrap(), i64::MIN);
+        h_set_u64.call_setter_u64(raw, u64::MAX).unwrap();
+        assert_eq!(h_u64.call_getter_u64(raw).unwrap(), u64::MAX);
+
+        // Object setter coerces to expected interface IID, handles Null, and rejects RawPtr/scalars.
+        let uri_val = WinRTValue::Object(uri_default.cast()?);
+        h_set_str.call_setter_object(raw, &uri_val).unwrap();
+        assert_eq!(target.obj_ptr.get(), uri_stringable.as_raw());
+        h_set_obj.call_setter_object(raw, &uri_val).unwrap();
+        assert_eq!(target.obj_ptr.get(), uri_inspectable.as_raw());
+        h_set_str
+            .call_setter_object(raw, &WinRTValue::Null)
+            .unwrap();
+        assert!(target.obj_ptr.get().is_null());
+
+        let calls_before_reject = target.calls.load(Ordering::Relaxed);
+        assert!(
+            h_set_str
+                .call_setter_object(raw, &WinRTValue::RawPtr(0xDEADBEEF as *mut c_void))
+                .is_err()
+        );
+        assert!(
+            h_set_str
+                .call_setter_object(raw, &WinRTValue::I32(1))
+                .is_err()
+        );
+
+        // Negative shape rejections across all new getters/setters (zero native calls!).
+        assert!(h_i64.call_getter_u32(raw).is_err());
+        assert!(h_u64.call_getter_i64(raw).is_err());
+        assert!(h_i64.call_getter_u64(raw).is_err());
+        assert!(h_f64.call_getter_f32(raw).is_err());
+        assert!(h_f32.call_getter_f64(raw).is_err());
+        assert!(h_set_i64.call_getter_i64(raw).is_err());
+        assert!(h_two_outs.call_getter_u32(raw).is_err());
+        assert!(h_enum_u32.call_getter_i32(raw).is_err());
+
+        assert!(h_set_u64.call_setter_i64(raw, 1).is_err());
+        assert!(h_set_i64.call_setter_u64(raw, 1).is_err());
+        assert!(h_i64.call_setter_i64(raw, 1).is_err());
+        assert!(h_u64.call_setter_u64(raw, 1).is_err());
+        assert!(h_noop.call_setter_i64(raw, 1).is_err());
+        assert!(h_add_one.call_setter_i64(raw, 1).is_err());
+        assert!(
+            h_set_i64
+                .call_setter_object(raw, &WinRTValue::Null)
+                .is_err()
+        );
+        assert!(h_u32.call_setter_object(raw, &WinRTValue::Null).is_err());
+        assert_eq!(target.calls.load(Ordering::Relaxed), calls_before_reject);
+
+        // Positive + negative invoke_single tests on MethodHandle.
+        assert!(h_noop.invoke_single(raw, &[]).unwrap().is_none());
+        assert!(matches!(
+            h_u32.invoke_single(raw, &[]).unwrap(),
+            Some(WinRTValue::U32(0xCAFE_BABE))
+        ));
+        assert!(matches!(
+            h_f64.invoke_single(raw, &[]).unwrap(),
+            Some(WinRTValue::F64(v)) if (v - std::f64::consts::PI).abs() < 1e-12
+        ));
+        assert!(
+            h_set_i64
+                .invoke_single(raw, &[WinRTValue::I64(99)])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(target.i64_val.get(), 99);
+        assert!(matches!(
+            h_add_one
+                .invoke_single(raw, &[WinRTValue::I32(41)])
+                .unwrap(),
+            Some(WinRTValue::I32(42))
+        ));
+
+        // invoke_single must reject multi-output methods BEFORE invoking vtable.
+        let calls_before_multi = target.calls.load(Ordering::Relaxed);
+        assert!(h_two_outs.invoke_single(raw, &[]).is_err());
+        assert!(h_u32.invoke_single(raw, &[WinRTValue::I32(1)]).is_err());
+        assert_eq!(target.calls.load(Ordering::Relaxed), calls_before_multi);
+
+        // Multi-output invoke() still returns both values unchanged.
+        let both = h_two_outs.invoke(raw, &[]).unwrap();
+        assert!(matches!(
+            both.as_slice(),
+            [WinRTValue::I32(11), WinRTValue::U32(22)]
+        ));
+
+        // Parity check on standalone signature::Method (native_call::Method).
+        let standalone_u64 = crate::MethodSignature::new(&table)
+            .add_out(table.u64_type())
+            .build(8);
+        assert_eq!(standalone_u64.call_getter_u64(raw)?, u64::MAX);
+        assert!(matches!(
+            standalone_u64.call_dynamic_single(raw, &[])?,
+            Some(WinRTValue::U64(u64::MAX))
+        ));
+        let standalone_two = crate::MethodSignature::new(&table)
+            .add_out(table.i32_type())
+            .add_out(table.u32_type())
+            .build(17);
+        assert!(standalone_two.call_dynamic_single(raw, &[]).is_err());
+        let standalone_set_str = crate::MethodSignature::new(&table)
+            .add_in(table.interface(IStringable::IID))
+            .build(13);
+        target.obj_ptr.set(std::ptr::null_mut());
+        standalone_set_str.call_setter_object(raw, &uri_val)?;
+        assert_eq!(target.obj_ptr.get(), uri_stringable.as_raw());
+
+        Ok(())
+    }
+
+    #[test]
+    fn struct_in_out_works_for_both_inline_and_heap_structs() -> windows_core::Result<()> {
+        let table = MetadataTable::new();
+
+        // 24B inline struct (<= 32B)
+        let inline_ty = table.struct_type(
+            "Test.InlineInOut",
+            &[
+                table.i32_type(),
+                table.i32_type(),
+                table.f64_type(),
+                table.f64_type(),
+            ],
+        );
+        let mut inline_val = inline_ty.default_value();
+        assert!(inline_val.is_inline());
+        inline_val.set_field(0, 100i32);
+        inline_val.set_field(2, 3.5f64);
+        let (inline_method, mut inline_obj, _vt1) = struct_in_out_method(&table, inline_ty);
+        let inline_res = inline_method.call_dynamic(
+            (&mut inline_obj as *mut FakeComObject).cast(),
+            &[WinRTValue::Struct(inline_val)],
+        )?;
+        let out_inline = inline_res[0].as_struct().unwrap();
+        assert_eq!(out_inline.get_field::<i32>(0), 101);
+        assert_eq!(out_inline.get_field::<f64>(2), 3.5f64);
+        // Cloning a returned <= 32B struct must return to inline storage.
+        assert!(out_inline.clone().is_inline());
+
+        // 40B heap struct (> 32B)
+        let heap_ty = table.struct_type(
+            "Test.HeapInOut",
+            &[
+                table.i32_type(),
+                table.i32_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+            ],
+        );
+        let mut heap_val = heap_ty.default_value();
+        assert!(!heap_val.is_inline());
+        heap_val.set_field(0, 200i32);
+        heap_val.set_field(5, -7.5f64);
+        let (heap_method, mut heap_obj, _vt2) = struct_in_out_method(&table, heap_ty);
+        let heap_res = heap_method.call_dynamic(
+            (&mut heap_obj as *mut FakeComObject).cast(),
+            &[WinRTValue::Struct(heap_val)],
+        )?;
+        let out_heap = heap_res[0].as_struct().unwrap();
+        assert_eq!(out_heap.get_field::<i32>(0), 201);
+        assert_eq!(out_heap.get_field::<f64>(5), -7.5f64);
+        assert!(!out_heap.clone().is_inline());
         Ok(())
     }
 }

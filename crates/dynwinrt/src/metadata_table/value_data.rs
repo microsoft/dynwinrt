@@ -2,24 +2,110 @@
 // Licensed under the MIT License.
 
 use core::ffi::c_void;
+use std::alloc::Layout;
+use std::sync::Arc;
 use windows_core::{HSTRING, IUnknown, Interface};
 
+use super::arena::StructLayout;
 use super::type_handle::TypeHandle;
 use super::type_kind::TypeKind;
 
+const INLINE_STORAGE_BYTES: usize = 32;
+const INLINE_STORAGE_ALIGN: usize = 8;
+
+/// Aligned 32-byte inline buffer guaranteeing 8-byte alignment across x64, i686, and aarch64.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct InlineBytes([u64; 4]);
+
+const _: () = {
+    assert!(std::mem::size_of::<InlineBytes>() == INLINE_STORAGE_BYTES);
+    assert!(std::mem::align_of::<InlineBytes>() == INLINE_STORAGE_ALIGN);
+};
+
+enum StructStorage {
+    /// Inline aligned buffer for values with `size <= 32 && align <= 8`.
+    Inline(InlineBytes),
+    /// Heap-allocated buffer for values with `size > 32 || align > 8`, or when
+    /// an internal FFI bridge requires address stability across moves.
+    Heap {
+        ptr: *mut u8,
+        layout: Layout,
+        /// When true, the immediate `.clone()` preserves heap backing (resetting
+        /// the flag to false on the clone). Used by `native_call.rs` for `InOut`
+        /// struct parameters passed to `call.rs` before P4 unifies out-slots.
+        preserve_heap_on_clone: bool,
+    },
+}
+
+impl StructStorage {
+    #[inline]
+    fn fits_inline(layout: Layout) -> bool {
+        layout.size() <= INLINE_STORAGE_BYTES && layout.align() <= INLINE_STORAGE_ALIGN
+    }
+
+    #[inline]
+    fn alloc_zeroed(layout: Layout) -> windows_core::Result<Self> {
+        if Self::fits_inline(layout) {
+            return Ok(Self::Inline(InlineBytes([0; 4])));
+        }
+        Self::alloc_heap_zeroed(layout, false)
+    }
+
+    #[cold]
+    fn alloc_heap_zeroed(
+        layout: Layout,
+        preserve_heap_on_clone: bool,
+    ) -> windows_core::Result<Self> {
+        if layout.size() == 0 {
+            return Ok(Self::Inline(InlineBytes([0; 4])));
+        }
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                0x8007000Eu32 as i32,
+            )));
+        }
+        Ok(Self::Heap {
+            ptr,
+            layout,
+            preserve_heap_on_clone,
+        })
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Inline(bytes) => bytes.0.as_ptr().cast::<u8>(),
+            Self::Heap { ptr, .. } => *ptr,
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Inline(bytes) => bytes.0.as_mut_ptr().cast::<u8>(),
+            Self::Heap { ptr, .. } => *ptr,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_inline(&self) -> bool {
+        matches!(self, Self::Inline(_))
+    }
+}
+
 /// Release non-blittable fields (HString, COM pointers, nested structs) in a struct buffer.
-/// Called by Drop and before overwriting. Recurses into nested structs.
-unsafe fn release_non_blittable_fields(handle: &TypeHandle, ptr: *const u8) {
-    if !matches!(handle.kind(), TypeKind::Struct(_)) {
+/// Called by Drop and before overwriting. Recurses lock-free via pre-resolved `StructLayout`.
+unsafe fn release_non_blittable_fields(layout: &StructLayout, ptr: *const u8) {
+    if !layout.has_non_blittable {
         return;
     }
-    let count = handle.field_count();
-    for i in 0..count {
-        let kind = handle.table.field_kind(handle.kind, i);
+    for (i, &kind) in layout.field_kinds.iter().enumerate() {
         if !kind.needs_drop_recursive() {
             continue;
         }
-        let offset = handle.field_offset(i);
+        let offset = layout.field_offsets[i];
         unsafe {
             match kind {
                 TypeKind::HString => {
@@ -35,8 +121,9 @@ unsafe fn release_non_blittable_fields(handle: &TypeHandle, ptr: *const u8) {
                     }
                 }
                 TypeKind::Struct(_) => {
-                    let field_handle = handle.field_type(i);
-                    release_non_blittable_fields(&field_handle, ptr.add(offset));
+                    if let Some(child) = layout.nested_struct_layouts[i].as_deref() {
+                        release_non_blittable_fields(child, ptr.add(offset));
+                    }
                 }
                 _ => {}
             }
@@ -46,18 +133,16 @@ unsafe fn release_non_blittable_fields(handle: &TypeHandle, ptr: *const u8) {
 
 /// Duplicate non-blittable fields (HString, COM pointers, nested structs) after a memcpy.
 /// The source retains its references; the destination gets new ones.
-/// Recurses into nested structs.
-unsafe fn duplicate_non_blittable_fields(handle: &TypeHandle, ptr: *mut u8) {
-    if !matches!(handle.kind(), TypeKind::Struct(_)) {
+/// Recurses lock-free via pre-resolved `StructLayout`.
+unsafe fn duplicate_non_blittable_fields(layout: &StructLayout, ptr: *mut u8) {
+    if !layout.has_non_blittable {
         return;
     }
-    let count = handle.field_count();
-    for i in 0..count {
-        let kind = handle.table.field_kind(handle.kind, i);
+    for (i, &kind) in layout.field_kinds.iter().enumerate() {
         if !kind.needs_drop_recursive() {
             continue;
         }
-        let offset = handle.field_offset(i);
+        let offset = layout.field_offsets[i];
         unsafe {
             match kind {
                 TypeKind::HString => {
@@ -77,8 +162,9 @@ unsafe fn duplicate_non_blittable_fields(handle: &TypeHandle, ptr: *mut u8) {
                     }
                 }
                 TypeKind::Struct(_) => {
-                    let field_handle = handle.field_type(i);
-                    duplicate_non_blittable_fields(&field_handle, ptr.add(offset));
+                    if let Some(child) = layout.nested_struct_layouts[i].as_deref() {
+                        duplicate_non_blittable_fields(child, ptr.add(offset));
+                    }
                 }
                 _ => {}
             }
@@ -86,177 +172,235 @@ unsafe fn duplicate_non_blittable_fields(handle: &TypeHandle, ptr: *mut u8) {
     }
 }
 
-/// Check if a struct type has any non-blittable fields (recursing into nested structs).
-fn has_non_blittable_fields(handle: &TypeHandle) -> bool {
-    if !matches!(handle.kind(), TypeKind::Struct(_)) {
-        return false;
-    }
-    let count = handle.field_count();
-    for i in 0..count {
-        let kind = handle.table.field_kind(handle.kind, i);
-        if kind.needs_drop() {
-            return true;
-        }
-        if let TypeKind::Struct(_) = kind {
-            let field_handle = handle.field_type(i);
-            if has_non_blittable_fields(&field_handle) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// A dynamically-typed value matching a struct layout from the registry.
 ///
-/// Owns an aligned heap allocation. Holds a `TypeHandle` internally so
-/// field access methods are self-contained.
+/// Uses lock-free immutable `Arc<StructLayout>` metadata and an inline 32-byte
+/// aligned buffer (heap fallback only when `size > 32 || align > 8`).
 pub struct ValueTypeData {
     type_handle: TypeHandle,
-    ptr: *mut u8,
+    struct_layout: Option<Arc<StructLayout>>,
+    storage: StructStorage,
 }
 
 impl std::fmt::Debug for ValueTypeData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ValueTypeData")
             .field("type_handle", &self.type_handle)
-            .field("ptr", &self.ptr)
+            .field("ptr", &self.as_ptr())
             .finish()
     }
 }
 
 impl ValueTypeData {
-    pub(crate) fn try_new(handle: &TypeHandle) -> windows_core::Result<Self> {
-        let layout = handle.layout();
-        let ptr = if layout.size() == 0 {
-            std::ptr::null_mut()
-        } else {
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-            if ptr.is_null() {
-                return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
-                    0x8007000Eu32 as i32,
-                )));
-            }
-            ptr
-        };
-        Ok(Self {
-            type_handle: handle.clone(),
-            ptr,
-        })
+    #[inline]
+    fn from_parts(
+        type_handle: TypeHandle,
+        struct_layout: Option<Arc<StructLayout>>,
+        storage: StructStorage,
+    ) -> Self {
+        Self {
+            type_handle,
+            struct_layout,
+            storage,
+        }
     }
 
-    pub(crate) fn new(handle: &TypeHandle) -> Self {
-        let layout = handle.layout();
-        let ptr = if layout.size() > 0 {
-            unsafe { std::alloc::alloc_zeroed(layout) }
-        } else {
-            std::ptr::null_mut()
-        };
-        Self {
-            type_handle: handle.clone(),
-            ptr,
+    #[inline]
+    fn resolve_layout(handle: &TypeHandle) -> (Option<Arc<StructLayout>>, Layout) {
+        match handle.kind() {
+            TypeKind::Struct(id) => {
+                let struct_layout = handle.table.get_struct_layout(id);
+                let layout = struct_layout.layout;
+                (Some(struct_layout), layout)
+            }
+            _ => (None, handle.layout()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn try_new(handle: &TypeHandle) -> windows_core::Result<Self> {
+        let (struct_layout, layout) = Self::resolve_layout(handle);
+        let storage = StructStorage::alloc_zeroed(layout)?;
+        Ok(Self::from_parts(handle.clone(), struct_layout, storage))
+    }
+
+    #[inline]
+    pub(crate) fn new(handle: &TypeHandle) -> Self {
+        let (struct_layout, layout) = Self::resolve_layout(handle);
+        let storage = if StructStorage::fits_inline(layout) {
+            StructStorage::Inline(InlineBytes([0; 4]))
+        } else {
+            StructStorage::alloc_heap_zeroed(layout, false)
+                .expect("ValueTypeData allocation failed")
+        };
+        Self::from_parts(handle.clone(), struct_layout, storage)
+    }
+
+    /// Construct a zeroed struct whose byte storage is heap-allocated when `size > 0`.
+    ///
+    /// Used by `ParameterType::default_struct_value` because `call.rs` captures
+    /// `val.as_ptr()` before moving `val` into `struct_out_values`.
+    pub(crate) fn new_heap_backed(handle: &TypeHandle) -> Self {
+        let (struct_layout, layout) = Self::resolve_layout(handle);
+        let storage = StructStorage::alloc_heap_zeroed(layout, false)
+            .expect("ValueTypeData heap allocation failed");
+        Self::from_parts(handle.clone(), struct_layout, storage)
+    }
+
+    /// Clone into heap-backed storage whose next `.clone()` stays heap-backed.
+    ///
+    /// Used by `native_call.rs` for `[in, out]` WinRT struct parameters because
+    /// `call.rs` clones the input struct and captures `val.as_ptr()` before moving
+    /// `val` into `struct_out_values`.
+    pub(crate) fn clone_heap_backed_for_ffi(&self) -> Self {
+        let layout = self.byte_layout();
+        let mut storage = StructStorage::alloc_heap_zeroed(layout, true)
+            .expect("ValueTypeData heap clone allocation failed");
+        if layout.size() > 0 {
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.as_ptr(), storage.as_mut_ptr(), layout.size());
+                if let Some(struct_layout) = &self.struct_layout
+                    && struct_layout.has_non_blittable
+                {
+                    duplicate_non_blittable_fields(struct_layout, storage.as_mut_ptr());
+                }
+            }
+        }
+        Self::from_parts(
+            self.type_handle.clone(),
+            self.struct_layout.clone(),
+            storage,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.storage.is_inline()
+    }
+
+    #[inline]
+    fn byte_layout(&self) -> Layout {
+        if let Some(layout) = &self.struct_layout {
+            layout.layout
+        } else {
+            self.type_handle.layout()
+        }
+    }
+
+    #[inline]
+    fn byte_len(&self) -> usize {
+        self.byte_layout().size()
+    }
+
+    #[inline]
+    fn require_struct_layout(&self) -> &StructLayout {
+        self.struct_layout
+            .as_deref()
+            .unwrap_or_else(|| panic!("type {:?} has no fields", self.type_handle.kind()))
     }
 
     pub fn type_handle(&self) -> &TypeHandle {
         &self.type_handle
     }
 
+    #[inline]
     pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
+        self.storage.as_ptr()
     }
 
+    #[inline]
     pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr
+        self.storage.as_mut_ptr()
     }
 
-    fn checked_field_handle(&self, index: usize) -> crate::result::Result<(TypeHandle, usize)> {
-        let kind = self.type_handle.kind();
-        if !matches!(kind, TypeKind::Struct(_)) {
-            return Err(crate::result::Error::ExpectStructTypeError(kind));
-        }
-        let field_count = self.type_handle.field_count();
+    fn checked_field_info(&self, index: usize) -> crate::result::Result<(TypeKind, usize)> {
+        let Some(layout) = self.struct_layout.as_deref() else {
+            return Err(crate::result::Error::ExpectStructTypeError(
+                self.type_handle.kind(),
+            ));
+        };
+        let field_count = layout.field_kinds.len();
         if index >= field_count {
             return Err(crate::result::Error::IndexOutOfBounds {
                 index,
                 len: field_count,
             });
         }
-        Ok((
-            self.type_handle.field_type(index),
-            self.type_handle.field_offset(index),
-        ))
+        Ok((layout.field_kinds[index], layout.field_offsets[index]))
     }
 
     pub fn field_type_checked(&self, index: usize) -> crate::result::Result<TypeHandle> {
-        self.checked_field_handle(index)
-            .map(|(field_handle, _)| field_handle)
+        let (kind, _) = self.checked_field_info(index)?;
+        Ok(self.type_handle.table.make(kind))
     }
 
     pub fn field_kind_checked(&self, index: usize) -> crate::result::Result<TypeKind> {
-        self.field_type_checked(index)
-            .map(|field_handle| field_handle.kind())
+        self.checked_field_info(index).map(|(kind, _)| kind)
     }
 
     pub(crate) unsafe fn copy_to_abi(&self, result: *mut c_void) {
-        let layout = self.type_handle.layout();
-        if layout.size() == 0 {
+        let size = self.byte_len();
+        if size == 0 {
             return;
         }
 
         unsafe {
-            std::ptr::copy_nonoverlapping(self.ptr, result as *mut u8, layout.size());
+            std::ptr::copy_nonoverlapping(self.as_ptr(), result as *mut u8, size);
         }
-        if has_non_blittable_fields(&self.type_handle) {
+        if let Some(layout) = &self.struct_layout
+            && layout.has_non_blittable
+        {
             unsafe {
-                duplicate_non_blittable_fields(&self.type_handle, result as *mut u8);
+                duplicate_non_blittable_fields(layout, result as *mut u8);
             }
         }
     }
 
     /// Transfer already-prepared field ownership without calling native code.
     /// `result` must be uninitialized storage for this exact struct layout.
-    pub(crate) unsafe fn move_to_abi(self, result: *mut c_void) {
-        let size = self.type_handle.size_of();
+    pub(crate) unsafe fn move_to_abi(mut self, result: *mut c_void) {
+        let size = self.byte_len();
         if size != 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(self.ptr, result.cast(), size);
-                std::ptr::write_bytes(self.ptr, 0, size);
+                std::ptr::copy_nonoverlapping(self.as_ptr(), result.cast(), size);
+                std::ptr::write_bytes(self.as_mut_ptr(), 0, size);
             }
         }
     }
 
+    #[inline]
     pub fn get_field<T: Copy>(&self, index: usize) -> T {
-        let h = &self.type_handle;
-        let offset = h.field_offset(index);
+        let layout = self.require_struct_layout();
+        let offset = layout.field_offsets[index];
         assert_eq!(
             std::mem::size_of::<T>(),
-            h.field_type(index).size_of(),
+            layout.field_sizes[index],
             "get_field<T> size mismatch"
         );
-        unsafe { (self.ptr.add(offset) as *const T).read() }
+        unsafe { (self.as_ptr().add(offset) as *const T).read() }
     }
 
+    #[inline]
     pub fn set_field<T: Copy>(&mut self, index: usize, value: T) {
-        let h = &self.type_handle;
-        let offset = h.field_offset(index);
+        let layout = self.require_struct_layout();
+        let offset = layout.field_offsets[index];
         assert_eq!(
             std::mem::size_of::<T>(),
-            h.field_type(index).size_of(),
+            layout.field_sizes[index],
             "set_field<T> size mismatch"
         );
-        unsafe { (self.ptr.add(offset) as *mut T).write(value) }
+        unsafe { (self.as_mut_ptr().add(offset) as *mut T).write(value) }
     }
 
     pub fn get_field_hstring(&self, index: usize) -> crate::result::Result<HSTRING> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if field_handle.kind() != TypeKind::HString {
+        let (field_kind, offset) = self.checked_field_info(index)?;
+        if field_kind != TypeKind::HString {
             return Err(crate::result::Error::InvalidType(
                 TypeKind::HString,
-                field_handle.kind(),
+                field_kind,
             ));
         }
-        let raw = unsafe { *(self.ptr.add(offset) as *const *mut c_void) };
+        let raw = unsafe { *(self.as_ptr().add(offset) as *const *mut c_void) };
         if raw.is_null() {
             Ok(HSTRING::new())
         } else {
@@ -266,14 +410,14 @@ impl ValueTypeData {
     }
 
     pub fn set_field_hstring(&mut self, index: usize, value: HSTRING) -> crate::result::Result<()> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if field_handle.kind() != TypeKind::HString {
+        let (field_kind, offset) = self.checked_field_info(index)?;
+        if field_kind != TypeKind::HString {
             return Err(crate::result::Error::InvalidType(
                 TypeKind::HString,
-                field_handle.kind(),
+                field_kind,
             ));
         }
-        let field = unsafe { &mut *(self.ptr.add(offset) as *mut *mut c_void) };
+        let field = unsafe { &mut *(self.as_mut_ptr().add(offset) as *mut *mut c_void) };
         let old_raw = std::mem::replace(field, unsafe { std::mem::transmute(value) });
         if !old_raw.is_null() {
             let _old_value: HSTRING = unsafe { std::mem::transmute(old_raw) };
@@ -282,13 +426,11 @@ impl ValueTypeData {
     }
 
     pub fn get_field_object(&self, index: usize) -> crate::result::Result<Option<IUnknown>> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if !field_handle.kind().is_com_pointer() {
-            return Err(crate::result::Error::expect_object_type(
-                field_handle.kind(),
-            ));
+        let (field_kind, offset) = self.checked_field_info(index)?;
+        if !field_kind.is_com_pointer() {
+            return Err(crate::result::Error::expect_object_type(field_kind));
         }
-        let raw = unsafe { *(self.ptr.add(offset) as *const *mut c_void) };
+        let raw = unsafe { *(self.as_ptr().add(offset) as *const *mut c_void) };
         if raw.is_null() {
             Ok(None)
         } else {
@@ -301,19 +443,18 @@ impl ValueTypeData {
         index: usize,
         value: Option<&IUnknown>,
     ) -> crate::result::Result<()> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if !field_handle.kind().is_com_pointer() {
-            return Err(crate::result::Error::expect_object_type(
-                field_handle.kind(),
-            ));
+        let (field_kind, offset) = self.checked_field_info(index)?;
+        if !field_kind.is_com_pointer() {
+            return Err(crate::result::Error::expect_object_type(field_kind));
         }
-        let field = unsafe { &mut *(self.ptr.add(offset) as *mut *mut c_void) };
         let new_raw = if let Some(object) = value {
-            let iid = if field_handle.kind() == TypeKind::Object {
+            let iid = if field_kind == TypeKind::Object {
                 windows_core::IInspectable::IID
             } else {
-                field_handle.iid().ok_or_else(|| {
-                    crate::result::Error::NotAnInterface(field_handle.signature_string())
+                self.type_handle.table.iid_kind(field_kind).ok_or_else(|| {
+                    crate::result::Error::NotAnInterface(
+                        self.type_handle.table.signature_string_kind(field_kind),
+                    )
                 })?
             };
             let mut queried = std::ptr::null_mut();
@@ -328,6 +469,7 @@ impl ValueTypeData {
         } else {
             std::ptr::null_mut()
         };
+        let field = unsafe { &mut *(self.as_mut_ptr().add(offset) as *mut *mut c_void) };
         let old_raw = std::mem::replace(field, new_raw);
         if !old_raw.is_null() {
             unsafe { drop(IUnknown::from_raw(old_raw)) };
@@ -349,13 +491,14 @@ impl ValueTypeData {
             crate::result::Error::WindowsError(error) => error,
             other => invalid(other.message()),
         };
-        if !matches!(handle.kind(), TypeKind::Struct(_)) {
+        let TypeKind::Struct(id) = handle.kind() else {
             return Err(invalid(format!(
                 "Expected a struct type, found {:?}",
                 handle.kind()
             )));
-        }
-        let expected_count = handle.field_count();
+        };
+        let struct_layout = handle.table.get_struct_layout(id);
+        let expected_count = struct_layout.field_kinds.len();
         if fields.len() != expected_count {
             return Err(invalid(format!(
                 "Struct {} requires {expected_count} field(s), received {}",
@@ -363,22 +506,23 @@ impl ValueTypeData {
                 fields.len()
             )));
         }
-        let mut data = Self::try_new(handle)?;
+        let storage = StructStorage::alloc_zeroed(struct_layout.layout)?;
+        let mut data = Self::from_parts(handle.clone(), Some(Arc::clone(&struct_layout)), storage);
         for (index, value) in fields.iter().enumerate() {
-            let field_type = handle.field_type(index);
-            if field_type.kind().is_com_pointer() {
+            let field_kind = struct_layout.field_kinds[index];
+            if field_kind.is_com_pointer() {
                 if value.is_null_object() {
                     data.set_field_object(index, None).map_err(map_err)?;
                 } else if matches!(value, crate::WinRTValue::RawPtr(_)) {
                     return Err(invalid(format!(
                         "Struct field {index} ({}): raw pointers are not valid COM references",
-                        field_type.signature_string()
+                        handle.table.signature_string_kind(field_kind)
                     )));
                 } else {
                     let object = value.as_object().ok_or_else(|| {
                         invalid(format!(
                             "Struct field {index} expected {}, received {:?}",
-                            field_type.signature_string(),
+                            handle.table.signature_string_kind(field_kind),
                             value.get_type_kind()
                         ))
                     })?;
@@ -387,9 +531,10 @@ impl ValueTypeData {
                 }
                 continue;
             }
+            let field_type = handle.table.make(field_kind);
             let coerced = crate::native_call::coerce_scalar_input(&field_type, value)?;
             let value = coerced.as_ref().unwrap_or(value);
-            match (field_type.kind(), value) {
+            match (field_kind, value) {
                 (TypeKind::Bool, crate::WinRTValue::Bool(v)) => data.set_field(index, u8::from(*v)),
                 (TypeKind::I8, crate::WinRTValue::I8(v)) => data.set_field(index, *v),
                 (TypeKind::U8, crate::WinRTValue::U8(v)) => data.set_field(index, *v),
@@ -437,24 +582,47 @@ impl ValueTypeData {
     }
 
     pub fn get_field_struct_checked(&self, index: usize) -> crate::result::Result<ValueTypeData> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if !matches!(field_handle.kind(), TypeKind::Struct(_)) {
+        let Some(layout) = self.struct_layout.as_deref() else {
             return Err(crate::result::Error::ExpectStructTypeError(
-                field_handle.kind(),
+                self.type_handle.kind(),
             ));
+        };
+        let field_count = layout.field_kinds.len();
+        if index >= field_count {
+            return Err(crate::result::Error::IndexOutOfBounds {
+                index,
+                len: field_count,
+            });
         }
-        let layout = field_handle.layout();
-        let result = field_handle.default_value();
-        if layout.size() > 0 {
+        let field_kind = layout.field_kinds[index];
+        if !matches!(field_kind, TypeKind::Struct(_)) {
+            return Err(crate::result::Error::ExpectStructTypeError(field_kind));
+        }
+        let offset = layout.field_offsets[index];
+        let child_layout = layout.nested_struct_layouts[index]
+            .as_ref()
+            .expect("nested struct layout must exist for Struct field");
+        let child_handle = self.type_handle.table.make(field_kind);
+        let mut storage = StructStorage::alloc_zeroed(child_layout.layout)
+            .expect("ValueTypeData nested struct allocation failed");
+        let size = child_layout.layout.size();
+        if size > 0 {
             unsafe {
-                std::ptr::copy_nonoverlapping(self.ptr.add(offset), result.ptr, layout.size());
-                // Duplicate non-blittable fields so both copies are valid
-                if has_non_blittable_fields(&field_handle) {
-                    duplicate_non_blittable_fields(&field_handle, result.ptr);
+                std::ptr::copy_nonoverlapping(
+                    self.as_ptr().add(offset),
+                    storage.as_mut_ptr(),
+                    size,
+                );
+                if child_layout.has_non_blittable {
+                    duplicate_non_blittable_fields(child_layout, storage.as_mut_ptr());
                 }
             }
         }
-        Ok(result)
+        Ok(Self::from_parts(
+            child_handle,
+            Some(Arc::clone(child_layout)),
+            storage,
+        ))
     }
 
     pub fn set_field_struct(&mut self, index: usize, value: &ValueTypeData) {
@@ -467,34 +635,43 @@ impl ValueTypeData {
         index: usize,
         value: &ValueTypeData,
     ) -> crate::result::Result<()> {
-        let (field_handle, offset) = self.checked_field_handle(index)?;
-        if !matches!(field_handle.kind(), TypeKind::Struct(_)) {
+        let Some(layout) = self.struct_layout.as_deref() else {
             return Err(crate::result::Error::ExpectStructTypeError(
-                field_handle.kind(),
+                self.type_handle.kind(),
             ));
+        };
+        let field_count = layout.field_kinds.len();
+        if index >= field_count {
+            return Err(crate::result::Error::IndexOutOfBounds {
+                index,
+                len: field_count,
+            });
         }
-        if field_handle.kind() != value.type_handle.kind() {
+        let field_kind = layout.field_kinds[index];
+        if !matches!(field_kind, TypeKind::Struct(_)) {
+            return Err(crate::result::Error::ExpectStructTypeError(field_kind));
+        }
+        if field_kind != value.type_handle.kind() {
             return Err(crate::result::Error::InvalidType(
-                field_handle.kind(),
+                field_kind,
                 value.type_handle.kind(),
             ));
         }
-        let size = field_handle.size_of();
-        debug_assert_eq!(
-            size,
-            value.type_handle.size_of(),
-            "set_field_struct size mismatch"
-        );
+        let offset = layout.field_offsets[index];
+        let child_layout = layout.nested_struct_layouts[index]
+            .as_deref()
+            .expect("nested struct layout must exist for Struct field");
+        let size = child_layout.layout.size();
+        debug_assert_eq!(size, value.byte_len(), "set_field_struct size mismatch");
         if size > 0 {
+            let dst = unsafe { self.storage.as_mut_ptr().add(offset) };
             unsafe {
-                // Release old non-blittable fields before overwriting
-                if has_non_blittable_fields(&field_handle) {
-                    release_non_blittable_fields(&field_handle, self.ptr.add(offset));
+                if child_layout.has_non_blittable {
+                    release_non_blittable_fields(child_layout, dst);
                 }
-                std::ptr::copy_nonoverlapping(value.ptr, self.ptr.add(offset), size);
-                // Duplicate non-blittable fields so both copies are valid
-                if has_non_blittable_fields(&field_handle) {
-                    duplicate_non_blittable_fields(&field_handle, self.ptr.add(offset));
+                std::ptr::copy_nonoverlapping(value.as_ptr(), dst, size);
+                if child_layout.has_non_blittable {
+                    duplicate_non_blittable_fields(child_layout, dst);
                 }
             }
         }
@@ -520,7 +697,7 @@ impl ValueTypeData {
         );
 
         let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
-        let data_ref = unsafe { &*self.ptr };
+        let data_ref = unsafe { &*self.as_ptr() };
         let hr: windows_core::HRESULT = unsafe {
             cif.call(
                 CodePtr(fptr),
@@ -544,39 +721,66 @@ impl ValueTypeData {
 
 impl Drop for ValueTypeData {
     fn drop(&mut self) {
-        let layout = self.type_handle.layout();
-        if layout.size() > 0 {
-            // Release non-blittable fields before freeing the buffer
-            if has_non_blittable_fields(&self.type_handle) {
-                unsafe { release_non_blittable_fields(&self.type_handle, self.ptr) };
-            }
-            unsafe { std::alloc::dealloc(self.ptr, layout) }
+        if let Some(layout) = &self.struct_layout
+            && layout.has_non_blittable
+            && layout.layout.size() > 0
+        {
+            unsafe { release_non_blittable_fields(layout, self.storage.as_ptr()) };
+        }
+        if let StructStorage::Heap { ptr, layout, .. } = self.storage
+            && layout.size() > 0
+        {
+            unsafe { std::alloc::dealloc(ptr, layout) };
         }
     }
 }
 
 impl Clone for ValueTypeData {
     fn clone(&self) -> Self {
-        let layout = self.type_handle.layout();
-        if layout.size() == 0 {
-            return Self {
-                type_handle: self.type_handle.clone(),
-                ptr: std::ptr::null_mut(),
-            };
-        }
-        let ptr = unsafe {
-            let p = std::alloc::alloc(layout);
-            std::ptr::copy_nonoverlapping(self.ptr, p, layout.size());
-            // Duplicate non-blittable fields so both copies are valid
-            if has_non_blittable_fields(&self.type_handle) {
-                duplicate_non_blittable_fields(&self.type_handle, p);
+        let mut storage = match &self.storage {
+            StructStorage::Inline(bytes) => StructStorage::Inline(*bytes),
+            StructStorage::Heap {
+                ptr,
+                layout,
+                preserve_heap_on_clone,
+            } => {
+                if layout.size() == 0 {
+                    StructStorage::Inline(InlineBytes([0; 4]))
+                } else if !*preserve_heap_on_clone && StructStorage::fits_inline(*layout) {
+                    let mut inline = InlineBytes([0; 4]);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            *ptr,
+                            inline.0.as_mut_ptr().cast::<u8>(),
+                            layout.size(),
+                        );
+                    }
+                    StructStorage::Inline(inline)
+                } else {
+                    let dst = unsafe { std::alloc::alloc(*layout) };
+                    assert!(!dst.is_null(), "ValueTypeData clone allocation failed");
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(*ptr, dst, layout.size());
+                    }
+                    StructStorage::Heap {
+                        ptr: dst,
+                        layout: *layout,
+                        preserve_heap_on_clone: false,
+                    }
+                }
             }
-            p
         };
-        Self {
-            type_handle: self.type_handle.clone(),
-            ptr,
+        if let Some(layout) = &self.struct_layout
+            && layout.has_non_blittable
+            && layout.layout.size() > 0
+        {
+            unsafe { duplicate_non_blittable_fields(layout, storage.as_mut_ptr()) };
         }
+        Self::from_parts(
+            self.type_handle.clone(),
+            self.struct_layout.clone(),
+            storage,
+        )
     }
 }
 
@@ -633,5 +837,243 @@ mod tests {
             non_struct.field_type_checked(0),
             Err(crate::result::Error::ExpectStructTypeError(TypeKind::I32))
         ));
+    }
+
+    #[test]
+    fn inline_vs_heap_storage_thresholds_alignment_and_arena_overflow() {
+        let table = MetadataTable::new();
+
+        // <= 32B and align <= 8 must stay inline across default_value and Clone.
+        let point = table.struct_type("Test.Point", &[table.f32_type(), table.f32_type()]);
+        let rect = table.struct_type(
+            "Test.Rect",
+            &[
+                table.f32_type(),
+                table.f32_type(),
+                table.f32_type(),
+                table.f32_type(),
+            ],
+        );
+        let geo = table.struct_type(
+            "Test.BasicGeoposition",
+            &[table.f64_type(), table.f64_type(), table.f64_type()],
+        );
+        let thickness = table.struct_type(
+            "Test.Thickness",
+            &[
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+            ],
+        );
+        assert_eq!(point.size_of(), 8);
+        assert_eq!(rect.size_of(), 16);
+        assert_eq!(geo.size_of(), 24);
+        assert_eq!(thickness.size_of(), 32);
+
+        for ty in [&point, &rect, &geo, &thickness] {
+            let val = ty.default_value();
+            assert!(
+                val.is_inline(),
+                "{} must use inline storage",
+                ty.signature_string()
+            );
+            assert_eq!((val.as_ptr() as usize) % ty.align_of(), 0);
+            let cloned = val.clone();
+            assert!(cloned.is_inline());
+            assert_eq!((cloned.as_ptr() as usize) % ty.align_of(), 0);
+        }
+
+        // > 32B must fall back to aligned heap storage.
+        let large_40 = table.struct_type(
+            "Test.Large40",
+            &[
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+            ],
+        );
+        assert_eq!(large_40.size_of(), 40);
+        let mut large_val = large_40.default_value();
+        assert!(!large_val.is_inline(), "40B struct must use heap storage");
+        assert_eq!((large_val.as_ptr() as usize) % 8, 0);
+        large_val.set_field(0, 1.5f64);
+        large_val.set_field(4, -9.25f64);
+        let large_clone = large_val.clone();
+        assert!(!large_clone.is_inline());
+        assert_eq!(large_clone.get_field::<f64>(0), 1.5f64);
+        assert_eq!(large_clone.get_field::<f64>(4), -9.25f64);
+
+        // align > 8 must also force heap storage even when size <= 32.
+        let align16_layout = Layout::from_size_align(16, 16).unwrap();
+        let align16 = StructStorage::alloc_zeroed(align16_layout).unwrap();
+        assert!(!align16.is_inline(), "align > 8 must use heap storage");
+        assert_eq!((align16.as_ptr() as usize) % 16, 0);
+        if let StructStorage::Heap { ptr, layout, .. } = align16 {
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+
+        // Exercise StructArena overflow beyond 64 fast slots.
+        let mut overflow_types = Vec::new();
+        for i in 0..72u32 {
+            let t = table.struct_type(
+                &format!("Test.OverflowStruct{i}"),
+                &[table.u32_type(), table.u64_type()],
+            );
+            overflow_types.push(t);
+        }
+        let mut last = overflow_types[71].default_value();
+        assert!(last.is_inline());
+        last.set_field(0, 71u32);
+        last.set_field(1, 0x1122_3344_5566_7788u64);
+        assert_eq!(last.get_field::<u32>(0), 71u32);
+        assert_eq!(last.get_field::<u64>(1), 0x1122_3344_5566_7788u64);
+    }
+
+    #[test]
+    fn non_blittable_inline_heap_and_nested_structs_balance_refcounts_and_release_table() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[repr(C)]
+        struct RefCountedCom {
+            vtable: *const [*mut c_void; 3],
+            refs: AtomicU32,
+        }
+
+        unsafe extern "system" fn qi(
+            this: *mut c_void,
+            iid: *const windows_core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows_core::HRESULT {
+            if unsafe { *iid } == IUnknown::IID
+                || unsafe { *iid } == windows_core::IInspectable::IID
+            {
+                let obj = unsafe { &*(this.cast::<RefCountedCom>()) };
+                obj.refs.fetch_add(1, Ordering::SeqCst);
+                unsafe { *out = this };
+                windows_core::HRESULT(0)
+            } else {
+                unsafe { *out = std::ptr::null_mut() };
+                windows_core::HRESULT(0x80004002u32 as i32)
+            }
+        }
+
+        unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*(this.cast::<RefCountedCom>()) };
+            obj.refs.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*(this.cast::<RefCountedCom>()) };
+            obj.refs.fetch_sub(1, Ordering::SeqCst) - 1
+        }
+
+        let vtable: [*mut c_void; 3] = [
+            qi as *mut c_void,
+            add_ref as *mut c_void,
+            release as *mut c_void,
+        ];
+        let com_a = Box::new(RefCountedCom {
+            vtable: &vtable,
+            refs: AtomicU32::new(1),
+        });
+        let com_b = Box::new(RefCountedCom {
+            vtable: &vtable,
+            refs: AtomicU32::new(1),
+        });
+        let unk_a =
+            unsafe { IUnknown::from_raw((&*com_a as *const RefCountedCom).cast_mut().cast()) };
+        let unk_b =
+            unsafe { IUnknown::from_raw((&*com_b as *const RefCountedCom).cast_mut().cast()) };
+
+        let table = MetadataTable::new();
+        let weak_table = Arc::downgrade(&table);
+
+        // Inline non-blittable struct (24B on x64, 12B on x86).
+        let inner = table.struct_type(
+            "Test.InlineNonBlittable",
+            &[table.i32_type(), table.hstring(), table.object()],
+        );
+        // Heap non-blittable nested struct (> 32B on x64 and x86).
+        let outer_heap = table.struct_type(
+            "Test.HeapNestedNonBlittable",
+            &[
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                table.f64_type(),
+                inner.clone(),
+            ],
+        );
+        assert!(inner.contains_com_references());
+        assert!(outer_heap.contains_com_references());
+
+        {
+            let mut v = inner.default_value();
+            assert!(v.is_inline());
+            v.set_field(0, 42i32);
+            v.set_field_hstring(1, HSTRING::from("alpha")).unwrap();
+            v.set_field_object(2, Some(&unk_a)).unwrap();
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 2);
+
+            // Overwriting releases com_a and acquires com_b.
+            v.set_field_object(2, Some(&unk_b)).unwrap();
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 1);
+            assert_eq!(com_b.refs.load(Ordering::SeqCst), 2);
+
+            // Inline clone duplicates both HSTRING and COM ref.
+            let v_clone = v.clone();
+            assert!(v_clone.is_inline());
+            assert_eq!(com_b.refs.load(Ordering::SeqCst), 3);
+
+            // Store inside heap outer struct, overwrite, clone, read back.
+            let mut o = outer_heap.default_value();
+            assert!(!o.is_inline());
+            o.set_field_struct_checked(4, &v).unwrap();
+            assert_eq!(com_b.refs.load(Ordering::SeqCst), 4);
+
+            // Overwrite nested struct with one holding com_a.
+            v.set_field_hstring(1, HSTRING::from("beta")).unwrap();
+            v.set_field_object(2, Some(&unk_a)).unwrap();
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 2);
+            assert_eq!(com_b.refs.load(Ordering::SeqCst), 3);
+
+            o.set_field_struct_checked(4, &v).unwrap();
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 3);
+            assert_eq!(com_b.refs.load(Ordering::SeqCst), 2);
+
+            let o_clone = o.clone();
+            assert!(!o_clone.is_inline());
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 4);
+
+            let extracted = o_clone.get_field_struct_checked(4).unwrap();
+            assert!(extracted.is_inline());
+            assert_eq!(extracted.get_field::<i32>(0), 42);
+            assert_eq!(extracted.get_field_hstring(1).unwrap(), "beta");
+            assert_eq!(com_a.refs.load(Ordering::SeqCst), 5);
+
+            drop(v_clone);
+            drop(v);
+            drop(o);
+            drop(o_clone);
+            drop(extracted);
+        }
+
+        // All struct-owned COM refs must have been released back to the local handles.
+        assert_eq!(com_a.refs.load(Ordering::SeqCst), 1);
+        assert_eq!(com_b.refs.load(Ordering::SeqCst), 1);
+        drop(unk_a);
+        drop(unk_b);
+        assert_eq!(com_a.refs.load(Ordering::SeqCst), 0);
+        assert_eq!(com_b.refs.load(Ordering::SeqCst), 0);
+
+        // Dropping types and table must leave zero Arc cycles.
+        drop(inner);
+        drop(outer_heap);
+        drop(table);
+        assert!(weak_table.upgrade().is_none());
     }
 }
