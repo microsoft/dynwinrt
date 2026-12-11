@@ -91,7 +91,31 @@ fn snapshot_uri_class() {
             ))
         }))
         .collect::<Vec<_>>();
-    let context = javascript::create_javascript_projection_context(identities).unwrap();
+    let mut context = javascript::create_javascript_projection_context(identities).unwrap();
+    let class_records = all_classes
+        .iter()
+        .map(|class| {
+            let mut record = javascript::JavaScriptTypeLayoutRecord::new(
+                javascript::JavaScriptTypeIdentity::new(
+                    &class.namespace,
+                    &class.name,
+                    javascript::JavaScriptTypeKind::Class,
+                ),
+                &class.name,
+                "type",
+            );
+            record.runtime_class = Some(javascript::JavaScriptRuntimeClassRecord {
+                projectable: class
+                    .default_interface
+                    .as_ref()
+                    .is_some_and(|di| !di.iid.is_empty()),
+                is_sealed: class.is_sealed,
+                ancestor_classes: Vec::new(),
+            });
+            record
+        })
+        .collect::<Vec<_>>();
+    context.configure_runtime_classes(&class_records);
     javascript::apply_javascript_projected_names(
         &context,
         &mut all_classes,
@@ -179,15 +203,20 @@ fn snapshot_uri_class() {
     let uri_js = generated
         .get("windows/foundation/Uri.js")
         .expect("generated Uri.js");
-    assert!(uri_js.contains(
-        "const IID_ARG_Windows_Foundation_Uri = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc');"
-    ));
-    assert!(uri_js.contains(
-        "value instanceof DynWinRtValue && value.isNull() ? value : value.cast(IID_ARG_Windows_Foundation_Uri))(_unwrap(pUri))"
-    ));
+    assert!(!uri_js.contains("new Proxy("), "Uri.js must not use Proxy");
     assert!(
-        !uri_js.contains("_unwrap(pUri).cast(DynWinRtType.runtimeClass('Windows.Foundation.Uri'")
+        !uri_js.contains("typeof _m."),
+        "Uri.js must not emit per-call typeof _m. IIFEs"
     );
+    assert!(uri_js.contains("_mIUriRuntimeClass(19).getI32(this._obj)"));
+    assert!(uri_js.contains("_mIUriRuntimeClass(11).getString(this._obj)"));
+    assert!(uri_js.contains("_mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)"));
+    assert!(uri_js.contains("Uri._fromNativeExact(_mIUriRuntimeClassFactory(6).invokeHstring(Uri.f_IUriRuntimeClassFactory(), uri))"));
+    assert!(uri_js.contains(
+        "_mIUriEscapeStatics(7).invokeHstringToString(Uri.s_IUriEscapeStatics(), toEscape)"
+    ));
+    assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? DynWinRtValue.nullValue() : pUri instanceof Uri ? pUri._obj :"));
+    assert!(uri_js.contains("(__get_WwwFormUrlDecoder())._fromNativeExact(v)"));
 
     // Compare against snapshots
     let snapshot_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/uri");

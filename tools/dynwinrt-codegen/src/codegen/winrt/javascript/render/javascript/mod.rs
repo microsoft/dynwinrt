@@ -12,7 +12,7 @@ pub(crate) mod helpers;
 
 use crate::codegen::winrt::javascript::JavaScriptModuleFormat;
 use crate::codegen::winrt::javascript::ir::*;
-use crate::codegen::winrt::javascript::signature::ref_marker;
+use crate::codegen::winrt::javascript::signature::{interface_method_call, ref_marker};
 
 use commonjs::{convert_to_cjs_with_lazy, resolve_ref_markers};
 use helpers::{
@@ -142,6 +142,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "withoutProjectedLifetimeScope",
     "releaseProjected",
     "withTemporaryCast",
+    "bindMethodHandle",
     "withOwnedInputs",
     "boxOwnedObject",
     "awaitAbortableAsync",
@@ -188,64 +189,75 @@ const RUNTIME_CLASS_HELPER_SYMBOLS: &[&str] = &[
 ];
 
 fn build_file_body(file: &ProjectedFile) -> String {
-    let mut body = String::new();
-
-    // IID consts
-    for iid in &file.iid_consts {
-        let prefix = if iid.exported {
-            "export const"
-        } else {
-            "const"
-        };
-        body.push_str(&format!("{} {} = {};\n", prefix, iid.name, iid.rhs_expr));
-    }
-    if !file.iid_consts.is_empty() {
-        body.push('\n');
-    }
+    let mut rest = String::new();
 
     // Interface registrations
     for reg in &file.registrations {
-        body.push_str(reg);
-        body.push('\n');
+        rest.push_str(reg);
+        rest.push('\n');
     }
 
     // Activation factory (if needed)
     if file.needs_activation_factory {
-        body.push_str("const _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', WinGuid.parse('00000035-0000-0000-c000-000000000046'))\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
-        body.push_str("let __activateInstance;\nconst __get_ActivateInstance = () => (__activateInstance ??= _IActivationFactory.method(6));\n");
-        body.push('\n');
+        rest.push_str("const _IActivationFactory = DynWinRtType.registerInterface('IActivationFactory', WinGuid.parse('00000035-0000-0000-c000-000000000046'))\n    .addMethod('ActivateInstance', new DynWinRtMethodSig().addOut(DynWinRtType.object()));\n");
+        rest.push_str("let __activateInstance;\nconst __get_ActivateInstance = () => (__activateInstance ??= _IActivationFactory.method(6));\n");
+        rest.push('\n');
     }
 
     // Struct helpers — deduplicate by name
     let mut seen_structs: std::collections::HashSet<String> = std::collections::HashSet::new();
     for s in &file.structs {
         if seen_structs.insert(s.name.clone()) {
-            render_struct_js(&mut body, s);
-            body.push('\n');
+            render_struct_js(&mut rest, s);
+            rest.push('\n');
         }
     }
 
     // Classes
     for class in &file.classes {
-        render_class_js(&mut body, class);
+        render_class_js(&mut rest, class);
 
         // Required interface inline wrappers
         for ri in &class.required_ifaces {
-            body.push('\n');
-            render_required_iface_js(&mut body, ri);
+            rest.push('\n');
+            render_required_iface_js(&mut rest, ri);
         }
     }
 
     // Standalone interfaces
     for iface in &file.ifaces {
-        render_iface_js(&mut body, iface, file);
+        render_iface_js(&mut rest, iface, file);
     }
 
     // Enums
     for en in &file.enums {
-        render_enum_js(&mut body, en);
+        render_enum_js(&mut rest, en);
     }
 
+    // IID consts — omit unreferenced private `IID_ARG_*` constants so modules
+    // don't pay WinGuid.parse() at load time for inputs handled natively.
+    let used_idents = collect_js_code_identifiers(&rest);
+    let mut body = String::with_capacity(rest.len() + file.iid_consts.len() * 80);
+    let mut emitted_iid = false;
+    for iid in &file.iid_consts {
+        if !iid.exported
+            && iid.name.starts_with("IID_ARG_")
+            && !used_idents.contains(iid.name.as_str())
+        {
+            continue;
+        }
+        let prefix = if iid.exported {
+            "export const"
+        } else {
+            "const"
+        };
+        body.push_str(&format!("{} {} = {};\n", prefix, iid.name, iid.rhs_expr));
+        emitted_iid = true;
+    }
+    if emitted_iid {
+        body.push('\n');
+    }
+    body.push_str(&rest);
     body
 }
 
@@ -753,7 +765,7 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
         ));
         out.push_str("    }\n\n");
         out.push_str(&format!(
-            "    static _fromOwned(obj) {{\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster_owned}(obj, IID_{0}, '{0}') }});\n    }}\n",
+            "    static _fromOwned(obj) {{ const _v = {caster_owned}(obj, IID_{0}, '{0}'), _o = Object.create({0}.prototype); _o._obj = _v; return _o; }}\n",
             iface.name
         ));
     } else {
@@ -771,7 +783,7 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
         let caster = ref_marker("castProjectedValueBorrowed");
         out.push('\n');
         out.push_str(&format!(
-            "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(_src, IID_{0}, '{0}') }});\n    }}\n\n    static _fromNativeBorrowed(obj) {{\n        return {0}.from(obj);\n    }}\n",
+            "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        const _v = {caster}(_src, IID_{0}, '{0}'), _o = Object.create({0}.prototype); _o._obj = _v; return _o;\n    }}\n\n    static _fromNativeBorrowed(obj) {{ return {0}.from(obj); }}\n",
             iface.name
         ));
     }
@@ -785,9 +797,10 @@ fn render_iface_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFi
         let define_dispose = ref_marker("defineSymbolDispose");
         if let Some(ref direct) = iface.direct_closable_dispose {
             let with_cast = ref_marker("withTemporaryCast");
+            let m_close = interface_method_call(&direct.reg_var, direct.vtable_index);
             out.push_str(&format!(
-                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {}.method({}).invoke(__target, [])); }}); }}\n",
-                direct.iid_const, direct.reg_var, direct.vtable_index
+                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}); }}\n",
+                direct.iid_const
             ));
         } else {
             out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
@@ -809,7 +822,7 @@ fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
     ));
     out.push_str("    }\n\n");
     out.push_str(&format!(
-        "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        return Object.assign(Object.create({0}.prototype), {{ _obj: {caster}(_src, IID_{0}, '{0}') }});\n    }}\n\n    static _fromNativeBorrowed(obj) {{\n        return {0}.from(obj);\n    }}\n",
+        "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        const _v = {caster}(_src, IID_{0}, '{0}'), _o = Object.create({0}.prototype); _o._obj = _v; return _o;\n    }}\n\n    static _fromNativeBorrowed(obj) {{ return {0}.from(obj); }}\n",
         ri.name
     ));
     let no_extras = std::collections::HashMap::new();
@@ -834,6 +847,11 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 out.push_str(&format!("        {}\n", line));
             }
             out.push_str("    }\n");
+        }
+        ProjectedMember::FromNative { name, obj_expr } => {
+            out.push_str(&format!(
+                "    static {name}(obj) {{ const _v = {obj_expr}, _o = Object.create({class_name}.prototype); _o._obj = _v; return _o; }}\n"
+            ));
         }
         ProjectedMember::Property(prop) => {
             if let Some(ref doc) = prop.doc {
@@ -896,16 +914,13 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
             let make_once = ref_marker("createOnceEvent");
             let remove_token = ref_marker("removeEventToken");
             let remove_expr = |idx: usize, tok: &str| {
+                let m_remove = interface_method_call(&event.remove_iface_var, idx);
                 if let Some(ref iid) = event.cast_iid {
                     format!(
-                        "{with_cast}(this._obj, {iid}, __target => {}.method({idx}).invoke(__target, [{tok}]))",
-                        event.remove_iface_var
+                        "{with_cast}(this._obj, {iid}, __target => {m_remove}.invoke(__target, [{tok}]))"
                     )
                 } else {
-                    format!(
-                        "{}.method({idx}).invoke({}, [{tok}])",
-                        event.remove_iface_var, event.remove_obj_expr
-                    )
+                    format!("{m_remove}.invoke({}, [{tok}])", event.remove_obj_expr)
                 }
             };
             // Subscribe (onX)
@@ -941,16 +956,13 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                             "        const __handlerValue = {create}(callback);\n"
                         ));
                     }
+                    let m_add = interface_method_call(&event.add_iface_var, event.add_vtable_index);
                     let add_call = if let Some(ref iid) = event.cast_iid {
                         format!(
-                            "{with_cast}(this._obj, {iid}, __target => {}.method({}).invoke(__target, [__handlerValue]))",
-                            event.add_iface_var, event.add_vtable_index
+                            "{with_cast}(this._obj, {iid}, __target => {m_add}.invoke(__target, [__handlerValue]))"
                         )
                     } else {
-                        format!(
-                            "{}.method({}).invoke({}, [__handlerValue])",
-                            event.add_iface_var, event.add_vtable_index, event.add_obj_expr
-                        )
+                        format!("{m_add}.invoke({}, [__handlerValue])", event.add_obj_expr)
                     };
                     out.push_str(&format!(
                         "        try {{ __token = {add_call}; }} finally {{ __handlerValue.release(); }}\n"

@@ -189,7 +189,7 @@ fn interop_js_synthesizes_target_iid_for_datatransfermanager() {
 
     // GetForWindow lives at vtable slot 3 (IUnknown+3).
     assert!(
-        js.contains("method(3)"),
+        js.contains("_mIDataTransferManagerInterop(3)"),
         ".js must invoke slot 3 for GetForWindow:\n{}",
         js
     );
@@ -241,7 +241,7 @@ fn smtc_interop_js_uses_inspectable_base_slot_6() {
         js
     );
     assert!(
-        js.contains("method(6)"),
+        js.contains("_mISystemMediaTransportControlsInterop(6)"),
         ".js must invoke slot 6 for GetForWindow:\n{}",
         js
     );
@@ -340,6 +340,14 @@ fn snapshot_datatransfermanager_interop() {
     generated.push(("IDataTransferManagerInterop.d.ts".into(), out.dts.clone()));
     for (name, content) in &out.extra_files {
         generated.push((name.clone(), content.clone()));
+    }
+
+    if std::env::var_os("DYNWINRT_UPDATE_SNAPSHOTS").is_some() {
+        for (name, actual) in &generated {
+            let path = snapshot_dir.join(name);
+            fs::write(&path, actual)
+                .unwrap_or_else(|error| panic!("Failed to update {name}: {error}"));
+        }
     }
 
     let mut mismatches = Vec::new();

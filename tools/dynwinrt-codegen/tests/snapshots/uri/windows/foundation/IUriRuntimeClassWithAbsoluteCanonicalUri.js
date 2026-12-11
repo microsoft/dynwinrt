@@ -4,21 +4,16 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
+const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
 const __get_impl = () => __load_lifetime().impl;
 
 const IID_IUriRuntimeClassWithAbsoluteCanonicalUri = WinGuid.parse('758d9661-221c-480f-a339-50656673f46f');
 
-let _IUriRuntimeClassWithAbsoluteCanonicalUriCache;
-const _IUriRuntimeClassWithAbsoluteCanonicalUri = new Proxy({}, {
-    get(_target, prop) {
-        _IUriRuntimeClassWithAbsoluteCanonicalUriCache ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassWithAbsoluteCanonicalUri, _s_IUriRuntimeClassWithAbsoluteCanonicalUri;
+const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeClassWithAbsoluteCanonicalUri ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
         .addMethod("get_AbsoluteCanonicalUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()));
-        const value = _IUriRuntimeClassWithAbsoluteCanonicalUriCache[prop];
-        return typeof value === 'function' ? value.bind(_IUriRuntimeClassWithAbsoluteCanonicalUriCache) : value;
-    }
-});
+        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;
@@ -38,12 +33,10 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri {
 
     static from(obj) {
         const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
-        return Object.assign(Object.create(IUriRuntimeClassWithAbsoluteCanonicalUri.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, 'IUriRuntimeClassWithAbsoluteCanonicalUri') });
+        const _v = (__get_castProjectedValueBorrowed())(_src, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, 'IUriRuntimeClassWithAbsoluteCanonicalUri'), _o = Object.create(IUriRuntimeClassWithAbsoluteCanonicalUri.prototype); _o._obj = _v; return _o;
     }
 
-    static _fromNativeBorrowed(obj) {
-        return IUriRuntimeClassWithAbsoluteCanonicalUri.from(obj);
-    }
+    static _fromNativeBorrowed(obj) { return IUriRuntimeClassWithAbsoluteCanonicalUri.from(obj); }
 
     static implementation(handlers) {
         const __impl = (__get_impl());
@@ -76,11 +69,11 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri {
     }
 
     get absoluteCanonicalUri() {
-        return (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getString(this._obj);
     }
 
     get displayIri() {
-        return (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClassWithAbsoluteCanonicalUri(7).getString(this._obj);
     }
 }
 exports.IID_IUriRuntimeClassWithAbsoluteCanonicalUri = IID_IUriRuntimeClassWithAbsoluteCanonicalUri;

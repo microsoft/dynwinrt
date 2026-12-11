@@ -4,21 +4,16 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
+const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
 const __get_impl = () => __load_lifetime().impl;
 
 const IID_IWwwFormUrlDecoderEntry = WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d');
 
-let _IWwwFormUrlDecoderEntryCache;
-const _IWwwFormUrlDecoderEntry = new Proxy({}, {
-    get(_target, prop) {
-        _IWwwFormUrlDecoderEntryCache ??= DynWinRtType.registerInterface(
+let _c_IWwwFormUrlDecoderEntry, _s_IWwwFormUrlDecoderEntry;
+const _mIWwwFormUrlDecoderEntry = (s) => (_s_IWwwFormUrlDecoderEntry ??= [])[s] ??= (__get_bindMethodHandle())((_c_IWwwFormUrlDecoderEntry ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderEntry", IID_IWwwFormUrlDecoderEntry)
         .addMethod("get_Name", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_Value", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()));
-        const value = _IWwwFormUrlDecoderEntryCache[prop];
-        return typeof value === 'function' ? value.bind(_IWwwFormUrlDecoderEntryCache) : value;
-    }
-});
+        .addMethod("get_Value", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;
@@ -38,12 +33,10 @@ class IWwwFormUrlDecoderEntry {
 
     static from(obj) {
         const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
-        return Object.assign(Object.create(IWwwFormUrlDecoderEntry.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IWwwFormUrlDecoderEntry, 'IWwwFormUrlDecoderEntry') });
+        const _v = (__get_castProjectedValueBorrowed())(_src, IID_IWwwFormUrlDecoderEntry, 'IWwwFormUrlDecoderEntry'), _o = Object.create(IWwwFormUrlDecoderEntry.prototype); _o._obj = _v; return _o;
     }
 
-    static _fromNativeBorrowed(obj) {
-        return IWwwFormUrlDecoderEntry.from(obj);
-    }
+    static _fromNativeBorrowed(obj) { return IWwwFormUrlDecoderEntry.from(obj); }
 
     static implementation(handlers) {
         const __impl = (__get_impl());
@@ -76,11 +69,11 @@ class IWwwFormUrlDecoderEntry {
     }
 
     get name() {
-        return (() => { const _m = _IWwwFormUrlDecoderEntry.method(6); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IWwwFormUrlDecoderEntry.method(6).invoke(this._obj, []).toString(); })();
+        return _mIWwwFormUrlDecoderEntry(6).getString(this._obj);
     }
 
     get value() {
-        return (() => { const _m = _IWwwFormUrlDecoderEntry.method(7); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IWwwFormUrlDecoderEntry.method(7).invoke(this._obj, []).toString(); })();
+        return _mIWwwFormUrlDecoderEntry(7).getString(this._obj);
     }
 }
 exports.IID_IWwwFormUrlDecoderEntry = IID_IWwwFormUrlDecoderEntry;

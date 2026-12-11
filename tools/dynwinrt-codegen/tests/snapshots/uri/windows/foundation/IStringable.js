@@ -4,20 +4,15 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
+const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
 const __get_impl = () => __load_lifetime().impl;
 
 const IID_IStringable = WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3');
 
-let _IStringableCache;
-const _IStringable = new Proxy({}, {
-    get(_target, prop) {
-        _IStringableCache ??= DynWinRtType.registerInterface(
+let _c_IStringable, _s_IStringable;
+const _mIStringable = (s) => (_s_IStringable ??= [])[s] ??= (__get_bindMethodHandle())((_c_IStringable ??= DynWinRtType.registerInterface(
         "IStringable", IID_IStringable)
-        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()));
-        const value = _IStringableCache[prop];
-        return typeof value === 'function' ? value.bind(_IStringableCache) : value;
-    }
-});
+        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;
@@ -36,12 +31,10 @@ class IStringable {
 
     static from(obj) {
         const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;
-        return Object.assign(Object.create(IStringable.prototype), { _obj: (__get_castProjectedValueBorrowed())(_src, IID_IStringable, 'IStringable') });
+        const _v = (__get_castProjectedValueBorrowed())(_src, IID_IStringable, 'IStringable'), _o = Object.create(IStringable.prototype); _o._obj = _v; return _o;
     }
 
-    static _fromNativeBorrowed(obj) {
-        return IStringable.from(obj);
-    }
+    static _fromNativeBorrowed(obj) { return IStringable.from(obj); }
 
     static implementation(handlers) {
         const __impl = (__get_impl());
@@ -68,7 +61,7 @@ class IStringable {
     }
 
     toString() {
-        return _IStringable.method(6).invoke(this._obj, []).toString();
+        return _mIStringable(6).getString(this._obj);
     }
 }
 exports.IID_IStringable = IID_IStringable;

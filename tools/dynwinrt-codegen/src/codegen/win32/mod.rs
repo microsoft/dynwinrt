@@ -801,7 +801,13 @@ mod tests {
 
         let (generated, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
-        assert!(generated.js.contains("return DynWin32.toBoolean(_return)"));
+        assert!(
+            generated
+                .js
+                .contains("return _bindReturnsBool32Plan().invokeBool32([])"),
+            "{}",
+            generated.js
+        );
         assert!(
             generated
                 .js
@@ -1183,6 +1189,180 @@ mod tests {
         let first = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         let second = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn direct_scalar_rendering_uses_fast_invokes_only_for_guaranteed_zero_out_plans() {
+        let mut u32_fn = synthetic_function("GetCurrentProcessId");
+        u32_fn.return_type = scalar(RawScalar::U32);
+
+        let mut i32_status = synthetic_function("QueryStatus");
+        i32_status.return_type = scalar(RawScalar::I32);
+        i32_status.return_status = RawStatusSemantics::SignedNonNegativeIsSuccess;
+
+        let mut bool32_fn = synthetic_function("IsActive");
+        bool32_fn.return_type = scalar(RawScalar::Bool32);
+
+        let mut void_fn = synthetic_function("FlushState");
+        void_fn.return_type = RawType {
+            base: RawBaseType::Void,
+            pointer_depth: 0,
+            constness: RawConstness::Unspecified,
+        };
+
+        let mut last_error_fn = synthetic_function("CheckWithLastError");
+        last_error_fn.return_type = scalar(RawScalar::Bool32);
+        last_error_fn.supports_last_error = true;
+
+        let mut with_out_fn = synthetic_function("ReadOut");
+        with_out_fn.return_type = scalar(RawScalar::U32);
+        with_out_fn.parameters.push(RawParameter {
+            name: "value".into(),
+            typ: RawType {
+                base: RawBaseType::Scalar(RawScalar::U32),
+                pointer_depth: 1,
+                constness: RawConstness::Mutable,
+            },
+            direction: RawDirection::Out,
+            nullable: false,
+            reserved: false,
+            null_null_terminated: false,
+            buffer: None,
+            free_with: None,
+        });
+
+        let raw = RawApis {
+            namespace: "Tests".into(),
+            class_name: "Apis".into(),
+            functions: vec![
+                u32_fn,
+                i32_status,
+                bool32_fn,
+                void_fn,
+                last_error_fn,
+                with_out_fn,
+            ],
+        };
+        let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
+        assert!(omitted.is_empty());
+        assert!(
+            output
+                .js
+                .contains("return _bindGetCurrentProcessIdPlan().invokeU32([])"),
+            "{}",
+            output.js
+        );
+        assert!(
+            output
+                .js
+                .contains("status: _bindQueryStatusPlan().invokeI32([])"),
+            "{}",
+            output.js
+        );
+        assert!(
+            output
+                .js
+                .contains("return _bindIsActivePlan().invokeBool32([])"),
+            "{}",
+            output.js
+        );
+        assert!(
+            output
+                .js
+                .contains("_bindFlushStatePlan().invokeVoid([])\n  return undefined"),
+            "{}",
+            output.js
+        );
+        // captureLastError and out-param plans must stay on .invoke(...)
+        assert!(
+            output
+                .js
+                .contains("_bindCheckWithLastErrorPlan().invoke([])"),
+            "{}",
+            output.js
+        );
+        assert!(
+            output.js.contains("_bindReadOutPlan().invoke([])"),
+            "{}",
+            output.js
+        );
+        assert!(
+            output.js.contains("function __dynwinrtBindDirectPlan(fn)"),
+            "{}",
+            output.js
+        );
+
+        // (a) P2+ runtime mock: direct scalar methods are invoked directly without calling invoke().
+        test_support::run_js(
+            &output,
+            r#"
+const assert = require('node:assert/strict')
+const called = []
+const runtime = {
+  DynWin32: { toNumber: Number, toBoolean: Boolean },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke() { called.push('invoke:' + spec.entryPoint); throw new Error('direct plan must not call invoke() on P2+ runtime') },
+        invokeU32() { called.push('invokeU32:' + spec.entryPoint); return 4242 },
+        invokeI32() { called.push('invokeI32:' + spec.entryPoint); return 7 },
+        invokeBool32() { called.push('invokeBool32:' + spec.entryPoint); return true },
+        invokeVoid() { called.push('invokeVoid:' + spec.entryPoint) },
+      }
+    },
+  },
+}
+"#,
+            r#"
+assert.equal(projected.getCurrentProcessId(), 4242)
+assert.deepEqual({ ...projected.queryStatus() }, { status: 7 })
+assert.equal(projected.isActive(), true)
+assert.equal(projected.flushState(), undefined)
+assert.deepEqual(called, [
+  'invokeU32:GetCurrentProcessId',
+  'invokeI32:QueryStatus',
+  'invokeBool32:IsActive',
+  'invokeVoid:FlushState',
+])
+"#,
+        );
+
+        // (b) Pre-P2 invoke()-only runtime mock: falls back cleanly without throwing TypeError.
+        test_support::run_js(
+            &output,
+            r#"
+const assert = require('node:assert/strict')
+const called = []
+const runtime = {
+  DynWin32: { toNumber: Number, toBoolean: Boolean },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke() {
+          called.push('invoke:' + spec.entryPoint)
+          if (spec.entryPoint === 'GetCurrentProcessId') return { returnValue: 9001, outputs: [] }
+          if (spec.entryPoint === 'QueryStatus') return { returnValue: 3, outputs: [] }
+          if (spec.entryPoint === 'IsActive') return { returnValue: 1, outputs: [] }
+          return { returnValue: null, outputs: [] }
+        },
+      }
+    },
+  },
+}
+"#,
+            r#"
+assert.equal(projected.getCurrentProcessId(), 9001)
+assert.deepEqual({ ...projected.queryStatus() }, { status: 3 })
+assert.equal(projected.isActive(), true)
+assert.equal(projected.flushState(), undefined)
+assert.deepEqual(called, [
+  'invoke:GetCurrentProcessId',
+  'invoke:QueryStatus',
+  'invoke:IsActive',
+  'invoke:FlushState',
+])
+"#,
+        );
     }
 
     #[test]

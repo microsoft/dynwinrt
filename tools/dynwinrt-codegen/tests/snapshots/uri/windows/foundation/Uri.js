@@ -15,8 +15,9 @@ let __m_lifetime;
 const __load_lifetime = () => (__m_lifetime ??= require('../../lifetime.js'));
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValueOwned;
+const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
 const __get_releaseProjected = () => __load_lifetime().releaseProjected;
-const __get_withTemporaryCast = () => __load_lifetime().withTemporaryCast;
+const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -26,10 +27,8 @@ const IID_IUriEscapeStatics = WinGuid.parse('c1d432ba-c824-4452-a7fd-512bc3bbe9a
 const IID_Uri = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc');
 const IID_ARG_Windows_Foundation_Uri = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc');
 
-let _IUriRuntimeClassCache;
-const _IUriRuntimeClass = new Proxy({}, {
-    get(_target, prop) {
-        _IUriRuntimeClassCache ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClass, _s_IUriRuntimeClass;
+const _mIUriRuntimeClass = (s) => (_s_IUriRuntimeClass ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClass ??= DynWinRtType.registerInterface(
         "IUriRuntimeClass", IID_IUriRuntimeClass)
         .addMethod("get_AbsoluteUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
         .addMethod("get_DisplayUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
@@ -47,58 +46,30 @@ const _IUriRuntimeClass = new Proxy({}, {
         .addMethod("get_Port", new DynWinRtMethodSig().addOut(DynWinRtType.i32()))
         .addMethod("get_Suspicious", new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))
         .addMethod("Equals", new DynWinRtMethodSig().addIn(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))).addOut(DynWinRtType.boolType()))
-        .addMethod("CombineUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))));
-        const value = _IUriRuntimeClassCache[prop];
-        return typeof value === 'function' ? value.bind(_IUriRuntimeClassCache) : value;
-    }
-});
+        .addMethod("CombineUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))).method(s), DynWinRtValue);
 
-let _IUriRuntimeClassFactoryCache;
-const _IUriRuntimeClassFactory = new Proxy({}, {
-    get(_target, prop) {
-        _IUriRuntimeClassFactoryCache ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassFactory, _s_IUriRuntimeClassFactory;
+const _mIUriRuntimeClassFactory = (s) => (_s_IUriRuntimeClassFactory ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassFactory ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassFactory", IID_IUriRuntimeClassFactory)
         .addMethod("CreateUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
-        .addMethod("CreateWithRelativeUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))));
-        const value = _IUriRuntimeClassFactoryCache[prop];
-        return typeof value === 'function' ? value.bind(_IUriRuntimeClassFactoryCache) : value;
-    }
-});
+        .addMethod("CreateWithRelativeUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))).method(s), DynWinRtValue);
 
-let _IUriEscapeStaticsCache;
-const _IUriEscapeStatics = new Proxy({}, {
-    get(_target, prop) {
-        _IUriEscapeStaticsCache ??= DynWinRtType.registerInterface(
+let _c_IUriEscapeStatics, _s_IUriEscapeStatics;
+const _mIUriEscapeStatics = (s) => (_s_IUriEscapeStatics ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriEscapeStatics ??= DynWinRtType.registerInterface(
         "IUriEscapeStatics", IID_IUriEscapeStatics)
         .addMethod("UnescapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()))
-        .addMethod("EscapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()));
-        const value = _IUriEscapeStaticsCache[prop];
-        return typeof value === 'function' ? value.bind(_IUriEscapeStaticsCache) : value;
-    }
-});
+        .addMethod("EscapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
-let _IUriRuntimeClassWithAbsoluteCanonicalUriCache;
-const _IUriRuntimeClassWithAbsoluteCanonicalUri = new Proxy({}, {
-    get(_target, prop) {
-        _IUriRuntimeClassWithAbsoluteCanonicalUriCache ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassWithAbsoluteCanonicalUri, _s_IUriRuntimeClassWithAbsoluteCanonicalUri;
+const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeClassWithAbsoluteCanonicalUri ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
         .addMethod("get_AbsoluteCanonicalUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()));
-        const value = _IUriRuntimeClassWithAbsoluteCanonicalUriCache[prop];
-        return typeof value === 'function' ? value.bind(_IUriRuntimeClassWithAbsoluteCanonicalUriCache) : value;
-    }
-});
+        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
-let _IStringableCache;
-const _IStringable = new Proxy({}, {
-    get(_target, prop) {
-        _IStringableCache ??= DynWinRtType.registerInterface(
+let _c_IStringable, _s_IStringable;
+const _mIStringable = (s) => (_s_IStringable ??= [])[s] ??= (__get_bindMethodHandle())((_c_IStringable ??= DynWinRtType.registerInterface(
         "IStringable", IID_IStringable)
-        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()));
-        const value = _IStringableCache[prop];
-        return typeof value === 'function' ? value.bind(_IStringableCache) : value;
-    }
-});
+        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 class Uri {
     _obj;
@@ -118,23 +89,20 @@ class Uri {
         }
         throw new TypeError('No matching constructor for Uri.');
     }
-    static _fromNative(obj) {
-        return Object.assign(Object.create(Uri.prototype), { _obj: (__get_castProjectedValueOwned())(obj, IID_IUriRuntimeClass, 'Uri') });
-    }
-    static _fromNativeBorrowed(obj) {
-        return Object.assign(Object.create(Uri.prototype), { _obj: (__get_castProjectedValueBorrowed())(obj, IID_IUriRuntimeClass, 'Uri') });
-    }
+    static _fromNative(obj) { const _v = (__get_castProjectedValueOwned())(obj, IID_IUriRuntimeClass, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
+    static _fromNativeExact(obj) { const _v = (__get_trackProjectedValue())(obj, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
+    static _fromNativeBorrowed(obj) { const _v = (__get_castProjectedValueBorrowed())(obj, IID_IUriRuntimeClass, 'Uri'), _o = Object.create(Uri.prototype); _o._obj = _v; return _o; }
     static createUri(uri) {
-        return Uri._fromNative(_IUriRuntimeClassFactory.method(6).invoke(Uri.f_IUriRuntimeClassFactory(), [DynWinRtValue.hstring(uri)]));
+        return Uri._fromNativeExact(_mIUriRuntimeClassFactory(6).invokeHstring(Uri.f_IUriRuntimeClassFactory(), uri));
     }
     static createWithRelativeUri(baseUri, relativeUri) {
-        return Uri._fromNative(_IUriRuntimeClassFactory.method(7).invoke(Uri.f_IUriRuntimeClassFactory(), [DynWinRtValue.hstring(baseUri), DynWinRtValue.hstring(relativeUri)]));
+        return Uri._fromNativeExact(_mIUriRuntimeClassFactory(7).invoke2Hstring(Uri.f_IUriRuntimeClassFactory(), baseUri, relativeUri));
     }
     static unescapeComponent(toUnescape) {
-        return _IUriEscapeStatics.method(6).invoke(Uri.s_IUriEscapeStatics(), [DynWinRtValue.hstring(toUnescape)]).toString();
+        return _mIUriEscapeStatics(6).invokeHstringToString(Uri.s_IUriEscapeStatics(), toUnescape);
     }
     static escapeComponent(toEscape) {
-        return _IUriEscapeStatics.method(7).invoke(Uri.s_IUriEscapeStatics(), [DynWinRtValue.hstring(toEscape)]).toString();
+        return _mIUriEscapeStatics(7).invokeHstringToString(Uri.s_IUriEscapeStatics(), toEscape);
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -143,65 +111,65 @@ class Uri {
         return Uri._fromNativeBorrowed(obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj);
     }
     get absoluteUri() {
-        return (() => { const _m = _IUriRuntimeClass.method(6); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(6).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(6).getString(this._obj);
     }
     get displayUri() {
-        return (() => { const _m = _IUriRuntimeClass.method(7); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(7).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(7).getString(this._obj);
     }
     get domain() {
-        return (() => { const _m = _IUriRuntimeClass.method(8); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(8).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(8).getString(this._obj);
     }
     get extension() {
-        return (() => { const _m = _IUriRuntimeClass.method(9); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(9).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(9).getString(this._obj);
     }
     get fragment() {
-        return (() => { const _m = _IUriRuntimeClass.method(10); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(10).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(10).getString(this._obj);
     }
     get host() {
-        return (() => { const _m = _IUriRuntimeClass.method(11); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(11).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(11).getString(this._obj);
     }
     get password() {
-        return (() => { const _m = _IUriRuntimeClass.method(12); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(12).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(12).getString(this._obj);
     }
     get path() {
-        return (() => { const _m = _IUriRuntimeClass.method(13); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(13).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(13).getString(this._obj);
     }
     get query() {
-        return (() => { const _m = _IUriRuntimeClass.method(14); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(14).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(14).getString(this._obj);
     }
     get queryParsed() {
-        return ((v) => v.isNull() ? null : (__get_WwwFormUrlDecoder())._fromNative(v))((() => { const _m = _IUriRuntimeClass.method(15); return typeof _m.getObj === 'function' ? _m.getObj(this._obj) : _m.invoke(this._obj, []); })());
+        return ((v) => v.isNull() ? null : (__get_WwwFormUrlDecoder())._fromNativeExact(v))(_mIUriRuntimeClass(15).getObj(this._obj));
     }
     get rawUri() {
-        return (() => { const _m = _IUriRuntimeClass.method(16); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(16).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(16).getString(this._obj);
     }
     get schemeName() {
-        return (() => { const _m = _IUriRuntimeClass.method(17); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(17).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(17).getString(this._obj);
     }
     get userName() {
-        return (() => { const _m = _IUriRuntimeClass.method(18); return typeof _m.getString === 'function' ? _m.getString(this._obj) : _IUriRuntimeClass.method(18).invoke(this._obj, []).toString(); })();
+        return _mIUriRuntimeClass(18).getString(this._obj);
     }
     get port() {
-        return (() => { const _m = _IUriRuntimeClass.method(19); return typeof _m.getI32 === 'function' ? _m.getI32(this._obj) : _IUriRuntimeClass.method(19).invoke(this._obj, []).toNumber(); })();
+        return _mIUriRuntimeClass(19).getI32(this._obj);
     }
     get suspicious() {
-        return (() => { const _m = _IUriRuntimeClass.method(20); return typeof _m.getBool === 'function' ? _m.getBool(this._obj) : _IUriRuntimeClass.method(20).invoke(this._obj, []).toBool(); })();
+        return _mIUriRuntimeClass(20).getBool(this._obj);
     }
     equals(pUri) {
-        return _IUriRuntimeClass.method(21).invoke(this._obj, [(pUri == null ? DynWinRtValue.nullValue() : ((value) => value instanceof DynWinRtValue && value.isNull() ? value : value.cast(IID_ARG_Windows_Foundation_Uri))(_unwrap(pUri)))]).toBool();
+        return _mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? DynWinRtValue.nullValue() : pUri instanceof Uri ? pUri._obj : ((value) => value instanceof DynWinRtValue && value.isNull() ? value : value.cast(IID_ARG_Windows_Foundation_Uri))(_unwrap(pUri))));
     }
     combineUri(relativeUri) {
-        return ((v) => v.isNull() ? null : Uri._fromNative(v))(_IUriRuntimeClass.method(22).invoke(this._obj, [DynWinRtValue.hstring(relativeUri)]));
+        return ((v) => v.isNull() ? null : Uri._fromNativeExact(v))(_mIUriRuntimeClass(22).invokeHstring(this._obj, relativeUri));
     }
     toString() { const _v = (__get_IStringable()).from(this._obj); try { return _v.toString(); } finally { (__get_releaseProjected())(_v); } }
     [Symbol.toPrimitive](_hint) { return this.toString(); }
     get [Symbol.toStringTag]() { return 'Uri'; }
     as(InterfaceClass) { return InterfaceClass.from(this._obj); }
     get absoluteCanonicalUri() {
-        return (__get_withTemporaryCast())(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, __target => (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(__target, []).toString(); })());
+        return _mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
     }
     get displayIri() {
-        return (__get_withTemporaryCast())(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, __target => (() => { const _m = _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7); return typeof _m.getString === 'function' ? _m.getString(__target) : _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(__target, []).toString(); })());
+        return _mIUriRuntimeClassWithAbsoluteCanonicalUri(7).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri);
     }
 }
 exports.IID_Uri = IID_Uri;
