@@ -1822,10 +1822,10 @@ where
     let mut format_etc_in_slots: Vec<Box<windows::Win32::System::Com::FORMATETC>> = Vec::new();
     let mut stg_medium_in_slots: Vec<crate::com::StgMediumStorage> = Vec::new();
     let mut audio_format_in_ptrs: Vec<*const c_void> = Vec::new();
-    let mut variant_in_ptrs: Vec<*const c_void> = Vec::new();
+    let mut variant_inputs: Vec<&crate::com::VariantValue> = Vec::new();
     let mut safe_array_inputs: Vec<&crate::com::SafeArrayValue> = Vec::new();
     let mut prop_variant_in_ptrs: Vec<*const c_void> = Vec::new();
-    let mut dispatch_params_in_ptrs: Vec<*const c_void> = Vec::new();
+    let mut dispatch_params_inputs: Vec<&crate::com::DispatchParamsValue> = Vec::new();
 
     for p in parameters {
         if !p.is_input() || p.is_out() {
@@ -1916,11 +1916,9 @@ where
             };
             audio_format_in_ptrs.push(pointer);
         } else if p.typ.is_variant() {
-            variant_in_ptrs.push(
+            variant_inputs.push(
                 args.get_variant(p.input_index.expect("VARIANT input index"))
-                    .expect("validated VARIANT input")
-                    .raw()
-                    .cast::<c_void>(),
+                    .expect("validated VARIANT input"),
             );
         } else if p.typ.is_safe_array() {
             safe_array_inputs.push(
@@ -1935,11 +1933,9 @@ where
                     .cast::<c_void>(),
             );
         } else if p.typ.is_dispatch_params() {
-            dispatch_params_in_ptrs.push(
+            dispatch_params_inputs.push(
                 args.get_dispatch_params(p.input_index.expect("DISPPARAMS input index"))
-                    .expect("validated DISPPARAMS input")
-                    .raw_mut()
-                    .cast::<c_void>(),
+                    .expect("validated DISPPARAMS input"),
             );
         }
     }
@@ -1970,6 +1966,35 @@ where
     } else {
         bstr_in_slots.iter().map(BstrCallValue::as_raw).collect()
     };
+    let mut _variant_in_guards = Vec::new();
+    let variant_in_ptrs: Vec<*const c_void> = if variant_inputs.is_empty() {
+        Vec::new()
+    } else {
+        let unique_variants = variant_inputs
+            .iter()
+            .map(|value| (value.identity(), *value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        _variant_in_guards = unique_variants
+            .values()
+            .map(|value| {
+                value.lock_native().map_err(|error| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        &error.message(),
+                    )
+                })
+            })
+            .collect::<windows_core::Result<Vec<_>>>()?;
+        let variant_raw_by_identity = unique_variants
+            .keys()
+            .copied()
+            .zip(_variant_in_guards.iter().map(|guard| guard.as_raw()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        variant_inputs
+            .iter()
+            .map(|value| variant_raw_by_identity[&value.identity()].cast::<c_void>())
+            .collect()
+    };
     let mut _safe_array_in_guards = Vec::new();
     let safe_array_in_ptrs: Vec<*mut c_void> = if safe_array_inputs.is_empty() {
         Vec::new()
@@ -1997,6 +2022,39 @@ where
         safe_array_inputs
             .iter()
             .map(|value| safe_array_raw_by_identity[&value.identity()].cast::<c_void>())
+            .collect()
+    };
+    let mut _dispatch_params_in_guards = Vec::new();
+    let dispatch_params_in_ptrs: Vec<*mut c_void> = if dispatch_params_inputs.is_empty() {
+        Vec::new()
+    } else {
+        let unique_dispatch_params = dispatch_params_inputs
+            .iter()
+            .map(|value| (value.identity(), *value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        _dispatch_params_in_guards = unique_dispatch_params
+            .values()
+            .map(|value| {
+                value.lock_native().map_err(|error| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        &error.message(),
+                    )
+                })
+            })
+            .collect::<windows_core::Result<Vec<_>>>()?;
+        let dispatch_params_raw_by_identity = unique_dispatch_params
+            .keys()
+            .copied()
+            .zip(
+                _dispatch_params_in_guards
+                    .iter()
+                    .map(|guard| guard.as_raw()),
+            )
+            .collect::<std::collections::BTreeMap<_, _>>();
+        dispatch_params_inputs
+            .iter()
+            .map(|value| dispatch_params_raw_by_identity[&value.identity()].cast::<c_void>())
             .collect()
     };
     let format_etc_in_ptrs: Vec<*mut c_void> = if format_etc_in_slots.is_empty() {

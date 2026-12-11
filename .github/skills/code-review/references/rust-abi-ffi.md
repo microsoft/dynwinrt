@@ -21,9 +21,14 @@ Related docs:
   (timeouts, indices, lengths, capacities) with checked arithmetic and
   conversions (e.g., `Duration::try_from_secs_f64`, `Instant::checked_add`)
   before allocation or pointer arithmetic.
-- **`libffi` call storage & LLP64 return slots:** Verify argument/result storage
-  outlives the `libffi` call, struct alignment/packing match the Windows ABI,
-  and aliasing rules hold. Flag raw `libffi_sys::ffi_call` writing into
+- **`libffi` call storage, `MaybeUninit` padding & LLP64 return slots:** Verify
+  argument/result storage outlives the `libffi` call, struct alignment/packing
+  match the Windows ABI, and inline FFI struct buffers use aligned
+  `[MaybeUninit<u8>; N]` (never `[u8; N]`) so uninitialized native padding stays
+  valid across Rust moves/clones. Derive writable FFI output pointers via `&mut`
+  (`ptr::from_mut`/`as_mut_ptr`) only *after* placing slots in stationary
+  storage, keeping FFI argument lvalues separate so `cif.call` never mutates
+  through a live `&` borrow. Flag raw `libffi_sys::ffi_call` writing into
   `&mut libffi_sys::ffi_sarg` / `ffi_arg`: on 64-bit Windows (LLP64), `c_long`
   is 4 bytes while libffi writes an 8-byte (`usize`) register slot for smaller
   integer returns, causing a 4-byte stack overrun (`0xc0000409` under `/GS` in
@@ -43,12 +48,16 @@ Related docs:
   exposing via `slice::from_raw_parts` (avoiding UB and heap disclosure).
 - **`Send` / `Sync` safety proofs:** Audit manual `unsafe impl Send/Sync` and
   raw-pointer wrappers for thread affinity, aliasing, and drop-thread invariants.
-- **Cross-architecture portability (`x64` / `i686` / `arm64`):** Check `i686`
-  `stdcall` calling conventions and pointer-width assumptions (`usize` vs
-  `u32`/`u64`, truncation/sign extension). `if cfg!(target_pointer_width = "64")`
-  still typechecks both branches on `i686`—use
-  `#[cfg(target_pointer_width = ...)]` for 64-bit `usize` literals, including
-  inside `#[cfg(test)]` (missed by plain `cargo check --target i686-pc-windows-msvc`).
+- **Cross-architecture portability & direct-dispatch parity (`x64` / `i686` /
+  `arm64`):** Check `i686` `stdcall` calling conventions and pointer-width
+  assumptions (`usize` vs `u32`/`u64`, truncation/sign extension). On custom
+  direct-dispatch fast paths (`Direct*`), verify x64/ARM64/x86 `stdcall`
+  width/register parity (`i64`/`u64`, by-value `GUID`, float args),
+  parameter-order guards (`out_is_last`), and TLS `IErrorInfo` capture strictly
+  before failed-output `Release`. `if cfg!(target_pointer_width = "64")` still
+  typechecks both branches on `i686`—use `#[cfg(target_pointer_width = ...)]`
+  for 64-bit `usize` literals, including inside `#[cfg(test)]` (missed by plain
+  `cargo check --target i686-pc-windows-msvc`).
 - **Host C-API slot error contracts & finalization portability:** Raw C-API
   slots (e.g., CPython `bf_getbuffer`) must initialize required output fields
   (such as `view->obj = NULL`) before *every* early return/failure path rather
@@ -106,16 +115,20 @@ Related docs:
   than `?`-short-circuiting and dropping them (which strands
   `tracked_live_handles > 0` and stalls retries on the foreign-drop barrier
   timeout).
-- **Locking & callback reentrancy:** Never hold Rust mutexes across COM calls
-  (`get_Status`, `put_Completed`, `Release`, `QueryInterface`) or host
-  callbacks, and check reentrant callbacks into `wait()`, `close()`, or shutdown
-  gates for self-wait deadlocks. In Python COM wrappers, move
+- **Locking, `RwLock` caches & callback reentrancy:** Never hold Rust mutexes
+  across COM calls (`get_Status`, `put_Completed`, `Release`, `QueryInterface`)
+  or host callbacks, and check reentrant callbacks into `wait()`, `close()`, or
+  shutdown gates for self-wait deadlocks. In Python COM wrappers, move
   `IUnknown::Release()` and `QueryInterface()` outside internal mutexes and
-  inside `detach_native`. Lifecycle managers using `#[pyclass(frozen)]` plus an unlocked internal
-  `Mutex` across teardown drains (e.g., `ComApartment`, unlike `&mut self`
-  `RoApartment`) need an explicit `closing` / thread-local re-entrancy guard so
-  re-entrant `close()` fails closed instead of recursing (`RecursionError`),
-  deadlocking on drain barriers, or uninitializing COM mid-drain.
+  inside `detach_native`. When caching parsed metadata behind `RwLock`, drop
+  read guards before recursing or acquiring write locks (preventing
+  writer-starvation self-deadlock) and never cache partial cycle-in-progress
+  entries. Lifecycle managers using `#[pyclass(frozen)]` plus an unlocked
+  internal `Mutex` across teardown drains (e.g., `ComApartment`, unlike
+  `&mut self` `RoApartment`) need an explicit `closing` / thread-local
+  re-entrancy guard so re-entrant `close()` fails closed instead of recursing
+  (`RecursionError`), deadlocking on drain barriers, or uninitializing COM
+  mid-drain.
 - **Pure probes & locked paths — zero implicit `windows_core::Error` /
   `IErrorInfo` side effects:** `windows_core::Error::new` and `HRESULT::ok()`
   implicitly invoke `RoOriginateErrorW` + `GetErrorInfo` (mutating TLS

@@ -47,6 +47,9 @@ function cargo {
 function node { throw "Node must not run before the focused runner" }
 $parameters = Get-Content -LiteralPath $CaseFile -Raw | ConvertFrom-Json -AsHashtable
 $env:DYNWINRT_CODEGEN = $null
+$env:DYNWINRT_TEST_PYTHON = $null
+$env:DYNWINRT_PYRIGHT = $null
+$env:DYNWINRT_REQUIRE_PYRIGHT = $null
 if ($parameters.ContainsKey("EnvironmentCodegen")) {
     $env:DYNWINRT_CODEGEN = $parameters.EnvironmentCodegen
     $parameters.Remove("EnvironmentCodegen")

@@ -30,6 +30,10 @@ diff spans multiple rows, load **every** matching row:
 
 ## Always-on design principles
 
+- **Problem clarity, necessity & proportionality:** Identify the concrete
+  problem the PR solves, verify the change is actually necessary, and challenge
+  speculative abstractions, extra layers, or configuration knobs that are
+  over-engineered or disproportionate to that problem.
 - **Root-cause fixes over special-case patches:** Challenge narrow workarounds
   (e.g., fixing only void actions or WinUI `DispatcherQueue` when the root cause
   affects all async/STA callers).
@@ -44,8 +48,9 @@ diff spans multiple rows, load **every** matching row:
 ## Review workflow
 
 1. **Read the actual diff against the base branch**, not just commit titles or PR
-   prose. Compare PR description claims, README/architecture docs, and comments
-   against the real implementation.
+   prose. Establish the concrete problem the PR solves, whether the change is
+   necessary and proportionate, and compare PR description claims,
+   README/architecture docs, and comments against the real implementation.
 2. **Route to matching subsystem docs and `references/*.md` first** and derive
    the invariants that the changed code must uphold.
 3. **Trace every changed contract end-to-end** across layers:
@@ -66,10 +71,12 @@ diff spans multiple rows, load **every** matching row:
    a PR rebases across concurrent `main` changes, inspect the intersection of
    their invariants (e.g., GIL detachment × buffer protocol, implicit MTA ×
    async drain).
-6. **Challenge design soundness before details** and inspect CI status down to
-   individual failing steps so infrastructure/artifact flakes are separated from
-   real regressions. Keep reviews single-reviewer by default; use a targeted
-   cross-check only when a subtle ABI or concurrency change warrants it.
+6. **Challenge design soundness and necessity before details** (questioning
+   speculative abstractions, extra layers, or knobs) and inspect CI status down
+   to individual failing steps so infrastructure/artifact flakes are separated
+   from real regressions. Keep reviews single-reviewer by default; use a
+   targeted cross-check only when a subtle ABI or concurrency change warrants
+   it.
 
 ## Decision & anti-noise gates
 
@@ -78,11 +85,13 @@ Apply these gates before emitting any finding:
 - **The Gut Check:** Ask whether a busy maintainer would genuinely want this
   changed—you must be able to finish *"a caller/user doing X will hit Y"*. Drop
   pure "for completeness" or tidier-alternative noise.
-- **Necessity & review-driven scope creep:** Treat code added solely in response
-  to earlier review comments as re-openable, not settled design. Prefer
-  **subtractive fixes** (delete dead branches/knobs, collapse duplicate paths)
-  over piling on extra guards. Prefix genuine scope or design trade-offs with
-  `Needs discussion:` and name the smaller option.
+- **Necessity, proportionality & scope creep:** Evaluate necessity and
+  over-engineering across the whole PR, not only review-driven follow-up
+  code—and treat code added solely in response to earlier review comments as
+  re-openable, not settled design. Prefer **subtractive fixes** (delete
+  speculative abstractions, dead branches/knobs, or redundant layers; collapse
+  duplicate paths) over piling on extra guards. Prefix genuine scope or design
+  trade-offs with `Needs discussion:` and name the smaller option.
 - **Compatibility Gate:** The baseline for breaking changes is the latest
   supported published release (and previously shipped generated bindings), *not*
   an earlier commit on the same PR or an unreleased feature branch (e.g.,
@@ -115,6 +124,10 @@ When running unattended (for example, as an automated PR reviewer):
 
 ## Reporting format
 
+- For feature or refactor PRs, open with a brief **Design & necessity**
+  assessment stating the concrete problem solved, whether the change is
+  necessary, and whether any abstraction, layer, or knob is over-engineered or
+  disproportionate.
 - Group findings by severity (**Critical** / **High**, **Medium**, **Low**);
   skip trivial formatting nits, and place non-blocking consumer-ergonomics or
   idiomatic Python/JS API suggestions under **Low** (or **Medium** if they

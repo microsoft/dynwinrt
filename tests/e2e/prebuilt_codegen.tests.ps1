@@ -256,13 +256,15 @@ exit $LASTEXITCODE
         }
     }
 
-    # Verify pyright failure and invalid DYNWINRT_PYRIGHT fail fast before py_runner.py.
+    # Verify pyright failure and invalid DYNWINRT_PYRIGHT fail fast before py_runner.py
+    # (invalid DYNWINRT_PYRIGHT fails in preflight before running mypy or codegen).
     foreach ($pyrightCase in @(
-        @{ pyrightPath = $pyrightStub; requirePyright = "1"; pyrightExit = 29 },
-        @{ pyrightPath = (Join-Path $scratch "missing-pyright.cmd"); requirePyright = "1"; pyrightExit = 0 }
+        @{ pyrightPath = $pyrightStub; requirePyright = "1"; pyrightExit = 29; expectPreflightFail = $false },
+        @{ pyrightPath = (Join-Path $scratch "missing-pyright.cmd"); requirePyright = "1"; pyrightExit = 0; expectPreflightFail = $true }
     )) {
         $typecheckTrace = Join-Path $scratch "typecheck-trace.jsonl"
         if (Test-Path $typecheckTrace) { Remove-Item -LiteralPath $typecheckTrace }
+        if (Test-Path $trace) { Remove-Item -LiteralPath $trace }
         $caseFile = Join-Path $scratch "pyright-fail-case.json"
         @{
             script = "e2e_test.ps1"
@@ -280,10 +282,18 @@ exit $LASTEXITCODE
         if ($LASTEXITCODE -ne 1) {
             throw "Expected pyright failure case to exit 1, got ${LASTEXITCODE}: $output"
         }
-        $records = @(Get-Content -LiteralPath $typecheckTrace | ForEach-Object { $_ | ConvertFrom-Json })
-        $native = @($records | Where-Object { $_.kind -eq "python" -and $_.arguments[0] -like "*\runners\*.py" })
-        if ($native.Count -ne 0) {
-            throw "e2e_test.ps1 continued past failing pyright check: $($records | ConvertTo-Json -Depth 5)"
+        $records = if (Test-Path -LiteralPath $typecheckTrace) {
+            @(Get-Content -LiteralPath $typecheckTrace | ForEach-Object { $_ | ConvertFrom-Json })
+        } else { @() }
+        if ($pyrightCase.expectPreflightFail) {
+            if ($records.Count -ne 0 -or (Test-Path -LiteralPath $trace)) {
+                throw "Invalid DYNWINRT_PYRIGHT should fail in preflight before codegen/mypy: $output"
+            }
+        } else {
+            $native = @($records | Where-Object { $_.kind -eq "python" -and $_.arguments[0] -like "*\runners\*.py" })
+            if ($native.Count -ne 0) {
+                throw "e2e_test.ps1 continued past failing pyright check: $($records | ConvertTo-Json -Depth 5)"
+            }
         }
     }
 

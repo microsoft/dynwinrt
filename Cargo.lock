@@ -390,6 +390,7 @@ dependencies = [
  "dynwinrt",
  "pyo3",
  "pyo3-build-config",
+ "serde_json",
  "tokio",
  "windows",
 ]
