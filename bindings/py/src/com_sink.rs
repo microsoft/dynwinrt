@@ -26,7 +26,6 @@
 //!   `drop_ffi_unwind`.
 
 use std::cell::RefCell;
-use std::ffi::CStr;
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{AtomicIsize, Ordering},
@@ -42,7 +41,7 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyList, PySequence, PyTuple};
 use windows::Win32::Foundation::{E_FAIL, E_POINTER, S_OK};
-use windows::core::{GUID, HRESULT, IUnknown, Interface as _, PCWSTR};
+use windows::core::{GUID, HRESULT, IUnknown, Interface as _};
 
 use crate::com::{DynComInterface, map_com_error, map_com_windows_error};
 use crate::com_automation::{
@@ -50,9 +49,9 @@ use crate::com_automation::{
 };
 use crate::com_input::parse_i32;
 use crate::com_value::{
-    ComInvocationPin, ComOwner, DetachedPinList, DynComValue, ForeignComDropQueue, PinnedComArg,
-    RawComPtr, current_thread_foreign_drops, decrement_tracked_handle, drain_foreign_com_drops,
-    increment_tracked_handle,
+    CallbackPointerScope, ComInvocationPin, ComOwner, DynComValue, ForeignComDropQueue,
+    PinnedComArg, RawComPtr, current_thread_foreign_drops, decrement_tracked_handle,
+    drain_foreign_com_drops, increment_tracked_handle,
 };
 use crate::implementation::{InterpreterState, implementation_interpreter};
 use crate::runtime::{
@@ -237,6 +236,38 @@ struct DetachedSinkResult {
 
 // Safety: holds only pure native COM values and invocation leases, never Python `'py` handles.
 unsafe impl SameThreadNative for DetachedSinkResult {}
+
+/// Off-GIL rollback container mirroring `DetachedInvokeCleanup` (`com.rs`):
+/// drops `return_value` and `outputs` strictly BEFORE releasing `pins` so
+/// concurrent `.release()` calls can never make a pinned payload the final
+/// owner while still attached to the Python GIL.
+struct DetachedCallbackOutputCleanup {
+    return_value: Option<PinnedComArg>,
+    outputs: Vec<PinnedComArg>,
+    pins: Vec<ComInvocationPin>,
+}
+
+// Safety: holds only pure native COM/WinRT values and invocation leases, never
+// any Python `'py` handle, and executes synchronously on the same OS thread.
+unsafe impl SameThreadNative for DetachedCallbackOutputCleanup {}
+
+impl DetachedCallbackOutputCleanup {
+    fn release(self) {
+        drop(self.return_value);
+        drop(self.outputs);
+        drop(self.pins);
+    }
+}
+
+struct CallbackScopeGuard {
+    scope: Arc<CallbackPointerScope>,
+}
+
+impl Drop for CallbackScopeGuard {
+    fn drop(&mut self) {
+        self.scope.invalidate();
+    }
+}
 
 impl DetachedSinkResult {
     fn hresult(hresult: HRESULT) -> Self {
@@ -478,8 +509,16 @@ fn parse_sink_callback_result(
                         for remaining in &items[idx + 2..] {
                             close_if_coroutine(py, remaining);
                         }
-                        if !pins.is_empty() {
-                            detach_native(py, DetachedPinList(pins), DetachedPinList::release);
+                        if !outputs.is_empty() || !pins.is_empty() {
+                            detach_native(
+                                py,
+                                DetachedCallbackOutputCleanup {
+                                    return_value: None,
+                                    outputs,
+                                    pins,
+                                },
+                                DetachedCallbackOutputCleanup::release,
+                            );
                         }
                         return Err(err);
                     }
@@ -532,7 +571,15 @@ fn parse_sink_callback_result(
                         for remaining in &items[idx + 2..] {
                             close_if_coroutine(py, remaining);
                         }
-                        detach_native(py, DetachedPinList(pins), DetachedPinList::release);
+                        detach_native(
+                            py,
+                            DetachedCallbackOutputCleanup {
+                                return_value: Some(ret_arg),
+                                outputs,
+                                pins,
+                            },
+                            DetachedCallbackOutputCleanup::release,
+                        );
                         return Err(err);
                     }
                 }
@@ -572,8 +619,16 @@ fn parse_sink_callback_result(
                         for remaining in &items[idx + 1..] {
                             close_if_coroutine(py, remaining);
                         }
-                        if !pins.is_empty() {
-                            detach_native(py, DetachedPinList(pins), DetachedPinList::release);
+                        if !outputs.is_empty() || !pins.is_empty() {
+                            detach_native(
+                                py,
+                                DetachedCallbackOutputCleanup {
+                                    return_value: None,
+                                    outputs,
+                                    pins,
+                                },
+                                DetachedCallbackOutputCleanup::release,
+                            );
                         }
                         return Err(err);
                     }
@@ -633,10 +688,14 @@ fn invoke_sink_callback(
             };
 
             let call_result: PyResult<DetachedSinkResult> = (|| {
+                let callback_scope = CallbackPointerScope::new();
+                let _scope_guard = CallbackScopeGuard {
+                    scope: Arc::clone(&callback_scope),
+                };
                 let mut py_inputs: Vec<Py<DynComValue>> = Vec::with_capacity(inputs.len());
                 let mut iter = inputs.into_iter();
                 while let Some((val, has_com)) = iter.next() {
-                    match DynComValue::from_plain_value(val, has_com)
+                    match DynComValue::from_callback_input(val, has_com, &callback_scope)
                         .and_then(|wrapped| Py::new(py, wrapped))
                     {
                         Ok(obj) => py_inputs.push(obj),
@@ -665,6 +724,9 @@ fn invoke_sink_callback(
                 let args_tuple = PyTuple::new(py, raw_args)?;
                 let py_result = callback.call1(py, &args_tuple)?;
                 let parsed = parse_sink_callback_result(py, py_result.bind(py), contract)?;
+                // Invalidate all callback-borrowed pointers immediately on return
+                // (also guaranteed by `_scope_guard` on any early error/exception).
+                drop(_scope_guard);
                 // Drop args_tuple now while attached to Python; any unretained
                 // borrowed interface DynComValue drops its ref off-GIL via
                 // ComValueInner::drop -> drop_detached_if_attached. Any input
@@ -1496,38 +1558,19 @@ pub(crate) fn create_object_handle(
 /// Read a NUL-terminated UTF-16 string pointer (`PCWSTR`) passed to a COM sink callback.
 #[pyfunction]
 pub(crate) fn copy_callback_wide_string(value: &DynComValue) -> PyResult<Option<String>> {
-    let ptr = value.callback_raw_pointer("copy_callback_wide_string()")?;
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    unsafe { PCWSTR(ptr.cast()).to_string() }
-        .map(Some)
-        .map_err(|_| PyValueError::new_err("COM callback wide string is not valid UTF-16"))
+    value.read_callback_wide_string()
 }
 
 /// Read a NUL-terminated ANSI string pointer (`PCSTR`) passed to a COM sink callback.
 #[pyfunction]
 pub(crate) fn copy_callback_ansi_string(value: &DynComValue) -> PyResult<Option<String>> {
-    let ptr = value.callback_raw_pointer("copy_callback_ansi_string()")?;
-    if ptr.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(
-        unsafe { CStr::from_ptr(ptr.cast()) }
-            .to_string_lossy()
-            .into_owned(),
-    ))
+    value.read_callback_ansi_string()
 }
 
 /// Copy a `GUID` from a `REFGUID`/`REFIID` pointer passed to a COM sink callback.
 #[pyfunction]
 pub(crate) fn copy_callback_guid(value: &DynComValue) -> PyResult<WinGUID> {
-    let ptr = value.callback_raw_pointer("copy_callback_guid()")?;
-    if ptr.is_null() {
-        return Err(PyValueError::new_err("COM callback GUID pointer is null"));
-    }
-    let guid = unsafe { ptr.cast::<GUID>().read_unaligned() };
-    Ok(WinGUID(guid))
+    value.read_callback_guid()
 }
 
 /// Read a `BSTR` value passed to a COM sink callback (preserving embedded NULs).

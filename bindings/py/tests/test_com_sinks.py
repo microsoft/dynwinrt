@@ -12,7 +12,10 @@ import contextvars
 import ctypes
 import gc
 import importlib
+import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -748,6 +751,23 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                     "ProduceOwnedGdiHandle",
                     DynComMethodSig().add_out(DynComType.delete_object_handle()),
                 )
+                # Slot 8: Direct return + Out Interface (exercises Value-branch pin rollback)
+                .add_method_at(
+                    8,
+                    "DirectAndOutRollback",
+                    DynComMethodSig()
+                    .add_out(DynComType.interface_type(iid_payload))
+                    .direct(DynComType.i32()),
+                )
+                # Slot 9: Void return + Out Interface + Out i32 (exercises Void-branch pin rollback)
+                .add_method_at(
+                    9,
+                    "VoidMultiOutRollback",
+                    DynComMethodSig()
+                    .add_out(DynComType.interface_type(iid_payload))
+                    .add_out(DynComType.i32())
+                    .void_return(),
+                )
             )
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -810,6 +830,14 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                             return DynComValue.from_owned_handle(owned_event_box[0])
                         if slot == 7:
                             return (S_OK, DynComValue.from_handle(raw_gdi_handle[0]))
+                        if slot == 8:
+                            # Pin a live i32 direct return, then fail on bad second output
+                            return (DynComValue.from_i32(7), "not-a-dyn-com-value")
+                        if slot == 9:
+                            # Pin a live COM interface output, then fail on released second output
+                            released = DynComValue.from_i32(1)
+                            released.release()
+                            return (payload_view, released)
                         return E_FAIL
 
                     with create_sink_handle(sink_iface, cb) as sink:
@@ -886,8 +914,192 @@ def test_sink_fail_closed_output_rollback_and_dangling_pointer_rejection() -> No
                             assert not owned_gdi_val.is_released()
                             owned_gdi_val_box.clear()
 
+                        # 7. Value-return and Void-return multi-output pin rollback drop outputs
+                        #    off-GIL before releasing pins, with zero COM refcount leaks.
+                        direct_fail = sink_iface.method(8).invoke_all(view, [])
+                        assert direct_fail[0].to_int() == 0
+                        assert direct_fail[1].is_null()
+                        assert sink.take_error() is not None
+                        assert _iunknown_refcount(payload_view) == rc_before
+
+                        void_fail = sink_iface.method(9).invoke_all(view, [])
+                        assert void_fail[0].is_null()
+                        assert void_fail[1].to_int() == 0
+                        assert sink.take_error() is not None
+                        gc.collect()
+                        assert _iunknown_refcount(payload_view) == rc_before
+
                         view.release()
                     payload_view.release()
+            finally:
+                sys.unraisablehook = prev_hook
+
+    _run_in_thread(worker)
+
+
+def test_sink_callback_pointers_expire_on_return_and_reject_raw_data_pointer() -> None:
+    """Verify callback-borrowed pointers are invalidated on callback exit (no UAF),
+    cannot be read from other threads or returned as outputs, arbitrary
+    `from_data_pointer(0x1)` fails closed with TypeError (no 0xC0000005 AV),
+    and dynwinrt-owned PWSTR/PSTR/REFGUID values remain safely readable under lock."""
+
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            iid = "90123456-4444-4000-8000-000000000039"
+            iface = (
+                DynComInterface.register_iunknown("Tests.ICallbackPointerScopeSink", iid)
+                .add_method_at(
+                    3,
+                    "Inspect",
+                    DynComMethodSig()
+                    .add_nullable_in(DynComType.pwstr())
+                    .add_nullable_in(DynComType.pstr())
+                    .add_nullable_in(DynComType.refguid()),
+                )
+                .add_method_at(
+                    4,
+                    "EchoBorrowedPtr",
+                    DynComMethodSig()
+                    .add_in(DynComType.pwstr())
+                    .add_out(DynComType.data_pointer()),
+                )
+            )
+
+            stashed: list[DynComValue] = []
+            live_reads: list[tuple[str | None, str | None, str | None]] = []
+            cross_thread_errors: list[str] = []
+            check_cross_thread = [True]
+
+            def cb(slot: int, *args: DynComValue) -> Any:
+                if slot == 3:
+                    w_val, a_val, g_val = args
+                    stashed.extend((w_val, a_val, g_val))
+                    w = copy_callback_wide_string(w_val)
+                    a = copy_callback_ansi_string(a_val)
+                    g: str | None
+                    if g_val.is_null():
+                        with pytest.raises(ValueError, match="null"):
+                            copy_callback_guid(g_val)
+                        g = None
+                    else:
+                        g = copy_callback_guid(g_val).to_string().upper()
+                    live_reads.append((w, a, g))
+
+                    # Even while the callback is active, another thread must NOT read
+                    # the callback-borrowed pointer (prevents free-threaded race on exit).
+                    if check_cross_thread[0]:
+                        check_cross_thread[0] = False
+
+                        def foreign_read() -> None:
+                            try:
+                                copy_callback_wide_string(w_val)
+                            except RuntimeError as exc:
+                                cross_thread_errors.append(str(exc))
+
+                        _run_in_thread(foreign_read)
+                    return S_OK
+                if slot == 4:
+                    # Returning the callback-borrowed pointer itself as an output must fail closed.
+                    return (S_OK, args[0])
+                return E_FAIL
+
+            unraisable: list[Any] = []
+            prev_hook = sys.unraisablehook
+            sys.unraisablehook = unraisable.append
+            try:
+                with create_sink_handle(iface, cb) as sink:
+                    view = sink.value
+                    guid_str = "11223344-5566-7788-99AA-BBCCDDEEFF00"
+
+                    pw = DynComValue.from_pwstr("live-wide-secret")
+                    pa = DynComValue.from_pstr("live-ansi-secret")
+                    pg = DynComValue.from_refguid(guid_str)
+                    iface.method(3).invoke(view, [pw, pa, pg])
+                    # Release caller backing buffers immediately after return.
+                    pw.release()
+                    pa.release()
+                    pg.release()
+
+                    assert live_reads == [("live-wide-secret", "live-ansi-secret", guid_str)]
+                    assert len(cross_thread_errors) == 1
+                    assert "another thread" in cross_thread_errors[0]
+
+                    # Stashed callback arguments MUST be invalidated once callback exited!
+                    stashed_w, stashed_a, stashed_g = stashed[0], stashed[1], stashed[2]
+                    assert stashed_w.is_null()
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        copy_callback_wide_string(stashed_w)
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        copy_callback_ansi_string(stashed_a)
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        copy_callback_guid(stashed_g)
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        stashed_w.to_pointer()
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        stashed_w.to_handle()
+
+                    # Nullable NULL callback pointers work cleanly inside the live callback,
+                    # and also expire cleanly once the callback returns.
+                    stashed.clear()
+                    iface.method(3).invoke(
+                        view,
+                        [
+                            DynComValue.from_pwstr(None),
+                            DynComValue.from_pstr(None),
+                            DynComValue.from_refguid(None),
+                        ],
+                    )
+                    assert live_reads[-1] == (None, None, None)
+                    with pytest.raises(RuntimeError, match="no longer valid"):
+                        copy_callback_wide_string(stashed[0])
+
+                    # Returning a callback-borrowed pointer as an output fails closed.
+                    with pytest.raises(OSError) as exc_out:
+                        iface.method(4).invoke(view, [DynComValue.from_pwstr("no-escape")])
+                    assert exc_out.value.winerror == E_FAIL
+                    err_out = sink.take_error()
+                    assert err_out is not None and "callback-borrowed pointer" in err_out
+
+                    # Arbitrary raw data_pointer(0x1) MUST fail closed with TypeError (zero AV!).
+                    bad_ptr = DynComValue.from_data_pointer(0x1)
+                    with pytest.raises(TypeError, match="callback pointer"):
+                        copy_callback_wide_string(bad_ptr)
+                    with pytest.raises(TypeError, match="callback pointer"):
+                        copy_callback_ansi_string(bad_ptr)
+                    with pytest.raises(TypeError, match="callback pointer"):
+                        copy_callback_guid(bad_ptr)
+
+                    # Dynwinrt-owned PWSTR / PSTR / REFGUID / Null values work safely under lock,
+                    # enforce matching kinds, and fail closed after release().
+                    owned_w = DynComValue.from_pwstr("owned-wide")
+                    owned_a = DynComValue.from_pstr("owned-ansi")
+                    owned_g = DynComValue.from_refguid(guid_str)
+                    assert copy_callback_wide_string(owned_w) == "owned-wide"
+                    assert copy_callback_wide_string(DynComValue.from_pwstr(None)) is None
+                    assert copy_callback_wide_string(DynComValue.null_value()) is None
+                    assert copy_callback_ansi_string(owned_a) == "owned-ansi"
+                    assert copy_callback_ansi_string(DynComValue.from_pstr(None)) is None
+                    assert copy_callback_ansi_string(DynComValue.null_value()) is None
+                    assert copy_callback_guid(owned_g).to_string().upper() == guid_str
+                    with pytest.raises(ValueError, match="null"):
+                        copy_callback_guid(DynComValue.from_refguid(None))
+                    with pytest.raises(ValueError, match="null"):
+                        copy_callback_guid(DynComValue.null_value())
+
+                    # Mismatched owned pointer kinds are rejected.
+                    with pytest.raises(TypeError):
+                        copy_callback_wide_string(owned_a)
+                    with pytest.raises(TypeError):
+                        copy_callback_ansi_string(owned_w)
+                    with pytest.raises(TypeError):
+                        copy_callback_guid(owned_w)
+
+                    owned_w.release()
+                    with pytest.raises(RuntimeError, match="released"):
+                        copy_callback_wide_string(owned_w)
+                    owned_a.release()
+                    owned_g.release()
+                    view.release()
             finally:
                 sys.unraisablehook = prev_hook
 
@@ -1475,8 +1687,34 @@ com_unsafe.copy_callback_guid(123)  # type: ignore[arg-type]
         )
         assert result.returncode == 0, f"mypy {py_ver}:\n" + result.stdout + result.stderr
 
-    pyright_exe = Path(sys.executable).parent / "pyright.exe"
-    if pyright_exe.is_file():
+    def _resolve_pyright_command() -> list[str] | None:
+        configured = os.environ.get("DYNWINRT_PYRIGHT")
+        if configured:
+            path = Path(configured)
+            if len(path.parts) > 1 or path.is_absolute():
+                assert path.is_file(), f"Configured DYNWINRT_PYRIGHT does not exist: {path}"
+                return [str(path)]
+            found = shutil.which(configured)
+            assert found is not None, f"Configured DYNWINRT_PYRIGHT command not found: {configured}"
+            return [found]
+        for candidate in ("pyright.cmd", "pyright"):
+            found = shutil.which(candidate)
+            if found:
+                return [found]
+        venv_pyright = Path(sys.executable).parent / "pyright.exe"
+        if venv_pyright.is_file():
+            return [str(venv_pyright)]
+        if importlib.util.find_spec("pyright") is not None:
+            return [sys.executable, "-m", "pyright"]
+        return None
+
+    pyright_cmd = _resolve_pyright_command()
+    if pyright_cmd is None:
+        assert os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") != "1", (
+            "pyright is required (DYNWINRT_REQUIRE_PYRIGHT=1); "
+            "set DYNWINRT_PYRIGHT or install pyright"
+        )
+    else:
         pyright_config = tmp_path / "pyrightconfig.json"
         pyright_config.write_text(
             '{"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": true}\n',
@@ -1512,7 +1750,7 @@ com_unsafe.copy_callback_guid(123)  # pyright: ignore[reportArgumentType]
         for py_ver in ("3.12", "3.13"):
             pr = subprocess.run(
                 [
-                    str(pyright_exe),
+                    *pyright_cmd,
                     "-p",
                     str(pyright_config),
                     "--pythonversion",
