@@ -227,6 +227,23 @@ impl OwnedContextSlot {
         Ok(())
     }
 
+    /// Retain `identity` in `self.slot_raw` without dropping any existing
+    /// entry if `self.slot_raw` is currently empty on this owning OS thread,
+    /// otherwise forget `identity` so its canonical `IUnknown` is never
+    /// released in a mismatched/torn-down COM apartment.
+    fn quarantine_identity_on_owner_mismatch(&self, identity: Identity) {
+        if !self.slot_raw.is_null()
+            && self.owner.thread == std::thread::current().id()
+            && let Ok(mut slot) = unsafe { &*self.slot_raw }.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(identity);
+            return;
+        }
+        std::mem::forget(identity);
+        log_unsafe_native_owner_drop();
+    }
+
     /// Retrieve or lazily establish the core `Identity` inside this shared slot.
     /// MUST be called off-GIL on `self.owner.thread`.
     pub(crate) fn get_or_create_identity_off_gil(
@@ -241,7 +258,10 @@ impl OwnedContextSlot {
         let created = Identity::for_object(object)?;
         // `Identity::for_object` invokes canonical QI(IUnknown) + temporary Release,
         // which may synchronously reenter and tear down/mutate an external apartment.
-        self.verify_owner_native()?;
+        if let Err(err) = self.verify_owner_native() {
+            self.quarantine_identity_on_owner_mismatch(created);
+            return Err(err);
+        }
         *unsafe { &*self.slot_raw }.borrow_mut() = Some(created.clone());
         Ok(created)
     }
@@ -298,7 +318,12 @@ impl OwnedContextSlot {
             let found = Identity::lookup(object)?;
             // `Identity::lookup` invokes canonical QI(IUnknown) + temporary Release,
             // which may synchronously reenter and tear down/mutate an external apartment.
-            self.verify_owner_native()?;
+            if let Err(err) = self.verify_owner_native() {
+                if let Some(found) = found {
+                    self.quarantine_identity_on_owner_mismatch(found);
+                }
+                return Err(err);
+            }
             if let Some(found) = found {
                 *unsafe { &*self.slot_raw }.borrow_mut() = Some(found.clone());
                 return found.ensure_idle();

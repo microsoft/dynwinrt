@@ -7751,4 +7751,282 @@ class UninitIndex:
             .join()
             .expect("Identity::lookup QI teardown admission worker");
     }
+
+    #[test]
+    fn context_effect_identity_creation_quarantines_on_post_qi_apartment_teardown() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering as AtomicOrdering};
+        use windows::Win32::Media::Audio::{IAudioClient, IAudioClient_Vtbl};
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED as WIN_STA, CoInitializeEx, CoUninitialize,
+        };
+
+        // Full SDK `IAudioClient_Vtbl` receiver whose canonical `QI(IUnknown)` calls
+        // `CoUninitialize()` when armed, and whose `Release` tracks any COM release
+        // attempted while the apartment is torn down.
+        #[repr(C)]
+        struct CtxEffectRecv {
+            vtable: *const IAudioClient_Vtbl,
+            refs: Arc<AtomicU32>,
+            arm_qi_uninit: Arc<AtomicBool>,
+            uninit_active: Arc<AtomicBool>,
+            qi_uninit_fired: Arc<AtomicU32>,
+            release_while_uninit: Arc<AtomicU32>,
+            vtable_calls: Arc<AtomicU32>,
+        }
+        unsafe extern "system" fn ce_qi(
+            this: *mut c_void,
+            iid: *const windows::core::GUID,
+            out: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            let obj = unsafe { &*this.cast::<CtxEffectRecv>() };
+            if !iid.is_null() {
+                let id = unsafe { *iid };
+                if id == IUnknown::IID && obj.arm_qi_uninit.swap(false, AtomicOrdering::SeqCst) {
+                    unsafe { CoUninitialize() };
+                    obj.uninit_active.store(true, AtomicOrdering::SeqCst);
+                    obj.qi_uninit_fired.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                if id == IUnknown::IID || id == IAudioClient::IID {
+                    unsafe {
+                        ce_addref(this);
+                        *out = this;
+                    }
+                    return windows::core::HRESULT(0);
+                }
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn ce_addref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<CtxEffectRecv>() }
+                .refs
+                .fetch_add(1, AtomicOrdering::SeqCst)
+                + 1
+        }
+        unsafe extern "system" fn ce_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<CtxEffectRecv>() };
+            if obj.uninit_active.load(AtomicOrdering::SeqCst) {
+                obj.release_while_uninit
+                    .fetch_add(1, AtomicOrdering::SeqCst);
+            }
+            let rem = obj.refs.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if rem == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<CtxEffectRecv>()) });
+            }
+            rem
+        }
+        unsafe extern "system" fn ce_initialize(
+            _this: *mut c_void,
+            _sharemode: windows::Win32::Media::Audio::AUDCLNT_SHAREMODE,
+            _streamflags: u32,
+            _hnsbufferduration: i64,
+            _hnsperiodicity: i64,
+            _pformat: *const windows::Win32::Media::Audio::WAVEFORMATEX,
+            _audiosessionguid: *const windows::core::GUID,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_u32_stub(
+            _this: *mut c_void,
+            _out: *mut u32,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_i64_stub(
+            _this: *mut c_void,
+            _out: *mut i64,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_is_format_supported(
+            _this: *mut c_void,
+            _sharemode: windows::Win32::Media::Audio::AUDCLNT_SHAREMODE,
+            _pformat: *const windows::Win32::Media::Audio::WAVEFORMATEX,
+            _ppclosestmatch: *mut *mut windows::Win32::Media::Audio::WAVEFORMATEX,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_get_mix_format(
+            _this: *mut c_void,
+            _ppdeviceformat: *mut *mut windows::Win32::Media::Audio::WAVEFORMATEX,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_get_device_period(
+            _this: *mut c_void,
+            _phnsdefaultdeviceperiod: *mut i64,
+            _phnsminimumdeviceperiod: *mut i64,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_zero_stub(_this: *mut c_void) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_set_event_handle(
+            _this: *mut c_void,
+            _eventhandle: windows::Win32::Foundation::HANDLE,
+        ) -> windows::core::HRESULT {
+            windows::Win32::Foundation::E_NOTIMPL
+        }
+        unsafe extern "system" fn ce_get_service(
+            this: *mut c_void,
+            _riid: *const windows::core::GUID,
+            ppv: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            unsafe { &*this.cast::<CtxEffectRecv>() }
+                .vtable_calls
+                .fetch_add(1, AtomicOrdering::SeqCst);
+            if !ppv.is_null() {
+                unsafe { *ppv = std::ptr::null_mut() };
+            }
+            windows::core::HRESULT(0)
+        }
+        static CE_VTBL: IAudioClient_Vtbl = IAudioClient_Vtbl {
+            base__: windows::core::IUnknown_Vtbl {
+                QueryInterface: ce_qi,
+                AddRef: ce_addref,
+                Release: ce_release,
+            },
+            Initialize: ce_initialize,
+            GetBufferSize: ce_u32_stub,
+            GetStreamLatency: ce_i64_stub,
+            GetCurrentPadding: ce_u32_stub,
+            IsFormatSupported: ce_is_format_supported,
+            GetMixFormat: ce_get_mix_format,
+            GetDevicePeriod: ce_get_device_period,
+            Start: ce_zero_stub,
+            Stop: ce_zero_stub,
+            Reset: ce_zero_stub,
+            SetEventHandle: ce_set_event_handle,
+            GetService: ce_get_service,
+        };
+
+        let effect_desc = {
+            let evidence = dynwinrt::com::borrowed::contracts::registry()
+                .evidence
+                .iter()
+                .find(|entry| entry.effect.as_deref() == Some("audio-get-service"))
+                .expect("audio-get-service evidence");
+            serde_json::json!({
+                "version": 1,
+                "effect": "audio-get-service",
+                "metadata_sha256": dynwinrt::com::borrowed::contracts::METADATA_SHA256,
+                "fingerprint": evidence.fingerprint,
+            })
+            .to_string()
+        };
+
+        let handle = thread::spawn(move || {
+            Python::initialize();
+            Python::attach(|py| {
+                unsafe {
+                    CoInitializeEx(None, WIN_STA)
+                        .ok()
+                        .expect("CoInitializeEx STA")
+                };
+
+                let refs = Arc::new(AtomicU32::new(1));
+                let arm_qi_uninit = Arc::new(AtomicBool::new(false));
+                let uninit_active = Arc::new(AtomicBool::new(false));
+                let qi_uninit_fired = Arc::new(AtomicU32::new(0));
+                let release_while_uninit = Arc::new(AtomicU32::new(0));
+                let vtable_calls = Arc::new(AtomicU32::new(0));
+
+                let recv_raw = Box::into_raw(Box::new(CtxEffectRecv {
+                    vtable: &CE_VTBL,
+                    refs: Arc::clone(&refs),
+                    arm_qi_uninit: Arc::clone(&arm_qi_uninit),
+                    uninit_active: Arc::clone(&uninit_active),
+                    qi_uninit_fired: Arc::clone(&qi_uninit_fired),
+                    release_while_uninit: Arc::clone(&release_while_uninit),
+                    vtable_calls: Arc::clone(&vtable_calls),
+                }))
+                .cast::<c_void>();
+                let recv_unk = unsafe { IUnknown::from_raw(recv_raw) };
+
+                // Unarmed construction leaves `slot_raw` empty (no cached `Identity`).
+                let py_recv = Py::new(py, DynComValue::from_com_object(recv_unk).unwrap()).unwrap();
+                assert_eq!(refs.load(AtomicOrdering::SeqCst), 1);
+
+                let slot14 = pyo3::types::PyInt::new(py, 14usize);
+                let sig = DynComMethodSig::new()
+                    .add_in(&DynComType::refguid())
+                    .unwrap()
+                    .add_out(&DynComType::owned_com_pointer())
+                    .unwrap()
+                    .with_context_effect(&effect_desc)
+                    .unwrap();
+                let iface = DynComInterface::register_iunknown(
+                    "Windows.Win32.Media.Audio.IAudioClient".to_owned(),
+                    pyo3::types::PyString::new(py, "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2").as_any(),
+                )
+                .unwrap()
+                .add_method_at(slot14.as_any(), "GetService".into(), &sig)
+                .unwrap();
+
+                let riid_arg = Py::new(
+                    py,
+                    DynComValue::new_scalar(
+                        dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                            std::ptr::null_mut(),
+                        )),
+                        crate::com_value::ComValueKind::RefGuid,
+                    ),
+                )
+                .unwrap();
+                let args = pyo3::types::PyList::new(py, [riid_arg]).unwrap();
+
+                // Arm canonical QI(IUnknown) inside `Identity::for_object` to call `CoUninitialize()`.
+                arm_qi_uninit.store(true, AtomicOrdering::SeqCst);
+                let err = iface
+                    .method(slot14.as_any())
+                    .unwrap()
+                    .invoke(py, py_recv.bind(py), Some(args.as_any()))
+                    .err()
+                    .expect(
+                        "context-effect invoke() must fail closed when Identity::for_object QI tears down STA",
+                    );
+                assert!(
+                    err.to_string().contains("different COM apartment"),
+                    "expected apartment-owner mismatch error: {err}"
+                );
+                assert_eq!(qi_uninit_fired.load(AtomicOrdering::SeqCst), 1);
+                assert_eq!(
+                    vtable_calls.load(AtomicOrdering::SeqCst),
+                    0,
+                    "context-effect invoke() must NOT enter receiver vtable after QI teardown"
+                );
+                assert_eq!(
+                    release_while_uninit.load(AtomicOrdering::SeqCst),
+                    0,
+                    "newly acquired canonical IUnknown must be quarantined, NOT released in torn-down apartment"
+                );
+                assert_eq!(
+                    refs.load(AtomicOrdering::SeqCst),
+                    2,
+                    "receiver (+1) and quarantined Identity (+1) must both remain retained"
+                );
+
+                // Restoring the owning STA allows deterministic cleanup of both refs without leak.
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("re-init STA") };
+                uninit_active.store(false, AtomicOrdering::SeqCst);
+                py_recv
+                    .borrow(py)
+                    .release_for_test(py)
+                    .expect("release recv");
+                assert_eq!(
+                    refs.load(AtomicOrdering::SeqCst),
+                    0,
+                    "receiver and quarantined Identity must both release cleanly once owning STA is restored"
+                );
+                unsafe { CoUninitialize() };
+            });
+        });
+        handle
+            .join()
+            .expect("context-effect post-QI quarantine worker");
+    }
 }
