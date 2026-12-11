@@ -47,16 +47,8 @@ const _: () = {
 enum StructStorage {
     /// Inline aligned buffer for values with `size <= 32 && align <= 8`.
     Inline(InlineBytes),
-    /// Heap-allocated buffer for values with `size > 32 || align > 8`, or when
-    /// an internal FFI bridge requires address stability across moves.
-    Heap {
-        ptr: *mut u8,
-        layout: Layout,
-        /// When true, the immediate `.clone()` preserves heap backing (resetting
-        /// the flag to false on the clone). Used by `native_call.rs` for `InOut`
-        /// struct parameters passed to `call.rs` before P4 unifies out-slots.
-        preserve_heap_on_clone: bool,
-    },
+    /// Heap-allocated buffer for values with `size > 32 || align > 8`.
+    Heap { ptr: *mut u8, layout: Layout },
 }
 
 impl StructStorage {
@@ -70,14 +62,11 @@ impl StructStorage {
         if Self::fits_inline(layout) {
             return Ok(Self::Inline(InlineBytes::zeroed()));
         }
-        Self::alloc_heap_zeroed(layout, false)
+        Self::alloc_heap_zeroed(layout)
     }
 
     #[cold]
-    fn alloc_heap_zeroed(
-        layout: Layout,
-        preserve_heap_on_clone: bool,
-    ) -> windows_core::Result<Self> {
+    fn alloc_heap_zeroed(layout: Layout) -> windows_core::Result<Self> {
         if layout.size() == 0 {
             return Ok(Self::Inline(InlineBytes::zeroed()));
         }
@@ -87,11 +76,7 @@ impl StructStorage {
                 0x8007000Eu32 as i32,
             )));
         }
-        Ok(Self::Heap {
-            ptr,
-            layout,
-            preserve_heap_on_clone,
-        })
+        Ok(Self::Heap { ptr, layout })
     }
 
     #[inline]
@@ -251,47 +236,9 @@ impl ValueTypeData {
         let storage = if StructStorage::fits_inline(layout) {
             StructStorage::Inline(InlineBytes::zeroed())
         } else {
-            StructStorage::alloc_heap_zeroed(layout, false)
-                .expect("ValueTypeData allocation failed")
+            StructStorage::alloc_heap_zeroed(layout).expect("ValueTypeData allocation failed")
         };
         Self::from_parts(handle.clone(), struct_layout, storage)
-    }
-
-    /// Construct a zeroed struct whose byte storage is heap-allocated when `size > 0`.
-    ///
-    /// Used by `ParameterType::default_struct_value` because `call.rs` captures
-    /// `val.as_ptr()` before moving `val` into `struct_out_values`.
-    pub(crate) fn new_heap_backed(handle: &TypeHandle) -> Self {
-        let (struct_layout, layout) = Self::resolve_layout(handle);
-        let storage = StructStorage::alloc_heap_zeroed(layout, false)
-            .expect("ValueTypeData heap allocation failed");
-        Self::from_parts(handle.clone(), struct_layout, storage)
-    }
-
-    /// Clone into heap-backed storage whose next `.clone()` stays heap-backed.
-    ///
-    /// Used by `native_call.rs` for `[in, out]` WinRT struct parameters because
-    /// `call.rs` clones the input struct and captures `val.as_ptr()` before moving
-    /// `val` into `struct_out_values`.
-    pub(crate) fn clone_heap_backed_for_ffi(&self) -> Self {
-        let layout = self.byte_layout();
-        let mut storage = StructStorage::alloc_heap_zeroed(layout, true)
-            .expect("ValueTypeData heap clone allocation failed");
-        if layout.size() > 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(self.as_ptr(), storage.as_mut_ptr(), layout.size());
-                if let Some(struct_layout) = &self.struct_layout
-                    && struct_layout.has_non_blittable
-                {
-                    duplicate_non_blittable_fields(struct_layout, storage.as_mut_ptr());
-                }
-            }
-        }
-        Self::from_parts(
-            self.type_handle.clone(),
-            self.struct_layout.clone(),
-            storage,
-        )
     }
 
     #[cfg(test)]
@@ -760,19 +707,9 @@ impl Clone for ValueTypeData {
     fn clone(&self) -> Self {
         let mut storage = match &self.storage {
             StructStorage::Inline(bytes) => StructStorage::Inline(*bytes),
-            StructStorage::Heap {
-                ptr,
-                layout,
-                preserve_heap_on_clone,
-            } => {
+            StructStorage::Heap { ptr, layout } => {
                 if layout.size() == 0 {
                     StructStorage::Inline(InlineBytes::zeroed())
-                } else if !*preserve_heap_on_clone && StructStorage::fits_inline(*layout) {
-                    let mut inline = InlineBytes::zeroed();
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(*ptr, inline.as_mut_ptr(), layout.size());
-                    }
-                    StructStorage::Inline(inline)
                 } else {
                     let dst = unsafe { std::alloc::alloc(*layout) };
                     assert!(!dst.is_null(), "ValueTypeData clone allocation failed");
@@ -782,7 +719,6 @@ impl Clone for ValueTypeData {
                     StructStorage::Heap {
                         ptr: dst,
                         layout: *layout,
-                        preserve_heap_on_clone: false,
                     }
                 }
             }
@@ -1174,21 +1110,9 @@ mod tests {
             assert_eq!(candidate.get_field::<i64>(3), 0x0123_4567_89AB_CDEF);
         }
 
-        // Also exercise heap-backed -> inline transition on Clone with uninitialized padding
-        // and copy_to_abi roundtrip back into a native MaybeUninit<PaddedNative>.
-        let mut heap_val = ValueTypeData::new_heap_backed(&padded_type);
-        assert!(!heap_val.is_inline());
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                uninit_src.as_ptr().cast::<u8>(),
-                heap_val.as_mut_ptr(),
-                std::mem::size_of::<PaddedNative>(),
-            );
-        }
-        let inline_from_heap = heap_val.clone();
-        assert!(inline_from_heap.is_inline());
+        // Exercise copy_to_abi roundtrip back into a native MaybeUninit<PaddedNative>.
         let mut abi_dst = MaybeUninit::<PaddedNative>::uninit();
-        unsafe { inline_from_heap.copy_to_abi(abi_dst.as_mut_ptr().cast()) };
+        unsafe { cloned.copy_to_abi(abi_dst.as_mut_ptr().cast()) };
         let abi_dst = unsafe { abi_dst.assume_init() };
         assert_eq!(abi_dst.a, 0x5A);
         assert_eq!(abi_dst.b, -0x1234_5678);
