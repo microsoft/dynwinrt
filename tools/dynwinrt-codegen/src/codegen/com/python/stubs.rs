@@ -96,19 +96,19 @@ pub(super) fn render_native_pod_pyi(layout: &NativePodLayout) -> String {
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
     out.push_str("import sys\n");
-    out.push_str("from typing import Any, Final, SupportsIndex, TypeAlias, overload\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeStruct, DynComNativeStructArray\n\n");
+    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, SupportsIndex as _DynWinRtSupportsIndex, TypeAlias as _DynWinRtTypeAlias, overload as _dynwinrt_overload\n\n");
+    out.push_str("from dynwinrt.com import DynComNativeStruct as _DynComNativeStruct, DynComNativeStructArray as _DynComNativeStructArray\n\n");
     out.push_str("if sys.version_info >= (3, 12):\n");
     out.push_str("    from collections.abc import Buffer as _Buffer\n");
     out.push_str("else:\n");
-    out.push_str("    _Buffer: TypeAlias = Any\n\n");
-    out.push_str(&format!("{layout_var}: Final[str]\n"));
+    out.push_str("    _Buffer: _DynWinRtTypeAlias = _DynWinRtAny\n\n");
+    out.push_str(&format!("{layout_var}: _DynWinRtFinal[str]\n"));
     out.push_str(&format!(
-        "{}: TypeAlias = DynComNativeStruct\n",
+        "{}: _DynWinRtTypeAlias = _DynComNativeStruct\n",
         layout.name
     ));
     out.push_str(&format!(
-        "{}Array: TypeAlias = DynComNativeStructArray\n\n",
+        "{}Array: _DynWinRtTypeAlias = _DynComNativeStructArray\n\n",
         layout.name
     ));
     out.push_str(&format!(
@@ -116,15 +116,15 @@ pub(super) fn render_native_pod_pyi(layout: &NativePodLayout) -> String {
         layout.name
     ));
     out.push_str(&format!(
-        "def create_{snake}(data: _Buffer | None = ...) -> DynComNativeStruct: ...\n"
+        "def create_{snake}(data: _Buffer | None = ...) -> _DynComNativeStruct: ...\n"
     ));
-    out.push_str("@overload\n");
+    out.push_str("@_dynwinrt_overload\n");
     out.push_str(&format!(
-        "def create_{snake}_array(count_or_data: SupportsIndex) -> DynComNativeStructArray: ...\n"
+        "def create_{snake}_array(count_or_data: _DynWinRtSupportsIndex) -> _DynComNativeStructArray: ...\n"
     ));
-    out.push_str("@overload\n");
+    out.push_str("@_dynwinrt_overload\n");
     out.push_str(&format!(
-        "def create_{snake}_array(count_or_data: _Buffer) -> DynComNativeStructArray: ...\n"
+        "def create_{snake}_array(count_or_data: _Buffer) -> _DynComNativeStructArray: ...\n"
     ));
     out
 }
@@ -143,15 +143,15 @@ pub(super) fn render_native_union_pyi(layout: &NativeUnionLayout) -> String {
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
     out.push_str("import sys\n");
-    out.push_str("from typing import Any, Final, Literal, TypeAlias\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeUnion\n\n");
+    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, Literal as _DynWinRtLiteral, TypeAlias as _DynWinRtTypeAlias\n\n");
+    out.push_str("from dynwinrt.com import DynComNativeUnion as _DynComNativeUnion\n\n");
     out.push_str("if sys.version_info >= (3, 12):\n");
     out.push_str("    from collections.abc import Buffer as _Buffer\n");
     out.push_str("else:\n");
-    out.push_str("    _Buffer: TypeAlias = Any\n\n");
-    out.push_str(&format!("{layout_var}: Final[str]\n"));
+    out.push_str("    _Buffer: _DynWinRtTypeAlias = _DynWinRtAny\n\n");
+    out.push_str(&format!("{layout_var}: _DynWinRtFinal[str]\n"));
     out.push_str(&format!(
-        "{}: TypeAlias = DynComNativeUnion\n\n",
+        "{}: _DynWinRtTypeAlias = _DynComNativeUnion\n\n",
         layout.name
     ));
     out.push_str(&format!(
@@ -159,7 +159,7 @@ pub(super) fn render_native_union_pyi(layout: &NativeUnionLayout) -> String {
         layout.name
     ));
     out.push_str(&format!(
-        "def create_{snake}(active_field: Literal[{fields}], data: _Buffer | None = ...) -> DynComNativeUnion: ...\n"
+        "def create_{snake}(active_field: _DynWinRtLiteral[{fields}], data: _Buffer | None = ...) -> _DynComNativeUnion: ...\n"
     ));
     out
 }

@@ -283,16 +283,18 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
-    out.push_str("import operator\n");
-    out.push_str("from typing import Any, Final, SupportsIndex, TypeAlias\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeStruct, DynComNativeStructArray\n\n");
-    out.push_str(&format!("{layout_var}: Final[str] = {descriptor}\n\n"));
+    out.push_str("import operator as _dynwinrt_operator\n");
+    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, SupportsIndex as _DynWinRtSupportsIndex, TypeAlias as _DynWinRtTypeAlias\n\n");
+    out.push_str("from dynwinrt.com import DynComNativeStruct as _DynComNativeStruct, DynComNativeStructArray as _DynComNativeStructArray\n\n");
     out.push_str(&format!(
-        "{}: TypeAlias = DynComNativeStruct\n",
+        "{layout_var}: _DynWinRtFinal[str] = {descriptor}\n\n"
+    ));
+    out.push_str(&format!(
+        "{}: _DynWinRtTypeAlias = _DynComNativeStruct\n",
         layout.name
     ));
     out.push_str(&format!(
-        "{}Array: TypeAlias = DynComNativeStructArray\n\n",
+        "{}Array: _DynWinRtTypeAlias = _DynComNativeStructArray\n\n",
         layout.name
     ));
     out.push_str(&format!(
@@ -300,26 +302,26 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
         layout.name
     ));
     out.push_str(&format!(
-        "def create_{snake}(data: Any = None) -> DynComNativeStruct:\n"
+        "def create_{snake}(data: _DynWinRtAny = None) -> _DynComNativeStruct:\n"
     ));
     out.push_str("    if data is None:\n");
     out.push_str(&format!(
-        "        return DynComNativeStruct({layout_var})\n"
+        "        return _DynComNativeStruct({layout_var})\n"
     ));
     out.push_str(&format!(
-        "    return DynComNativeStruct.from_bytes({layout_var}, data)\n\n\n"
+        "    return _DynComNativeStruct.from_bytes({layout_var}, data)\n\n\n"
     ));
     out.push_str(&format!(
-        "def create_{snake}_array(count_or_data: Any) -> DynComNativeStructArray:\n"
+        "def create_{snake}_array(count_or_data: _DynWinRtAny) -> _DynComNativeStructArray:\n"
     ));
     out.push_str("    if isinstance(count_or_data, bool):\n");
     out.push_str("        raise TypeError('Expected an integer count or buffer, not bool')\n");
-    out.push_str("    if isinstance(count_or_data, SupportsIndex):\n");
+    out.push_str("    if isinstance(count_or_data, _DynWinRtSupportsIndex):\n");
     out.push_str(&format!(
-        "        return DynComNativeStructArray({layout_var}, operator.index(count_or_data))\n"
+        "        return _DynComNativeStructArray({layout_var}, _dynwinrt_operator.index(count_or_data))\n"
     ));
     out.push_str(&format!(
-        "    return DynComNativeStructArray.from_bytes({layout_var}, count_or_data)\n"
+        "    return _DynComNativeStructArray.from_bytes({layout_var}, count_or_data)\n"
     ));
     out
 }
@@ -331,11 +333,13 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
-    out.push_str("from typing import Any, Final, TypeAlias\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeUnion\n\n");
-    out.push_str(&format!("{layout_var}: Final[str] = {descriptor}\n\n"));
+    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, TypeAlias as _DynWinRtTypeAlias\n\n");
+    out.push_str("from dynwinrt.com import DynComNativeUnion as _DynComNativeUnion\n\n");
     out.push_str(&format!(
-        "{}: TypeAlias = DynComNativeUnion\n\n",
+        "{layout_var}: _DynWinRtFinal[str] = {descriptor}\n\n"
+    ));
+    out.push_str(&format!(
+        "{}: _DynWinRtTypeAlias = _DynComNativeUnion\n\n",
         layout.name
     ));
     out.push_str(&format!(
@@ -343,14 +347,14 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
         layout.name
     ));
     out.push_str(&format!(
-        "def create_{snake}(active_field: str, data: Any = None) -> DynComNativeUnion:\n"
+        "def create_{snake}(active_field: str, data: _DynWinRtAny = None) -> _DynComNativeUnion:\n"
     ));
     out.push_str("    if data is None:\n");
     out.push_str(&format!(
-        "        return DynComNativeUnion({layout_var}, active_field)\n"
+        "        return _DynComNativeUnion({layout_var}, active_field)\n"
     ));
     out.push_str(&format!(
-        "    return DynComNativeUnion.from_bytes({layout_var}, active_field, data)\n"
+        "    return _DynComNativeUnion.from_bytes({layout_var}, active_field, data)\n"
     ));
     out
 }
@@ -557,6 +561,7 @@ fn render_interface_py(
         "USIZE_FMT",
         "unwrap_com_input",
         "is_strict_index",
+        "native_struct_array_len",
         "normalize_string_buffer_count",
         "normalize_non_negative_count",
         "normalize_enumerator_count",
@@ -1176,9 +1181,11 @@ fn emit_method_py_named(
                 let count_expr = match &first_input_plan.element {
                     ComType::NativePod { .. } => {
                         if first_input_param.nullable {
-                            format!("(0 if {first_input_var} is None else len({first_input_var}))")
+                            format!(
+                                "(0 if {first_input_var} is None else native_struct_array_len({first_input_var}))"
+                            )
                         } else {
-                            format!("len({first_input_var})")
+                            format!("native_struct_array_len({first_input_var})")
                         }
                     }
                     ComType::Primitive(_)

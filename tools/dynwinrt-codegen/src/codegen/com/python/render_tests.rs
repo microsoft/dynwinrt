@@ -1061,9 +1061,9 @@ fn native_pod_create_array_accepts_supports_index_and_rejects_bool_at_runtime() 
     };
     let pod_py = super::render_native_pod_py(&pod_layout);
     assert!(
-        pod_py.contains("isinstance(count_or_data, SupportsIndex)")
-            && pod_py.contains("operator.index(count_or_data)"),
-        "create_my_point_array must check SupportsIndex and convert via operator.index:\n{pod_py}"
+        pod_py.contains("isinstance(count_or_data, _DynWinRtSupportsIndex)")
+            && pod_py.contains("_dynwinrt_operator.index(count_or_data)"),
+        "create_my_point_array must check aliased SupportsIndex and convert via aliased operator.index:\n{pod_py}"
     );
 
     let tmp = std::env::temp_dir().join(format!(
@@ -1257,15 +1257,17 @@ fn shared_count_parallel_with_native_pod_input_uses_len_and_unpacks_pod_output()
     let rendered = render_py_com_interface(&finalized).unwrap();
 
     assert!(
-        rendered.py.contains("_shared_count_2 = len(inputs)"),
-        "NativePod parallel input must compute count via len(inputs):\n{}",
+        rendered
+            .py
+            .contains("_shared_count_2 = native_struct_array_len(inputs)"),
+        "NativePod parallel input must compute count via native_struct_array_len(inputs):\n{}",
         rendered.py
     );
     assert!(
-        rendered
-            .py
-            .contains("_shared_count_2 = (0 if inputs is None else len(inputs))"),
-        "Nullable NativePod parallel input must guard None before len(inputs):\n{}",
+        rendered.py.contains(
+            "_shared_count_2 = (0 if inputs is None else native_struct_array_len(inputs))"
+        ),
+        "Nullable NativePod parallel input must guard None before native_struct_array_len(inputs):\n{}",
         rendered.py
     );
     assert!(
@@ -1487,4 +1489,353 @@ fn flag_selected_string_derives_identifier_param_when_not_at_index_zero() {
         "expected matching stub signature:\n{}",
         rendered.pyi
     );
+}
+
+#[test]
+fn shared_count_parallel_with_param_named_len_does_not_shadow_builtin_len() {
+    let pod_arch = NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            NativePodField {
+                name: "x".into(),
+                offset: 0,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+            NativePodField {
+                name: "y".into(),
+                offset: 4,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+        ],
+    };
+    let pod_layout = NativePodLayout {
+        namespace: "Tests.Com".into(),
+        name: "LenPod".into(),
+        initializers: vec![],
+        x86: pod_arch.clone(),
+        x64: pod_arch.clone(),
+        arm64: pod_arch,
+    };
+
+    let iface = base_interface(
+        "IPodLenShadow",
+        vec![ProjectedComMethod {
+            name: "CopyPods".into(),
+            vtable_index: 3,
+            params: vec![
+                ProjectedComParam {
+                    name: "inputs".into(),
+                    typ: ComType::TypedBuffer {
+                        element: Box::new(ComType::NativePod {
+                            layout: pod_layout.clone(),
+                        }),
+                    },
+                    direction: ComParamDirection::InputBuffer,
+                    surface_input: true,
+                    surface_result: false,
+                    nullable: false,
+                },
+                ProjectedComParam {
+                    name: "outputs".into(),
+                    typ: ComType::TypedBuffer {
+                        element: Box::new(ComType::NativePod {
+                            layout: pod_layout.clone(),
+                        }),
+                    },
+                    direction: ComParamDirection::CallerOutputBuffer,
+                    surface_input: false,
+                    surface_result: true,
+                    nullable: false,
+                },
+                ProjectedComParam {
+                    name: "count".into(),
+                    typ: ComType::Primitive(ComPrimitive::U32),
+                    direction: ComParamDirection::In,
+                    surface_input: false,
+                    surface_result: false,
+                    nullable: false,
+                },
+                // Visible parameter whose normalized Python name is literally `len`!
+                in_param("dwLen", ComType::Primitive(ComPrimitive::U32)),
+            ],
+            return_convention: ComReturnConvention::HResult,
+            results: vec![ProjectedComResult {
+                typ: ComType::TypedBuffer {
+                    element: Box::new(ComType::NativePod {
+                        layout: pod_layout.clone(),
+                    }),
+                },
+                source: ResultSource::Param(1),
+                conversion: ResultConversion::PlainArray,
+            }],
+            string_buffer: None,
+            typed_buffers: vec![
+                TypedBufferPlan {
+                    buffer_param_index: 0,
+                    element: ComType::NativePod {
+                        layout: pod_layout.clone(),
+                    },
+                    relation: TypedBufferRelation::Input {
+                        count_param_index: 2,
+                        actual_length_param_index: None,
+                        unit: BufferCountUnit::Elements,
+                    },
+                },
+                TypedBufferPlan {
+                    buffer_param_index: 1,
+                    element: ComType::NativePod {
+                        layout: pod_layout.clone(),
+                    },
+                    relation: TypedBufferRelation::CallerOutput {
+                        capacity_param_index: 2,
+                        actual_length_param_index: None,
+                        unit: BufferCountUnit::Elements,
+                        sizing: TypedBufferSizing::SingleCall,
+                    },
+                },
+            ],
+            shared_counts: vec![SharedCountPlan::Parallel {
+                count_param_index: 2,
+                input_param_indices: vec![0],
+                output_param_indices: vec![1],
+            }],
+            kind: ProjectedComMethodKind::Normal,
+            doc: None,
+        }],
+    );
+
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+    assert!(
+        rendered
+            .py
+            .contains("def copy_pods(self, inputs: Any, len: Any) -> Any:"),
+        "public parameter name `len` must be preserved:\n{}",
+        rendered.py
+    );
+    assert!(
+        rendered
+            .py
+            .contains("_shared_count_2 = native_struct_array_len(inputs)"),
+        "must call native_struct_array_len(inputs) instead of bare len(...):\n{}",
+        rendered.py
+    );
+
+    let tmp =
+        std::env::temp_dir().join(format!("dynwinrt-py-pod-len-shadow-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("com").join("tests").join("com");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(tmp.join("com").join("__init__.py"), "").unwrap();
+    std::fs::write(tmp.join("com").join("tests").join("__init__.py"), "").unwrap();
+    std::fs::write(pkg.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        tmp.join("com").join("_com_runtime.py"),
+        super::super::runtime::render_com_runtime_py(),
+    )
+    .unwrap();
+    for (rel, content) in &rendered.extra_files {
+        if rel.ends_with(".py") {
+            let full = tmp.join("com").join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+    }
+    std::fs::write(pkg.join("i_pod_len_shadow.py"), &rendered.py).unwrap();
+
+    let script = r#"
+import sys, types
+
+seen = []
+class _FakeGuid:
+    @staticmethod
+    def parse(s): return s
+class _FakeWinRTValue: pass
+class _FakeStruct:
+    def __init__(self, idx): self.idx = idx
+class _FakeStructArray:
+    def __init__(self, desc, count):
+        self._items = [_FakeStruct(i) for i in range(count)]
+    def __len__(self): return len(self._items)
+    def __getitem__(self, i): return self._items[i]
+    def __enter__(self): return self
+    def __exit__(self, et, ev, tb): return False
+    @staticmethod
+    def from_bytes(desc, data): return _FakeStructArray(desc, len(data) // 8)
+class _FakeMethodHandle:
+    def invoke(self, obj, args):
+        seen.append((args[0].kind, args[1].count, args[2].count))
+        return _FakeValue('out', count=args[1].count)
+class _FakeInterface:
+    @staticmethod
+    def register_iunknown(name, iid): return _FakeInterface()
+    def add_method_at(self, slot, name, sig): return self
+    def method(self, slot): return _FakeMethodHandle()
+class _FakeSig:
+    def add_input_buffer(self, *a, **kw): return self
+    def add_caller_output_buffer(self, *a, **kw): return self
+    def add_in(self, *a, **kw): return self
+class _FakeType:
+    @staticmethod
+    def native_struct(desc): return ('struct', desc)
+    @staticmethod
+    def u32(): return 'u32'
+class _FakeValue:
+    def __init__(self, kind, count=0): self.kind, self.count = kind, count
+    def cast(self, iid): return self
+    def to_native_struct_array(self, desc): return _FakeStructArray(desc, self.count)
+    @staticmethod
+    def from_native_struct_array(arr): return _FakeValue('NativeStructArray', count=len(arr))
+    @staticmethod
+    def from_caller_output_buffer(typ, count): return _FakeValue('CallerOutput', count=count)
+    @staticmethod
+    def from_u32(v): return _FakeValue('u32', count=int(v))
+
+m_root = types.ModuleType('dynwinrt')
+m_root.WinGUID = _FakeGuid
+m_root.DynWinRTValue = _FakeWinRTValue
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComAllocation = object
+m_com.DynComNativeStruct = _FakeStruct
+m_com.DynComNativeStructArray = _FakeStructArray
+m_com.DynComOwnedHandle = object
+m_com.from_winrt = lambda v: v
+m_com.project_as = lambda v, cls: cls._from_com_native(v)
+m_unsafe = types.ModuleType('dynwinrt.com.unsafe')
+m_unsafe.DynComInterface = _FakeInterface
+m_unsafe.DynComMethodHandle = _FakeMethodHandle
+m_unsafe.DynComMethodSig = _FakeSig
+m_unsafe.DynComType = _FakeType
+m_unsafe.DynComValue = _FakeValue
+m_unsafe.projection_iid = lambda cls: cls.IID
+m_unsafe.register_projection = lambda cls, iid: None
+sys.modules['dynwinrt'] = m_root
+sys.modules['dynwinrt.com'] = m_com
+sys.modules['dynwinrt.com.unsafe'] = m_unsafe
+
+from com.tests.com.i_pod_len_shadow import IPodLenShadow, create_len_pod_array
+obj = IPodLenShadow._from_com_native(_FakeValue('obj'))
+res = obj.copy_pods(create_len_pod_array(4), len=99)
+assert len(res) == 4
+assert seen == [('NativeStructArray', 4, 99)], f'unexpected: {seen}'
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python SharedCountPlan::Parallel parameter `len` shadow test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn native_pod_named_operator_or_supports_index_does_not_shadow_imports() {
+    let pod_arch = NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            NativePodField {
+                name: "a".into(),
+                offset: 0,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+            NativePodField {
+                name: "b".into(),
+                offset: 4,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+            },
+        ],
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "dynwinrt-py-pod-shadow-imports-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for (name, mod_file) in [
+        ("operator", "pod_operator.py"),
+        ("SupportsIndex", "pod_supports_index.py"),
+    ] {
+        let layout = NativePodLayout {
+            namespace: "Tests.Com".into(),
+            name: name.into(),
+            initializers: vec![],
+            x86: pod_arch.clone(),
+            x64: pod_arch.clone(),
+            arm64: pod_arch.clone(),
+        };
+        let py = super::render_native_pod_py(&layout);
+        let pyi = super::super::stubs::render_native_pod_pyi(&layout);
+        assert!(
+            py.contains("import operator as _dynwinrt_operator")
+                && py.contains("SupportsIndex as _DynWinRtSupportsIndex"),
+            "POD .py must alias runtime imports:\n{py}"
+        );
+        assert!(
+            pyi.contains("SupportsIndex as _DynWinRtSupportsIndex"),
+            "POD .pyi must alias typing imports:\n{pyi}"
+        );
+        std::fs::write(tmp.join(mod_file), &py).unwrap();
+    }
+
+    let script = r#"
+import sys, types
+
+class _FakeStruct:
+    def __init__(self, desc): self.desc = desc
+    @staticmethod
+    def from_bytes(desc, data): return _FakeStruct(desc)
+
+class _FakeStructArray:
+    def __init__(self, desc, count):
+        assert type(count) is int
+        self.count = count
+    def __len__(self): return self.count
+    @staticmethod
+    def from_bytes(desc, data): return _FakeStructArray(desc, len(data) // 8)
+
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComNativeStruct = _FakeStruct
+m_com.DynComNativeStructArray = _FakeStructArray
+sys.modules['dynwinrt'] = types.ModuleType('dynwinrt')
+sys.modules['dynwinrt.com'] = m_com
+
+class IndexOnly:
+    def __init__(self, n): self._n = n
+    def __index__(self): return self._n
+
+import pod_operator
+import pod_supports_index
+
+assert len(pod_operator.create_operator_array(IndexOnly(3))) == 3
+assert len(pod_supports_index.create_supports_index_array(IndexOnly(5))) == 5
+assert pod_operator.operator is _FakeStruct
+assert pod_supports_index.SupportsIndex is _FakeStruct
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python POD shadowed-name runtime check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
