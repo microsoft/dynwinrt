@@ -174,6 +174,7 @@ impl Outputs {
 enum Input<'a> {
     None,
     Bytes(&'a [u8]),
+    BytesExact(&'a [u8], u32),
     Frames(u32),
     Rect([i32; 4]),
 }
@@ -182,7 +183,7 @@ impl Input<'_> {
     fn kind(self) -> InputKind {
         match self {
             Self::None => InputKind::None,
-            Self::Bytes(_) => InputKind::Bytes,
+            Self::Bytes(_) | Self::BytesExact(_, _) => InputKind::Bytes,
             Self::Frames(_) => InputKind::Frames,
             Self::Rect(_) => InputKind::Rectangle,
         }
@@ -330,7 +331,7 @@ impl BorrowedCopyPlan {
         context.ensure_idle()?;
         let mut values = Values::default();
         match input {
-            Input::Bytes(bytes) => {
+            Input::Bytes(bytes) | Input::BytesExact(bytes, _) => {
                 checked_extent(bytes.len())?;
                 values
                     .data
@@ -467,6 +468,21 @@ impl BorrowedCopyPlan {
                             }
                             u32::try_from(data.len() / block)
                                 .map_err(|_| error("Audio frame count overflow"))?
+                        }
+                        (FrameInput::Bytes, Input::BytesExact(data, expected)) => {
+                            if data.len() % block != 0 {
+                                return Err(error(
+                                    "Audio data length must contain whole initialized-format frames",
+                                ));
+                            }
+                            let actual = u32::try_from(data.len() / block)
+                                .map_err(|_| error("Audio frame count overflow"))?;
+                            if actual != expected {
+                                return Err(error(
+                                    "Audio frame count does not match data length for the initialized format",
+                                ));
+                            }
+                            actual
                         }
                         (FrameInput::Frames, Input::Frames(frames)) => frames,
                         _ => return Err(error("Invalid frame input source")),
@@ -607,7 +623,7 @@ impl BorrowedCopyPlan {
                 extent.read(run.values.pointer(&pointer.0)?).map(Some)
             }
             Transfer::Write { pointer, .. } => {
-                let Input::Bytes(data) = run.input else {
+                let (Input::Bytes(data) | Input::BytesExact(data, _)) = run.input else {
                     return Err(error("Missing staged input bytes"));
                 };
                 extent.write(run.values.pointer(&pointer.0)?, data)?;
@@ -760,6 +776,21 @@ impl BorrowedCopyPlan {
             context,
             object,
             Input::Bytes(data),
+        )
+        .and_then(void)
+    }
+    pub fn write_frames_copy_exact(
+        &self,
+        context: &Identity,
+        object: &IUnknown,
+        data: &[u8],
+        expected_frames: u32,
+    ) -> result::Result<()> {
+        self.execute(
+            OperationId::WriteFramesCopy,
+            context,
+            object,
+            Input::BytesExact(data, expected_frames),
         )
         .and_then(void)
     }

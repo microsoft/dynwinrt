@@ -760,3 +760,35 @@ fn borrowed_copy_unknown_initialization_and_finalizer_successes_fail_closed() {
     assert_eq!(count(&fixture, "render.release"), 1);
     assert!(context.ensure_idle().is_err());
 }
+
+#[test]
+fn borrowed_copy_write_frames_copy_exact_validates_frame_count_before_acquire() {
+    let fixture = CopyFixture::default();
+    let context = initialized(&fixture, 0, 0);
+    let (render, service_context) = service(&fixture, &context, AUDIO_RENDER).unwrap();
+    let plan = plan(CopyKind::AudioRender);
+
+    // Mismatched explicit frame count fails closed before acquiring native storage.
+    assert!(
+        plan.write_frames_copy_exact(&service_context, &render, &[1, 2, 3, 4, 5, 6, 7, 8], 1)
+            .is_err()
+    );
+    assert!(
+        plan.write_frames_copy_exact(&service_context, &render, &[], 1)
+            .is_err()
+    );
+    assert_eq!(count(&fixture, "render.acquire"), 0);
+    assert!(service_context.ensure_idle().is_ok());
+
+    // Zero frames with empty payload is a validated no-op.
+    plan.write_frames_copy_exact(&service_context, &render, &[], 0)
+        .unwrap();
+    assert_eq!(count(&fixture, "render.acquire"), 0);
+
+    // Matching explicit frame count succeeds and writes exact bytes.
+    let payload = [10u8, 20, 30, 40, 50, 60, 70, 80];
+    plan.write_frames_copy_exact(&service_context, &render, &payload, 2)
+        .unwrap();
+    assert_eq!(count(&fixture, "render.acquire"), 1);
+    assert_eq!(&fixture.bytes()[..8], &payload);
+}

@@ -37,9 +37,12 @@ DynComStatStg = _native_com.DynComStatStg
 DynComFormatEtc = _native_com.DynComFormatEtc
 DynComStgMedium = _native_com.DynComStgMedium
 DynComAudioFormat = _native_com.DynComAudioFormat
+DynComCapturePacketCopy = _native_com.DynComCapturePacketCopy
+DynComBitmapCopy = _native_com.DynComBitmapCopy
 DynComSinkHandle = _native_com.DynComSinkHandle
 initialize_com = _native_com.initialize_com
 uninitialize_com = _native_com.uninitialize_com
+activate_audio_interface_async = _native_com.activate_audio_interface_async
 to_capsule = _native_com.to_capsule
 from_capsule = _native_com.from_capsule
 from_winrt = _native_com.from_winrt
@@ -70,9 +73,12 @@ __all__ = [
     "DynComFormatEtc",
     "DynComStgMedium",
     "DynComAudioFormat",
+    "DynComCapturePacketCopy",
+    "DynComBitmapCopy",
     "DynComSinkHandle",
     "initialize_com",
     "uninitialize_com",
+    "activate_audio_interface_async",
     "project_as",
     "to_capsule",
     "from_capsule",

@@ -19,6 +19,8 @@ from .. import (
     ComApartment as ComApartment,
     DynComAllocation as DynComAllocation,
     DynComAudioFormat as DynComAudioFormat,
+    DynComBitmapCopy as DynComBitmapCopy,
+    DynComCapturePacketCopy as DynComCapturePacketCopy,
     DynComDispatchInvokeResult as DynComDispatchInvokeResult,
     DynComDispatchParams as DynComDispatchParams,
     DynComExcepInfo as DynComExcepInfo,
@@ -34,6 +36,7 @@ from .. import (
     DynComStatStg as DynComStatStg,
     DynComStgMedium as DynComStgMedium,
     DynComVariant as DynComVariant,
+    activate_audio_interface_async as activate_audio_interface_async,
     from_capsule as from_capsule,
     from_winrt as from_winrt,
     initialize_com as initialize_com,
@@ -71,6 +74,8 @@ DynComMethodSig = _native_com.DynComMethodSig
 DynComInterface = _native_com.DynComInterface
 DynComMethodHandle = _native_com.DynComMethodHandle
 DynComValue = _native_com.DynComValue
+DynComBorrowedCopyPlan = _native_com.DynComBorrowedCopyPlan
+DynComAsync = _native_com.DynComAsync
 
 __all__ = [
     "COINIT_MULTITHREADED",
@@ -97,9 +102,12 @@ __all__ = [
     "DynComFormatEtc",
     "DynComStgMedium",
     "DynComAudioFormat",
+    "DynComCapturePacketCopy",
+    "DynComBitmapCopy",
     "DynComSinkHandle",
     "initialize_com",
     "uninitialize_com",
+    "activate_audio_interface_async",
     "co_create_instance",
     "co_get_class_object",
     "co_get_malloc",
@@ -121,6 +129,8 @@ __all__ = [
     "DynComInterface",
     "DynComMethodHandle",
     "DynComValue",
+    "DynComBorrowedCopyPlan",
+    "DynComAsync",
     "register_projection",
     "projection_iid",
     "project_as",

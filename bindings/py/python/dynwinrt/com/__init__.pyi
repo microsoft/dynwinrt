@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import asyncio
 import sys
 from collections.abc import Mapping, Sequence
 from types import TracebackType
@@ -49,9 +50,12 @@ __all__ = [
     "DynComFormatEtc",
     "DynComStgMedium",
     "DynComAudioFormat",
+    "DynComCapturePacketCopy",
+    "DynComBitmapCopy",
     "DynComSinkHandle",
     "initialize_com",
     "uninitialize_com",
+    "activate_audio_interface_async",
     "project_as",
     "to_capsule",
     "from_capsule",
@@ -793,6 +797,36 @@ class DynComAudioFormat:
 
 
 @final
+class DynComCapturePacketCopy:
+    @property
+    def kind(self) -> Literal["data", "silent"]: ...
+    @property
+    def data(self) -> bytes | None: ...
+    @property
+    def frames(self) -> int: ...
+    @property
+    def flags(self) -> int: ...
+    @property
+    def timestamps_valid(self) -> bool: ...
+    @property
+    def device_position(self) -> int | None: ...
+    @property
+    def qpc_position(self) -> int | None: ...
+
+
+@final
+class DynComBitmapCopy:
+    @property
+    def data(self) -> bytes: ...
+    @property
+    def width(self) -> int: ...
+    @property
+    def height(self) -> int: ...
+    @property
+    def stride(self) -> int: ...
+
+
+@final
 class DynComSinkHandle:
     @property
     def value(self) -> DynComValue: ...
@@ -820,6 +854,10 @@ class DynComSinkHandle:
 
 def initialize_com(apartment_type: SupportsIndex = ...) -> None: ...
 def uninitialize_com() -> None: ...
+def activate_audio_interface_async(
+    device_interface_path: str,
+    interface_iid: _GuidLike,
+) -> asyncio.Future[DynComValue]: ...
 def project_as(value: object, interface_cls: type[_T]) -> _T: ...
 def to_capsule(value: object, name: str = ...) -> _CapsuleType: ...
 def from_capsule(
