@@ -1402,4 +1402,3 @@ com_unsafe.copy_callback_guid(123)  # pyright: ignore[reportArgumentType]
                 timeout=60,
             )
             assert pr.returncode == 0, f"pyright {py_ver}:\n" + pr.stdout + pr.stderr
-
