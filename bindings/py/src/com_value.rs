@@ -26,7 +26,7 @@ use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_NOINTERFACE};
 use windows::Win32::System::Com::{CoTaskMemFree, IMalloc};
 use windows::core::{BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface as _, PCWSTR};
 
-use crate::com::{DynComType, map_com_error, map_com_windows_error};
+use crate::com::{DynComType, map_com_error};
 #[cfg(test)]
 use crate::com_automation::value_has_com_interfaces_off_gil;
 use crate::com_automation::{
@@ -57,11 +57,11 @@ use crate::com_structs::{
     NativeStructArrayLease, NativeStructInner, NativeStructLease, NativeUnionInner,
     NativeUnionLease, parse_native_struct_descriptor,
 };
-use crate::errors::{map_dynwinrt_error, map_windows_error};
+use crate::errors::map_windows_error;
 use crate::runtime::{
     ApartmentCategory, DetachedValue, DynWinRTValue, SameThreadNative, WinGUID,
     current_apartment_category, current_managed_sta_epoch, detach_native,
-    log_unsafe_native_owner_drop, total_managed_apartment_depth, tracked_detached_value,
+    log_unsafe_native_owner_drop, total_managed_apartment_depth,
 };
 
 // ======================================================================
@@ -74,6 +74,7 @@ pub(crate) enum ForeignDropPayload {
         imalloc_ptr: Option<usize>,
         context_slots: Vec<OwnedContextSlot>,
     },
+    ContextSlot(OwnedContextSlot),
     Variant {
         value: NativeSend<dynwinrt::com::VariantValue>,
         context_slots: Vec<OwnedContextSlot>,
@@ -209,16 +210,7 @@ pub(crate) fn enqueue_foreign_payload(
     log_unsafe_native_owner_drop();
 }
 
-pub(crate) fn enqueue_foreign_com_drop(
-    queue: &Option<Arc<ForeignComDropQueue>>,
-    owner: ComOwner,
-    raw_unk: *mut c_void,
-    tracked: bool,
-) {
-    enqueue_foreign_drop_impl(queue, owner, raw_unk, None, Vec::new(), tracked);
-}
-
-fn enqueue_foreign_com_drop_with_slots(
+pub(crate) fn enqueue_foreign_com_drop_with_slots(
     queue: &Option<Arc<ForeignComDropQueue>>,
     owner: ComOwner,
     raw_unk: *mut c_void,
@@ -332,6 +324,10 @@ pub(crate) fn drain_foreign_com_drops(py: Option<Python<'_>>) -> usize {
                         None => release_entry((unk, NativeSend(context_slots))),
                     }
                 }
+                ForeignDropPayload::ContextSlot(slot) => match py {
+                    Some(py) => detach_native(py, slot, drop),
+                    None => drop(slot),
+                },
                 ForeignDropPayload::Variant {
                     value,
                     context_slots,
@@ -1182,33 +1178,6 @@ impl ComValueInner {
                 "Cannot borrow writable DynComValue buffer concurrently or alias it twice in the same COM invocation",
             )),
         }
-    }
-
-    pub(crate) fn pin_com_receiver_raw(
-        self: &Arc<Self>,
-        operation: &str,
-    ) -> PyResult<(*mut c_void, ComInvocationPin)> {
-        let state = self.lock_live_state(operation)?;
-        if state.releasing {
-            return Err(PyRuntimeError::new_err(
-                "DynComValue is currently being released",
-            ));
-        }
-        let raw_ptr = match state.value.as_deref().map(|holder| &holder.0) {
-            Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(unk)))
-                if !unk.as_raw().is_null() =>
-            {
-                unk.as_raw()
-            }
-            _ => {
-                return Err(PyTypeError::new_err(format!(
-                    "{operation} requires a live COM object DynComValue"
-                )));
-            }
-        };
-        let pin = self.acquire_shared_lease(ExternalLease::None)?;
-        drop(state);
-        Ok((raw_ptr, pin))
     }
 
     pub(crate) fn pin_com_receiver_with_context(
@@ -2107,13 +2076,6 @@ impl DynComValue {
         self.inner.release_detached(py)
     }
 
-    pub(crate) fn pin_receiver_raw(
-        &self,
-        operation: &str,
-    ) -> PyResult<(*mut c_void, ComInvocationPin)> {
-        self.inner.pin_com_receiver_raw(operation)
-    }
-
     pub(crate) fn pin_receiver_with_context(
         &self,
         operation: &str,
@@ -2138,47 +2100,76 @@ impl DynComValue {
     }
 
     pub(crate) fn to_winrt_value_impl(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        let (raw_obj, pin) = self.pin_receiver_raw("DynComValue.to_winrt_value()")?;
-        let detached = detach_native(py, (RawComPtr(raw_obj), pin), |(ptr, pin)| {
-            let res = (|| {
-                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
-                        windows::Win32::Foundation::E_POINTER,
-                    ))
-                })?;
-                DetachedValue::resolve(dynwinrt::WinRTValue::Object(borrowed.clone()))
-            })();
-            drop(pin);
-            res
-        })
-        .map_err(map_dynwinrt_error)?;
-        tracked_detached_value(py, detached)
+        let (raw_obj, pin, slot) =
+            self.pin_receiver_with_context("DynComValue.to_winrt_value()")?;
+        let (detached, slot) =
+            detach_native(py, (RawComPtr(raw_obj), pin, slot), |(ptr, pin, slot)| {
+                let res = (|| {
+                    let borrowed =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                windows::Win32::Foundation::E_POINTER,
+                            ))
+                        })?;
+                    slot.ensure_tracked_idle_off_gil(borrowed)?;
+                    let detached =
+                        DetachedValue::resolve(dynwinrt::WinRTValue::Object(borrowed.clone()))?;
+                    Ok::<NativeSend<(DetachedValue, OwnedContextSlot)>, dynwinrt::Error>(
+                        NativeSend((detached, slot)),
+                    )
+                })();
+                drop(pin);
+                res
+            })
+            .map_err(map_com_error)?
+            .0;
+        crate::runtime::tracked_detached_value_with_com_context(
+            py,
+            detached,
+            crate::com_borrowed::RetainedComContextSlot::new(slot),
+        )
     }
 
     fn cast_impl(&self, py: Python<'_>, iid: &Bound<'_, PyAny>, operation: &str) -> PyResult<Self> {
         drain_foreign_com_drops(Some(py));
         let target_iid = parse_guid(iid, "iid")?;
-        let (raw_obj, pin) = self.pin_receiver_raw(operation)?;
-        let queried = detach_native(py, (RawComPtr(raw_obj), pin), move |(ptr, pin)| {
-            let res = (|| {
-                let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-                })?;
-                let mut raw = std::ptr::null_mut();
-                let hr = unsafe { object.query(&target_iid, &mut raw) };
-                if hr.is_err() {
-                    return Err(dynwinrt::com::com_error_from_hresult(hr));
-                }
-                if raw.is_null() {
-                    return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
-                }
-                Ok(unsafe { IUnknown::from_raw(raw) })
-            })();
-            drop(pin);
-            res
-        })
-        .map_err(map_com_windows_error)?;
-        Self::from_com_object(queried)
+        let (raw_obj, pin, slot) = self.pin_receiver_with_context(operation)?;
+        let (queried, slot) = detach_native(
+            py,
+            (RawComPtr(raw_obj), pin, slot),
+            move |(ptr, pin, slot)| {
+                let res = (|| {
+                    let object =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                windows::Win32::Foundation::E_POINTER,
+                            ))
+                        })?;
+                    slot.ensure_tracked_idle_off_gil(object)?;
+                    let mut raw = std::ptr::null_mut();
+                    let hr = unsafe { object.query(&target_iid, &mut raw) };
+                    if hr.is_err() {
+                        return Err(dynwinrt::Error::WindowsError(
+                            dynwinrt::com::com_error_from_hresult(hr),
+                        ));
+                    }
+                    if raw.is_null() {
+                        return Err(dynwinrt::Error::WindowsError(
+                            dynwinrt::com::com_error_from_hresult(E_NOINTERFACE),
+                        ));
+                    }
+                    Ok::<NativeSend<(IUnknown, OwnedContextSlot)>, dynwinrt::Error>(NativeSend((
+                        unsafe { IUnknown::from_raw(raw) },
+                        slot,
+                    )))
+                })();
+                drop(pin);
+                res
+            },
+        )
+        .map_err(map_com_error)?
+        .0;
+        Self::from_com_object_with_slot(queried, slot)
     }
 }
 
@@ -2532,11 +2523,14 @@ impl DynComValue {
     /// Bridge a live COM object `DynWinRTValue` into an independent,
     /// apartment-bound `+1` `DynComValue`.
     #[staticmethod]
-    fn from_winrt_value(value: &Bound<'_, DynWinRTValue>) -> PyResult<Self> {
-        let unk = value
+    fn from_winrt_value(py: Python<'_>, value: &Bound<'_, DynWinRTValue>) -> PyResult<Self> {
+        let (unk, slot) = value
             .get()
-            .extract_com_iunknown("DynComValue.from_winrt_value()")?;
-        Self::from_com_object(unk)
+            .extract_com_iunknown_with_context(py, "DynComValue.from_winrt_value()")?;
+        match slot {
+            Some(slot) => Self::from_com_object_with_slot(unk, slot),
+            None => Self::from_com_object(unk),
+        }
     }
 
     // -- Native structs, unions, owned handles, allocations & counted buffers --
@@ -3033,31 +3027,50 @@ impl DynComValue {
 
     /// QueryInterface for `iid`, returning `None` on `E_NOINTERFACE`.
     fn try_cast(&self, py: Python<'_>, iid: &Bound<'_, PyAny>) -> PyResult<Option<Self>> {
+        drain_foreign_com_drops(Some(py));
         let target_iid = parse_guid(iid, "iid")?;
-        let (raw_obj, pin) = self.pin_receiver_raw("DynComValue.try_cast()")?;
-        let queried = detach_native(py, (RawComPtr(raw_obj), pin), move |(ptr, pin)| {
-            let res = (|| {
-                let object = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
-                })?;
-                let mut raw = std::ptr::null_mut();
-                let hr = unsafe { object.query(&target_iid, &mut raw) };
-                if hr == E_NOINTERFACE {
-                    return Ok(None);
-                }
-                if hr.is_err() {
-                    return Err(dynwinrt::com::com_error_from_hresult(hr));
-                }
-                if raw.is_null() {
-                    return Ok(None);
-                }
-                Ok(Some(unsafe { IUnknown::from_raw(raw) }))
-            })();
-            drop(pin);
-            res
-        })
-        .map_err(map_com_windows_error)?;
-        queried.map(Self::from_com_object).transpose()
+        let (raw_obj, pin, slot) = self.pin_receiver_with_context("DynComValue.try_cast()")?;
+        let queried = detach_native(
+            py,
+            (RawComPtr(raw_obj), pin, slot),
+            move |(ptr, pin, slot)| {
+                let res = (|| {
+                    let object =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                windows::Win32::Foundation::E_POINTER,
+                            ))
+                        })?;
+                    slot.ensure_tracked_idle_off_gil(object)?;
+                    let mut raw = std::ptr::null_mut();
+                    let hr = unsafe { object.query(&target_iid, &mut raw) };
+                    if hr == E_NOINTERFACE {
+                        drop(slot);
+                        return Ok(NativeSend(None));
+                    }
+                    if hr.is_err() {
+                        drop(slot);
+                        return Err(dynwinrt::Error::WindowsError(
+                            dynwinrt::com::com_error_from_hresult(hr),
+                        ));
+                    }
+                    if raw.is_null() {
+                        drop(slot);
+                        return Ok(NativeSend(None));
+                    }
+                    Ok::<NativeSend<Option<(IUnknown, OwnedContextSlot)>>, dynwinrt::Error>(
+                        NativeSend(Some((unsafe { IUnknown::from_raw(raw) }, slot))),
+                    )
+                })();
+                drop(pin);
+                res
+            },
+        )
+        .map_err(map_com_error)?
+        .0;
+        queried
+            .map(|(obj, slot)| Self::from_com_object_with_slot(obj, slot))
+            .transpose()
     }
 
     // -- Lifetime & context manager --

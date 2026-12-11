@@ -94,6 +94,10 @@ pub(crate) fn borrowed_invalid_argument(message: impl Into<String>) -> dynwinrt:
 }
 
 impl OwnedContextSlot {
+    pub(crate) fn owner(&self) -> ComOwner {
+        self.owner
+    }
+
     /// Query canonical `IUnknown` and bind to the thread-local shared
     /// `ComContextSlot`. MUST be called off-GIL on `owner.thread`.
     pub(crate) fn for_object_off_gil(object: &IUnknown, owner: ComOwner) -> Self {
@@ -336,6 +340,75 @@ pub(crate) fn clone_slots_on_owner_thread(
         cloned.push(slot.clone_on_owner_thread(action)?);
     }
     Ok(cloned)
+}
+
+/// Thread-safe RAII holder for an `OwnedContextSlot` retained on non-COM
+/// carriers (`DynWinRTValue`) that may be released or dropped on a foreign
+/// thread. On the owner thread, drops off-GIL via `drop_detached_if_attached`;
+/// on a foreign thread, routes back through the owner's `ForeignComDropQueue`.
+pub(crate) struct RetainedComContextSlot {
+    owner: ComOwner,
+    slot: Option<OwnedContextSlot>,
+    foreign_drops: Option<std::sync::Arc<crate::com_value::ForeignComDropQueue>>,
+}
+
+impl RetainedComContextSlot {
+    pub(crate) fn new(slot: OwnedContextSlot) -> Self {
+        let owner = slot.owner();
+        Self {
+            owner,
+            slot: Some(slot),
+            foreign_drops: crate::com_value::current_thread_foreign_drops(),
+        }
+    }
+
+    pub(crate) fn is_same_owner(&self) -> bool {
+        self.owner == ComOwner::current()
+    }
+
+    pub(crate) fn clone_slot_on_owner_thread(&self, action: &str) -> PyResult<OwnedContextSlot> {
+        let slot = self.slot.as_ref().ok_or_else(|| {
+            PyRuntimeError::new_err(format!("{action}: COM context slot has been released"))
+        })?;
+        slot.clone_on_owner_thread(action)
+    }
+
+    pub(crate) fn try_clone_on_owner_thread(&self) -> Option<Self> {
+        if !self.is_same_owner() {
+            return None;
+        }
+        let cloned = self
+            .slot
+            .as_ref()?
+            .clone_on_owner_thread("RetainedComContextSlot::clone")
+            .ok()?;
+        Some(Self {
+            owner: self.owner,
+            slot: Some(cloned),
+            foreign_drops: self.foreign_drops.clone(),
+        })
+    }
+}
+
+impl Drop for RetainedComContextSlot {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        if self.owner == ComOwner::current() {
+            crate::com_automation::drop_detached_if_attached(slot);
+        } else if std::thread::current().id() != self.owner.thread {
+            crate::com_value::enqueue_foreign_payload(
+                &self.foreign_drops,
+                self.owner,
+                crate::com_value::ForeignDropPayload::ContextSlot(slot),
+                false,
+            );
+        } else {
+            std::mem::forget(slot);
+            log_unsafe_native_owner_drop();
+        }
+    }
 }
 
 // ======================================================================

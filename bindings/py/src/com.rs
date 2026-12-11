@@ -52,10 +52,10 @@ use crate::com_structs::{
 };
 use crate::com_value::{
     ComInvocationPin, ComOwner, DynComValue, FOREIGN_DROP_DRAIN_TIMEOUT, ForeignComDropQueue,
-    PinnedComArg, PyOutputContract, RawComPtr, current_thread_foreign_drops,
+    ForeignDropPayload, PinnedComArg, PyOutputContract, RawComPtr, current_thread_foreign_drops,
     current_tracked_live_handles, decrement_tracked_handle, drain_com_apartment_values,
-    drain_foreign_com_drops, enqueue_foreign_com_drop, has_pending_apartment_values,
-    increment_tracked_handle, wait_for_foreign_com_drops,
+    drain_foreign_com_drops, enqueue_foreign_com_drop_with_slots, enqueue_foreign_payload,
+    has_pending_apartment_values, increment_tracked_handle, wait_for_foreign_com_drops,
 };
 use crate::errors::{map_dynwinrt_error, map_windows_error};
 
@@ -543,27 +543,38 @@ fn get_error_info(py: Python<'_>) -> PyResult<Option<DynComValue>> {
 #[pyo3(signature = (error_info=None))]
 fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -> PyResult<()> {
     let pinned = error_info
-        .map(|value| value.get().pin_receiver_raw("set_error_info()"))
+        .map(|value| value.get().pin_receiver_with_context("set_error_info()"))
         .transpose()?;
-    let payload = pinned.map(|(raw, pin)| (RawComPtr(raw), pin));
-    detach_native(py, payload, |arg| {
-        let (native_val, pin) = match arg {
-            Some((ptr, pin)) => {
-                let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
-                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
-                });
-                match borrowed {
-                    Ok(b) => (Some(dynwinrt::WinRTValue::Object(b.clone())), Some(pin)),
+    let payload = pinned.map(|(raw, pin, slot)| (RawComPtr(raw), pin, slot));
+    detach_native(py, NativeSend(payload), |NativeSend(arg)| {
+        let (native_val, pin, slot) = match arg {
+            Some((ptr, pin, slot)) => {
+                let checked = (|| {
+                    let borrowed =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    slot.ensure_tracked_idle_off_gil(borrowed)?;
+                    Ok::<dynwinrt::WinRTValue, dynwinrt::Error>(dynwinrt::WinRTValue::Object(
+                        borrowed.clone(),
+                    ))
+                })();
+                match checked {
+                    Ok(val) => (Some(val), Some(pin), Some(slot)),
                     Err(err) => {
+                        drop(slot);
                         drop(pin);
                         return Err(err);
                     }
                 }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let res = dynwinrt::com::set_error_info(native_val.as_ref());
         drop(native_val);
+        drop(slot);
         drop(pin);
         res
     })
@@ -2000,37 +2011,50 @@ fn clone_com_receiver_detached(
     py: Python<'_>,
     com_val: &Bound<'_, DynComValue>,
     operation: &str,
-) -> PyResult<IUnknown> {
-    let (raw_ptr, pin) = com_val.get().pin_receiver_raw(operation)?;
-    detach_native(py, (RawComPtr(raw_ptr), pin), |(ptr, pin)| {
+) -> PyResult<(IUnknown, OwnedContextSlot)> {
+    let (raw_ptr, pin, slot) = com_val.get().pin_receiver_with_context(operation)?;
+    let pair = detach_native(py, (RawComPtr(raw_ptr), pin, slot), |(ptr, pin, slot)| {
         let res = (|| {
-            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-            Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+            let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+            })?;
+            slot.ensure_tracked_idle_off_gil(borrowed)?;
+            Ok::<NativeSend<(IUnknown, OwnedContextSlot)>, dynwinrt::Error>(NativeSend((
+                borrowed.clone(),
+                slot,
+            )))
         })();
         drop(pin);
         res
     })
-    .map_err(map_com_windows_error)
+    .map_err(map_com_error)?
+    .0;
+    Ok(pair)
 }
 
-fn extract_iunknown_from_any(
+fn extract_iunknown_with_context(
     py: Python<'_>,
     value: &Bound<'_, PyAny>,
     operation: &str,
-) -> PyResult<IUnknown> {
+) -> PyResult<(IUnknown, Option<OwnedContextSlot>)> {
     if let Ok(com_val) = value.cast::<DynComValue>() {
-        return clone_com_receiver_detached(py, com_val, operation);
+        let (unk, slot) = clone_com_receiver_detached(py, com_val, operation)?;
+        return Ok((unk, Some(slot)));
     }
     if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
-        return winrt_val.get().extract_com_iunknown(operation);
+        return winrt_val
+            .get()
+            .extract_com_iunknown_with_context(py, operation);
     }
     if let Some(inner) = value.getattr_opt("_obj")? {
         if let Ok(com_val) = inner.cast::<DynComValue>() {
-            return clone_com_receiver_detached(py, com_val, operation);
+            let (unk, slot) = clone_com_receiver_detached(py, com_val, operation)?;
+            return Ok((unk, Some(slot)));
         }
         if let Ok(winrt_val) = inner.cast::<DynWinRTValue>() {
-            return winrt_val.get().extract_com_iunknown(operation);
+            return winrt_val
+                .get()
+                .extract_com_iunknown_with_context(py, operation);
         }
     }
     Err(PyTypeError::new_err(format!(
@@ -2040,16 +2064,26 @@ fn extract_iunknown_from_any(
 }
 
 #[pyfunction]
-fn from_winrt(value: &Bound<'_, PyAny>) -> PyResult<DynComValue> {
+fn from_winrt(py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<DynComValue> {
     if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
-        let unk = winrt_val.get().extract_com_iunknown("from_winrt()")?;
-        return DynComValue::from_com_object(unk);
+        let (unk, slot) = winrt_val
+            .get()
+            .extract_com_iunknown_with_context(py, "from_winrt()")?;
+        return match slot {
+            Some(slot) => DynComValue::from_com_object_with_slot(unk, slot),
+            None => DynComValue::from_com_object(unk),
+        };
     }
     if let Some(inner) = value.getattr_opt("_obj")?
         && let Ok(winrt_val) = inner.cast::<DynWinRTValue>()
     {
-        let unk = winrt_val.get().extract_com_iunknown("from_winrt()")?;
-        return DynComValue::from_com_object(unk);
+        let (unk, slot) = winrt_val
+            .get()
+            .extract_com_iunknown_with_context(py, "from_winrt()")?;
+        return match slot {
+            Some(slot) => DynComValue::from_com_object_with_slot(unk, slot),
+            None => DynComValue::from_com_object(unk),
+        };
     }
     Err(PyTypeError::new_err(format!(
         "from_winrt() requires a DynWinRTValue or generated WinRT wrapper, not {}",
@@ -2088,6 +2122,7 @@ struct CapsuleInner {
     state: CapsuleState,
     borrows: usize,
     raw_unk: usize,
+    context_slot: Option<OwnedContextSlot>,
     /// Non-owning pointer to the live PyCapsuleObject, valid ONLY while
     /// `com_capsule_destructor` has not begun and adoption has not detached
     /// context. Always accessed under `CAPSULE_REGISTRY` -> `ctx.inner`.
@@ -2181,7 +2216,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
         let Some(ctx) = weak.upgrade() else {
             continue;
         };
-        let (raw_unk, was_tracked) = {
+        let (raw_unk, context_slot, was_tracked) = {
             let _reg = CAPSULE_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2194,6 +2229,7 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
             }
             guard.state = CapsuleState::Consumed;
             let raw_unk = std::mem::replace(&mut guard.raw_unk, 0);
+            let context_slot = guard.context_slot.take();
             let was_tracked = std::mem::replace(&mut guard.tracked, false);
             // Invalidate the public PyCapsule header pointer and name immediately so
             // C-API / ctypes callers cannot retrieve a dangling IUnknown*. Do NOT
@@ -2221,15 +2257,23 @@ fn drain_com_apartment_capsules(py: Python<'_>) -> PyResult<bool> {
                     }
                 }
             }
-            (raw_unk, was_tracked)
+            (raw_unk, context_slot, was_tracked)
         };
         drained_any = true;
-        if raw_unk != 0 {
+        if raw_unk != 0 || context_slot.is_some() {
             if ctx.owner == current {
-                detach_native(py, RawComPtr(raw_unk as *mut c_void), |ptr| {
-                    drop(unsafe { IUnknown::from_raw(ptr.0) });
-                });
+                detach_native(
+                    py,
+                    (RawComPtr(raw_unk as *mut c_void), NativeSend(context_slot)),
+                    |(ptr, slot)| {
+                        if !ptr.0.is_null() {
+                            drop(unsafe { IUnknown::from_raw(ptr.0) });
+                        }
+                        drop(slot);
+                    },
+                );
             } else {
+                std::mem::forget(context_slot);
                 log_unsafe_native_owner_drop();
             }
         }
@@ -2290,7 +2334,7 @@ unsafe extern "C" fn com_capsule_destructor(capsule: *mut ffi::PyObject) {
             return;
         }
         let _saved_err = SavedPyErr::save();
-        let (ctx, raw_unk, was_tracked) = {
+        let (ctx, raw_unk, context_slot, was_tracked) = {
             let _reg = CAPSULE_REGISTRY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2311,35 +2355,67 @@ unsafe extern "C" fn com_capsule_destructor(capsule: *mut ffi::PyObject) {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.capsule_obj = 0;
-            let (raw_unk, was_tracked) = if guard.state == CapsuleState::Consumed {
-                (0, std::mem::replace(&mut guard.tracked, false))
+            let (raw_unk, context_slot, was_tracked) = if guard.state == CapsuleState::Consumed {
+                (
+                    0,
+                    guard.context_slot.take(),
+                    std::mem::replace(&mut guard.tracked, false),
+                )
             } else {
                 guard.state = CapsuleState::Consumed;
                 (
                     std::mem::replace(&mut guard.raw_unk, 0),
+                    guard.context_slot.take(),
                     std::mem::replace(&mut guard.tracked, false),
                 )
             };
             drop(guard);
-            (ctx, raw_unk, was_tracked)
+            (ctx, raw_unk, context_slot, was_tracked)
         };
         if raw_unk != 0 {
             let raw_ptr = raw_unk as *mut c_void;
             if ctx.owner == ComOwner::current() {
-                drop(IUnknown::from_raw(raw_ptr));
+                crate::com_automation::drop_detached_if_attached(NativeSend((
+                    IUnknown::from_raw(raw_ptr),
+                    context_slot,
+                )));
                 if was_tracked {
                     decrement_tracked_handle(&ctx.foreign_drops);
                 }
             } else if thread::current().id() != ctx.owner.thread {
-                enqueue_foreign_com_drop(&ctx.foreign_drops, ctx.owner, raw_ptr, was_tracked);
+                enqueue_foreign_com_drop_with_slots(
+                    &ctx.foreign_drops,
+                    ctx.owner,
+                    raw_ptr,
+                    context_slot.into_iter().collect(),
+                    was_tracked,
+                );
             } else {
+                std::mem::forget(context_slot);
                 log_unsafe_native_owner_drop();
                 if was_tracked {
                     decrement_tracked_handle(&ctx.foreign_drops);
                 }
             }
-        } else if was_tracked {
-            decrement_tracked_handle(&ctx.foreign_drops);
+        } else {
+            if let Some(slot) = context_slot {
+                if ctx.owner == ComOwner::current() {
+                    crate::com_automation::drop_detached_if_attached(slot);
+                } else if thread::current().id() != ctx.owner.thread {
+                    enqueue_foreign_payload(
+                        &ctx.foreign_drops,
+                        ctx.owner,
+                        ForeignDropPayload::ContextSlot(slot),
+                        false,
+                    );
+                } else {
+                    std::mem::forget(slot);
+                    log_unsafe_native_owner_drop();
+                }
+            }
+            if was_tracked {
+                decrement_tracked_handle(&ctx.foreign_drops);
+            }
         }
         drop(ctx);
     });
@@ -2409,16 +2485,30 @@ fn to_capsule<'py>(
     drain_foreign_com_drops(Some(py));
     let name_str = validate_capsule_name_str(name)?;
     let owner = ComOwner::require_initialized()?;
-    let unk = extract_iunknown_from_any(py, value, "to_capsule()")?;
+    let (unk, opt_slot) = extract_iunknown_with_context(py, value, "to_capsule()")?;
+    let (unk, slot) = match opt_slot {
+        Some(slot) => (unk, slot),
+        None => {
+            detach_native(py, NativeSend((unk, owner)), |NativeSend((unk, owner))| {
+                let slot = OwnedContextSlot::for_object_off_gil(&unk, owner);
+                NativeSend((unk, slot))
+            })
+            .0
+        }
+    };
     let owned_name = if name_str == DEFAULT_CAPSULE_NAME {
         None
     } else {
-        Some(
-            CString::new(name_str)
-                .map_err(|_| PyValueError::new_err("capsule name contains embedded NUL"))?,
-        )
+        match CString::new(name_str) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                detach_native(py, NativeSend((unk, slot)), drop);
+                return Err(PyValueError::new_err("capsule name contains embedded NUL"));
+            }
+        }
     };
-    // Transfer +1 AddRef'd ownership into the PyCapsule + ComCapsuleContext.
+    // Transfer +1 AddRef'd ownership and canonical borrowed-copy context slot
+    // into the PyCapsule + ComCapsuleContext.
     let raw_unk = unk.into_raw();
     let ctx = Arc::new(ComCapsuleContext {
         owner,
@@ -2427,6 +2517,7 @@ fn to_capsule<'py>(
             state: CapsuleState::Live,
             borrows: 0,
             raw_unk: raw_unk as usize,
+            context_slot: Some(slot),
             capsule_obj: 0,
             tracked: false,
         }),
@@ -2439,7 +2530,20 @@ fn to_capsule<'py>(
     let capsule_ptr =
         unsafe { ffi::PyCapsule_New(raw_unk, name_ptr, Some(com_capsule_destructor)) };
     if capsule_ptr.is_null() {
-        unsafe { drop(IUnknown::from_raw(raw_unk)) };
+        let taken_slot = ctx
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .context_slot
+            .take();
+        detach_native(
+            py,
+            (RawComPtr(raw_unk), NativeSend(taken_slot)),
+            |(ptr, slot)| {
+                drop(unsafe { IUnknown::from_raw(ptr.0) });
+                drop(slot);
+            },
+        );
         return Err(PyErr::fetch(py));
     }
     ctx.inner
@@ -2448,12 +2552,25 @@ fn to_capsule<'py>(
         .capsule_obj = capsule_ptr as usize;
     let ctx_raw = Arc::into_raw(Arc::clone(&ctx));
     if unsafe { ffi::PyCapsule_SetContext(capsule_ptr, ctx_raw.cast_mut().cast::<c_void>()) } != 0 {
+        let taken_slot = ctx
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .context_slot
+            .take();
         unsafe {
             let _ = ffi::PyCapsule_SetDestructor(capsule_ptr, None);
             ffi::Py_DECREF(capsule_ptr);
             drop(Arc::from_raw(ctx_raw));
-            drop(IUnknown::from_raw(raw_unk));
         }
+        detach_native(
+            py,
+            (RawComPtr(raw_unk), NativeSend(taken_slot)),
+            |(ptr, slot)| {
+                drop(unsafe { IUnknown::from_raw(ptr.0) });
+                drop(slot);
+            },
+        );
         return Err(PyErr::fetch(py));
     }
     if track_capsule_if_in_apartment(&ctx) {
@@ -2538,6 +2655,7 @@ enum CapsuleReservation {
     Ours {
         ctx: Arc<ComCapsuleContext>,
         raw_ptr: *mut c_void,
+        slot: Option<OwnedContextSlot>,
         guard: OurCapsuleGuard,
     },
     Foreign {
@@ -2657,7 +2775,12 @@ fn from_capsule(
                             PyRuntimeError::new_err("PyCapsule borrow counter overflow")
                         })?;
                     }
-                    inner.raw_unk as *mut c_void
+                    let slot = inner
+                        .context_slot
+                        .as_ref()
+                        .map(|s| s.clone_on_owner_thread("from_capsule()"))
+                        .transpose()?;
+                    (inner.raw_unk as *mut c_void, slot)
                 }
             };
             drop(inner);
@@ -2668,7 +2791,8 @@ fn from_capsule(
                     active: true,
                 },
                 ctx,
-                raw_ptr: verified_raw,
+                raw_ptr: verified_raw.0,
+                slot: verified_raw.1,
             }
         } else {
             let key = capsule.as_ptr() as usize;
@@ -2706,10 +2830,11 @@ fn from_capsule(
         CapsuleReservation::Ours {
             ctx,
             raw_ptr,
+            slot,
             mut guard,
         } => {
-            let mut finalize_our_adoption = || -> PyResult<()> {
-                let was_tracked = {
+            let mut finalize_our_adoption = || -> PyResult<Option<OwnedContextSlot>> {
+                let (old_slot, was_tracked) = {
                     let _reg = CAPSULE_REGISTRY
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2720,51 +2845,137 @@ fn from_capsule(
                     inner.state = CapsuleState::Consumed;
                     inner.raw_unk = 0;
                     inner.capsule_obj = 0;
+                    let old_slot = inner.context_slot.take();
                     let was_tracked = std::mem::replace(&mut inner.tracked, false);
                     mark_our_capsule_consumed_unlocked(py, capsule.as_ptr())?;
-                    was_tracked
+                    (old_slot, was_tracked)
                 };
                 guard.disarm();
                 if was_tracked {
                     decrement_tracked_handle(&ctx.foreign_drops);
                 }
-                Ok(())
+                Ok(old_slot)
             };
 
             if let Some(target_iid) = target_iid {
-                let queried = detach_native(py, RawComPtr(raw_ptr), move |ptr| {
-                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-                    let mut out = std::ptr::null_mut();
-                    let hr = unsafe { borrowed.query(&target_iid, &mut out) };
-                    if hr.is_err() {
-                        return Err(dynwinrt::com::com_error_from_hresult(hr));
-                    }
-                    if out.is_null() {
-                        return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
-                    }
-                    Ok(unsafe { IUnknown::from_raw(out) })
-                })
-                .map_err(map_com_windows_error)?;
+                let (queried, slot) = detach_native(
+                    py,
+                    (RawComPtr(raw_ptr), NativeSend(slot)),
+                    move |(ptr, NativeSend(slot))| {
+                        let borrowed =
+                            unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                    E_POINTER,
+                                ))
+                            })?;
+                        if let Some(ref s) = slot {
+                            s.ensure_tracked_idle_off_gil(borrowed)?;
+                        }
+                        let mut out = std::ptr::null_mut();
+                        let hr = unsafe { borrowed.query(&target_iid, &mut out) };
+                        if hr.is_err() {
+                            return Err(dynwinrt::Error::WindowsError(
+                                dynwinrt::com::com_error_from_hresult(hr),
+                            ));
+                        }
+                        if out.is_null() {
+                            return Err(dynwinrt::Error::WindowsError(
+                                dynwinrt::com::com_error_from_hresult(E_NOINTERFACE),
+                            ));
+                        }
+                        Ok::<NativeSend<(IUnknown, Option<OwnedContextSlot>)>, dynwinrt::Error>(
+                            NativeSend((unsafe { IUnknown::from_raw(out) }, slot)),
+                        )
+                    },
+                )
+                .map_err(map_com_error)?
+                .0;
                 if adopt {
-                    finalize_our_adoption()?;
-                    detach_native(py, RawComPtr(raw_ptr), |ptr| {
-                        drop(unsafe { IUnknown::from_raw(ptr.0) });
-                    });
+                    let old_slot = match finalize_our_adoption() {
+                        Ok(old_slot) => old_slot,
+                        Err(err) => {
+                            detach_native(py, NativeSend((queried, slot)), drop);
+                            return Err(err);
+                        }
+                    };
+                    detach_native(
+                        py,
+                        (RawComPtr(raw_ptr), NativeSend(old_slot)),
+                        |(ptr, old_slot)| {
+                            drop(unsafe { IUnknown::from_raw(ptr.0) });
+                            drop(old_slot);
+                        },
+                    );
                 }
-                DynComValue::from_com_object(queried)
+                match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(queried, slot),
+                    None => DynComValue::from_com_object(queried),
+                }
             } else if adopt {
-                finalize_our_adoption()?;
+                // Verify idle BEFORE consuming the capsule so adopting a poisoned
+                // capsule fails closed without reviving or destroying it.
+                let slot = detach_native(
+                    py,
+                    (RawComPtr(raw_ptr), NativeSend(slot)),
+                    |(ptr, NativeSend(slot))| {
+                        let borrowed =
+                            unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                    E_POINTER,
+                                ))
+                            })?;
+                        if let Some(ref s) = slot {
+                            s.ensure_tracked_idle_off_gil(borrowed)?;
+                        }
+                        Ok::<NativeSend<Option<OwnedContextSlot>>, dynwinrt::Error>(NativeSend(
+                            slot,
+                        ))
+                    },
+                )
+                .map_err(map_com_error)?
+                .0;
+                let old_slot = match finalize_our_adoption() {
+                    Ok(old_slot) => old_slot,
+                    Err(err) => {
+                        if let Some(slot) = slot {
+                            detach_native(py, slot, drop);
+                        }
+                        return Err(err);
+                    }
+                };
+                if let Some(old_slot) = old_slot {
+                    detach_native(py, old_slot, drop);
+                }
                 let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
-                DynComValue::from_com_object(adopted)
+                match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(adopted, slot),
+                    None => DynComValue::from_com_object(adopted),
+                }
             } else {
-                let cloned = detach_native(py, RawComPtr(raw_ptr), |ptr| {
-                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-                    Ok::<IUnknown, windows::core::Error>(borrowed.clone())
-                })
-                .map_err(map_windows_error)?;
-                DynComValue::from_com_object(cloned)
+                let (cloned, slot) = detach_native(
+                    py,
+                    (RawComPtr(raw_ptr), NativeSend(slot)),
+                    |(ptr, NativeSend(slot))| {
+                        let borrowed =
+                            unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                    E_POINTER,
+                                ))
+                            })?;
+                        if let Some(ref s) = slot {
+                            s.ensure_tracked_idle_off_gil(borrowed)?;
+                        }
+                        Ok::<NativeSend<(IUnknown, Option<OwnedContextSlot>)>, dynwinrt::Error>(
+                            NativeSend((borrowed.clone(), slot)),
+                        )
+                    },
+                )
+                .map_err(map_com_error)?
+                .0;
+                match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(cloned, slot),
+                    None => DynComValue::from_com_object(cloned),
+                }
             }
         }
         CapsuleReservation::Foreign { raw_ptr, mut guard } => {
@@ -2792,37 +3003,77 @@ fn from_capsule(
 
             if let Some(target_iid) = target_iid {
                 let queried = detach_native(py, RawComPtr(raw_ptr), move |ptr| {
-                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
+                    let borrowed =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    if dynwinrt::com::borrowed::has_live_contexts()?
+                        && let Some(id) = dynwinrt::com::borrowed::Identity::lookup(borrowed)?
+                    {
+                        id.ensure_idle()?;
+                    }
                     let mut out = std::ptr::null_mut();
                     let hr = unsafe { borrowed.query(&target_iid, &mut out) };
                     if hr.is_err() {
-                        return Err(dynwinrt::com::com_error_from_hresult(hr));
+                        return Err(dynwinrt::Error::WindowsError(
+                            dynwinrt::com::com_error_from_hresult(hr),
+                        ));
                     }
                     if out.is_null() {
-                        return Err(dynwinrt::com::com_error_from_hresult(E_NOINTERFACE));
+                        return Err(dynwinrt::Error::WindowsError(
+                            dynwinrt::com::com_error_from_hresult(E_NOINTERFACE),
+                        ));
                     }
-                    Ok(unsafe { IUnknown::from_raw(out) })
+                    Ok::<IUnknown, dynwinrt::Error>(unsafe { IUnknown::from_raw(out) })
                 })
-                .map_err(map_com_windows_error)?;
+                .map_err(map_com_error)?;
                 if adopt {
-                    consume_foreign()?;
+                    if let Err(err) = consume_foreign() {
+                        detach_native(py, queried, drop);
+                        return Err(err);
+                    }
                     detach_native(py, RawComPtr(raw_ptr), |ptr| {
                         drop(unsafe { IUnknown::from_raw(ptr.0) });
                     });
                 }
                 DynComValue::from_com_object(queried)
             } else if adopt {
+                detach_native(py, RawComPtr(raw_ptr), |ptr| {
+                    let borrowed =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    if dynwinrt::com::borrowed::has_live_contexts()?
+                        && let Some(id) = dynwinrt::com::borrowed::Identity::lookup(borrowed)?
+                    {
+                        id.ensure_idle()?;
+                    }
+                    Ok::<(), dynwinrt::Error>(())
+                })
+                .map_err(map_com_error)?;
                 consume_foreign()?;
                 let adopted = unsafe { IUnknown::from_raw(raw_ptr) };
                 DynComValue::from_com_object(adopted)
             } else {
                 let cloned = detach_native(py, RawComPtr(raw_ptr), |ptr| {
-                    let borrowed = unsafe { IUnknown::from_raw_borrowed(&ptr.0) }
-                        .ok_or_else(|| windows::core::Error::from_hresult(E_POINTER))?;
-                    Ok::<IUnknown, windows::core::Error>(borrowed.clone())
+                    let borrowed =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    if dynwinrt::com::borrowed::has_live_contexts()?
+                        && let Some(id) = dynwinrt::com::borrowed::Identity::lookup(borrowed)?
+                    {
+                        id.ensure_idle()?;
+                    }
+                    Ok::<IUnknown, dynwinrt::Error>(borrowed.clone())
                 })
-                .map_err(map_windows_error)?;
+                .map_err(map_com_error)?;
                 DynComValue::from_com_object(cloned)
             }
         }

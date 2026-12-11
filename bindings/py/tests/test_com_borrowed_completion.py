@@ -14,8 +14,10 @@ import contextvars
 import copy
 import ctypes
 from importlib import import_module
+import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -42,6 +44,9 @@ from dynwinrt.com import (
     DynComVariant,
     activate_audio_interface_async,
     from_capsule,
+    from_winrt,
+    to_capsule,
+    to_winrt,
 )
 from dynwinrt.com.unsafe import (
     DynComAsync,
@@ -51,6 +56,8 @@ from dynwinrt.com.unsafe import (
     DynComType,
     DynComValue,
     co_create_instance,
+    malloc_alloc,
+    set_error_info,
 )
 
 # Stock-Windows CLSIDs / IIDs / pixel formats
@@ -907,6 +914,113 @@ def test_fixture_audio_render_capture_provenance_and_poison() -> None:
 
 
 @pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
+def test_fixture_poisoned_object_blocks_all_receiver_and_laundering_paths() -> None:
+    """Poisoned borrowed-copy COM objects must fail closed across cast/try_cast,
+    set_error_info, IMalloc extraction, and both post-poison and pre-poison
+    to_capsule/from_capsule and to_winrt/from_winrt round-trips."""
+    FixtureCls: Any = _NATIVE_COM.DynComBorrowedCopyTestFixture
+    media_plan = DynComBorrowedCopyPlan.prepare(
+        _NATIVE_COM._test_com_borrowed_descriptor("media-buffer")
+    )
+
+    def poison_media(fixture: Any, obj: DynComValue) -> None:
+        fixture.configure("mediaUnlockHr", 0x80004005)
+        with pytest.raises(OSError):
+            media_plan.read_copy(obj)
+        fixture.configure("mediaUnlockHr", 0)
+
+    def work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # 1. Direct receiver boundaries on a poisoned object: cast, try_cast,
+            #    set_error_info, malloc_alloc, to_capsule, to_winrt all fail closed.
+            f1 = FixtureCls()
+            media1 = f1.object("media")
+            pre_cast = media1.cast(IID_IUNKNOWN)
+            pre_try_cast = media1.try_cast(IID_IMF_MEDIA_BUFFER)
+            assert pre_try_cast is not None
+            poison_media(f1, media1)
+
+            with pytest.raises(OSError, match="poisoned"):
+                media1.cast(IID_IUNKNOWN)
+            with pytest.raises(OSError, match="poisoned"):
+                media1.try_cast(IID_IUNKNOWN)
+            with pytest.raises(OSError, match="poisoned"):
+                to_capsule(media1)
+            with pytest.raises(OSError, match="poisoned"):
+                to_winrt(media1)
+            with pytest.raises(OSError, match="poisoned"):
+                media1.to_winrt_value()
+            with pytest.raises(OSError, match="poisoned"):
+                set_error_info(media1)
+            with pytest.raises(OSError, match="poisoned"):
+                malloc_alloc(media1, 16)
+
+            # Release original media1; pre-poison cast/try_cast views STILL see poison!
+            media1.release()
+            f1.release_owners()
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(pre_cast)
+            with pytest.raises(OSError, match="poisoned"):
+                pre_cast.cast(IID_IMF_MEDIA_BUFFER)
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(pre_try_cast)
+            pre_cast.release()
+            pre_try_cast.release()
+            assert "drop.media" in f1.events()
+
+            # 2. Pre-poison PyCapsule laundering: cap = to_capsule(media), then poison
+            #    + release media + release fixture owners; from_capsule must fail closed
+            #    (borrow, adopt, and QI+adopt) rather than reviving as Idle!
+            f2 = FixtureCls()
+            media2 = f2.object("media")
+            cap2 = to_capsule(media2)
+            poison_media(f2, media2)
+            media2.release()
+            f2.release_owners()
+            assert "drop.media" not in f2.events()
+
+            with pytest.raises(OSError, match="poisoned"):
+                from_capsule(cap2, adopt=False)
+            with pytest.raises(OSError, match="poisoned"):
+                from_capsule(cap2, IID_IUNKNOWN, adopt=False)
+            with pytest.raises(OSError, match="poisoned"):
+                from_capsule(cap2, IID_IUNKNOWN, adopt=True)
+            with pytest.raises(OSError, match="poisoned"):
+                from_capsule(cap2, adopt=True)
+            del cap2
+            assert "drop.media" in f2.events()
+
+            # 3. Pre-poison to_winrt() laundering: w = to_winrt(media) (+ w2 = w.cast),
+            #    then poison + release media + release fixture owners; from_winrt,
+            #    DynComValue.from_winrt_value, to_capsule(w), and w.cast must fail closed!
+            f3 = FixtureCls()
+            media3 = f3.object("media")
+            winrt_val = to_winrt(media3)
+            winrt_cast = winrt_val.cast(WinGUID.parse(IID_IUNKNOWN))
+            poison_media(f3, media3)
+            media3.release()
+            f3.release_owners()
+            assert "drop.media" not in f3.events()
+
+            with pytest.raises(OSError, match="poisoned"):
+                from_winrt(winrt_val)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_winrt_value(winrt_val)
+            with pytest.raises(OSError, match="poisoned"):
+                to_capsule(winrt_val)
+            with pytest.raises(OSError, match="poisoned"):
+                winrt_val.cast(WinGUID.parse(IID_IUNKNOWN))
+            with pytest.raises(OSError, match="poisoned"):
+                from_winrt(winrt_cast)
+
+            winrt_cast.release()
+            winrt_val.release()
+            assert "drop.media" in f3.events()
+
+    _run_in_thread(work)
+
+
+@pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
 def test_fixture_native_completion_modes_cancellation_and_teardown() -> None:
     configure = _NATIVE_COM._test_com_completion_configure
     stats = _NATIVE_COM._test_com_completion_stats
@@ -1216,3 +1330,223 @@ assert not shutdown_errors, f"shutdown errors: {shutdown_errors}"
         check=False,
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+# ======================================================================
+# 8. Strict mypy & pyright positive + negative stub checks
+# ======================================================================
+
+
+def _resolve_pyright_command() -> list[str] | None:
+    configured = os.environ.get("DYNWINRT_PYRIGHT")
+    if configured:
+        path = Path(configured)
+        if len(path.parts) > 1:
+            assert path.is_file(), f"Configured DYNWINRT_PYRIGHT does not exist: {path}"
+        return [configured]
+    for candidate in ("pyright.cmd", "pyright"):
+        found = shutil.which(candidate)
+        if found:
+            return [found]
+    for name in ("pyright.exe", "pyright.cmd"):
+        sibling = Path(sys.executable).parent / name
+        if sibling.is_file():
+            return [str(sibling)]
+    if importlib.util.find_spec("pyright") is not None:
+        return [sys.executable, "-m", "pyright"]
+    return None
+
+
+def test_com_borrowed_completion_stubs_mypy_and_pyright_strict(tmp_path: Path) -> None:
+    positive = tmp_path / "borrowed_completion_positive.py"
+    positive.write_text(
+        """
+from __future__ import annotations
+
+import asyncio
+from typing import Literal
+import uuid
+
+from dynwinrt import WinGUID
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+
+async def exercise(val: com_unsafe.DynComValue, desc: str) -> None:
+    sig: com_unsafe.DynComMethodSig = (
+        com_unsafe.DynComMethodSig()
+        .add_in(com_unsafe.DynComType.refiid())
+        .add_out(com_unsafe.DynComType.owned_com_pointer())
+        .with_context_effect(desc)
+    )
+    _ = sig
+
+    plan: com_unsafe.DynComBorrowedCopyPlan = com_unsafe.DynComBorrowedCopyPlan.prepare(desc)
+    plan.write_frames_copy(val, b"\\x00" * 8)
+    plan.write_frames_copy(val, bytearray(8), 2)
+    plan.write_frames_copy(val, memoryview(bytearray(8)), 2)
+    plan.write_silence(val, 4)
+
+    pkt: com.DynComCapturePacketCopy | None = plan.read_packet_copy(val)
+    if pkt is not None:
+        kind: Literal["data", "silent"] = pkt.kind
+        data: bytes | None = pkt.data
+        frames: int = pkt.frames
+        flags: int = pkt.flags
+        ts_ok: bool = pkt.timestamps_valid
+        dev_pos: int | None = pkt.device_position
+        qpc_pos: int | None = pkt.qpc_position
+        _ = (kind, data, frames, flags, ts_ok, dev_pos, qpc_pos)
+
+    raw_bytes: bytes = plan.read_copy(val)
+    plan.replace_copy(val, bytearray(raw_bytes))
+
+    bmp: com.DynComBitmapCopy = plan.read_locked_bgra8_copy(val, 0, 0, 2, 2)
+    bmp_data: bytes = bmp.data
+    bmp_w: int = bmp.width
+    bmp_h: int = bmp.height
+    bmp_s: int = bmp.stride
+    _ = (bmp_data, bmp_w, bmp_h, bmp_s)
+
+    fut_str: asyncio.Future[com_unsafe.DynComValue] = com.activate_audio_interface_async(
+        "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+    )
+    fut_uuid: asyncio.Future[com_unsafe.DynComValue] = com_unsafe.activate_audio_interface_async(
+        "dev", uuid.UUID("5cdf2c82-841e-4546-9722-0cf74078229a")
+    )
+    fut_guid: asyncio.Future[com_unsafe.DynComValue] = com_unsafe.DynComAsync.activate_audio_interface(
+        desc, "dev", WinGUID.parse("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")
+    )
+    _a: com_unsafe.DynComValue = await fut_str
+    _b: com_unsafe.DynComValue = await fut_uuid
+    _c: com_unsafe.DynComValue = await fut_guid
+    _ = (_a, _b, _c)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    mypy_negative = tmp_path / "borrowed_completion_mypy_negative.py"
+    mypy_negative.write_text(
+        """
+from __future__ import annotations
+
+from typing import Literal
+
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+
+def check_errors(
+    val: com_unsafe.DynComValue,
+    plan: com_unsafe.DynComBorrowedCopyPlan,
+    pkt: com.DynComCapturePacketCopy,
+    bmp: com.DynComBitmapCopy,
+) -> None:
+    _leak1 = com.DynComBorrowedCopyPlan  # type: ignore[attr-defined]
+    _leak2 = com.DynComAsync  # type: ignore[attr-defined]
+    com.activate_audio_interface_async(123, "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # type: ignore[arg-type]
+    com.activate_audio_interface_async("dev", 123)  # type: ignore[arg-type]
+    com_unsafe.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # type: ignore[arg-type]
+    com_unsafe.DynComBorrowedCopyPlan.prepare(123)  # type: ignore[arg-type]
+    com_unsafe.DynComMethodSig().with_context_effect(123)  # type: ignore[arg-type]
+    plan.write_frames_copy(val, "not-a-buffer")  # type: ignore[arg-type]
+    plan.write_silence(val, 1.5)  # type: ignore[arg-type]
+    plan.read_locked_bgra8_copy(val, 0, 0, 2.5, 2)  # type: ignore[arg-type]
+    bad_kind: Literal["other"] = pkt.kind  # type: ignore[assignment]
+    bmp.stride = 4  # type: ignore[misc]
+    _ = (_leak1, _leak2, bad_kind)
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for py_ver in ("3.12", "3.13"):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--strict",
+                "--warn-unused-ignores",
+                "--python-version",
+                py_ver,
+                "--no-incremental",
+                "--cache-dir",
+                str(tmp_path / f"mypy_cache_{py_ver}"),
+                str(positive),
+                str(mypy_negative),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, f"mypy {py_ver}:\n{result.stdout}\n{result.stderr}"
+
+    pyright_cmd = _resolve_pyright_command()
+    if pyright_cmd is None:
+        assert os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") != "1", (
+            "pyright is required (DYNWINRT_REQUIRE_PYRIGHT=1); set DYNWINRT_PYRIGHT or install pyright"
+        )
+        return
+
+    pyright_config = tmp_path / "pyrightconfig.json"
+    pyright_config.write_text(
+        '{"typeCheckingMode": "strict", "reportUnnecessaryTypeIgnoreComment": true}\n',
+        encoding="utf-8",
+    )
+    pyright_negative = tmp_path / "borrowed_completion_pyright_negative.py"
+    pyright_negative.write_text(
+        """
+from __future__ import annotations
+
+from typing import Literal
+
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+
+
+def check_errors(
+    val: com_unsafe.DynComValue,
+    plan: com_unsafe.DynComBorrowedCopyPlan,
+    pkt: com.DynComCapturePacketCopy,
+    bmp: com.DynComBitmapCopy,
+) -> None:
+    com.DynComBorrowedCopyPlan  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    com.DynComAsync  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    com.activate_audio_interface_async(123, "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # pyright: ignore[reportArgumentType]
+    com.activate_audio_interface_async("dev", 123)  # pyright: ignore[reportArgumentType]
+    com_unsafe.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # pyright: ignore[reportArgumentType]
+    com_unsafe.DynComBorrowedCopyPlan.prepare(123)  # pyright: ignore[reportArgumentType]
+    com_unsafe.DynComMethodSig().with_context_effect(123)  # pyright: ignore[reportArgumentType]
+    plan.write_frames_copy(val, "not-a-buffer")  # pyright: ignore[reportArgumentType]
+    plan.write_silence(val, 1.5)  # pyright: ignore[reportArgumentType]
+    plan.read_locked_bgra8_copy(val, 0, 0, 2.5, 2)  # pyright: ignore[reportArgumentType]
+    bad_kind: Literal["other"] = pkt.kind  # pyright: ignore[reportAssignmentType]
+    bmp.stride = 4  # pyright: ignore[reportAttributeAccessIssue]
+    _ = bad_kind
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    for py_ver in ("3.12", "3.13"):
+        pr = subprocess.run(
+            [
+                *pyright_cmd,
+                "-p",
+                str(pyright_config),
+                "--pythonversion",
+                py_ver,
+                "--pythonpath",
+                sys.executable,
+                str(positive),
+                str(pyright_negative),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert pr.returncode == 0, f"pyright {py_ver}:\n{pr.stdout}\n{pr.stderr}"

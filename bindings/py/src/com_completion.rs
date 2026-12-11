@@ -450,11 +450,6 @@ struct NativeCompletionPayload {
 // `detach_native` on the verified owning apartment thread.
 unsafe impl SameThreadNative for NativeCompletionPayload {}
 
-struct SameThreadPlan(OneShotPlan);
-
-// Safety: created and consumed synchronously on the same owning apartment thread.
-unsafe impl SameThreadNative for SameThreadPlan {}
-
 struct CompletionDispatcher {
     event_loop: Py<PyAny>,
     dispatch_callback: Py<PyAny>,
@@ -1125,15 +1120,18 @@ fn require_device_path<'py>(py: Python<'py>, value: &Bound<'py, PyAny>) -> PyRes
     Ok(s.to_owned())
 }
 
-fn start_with_plan(
+fn start_with_contract(
     py: Python<'_>,
-    plan: OneShotPlan,
+    contract: OneShotContract,
     path: String,
     target: GUID,
 ) -> PyResult<Py<PyAny>> {
     drain_foreign_com_drops(Some(py));
+    // Perform ALL attached Python / apartment / event-loop / callback-gate
+    // preflight checks BEFORE preparing `OneShotPlan` (`LoadLibraryExW`) so
+    // `OneShotPlan::drop` (`FreeLibrary`) can never execute while attached to
+    // the Python GIL on any early error path.
     if dynwinrt::com::borrowed::callbacks_suppressed() {
-        detach_native(py, SameThreadPlan(plan), drop);
         return Err(map_completion_error(
             py,
             CompletionError::contract(
@@ -1147,7 +1145,6 @@ fn start_with_plan(
     let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
     let owner = ComOwner::current();
     if owner.apartment == ApartmentCategory::Uninitialized {
-        detach_native(py, SameThreadPlan(plan), drop);
         return Err(map_completion_error(
             py,
             CompletionError::native("apartment", CO_E_NOTINITIALIZED),
@@ -1157,36 +1154,12 @@ fn start_with_plan(
     prune_stale_owner_completions(py);
 
     let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let reservation = match StartReservation::reserve(py, token) {
-        Ok(res) => res,
-        Err(err) => {
-            detach_native(py, SameThreadPlan(plan), drop);
-            return Err(err);
-        }
-    };
-
-    let future = match event_loop.call_method0("create_future") {
-        Ok(fut) => fut,
-        Err(err) => {
-            detach_native(py, SameThreadPlan(plan), drop);
-            return Err(err);
-        }
-    };
-
-    if let Err(err) =
-        future.call_method1("add_done_callback", (ComCompletionDoneCallback { token },))
-    {
-        detach_native(py, SameThreadPlan(plan), drop);
-        return Err(err);
-    }
-
-    let dispatch_callback = match wrap_pyfunction!(_dispatch_com_completion, py) {
-        Ok(cb) => cb.into_any().unbind(),
-        Err(err) => {
-            detach_native(py, SameThreadPlan(plan), drop);
-            return Err(err);
-        }
-    };
+    let reservation = StartReservation::reserve(py, token)?;
+    let future = event_loop.call_method0("create_future")?;
+    future.call_method1("add_done_callback", (ComCompletionDoneCallback { token },))?;
+    let dispatch_callback = wrap_pyfunction!(_dispatch_com_completion, py)?
+        .into_any()
+        .unbind();
 
     let dispatcher = Arc::new(CompletionDispatcher {
         event_loop: event_loop.clone().unbind(),
@@ -1226,7 +1199,6 @@ fn start_with_plan(
     if !try_register_active_completion(token, owner.thread, &signal, &dispatcher) {
         dispatcher.active.store(false, Ordering::Release);
         signal.close();
-        detach_native(py, SameThreadPlan(plan), drop);
         return Err(map_completion_error(
             py,
             CompletionError::contract(
@@ -1238,15 +1210,18 @@ fn start_with_plan(
     #[cfg(feature = "test-hooks")]
     test_hooks::observe_signal(Arc::downgrade(&signal));
 
-    // Create the FTM signal sink and invoke ActivateAudioInterfaceAsync off-GIL
-    // on the owning COM apartment thread.
+    // Prepare `OneShotPlan` (`LoadLibraryExW`), create the FTM signal sink, and
+    // invoke `ActivateAudioInterfaceAsync` strictly off-GIL on the owning COM
+    // apartment thread. On any error, `plan` drops inside `detach_native`
+    // (`FreeLibrary` never runs while attached to the Python GIL).
     let started = detach_native(
         py,
-        (
-            SameThreadPlan(plan),
-            NativeSend((path, Arc::clone(&signal))),
-        ),
-        move |(SameThreadPlan(plan), NativeSend((path, signal)))| {
+        NativeSend((contract, path, Arc::clone(&signal))),
+        move |NativeSend((contract, path, signal))| {
+            #[cfg(feature = "test-hooks")]
+            let plan = test_hooks::prepare_plan(contract)?;
+            #[cfg(not(feature = "test-hooks"))]
+            let plan = OneShotPlan::prepare(contract)?;
             let result = plan.create_signal_sink(signal).and_then(|handler| {
                 plan.start(&path, target, &handler)
                     .map(|operation| (handler, operation))
@@ -1338,20 +1313,6 @@ fn start_with_plan(
     Ok(future.unbind())
 }
 
-fn prepare_plan_for_contract(py: Python<'_>, contract: OneShotContract) -> PyResult<OneShotPlan> {
-    #[cfg(feature = "test-hooks")]
-    let prepared = detach_native(py, NativeSend(contract), |NativeSend(contract)| {
-        test_hooks::prepare_plan(contract).map(SameThreadPlan)
-    });
-    #[cfg(not(feature = "test-hooks"))]
-    let prepared = detach_native(py, NativeSend(contract), |NativeSend(contract)| {
-        OneShotPlan::prepare(contract).map(SameThreadPlan)
-    });
-    prepared
-        .map(|SameThreadPlan(plan)| plan)
-        .map_err(|err| map_completion_error(py, err))
-}
-
 // ======================================================================
 // Public Python surface (`dynwinrt.com` and `dynwinrt.com.unsafe`)
 // ======================================================================
@@ -1371,8 +1332,7 @@ pub(crate) fn activate_audio_interface_async(
 ) -> PyResult<Py<PyAny>> {
     let path = require_device_path(py, device_interface_path)?;
     let target = parse_guid(interface_iid, "interface_iid")?;
-    let plan = prepare_plan_for_contract(py, canonical_audio_activation_contract())?;
-    start_with_plan(py, plan, path, target)
+    start_with_contract(py, canonical_audio_activation_contract(), path, target)
 }
 
 /// Low-level descriptor-driven native one-shot COM completion facade
@@ -1392,8 +1352,7 @@ impl DynComAsync {
         let contract = parse_completion_contract(py, descriptor)?;
         let path = require_device_path(py, device_interface_path)?;
         let target = parse_guid(interface_iid, "interface_iid")?;
-        let plan = prepare_plan_for_contract(py, contract)?;
-        start_with_plan(py, plan, path, target)
+        start_with_contract(py, contract, path, target)
     }
 }
 
