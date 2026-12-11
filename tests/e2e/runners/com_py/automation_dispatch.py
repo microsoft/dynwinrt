@@ -25,7 +25,7 @@ def main() -> None:
         DynComSafeArray,
         DynComVariant,
     )
-    from dynwinrt.com.unsafe import co_create_instance
+    from dynwinrt.com.abi import co_create_instance
     from com import IDispatch
 
     with ComApartment(COINIT_APARTMENTTHREADED):

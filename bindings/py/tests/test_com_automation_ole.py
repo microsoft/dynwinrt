@@ -27,6 +27,7 @@ import pytest
 
 import dynwinrt
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 from dynwinrt import WinGUID
 from dynwinrt.com import (
@@ -48,7 +49,7 @@ from dynwinrt.com import (
     from_capsule,
     to_capsule,
 )
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComInterface,
     DynComMethodSig,
     DynComType,
@@ -244,11 +245,14 @@ def test_phase13_exports_and_winrt_root_isolation():
     }
 
     assert automation_ole_classes.issubset(set(com.__all__))
-    assert automation_ole_classes.issubset(set(com_unsafe.__all__))
+    assert automation_ole_classes.isdisjoint(set(com_abi.__all__))
+    assert automation_ole_classes.isdisjoint(set(com_unsafe.__all__))
     assert automation_ole_classes.isdisjoint(set(dynwinrt.__all__))
     assert automation_ole_classes.isdisjoint(set(dynwinrt.dynwinrt.__all__))
     for name in automation_ole_classes:
-        assert getattr(com, name) is getattr(com_unsafe, name)
+        assert hasattr(com, name)
+        assert not hasattr(com_abi, name)
+        assert not hasattr(com_unsafe, name)
         assert not hasattr(dynwinrt, name)
 
 

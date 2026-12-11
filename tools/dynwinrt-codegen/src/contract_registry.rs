@@ -299,27 +299,6 @@ impl EvidenceDependencies {
         self.standard_rule_ids.insert(rule.id().into());
     }
 
-    pub(crate) fn remove_exact_families(&mut self, excluded: &[ExactFamilyId]) {
-        if excluded.is_empty() {
-            return;
-        }
-        let removed_ids: BTreeSet<String> = self
-            .exact_entry_families
-            .iter()
-            .filter_map(|(id, family)| excluded.contains(family).then(|| id.clone()))
-            .collect();
-        if removed_ids.is_empty() {
-            return;
-        }
-        for id in &removed_ids {
-            self.exact_entry_ids.remove(id);
-            self.exact_entry_families.remove(id);
-            self.exact_entry_kinds.remove(id);
-        }
-        self.exact_family_ids = self.exact_entry_families.values().copied().collect();
-        self.exact_contract_kinds = self.exact_entry_kinds.values().copied().collect();
-    }
-
     pub(crate) fn validate_exact_ids(&self) -> Result<(), String> {
         for id in &self.exact_entry_ids {
             if !valid_exact_entry_id(id) {

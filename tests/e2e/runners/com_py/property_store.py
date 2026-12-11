@@ -44,7 +44,7 @@ def main() -> None:
         from_capsule,
         project_as,
     )
-    from dynwinrt.com.unsafe import co_create_instance
+    from dynwinrt.com.abi import co_create_instance
     from com import IPropertyStore, create_propertykey
 
     with ComApartment(COINIT_APARTMENTTHREADED):

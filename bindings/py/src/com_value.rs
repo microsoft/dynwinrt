@@ -2016,7 +2016,7 @@ impl AdoptedInvokeOutput {
 // DynComValue PyO3 class
 // ======================================================================
 
-#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, module = "dynwinrt.com.abi")]
 pub struct DynComValue {
     pub(crate) inner: Arc<ComValueInner>,
 }
