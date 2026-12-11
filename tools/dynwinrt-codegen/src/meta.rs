@@ -5,7 +5,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use windows_metadata::{HasAttributes, reader};
+use windows_metadata::{AsRow, HasAttributes, reader};
 
 use crate::types::{EnumMember, TypeIdentity, TypeIdentityKind, TypeKind, TypeMeta, TypeRef};
 
@@ -521,24 +521,25 @@ impl MetadataSession {
 
     fn namespace_buckets(&self) -> &HashMap<String, Vec<String>> {
         self.by_namespace.get_or_init(|| {
-            let mut buckets: HashMap<String, HashSet<String>> = HashMap::new();
+            let mut buckets: HashMap<&str, Vec<&str>> = HashMap::new();
             for def in self.index.all() {
-                let ns = def.namespace();
+                let ns = def.str(2);
                 if ns.is_empty() {
                     continue;
                 }
-                let key = def.name().split('`').next().unwrap_or(def.name());
-                buckets
-                    .entry(ns.to_string())
-                    .or_default()
-                    .insert(key.to_string());
+                let raw_name = def.str(1);
+                let key = raw_name.split('`').next().unwrap_or(raw_name);
+                buckets.entry(ns).or_default().push(key);
             }
             buckets
                 .into_iter()
-                .map(|(ns, keys)| {
-                    let mut sorted: Vec<String> = keys.into_iter().collect();
-                    sorted.sort();
-                    (ns, sorted)
+                .map(|(ns, mut keys)| {
+                    keys.sort_unstable();
+                    keys.dedup();
+                    (
+                        ns.to_string(),
+                        keys.into_iter().map(str::to_string).collect(),
+                    )
                 })
                 .collect()
         })
@@ -565,13 +566,19 @@ impl MetadataSession {
 
     pub fn ambiguous_named_type_names(&self) -> &HashSet<String> {
         self.ambiguous_named_types.get_or_init(|| {
-            let mut identities = HashMap::<String, HashSet<(String, TypeIdentityKind)>>::new();
+            enum SeenIdentity<'a> {
+                One(&'a str, TypeIdentityKind),
+                Multiple,
+            }
+
+            let mut seen = HashMap::<&str, SeenIdentity<'_>>::new();
             for def in self.index.all() {
-                let namespace = def.namespace();
+                let namespace = def.str(2);
                 if namespace.is_empty() {
                     continue;
                 }
-                let name = def.name().split('`').next().unwrap_or(def.name());
+                let raw_name = def.str(1);
+                let name = raw_name.split('`').next().unwrap_or(raw_name);
                 let kind = match def.extends() {
                     Some(base) if base.namespace() == "System" && base.name() == "Enum" => {
                         TypeIdentityKind::Enum
@@ -588,72 +595,32 @@ impl MetadataSession {
                     Some(_) => TypeIdentityKind::Class,
                     None => TypeIdentityKind::Interface,
                 };
-                identities
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert((namespace.to_string(), kind));
+                match seen.get_mut(name) {
+                    None => {
+                        seen.insert(name, SeenIdentity::One(namespace, kind));
+                    }
+                    Some(entry @ SeenIdentity::One(_, _)) => {
+                        if let SeenIdentity::One(first_ns, first_kind) = *entry
+                            && (first_ns != namespace || first_kind != kind)
+                        {
+                            *entry = SeenIdentity::Multiple;
+                        }
+                    }
+                    Some(SeenIdentity::Multiple) => {}
+                }
             }
-            identities
-                .into_iter()
-                .filter(|(_, identities)| identities.len() > 1)
-                .map(|(name, _)| name)
+            seen.into_iter()
+                .filter_map(|(name, state)| {
+                    matches!(state, SeenIdentity::Multiple).then(|| name.to_string())
+                })
                 .collect()
         })
     }
 
     pub fn method_signature_type_names(&self) -> Result<&HashSet<(String, String)>, String> {
-        let result = self.method_signature_types.get_or_init(|| {
-            fn collect(typ: &windows_metadata::Type, names: &mut HashSet<(String, String)>) {
-                match typ {
-                    windows_metadata::Type::Name(name) => {
-                        names.insert((name.namespace.clone(), name.name.clone()));
-                        for generic in &name.generics {
-                            collect(generic, names);
-                        }
-                    }
-                    windows_metadata::Type::Array(inner)
-                    | windows_metadata::Type::ArrayRef(inner)
-                    | windows_metadata::Type::ConstRef(inner)
-                    | windows_metadata::Type::PtrMut(inner, _)
-                    | windows_metadata::Type::PtrConst(inner, _)
-                    | windows_metadata::Type::ArrayFixed(inner, _) => collect(inner, names),
-                    _ => {}
-                }
-            }
-
-            let mut names = HashSet::new();
-            for def in self.index.all() {
-                if !def
-                    .flags()
-                    .contains(windows_metadata::TypeAttributes::WindowsRuntime)
-                {
-                    continue;
-                }
-                let generics = def
-                    .generic_params()
-                    .enumerate()
-                    .map(|(index, _)| {
-                        u16::try_from(index)
-                            .map(windows_metadata::Type::Generic)
-                            .map_err(|_| {
-                                format!(
-                                    "Generic parameter index exceeds u16 for {}.{}",
-                                    def.namespace(),
-                                    def.name()
-                                )
-                            })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                for method in def.methods() {
-                    let signature = method.signature(&generics);
-                    collect(&signature.return_type, &mut names);
-                    for typ in &signature.types {
-                        collect(typ, &mut names);
-                    }
-                }
-            }
-            Ok(names)
-        });
+        let result = self
+            .method_signature_types
+            .get_or_init(|| collect_method_signature_type_names_raw(&self.index));
         result.as_ref().map_err(Clone::clone)
     }
 
@@ -841,6 +808,204 @@ impl MetadataSession {
             python_projection_dependencies,
         )
     }
+}
+
+struct TokenSeenSet {
+    by_file: Vec<Vec<u64>>,
+    overflow: HashSet<(usize, usize)>,
+}
+
+impl TokenSeenSet {
+    const MAX_BITSET_WORDS: usize = 65_536;
+
+    fn new() -> Self {
+        Self {
+            by_file: Vec::new(),
+            overflow: HashSet::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, file: usize, raw_code: usize) -> bool {
+        let word = raw_code >> 6;
+        if word >= Self::MAX_BITSET_WORDS {
+            return self.overflow.insert((file, raw_code));
+        }
+        if file >= self.by_file.len() {
+            self.by_file.resize_with(file + 1, Vec::new);
+        }
+        let bits = &mut self.by_file[file];
+        if word >= bits.len() {
+            bits.resize(word + 1, 0);
+        }
+        let mask = 1u64 << (raw_code & 63);
+        if bits[word] & mask != 0 {
+            false
+        } else {
+            bits[word] |= mask;
+            true
+        }
+    }
+}
+
+fn collect_method_signature_type_names_raw(
+    index: &reader::Index,
+) -> Result<HashSet<(String, String)>, String> {
+    fn record_type_def_or_ref<'a>(
+        index: &'a reader::Index,
+        file: usize,
+        raw_code: usize,
+        def: &reader::TypeDef<'a>,
+        seen: &mut TokenSeenSet,
+        names: &mut HashSet<(&'a str, &'a str)>,
+    ) -> Result<(), String> {
+        if !seen.insert(file, raw_code) {
+            return Ok(());
+        }
+        match <reader::TypeDefOrRef<'a> as reader::Decode<'a>>::decode(index, file, raw_code) {
+            reader::TypeDefOrRef::TypeDef(row) => {
+                names.insert((row.str(2), row.str(1)));
+            }
+            reader::TypeDefOrRef::TypeRef(row) => {
+                names.insert((row.str(2), row.str(1)));
+            }
+            reader::TypeDefOrRef::TypeSpec(spec) => {
+                let spec_file = spec.to_row().file;
+                let mut blob = spec.blob(0);
+                let result = scan_type_code(index, spec_file, &mut blob, def, seen, names);
+                while !blob.is_empty() {
+                    blob.read_u8();
+                }
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan_type_signature<'a>(
+        index: &'a reader::Index,
+        file: usize,
+        blob: &mut reader::Blob<'a>,
+        def: &reader::TypeDef<'a>,
+        seen: &mut TokenSeenSet,
+        names: &mut HashSet<(&'a str, &'a str)>,
+    ) -> Result<(), String> {
+        // ELEMENT_TYPE_CMOD_REQD (0x1f) | ELEMENT_TYPE_CMOD_OPT (0x20)
+        while blob.try_read(0x1f) || blob.try_read(0x20) {
+            let _ = blob.read_compressed();
+        }
+        // ELEMENT_TYPE_BYREF (0x10)
+        let _ = blob.try_read(0x10);
+        // ELEMENT_TYPE_VOID (0x01)
+        if blob.try_read(0x01) {
+            return Ok(());
+        }
+        // ELEMENT_TYPE_SZARRAY (0x1d)
+        let _ = blob.try_read(0x1d);
+        // ELEMENT_TYPE_PTR (0x0f)*
+        while blob.try_read(0x0f) {}
+        scan_type_code(index, file, blob, def, seen, names)
+    }
+
+    fn scan_type_code<'a>(
+        index: &'a reader::Index,
+        file: usize,
+        blob: &mut reader::Blob<'a>,
+        def: &reader::TypeDef<'a>,
+        seen: &mut TokenSeenSet,
+        names: &mut HashSet<(&'a str, &'a str)>,
+    ) -> Result<(), String> {
+        match blob.read_u8() {
+            // VOID..=STRING, I (0x18), U (0x19), OBJECT (0x1c), AttributeEnum (0x55)
+            0x01..=0x0e | 0x18 | 0x19 | 0x1c | 0x55 => Ok(()),
+            // ELEMENT_TYPE_VALUETYPE (0x11) | ELEMENT_TYPE_CLASS (0x12)
+            0x11 | 0x12 => {
+                let raw_code = blob.read_compressed();
+                record_type_def_or_ref(index, file, raw_code, def, seen, names)
+            }
+            // ELEMENT_TYPE_VAR (0x13)
+            0x13 => {
+                let var_index = blob.read_compressed();
+                if u16::try_from(var_index).is_err() {
+                    return Err(format!(
+                        "Generic parameter index exceeds u16 for {}.{}",
+                        def.namespace(),
+                        def.name()
+                    ));
+                }
+                Ok(())
+            }
+            // ELEMENT_TYPE_ARRAY (0x14)
+            0x14 => {
+                scan_type_signature(index, file, blob, def, seen, names)?;
+                let _rank = blob.read_compressed();
+                let num_sizes = blob.read_compressed();
+                for _ in 0..num_sizes {
+                    let _ = blob.read_compressed();
+                }
+                let num_lo_bounds = blob.read_compressed();
+                for _ in 0..num_lo_bounds {
+                    let _ = blob.read_compressed();
+                }
+                Ok(())
+            }
+            // ELEMENT_TYPE_GENERICINST (0x15)
+            0x15 => {
+                let _type_code = blob.read_u8();
+                let raw_code = blob.read_compressed();
+                record_type_def_or_ref(index, file, raw_code, def, seen, names)?;
+                let arg_count = blob.read_compressed();
+                for _ in 0..arg_count {
+                    scan_type_code(index, file, blob, def, seen, names)?;
+                }
+                Ok(())
+            }
+            rest => Err(format!(
+                "Unsupported ECMA-335 element type 0x{rest:02x} in {}.{}",
+                def.namespace(),
+                def.name()
+            )),
+        }
+    }
+
+    let mut seen = TokenSeenSet::new();
+    let mut borrowed_names: HashSet<(&str, &str)> = HashSet::new();
+    for def in index.all() {
+        if !def
+            .flags()
+            .contains(windows_metadata::TypeAttributes::WindowsRuntime)
+        {
+            continue;
+        }
+        let file = def.to_row().file;
+        for method in def.list::<reader::MethodDef>(5) {
+            let mut blob = method.blob(4);
+            let result = (|| -> Result<(), String> {
+                let _flags = blob.read_u8();
+                let param_count = blob.read_compressed();
+                scan_type_signature(index, file, &mut blob, &def, &mut seen, &mut borrowed_names)?;
+                for _ in 0..param_count {
+                    scan_type_signature(
+                        index,
+                        file,
+                        &mut blob,
+                        &def,
+                        &mut seen,
+                        &mut borrowed_names,
+                    )?;
+                }
+                Ok(())
+            })();
+            while !blob.is_empty() {
+                blob.read_u8();
+            }
+            result?;
+        }
+    }
+    Ok(borrowed_names
+        .into_iter()
+        .map(|(ns, name)| (ns.to_string(), name.to_string()))
+        .collect())
 }
 
 fn is_runtime_class_def(def: &reader::TypeDef) -> bool {
@@ -4312,5 +4477,130 @@ mod iface_tests {
                 .iter()
                 .any(|interface| interface.name == "IVector_String")
         );
+    }
+
+    #[test]
+    fn method_signature_type_names_raw_scan_matches_reference_decoder_on_windows_winmd() {
+        fn collect_ref(typ: &windows_metadata::Type, names: &mut HashSet<(String, String)>) {
+            match typ {
+                windows_metadata::Type::Name(name) => {
+                    names.insert((name.namespace.clone(), name.name.clone()));
+                    for generic in &name.generics {
+                        collect_ref(generic, names);
+                    }
+                }
+                windows_metadata::Type::Array(inner)
+                | windows_metadata::Type::ArrayRef(inner)
+                | windows_metadata::Type::ConstRef(inner)
+                | windows_metadata::Type::PtrMut(inner, _)
+                | windows_metadata::Type::PtrConst(inner, _)
+                | windows_metadata::Type::ArrayFixed(inner, _) => collect_ref(inner, names),
+                _ => {}
+            }
+        }
+
+        let session = super::MetadataSession::open(WINDOWS_WINMD).expect("Windows.winmd");
+        let fast = session
+            .method_signature_type_names()
+            .expect("raw blob scan");
+
+        let mut reference = HashSet::new();
+        for def in session.index().all() {
+            if !def
+                .flags()
+                .contains(windows_metadata::TypeAttributes::WindowsRuntime)
+            {
+                continue;
+            }
+            let generics: Vec<_> = def
+                .generic_params()
+                .enumerate()
+                .map(|(index, _)| windows_metadata::Type::Generic(index as u16))
+                .collect();
+            for method in def.methods() {
+                let signature = method.signature(&generics);
+                collect_ref(&signature.return_type, &mut reference);
+                for typ in &signature.types {
+                    collect_ref(typ, &mut reference);
+                }
+            }
+        }
+
+        assert_eq!(fast, &reference);
+        assert!(fast.contains(&("Windows.Foundation".to_string(), "Uri".to_string())));
+    }
+
+    #[test]
+    fn method_signature_type_names_raw_scan_handles_generics_arrays_and_specs() {
+        use windows_metadata::{
+            MethodAttributes, MethodCallAttributes, Signature, Type, TypeAttributes, writer,
+        };
+
+        let mut file = writer::File::new("RawSigScan.winmd");
+        let obj = file.TypeRef("System", "Object");
+        let iface = file.TypeDef(
+            "Tests.Sig",
+            "ISampler`1",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+        file.GenericParam(
+            "T",
+            writer::TypeOrMethodDef::TypeDef(iface),
+            0,
+            Default::default(),
+        );
+
+        let item = Type::named("Tests.Sig", "SampleItem");
+        let nested = Type::Name(windows_metadata::TypeName {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVector`1".into(),
+            generics: vec![item.clone()],
+        });
+        file.MethodDef(
+            "Collect",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: nested.clone(),
+                types: vec![
+                    Type::Generic(0),
+                    Type::Array(Box::new(Type::named("Tests.Sig", "ArrayElement"))),
+                    Type::ArrayRef(Box::new(Type::named("Tests.Sig", "OutElement"))),
+                    Type::ConstRef(Box::new(Type::named("Tests.Sig", "ConstElement"))),
+                ],
+            },
+            MethodAttributes::Public | MethodAttributes::Abstract,
+            Default::default(),
+        );
+
+        let _non_winrt = file.TypeDef(
+            "Tests.Sig",
+            "IgnoredClrType",
+            writer::TypeDefOrRef::TypeRef(obj),
+            TypeAttributes::Public,
+        );
+        file.MethodDef(
+            "Ignored",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::named("Tests.Sig", "MustNotAppear"),
+                types: vec![],
+            },
+            MethodAttributes::Public,
+            Default::default(),
+        );
+
+        let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
+        let session = super::MetadataSession::from_index(index);
+        let found = session.method_signature_type_names().unwrap();
+        assert!(found.contains(&("Windows.Foundation.Collections".into(), "IVector`1".into())));
+        assert!(found.contains(&("Tests.Sig".into(), "SampleItem".into())));
+        assert!(found.contains(&("Tests.Sig".into(), "ArrayElement".into())));
+        assert!(found.contains(&("Tests.Sig".into(), "OutElement".into())));
+        assert!(found.contains(&("Tests.Sig".into(), "ConstElement".into())));
+        assert!(!found.contains(&("Tests.Sig".into(), "MustNotAppear".into())));
     }
 }
