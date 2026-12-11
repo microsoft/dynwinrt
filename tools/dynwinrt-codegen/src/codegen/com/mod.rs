@@ -10,6 +10,7 @@ mod ir;
 mod javascript;
 mod model;
 mod project;
+mod python;
 mod typedef_inventory;
 
 use crate::com_metadata::{ComCoclassMeta, ComInterfaceMeta};
@@ -26,6 +27,7 @@ pub use generated_unsafe::{
 };
 pub use javascript::layout::{canonical_module_file_path, canonical_module_path};
 pub use javascript::render::ComGeneratedOutput;
+pub use python::{PyComGeneratedOutput, canonical_py_module_file_path, canonical_py_module_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeCleanupAvailability {
@@ -174,4 +176,34 @@ pub fn generate_com_coclass_files_with_session(
     session: &crate::com_metadata::ComMetadataSession,
 ) -> Result<ComGeneratedOutput, String> {
     javascript::generate_com_coclass_files_with_session(meta, winmd_paths, session)
+}
+
+pub fn generate_py_com_interface_files(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+) -> Result<PyComGeneratedOutput, String> {
+    python::generate_py_com_interface_files_with_optional_session(meta, winmd_paths, None)
+}
+
+pub fn generate_py_com_interface_files_with_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<PyComGeneratedOutput, String> {
+    python::generate_py_com_interface_files_with_session(meta, winmd_paths, session)
+}
+
+pub fn generate_py_com_coclass_files(
+    meta: &ComCoclassMeta,
+    winmd_paths: &str,
+) -> Result<PyComGeneratedOutput, String> {
+    python::generate_py_com_coclass_files_with_optional_session(meta, winmd_paths, None)
+}
+
+pub fn generate_py_com_coclass_files_with_session(
+    meta: &ComCoclassMeta,
+    winmd_paths: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+) -> Result<PyComGeneratedOutput, String> {
+    python::generate_py_com_coclass_files_with_session(meta, winmd_paths, session)
 }
