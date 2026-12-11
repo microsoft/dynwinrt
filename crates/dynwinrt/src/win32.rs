@@ -995,7 +995,7 @@ impl CallPlan {
                         )
                         .map_err(err)?;
                     }
-                    words[index] = out_abi.as_out_ptr() as *mut c_void;
+                    words[index] = out_abi.as_mut_out_ptr();
                 } else {
                     let abi = value_to_abi(
                         parameter.spec.typ,
@@ -1401,9 +1401,9 @@ impl CallPlan {
         for (dst, value) in output_pointers
             .as_mut_slice()
             .iter_mut()
-            .zip(output_storage.values.as_slice().iter())
+            .zip(output_storage.values.as_mut_slice().iter_mut())
         {
-            *dst = value.as_out_ptr() as *mut c_void;
+            *dst = value.as_mut_out_ptr();
         }
         let output_pointers_slice = output_pointers.as_slice();
 

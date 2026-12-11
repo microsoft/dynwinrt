@@ -119,6 +119,15 @@ impl Drop for BstrCallValue {
 static BSTR_TEST_ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static BSTR_TEST_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static BSTR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn bstr_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    BSTR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 #[cfg(test)]
 pub(crate) fn reset_bstr_test_counts() {
@@ -1304,7 +1313,7 @@ impl OutStorage {
 /// raw pointers (strictly sound under Stacked Borrows / Tree Borrows).
 #[derive(Clone, Copy)]
 enum OutArgPtr {
-    Single(*const c_void),
+    Single(*mut c_void),
     ReceiveArray {
         len_ptr: *mut u32,
         data_ptr: *mut *mut c_void,
@@ -1328,11 +1337,11 @@ impl OutArgStorage {
     fn with_len(len: usize) -> Self {
         if len <= INLINE_OUT_SLOTS {
             Self::Inline {
-                slots: [OutArgPtr::Single(std::ptr::null()); INLINE_OUT_SLOTS],
+                slots: [OutArgPtr::Single(std::ptr::null_mut()); INLINE_OUT_SLOTS],
                 len,
             }
         } else {
-            Self::Heap(vec![OutArgPtr::Single(std::ptr::null()); len].into_boxed_slice())
+            Self::Heap(vec![OutArgPtr::Single(std::ptr::null_mut()); len].into_boxed_slice())
         }
     }
 
@@ -1765,59 +1774,41 @@ where
             };
         }
 
-        // Phase 1a-ptrs: Capture raw pointers into the now-stationary `out_slots`.
+        // Phase 1a-ptrs: Capture mutable raw pointers into the now-stationary `out_slots`.
         // `out_slots` is never touched again until after `cif.call` returns.
         let arg_ptrs = out_args.as_mut_slice();
         for (slot, dst) in slots.iter_mut().zip(arg_ptrs.iter_mut()) {
             *dst = match slot {
                 OutSlot::Empty | OutSlot::OptionalSkipped | OutSlot::ExcepInfoReady(_) => {
-                    OutArgPtr::Single(std::ptr::null())
+                    OutArgPtr::Single(std::ptr::null_mut())
                 }
-                OutSlot::Scalar(value) => OutArgPtr::Single(value.as_out_ptr()),
-                OutSlot::Struct(value) => OutArgPtr::Single(value.as_mut_ptr().cast_const().cast()),
-                OutSlot::Guid(value) => {
-                    OutArgPtr::Single((value as *mut windows_core::GUID).cast_const().cast())
-                }
+                OutSlot::Scalar(value) => OutArgPtr::Single(value.as_mut_out_ptr()),
+                OutSlot::Struct(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::Guid(value) => OutArgPtr::Single(std::ptr::from_mut(value).cast()),
                 OutSlot::FillArray(slot) => OutArgPtr::FillArray {
                     capacity: slot.capacity,
                     buffer_ptr: slot.buffer_ptr,
                 },
                 OutSlot::ReceiveArray(slot) => OutArgPtr::ReceiveArray {
-                    len_ptr: &mut slot.length,
-                    data_ptr: &mut slot.data_ptr,
+                    len_ptr: std::ptr::from_mut(&mut slot.length),
+                    data_ptr: std::ptr::from_mut(&mut slot.data_ptr),
                 },
-                OutSlot::Bstr(value) => OutArgPtr::Single(value.as_mut_ptr().cast_const().cast()),
-                OutSlot::NativeStruct(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
+                OutSlot::Bstr(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::NativeStruct(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
                 OutSlot::NativeStructPointer(value) => OutArgPtr::Single(
                     value
                         .as_mut()
-                        .map_or(std::ptr::null(), |s| s.as_mut_ptr().cast_const().cast()),
+                        .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr().cast()),
                 ),
-                OutSlot::NativeUnion(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::Variant(value) => OutArgPtr::Single(value.raw_mut().cast_const().cast()),
-                OutSlot::SafeArray(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::PropVariant(value) => {
-                    OutArgPtr::Single(value.raw_mut().cast_const().cast())
-                }
-                OutSlot::ExcepInfo(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::StatStg(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::FormatEtc(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::StgMedium(value) => {
-                    OutArgPtr::Single(value.as_mut_ptr().cast_const().cast())
-                }
-                OutSlot::AudioFormat(value) => OutArgPtr::Single(value.as_mut_ptr().cast_const()),
+                OutSlot::NativeUnion(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::Variant(value) => OutArgPtr::Single(value.raw_mut().cast()),
+                OutSlot::SafeArray(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::PropVariant(value) => OutArgPtr::Single(value.raw_mut().cast()),
+                OutSlot::ExcepInfo(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::StatStg(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::FormatEtc(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::StgMedium(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::AudioFormat(value) => OutArgPtr::Single(value.as_mut_ptr()),
             };
         }
     }
@@ -2648,9 +2639,10 @@ mod tests {
 
     #[test]
     fn bstr_call_value_stack_and_heap_paths_roundtrip_and_balance_frees() {
-        use super::{BstrCallValue, bstr_test_counts, reset_bstr_test_counts};
+        use super::{BstrCallValue, bstr_test_counts, bstr_test_lock, reset_bstr_test_counts};
         use windows::Win32::Foundation::SysStringLen;
 
+        let _guard = bstr_test_lock();
         let null_val = BstrCallValue::new(None).unwrap();
         assert!(null_val.as_raw().is_null());
         drop(null_val);

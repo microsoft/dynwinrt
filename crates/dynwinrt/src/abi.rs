@@ -91,21 +91,21 @@ pub enum AbiValue {
 }
 
 impl AbiValue {
-    pub fn as_out_ptr(&self) -> *const std::ffi::c_void {
+    pub fn as_mut_out_ptr(&mut self) -> *mut std::ffi::c_void {
         match self {
-            AbiValue::Bool(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::I8(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::U8(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::I16(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::U16(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::I32(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::U32(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::I64(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::U64(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::F32(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::F64(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::Guid(v) => std::ptr::from_ref(v).cast(),
-            AbiValue::Pointer(p) => std::ptr::from_ref(p).cast(),
+            AbiValue::Bool(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::I8(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::U8(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::I16(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::U16(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::I32(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::U32(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::I64(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::U64(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::F32(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::F64(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::Guid(v) => std::ptr::from_mut(v).cast(),
+            AbiValue::Pointer(p) => std::ptr::from_mut(p).cast(),
         }
     }
 

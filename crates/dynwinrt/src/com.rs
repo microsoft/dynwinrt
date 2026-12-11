@@ -10330,7 +10330,6 @@ mod tests {
     static BSTR_FAKE_FREES: AtomicU32 = AtomicU32::new(0);
     static BSTR_INPUT_MATCHES: AtomicU32 = AtomicU32::new(0);
     static BSTR_EMPTY_INPUT_IS_NONNULL: AtomicU32 = AtomicU32::new(0);
-    static BSTR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     unsafe fn borrowed_bstr_string(value: *const u16) -> String {
         if value.is_null() {
@@ -12035,9 +12034,7 @@ mod tests {
 
     #[test]
     fn bstr_input_preserves_embedded_nul_and_is_call_local() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let original = BstrValue::new("embedded\0nul");
         let first_outputs = invoke_test_pod(
@@ -12063,9 +12060,7 @@ mod tests {
 
     #[test]
     fn null_bstr_input_requires_an_explicit_nullable_contract() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let null = Value::Bstr(BstrValue::null());
         let required = invoke_test_pod(
@@ -12089,9 +12084,7 @@ mod tests {
 
     #[test]
     fn bstr_output_preserves_embedded_nul_and_transfers_one_owner() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let outputs = invoke_test_pod(
             write_bstr_output as *mut c_void,
@@ -12110,9 +12103,7 @@ mod tests {
 
     #[test]
     fn bstr_in_out_success_owns_unchanged_replaced_and_null_slots() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         for (function, expected, allocations, frees) in [
             (
                 leave_bstr_unchanged as *mut c_void,
@@ -12144,9 +12135,7 @@ mod tests {
 
     #[test]
     fn bstr_in_out_failure_cleans_unchanged_replaced_and_null_slots() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         for (function, allocations, frees) in [
             (leave_bstr_unchanged_then_fail as *mut c_void, 1, 1),
             (replace_bstr_then_fail as *mut c_void, 2, 2),
