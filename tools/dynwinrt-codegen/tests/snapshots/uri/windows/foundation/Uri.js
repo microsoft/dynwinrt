@@ -27,8 +27,8 @@ const IID_IUriEscapeStatics = WinGuid.parse('c1d432ba-c824-4452-a7fd-512bc3bbe9a
 const IID_Uri = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc');
 const IID_ARG_Windows_Foundation_Uri = WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc');
 
-let _IUriRuntimeClass, _IUriRuntimeClassM;
-const _getIUriRuntimeClass = () => (_IUriRuntimeClass ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClass, _s_IUriRuntimeClass;
+const _mIUriRuntimeClass = (s) => (_s_IUriRuntimeClass ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClass ??= DynWinRtType.registerInterface(
         "IUriRuntimeClass", IID_IUriRuntimeClass)
         .addMethod("get_AbsoluteUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
         .addMethod("get_DisplayUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
@@ -46,35 +46,30 @@ const _getIUriRuntimeClass = () => (_IUriRuntimeClass ??= DynWinRtType.registerI
         .addMethod("get_Port", new DynWinRtMethodSig().addOut(DynWinRtType.i32()))
         .addMethod("get_Suspicious", new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))
         .addMethod("Equals", new DynWinRtMethodSig().addIn(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))).addOut(DynWinRtType.boolType()))
-        .addMethod("CombineUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc'))))));
-const _mIUriRuntimeClass = (s) => (_IUriRuntimeClassM ??= [])[s] ??= (__get_bindMethodHandle())(_getIUriRuntimeClass().method(s), DynWinRtValue);
+        .addMethod("CombineUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))).method(s), DynWinRtValue);
 
-let _IUriRuntimeClassFactory, _IUriRuntimeClassFactoryM;
-const _getIUriRuntimeClassFactory = () => (_IUriRuntimeClassFactory ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassFactory, _s_IUriRuntimeClassFactory;
+const _mIUriRuntimeClassFactory = (s) => (_s_IUriRuntimeClassFactory ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassFactory ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassFactory", IID_IUriRuntimeClassFactory)
         .addMethod("CreateUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
-        .addMethod("CreateWithRelativeUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc'))))));
-const _mIUriRuntimeClassFactory = (s) => (_IUriRuntimeClassFactoryM ??= [])[s] ??= (__get_bindMethodHandle())(_getIUriRuntimeClassFactory().method(s), DynWinRtValue);
+        .addMethod("CreateWithRelativeUri", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.Uri', DynWinRtType.interface(WinGuid.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))).method(s), DynWinRtValue);
 
-let _IUriEscapeStatics, _IUriEscapeStaticsM;
-const _getIUriEscapeStatics = () => (_IUriEscapeStatics ??= DynWinRtType.registerInterface(
+let _c_IUriEscapeStatics, _s_IUriEscapeStatics;
+const _mIUriEscapeStatics = (s) => (_s_IUriEscapeStatics ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriEscapeStatics ??= DynWinRtType.registerInterface(
         "IUriEscapeStatics", IID_IUriEscapeStatics)
         .addMethod("UnescapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()))
-        .addMethod("EscapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring())));
-const _mIUriEscapeStatics = (s) => (_IUriEscapeStaticsM ??= [])[s] ??= (__get_bindMethodHandle())(_getIUriEscapeStatics().method(s), DynWinRtValue);
+        .addMethod("EscapeComponent", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
-let _IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUriM;
-const _getIUriRuntimeClassWithAbsoluteCanonicalUri = () => (_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassWithAbsoluteCanonicalUri, _s_IUriRuntimeClassWithAbsoluteCanonicalUri;
+const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeClassWithAbsoluteCanonicalUri ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
         .addMethod("get_AbsoluteCanonicalUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring())));
-const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_IUriRuntimeClassWithAbsoluteCanonicalUriM ??= [])[s] ??= (__get_bindMethodHandle())(_getIUriRuntimeClassWithAbsoluteCanonicalUri().method(s), DynWinRtValue);
+        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
-let _IStringable, _IStringableM;
-const _getIStringable = () => (_IStringable ??= DynWinRtType.registerInterface(
+let _c_IStringable, _s_IStringable;
+const _mIStringable = (s) => (_s_IStringable ??= [])[s] ??= (__get_bindMethodHandle())((_c_IStringable ??= DynWinRtType.registerInterface(
         "IStringable", IID_IStringable)
-        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring())));
-const _mIStringable = (s) => (_IStringableM ??= [])[s] ??= (__get_bindMethodHandle())(_getIStringable().method(s), DynWinRtValue);
+        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 class Uri {
     _obj;

@@ -9,12 +9,11 @@ const __get_impl = () => __load_lifetime().impl;
 
 const IID_IWwwFormUrlDecoderEntry = WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d');
 
-let _IWwwFormUrlDecoderEntry, _IWwwFormUrlDecoderEntryM;
-const _getIWwwFormUrlDecoderEntry = () => (_IWwwFormUrlDecoderEntry ??= DynWinRtType.registerInterface(
+let _c_IWwwFormUrlDecoderEntry, _s_IWwwFormUrlDecoderEntry;
+const _mIWwwFormUrlDecoderEntry = (s) => (_s_IWwwFormUrlDecoderEntry ??= [])[s] ??= (__get_bindMethodHandle())((_c_IWwwFormUrlDecoderEntry ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderEntry", IID_IWwwFormUrlDecoderEntry)
         .addMethod("get_Name", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_Value", new DynWinRtMethodSig().addOut(DynWinRtType.hstring())));
-const _mIWwwFormUrlDecoderEntry = (s) => (_IWwwFormUrlDecoderEntryM ??= [])[s] ??= (__get_bindMethodHandle())(_getIWwwFormUrlDecoderEntry().method(s), DynWinRtValue);
+        .addMethod("get_Value", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;

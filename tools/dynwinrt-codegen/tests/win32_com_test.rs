@@ -5724,6 +5724,173 @@ fn generated_unsafe_preserves_direct_void_pointer_returns() {
 }
 
 #[test]
+fn incremental_com_upgrade_preserves_com_runtime_abi_and_caches_new_slots() {
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let output_dir = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-com-incremental-upgrade-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+
+    // 1. Generate ITaskbarList3 first (recording _com_runtime.js in .dynwinrt-com-manifest.json).
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.UI.Shell"),
+        "ITaskbarList3",
+        &output_dir,
+    );
+    let com_dir = output_dir.join("com");
+    let runtime_path = com_dir.join("_com_runtime.js");
+    let runtime_before = fs::read_to_string(&runtime_path).expect("read _com_runtime.js");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(com_dir.join(".dynwinrt-com-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest["roots"]["Windows.Win32.UI.Shell.ITaskbarList3"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("_com_runtime.js"))
+    );
+
+    // 2. Incrementally generate IShellLinkW into the same output directory.
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.UI.Shell"),
+        "IShellLinkW",
+        &output_dir,
+    );
+    let runtime_after = fs::read_to_string(&runtime_path).expect("read _com_runtime.js after");
+    assert_eq!(
+        runtime_before, runtime_after,
+        "_com_runtime.js must remain byte-identical across incremental COM generation"
+    );
+
+    let shell_link_path = com_dir.join("windows/win32/ui/shell/IShellLinkW.js");
+    let shell_link_js = fs::read_to_string(&shell_link_path).unwrap();
+    assert!(!shell_link_js.contains("_createLazyInterface"));
+    assert!(shell_link_js.contains("const _mIShellLinkW = (slot) =>"));
+
+    // 3. Execute BOTH a pre-P3 proxy-style _createLazyInterface caller AND the new
+    //    IShellLinkW _mIShellLinkW(slot) caller against the same _com_runtime.js.
+    use std::io::Write;
+    let node_script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const runtimeJs = fs.readFileSync({runtime_path:?}, 'utf8');
+const shellLinkJs = fs.readFileSync({shell_link_path:?}, 'utf8');
+
+let registerCalls = 0;
+let methodCalls = 0;
+let invokeCalls = 0;
+const stubUnsafe = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynComMethodSig: class {{
+    addIn() {{ return this; }}
+    addNullableIn() {{ return this; }}
+    addOut() {{ return this; }}
+    addOptionalOut() {{ return this; }}
+    addInOut() {{ return this; }}
+    addNullableInOut() {{ return this; }}
+    addInputBuffer() {{ return this; }}
+    addCallerOutputBuffer() {{ return this; }}
+    addCoTaskMemOutputBuffer() {{ return this; }}
+    preserveHresult() {{ return this; }}
+    returnsVoid() {{ return this; }}
+    returns() {{ return this; }}
+  }},
+  DynCom: {{
+    pointerType: () => 'ptr',
+    coTaskMemPointerType: () => 'cotask*',
+    i32Type: () => 'i32',
+    u16Type: () => 'u16',
+    u32Type: () => 'u32',
+    wideStringType: () => 'wstr',
+    nativeStructPointerType: () => 'pod*',
+    i32: (v) => v,
+    toNumber: (v) => v,
+    bindComObject: () => {{}},
+    registerIUnknownInterface() {{
+      registerCalls += 1;
+      return {{
+        addMethodAt() {{ return this; }},
+        method(slot) {{
+          methodCalls += 1;
+          return {{ invoke() {{ invokeCalls += 1; return slot; }} }};
+        }},
+      }};
+    }},
+  }},
+  __registerComProjection() {{}},
+}};
+
+const comRuntime = {{}};
+new Function('exports', 'require', runtimeJs)(comRuntime, () => stubUnsafe);
+
+// Pre-P3 caller contract: _createLazyInterface returns [get, proxy] with proxy.method(slot).invoke(...)
+let legacyInit = 0;
+const [legacyGet, legacyProxy] = comRuntime._createLazyInterface(() => {{
+  legacyInit += 1;
+  return {{
+    method(slot) {{
+      return {{ invoke() {{ return 'legacy:' + slot; }} }};
+    }},
+  }};
+}});
+assert.equal(legacyInit, 0);
+assert.equal(legacyProxy.method(3).invoke(), 'legacy:3');
+assert.equal(legacyGet().method(5).invoke(), 'legacy:5');
+assert.equal(legacyInit, 1);
+
+// New P3 module contract: IShellLinkW registers lazily and caches _mIShellLinkW(slot)
+const shellLinkMod = {{}};
+new Function('exports', 'require', shellLinkJs)(shellLinkMod, (id) => {{
+  if (id.endsWith('_com_runtime.js')) return comRuntime;
+  if (id.includes('WIN32_FIND_DATAW')) return {{ _nativeLayout_WIN32_FIND_DATAW: '{{}}', createWIN32_FIND_DATAW: () => ({{}}) }};
+  if (id.includes('ITEMIDLIST')) return {{ _nativeLayout_ITEMIDLIST: '{{}}', createITEMIDLIST: () => ({{}}) }};
+  return stubUnsafe;
+}});
+assert.equal(registerCalls, 0);
+const raw = {{ cast() {{ return this; }}, release() {{}} }};
+const link = shellLinkMod.IShellLinkW._fromNative(raw);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(registerCalls, 1);
+assert.equal(methodCalls, 1);
+assert.equal(invokeCalls, 3);
+"#,
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(node_script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+    assert!(
+        result.status.success(),
+        "incremental COM upgrade runtime check failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
 fn report_only_interface_persists_support_and_removes_only_owned_stale_files() {
     if !win32_available() {
         eprintln!("Skipping: Win32 winmd not available");

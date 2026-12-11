@@ -78,7 +78,7 @@ fn strict_bindings_and_generated_locals_have_unique_projected_parameter_names() 
 const assert=require('node:assert/strict')
 let received
 const runtime={DynWin32:{u32:value=>value,toNumber:Number},DynWin32Function:{bind(){
-  return {invoke(args){received=args;return {returnValue:42,outputs:[]}},invokeU32(args){return this.invoke(args).returnValue}}
+  return {invoke(args){received=args;return {returnValue:42,outputs:[]}}}
 }}}
 "#,
         &format!(
@@ -226,7 +226,7 @@ const runtime={DynWin32:{
   u32:value=>value,toNumber:Number,
   nativeStruct(value,descriptor){assert.equal(JSON.parse(descriptor).name,'Tests.POINT');return value}
 },DynWin32Function:{bind(){
-  return {invoke(args){received=args;return {returnValue:0,outputs:[]}},invokeU32(args){return this.invoke(args).returnValue}}
+  return {invoke(args){received=args;return {returnValue:0,outputs:[]}}}
 }}}
 "#,
         r#"

@@ -2293,18 +2293,18 @@ pub fn project_interface_with_required(
         }
     }
 
-    // Registration
-    let mut registrations = vec![generate_interface_registration(
-        context,
-        iface,
-        &format!("_{}", iface.name),
-    )];
-    for req_iface in &required_ifaces {
-        registrations.push(generate_interface_registration(
-            context,
-            req_iface,
-            &format!("_{}", req_iface.name),
-        ));
+    // Registration (deduplicated by registration var name, matching project_class)
+    let mut emitted_reg_vars: HashSet<String> = HashSet::new();
+    let mut registrations = Vec::new();
+    for target_iface in std::iter::once(iface).chain(required_ifaces.iter().copied()) {
+        let var_name = format!("_{}", target_iface.name);
+        if emitted_reg_vars.insert(var_name.clone()) {
+            registrations.push(generate_interface_registration(
+                context,
+                target_iface,
+                &var_name,
+            ));
+        }
     }
 
     // Struct helpers

@@ -3549,44 +3549,97 @@ fn com_lazy_interface_caches_method_handles_without_proxy() {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
-    let runtime_js = super::super::runtime::render_com_runtime_js("@microsoft/dynwinrt/com/unsafe");
+    let method = MethodMeta {
+        name: "Ping".into(),
+        vtable_index: 3,
+        params: vec![ParamMeta {
+            name: "value".into(),
+            typ: TypeMeta::I32,
+            direction: ParamDirection::In,
+        }],
+        return_type: Some(make_hresult()),
+        ..Default::default()
+    };
+    let output = generate_com_interface_files(&plain_iface_with_method(method), "").unwrap();
     assert!(
-        !runtime_js.contains("new Proxy("),
-        "_com_runtime.js must not use Proxy:\n{runtime_js}"
+        !output.js.contains("new Proxy("),
+        "generated COM interface JS must not use Proxy:\n{}",
+        output.js
     );
     assert!(
-        !runtime_js.contains("Object.assign(Object.create("),
-        "_com_runtime.js must not allocate Object.assign literals:\n{runtime_js}"
+        !output.js.contains("_createLazyInterface"),
+        "generated COM interface JS must not import or call _createLazyInterface:\n{}",
+        output.js
+    );
+    assert!(
+        output.js.contains("let _c_IHasOut, _s_IHasOut;"),
+        "generated COM interface JS must emit disjoint _c_/_s_ cache vars:\n{}",
+        output.js
+    );
+    assert!(
+        output.js.contains("const _mIHasOut = (slot) =>"),
+        "generated COM interface JS must emit _m<Name> slot cache:\n{}",
+        output.js
     );
 
+    let runtime_js = super::super::runtime::render_com_runtime_js("@microsoft/dynwinrt/com/unsafe");
     let script = format!(
         r#"
 const assert = require('node:assert/strict');
-const exportsObj = {{}};
-const stubRuntime = {{ DynCom: {{}}, __registerComProjection() {{}} }};
-new Function('exports', 'require', {})(exportsObj, () => stubRuntime);
-let factoryCalls = 0;
+let registerCalls = 0;
 let methodLookups = 0;
-const [getIface, getMethod] = exportsObj._createLazyInterface(() => {{
-  factoryCalls += 1;
-  return {{
-    method(slot) {{
-      methodLookups += 1;
-      return {{ slot }};
+let invokeCalls = 0;
+const stubRuntime = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynComMethodSig: class {{ addIn() {{ return this; }} addOut() {{ return this; }} }},
+  DynCom: {{
+    i32Type: () => 'i32',
+    i32: (v) => v,
+    bindComObject: () => {{}},
+    registerIUnknownInterface() {{
+      registerCalls += 1;
+      return {{
+        addMethodAt() {{ return this; }},
+        method(slot) {{
+          methodLookups += 1;
+          return {{ invoke(_obj, args) {{ invokeCalls += 1; return args[0]; }} }};
+        }},
+      }};
     }},
-  }};
+  }},
+  __registerComProjection() {{}},
+}};
+
+const comRuntime = {{}};
+new Function('exports', 'require', {})(comRuntime, () => stubRuntime);
+
+// 1. Existing _com_runtime.js _createLazyInterface preserves [get, proxy] for pre-P3 modules.
+let legacyFactoryCalls = 0;
+const [legacyGet, legacyProxy] = comRuntime._createLazyInterface(() => {{
+  legacyFactoryCalls += 1;
+  return {{ method(slot) {{ return {{ slot }}; }} }};
 }});
-assert.equal(factoryCalls, 0, 'factory must stay lazy');
-const h3 = getMethod(3);
-assert.equal(h3.slot, 3);
-assert.equal(getMethod(3), h3, 'repeated slot access must return cached MethodHandle');
-assert.equal(getMethod(5).slot, 5);
-assert.equal(factoryCalls, 1);
-assert.equal(methodLookups, 2);
-assert.equal(typeof getIface().method, 'function');
-assert.equal(factoryCalls, 1);
+assert.equal(legacyFactoryCalls, 0);
+assert.equal(legacyProxy.method(3).slot, 3);
+assert.equal(legacyGet().method(4).slot, 4);
+assert.equal(legacyFactoryCalls, 1);
+
+// 2. Newly generated COM interface JS registers lazily and caches MethodHandle per slot.
+const ifaceExports = {{}};
+new Function('exports', 'require', {})(ifaceExports, (id) => id.endsWith('_com_runtime.js') ? comRuntime : stubRuntime);
+assert.equal(registerCalls, 0, 'interface registration must stay lazy until first method call');
+const rawObj = {{ cast() {{ return this; }}, release() {{}} }};
+const inst = ifaceExports.IHasOut._fromNative(rawObj);
+assert.equal(registerCalls, 0);
+inst.ping(1);
+inst.ping(2);
+inst.ping(3);
+assert.equal(registerCalls, 1, 'interface must register exactly once');
+assert.equal(methodLookups, 1, 'method(slot) must be cached after first call');
+assert.equal(invokeCalls, 3);
 "#,
-        serde_json::to_string(&runtime_js).unwrap()
+        serde_json::to_string(&runtime_js).unwrap(),
+        serde_json::to_string(&output.js).unwrap(),
     );
     let mut child = Command::new("node")
         .arg("-")

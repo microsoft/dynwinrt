@@ -9,11 +9,10 @@ const __get_impl = () => __load_lifetime().impl;
 
 const IID_IStringable = WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3');
 
-let _IStringable, _IStringableM;
-const _getIStringable = () => (_IStringable ??= DynWinRtType.registerInterface(
+let _c_IStringable, _s_IStringable;
+const _mIStringable = (s) => (_s_IStringable ??= [])[s] ??= (__get_bindMethodHandle())((_c_IStringable ??= DynWinRtType.registerInterface(
         "IStringable", IID_IStringable)
-        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring())));
-const _mIStringable = (s) => (_IStringableM ??= [])[s] ??= (__get_bindMethodHandle())(_getIStringable().method(s), DynWinRtValue);
+        .addMethod("ToString", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;

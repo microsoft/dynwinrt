@@ -14,14 +14,13 @@ const _unwrap = (x) => x?._obj ?? x;
 
 const IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce = DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]).iid();
 
-let _IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, _IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fceM;
-const _getIIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce = () => (_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce ??= DynWinRtType.registerInterface(
+let _c_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce, _s_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce;
+const _mIIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce = (s) => (_s_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce ??= [])[s] ??= (__get_bindMethodHandle())((_c_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce ??= DynWinRtType.registerInterface(
         "IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce", IID_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce)
         .addMethod("get_Current", new DynWinRtMethodSig().addOut(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))
         .addMethod("get_HasCurrent", new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))
         .addMethod("MoveNext", new DynWinRtMethodSig().addOut(DynWinRtType.boolType()))
-        .addMethod("GetMany", new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32())));
-const _mIIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce = (s) => (_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fceM ??= [])[s] ??= (__get_bindMethodHandle())(_getIIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce().method(s), DynWinRtValue);
+        .addMethod("GetMany", new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32()))).method(s), DynWinRtValue);
 
 
 class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {

@@ -43,10 +43,7 @@ function _castAndBind(obj, iid) {
 return _bindComObjectOrRelease(obj.cast(iid));
 }
 function _wrapOwned(proto, obj) {
-const _v = _bindComObjectOrRelease(obj);
-const _o = Object.create(proto);
-_o._obj = _v;
-return _o;
+return Object.assign(Object.create(proto), { _obj: _bindComObjectOrRelease(obj) });
 }
 function _coCreateOwned(clsid, iid) {
 const obj = DynCom.coCreateInstance(clsid, iid);
@@ -66,10 +63,7 @@ return _bindComObjectOrRelease(obj);
 return _castAndBind(obj, iid);
 }
 function _fromNativeCast(ctor, obj, iid) {
-const _v = _castAndBind(obj, iid);
-const _o = Object.create(ctor.prototype);
-_o._obj = _v;
-return _o;
+return Object.assign(Object.create(ctor.prototype), { _obj: _castAndBind(obj, iid) });
 }
 function _registerComClass(ctor, iid) {
 __registerComProjection(ctor, iid);
@@ -84,10 +78,15 @@ configurable: true,
 }
 function _createLazyInterface(factory) {
 let cache;
-let methods;
 const get = () => (cache ??= factory());
-const method = (slot) => ((methods ??= [])[slot] ??= get().method(slot));
-return [get, method];
+const proxy = new Proxy({}, {
+get(_target, prop) {
+const iface = get();
+const value = iface[prop];
+return typeof value === 'function' ? value.bind(iface) : value;
+},
+});
+return [get, proxy];
 }
 function _normalizeStringBufferCount(value, name) {
 if (!Number.isInteger(value) || value <= 0) throw new TypeError(`${name} must be a positive integer`);

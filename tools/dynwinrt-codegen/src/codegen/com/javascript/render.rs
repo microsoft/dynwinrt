@@ -425,12 +425,7 @@ fn render_js(
         runtime_imports.join(", "),
         com_runtime_import_name_for_module(&meta.namespace)
     ));
-    let mut helper_imports = vec![
-        "_claimOwnedOrCast",
-        "_fromNativeCast",
-        "_registerComClass",
-        "_createLazyInterface",
-    ];
+    let mut helper_imports = vec!["_claimOwnedOrCast", "_fromNativeCast", "_registerComClass"];
     if meta
         .methods
         .iter()
@@ -568,14 +563,16 @@ fn render_js(
         registration.push('\n');
         registration.push_str(method_lines.trim_end());
     }
+    let cache_var = format!("_c_{}", meta.name);
+    let slots_var = format!("_s_{}", meta.name);
     if meta.sink.is_some() {
         out.push_str(&format!(
-            "const [{get_iface_var}, {iface_var}] = _createLazyInterface(() => {registration});\n\n"
+            "let {cache_var}, {slots_var};\nconst {get_iface_var} = () => ({cache_var} ??= {registration});\nconst {iface_var} = (slot) => (({slots_var} ??= [])[slot] ??= {get_iface_var}().method(slot));\n\n"
         ));
         render_sink_specs_js(&mut out, meta);
     } else {
         out.push_str(&format!(
-            "const [, {iface_var}] = _createLazyInterface(() => {registration});\n\n"
+            "let {cache_var}, {slots_var};\nconst {iface_var} = (slot) => (({slots_var} ??= [])[slot] ??= ({cache_var} ??= {registration}).method(slot));\n\n"
         ));
     }
     out.push_str(&format!("export class {} {{\n", meta.name));

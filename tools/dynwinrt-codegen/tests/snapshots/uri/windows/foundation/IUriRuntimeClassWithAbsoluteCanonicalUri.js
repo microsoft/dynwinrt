@@ -9,12 +9,11 @@ const __get_impl = () => __load_lifetime().impl;
 
 const IID_IUriRuntimeClassWithAbsoluteCanonicalUri = WinGuid.parse('758d9661-221c-480f-a339-50656673f46f');
 
-let _IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUriM;
-const _getIUriRuntimeClassWithAbsoluteCanonicalUri = () => (_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeClassWithAbsoluteCanonicalUri, _s_IUriRuntimeClassWithAbsoluteCanonicalUri;
+const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeClassWithAbsoluteCanonicalUri ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
         .addMethod("get_AbsoluteCanonicalUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
-        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring())));
-const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_IUriRuntimeClassWithAbsoluteCanonicalUriM ??= [])[s] ??= (__get_bindMethodHandle())(_getIUriRuntimeClassWithAbsoluteCanonicalUri().method(s), DynWinRtValue);
+        .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
 
 let __implementationPlan;

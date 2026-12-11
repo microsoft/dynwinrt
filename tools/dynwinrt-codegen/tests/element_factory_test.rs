@@ -488,3 +488,145 @@ assert.equal(methodCalls, 2, 'method(slot) must be cached after first call per s
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn interface_registration_variables_do_not_collide_for_ifoo_and_ifoom() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let class = ClassMeta {
+        name: "PairHost".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.PairHost".into(),
+        is_sealed: true,
+        default_interface: Some(InterfaceMeta {
+            name: "IFoo".into(),
+            namespace: "Contoso".into(),
+            iid: "11111111-1111-1111-1111-111111111111".into(),
+            methods: vec![MethodMeta {
+                name: "get_Alpha".into(),
+                raw_name: "get_Alpha".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::I32),
+                is_property_getter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        required_interfaces: vec![InterfaceMeta {
+            name: "IFooM".into(),
+            namespace: "Contoso".into(),
+            iid: "22222222-2222-2222-2222-222222222222".into(),
+            methods: vec![MethodMeta {
+                name: "get_Beta".into(),
+                raw_name: "get_Beta".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::I32),
+                is_property_getter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let js = render_js::render(&project::project_class(
+        &Default::default(),
+        &class,
+        &HashSet::from(["PairHost".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    assert!(js.contains("let _c_IFoo, _s_IFoo;"), "{js}");
+    assert!(js.contains("let _c_IFooM, _s_IFooM;"), "{js}");
+    assert!(js.contains("const _mIFoo = (s) =>"), "{js}");
+    assert!(js.contains("const _mIFooM = (s) =>"), "{js}");
+
+    // Syntax check via `node --check` (catches duplicate top-level let/const declarations).
+    let tmp = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-ifoo-collision-{}.js",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, &js).unwrap();
+    let check = Command::new("node")
+        .args(["--check", tmp.to_str().unwrap()])
+        .output()
+        .expect("run node --check");
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        check.status.success(),
+        "node --check failed:\n{}\n{js}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Runtime verification: IFoo and IFooM bind and cache distinct MethodHandles.
+    let node_script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const lifetime = {{}};
+new Function('exports', {})(lifetime);
+const registered = [];
+const runtime = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynWinRtMethodSig: class {{ addOut() {{ return this; }} }},
+  DynWinRtType: {{
+    i32: () => 'i32',
+    registerInterface(name, iid) {{
+      registered.push(name);
+      return {{
+        addMethod() {{ return this; }},
+        method(slot) {{
+          return {{
+            invoke() {{ return {{ toNumber: () => (name === 'IFoo' ? 100 : 200) + slot }}; }},
+            getI32() {{ return (name === 'IFoo' ? 100 : 200) + slot; }},
+            getI32OnIid(_obj, targetIid) {{
+              assert.equal(targetIid, iid);
+              return (name === 'IFoo' ? 100 : 200) + slot;
+            }},
+          }};
+        }},
+      }};
+    }},
+  }},
+  DynWinRtValue: class {{}},
+  DynWinRtArray: class {{}},
+  DynWinRtDelegate: class {{}},
+}};
+const mod = {{}};
+new Function('exports', 'require', {})(mod, (id) => id === './lifetime.js' ? lifetime : runtime);
+const host = mod.PairHost._fromNativeExact({{ cast() {{ return this; }}, release() {{}} }});
+assert.equal(host.alpha, 106);
+assert.equal(host.beta, 206);
+assert.equal(host.alpha, 106);
+assert.equal(host.beta, 206);
+assert.deepEqual(registered, ['IFoo', 'IFooM']);
+"#,
+        serde_json::to_string(
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+        )
+        .unwrap(),
+        serde_json::to_string(&js).unwrap(),
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(node_script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "IFoo/IFooM runtime check failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

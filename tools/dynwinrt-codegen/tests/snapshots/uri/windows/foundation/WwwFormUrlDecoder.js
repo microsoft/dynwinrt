@@ -23,32 +23,28 @@ const IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635
 const IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = DynWinRtType.parameterized(WinGuid.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]).iid();
 const IID_WwwFormUrlDecoder = WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df');
 
-let _IWwwFormUrlDecoderRuntimeClass, _IWwwFormUrlDecoderRuntimeClassM;
-const _getIWwwFormUrlDecoderRuntimeClass = () => (_IWwwFormUrlDecoderRuntimeClass ??= DynWinRtType.registerInterface(
+let _c_IWwwFormUrlDecoderRuntimeClass, _s_IWwwFormUrlDecoderRuntimeClass;
+const _mIWwwFormUrlDecoderRuntimeClass = (s) => (_s_IWwwFormUrlDecoderRuntimeClass ??= [])[s] ??= (__get_bindMethodHandle())((_c_IWwwFormUrlDecoderRuntimeClass ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderRuntimeClass", IID_IWwwFormUrlDecoderRuntimeClass)
-        .addMethod("GetFirstValueByName", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring())));
-const _mIWwwFormUrlDecoderRuntimeClass = (s) => (_IWwwFormUrlDecoderRuntimeClassM ??= [])[s] ??= (__get_bindMethodHandle())(_getIWwwFormUrlDecoderRuntimeClass().method(s), DynWinRtValue);
+        .addMethod("GetFirstValueByName", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
 
-let _IWwwFormUrlDecoderRuntimeClassFactory, _IWwwFormUrlDecoderRuntimeClassFactoryM;
-const _getIWwwFormUrlDecoderRuntimeClassFactory = () => (_IWwwFormUrlDecoderRuntimeClassFactory ??= DynWinRtType.registerInterface(
+let _c_IWwwFormUrlDecoderRuntimeClassFactory, _s_IWwwFormUrlDecoderRuntimeClassFactory;
+const _mIWwwFormUrlDecoderRuntimeClassFactory = (s) => (_s_IWwwFormUrlDecoderRuntimeClassFactory ??= [])[s] ??= (__get_bindMethodHandle())((_c_IWwwFormUrlDecoderRuntimeClassFactory ??= DynWinRtType.registerInterface(
         "IWwwFormUrlDecoderRuntimeClassFactory", IID_IWwwFormUrlDecoderRuntimeClassFactory)
-        .addMethod("CreateWwwFormUrlDecoder", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.WwwFormUrlDecoder', DynWinRtType.interface(WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df'))))));
-const _mIWwwFormUrlDecoderRuntimeClassFactory = (s) => (_IWwwFormUrlDecoderRuntimeClassFactoryM ??= [])[s] ??= (__get_bindMethodHandle())(_getIWwwFormUrlDecoderRuntimeClassFactory().method(s), DynWinRtValue);
+        .addMethod("CreateWwwFormUrlDecoder", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.runtimeClass('Windows.Foundation.WwwFormUrlDecoder', DynWinRtType.interface(WinGuid.parse('d45a0451-f225-4542-9296-0e1df5d254df')))))).method(s), DynWinRtValue);
 
-let _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, _IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635M;
-const _getIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = () => (_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 ??= DynWinRtType.registerInterface(
+let _c_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, _s_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635;
+const _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = (s) => (_s_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 ??= [])[s] ??= (__get_bindMethodHandle())((_c_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 ??= DynWinRtType.registerInterface(
         "IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635", IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635)
         .addMethod("GetAt", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))
         .addMethod("get_Size", new DynWinRtMethodSig().addOut(DynWinRtType.u32()))
         .addMethod("IndexOf", new DynWinRtMethodSig().addIn(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).addOut(DynWinRtType.u32()).addOut(DynWinRtType.boolType()))
-        .addMethod("GetMany", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32())));
-const _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 = (s) => (_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635M ??= [])[s] ??= (__get_bindMethodHandle())(_getIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635().method(s), DynWinRtValue);
+        .addMethod("GetMany", new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOutFill(DynWinRtType.arrayType(DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).addOut(DynWinRtType.u32()))).method(s), DynWinRtValue);
 
-let _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, _IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbM;
-const _getIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = () => (_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb ??= DynWinRtType.registerInterface(
+let _c_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb, _s_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb;
+const _mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = (s) => (_s_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb ??= [])[s] ??= (__get_bindMethodHandle())((_c_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb ??= DynWinRtType.registerInterface(
         "IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb", IID_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb)
-        .addMethod("First", new DynWinRtMethodSig().addOut(DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))]))));
-const _mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = (s) => (_IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdbM ??= [])[s] ??= (__get_bindMethodHandle())(_getIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb().method(s), DynWinRtValue);
+        .addMethod("First", new DynWinRtMethodSig().addOut(DynWinRtType.parameterized(WinGuid.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))])))).method(s), DynWinRtValue);
 
 class WwwFormUrlDecoder {
     _obj;

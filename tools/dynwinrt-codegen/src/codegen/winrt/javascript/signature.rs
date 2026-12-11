@@ -1484,10 +1484,6 @@ fn convert_return_impl(
 // Interface registration helper (TypeScript)
 // ======================================================================
 
-pub(crate) fn interface_getter_name(iface_var: &str) -> String {
-    format!("_get{}", iface_var.strip_prefix('_').unwrap_or(iface_var))
-}
-
 pub(crate) fn interface_method_accessor(iface_var: &str) -> String {
     format!("_m{}", iface_var.strip_prefix('_').unwrap_or(iface_var))
 }
@@ -1498,15 +1494,15 @@ pub(crate) fn interface_method_call(iface_var: &str, vtable_index: usize) -> Str
 
 /// Generate a lazy interface registration + dense per-slot method-handle cache.
 /// `var_name` controls the JS base variable name (e.g. `"_IFoo"` produces
-/// `_getIFoo()` and `_mIFoo(slot)`).
+/// pairwise-disjoint `_c_IFoo`, `_s_IFoo`, and `_mIFoo(slot)`).
 pub(crate) fn generate_interface_registration(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     var_name: &str,
 ) -> String {
-    let cache_name = var_name;
-    let methods_name = format!("{}M", var_name);
-    let getter_name = interface_getter_name(var_name);
+    let base = var_name.strip_prefix('_').unwrap_or(var_name);
+    let cache_name = format!("_c_{base}");
+    let slots_name = format!("_s_{base}");
     let method_name = interface_method_accessor(var_name);
     let bind_method = ref_marker("bindMethodHandle");
     let mut registration = String::new();
@@ -1527,12 +1523,9 @@ pub(crate) fn generate_interface_registration(
     }
 
     let mut out = String::new();
-    out.push_str(&format!("let {cache_name}, {methods_name};\n"));
+    out.push_str(&format!("let {cache_name}, {slots_name};\n"));
     out.push_str(&format!(
-        "const {getter_name} = () => ({cache_name} ??= {registration});\n"
-    ));
-    out.push_str(&format!(
-        "const {method_name} = (s) => ({methods_name} ??= [])[s] ??= {bind_method}({getter_name}().method(s), DynWinRtValue);\n"
+        "const {method_name} = (s) => ({slots_name} ??= [])[s] ??= {bind_method}(({cache_name} ??= {registration}).method(s), DynWinRtValue);\n"
     ));
     out
 }

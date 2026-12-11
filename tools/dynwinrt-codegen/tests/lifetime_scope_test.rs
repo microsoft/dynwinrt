@@ -2209,6 +2209,85 @@ const lifetime = require(process.argv[2]);
 }
 
 #[test]
+fn bind_method_handle_invoke2_hstring_fallback_releases_first_arg_when_second_throws() {
+    let node = if Path::new(VS_NODE).exists() {
+        PathBuf::from(VS_NODE)
+    } else {
+        PathBuf::from("node")
+    };
+    let output = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-lifetime-bindhandle-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output);
+    fs::create_dir_all(&output).unwrap();
+    let lifetime_path = output.join("lifetime.js");
+    fs::write(
+        &lifetime_path,
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
+    )
+    .unwrap();
+
+    let script = r#"
+const assert = require('node:assert/strict');
+const lifetime = require(process.argv[2]);
+
+let dispatches = 0;
+let releaseOrder = [];
+let firstReleases = 0;
+const preP2Method = {
+  invoke(_obj, args) {
+    dispatches += 1;
+    return { values: args.map((v) => v.text) };
+  },
+};
+const FakeValue = {
+  hstring(value) {
+    if (typeof value !== 'string') throw new TypeError('expected string');
+    return {
+      text: value,
+      release() {
+        releaseOrder.push(value);
+        if (value === 'first') firstReleases += 1;
+      },
+    };
+  },
+};
+
+const bound = lifetime.bindMethodHandle(preP2Method, FakeValue);
+
+// 1. Second hstring conversion throws -> first HSTRING must be released once and invoke must not run.
+assert.throws(() => bound.invoke2Hstring({}, 'first', 123), TypeError);
+assert.equal(firstReleases, 1, 'first boxed HSTRING must be released when second boxing throws');
+assert.equal(dispatches, 0, 'method.invoke must not be called when argument boxing fails');
+assert.deepEqual(releaseOrder, ['first']);
+
+// 2. Happy path -> invoke runs once and both temporaries are released in reverse order (b then a).
+releaseOrder = [];
+const result = bound.invoke2Hstring({}, 'a', 'b');
+assert.equal(dispatches, 1);
+assert.deepEqual(result.values, ['a', 'b']);
+assert.deepEqual(releaseOrder, ['b', 'a']);
+console.log('__BIND_HANDLE_OK__');
+"#;
+
+    let script_path = output.join("_bindhandle.cjs");
+    fs::write(&script_path, script).unwrap();
+    let result = Command::new(node)
+        .arg(&script_path)
+        .arg(&lifetime_path)
+        .output()
+        .expect("run bindMethodHandle fallback test");
+    let _ = fs::remove_dir_all(&output);
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && stdout.contains("__BIND_HANDLE_OK__"),
+        "bindMethodHandle fallback test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
 fn generated_runtime_subpath_emits_cjs_esm_dts_and_exports_entry() {
     if !Path::new(WINDOWS_WINMD).exists() {
         eprintln!("Skipping: Windows.winmd not found");

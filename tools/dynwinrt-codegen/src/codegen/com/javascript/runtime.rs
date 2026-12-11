@@ -66,10 +66,7 @@ function _castAndBind(obj, iid) {{\n\
     return _bindComObjectOrRelease(obj.cast(iid));\n\
 }}\n\
 function _wrapOwned(proto, obj) {{\n\
-    const _v = _bindComObjectOrRelease(obj);\n\
-    const _o = Object.create(proto);\n\
-    _o._obj = _v;\n\
-    return _o;\n\
+    return Object.assign(Object.create(proto), {{ _obj: _bindComObjectOrRelease(obj) }});\n\
 }}\n\
 function _coCreateOwned(clsid, iid) {{\n\
     const obj = DynCom.coCreateInstance(clsid, iid);\n\
@@ -89,10 +86,7 @@ function _claimOwnedOrCast(obj, iid) {{\n\
     return _castAndBind(obj, iid);\n\
 }}\n\
 function _fromNativeCast(ctor, obj, iid) {{\n\
-    const _v = _castAndBind(obj, iid);\n\
-    const _o = Object.create(ctor.prototype);\n\
-    _o._obj = _v;\n\
-    return _o;\n\
+    return Object.assign(Object.create(ctor.prototype), {{ _obj: _castAndBind(obj, iid) }});\n\
 }}\n\
 function _registerComClass(ctor, iid) {{\n\
     __registerComProjection(ctor, iid);\n\
@@ -107,10 +101,15 @@ function _registerComClass(ctor, iid) {{\n\
 }}\n\
 function _createLazyInterface(factory) {{\n\
     let cache;\n\
-    let methods;\n\
     const get = () => (cache ??= factory());\n\
-    const method = (slot) => ((methods ??= [])[slot] ??= get().method(slot));\n\
-    return [get, method];\n\
+    const proxy = new Proxy({{}}, {{\n\
+        get(_target, prop) {{\n\
+            const iface = get();\n\
+            const value = iface[prop];\n\
+            return typeof value === 'function' ? value.bind(iface) : value;\n\
+        }},\n\
+    }});\n\
+    return [get, proxy];\n\
 }}\n\
 function _normalizeStringBufferCount(value, name) {{\n\
     if (!Number.isInteger(value) || value <= 0) throw new TypeError(`${{name}} must be a positive integer`);\n\
