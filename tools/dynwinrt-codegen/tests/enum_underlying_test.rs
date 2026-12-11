@@ -232,12 +232,12 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
         if unsigned {
             for expected in [
                 "[2147483648, 4294967295], DynWinRtType.u32())",
-                "DynWinRtValue.u32(_flagsU32(value))",
+                "_mIProbe(6).getU32(this._obj)",
                 "s.getU32(0)",
                 "s.setU32(0, _flagsU32(",
                 "fromU32Values(values.map(item => _flagsU32(item)))",
                 ".toU32Vec()",
-                "_m.setU32(this._obj, _flagsU32(value))",
+                "_mIProbe(7).setU32(this._obj, _flagsU32(value))",
                 "DynWinRtValue.enumValue(",
                 "_flagsU32(((v) => __impl.check(",
                 "v >= -2147483648 && v <= 4294967295",
@@ -246,7 +246,7 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
                 assert!(js.contains(expected), "{expected}: {js}");
             }
             assert_eq!(js.matches("const _flagsU32 =").count(), 1, "{js}");
-            assert!(!js.contains("_m.getI32("), "{js}");
+            assert!(!js.contains(".getI32("), "{js}");
             for expected in [
                 "[2147483648, 4294967295], DynWinRTType.u32_type())",
                 "s.get_u32(0)",
@@ -259,7 +259,7 @@ fn enum_projection_preserves_backing_type_in_properties_arrays_structs_and_callb
         } else {
             assert!(!js.contains("_flagsU32"), "{js}");
             assert!(js.contains("[-2147483648, -1])"), "{js}");
-            assert!(js.contains("_m.getI32("), "{js}");
+            assert!(js.contains("_mIProbe(6).getI32(this._obj)"), "{js}");
             assert!(js.contains(".toI32Vec()"), "{js}");
             assert!(py.contains("[-2147483648, -1])"), "{py}");
             assert!(py.contains(".to_i32_list()"), "{py}");
@@ -334,8 +334,10 @@ fn only_uint32_flags_receive_signed_bit_pattern_normalization() {
         ..Default::default()
     };
     let (js, _) = render(&interface);
-    assert!(js.contains("_m.setU32(this._obj, value)"), "{js}");
-    assert!(js.contains("DynWinRtValue.u32(value)"), "{js}");
+    assert!(
+        js.contains("_mINonFlags(6).setU32(this._obj, value)"),
+        "{js}"
+    );
     assert!(!js.contains("_flagsU32"), "{js}");
 }
 
@@ -435,6 +437,7 @@ const runtime = {{
 }};
 const exports = {{}};
 const lifetime = {{
+  bindMethodHandle: m => m,
   trackProjectedValue: value => value,
   castProjectedValueBorrowed: (value, iid) => value.cast(iid),
   castProjectedValueOwned: (value, iid) => {{ const p = value.cast(iid); if (p !== value) value.release(); return p; }},

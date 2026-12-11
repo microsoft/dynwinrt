@@ -179,61 +179,195 @@ pub(super) fn convert_projected_return(
     }
 }
 
+fn is_com_object_type(typ: &TypeMeta) -> bool {
+    matches!(
+        typ,
+        TypeMeta::Object
+            | TypeMeta::Interface { .. }
+            | TypeMeta::RuntimeClass { .. }
+            | TypeMeta::Delegate { .. }
+            | TypeMeta::Parameterized { .. }
+    )
+}
+
+fn fast_getter_methods(typ: Option<&TypeMeta>) -> Option<(&'static str, Option<&'static str>)> {
+    match typ.map(TypeMeta::underlying_type) {
+        Some(TypeMeta::String) => Some(("getString", Some("getStringOnIid"))),
+        Some(TypeMeta::Bool) => Some(("getBool", Some("getBoolOnIid"))),
+        Some(TypeMeta::I32) => Some(("getI32", Some("getI32OnIid"))),
+        Some(TypeMeta::U32) => Some(("getU32", Some("getU32OnIid"))),
+        Some(TypeMeta::I64) => Some(("getI64", None)),
+        Some(TypeMeta::U64) => Some(("getU64", None)),
+        Some(TypeMeta::F32) => Some(("getF32", None)),
+        Some(TypeMeta::F64) => Some(("getF64", Some("getF64OnIid"))),
+        Some(inner) if is_com_object_type(inner) => Some(("getObj", Some("getObjOnIid"))),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fast_getter_expression(
     context: &JavaScriptProjectionContext,
     iface_var: &str,
     vtable_index: usize,
     obj_expr: &str,
+    cast_iid: Option<&str>,
     typ: Option<&TypeMeta>,
-    invoke_expr: &str,
     known_types: &HashSet<String>,
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
-) -> Option<String> {
-    let method = match typ.map(TypeMeta::underlying_type) {
-        Some(TypeMeta::String) => "getString",
-        Some(TypeMeta::Bool) => "getBool",
-        Some(TypeMeta::I32) => "getI32",
-        Some(
-            TypeMeta::Object
-            | TypeMeta::Interface { .. }
-            | TypeMeta::RuntimeClass { .. }
-            | TypeMeta::Delegate { .. }
-            | TypeMeta::Parameterized { .. },
-        ) => "getObj",
-        _ => return None,
+) -> Option<(String, bool)> {
+    let (method, on_iid_method) = fast_getter_methods(typ)?;
+    let m_call = interface_method_call(iface_var, vtable_index);
+    let (call_expr, consumed_cast) = match (cast_iid, on_iid_method) {
+        (Some(iid), Some(on_iid)) => (format!("{m_call}.{on_iid}(this._obj, {iid})"), true),
+        _ => (format!("{m_call}.{method}({obj_expr})"), false),
     };
-    let fallback = convert_projected_return(
-        context,
-        invoke_expr,
-        typ,
-        known_types,
-        delegate_names,
-        delegate_sigs,
-    );
     if method != "getObj" {
-        return Some(format!(
-            "(() => {{ const _m = {iface}.method({index}); return typeof _m.{method} === 'function' ? _m.{method}({obj}) : {fallback}; }})()",
-            iface = iface_var,
-            index = vtable_index,
-            obj = obj_expr,
-        ));
+        return Some((call_expr, consumed_cast));
     }
-
-    let fast_value = format!(
-        "(() => {{ const _m = {iface}.method({index}); return typeof _m.getObj === 'function' ? _m.getObj({obj}) : _m.invoke({obj}, []); }})()",
-        iface = iface_var,
-        index = vtable_index,
-        obj = obj_expr,
-    );
-    Some(convert_projected_return(
-        context,
-        &fast_value,
-        typ,
-        known_types,
-        delegate_names,
-        delegate_sigs,
+    Some((
+        convert_projected_return(
+            context,
+            &call_expr,
+            typ,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
+        consumed_cast,
     ))
+}
+
+/// Build an invocation expression using P2 typed 0-in/1-in/2-in direct invoke fast paths
+/// when the method has 0 out/out-fill parameters and exactly 1 return value.
+/// Returns `(invoke_expr, fused_direct_return, consumed_cast)` where:
+/// - `fused_direct_return` is `true` when `invoke_expr` already returns the final JS
+///   primitive (`getString`, `getI32`, `invokeHstringToString`, `invokeObjToBool`, etc.)
+///   and must NOT be passed through `convert_projected_return`.
+/// - `consumed_cast` is `true` when `cast_iid` was fused into a `get*OnIid` call.
+#[allow(clippy::too_many_arguments)]
+fn build_single_output_invoke(
+    context: &JavaScriptProjectionContext,
+    iface_var: &str,
+    method: &MethodMeta,
+    obj_expr: &str,
+    cast_iid: Option<&str>,
+    in_params: &[&crate::meta::ParamMeta],
+    args_expr: &str,
+    needs_owned_inputs: bool,
+    allow_fused_direct: bool,
+) -> (String, bool, bool) {
+    let m_call = interface_method_call(iface_var, method.vtable_index);
+    let has_only_in_params = method
+        .params
+        .iter()
+        .all(|p| p.direction == ParamDirection::In);
+    if has_only_in_params && method.return_type.is_some() {
+        let return_type = method.return_type.as_ref();
+        match in_params {
+            [] if allow_fused_direct => {
+                if let Some((getter, on_iid)) = fast_getter_methods(return_type) {
+                    let (call_expr, consumed_cast) = match (cast_iid, on_iid) {
+                        (Some(iid), Some(on_iid_name)) => {
+                            (format!("{m_call}.{on_iid_name}(this._obj, {iid})"), true)
+                        }
+                        _ => (format!("{m_call}.{getter}({obj_expr})"), false),
+                    };
+                    return (call_expr, getter != "getObj", consumed_cast);
+                }
+            }
+            [p0] => {
+                let p0_name = to_camel_case(&p0.name);
+                match p0.typ.underlying_type() {
+                    TypeMeta::String => {
+                        if allow_fused_direct && matches!(return_type, Some(TypeMeta::String)) {
+                            return (
+                                format!("{m_call}.invokeHstringToString({obj_expr}, {p0_name})"),
+                                true,
+                                false,
+                            );
+                        }
+                        return (
+                            format!("{m_call}.invokeHstring({obj_expr}, {p0_name})"),
+                            false,
+                            false,
+                        );
+                    }
+                    TypeMeta::I32 => {
+                        return (
+                            format!("{m_call}.invokeI32({obj_expr}, {p0_name})"),
+                            false,
+                            false,
+                        );
+                    }
+                    TypeMeta::U32 => {
+                        let norm = normalize_unsigned_flags(context, &p0_name, &p0.typ);
+                        return (
+                            format!("{m_call}.invokeU32({obj_expr}, {norm})"),
+                            false,
+                            false,
+                        );
+                    }
+                    TypeMeta::F64 => {
+                        return (
+                            format!("{m_call}.invokeF64({obj_expr}, {p0_name})"),
+                            false,
+                            false,
+                        );
+                    }
+                    TypeMeta::Bool => {
+                        return (
+                            format!("{m_call}.invokeBool({obj_expr}, {p0_name})"),
+                            false,
+                            false,
+                        );
+                    }
+                    typ if is_com_object_type(typ) => {
+                        let (call, fused) =
+                            if allow_fused_direct && matches!(return_type, Some(TypeMeta::Bool)) {
+                                (
+                                    format!("{m_call}.invokeObjToBool({obj_expr}, {args_expr})"),
+                                    true,
+                                )
+                            } else {
+                                (
+                                    format!("{m_call}.invokeObj({obj_expr}, {args_expr})"),
+                                    false,
+                                )
+                            };
+                        let wrapped = if needs_owned_inputs {
+                            format!("{}((_own) => {call})", ref_marker("withOwnedInputs"))
+                        } else {
+                            call
+                        };
+                        return (wrapped, fused, false);
+                    }
+                    _ => {}
+                }
+            }
+            [p0, p1]
+                if matches!(p0.typ.underlying_type(), TypeMeta::String)
+                    && matches!(p1.typ.underlying_type(), TypeMeta::String) =>
+            {
+                let p0_name = to_camel_case(&p0.name);
+                let p1_name = to_camel_case(&p1.name);
+                return (
+                    format!("{m_call}.invoke2Hstring({obj_expr}, {p0_name}, {p1_name})"),
+                    false,
+                    false,
+                );
+            }
+            _ => {}
+        }
+    }
+    let raw_invoke = format!("{m_call}.invoke({obj_expr}, [{args_expr}])");
+    let invoke_expr = if needs_owned_inputs {
+        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+    } else {
+        raw_invoke
+    };
+    (invoke_expr, false, false)
 }
 
 fn setter_line(
@@ -245,49 +379,49 @@ fn setter_line(
     delegate_names: &HashSet<String>,
     delegate_sigs: &HashMap<String, String>,
 ) -> String {
+    let m_call = interface_method_call(iface_var, vtable_index);
     if let Some(name) =
         typ.and_then(|typ| supported_delegate_name(context, typ, delegate_names, delegate_sigs))
     {
         let create = ref_marker(&context.delegate_helper_name(&name, "delegate-create", "Create"));
         return format!(
-            "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [delegate]); }} finally {{ delegate.release(); }} }}"
+            "{{ const delegate = value == null ? DynWinRtValue.nullValue() : {create}(value); try {{ {m_call}.setObj({obj_expr}, delegate); }} finally {{ delegate.release(); }} }}"
         );
     }
     if typ.is_some_and(type_needs_owned_inputs) {
         let with_owned = ref_marker("withOwnedInputs");
-        let wrapped = wrap_owned_arg(context, "value", typ.expect("owned input typ"), "_own");
-        return format!(
-            "{with_owned}((_own) => {{ {iface_var}.method({vtable_index}).invoke({obj_expr}, [{wrapped}]); }});"
-        );
+        let owned_typ = typ.expect("owned input typ");
+        let wrapped = wrap_owned_arg(context, "value", owned_typ, "_own");
+        if is_com_object_type(owned_typ) {
+            return format!(
+                "{with_owned}((_own) => {{ {m_call}.setObj({obj_expr}, {wrapped}); }});"
+            );
+        }
+        return format!("{with_owned}((_own) => {{ {m_call}.invoke({obj_expr}, [{wrapped}]); }});");
     }
-    let wrapped = typ
-        .map(|typ| wrap_arg(context, "value", typ))
-        .unwrap_or_else(|| "value".into());
-    let fallback = format!("_m.invoke({}, [{}]);", obj_expr, wrapped);
     let fast_value = typ
         .map(|typ| normalize_unsigned_flags(context, "value", typ))
         .unwrap_or_else(|| "value".into());
-    let Some(method) = (match typ.map(TypeMeta::underlying_type) {
+    if let Some(method) = match typ.map(TypeMeta::underlying_type) {
         Some(TypeMeta::String) => Some("setHstring"),
         Some(TypeMeta::Bool) => Some("setBool"),
         Some(TypeMeta::I32) => Some("setI32"),
         Some(TypeMeta::U32) => Some("setU32"),
+        Some(TypeMeta::I64) => Some("setI64"),
+        Some(TypeMeta::U64) => Some("setU64"),
         Some(TypeMeta::F32) => Some("setF32"),
         Some(TypeMeta::F64) => Some("setF64"),
         _ => None,
-    }) else {
-        return format!(
-            "{}.method({}).invoke({}, [{}]);",
-            iface_var, vtable_index, obj_expr, wrapped,
-        );
-    };
-    format!(
-        "{{ const _m = {iface}.method({index}); if (typeof _m.{method} === 'function') _m.{method}({obj}, {fast_value}); else {fallback} }}",
-        iface = iface_var,
-        index = vtable_index,
-        obj = obj_expr,
-        fast_value = fast_value,
-    )
+    } {
+        return format!("{m_call}.{method}({obj_expr}, {fast_value});");
+    }
+    let wrapped = typ
+        .map(|typ| wrap_arg(context, "value", typ))
+        .unwrap_or_else(|| "value".into());
+    if typ.is_some_and(is_com_object_type) {
+        return format!("{m_call}.setObj({obj_expr}, {wrapped});");
+    }
+    format!("{m_call}.invoke({obj_expr}, [{wrapped}]);")
 }
 
 fn output_ts_type(
@@ -500,29 +634,34 @@ pub(super) fn project_factory_method(
         + usize::from(method.return_type.is_some());
 
     let is_async = method.return_type.as_ref().is_some_and(|rt| rt.is_async());
+    let iface_var = format!("_{}", iface.name);
+    let factory_call = format!("{}.f_{}()", class.name, iface.name);
 
-    let raw_invoke = if out_count > 1 {
-        format!(
-            "_{iface}.method({idx}).invokeAll({cls}.f_{iface}(), [{args}])[{result_index}]",
-            iface = iface.name,
-            idx = method.vtable_index,
-            cls = class.name,
+    let mut invoke_expr = if out_count > 1 {
+        let m_call = interface_method_call(&iface_var, method.vtable_index);
+        let raw_invoke = format!(
+            "{m_call}.invokeAll({factory_call}, [{args}])[{result_index}]",
             args = args_expr,
             result_index = out_count - 1,
-        )
+        );
+        if needs_owned_inputs {
+            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+        } else {
+            raw_invoke
+        }
     } else {
-        format!(
-            "_{iface}.method({idx}).invoke({cls}.f_{iface}(), [{args}])",
-            iface = iface.name,
-            idx = method.vtable_index,
-            cls = class.name,
-            args = args_expr
+        build_single_output_invoke(
+            context,
+            &iface_var,
+            method,
+            &factory_call,
+            None,
+            &in_params,
+            &args_expr,
+            needs_owned_inputs,
+            false,
         )
-    };
-    let mut invoke_expr = if needs_owned_inputs {
-        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
-    } else {
-        raw_invoke
+        .0
     };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
@@ -539,26 +678,53 @@ pub(super) fn project_factory_method(
     };
     let nullable_activation = output_admits_null(&class_meta_type, activation_site, false);
     let projected_class_return = apply_nullability(class.name.clone(), nullable_activation);
+    let effective_return = if is_async {
+        async_inner_type(method.return_type.as_ref())
+    } else {
+        method.return_type.as_ref()
+    };
+    let is_exact_sealed = class.is_sealed
+        && class.default_interface.as_ref().is_some_and(|di| {
+            !di.iid.is_empty()
+                && matches!(
+                    effective_return,
+                    Some(TypeMeta::RuntimeClass {
+                        namespace,
+                        name,
+                        default_interface: Some(ret_di),
+                    }) if namespace == &class.namespace
+                        && name == &class.name
+                        && matches!(
+                            ret_di.as_ref(),
+                            TypeMeta::Interface { iid, .. } if iid.eq_ignore_ascii_case(&di.iid)
+                        )
+                )
+        });
+    let from_native = if is_exact_sealed {
+        "_fromNativeExact"
+    } else {
+        "_fromNative"
+    };
 
     if is_async {
         return_type = format!("Promise<{}>", projected_class_return);
         async_kind = AsyncKind::Operation(projected_class_return);
         sync_return_expr = None;
         async_convert_v = Some(if nullable_activation {
-            format!("(_v.isNull() ? null : {}._fromNative(_v))", class.name)
+            format!("(_v.isNull() ? null : {}.{}(_v))", class.name, from_native)
         } else {
-            format!("{}._fromNative(_v)", class.name)
+            format!("{}.{}(_v)", class.name, from_native)
         });
     } else {
         return_type = projected_class_return;
         async_kind = AsyncKind::None;
         sync_return_expr = Some(if nullable_activation {
             format!(
-                "((v) => v.isNull() ? null : {}._fromNative(v))({})",
-                class.name, invoke_expr
+                "((v) => v.isNull() ? null : {}.{}(v))({})",
+                class.name, from_native, invoke_expr
             )
         } else {
-            format!("{}._fromNative({})", class.name, invoke_expr)
+            format!("{}.{}({})", class.name, from_native, invoke_expr)
         });
         async_convert_v = None;
     }
@@ -769,19 +935,33 @@ pub(super) fn project_static_method(
     } else {
         build_args_expr(context, &in_params)
     };
-    let invoke = if is_multi_output {
-        "invokeAll"
+    let allow_fused_direct = !is_with_progress
+        && !is_async
+        && !is_multi_output
+        && array_out_elem.is_none()
+        && single_out.is_none();
+    let (mut invoke_expr, fused_direct) = if is_multi_output {
+        let m_call = interface_method_call(&iface_var, method.vtable_index);
+        let raw_invoke = format!("{m_call}.invokeAll({statics_call}, [{args_expr}])");
+        let expr = if needs_owned_inputs {
+            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+        } else {
+            raw_invoke
+        };
+        (expr, false)
     } else {
-        "invoke"
-    };
-    let raw_invoke = format!(
-        "_{}.method({}).{}({}, [{}])",
-        iface.name, method.vtable_index, invoke, statics_call, args_expr
-    );
-    let mut invoke_expr = if needs_owned_inputs {
-        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
-    } else {
-        raw_invoke
+        let (expr, fused, _) = build_single_output_invoke(
+            context,
+            &iface_var,
+            method,
+            &statics_call,
+            None,
+            &in_params,
+            &args_expr,
+            needs_owned_inputs,
+            allow_fused_direct,
+        );
+        (expr, fused)
     };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
@@ -962,16 +1142,19 @@ pub(super) fn project_static_method(
         array_return_expr = None;
     } else {
         async_kind = AsyncKind::None;
-        let converted = convert_projected_return(
-            context,
-            &invoke_expr,
-            return_type_meta,
-            known_types,
-            delegate_names,
-            delegate_sigs,
-        );
         sync_return_expr = if return_type_meta.is_some() {
-            Some(converted)
+            Some(if fused_direct {
+                invoke_expr.clone()
+            } else {
+                convert_projected_return(
+                    context,
+                    &invoke_expr,
+                    return_type_meta,
+                    known_types,
+                    delegate_names,
+                    delegate_sigs,
+                )
+            })
         } else {
             None
         };
@@ -1203,19 +1386,33 @@ pub(super) fn project_instance_method(
     } else {
         build_args_expr_for_method(context, iface, method, &in_params)
     };
-    let invoke = if is_multi_output {
-        "invokeAll"
+    let allow_fused_direct = !is_with_progress
+        && !is_async
+        && !is_multi_output
+        && array_out_elem.is_none()
+        && single_out.is_none();
+    let cast_iid = target.cast_iid();
+    let (mut invoke_expr, fused_direct, consumed_cast) = if is_multi_output {
+        let m_call = interface_method_call(iface_var, method.vtable_index);
+        let raw_invoke = format!("{m_call}.invokeAll({obj_expr}, [{args_expr}])");
+        let expr = if needs_owned_inputs {
+            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+        } else {
+            raw_invoke
+        };
+        (expr, false, false)
     } else {
-        "invoke"
-    };
-    let raw_invoke = format!(
-        "{}.method({}).{}({}, [{}])",
-        iface_var, method.vtable_index, invoke, obj_expr, args_expr
-    );
-    let mut invoke_expr = if needs_owned_inputs {
-        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
-    } else {
-        raw_invoke
+        build_single_output_invoke(
+            context,
+            iface_var,
+            method,
+            obj_expr,
+            cast_iid.as_deref(),
+            &in_params,
+            &args_expr,
+            needs_owned_inputs,
+            allow_fused_direct,
+        )
     };
     invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
 
@@ -1397,15 +1594,18 @@ pub(super) fn project_instance_method(
     } else {
         async_kind = AsyncKind::None;
         if has_return {
-            let converted = convert_projected_return(
-                context,
-                &invoke_expr,
-                return_type_meta,
-                known_types,
-                delegate_type_names,
-                delegate_sigs,
-            );
-            sync_return_expr = Some(converted);
+            sync_return_expr = Some(if fused_direct {
+                invoke_expr.clone()
+            } else {
+                convert_projected_return(
+                    context,
+                    &invoke_expr,
+                    return_type_meta,
+                    known_types,
+                    delegate_type_names,
+                    delegate_sigs,
+                )
+            });
         } else {
             sync_return_expr = None;
         }
@@ -1460,7 +1660,7 @@ pub(super) fn project_instance_method(
         delegate_wraps,
         js_only: false,
         overload_of,
-        target_cast_iid: target.cast_iid(),
+        target_cast_iid: if consumed_cast { None } else { cast_iid },
     }))
 }
 
@@ -1490,29 +1690,30 @@ fn project_property_getter(
         delegate_type_names,
         delegate_sigs,
     );
-    let invoke_expr = format!(
-        "{}.method({}).invoke({}, [])",
-        iface_var, method.vtable_index, obj_expr
-    );
-    let converted = fast_getter_expression(
+    let m_call = interface_method_call(iface_var, method.vtable_index);
+    let invoke_expr = format!("{m_call}.invoke({obj_expr}, [])");
+    let (converted, consumed_cast) = fast_getter_expression(
         context,
         iface_var,
         method.vtable_index,
         obj_expr,
+        cast_iid.as_deref(),
         return_type_meta,
-        &invoke_expr,
         known_types,
         delegate_type_names,
         delegate_sigs,
     )
     .unwrap_or_else(|| {
-        convert_projected_return(
-            context,
-            &invoke_expr,
-            return_type_meta,
-            known_types,
-            delegate_type_names,
-            delegate_sigs,
+        (
+            convert_projected_return(
+                context,
+                &invoke_expr,
+                return_type_meta,
+                known_types,
+                delegate_type_names,
+                delegate_sigs,
+            ),
+            false,
         )
     });
 
@@ -1542,7 +1743,7 @@ fn project_property_getter(
         getter_expr: converted,
         setter_cast_iid: setter_line.as_ref().and_then(|_| cast_iid.clone()),
         setter_line,
-        getter_cast_iid: cast_iid,
+        getter_cast_iid: if consumed_cast { None } else { cast_iid },
     })
 }
 

@@ -2262,7 +2262,8 @@ fn non_interop_iunknown_interface_still_generates_without_winmd_lookup() {
     let out = generate_com_interface_files(&com, "")
         .expect("plain classic-COM codegen must succeed with no winmds");
     assert!(out.js.contains("DynCom.registerIUnknownInterface"));
-    assert!(out.js.contains("method(3)"));
+    assert!(out.js.contains("_mIMyPlainClassicCom(3)"));
+    assert!(!out.js.contains("new Proxy"));
 }
 
 // ---- Fix 4 (classic-COM plain `[out]` param → return-value projection) ----
@@ -2401,7 +2402,7 @@ fn plain_method_single_out_scalar_projects_as_return() {
     let dts = render_dts(&com, None);
     // .js: must capture `_out` and return it as a JS number.
     assert!(
-        js.contains("const _out = _IHasOut.method(8).invoke(this._obj, [])"),
+        js.contains("const _out = _mIHasOut(8).invoke(this._obj, [])"),
         ".js must capture invoke() result into _out:\n{}",
         js
     );
@@ -2436,7 +2437,7 @@ fn plain_method_single_out_guid_projects_as_string() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
     assert!(
-        js.contains("const _out = _IHasOut.method(3).invoke(this._obj, [])"),
+        js.contains("const _out = _mIHasOut(3).invoke(this._obj, [])"),
         ".js must capture invoke() result into _out:\n{}",
         js
     );
@@ -2549,7 +2550,7 @@ fn plain_method_multi_out_uses_invoke_all_and_tuple_return() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
     assert!(
-        js.contains("const _r = _IHasOut.method(6).invokeAll(this._obj, [])"),
+        js.contains("const _r = _mIHasOut(6).invokeAll(this._obj, [])"),
         ".js multi-out must use .invokeAll():\n{}",
         js
     );
@@ -2593,7 +2594,7 @@ fn plain_method_zero_out_still_discards_result() {
         js
     );
     assert!(
-        js.contains("_IHasOut.method(4).invoke(this._obj,"),
+        js.contains("_mIHasOut(4).invoke(this._obj,"),
         ".js zero-out must call plain .invoke():\n{}",
         js
     );
@@ -2618,7 +2619,7 @@ fn direct_native_return_uses_return_abi_instead_of_synthetic_out_param() {
     let com = plain_iface_with_method(method);
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
-    assert!(js.contains("const _out = _IHasOut.method(5).invoke(this._obj, [])"));
+    assert!(js.contains("const _out = _mIHasOut(5).invoke(this._obj, [])"));
     assert!(js.contains("return DynCom.toU32(_out);"));
     assert!(dts.contains("retryRejectedCall(): number;"));
 }
@@ -2638,7 +2639,7 @@ fn native_void_return_is_declared_explicitly() {
 
     let com = plain_iface_with_method(method);
     let js = render_js(&com, None);
-    assert!(js.contains("_IHasOut.method(8).invoke(this._obj, [])"));
+    assert!(js.contains("_mIHasOut(8).invoke(this._obj, [])"));
     assert!(!js.contains("const _out ="));
 }
 
@@ -2882,7 +2883,7 @@ fn in_out_parameter_is_both_argument_and_result() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
     assert!(js.contains("adjust(value)"));
-    assert!(js.contains("const _out = _IHasOut.method(4).invoke(this._obj, [DynCom.i32(value)])"));
+    assert!(js.contains("const _out = _mIHasOut(4).invoke(this._obj, [DynCom.i32(value)])"));
     assert!(js.contains("return DynCom.toNumber(_out);"));
     assert!(dts.contains("adjust(value: number): number;"));
 }
@@ -3223,7 +3224,7 @@ fn string_buffer_preserves_additional_outputs() {
     let js = render_js(&com, None);
     let dts = render_dts(&com, None);
 
-    assert!(js.contains("const _out = _IHasOut.method(16).invoke"));
+    assert!(js.contains("const _out = _mIHasOut(16).invoke"));
     assert!(js.contains("return [_text, DynCom.toNumber(_out)];"));
     assert!(dts.contains("getIconLocation(cch?: number): [string, number];"));
 }
@@ -3541,4 +3542,123 @@ fn ordinary_hresult_remains_throw_or_void() {
 
     assert!(!output.js.contains(".preserveHresult()"));
     assert!(output.dts.contains("load(): void;"));
+}
+
+#[test]
+fn com_lazy_interface_caches_method_handles_without_proxy() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let method = MethodMeta {
+        name: "Ping".into(),
+        vtable_index: 3,
+        params: vec![ParamMeta {
+            name: "value".into(),
+            typ: TypeMeta::I32,
+            direction: ParamDirection::In,
+        }],
+        return_type: Some(make_hresult()),
+        ..Default::default()
+    };
+    let output = generate_com_interface_files(&plain_iface_with_method(method), "").unwrap();
+    assert!(
+        !output.js.contains("new Proxy("),
+        "generated COM interface JS must not use Proxy:\n{}",
+        output.js
+    );
+    assert!(
+        !output.js.contains("_createLazyInterface"),
+        "generated COM interface JS must not import or call _createLazyInterface:\n{}",
+        output.js
+    );
+    assert!(
+        output.js.contains("let _c_IHasOut, _s_IHasOut;"),
+        "generated COM interface JS must emit disjoint _c_/_s_ cache vars:\n{}",
+        output.js
+    );
+    assert!(
+        output.js.contains("const _mIHasOut = (slot) =>"),
+        "generated COM interface JS must emit _m<Name> slot cache:\n{}",
+        output.js
+    );
+
+    let runtime_js = super::super::runtime::render_com_runtime_js("@microsoft/dynwinrt/com/unsafe");
+    let script = format!(
+        r#"
+const assert = require('node:assert/strict');
+let registerCalls = 0;
+let methodLookups = 0;
+let invokeCalls = 0;
+const stubRuntime = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynComMethodSig: class {{ addIn() {{ return this; }} addOut() {{ return this; }} }},
+  DynCom: {{
+    i32Type: () => 'i32',
+    i32: (v) => v,
+    bindComObject: () => {{}},
+    registerIUnknownInterface() {{
+      registerCalls += 1;
+      return {{
+        addMethodAt() {{ return this; }},
+        method(slot) {{
+          methodLookups += 1;
+          return {{ invoke(_obj, args) {{ invokeCalls += 1; return args[0]; }} }};
+        }},
+      }};
+    }},
+  }},
+  __registerComProjection() {{}},
+}};
+
+const comRuntime = {{}};
+new Function('exports', 'require', {})(comRuntime, () => stubRuntime);
+
+// 1. Existing _com_runtime.js _createLazyInterface preserves [get, proxy] for pre-P3 modules.
+let legacyFactoryCalls = 0;
+const [legacyGet, legacyProxy] = comRuntime._createLazyInterface(() => {{
+  legacyFactoryCalls += 1;
+  return {{ method(slot) {{ return {{ slot }}; }} }};
+}});
+assert.equal(legacyFactoryCalls, 0);
+assert.equal(legacyProxy.method(3).slot, 3);
+assert.equal(legacyGet().method(4).slot, 4);
+assert.equal(legacyFactoryCalls, 1);
+
+// 2. Newly generated COM interface JS registers lazily and caches MethodHandle per slot.
+const ifaceExports = {{}};
+new Function('exports', 'require', {})(ifaceExports, (id) => id.endsWith('_com_runtime.js') ? comRuntime : stubRuntime);
+assert.equal(registerCalls, 0, 'interface registration must stay lazy until first method call');
+const rawObj = {{ cast() {{ return this; }}, release() {{}} }};
+const inst = ifaceExports.IHasOut._fromNative(rawObj);
+assert.equal(registerCalls, 0);
+inst.ping(1);
+inst.ping(2);
+inst.ping(3);
+assert.equal(registerCalls, 1, 'interface must register exactly once');
+assert.equal(methodLookups, 1, 'method(slot) must be cached after first call');
+assert.equal(invokeCalls, 3);
+"#,
+        serde_json::to_string(&runtime_js).unwrap(),
+        serde_json::to_string(&output.js).unwrap(),
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(
+        result.status.success(),
+        "COM lazy-interface caching test failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }

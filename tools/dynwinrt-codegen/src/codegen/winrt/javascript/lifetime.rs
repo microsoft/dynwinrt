@@ -44,9 +44,11 @@ macro_rules! lifetime_part1 {
         "\
 let fallbackScope = null;\n\
 let fallbackRun = null;\n\
+let activeScopeCount = 0;\n\
 const trackedScopes = new WeakMap();\n\
 const scopePendingCancelled = new WeakMap();\n\
 function getActiveScope() {\n\
+  if (activeScopeCount === 0) return null;\n\
   let scope = scopeStorage ? (scopeStorage.getStore() ?? null) : fallbackScope;\n\
   while (scope && scope._closed) scope = scope._parent;\n\
   return scope;\n\
@@ -167,6 +169,7 @@ function defineSymbolDispose(ctor, disposeFn) {\n\
   }\n\
 }\n\
 function trackProjectedValue(value, typeName) {\n\
+  if (activeScopeCount === 0) return value;\n\
   getActiveScope()?.track(value, typeName);\n\
   return value;\n\
 }\n\
@@ -219,6 +222,104 @@ function withTemporaryCast(obj, iid, fn) {\n\
   const target = obj.cast(iid);\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
+}\n\
+let _fullMethodHandleProto = null;\n\
+function _hasFullMethodHandleApi(method) {\n\
+  return typeof method.getString === 'function'\n\
+    && typeof method.getI32 === 'function'\n\
+    && typeof method.getU32 === 'function'\n\
+    && typeof method.getI64 === 'function'\n\
+    && typeof method.getU64 === 'function'\n\
+    && typeof method.getF32 === 'function'\n\
+    && typeof method.getF64 === 'function'\n\
+    && typeof method.getBool === 'function'\n\
+    && typeof method.getObj === 'function'\n\
+    && typeof method.getStringOnIid === 'function'\n\
+    && typeof method.getI32OnIid === 'function'\n\
+    && typeof method.getBoolOnIid === 'function'\n\
+    && typeof method.getU32OnIid === 'function'\n\
+    && typeof method.getF64OnIid === 'function'\n\
+    && typeof method.getObjOnIid === 'function'\n\
+    && typeof method.setHstring === 'function'\n\
+    && typeof method.setBool === 'function'\n\
+    && typeof method.setI32 === 'function'\n\
+    && typeof method.setU32 === 'function'\n\
+    && typeof method.setI64 === 'function'\n\
+    && typeof method.setU64 === 'function'\n\
+    && typeof method.setF32 === 'function'\n\
+    && typeof method.setF64 === 'function'\n\
+    && typeof method.setObj === 'function'\n\
+    && typeof method.invokeHstring === 'function'\n\
+    && typeof method.invokeHstringToString === 'function'\n\
+    && typeof method.invoke2Hstring === 'function'\n\
+    && typeof method.invokeI32 === 'function'\n\
+    && typeof method.invokeU32 === 'function'\n\
+    && typeof method.invokeF64 === 'function'\n\
+    && typeof method.invokeBool === 'function'\n\
+    && typeof method.invokeObj === 'function'\n\
+    && typeof method.invokeObjToBool === 'function';\n\
+}\n\
+function _releaseFallbackTemp(value) {\n\
+  if (typeof value?.release === 'function') { try { value.release(); } catch {} }\n\
+}\n\
+function bindMethodHandle(method, DynWinRtValue) {\n\
+  if (!isObjectLike(method)) return method;\n\
+  const proto = Object.getPrototypeOf(method);\n\
+  if (proto !== null && proto === _fullMethodHandleProto) return method;\n\
+  if (_hasFullMethodHandleApi(method)) {\n\
+    if (proto !== null && proto !== Object.prototype) _fullMethodHandleProto = proto;\n\
+    return method;\n\
+  }\n\
+  const getString = typeof method.getString === 'function' ? (obj) => method.getString(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toString(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getI32 = typeof method.getI32 === 'function' ? (obj) => method.getI32(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toNumber(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getU32 = typeof method.getU32 === 'function' ? (obj) => method.getU32(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toNumber(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getI64 = typeof method.getI64 === 'function' ? (obj) => method.getI64(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toI64Bigint(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getU64 = typeof method.getU64 === 'function' ? (obj) => method.getU64(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toU64Bigint(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getF32 = typeof method.getF32 === 'function' ? (obj) => method.getF32(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toF64(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getF64 = typeof method.getF64 === 'function' ? (obj) => method.getF64(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toF64(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getBool = typeof method.getBool === 'function' ? (obj) => method.getBool(obj) : (obj) => { const r = method.invoke(obj, []); try { return r.toBool(); } finally { _releaseFallbackTemp(r); } };\n\
+  const getObj = typeof method.getObj === 'function' ? (obj) => method.getObj(obj) : (obj) => method.invoke(obj, []);\n\
+  const invokeHstring = typeof method.invokeHstring === 'function' ? (obj, a) => method.invokeHstring(obj, a) : (obj, a) => { const v = DynWinRtValue.hstring(a); try { return method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } };\n\
+  const invokeObj = typeof method.invokeObj === 'function' ? (obj, a) => method.invokeObj(obj, a) : (obj, a) => method.invoke(obj, [a]);\n\
+  return {\n\
+    invoke: (obj, args) => method.invoke(obj, args),\n\
+    invokeAll: (obj, args) => method.invokeAll(obj, args),\n\
+    invokeScheduled: (obj, args) => method.invokeScheduled(obj, args),\n\
+    invokeComposed: (...args) => method.invokeComposed(...args),\n\
+    getString,\n\
+    getI32,\n\
+    getU32,\n\
+    getI64,\n\
+    getU64,\n\
+    getF32,\n\
+    getF64,\n\
+    getBool,\n\
+    getObj,\n\
+    getStringOnIid: typeof method.getStringOnIid === 'function' ? (obj, iid) => method.getStringOnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getString),\n\
+    getI32OnIid: typeof method.getI32OnIid === 'function' ? (obj, iid) => method.getI32OnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getI32),\n\
+    getBoolOnIid: typeof method.getBoolOnIid === 'function' ? (obj, iid) => method.getBoolOnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getBool),\n\
+    getU32OnIid: typeof method.getU32OnIid === 'function' ? (obj, iid) => method.getU32OnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getU32),\n\
+    getF64OnIid: typeof method.getF64OnIid === 'function' ? (obj, iid) => method.getF64OnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getF64),\n\
+    getObjOnIid: typeof method.getObjOnIid === 'function' ? (obj, iid) => method.getObjOnIid(obj, iid) : (obj, iid) => withTemporaryCast(obj, iid, getObj),\n\
+    setHstring: typeof method.setHstring === 'function' ? (obj, val) => method.setHstring(obj, val) : (obj, val) => { const v = DynWinRtValue.hstring(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setBool: typeof method.setBool === 'function' ? (obj, val) => method.setBool(obj, val) : (obj, val) => { const v = DynWinRtValue.boolValue(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setI32: typeof method.setI32 === 'function' ? (obj, val) => method.setI32(obj, val) : (obj, val) => { const v = DynWinRtValue.i32(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setU32: typeof method.setU32 === 'function' ? (obj, val) => method.setU32(obj, val) : (obj, val) => { const v = DynWinRtValue.u32(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setI64: typeof method.setI64 === 'function' ? (obj, val) => method.setI64(obj, val) : (obj, val) => { const v = DynWinRtValue.i64(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setU64: typeof method.setU64 === 'function' ? (obj, val) => method.setU64(obj, val) : (obj, val) => { const v = DynWinRtValue.u64(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setF32: typeof method.setF32 === 'function' ? (obj, val) => method.setF32(obj, val) : (obj, val) => { const v = DynWinRtValue.f32(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setF64: typeof method.setF64 === 'function' ? (obj, val) => method.setF64(obj, val) : (obj, val) => { const v = DynWinRtValue.f64(val); try { method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    setObj: typeof method.setObj === 'function' ? (obj, val) => method.setObj(obj, val) : (obj, val) => { method.invoke(obj, [val]); },\n\
+    invokeHstring,\n\
+    invokeHstringToString: typeof method.invokeHstringToString === 'function' ? (obj, a) => method.invokeHstringToString(obj, a) : (obj, a) => { const r = invokeHstring(obj, a); try { return r.toString(); } finally { _releaseFallbackTemp(r); } },\n\
+    invoke2Hstring: typeof method.invoke2Hstring === 'function' ? (obj, a, b) => method.invoke2Hstring(obj, a, b) : (obj, a, b) => { const va = DynWinRtValue.hstring(a); let vb; try { vb = DynWinRtValue.hstring(b); return method.invoke(obj, [va, vb]); } finally { if (vb !== undefined) _releaseFallbackTemp(vb); _releaseFallbackTemp(va); } },\n\
+    invokeI32: typeof method.invokeI32 === 'function' ? (obj, a) => method.invokeI32(obj, a) : (obj, a) => { const v = DynWinRtValue.i32(a); try { return method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    invokeU32: typeof method.invokeU32 === 'function' ? (obj, a) => method.invokeU32(obj, a) : (obj, a) => { const v = DynWinRtValue.u32(a); try { return method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    invokeF64: typeof method.invokeF64 === 'function' ? (obj, a) => method.invokeF64(obj, a) : (obj, a) => { const v = DynWinRtValue.f64(a); try { return method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    invokeBool: typeof method.invokeBool === 'function' ? (obj, a) => method.invokeBool(obj, a) : (obj, a) => { const v = DynWinRtValue.boolValue(a); try { return method.invoke(obj, [v]); } finally { _releaseFallbackTemp(v); } },\n\
+    invokeObj,\n\
+    invokeObjToBool: typeof method.invokeObjToBool === 'function' ? (obj, a) => method.invokeObjToBool(obj, a) : (obj, a) => { const r = invokeObj(obj, a); try { return r.toBool(); } finally { _releaseFallbackTemp(r); } },\n\
+  };\n\
 }\n\
 function withOwnedInputs(fn) {\n\
   const owned = [];\n\
@@ -675,25 +776,34 @@ function createWinRtMapIterMeta(DynWinRtType, DynWinRtMethodSig, WinGuid, keyAbi
     .addMethod('GetMany', new DynWinRtMethodSig().addOutFill(DynWinRtType.arrayType(kvpType)).addOut(DynWinRtType.u32()));\n\
   const iterable = DynWinRtType.registerInterface('IIterable', iterableIid)\n\
     .addMethod('First', new DynWinRtMethodSig().addOut(iterType));\n\
-  return { _iterableIid: iterableIid, _iterable: iterable, _iterator: iterator, _kvp: kvp };\n\
+  const _first = iterable.method(6);\n\
+  const _current = iterator.method(6);\n\
+  const _hasCurrent = iterator.method(7);\n\
+  const _moveNext = iterator.method(8);\n\
+  const _kvpMethods = [];\n\
+  const _kvp = { method(slot) { return _kvpMethods[slot] ??= kvp.method(slot); } };\n\
+  return { _iterableIid: iterableIid, _first, _current, _hasCurrent, _moveNext, _kvp };\n\
 }\n\
 function* iterateWinRtMap(obj, getMeta, readEntry) {\n\
-  const { _iterableIid, _iterable, _iterator, _kvp } = getMeta();\n\
+  const { _iterableIid, _first, _current, _hasCurrent, _moveNext, _kvp } = getMeta();\n\
   const src = obj.cast(_iterableIid);\n\
   let it;\n\
-  try { it = _iterable.method(6).invoke(src, []); }\n\
+  try { it = typeof _first.getObj === 'function' ? _first.getObj(src) : _first.invoke(src, []); }\n\
   finally { src.release(); }\n\
   if (it.isNull()) return;\n\
   try {\n\
-    while (_iterator.method(7).invoke(it, []).toBool()) {\n\
-      const pair = _iterator.method(6).invoke(it, []);\n\
+    const hasCurrent = typeof _hasCurrent.getBool === 'function' ? () => _hasCurrent.getBool(it) : () => _hasCurrent.invoke(it, []).toBool();\n\
+    const getCurrent = typeof _current.getObj === 'function' ? () => _current.getObj(it) : () => _current.invoke(it, []);\n\
+    const moveNext = typeof _moveNext.getBool === 'function' ? () => _moveNext.getBool(it) : () => _moveNext.invoke(it, []).toBool();\n\
+    while (hasCurrent()) {\n\
+      const pair = getCurrent();\n\
       let item;\n\
       try {\n\
         if (pair.isNull()) break;\n\
         item = readEntry(_kvp, pair);\n\
       } finally { pair.release(); }\n\
       yield item;\n\
-      if (!_iterator.method(8).invoke(it, []).toBool()) break;\n\
+      if (!moveNext()) break;\n\
     }\n\
   } finally { it.release(); }\n\
 }\n\
@@ -825,8 +935,16 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
   let parentTracked = false;\n\
   let runTracked = false;\n\
   let treeParentTracked = false;\n\
+  let activeCounted = false;\n\
+  const releaseActiveCount = () => {\n\
+    if (activeCounted) {\n\
+      activeCounted = false;\n\
+      if (activeScopeCount > 0) activeScopeCount -= 1;\n\
+    }\n\
+  };\n\
   const finalizeScope = () => {\n\
     finalizePending = false;\n\
+    releaseActiveCount();\n\
     const parentToNotify = treeParentTracked ? treeParent : null;\n\
     if (treeParentTracked) {\n\
       treeParentTracked = false;\n\
@@ -1018,6 +1136,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
         const wasActive = getActiveScope() === scope;\n\
         closed = true;\n\
         if (!managed && wasActive) setActiveScope(previousScope);\n\
+        releaseActiveCount();\n\
       }\n\
       if (scope.pendingAsyncCount === 0 && !disposed && !disposing) {\n\
         try { scope.dispose(); } catch {}\n\
@@ -1216,6 +1335,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
             ownerRun.lifoChildren.delete(scope);\n\
           }\n\
           if (!managed && wasActive) setActiveScope(previousScope);\n\
+          releaseActiveCount();\n\
         }\n\
         let hasError = false;\n\
         let firstError;\n\
@@ -1281,6 +1401,8 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
     }\n\
     setActiveScope(scope);\n\
   }\n\
+  activeScopeCount += 1;\n\
+  activeCounted = true;\n\
   return scope;\n\
 }\n\
 function createProjectedLifetimeScope() {\n\
@@ -1681,6 +1803,7 @@ exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
+exports.bindMethodHandle = bindMethodHandle;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
 exports.boxOwnedObject = boxOwnedObject;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
@@ -1753,6 +1876,7 @@ export {\n\
   castProjectedValueOwned,\n\
   castProjectedValueBorrowed,\n\
   withTemporaryCast,\n\
+  bindMethodHandle,\n\
   withOwnedInputs,\n\
   boxOwnedObject,\n\
   awaitAbortableAsync,\n\

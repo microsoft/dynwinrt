@@ -130,6 +130,11 @@ pub enum ByteViewKind {
 #[derive(Clone)]
 pub enum ProjectedMember {
     Constructor(ProjectedConstructor),
+    /// JS-only static native-wrapping factory (`_fromNative`, `_fromNativeExact`, `_fromNativeBorrowed`).
+    FromNative {
+        name: String,
+        obj_expr: String,
+    },
     Property(ProjectedProperty),
     Method(ProjectedMethod),
     Event(ProjectedEvent),

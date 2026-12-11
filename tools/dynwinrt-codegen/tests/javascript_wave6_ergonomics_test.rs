@@ -358,12 +358,12 @@ fn w6_1_auto_projection_unsealed_subclasses_pruned_fallback_and_raw_opt_out() {
         "sealed leaf module must not import _runtime_classes.js:\n{leaf_js}"
     );
     // Host uses projectOwnedObject for Object returns, projectOwnedClass for unsealed BaseElement,
-    // and direct SealedLeaf._fromNative for sealed SealedLeaf.
+    // and direct SealedLeaf._fromNativeExact for sealed SealedLeaf.
     assert!(host_js.contains("projectOwnedObject"), "{host_js}");
     assert!(host_js.contains("projectOwnedClass"), "{host_js}");
     assert!(
-        host_js.contains("(__get_SealedLeaf())._fromNative("),
-        "sealed class return must bypass projectOwnedClass:\n{host_js}"
+        host_js.contains("(__get_SealedLeaf())._fromNativeExact("),
+        "sealed class return must bypass projectOwnedClass and use _fromNativeExact:\n{host_js}"
     );
     assert!(
         host_js.contains("\"Contoso.Ui.BaseElement\""),
@@ -1000,6 +1000,7 @@ const runtime = {{
   }},
 }};
 const lifetime = {{
+  bindMethodHandle(m) {{ return {{ invoke: (o, a) => m.invoke(o, a), invokeObj: (o, a) => m.invoke(o, [a]) }}; }},
   withOwnedInputs(fn) {{ return fn(() => {{}}); }},
   boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {{ return toWinrtObject(value); }},
   castProjectedValueOwned(v) {{ return v; }},

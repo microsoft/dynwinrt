@@ -95,12 +95,15 @@ fn composable_factory_returns_public_instance() {
     let dts = render_dts::render(&projected);
 
     assert!(
-        js.contains("Widget._fromNative((__get_withOwnedInputs())((_own) => _IWidgetFactory.method(6).invokeAll(")
-            && js.contains("])[1]))"),
+        js.contains(
+            "Widget._fromNative((__get_withOwnedInputs())((_own) => _mIWidgetFactory(6).invokeAll("
+        ) && js.contains("])[1]))"),
         "composable factory must select the final public-instance output:\n{js}"
     );
     assert!(js.contains("static _fromNative(obj)"));
-    assert!(js.contains("Object.assign(Object.create(Widget.prototype)"));
+    assert!(js.contains("Object.create(Widget.prototype)"));
+    assert!(!js.contains("Object.assign(Object.create("));
+    assert!(!js.contains("_fromNativeExact"));
     assert!(js.contains("castProjectedValue"));
     assert!(js.contains("lifetime.js"));
     assert!(js.contains("constructor(...args)"));
@@ -544,7 +547,7 @@ fn parameterized_default_interface_uses_computed_iid() {
     assert!(js.contains("exports.IID_RowDefinitionCollection = IID_RowDefinitionCollection;"));
     assert!(!js.contains("require('./IVector_RowDefinition.js')"));
     assert!(js.contains(&format!("require('./{vector_view_name}.js')")));
-    assert!(js.contains("_IVector_RowDefinition.method(9).invokeAll(this._obj"));
+    assert!(js.contains("_mIVector_RowDefinition(9).invokeAll(this._obj"));
     assert!(dts.contains("indexOf(value: RowDefinition): number;"));
     assert!(dts.contains("append(value: RowDefinition): void;"));
     assert!(dts.contains("getMany(startIndex: number, items: RowDefinition[]): RowDefinition[];"));
