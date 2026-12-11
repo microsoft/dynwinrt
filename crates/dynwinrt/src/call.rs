@@ -45,9 +45,39 @@ impl BstrCallValue {
                 raw: std::ptr::null_mut(),
             });
         };
-        let utf16 = value.encode_utf16().collect::<Vec<_>>();
-        let value =
-            unsafe { windows::Win32::Foundation::SysAllocStringLen(Some(utf16.as_slice())) };
+        const STACK_UTF16_CAP: usize = 256;
+        let mut stack_buf = [0u16; STACK_UTF16_CAP];
+        let mut heap_buf = Vec::new();
+        let utf16: &[u16] = if value.len() <= STACK_UTF16_CAP {
+            let mut len = 0usize;
+            for unit in value.encode_utf16() {
+                stack_buf[len] = unit;
+                len += 1;
+            }
+            &stack_buf[..len]
+        } else {
+            let mut len = 0usize;
+            let mut iter = value.encode_utf16();
+            while len < STACK_UTF16_CAP {
+                match iter.next() {
+                    Some(unit) => {
+                        stack_buf[len] = unit;
+                        len += 1;
+                    }
+                    None => break,
+                }
+            }
+            if let Some(next_unit) = iter.next() {
+                heap_buf.reserve(len + 1 + iter.size_hint().0);
+                heap_buf.extend_from_slice(&stack_buf[..len]);
+                heap_buf.push(next_unit);
+                heap_buf.extend(iter);
+                heap_buf.as_slice()
+            } else {
+                &stack_buf[..len]
+            }
+        };
+        let value = unsafe { windows::Win32::Foundation::SysAllocStringLen(Some(utf16)) };
         let raw = value.into_raw();
         if raw.is_null() {
             return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
@@ -89,6 +119,15 @@ impl Drop for BstrCallValue {
 static BSTR_TEST_ALLOCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static BSTR_TEST_FREES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static BSTR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn bstr_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    BSTR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
 
 #[cfg(test)]
 pub(crate) fn reset_bstr_test_counts() {
@@ -465,21 +504,65 @@ pub(crate) unsafe fn call_native_function(
     }
 }
 
-pub fn call_winrt_method_0(vtable_index: usize, obj: *mut c_void) -> HRESULT {
+#[inline]
+unsafe fn call_vtable_0<R>(vtable_index: usize, obj: *mut c_void) -> R {
     let method_ptr = get_vtable_function_ptr(obj, vtable_index);
-    unsafe {
-        let method: extern "system" fn(*mut c_void) -> HRESULT = std::mem::transmute(method_ptr);
-        method(obj)
-    }
+    let method: unsafe extern "system" fn(*mut c_void) -> R =
+        unsafe { std::mem::transmute(method_ptr) };
+    unsafe { method(obj) }
+}
+
+#[inline]
+unsafe fn call_vtable_1<T1, R>(vtable_index: usize, obj: *mut c_void, x1: T1) -> R {
+    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
+    let method: unsafe extern "system" fn(*mut c_void, T1) -> R =
+        unsafe { std::mem::transmute(method_ptr) };
+    unsafe { method(obj, x1) }
+}
+
+#[inline]
+unsafe fn call_vtable_2<T1, T2, R>(vtable_index: usize, obj: *mut c_void, x1: T1, x2: T2) -> R {
+    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
+    let method: unsafe extern "system" fn(*mut c_void, T1, T2) -> R =
+        unsafe { std::mem::transmute(method_ptr) };
+    unsafe { method(obj, x1, x2) }
+}
+
+#[inline]
+unsafe fn call_vtable_3<T1, T2, T3, R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    x1: T1,
+    x2: T2,
+    x3: T3,
+) -> R {
+    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
+    let method: unsafe extern "system" fn(*mut c_void, T1, T2, T3) -> R =
+        unsafe { std::mem::transmute(method_ptr) };
+    unsafe { method(obj, x1, x2, x3) }
+}
+
+#[inline]
+unsafe fn call_vtable_4<T1, T2, T3, T4, R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    x1: T1,
+    x2: T2,
+    x3: T3,
+    x4: T4,
+) -> R {
+    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
+    let method: unsafe extern "system" fn(*mut c_void, T1, T2, T3, T4) -> R =
+        unsafe { std::mem::transmute(method_ptr) };
+    unsafe { method(obj, x1, x2, x3, x4) }
+}
+
+pub fn call_winrt_method_0(vtable_index: usize, obj: *mut c_void) -> HRESULT {
+    unsafe { call_vtable_0(vtable_index, obj) }
 }
 
 pub fn call_winrt_method_1<T1>(vtable_index: usize, obj: *mut c_void, x1: T1) -> HRESULT {
-    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
-    unsafe {
-        let method: extern "system" fn(*mut c_void, T1) -> HRESULT =
-            std::mem::transmute(method_ptr);
-        method(obj, x1)
-    }
+    unsafe { call_vtable_1(vtable_index, obj, x1) }
 }
 
 pub fn call_winrt_method_2<T1, T2>(
@@ -488,20 +571,15 @@ pub fn call_winrt_method_2<T1, T2>(
     x1: T1,
     x2: T2,
 ) -> HRESULT {
-    let method_ptr = get_vtable_function_ptr(obj, vtable_index);
-    unsafe {
-        let method: extern "system" fn(*mut c_void, T1, T2) -> HRESULT =
-            std::mem::transmute(method_ptr);
-        method(obj, x1, x2)
-    }
+    unsafe { call_vtable_2(vtable_index, obj, x1, x2) }
 }
 
-/// Dispatch a scalar WinRTValue through a closure that receives the raw ABI value.
-/// Used by direct call helpers to avoid repeating the same 14-branch match.
+/// Dispatch a scalar/pointer/HSTRING WinRTValue through a closure that receives the raw ABI value.
+/// Used by direct 1-in call helpers to avoid repeating the same match arms.
 macro_rules! dispatch_scalar {
     ($in_val:expr, $call:expr) => {
         match $in_val {
-            WinRTValue::Bool(v) => $call(*v),
+            WinRTValue::Bool(v) => $call(u8::from(*v)),
             WinRTValue::I8(v) => $call(*v),
             WinRTValue::U8(v) => $call(*v),
             WinRTValue::I16(v) => $call(*v),
@@ -523,6 +601,9 @@ macro_rules! dispatch_scalar {
             WinRTValue::U64(v) => $call(*v),
             WinRTValue::F32(v) => $call(*v),
             WinRTValue::F64(v) => $call(*v),
+            WinRTValue::HString(s) => {
+                $call(unsafe { std::mem::transmute_copy::<windows_core::HSTRING, *mut c_void>(s) })
+            }
             WinRTValue::Object(o) => $call(o.as_raw()),
             WinRTValue::Null => $call(std::ptr::null_mut::<c_void>()),
             WinRTValue::RawPtr(p) => $call(*p),
@@ -530,6 +611,188 @@ macro_rules! dispatch_scalar {
             _ => panic!("dispatch_scalar: unsupported type {:?}", $in_val),
         }
     };
+}
+
+/// Compact ABI class for multi-argument direct calls (avoids N-way monomorphization blowup
+/// while keeping exact register/stack passing on x64, ARM64, and x86 stdcall).
+#[derive(Clone, Copy)]
+enum DirectArg {
+    Word(*mut c_void),
+    F32(f32),
+    F64(f64),
+}
+
+#[inline]
+fn direct_arg(val: &WinRTValue) -> DirectArg {
+    match val {
+        WinRTValue::Bool(v) => DirectArg::Word(std::ptr::without_provenance_mut(usize::from(*v))),
+        WinRTValue::I8(v) => {
+            DirectArg::Word(std::ptr::without_provenance_mut(*v as isize as usize))
+        }
+        WinRTValue::U8(v) => DirectArg::Word(std::ptr::without_provenance_mut(usize::from(*v))),
+        WinRTValue::I16(v) => {
+            DirectArg::Word(std::ptr::without_provenance_mut(*v as isize as usize))
+        }
+        WinRTValue::U16(v) => DirectArg::Word(std::ptr::without_provenance_mut(usize::from(*v))),
+        WinRTValue::I32(v) => {
+            DirectArg::Word(std::ptr::without_provenance_mut(*v as isize as usize))
+        }
+        WinRTValue::U32(v) => DirectArg::Word(std::ptr::without_provenance_mut(*v as usize)),
+        WinRTValue::HResult(v) => {
+            DirectArg::Word(std::ptr::without_provenance_mut(v.0 as isize as usize))
+        }
+        WinRTValue::Enum { value, type_handle } => {
+            let bits = if type_handle.underlying_kind() == crate::TypeKind::U32 {
+                (*value as u32) as usize
+            } else {
+                *value as isize as usize
+            };
+            DirectArg::Word(std::ptr::without_provenance_mut(bits))
+        }
+        #[cfg(target_pointer_width = "64")]
+        WinRTValue::I64(v) => DirectArg::Word(std::ptr::without_provenance_mut(*v as usize)),
+        #[cfg(target_pointer_width = "64")]
+        WinRTValue::U64(v) => DirectArg::Word(std::ptr::without_provenance_mut(*v as usize)),
+        WinRTValue::F32(v) => DirectArg::F32(*v),
+        WinRTValue::F64(v) => DirectArg::F64(*v),
+        WinRTValue::HString(s) => DirectArg::Word(unsafe {
+            std::mem::transmute_copy::<windows_core::HSTRING, *mut c_void>(s)
+        }),
+        WinRTValue::Object(o) => DirectArg::Word(o.as_raw()),
+        WinRTValue::Null => DirectArg::Word(std::ptr::null_mut()),
+        WinRTValue::RawPtr(p) => DirectArg::Word(*p),
+        _ => panic!("direct_arg: unsupported type {:?}", val),
+    }
+}
+
+#[inline]
+fn direct_word(val: &WinRTValue) -> *mut c_void {
+    match direct_arg(val) {
+        DirectArg::Word(w) => w,
+        _ => panic!("direct_word: expected word-class argument, got {:?}", val),
+    }
+}
+
+#[inline]
+unsafe fn call_2in_r<R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+) -> R {
+    match (direct_arg(a1), direct_arg(a2)) {
+        (DirectArg::Word(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::Word(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::Word(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F32(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F32(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F32(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F64(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F64(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+        (DirectArg::F64(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_2(vtable_index, obj, x1, x2)
+        },
+    }
+}
+
+#[inline]
+unsafe fn call_2in_1out_r<R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    out_ptr: *mut c_void,
+) -> R {
+    match (direct_arg(a1), direct_arg(a2)) {
+        (DirectArg::Word(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::Word(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::Word(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F32(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F32(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F32(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F64(x1), DirectArg::Word(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F64(x1), DirectArg::F32(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+        (DirectArg::F64(x1), DirectArg::F64(x2)) => unsafe {
+            call_vtable_3(vtable_index, obj, x1, x2, out_ptr)
+        },
+    }
+}
+
+macro_rules! dispatch_direct_arg {
+    ($arg:expr, $call:expr) => {
+        match $arg {
+            DirectArg::Word(v) => $call(v),
+            DirectArg::F32(v) => $call(v),
+            DirectArg::F64(v) => $call(v),
+        }
+    };
+}
+
+#[inline]
+unsafe fn call_3in_r<R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+) -> R {
+    dispatch_direct_arg!(direct_arg(a1), |x1| {
+        dispatch_direct_arg!(direct_arg(a2), |x2| {
+            dispatch_direct_arg!(direct_arg(a3), |x3| unsafe {
+                call_vtable_3(vtable_index, obj, x1, x2, x3)
+            })
+        })
+    })
+}
+
+#[inline]
+unsafe fn call_3in_1out_r<R>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+    out_ptr: *mut c_void,
+) -> R {
+    dispatch_direct_arg!(direct_arg(a1), |x1| {
+        dispatch_direct_arg!(direct_arg(a2), |x2| {
+            dispatch_direct_arg!(direct_arg(a3), |x3| unsafe {
+                call_vtable_4(vtable_index, obj, x1, x2, x3, out_ptr)
+            })
+        })
+    })
 }
 
 /// Direct call for 1-in + 0-out (setter).
@@ -550,6 +813,320 @@ pub fn call_1in_1out(
         v,
         out_ptr
     ))
+}
+
+/// Direct call for 2-in + 0-out returning HRESULT.
+#[inline]
+pub(crate) fn call_2in(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+) -> HRESULT {
+    unsafe { call_2in_r(vtable_index, obj, a1, a2) }
+}
+
+/// Direct call for 2-in + 1-out returning HRESULT.
+#[inline]
+pub(crate) fn call_2in_1out(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    out_ptr: *mut c_void,
+) -> HRESULT {
+    unsafe { call_2in_1out_r(vtable_index, obj, a1, a2, out_ptr) }
+}
+
+/// Direct call for 3-in + 0-out returning HRESULT.
+#[inline]
+pub(crate) fn call_3in(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+) -> HRESULT {
+    unsafe { call_3in_r(vtable_index, obj, a1, a2, a3) }
+}
+
+/// Direct call for 3-in + 1-out returning HRESULT.
+#[inline]
+pub(crate) fn call_3in_1out(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+    out_ptr: *mut c_void,
+) -> HRESULT {
+    unsafe { call_3in_1out_r(vtable_index, obj, a1, a2, a3, out_ptr) }
+}
+
+#[inline]
+pub(crate) fn call_0in_void(vtable_index: usize, obj: *mut c_void) {
+    unsafe { call_vtable_0::<()>(vtable_index, obj) }
+}
+
+#[inline]
+pub(crate) fn call_0in_1out_void(vtable_index: usize, obj: *mut c_void, out_ptr: *mut c_void) {
+    unsafe { call_vtable_1::<*mut c_void, ()>(vtable_index, obj, out_ptr) }
+}
+
+#[inline]
+pub(crate) fn call_1in_void(vtable_index: usize, obj: *mut c_void, a1: &WinRTValue) {
+    dispatch_scalar!(a1, |v| unsafe {
+        call_vtable_1::<_, ()>(vtable_index, obj, v)
+    })
+}
+
+#[inline]
+pub(crate) fn call_1in_1out_void(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    out_ptr: *mut c_void,
+) {
+    dispatch_scalar!(a1, |v| unsafe {
+        call_vtable_2::<_, *mut c_void, ()>(vtable_index, obj, v, out_ptr)
+    })
+}
+
+#[inline]
+pub(crate) fn call_2in_void(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+) {
+    unsafe { call_2in_r::<()>(vtable_index, obj, a1, a2) }
+}
+
+#[inline]
+pub(crate) fn call_2in_1out_void(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    out_ptr: *mut c_void,
+) {
+    unsafe { call_2in_1out_r::<()>(vtable_index, obj, a1, a2, out_ptr) }
+}
+
+#[inline]
+pub(crate) fn call_3in_void(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+) {
+    unsafe { call_3in_r::<()>(vtable_index, obj, a1, a2, a3) }
+}
+
+#[inline]
+pub(crate) fn call_3in_1out_void(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    a3: &WinRTValue,
+    out_ptr: *mut c_void,
+) {
+    unsafe { call_3in_1out_r::<()>(vtable_index, obj, a1, a2, a3, out_ptr) }
+}
+
+#[inline]
+pub(crate) fn call_0in_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    return_type: AbiType,
+) -> AbiValue {
+    macro_rules! go {
+        ($r:ty) => {
+            unsafe { call_vtable_0::<$r>(vtable_index, obj) }
+        };
+    }
+    match return_type {
+        AbiType::Bool => AbiValue::Bool(go!(u8)),
+        AbiType::I8 => AbiValue::I8(go!(i8)),
+        AbiType::U8 => AbiValue::U8(go!(u8)),
+        AbiType::I16 => AbiValue::I16(go!(i16)),
+        AbiType::U16 => AbiValue::U16(go!(u16)),
+        AbiType::I32 => AbiValue::I32(go!(i32)),
+        AbiType::U32 => AbiValue::U32(go!(u32)),
+        AbiType::I64 => AbiValue::I64(go!(i64)),
+        AbiType::U64 => AbiValue::U64(go!(u64)),
+        AbiType::F32 => AbiValue::F32(go!(f32)),
+        AbiType::F64 => AbiValue::F64(go!(f64)),
+        AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+        AbiType::Guid => panic!("call_0in_value: GUID return must use libffi"),
+    }
+}
+
+#[inline]
+pub(crate) fn call_0in_1out_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    out_ptr: *mut c_void,
+    return_type: AbiType,
+) -> AbiValue {
+    macro_rules! go {
+        ($r:ty) => {
+            unsafe { call_vtable_1::<*mut c_void, $r>(vtable_index, obj, out_ptr) }
+        };
+    }
+    match return_type {
+        AbiType::Bool => AbiValue::Bool(go!(u8)),
+        AbiType::I8 => AbiValue::I8(go!(i8)),
+        AbiType::U8 => AbiValue::U8(go!(u8)),
+        AbiType::I16 => AbiValue::I16(go!(i16)),
+        AbiType::U16 => AbiValue::U16(go!(u16)),
+        AbiType::I32 => AbiValue::I32(go!(i32)),
+        AbiType::U32 => AbiValue::U32(go!(u32)),
+        AbiType::I64 => AbiValue::I64(go!(i64)),
+        AbiType::U64 => AbiValue::U64(go!(u64)),
+        AbiType::F32 => AbiValue::F32(go!(f32)),
+        AbiType::F64 => AbiValue::F64(go!(f64)),
+        AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+        AbiType::Guid => panic!("call_0in_1out_value: GUID return must use libffi"),
+    }
+}
+
+#[inline]
+pub(crate) fn call_1in_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    return_type: AbiType,
+) -> AbiValue {
+    dispatch_direct_arg!(direct_arg(a1), |x1| {
+        macro_rules! go {
+            ($r:ty) => {
+                unsafe { call_vtable_1::<_, $r>(vtable_index, obj, x1) }
+            };
+        }
+        match return_type {
+            AbiType::Bool => AbiValue::Bool(go!(u8)),
+            AbiType::I8 => AbiValue::I8(go!(i8)),
+            AbiType::U8 => AbiValue::U8(go!(u8)),
+            AbiType::I16 => AbiValue::I16(go!(i16)),
+            AbiType::U16 => AbiValue::U16(go!(u16)),
+            AbiType::I32 => AbiValue::I32(go!(i32)),
+            AbiType::U32 => AbiValue::U32(go!(u32)),
+            AbiType::I64 => AbiValue::I64(go!(i64)),
+            AbiType::U64 => AbiValue::U64(go!(u64)),
+            AbiType::F32 => AbiValue::F32(go!(f32)),
+            AbiType::F64 => AbiValue::F64(go!(f64)),
+            AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+            AbiType::Guid => panic!("call_1in_value: GUID return must use libffi"),
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn call_1in_1out_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    out_ptr: *mut c_void,
+    return_type: AbiType,
+) -> AbiValue {
+    dispatch_direct_arg!(direct_arg(a1), |x1| {
+        macro_rules! go {
+            ($r:ty) => {
+                unsafe { call_vtable_2::<_, *mut c_void, $r>(vtable_index, obj, x1, out_ptr) }
+            };
+        }
+        match return_type {
+            AbiType::Bool => AbiValue::Bool(go!(u8)),
+            AbiType::I8 => AbiValue::I8(go!(i8)),
+            AbiType::U8 => AbiValue::U8(go!(u8)),
+            AbiType::I16 => AbiValue::I16(go!(i16)),
+            AbiType::U16 => AbiValue::U16(go!(u16)),
+            AbiType::I32 => AbiValue::I32(go!(i32)),
+            AbiType::U32 => AbiValue::U32(go!(u32)),
+            AbiType::I64 => AbiValue::I64(go!(i64)),
+            AbiType::U64 => AbiValue::U64(go!(u64)),
+            AbiType::F32 => AbiValue::F32(go!(f32)),
+            AbiType::F64 => AbiValue::F64(go!(f64)),
+            AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+            AbiType::Guid => panic!("call_1in_1out_value: GUID return must use libffi"),
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn call_2in_word_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    return_type: AbiType,
+) -> AbiValue {
+    let x1 = direct_word(a1);
+    let x2 = direct_word(a2);
+    macro_rules! go {
+        ($r:ty) => {
+            unsafe { call_vtable_2::<*mut c_void, *mut c_void, $r>(vtable_index, obj, x1, x2) }
+        };
+    }
+    match return_type {
+        AbiType::Bool => AbiValue::Bool(go!(u8)),
+        AbiType::I8 => AbiValue::I8(go!(i8)),
+        AbiType::U8 => AbiValue::U8(go!(u8)),
+        AbiType::I16 => AbiValue::I16(go!(i16)),
+        AbiType::U16 => AbiValue::U16(go!(u16)),
+        AbiType::I32 => AbiValue::I32(go!(i32)),
+        AbiType::U32 => AbiValue::U32(go!(u32)),
+        AbiType::I64 => AbiValue::I64(go!(i64)),
+        AbiType::U64 => AbiValue::U64(go!(u64)),
+        AbiType::F32 => AbiValue::F32(go!(f32)),
+        AbiType::F64 => AbiValue::F64(go!(f64)),
+        AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+        AbiType::Guid => panic!("call_2in_word_value: GUID return must use libffi"),
+    }
+}
+
+#[inline]
+pub(crate) fn call_2in_word_1out_value(
+    vtable_index: usize,
+    obj: *mut c_void,
+    a1: &WinRTValue,
+    a2: &WinRTValue,
+    out_ptr: *mut c_void,
+    return_type: AbiType,
+) -> AbiValue {
+    let x1 = direct_word(a1);
+    let x2 = direct_word(a2);
+    macro_rules! go {
+        ($r:ty) => {
+            unsafe {
+                call_vtable_3::<*mut c_void, *mut c_void, *mut c_void, $r>(
+                    vtable_index,
+                    obj,
+                    x1,
+                    x2,
+                    out_ptr,
+                )
+            }
+        };
+    }
+    match return_type {
+        AbiType::Bool => AbiValue::Bool(go!(u8)),
+        AbiType::I8 => AbiValue::I8(go!(i8)),
+        AbiType::U8 => AbiValue::U8(go!(u8)),
+        AbiType::I16 => AbiValue::I16(go!(i16)),
+        AbiType::U16 => AbiValue::U16(go!(u16)),
+        AbiType::I32 => AbiValue::I32(go!(i32)),
+        AbiType::U32 => AbiValue::U32(go!(u32)),
+        AbiType::I64 => AbiValue::I64(go!(i64)),
+        AbiType::U64 => AbiValue::U64(go!(u64)),
+        AbiType::F32 => AbiValue::F32(go!(f32)),
+        AbiType::F64 => AbiValue::F64(go!(f64)),
+        AbiType::Ptr => AbiValue::Pointer(go!(*mut c_void)),
+        AbiType::Guid => panic!("call_2in_word_1out_value: GUID return must use libffi"),
+    }
 }
 
 /// Direct call for 1 scalar in + FillArray out.
@@ -660,9 +1237,191 @@ fn input_abi_value(value: &WinRTValue) -> windows_core::Result<AbiValue> {
     Ok(value)
 }
 
-fn cleanup_failed_outputs(parameters: &[Parameter], out_values: &mut [AbiValue]) {
+const INLINE_OUT_SLOTS: usize = 4;
+const INLINE_FFI_ARGS: usize = 8;
+
+/// Unified storage for a single dynamic `[out]` / `[in, out]` / `FillArray` / `ReceiveArray` slot.
+///
+/// All hot WinRT/COM outputs (scalars, inline `ValueTypeData`, `GUID`, arrays, `BSTR`, `Variant`,
+/// `PropVariant`, `SafeArray`) live directly inside `OutSlot` without extra heap indirection.
+/// Rare large COM automation structs are boxed to keep `size_of::<OutSlot>()` compact.
+enum OutSlot {
+    Empty,
+    OptionalSkipped,
+    Scalar(AbiValue),
+    Struct(crate::metadata_table::ValueTypeData),
+    Guid(windows_core::GUID),
+    FillArray(FillArraySlot),
+    ReceiveArray(ArrayOutSlot),
+    Bstr(BstrCallValue),
+    NativeStruct(NativeStructStorage),
+    NativeStructPointer(Option<NativeStructStorage>),
+    NativeUnion(NativeUnionStorage),
+    Variant(crate::com::VariantValue),
+    SafeArray(crate::com::automation::SafeArrayOutput),
+    PropVariant(crate::com::PropVariantValue),
+    ExcepInfo(Box<crate::com::automation::ExcepInfoOutput>),
+    ExcepInfoReady(crate::com::ExcepInfoValue),
+    StatStg(Box<crate::com::StatStgOutput>),
+    FormatEtc(Box<crate::com::FormatEtcOutput>),
+    StgMedium(Box<crate::com::StgMediumStorage>),
+    AudioFormat(Box<crate::com::AudioFormatOutput>),
+}
+
+/// Move-stable storage for all output slots of a dynamic call.
+///
+/// Inline on the stack for `out_count <= 4`, pre-allocated `Box<[OutSlot]>` for `out_count > 4`.
+/// Never resized or moved after Phase 1a populates all slots, so raw pointers derived from
+/// `as_mut_slice()` in Phase 1a-ptrs remain valid across `cif.call(...)` even for inline
+/// `ValueTypeData` structs!
+enum OutStorage {
+    Inline {
+        slots: [OutSlot; INLINE_OUT_SLOTS],
+        len: usize,
+    },
+    Heap(Box<[OutSlot]>),
+}
+
+impl OutStorage {
+    #[inline]
+    fn with_len(len: usize) -> Self {
+        if len <= INLINE_OUT_SLOTS {
+            Self::Inline {
+                slots: [const { OutSlot::Empty }; INLINE_OUT_SLOTS],
+                len,
+            }
+        } else {
+            let mut vec = Vec::with_capacity(len);
+            vec.resize_with(len, || OutSlot::Empty);
+            Self::Heap(vec.into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [OutSlot] {
+        match self {
+            Self::Inline { slots, len } => &mut slots[..*len],
+            Self::Heap(slots) => slots,
+        }
+    }
+}
+
+/// Stable lvalues passed to `libffi::middle::arg(...)` in Phase 2.
+///
+/// Keeping FFI pointer lvalues in a separate array from `OutStorage` guarantees that Phase 2
+/// never creates shared `&OutSlot` references over storage that `cif.call` will mutate through
+/// raw pointers (strictly sound under Stacked Borrows / Tree Borrows).
+#[derive(Clone, Copy)]
+enum OutArgPtr {
+    Single(*mut c_void),
+    ReceiveArray {
+        len_ptr: *mut u32,
+        data_ptr: *mut *mut c_void,
+    },
+    FillArray {
+        capacity: u32,
+        buffer_ptr: *mut u8,
+    },
+}
+
+enum OutArgStorage {
+    Inline {
+        slots: [OutArgPtr; INLINE_OUT_SLOTS],
+        len: usize,
+    },
+    Heap(Box<[OutArgPtr]>),
+}
+
+impl OutArgStorage {
+    #[inline]
+    fn with_len(len: usize) -> Self {
+        if len <= INLINE_OUT_SLOTS {
+            Self::Inline {
+                slots: [OutArgPtr::Single(std::ptr::null_mut()); INLINE_OUT_SLOTS],
+                len,
+            }
+        } else {
+            Self::Heap(vec![OutArgPtr::Single(std::ptr::null_mut()); len].into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[OutArgPtr] {
+        match self {
+            Self::Inline { slots, len } => &slots[..*len],
+            Self::Heap(slots) => slots,
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [OutArgPtr] {
+        match self {
+            Self::Inline { slots, len } => &mut slots[..*len],
+            Self::Heap(slots) => slots,
+        }
+    }
+}
+
+/// Inline stack storage for up to 8 libffi arguments, spilling to `Vec` only for larger signatures.
+enum InlineFfiArgs<'a> {
+    Inline {
+        data: [std::mem::MaybeUninit<Arg<'a>>; INLINE_FFI_ARGS],
+        len: usize,
+    },
+    Heap(Vec<Arg<'a>>),
+}
+
+impl<'a> InlineFfiArgs<'a> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_FFI_ARGS {
+            Self::Inline {
+                data: [const { std::mem::MaybeUninit::uninit() }; INLINE_FFI_ARGS],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: Arg<'a>) {
+        match self {
+            Self::Inline { data, len } => {
+                if *len < INLINE_FFI_ARGS {
+                    data[*len].write(value);
+                    *len += 1;
+                } else {
+                    let mut heap = Vec::with_capacity(INLINE_FFI_ARGS * 2);
+                    for slot in &data[..*len] {
+                        // Safety: `data[..*len]` were initialized and `Arg` is a raw pointer wrapper (`!Drop`).
+                        heap.push(unsafe { slot.as_ptr().read() });
+                    }
+                    heap.push(value);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Arg<'a>] {
+        match self {
+            Self::Inline { data, len } => {
+                // Safety: `data[..*len]` are initialized `Arg<'a>` values.
+                unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<Arg<'a>>(), *len) }
+            }
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+fn cleanup_failed_outputs(parameters: &[Parameter], out_slots: &mut [OutSlot]) {
     for parameter in parameters.iter().filter(|parameter| parameter.is_out()) {
-        let Some(AbiValue::Pointer(ptr)) = out_values.get_mut(parameter.value_index) else {
+        let Some(OutSlot::Scalar(AbiValue::Pointer(ptr))) =
+            out_slots.get_mut(parameter.value_index)
+        else {
             continue;
         };
         unsafe { parameter.cleanup_failed_pointer(*ptr) };
@@ -676,11 +1435,19 @@ pub(crate) struct CapturedHResultCall {
     pub(crate) finalization_error: Option<windows_core::Error>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Many,
+    Single,
+}
+
 enum DynamicCallOutcome {
     Values(Vec<NativeCallValue>),
+    Single(Option<NativeCallValue>),
     Captured(CapturedHResultCall),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn call_method_dynamic<A, F>(
     vtable_index: usize,
     obj: *mut c_void,
@@ -705,16 +1472,58 @@ where
         return_kind,
         cif,
         com_error_info,
+        OutputMode::Many,
         mark_dispatched,
     )? {
         DynamicCallOutcome::Values(values) => Ok(values),
-        DynamicCallOutcome::Captured(_) => Err(windows_core::Error::new(
-            windows_core::HRESULT(0x80070057u32 as i32),
-            "captured HRESULT calls require the dedicated COM invocation path",
-        )),
+        DynamicCallOutcome::Single(_) | DynamicCallOutcome::Captured(_) => {
+            Err(windows_core::Error::new(
+                windows_core::HRESULT(0x80070057u32 as i32),
+                "captured HRESULT calls require the dedicated COM invocation path",
+            ))
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_method_dynamic_single<A, F>(
+    vtable_index: usize,
+    obj: *mut c_void,
+    parameters: &[Parameter],
+    args: &A,
+    out_count: usize,
+    return_kind: &MethodReturn,
+    cif: &libffi::middle::Cif,
+    com_error_info: bool,
+    mark_dispatched: F,
+) -> windows_core::Result<Option<NativeCallValue>>
+where
+    A: ArgumentList + ?Sized,
+    F: FnOnce() -> windows_core::Result<()>,
+{
+    match call_method_dynamic_impl(
+        vtable_index,
+        obj,
+        parameters,
+        args,
+        out_count,
+        return_kind,
+        cif,
+        com_error_info,
+        OutputMode::Single,
+        mark_dispatched,
+    )? {
+        DynamicCallOutcome::Single(value) => Ok(value),
+        DynamicCallOutcome::Values(_) | DynamicCallOutcome::Captured(_) => {
+            Err(windows_core::Error::new(
+                windows_core::HRESULT(0x80070057u32 as i32),
+                "single-output call reached incompatible outcome",
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn call_method_dynamic_captured<A: ArgumentList + ?Sized, F>(
     vtable_index: usize,
     obj: *mut c_void,
@@ -737,13 +1546,16 @@ where
         return_kind,
         cif,
         true,
+        OutputMode::Many,
         before_dispatch,
     )? {
         DynamicCallOutcome::Captured(call) => Ok(call),
-        DynamicCallOutcome::Values(_) => Err(windows_core::Error::new(
-            windows_core::HRESULT(0x80070057u32 as i32),
-            "method does not use the captured HRESULT convention",
-        )),
+        DynamicCallOutcome::Values(_) | DynamicCallOutcome::Single(_) => {
+            Err(windows_core::Error::new(
+                windows_core::HRESULT(0x80070057u32 as i32),
+                "method does not use the captured HRESULT convention",
+            ))
+        }
     }
 }
 
@@ -757,72 +1569,34 @@ fn call_method_dynamic_impl<A, F>(
     return_kind: &MethodReturn,
     cif: &libffi::middle::Cif,
     com_error_info: bool,
+    output_mode: OutputMode,
     mark_dispatched: F,
 ) -> windows_core::Result<DynamicCallOutcome>
 where
     A: ArgumentList + ?Sized,
     F: FnOnce() -> windows_core::Result<()>,
 {
-    use crate::metadata_table::ValueTypeData;
     use libffi::middle::CodePtr;
 
     let fptr = get_vtable_function_ptr(obj, vtable_index);
-    let mut ffi_args: Vec<Arg> = Vec::with_capacity(parameters.len() * 2 + 1);
-    let mut out_values: Vec<AbiValue> = Vec::with_capacity(out_count);
-    let mut out_ptrs: Vec<*const std::ffi::c_void> = Vec::with_capacity(out_count);
-    let mut struct_out_values: Vec<Option<ValueTypeData>> = Vec::with_capacity(out_count);
-    let mut guid_out_values: Vec<Option<Box<windows_core::GUID>>> = Vec::with_capacity(out_count);
-    let mut native_struct_out_values: Vec<Option<NativeStructStorage>> =
-        Vec::with_capacity(out_count);
-    let mut native_union_out_values =
-        std::collections::BTreeMap::<usize, NativeUnionStorage>::new();
-    let mut bstr_out_values = std::collections::BTreeMap::<usize, Box<BstrCallValue>>::new();
-    let mut variant_out_values: Vec<Option<crate::com::VariantValue>> =
-        Vec::with_capacity(out_count);
-    let mut safe_array_out_values: Vec<Option<Box<crate::com::automation::SafeArrayOutput>>> =
-        Vec::with_capacity(out_count);
-    let mut prop_variant_out_values: Vec<Option<crate::com::PropVariantValue>> =
-        Vec::with_capacity(out_count);
-    let mut excep_info_out_values =
-        std::collections::BTreeMap::<usize, Box<crate::com::automation::ExcepInfoOutput>>::new();
-    let mut excep_info_values =
-        std::collections::BTreeMap::<usize, crate::com::ExcepInfoValue>::new();
-    let mut stat_stg_out_values =
-        std::collections::BTreeMap::<usize, crate::com::StatStgOutput>::new();
-    let mut format_etc_out_values =
-        std::collections::BTreeMap::<usize, crate::com::FormatEtcOutput>::new();
-    let mut stg_medium_out_values =
-        std::collections::BTreeMap::<usize, crate::com::StgMediumStorage>::new();
-    let mut audio_format_out_values =
-        std::collections::BTreeMap::<usize, crate::com::AudioFormatOutput>::new();
-    let mut optional_out_requests: Vec<Option<bool>> = Vec::with_capacity(out_count);
+    let mut out_slots = OutStorage::with_len(out_count);
+    let mut out_args = OutArgStorage::with_len(out_count);
 
-    // Array storage: Box'd for pointer stability (addresses don't change after creation)
-    let mut array_out_slots: Vec<Box<ArrayOutSlot>> = Vec::new();
-    // Map out value_index → array_out_slots index (None if not array)
-    let mut array_out_map: Vec<Option<usize>> = Vec::with_capacity(out_count);
-    // Pre-computed pointers into array_out_slots for use as ffi args
-    let mut array_out_len_ptrs: Vec<*mut u32> = Vec::new();
-    let mut array_out_data_ptrs: Vec<*mut *mut c_void> = Vec::new();
+    let mut has_fill_array = false;
+    let mut has_excep_info_out = false;
+    let mut extra_ffi_slots = 0usize;
 
-    // Array in-param storage: pre-compute all before building ffi_args
-    let mut array_in_slots: Vec<Box<ArrayInSlot<'_>>> = Vec::new();
-    let mut native_struct_in_slots: Vec<Option<NativeStructStorage>> = Vec::new();
-    let mut bstr_in_slots: Vec<BstrCallValue> = Vec::new();
-    let mut native_union_in_slots: Vec<Option<NativeUnionStorage>> = Vec::new();
-    let mut variant_by_value_in_slots: Vec<crate::com::automation::VariantCopyValue> = Vec::new();
-    let mut format_etc_in_slots: Vec<Box<windows::Win32::System::Com::FORMATETC>> = Vec::new();
-    let mut stg_medium_in_slots: Vec<crate::com::StgMediumStorage> = Vec::new();
-    let mut audio_format_in_ptrs: Vec<*const c_void> = Vec::new();
-
-    // FillArray storage: caller-allocated buffers
-    let mut fill_array_slots: Vec<Box<FillArraySlot>> = Vec::new();
-    let mut fill_array_map: Vec<Option<usize>> = Vec::with_capacity(out_count);
-    ffi_args.push(arg(&obj));
-
-    // Phase 1a: Pre-allocate all out parameters
-    for p in parameters {
-        if p.is_out() {
+    // Phase 1a: Construct and store every output slot in its final non-moving location
+    // BEFORE taking any raw pointer to slot storage.
+    {
+        let slots = out_slots.as_mut_slice();
+        for p in parameters {
+            if !p.is_out() {
+                if p.typ.is_array() {
+                    extra_ffi_slots += 1;
+                }
+                continue;
+            }
             let requested = if p.is_optional_out() {
                 match args.get_value(p.input_index.expect("optional output request index")) {
                     WinRTValue::Bool(requested) => *requested,
@@ -836,22 +1610,13 @@ where
             } else {
                 true
             };
-            optional_out_requests.push(p.is_optional_out().then_some(requested));
             if !requested {
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                out_ptrs.push(std::ptr::null());
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                slots[p.value_index] = OutSlot::OptionalSkipped;
                 continue;
             }
-            if p.is_fill_array() {
-                // FillArray: caller allocates buffer. Use the capacity from args.
+            slots[p.value_index] = if p.is_fill_array() {
+                has_fill_array = true;
+                extra_ffi_slots += 1;
                 let array_data = args
                     .get_value(p.input_index.expect("FillArray input index"))
                     .as_array()
@@ -864,47 +1629,20 @@ where
                     unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
                 assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
                 unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
-                let slot = Box::new(FillArraySlot {
+                OutSlot::FillArray(FillArraySlot {
                     capacity,
                     buffer_ptr,
                     element_type: elem_type,
-                });
-                let slot_idx = fill_array_slots.len();
-                fill_array_map.push(Some(slot_idx));
-                fill_array_slots.push(slot);
-                // Placeholders for index alignment
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                out_ptrs.push(std::ptr::null());
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
+                })
             } else if p.typ.is_array() {
-                let slot = Box::new(ArrayOutSlot {
+                extra_ffi_slots += 1;
+                OutSlot::ReceiveArray(ArrayOutSlot {
                     length: 0u32,
                     data_ptr: std::ptr::null_mut(),
                     element_type: p.typ.array_element_type(),
-                });
-                let slot_idx = array_out_slots.len();
-                array_out_map.push(Some(slot_idx));
-                array_out_slots.push(slot);
-                let slot_ref = &mut *array_out_slots[slot_idx];
-                array_out_len_ptrs.push(&mut slot_ref.length);
-                array_out_data_ptrs.push(&mut slot_ref.data_ptr);
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                out_ptrs.push(std::ptr::null());
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                fill_array_map.push(None);
+                })
             } else if p.typ.is_bstr() {
-                let mut value = Box::new(BstrCallValue::new(
+                OutSlot::Bstr(BstrCallValue::new(
                     p.is_in_out()
                         .then(|| {
                             args.get_bstr(p.input_index.expect("BSTR in/out input index"))
@@ -912,36 +1650,15 @@ where
                                 .as_deref()
                         })
                         .flatten(),
-                )?);
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                bstr_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                )?)
             } else if p.typ.is_guid() {
-                let value = Box::new(windows_core::GUID::zeroed());
-                out_ptrs.push((&*value as *const windows_core::GUID).cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(Some(value));
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::Guid(windows_core::GUID::zeroed())
             } else if p.typ.is_native_union() {
                 let layout = p
                     .typ
                     .native_union_layout()
                     .expect("native union parameter has a layout");
-                let mut value = if p.is_in_out() {
+                let value = if p.is_in_out() {
                     NativeUnionStorage::from_value(
                         args.get_native_union(p.input_index.expect("native union input index"))
                             .expect("validated native union in/out value"),
@@ -949,17 +1666,7 @@ where
                 } else {
                     NativeUnionStorage::zeroed(layout)?
                 };
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                native_union_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::NativeUnion(value)
             } else if p.typ.is_native_struct_pointer() {
                 if !p.is_in_out() {
                     return Err(windows_core::Error::new(
@@ -971,8 +1678,7 @@ where
                     .typ
                     .native_struct_layout()
                     .expect("native struct pointer parameter has a layout");
-                let mut value = match args
-                    .get_native_struct(p.input_index.expect("in/out input index"))
+                let value = match args.get_native_struct(p.input_index.expect("in/out input index"))
                 {
                     Some(value) => Some(NativeStructStorage::from_bytes(layout, value.bytes())?),
                     None if p.typ.is_nullable_native_struct_pointer() => None,
@@ -983,26 +1689,13 @@ where
                         ));
                     }
                 };
-                out_ptrs.push(
-                    value
-                        .as_mut()
-                        .map_or(std::ptr::null(), |value| value.as_mut_ptr().cast()),
-                );
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(value);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::NativeStructPointer(value)
             } else if p.typ.is_native_struct() {
                 let layout = p
                     .typ
                     .native_struct_layout()
                     .expect("native struct parameter has a layout");
-                let mut value = if p.is_in_out() {
+                let value = if p.is_in_out() {
                     NativeStructStorage::from_bytes(
                         layout,
                         args.get_native_struct(p.input_index.expect("in/out input index"))
@@ -1012,78 +1705,18 @@ where
                 } else {
                     NativeStructStorage::zeroed(layout)?
                 };
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(Some(value));
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::NativeStruct(value)
             } else if p.typ.is_variant() {
-                let value = crate::com::VariantValue::empty();
-                out_ptrs.push(value.raw_mut().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(Some(value));
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::Variant(crate::com::VariantValue::empty())
             } else if p.typ.is_safe_array() {
-                let mut value = Box::new(crate::com::automation::SafeArrayOutput::new());
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(Some(value));
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::SafeArray(crate::com::automation::SafeArrayOutput::new())
             } else if p.typ.is_prop_variant() {
-                let value = crate::com::PropVariantValue::empty();
-                out_ptrs.push(value.raw_mut().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(Some(value));
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::PropVariant(crate::com::PropVariantValue::empty())
             } else if p.typ.is_excep_info() {
-                let mut value = Box::new(crate::com::automation::ExcepInfoOutput::new());
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                excep_info_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                has_excep_info_out = true;
+                OutSlot::ExcepInfo(Box::new(crate::com::automation::ExcepInfoOutput::new()))
             } else if p.typ.is_stat_stg() {
-                let mut value = crate::com::StatStgOutput::new();
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                stat_stg_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::StatStg(Box::new(crate::com::StatStgOutput::new()))
             } else if p.typ.is_format_etc() {
                 if p.is_in_out() {
                     return Err(windows_core::Error::new(
@@ -1091,20 +1724,9 @@ where
                         "FORMATETC in/out is not supported",
                     ));
                 }
-                let mut value = crate::com::FormatEtcOutput::new();
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                format_etc_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::FormatEtc(Box::new(crate::com::FormatEtcOutput::new()))
             } else if p.typ.is_stg_medium() {
-                let mut value = if p.is_in_out() {
+                let value = if p.is_in_out() {
                     crate::com::StgMediumStorage::from_value(
                         args.get_stg_medium(p.input_index.expect("STGMEDIUM input index"))
                             .expect("validated STGMEDIUM in/out value"),
@@ -1118,17 +1740,7 @@ where
                 } else {
                     crate::com::StgMediumStorage::output()
                 };
-                out_ptrs.push(value.as_mut_ptr().cast());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                stg_medium_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::StgMedium(Box::new(value))
             } else if p.typ.is_audio_format() {
                 if p.is_in_out() {
                     return Err(windows_core::Error::new(
@@ -1136,18 +1748,7 @@ where
                         "WAVEFORMATEX in/out is not supported",
                     ));
                 }
-                let mut value = crate::com::AudioFormatOutput::new();
-                out_ptrs.push(value.as_mut_ptr().cast_const());
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                audio_format_out_values.insert(p.value_index, value);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::AudioFormat(Box::new(crate::com::AudioFormatOutput::new()))
             } else if p.typ.is_struct() {
                 let val = if p.is_in_out() {
                     args.get_value(p.input_index.expect("in/out input index"))
@@ -1162,39 +1763,75 @@ where
                 } else {
                     p.typ.default_struct_value()
                 };
-                out_ptrs.push(val.as_ptr() as *const std::ffi::c_void);
-                out_values.push(AbiValue::Pointer(std::ptr::null_mut()));
-                struct_out_values.push(Some(val));
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
+                OutSlot::Struct(val)
             } else {
                 let value = if p.is_in_out() {
                     input_abi_value(args.get_value(p.input_index.expect("in/out input index")))?
                 } else {
                     p.typ.abi_type().default_value()
                 };
-                out_values.push(value);
-                out_ptrs.push(out_values.last().unwrap().as_out_ptr());
-                struct_out_values.push(None);
-                guid_out_values.push(None);
-                native_struct_out_values.push(None);
-                variant_out_values.push(None);
-                safe_array_out_values.push(None);
-                prop_variant_out_values.push(None);
-                array_out_map.push(None);
-                fill_array_map.push(None);
-            }
+                OutSlot::Scalar(value)
+            };
+        }
+
+        // Phase 1a-ptrs: Capture mutable raw pointers into the now-stationary `out_slots`.
+        // `out_slots` is never touched again until after `cif.call` returns.
+        let arg_ptrs = out_args.as_mut_slice();
+        for (slot, dst) in slots.iter_mut().zip(arg_ptrs.iter_mut()) {
+            *dst = match slot {
+                OutSlot::Empty | OutSlot::OptionalSkipped | OutSlot::ExcepInfoReady(_) => {
+                    OutArgPtr::Single(std::ptr::null_mut())
+                }
+                OutSlot::Scalar(value) => OutArgPtr::Single(value.as_mut_out_ptr()),
+                OutSlot::Struct(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::Guid(value) => OutArgPtr::Single(std::ptr::from_mut(value).cast()),
+                OutSlot::FillArray(slot) => OutArgPtr::FillArray {
+                    capacity: slot.capacity,
+                    buffer_ptr: slot.buffer_ptr,
+                },
+                OutSlot::ReceiveArray(slot) => OutArgPtr::ReceiveArray {
+                    len_ptr: std::ptr::from_mut(&mut slot.length),
+                    data_ptr: std::ptr::from_mut(&mut slot.data_ptr),
+                },
+                OutSlot::Bstr(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::NativeStruct(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::NativeStructPointer(value) => OutArgPtr::Single(
+                    value
+                        .as_mut()
+                        .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr().cast()),
+                ),
+                OutSlot::NativeUnion(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::Variant(value) => OutArgPtr::Single(value.raw_mut().cast()),
+                OutSlot::SafeArray(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::PropVariant(value) => OutArgPtr::Single(value.raw_mut().cast()),
+                OutSlot::ExcepInfo(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::StatStg(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::FormatEtc(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::StgMedium(value) => OutArgPtr::Single(value.as_mut_ptr().cast()),
+                OutSlot::AudioFormat(value) => OutArgPtr::Single(value.as_mut_ptr()),
+            };
         }
     }
 
-    // Phase 1b: Pre-compute all array in-param data (must happen before Phase 2)
+    // Phase 1b: Pre-compute complex in-param staging (empty `Vec::new()` never allocates).
+    let mut array_in_slots: Vec<Box<ArrayInSlot<'_>>> = Vec::new();
+    let mut native_struct_in_slots: Vec<Option<NativeStructStorage>> = Vec::new();
+    let mut bstr_in_slots: Vec<BstrCallValue> = Vec::new();
+    let mut native_union_in_slots: Vec<Option<NativeUnionStorage>> = Vec::new();
+    let mut variant_by_value_in_slots: Vec<crate::com::automation::VariantCopyValue> = Vec::new();
+    let mut format_etc_in_slots: Vec<Box<windows::Win32::System::Com::FORMATETC>> = Vec::new();
+    let mut stg_medium_in_slots: Vec<crate::com::StgMediumStorage> = Vec::new();
+    let mut audio_format_in_ptrs: Vec<*const c_void> = Vec::new();
+    let mut variant_in_ptrs: Vec<*const c_void> = Vec::new();
+    let mut safe_array_inputs: Vec<&crate::com::SafeArrayValue> = Vec::new();
+    let mut prop_variant_in_ptrs: Vec<*const c_void> = Vec::new();
+    let mut dispatch_params_in_ptrs: Vec<*const c_void> = Vec::new();
+
     for p in parameters {
-        if p.is_input() && !p.is_out() && p.typ.is_array() {
+        if !p.is_input() || p.is_out() {
+            continue;
+        }
+        if p.typ.is_array() {
             let array_data = args
                 .get_value(p.value_index)
                 .as_array()
@@ -1212,10 +1849,7 @@ where
                 data_ptr,
                 _buffer: buffer,
             }));
-        } else if p.is_input()
-            && !p.is_out()
-            && (p.typ.is_native_struct() || p.typ.is_native_struct_pointer())
-        {
+        } else if p.typ.is_native_struct() || p.typ.is_native_struct_pointer() {
             let layout = p
                 .typ
                 .native_struct_layout()
@@ -1227,13 +1861,13 @@ where
                 None => panic!("validated native struct input"),
             };
             native_struct_in_slots.push(slot);
-        } else if p.is_input() && !p.is_out() && p.typ.is_bstr() {
+        } else if p.typ.is_bstr() {
             bstr_in_slots.push(BstrCallValue::new(
                 args.get_bstr(p.input_index.expect("BSTR input index"))
                     .expect("validated BSTR input")
                     .as_deref(),
             )?);
-        } else if p.is_input() && !p.is_out() && p.typ.native_union_layout().is_some() {
+        } else if p.typ.native_union_layout().is_some() {
             let input_index = p.input_index.expect("native union input index");
             let slot = match args.get_native_union(input_index) {
                 Some(value) => Some(NativeUnionStorage::from_value(value)?),
@@ -1241,7 +1875,7 @@ where
                 None => panic!("validated native union input"),
             };
             native_union_in_slots.push(slot);
-        } else if p.is_input() && !p.is_out() && p.typ.is_variant_by_value() {
+        } else if p.typ.is_variant_by_value() {
             variant_by_value_in_slots.push(
                 crate::com::automation::VariantCopyValue::new(
                     args.get_variant(p.input_index.expect("by-value VARIANT input index"))
@@ -1254,13 +1888,13 @@ where
                     )
                 })?,
             );
-        } else if p.is_input() && !p.is_out() && p.typ.is_format_etc() {
+        } else if p.typ.is_format_etc() {
             format_etc_in_slots.push(Box::new(
                 args.get_format_etc(p.input_index.expect("FORMATETC input index"))
                     .expect("validated FORMATETC input")
                     .to_raw(),
             ));
-        } else if p.is_input() && !p.is_out() && p.typ.is_stg_medium() {
+        } else if p.typ.is_stg_medium() {
             stg_medium_in_slots.push(
                 crate::com::StgMediumStorage::from_value(
                     args.get_stg_medium(p.input_index.expect("STGMEDIUM input index"))
@@ -1273,7 +1907,7 @@ where
                     )
                 })?,
             );
-        } else if p.is_input() && !p.is_out() && p.typ.is_audio_format() {
+        } else if p.typ.is_audio_format() {
             let input_index = p.input_index.expect("WAVEFORMATEX input index");
             let pointer = match args.get_audio_format(input_index) {
                 Some(format) => format.as_ptr(),
@@ -1281,108 +1915,115 @@ where
                 None => panic!("validated WAVEFORMATEX input"),
             };
             audio_format_in_ptrs.push(pointer);
+        } else if p.typ.is_variant() {
+            variant_in_ptrs.push(
+                args.get_variant(p.input_index.expect("VARIANT input index"))
+                    .expect("validated VARIANT input")
+                    .raw()
+                    .cast::<c_void>(),
+            );
+        } else if p.typ.is_safe_array() {
+            safe_array_inputs.push(
+                args.get_safe_array(p.input_index.expect("SAFEARRAY input index"))
+                    .expect("validated SAFEARRAY input"),
+            );
+        } else if p.typ.is_prop_variant() {
+            prop_variant_in_ptrs.push(
+                args.get_prop_variant(p.input_index.expect("PROPVARIANT input index"))
+                    .expect("validated PROPVARIANT input")
+                    .raw()
+                    .cast::<c_void>(),
+            );
+        } else if p.typ.is_dispatch_params() {
+            dispatch_params_in_ptrs.push(
+                args.get_dispatch_params(p.input_index.expect("DISPPARAMS input index"))
+                    .expect("validated DISPPARAMS input")
+                    .raw_mut()
+                    .cast::<c_void>(),
+            );
         }
     }
-    let native_struct_in_ptrs = native_struct_in_slots
-        .iter()
-        .map(|slot| {
-            slot.as_ref()
-                .map_or(std::ptr::null(), NativeStructStorage::as_ptr)
-        })
-        .collect::<Vec<_>>();
-    let native_union_in_ptrs = native_union_in_slots
-        .iter()
-        .map(|slot| {
-            slot.as_ref()
-                .map_or(std::ptr::null(), NativeUnionStorage::as_ptr)
-        })
-        .collect::<Vec<_>>();
-    let bstr_in_ptrs = bstr_in_slots
-        .iter()
-        .map(BstrCallValue::as_raw)
-        .collect::<Vec<_>>();
-    let variant_in_ptrs = parameters
-        .iter()
-        .filter(|parameter| {
-            parameter.is_input() && !parameter.is_out() && parameter.typ.is_variant()
-        })
-        .map(|parameter| {
-            args.get_variant(parameter.input_index.expect("VARIANT input index"))
-                .expect("validated VARIANT input")
-                .raw()
-                .cast::<c_void>()
-        })
-        .collect::<Vec<_>>();
-    let safe_array_inputs = parameters
-        .iter()
-        .filter(|parameter| {
-            parameter.is_input() && !parameter.is_out() && parameter.typ.is_safe_array()
-        })
-        .map(|parameter| {
-            args.get_safe_array(parameter.input_index.expect("SAFEARRAY input index"))
-                .expect("validated SAFEARRAY input")
-        })
-        .collect::<Vec<_>>();
-    let unique_safe_arrays = safe_array_inputs
-        .iter()
-        .map(|value| (value.identity(), *value))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let safe_array_in_guards = unique_safe_arrays
-        .values()
-        .map(|value| {
-            value.lock_native().map_err(|error| {
-                windows_core::Error::new(
-                    windows_core::HRESULT(0x80070057u32 as i32),
-                    &error.message(),
-                )
+    let native_struct_in_ptrs: Vec<*const u8> = if native_struct_in_slots.is_empty() {
+        Vec::new()
+    } else {
+        native_struct_in_slots
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map_or(std::ptr::null(), NativeStructStorage::as_ptr)
             })
-        })
-        .collect::<windows_core::Result<Vec<_>>>()?;
-    let safe_array_raw_by_identity = unique_safe_arrays
-        .keys()
-        .copied()
-        .zip(safe_array_in_guards.iter().map(|guard| guard.as_raw()))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let safe_array_in_ptrs = safe_array_inputs
-        .iter()
-        .map(|value| safe_array_raw_by_identity[&value.identity()].cast::<c_void>())
-        .collect::<Vec<_>>();
-    let prop_variant_in_ptrs = parameters
-        .iter()
-        .filter(|parameter| {
-            parameter.is_input() && !parameter.is_out() && parameter.typ.is_prop_variant()
-        })
-        .map(|parameter| {
-            args.get_prop_variant(parameter.input_index.expect("PROPVARIANT input index"))
-                .expect("validated PROPVARIANT input")
-                .raw()
-                .cast::<c_void>()
-        })
-        .collect::<Vec<_>>();
-    let dispatch_params_in_ptrs = parameters
-        .iter()
-        .filter(|parameter| {
-            parameter.is_input() && !parameter.is_out() && parameter.typ.is_dispatch_params()
-        })
-        .map(|parameter| {
-            args.get_dispatch_params(parameter.input_index.expect("DISPPARAMS input index"))
-                .expect("validated DISPPARAMS input")
-                .raw_mut()
-                .cast::<c_void>()
-        })
-        .collect::<Vec<_>>();
-    let format_etc_in_ptrs = format_etc_in_slots
-        .iter_mut()
-        .map(|value| (&mut **value as *mut windows::Win32::System::Com::FORMATETC).cast::<c_void>())
-        .collect::<Vec<_>>();
-    let stg_medium_in_ptrs = stg_medium_in_slots
-        .iter_mut()
-        .map(crate::com::StgMediumStorage::as_mut_ptr)
-        .collect::<Vec<_>>();
+            .collect()
+    };
+    let native_union_in_ptrs: Vec<*const u8> = if native_union_in_slots.is_empty() {
+        Vec::new()
+    } else {
+        native_union_in_slots
+            .iter()
+            .map(|slot| {
+                slot.as_ref()
+                    .map_or(std::ptr::null(), NativeUnionStorage::as_ptr)
+            })
+            .collect()
+    };
+    let bstr_in_ptrs: Vec<*const u16> = if bstr_in_slots.is_empty() {
+        Vec::new()
+    } else {
+        bstr_in_slots.iter().map(BstrCallValue::as_raw).collect()
+    };
+    let mut _safe_array_in_guards = Vec::new();
+    let safe_array_in_ptrs: Vec<*mut c_void> = if safe_array_inputs.is_empty() {
+        Vec::new()
+    } else {
+        let unique_safe_arrays = safe_array_inputs
+            .iter()
+            .map(|value| (value.identity(), *value))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        _safe_array_in_guards = unique_safe_arrays
+            .values()
+            .map(|value| {
+                value.lock_native().map_err(|error| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        &error.message(),
+                    )
+                })
+            })
+            .collect::<windows_core::Result<Vec<_>>>()?;
+        let safe_array_raw_by_identity = unique_safe_arrays
+            .keys()
+            .copied()
+            .zip(_safe_array_in_guards.iter().map(|guard| guard.as_raw()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        safe_array_inputs
+            .iter()
+            .map(|value| safe_array_raw_by_identity[&value.identity()].cast::<c_void>())
+            .collect()
+    };
+    let format_etc_in_ptrs: Vec<*mut c_void> = if format_etc_in_slots.is_empty() {
+        Vec::new()
+    } else {
+        format_etc_in_slots
+            .iter_mut()
+            .map(|value| {
+                (&mut **value as *mut windows::Win32::System::Com::FORMATETC).cast::<c_void>()
+            })
+            .collect()
+    };
+    let stg_medium_in_ptrs: Vec<*mut c_void> = if stg_medium_in_slots.is_empty() {
+        Vec::new()
+    } else {
+        stg_medium_in_slots
+            .iter_mut()
+            .map(crate::com::StgMediumStorage::as_mut_ptr)
+            .collect()
+    };
 
-    // Phase 2: Build ffi_args
+    // Phase 2: Build ffi_args on stack (<= 8 args) or heap (> 8 args).
+    let mut ffi_args = InlineFfiArgs::with_capacity(parameters.len() + extra_ffi_slots + 1);
+    ffi_args.push(arg(&obj));
+
+    let out_args_slice = out_args.as_slice();
     let mut array_in_idx = 0usize;
-    let mut array_out_idx = 0usize;
     let mut native_struct_in_idx = 0usize;
     let mut native_union_in_idx = 0usize;
     let mut bstr_in_idx = 0usize;
@@ -1396,21 +2037,23 @@ where
     let mut audio_format_in_idx = 0usize;
     for p in parameters {
         if p.is_out() {
-            if let Some(slot_idx) = fill_array_map[p.value_index] {
-                // FillArray: push capacity and caller-allocated buffer.
-                let slot = &*fill_array_slots[slot_idx];
-                ffi_args.push(arg(&slot.capacity));
-                ffi_args.push(arg(&slot.buffer_ptr));
-            } else if array_out_map[p.value_index].is_some() {
-                // ReceiveArray out: push TWO args (pointer-to-length, pointer-to-data_ptr)
-                ffi_args.push(arg(&array_out_len_ptrs[array_out_idx]));
-                ffi_args.push(arg(&array_out_data_ptrs[array_out_idx]));
-                array_out_idx += 1;
-            } else {
-                ffi_args.push(arg(&out_ptrs[p.value_index]));
+            match &out_args_slice[p.value_index] {
+                OutArgPtr::FillArray {
+                    capacity,
+                    buffer_ptr,
+                } => {
+                    ffi_args.push(arg(capacity));
+                    ffi_args.push(arg(buffer_ptr));
+                }
+                OutArgPtr::ReceiveArray { len_ptr, data_ptr } => {
+                    ffi_args.push(arg(len_ptr));
+                    ffi_args.push(arg(data_ptr));
+                }
+                OutArgPtr::Single(ptr) => {
+                    ffi_args.push(arg(ptr));
+                }
             }
         } else if p.typ.is_array() {
-            // Array in: push TWO args (length value, data pointer value)
             let slot = &*array_in_slots[array_in_idx];
             ffi_args.push(arg(&slot.length));
             ffi_args.push(arg(&slot.data_ptr));
@@ -1468,6 +2111,7 @@ where
     }
 
     // Phase 3: Call
+    let ffi_args_slice = ffi_args.as_slice();
     let mut mark_dispatched = Some(mark_dispatched);
     let mut mark_dispatched = || {
         mark_dispatched
@@ -1481,12 +2125,12 @@ where
         match return_kind {
             MethodReturn::HResult => {
                 mark_dispatched()?;
-                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), &ffi_args);
+                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((None, Some(hr)))
             }
             MethodReturn::SemanticHResult => {
                 mark_dispatched()?;
-                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), &ffi_args);
+                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((
                     hr.is_ok()
                         .then_some(NativeCallValue::WinRt(WinRTValue::HResult(hr))),
@@ -1495,24 +2139,24 @@ where
             }
             MethodReturn::PreservedHResult => {
                 mark_dispatched()?;
-                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), &ffi_args);
+                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((Some(NativeCallValue::WinRt(WinRTValue::HResult(hr))), None))
             }
             MethodReturn::CapturedHResult(_) => {
                 mark_dispatched()?;
-                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), &ffi_args);
+                let hr: windows_core::HRESULT = cif.call(CodePtr(fptr), ffi_args_slice);
                 Ok((None, Some(hr)))
             }
             MethodReturn::Void => {
                 mark_dispatched()?;
-                cif.call::<()>(CodePtr(fptr), &ffi_args);
+                cif.call::<()>(CodePtr(fptr), ffi_args_slice);
                 Ok((None, None))
             }
             MethodReturn::Value { typ, .. } => {
                 if let crate::native_call::ParameterType::NativeStruct(layout) = typ {
                     NativeStructStorage::zeroed(layout).and_then(|mut storage| {
                         mark_dispatched()?;
-                        cif.call_return_into(CodePtr(fptr), &ffi_args, storage.as_ret());
+                        cif.call_return_into(CodePtr(fptr), ffi_args_slice, storage.as_ret());
                         storage.validate_canaries()?;
                         crate::com::NativeStructValue::new(layout.clone(), storage.to_vec())
                             .map(|value| (Some(NativeCallValue::NativeStruct(value)), None))
@@ -1526,7 +2170,7 @@ where
                 } else if let crate::native_call::ParameterType::NativeUnion(layout) = typ {
                     NativeUnionStorage::zeroed(layout).and_then(|mut storage| {
                         mark_dispatched()?;
-                        cif.call_return_into(CodePtr(fptr), &ffi_args, storage.as_ret());
+                        cif.call_return_into(CodePtr(fptr), ffi_args_slice, storage.as_ret());
                         storage.validate_canaries()?;
                         crate::com::NativeUnionValue::from_returned_bytes(
                             layout.clone(),
@@ -1543,19 +2187,19 @@ where
                 } else {
                     mark_dispatched()?;
                     let value = match typ.abi_type() {
-                        AbiType::Bool => AbiValue::Bool(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::I8 => AbiValue::I8(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::U8 => AbiValue::U8(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::I16 => AbiValue::I16(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::U16 => AbiValue::U16(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::I32 => AbiValue::I32(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::U32 => AbiValue::U32(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::I64 => AbiValue::I64(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::U64 => AbiValue::U64(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::F32 => AbiValue::F32(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::F64 => AbiValue::F64(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::Guid => AbiValue::Guid(cif.call(CodePtr(fptr), &ffi_args)),
-                        AbiType::Ptr => AbiValue::Pointer(cif.call(CodePtr(fptr), &ffi_args)),
+                        AbiType::Bool => AbiValue::Bool(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::I8 => AbiValue::I8(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::U8 => AbiValue::U8(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::I16 => AbiValue::I16(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::U16 => AbiValue::U16(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::I32 => AbiValue::I32(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::U32 => AbiValue::U32(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::I64 => AbiValue::I64(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::U64 => AbiValue::U64(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::F32 => AbiValue::F32(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::F64 => AbiValue::F64(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::Guid => AbiValue::Guid(cif.call(CodePtr(fptr), ffi_args_slice)),
+                        AbiType::Ptr => AbiValue::Pointer(cif.call(CodePtr(fptr), ffi_args_slice)),
                     };
                     typ.from_out_value(&value)
                         .map(|value| (Some(NativeCallValue::WinRt(value)), None))
@@ -1569,10 +2213,11 @@ where
             }
         }
     };
+    let slots = out_slots.as_mut_slice();
     let (return_value, native_hresult) = match call_result {
         Ok(result) => result,
         Err(error) => {
-            cleanup_failed_outputs(parameters, &mut out_values);
+            cleanup_failed_outputs(parameters, slots);
             return Err(error);
         }
     };
@@ -1587,10 +2232,9 @@ where
         let mut finalization_error = None;
 
         if hresult.is_ok() {
-            if optional_out_requests[plan.result_output_index] == Some(true) {
-                let value = variant_out_values[plan.result_output_index]
-                    .take()
-                    .expect("captured result output uses VARIANT storage");
+            if let OutSlot::Variant(value) =
+                std::mem::replace(&mut slots[plan.result_output_index], OutSlot::Empty)
+            {
                 value.validate_supported().map_err(|error| {
                     windows_core::Error::new(
                         windows_core::HRESULT(0x80070057u32 as i32),
@@ -1600,10 +2244,9 @@ where
                 outputs[plan.result_output_index] = Some(NativeCallValue::Variant(value));
             }
         } else {
-            if optional_out_requests[plan.excep_info_output_index] == Some(true) {
-                let output = excep_info_out_values
-                    .remove(&plan.excep_info_output_index)
-                    .expect("captured exception output uses EXCEPINFO storage");
+            if let OutSlot::ExcepInfo(output) =
+                std::mem::replace(&mut slots[plan.excep_info_output_index], OutSlot::Empty)
+            {
                 match (*output).into_value() {
                     Ok(value) if value.is_meaningful() => {
                         outputs[plan.excep_info_output_index] =
@@ -1619,15 +2262,12 @@ where
                 }
             }
             if matches!(hresult, DISP_E_PARAMNOTFOUND | DISP_E_TYPEMISMATCH)
-                && optional_out_requests[plan.arg_err_output_index] == Some(true)
+                && let OutSlot::Scalar(AbiValue::U32(arg_err)) = slots[plan.arg_err_output_index]
             {
-                let AbiValue::U32(arg_err) = out_values[plan.arg_err_output_index] else {
-                    unreachable!("captured argument error output uses UINT storage");
-                };
                 outputs[plan.arg_err_output_index] =
                     Some(NativeCallValue::WinRt(WinRTValue::U32(arg_err)));
             }
-            cleanup_failed_outputs(parameters, &mut out_values);
+            cleanup_failed_outputs(parameters, slots);
         }
 
         return Ok(DynamicCallOutcome::Captured(CapturedHResultCall {
@@ -1638,17 +2278,24 @@ where
     }
 
     let mut excep_info_error = None;
-    for (index, output) in std::mem::take(&mut excep_info_out_values) {
-        match (*output).into_value() {
-            Ok(value) => {
-                excep_info_values.insert(index, value);
-            }
-            Err(error) => {
-                if excep_info_error.is_none() {
-                    excep_info_error = Some(windows_core::Error::new(
-                        windows_core::HRESULT(0x80070057u32 as i32),
-                        &error.message(),
-                    ));
+    if has_excep_info_out {
+        for slot in slots.iter_mut() {
+            if matches!(slot, OutSlot::ExcepInfo(_)) {
+                let OutSlot::ExcepInfo(output) = std::mem::replace(slot, OutSlot::Empty) else {
+                    unreachable!();
+                };
+                match (*output).into_value() {
+                    Ok(value) => {
+                        *slot = OutSlot::ExcepInfoReady(value);
+                    }
+                    Err(error) => {
+                        if excep_info_error.is_none() {
+                            excep_info_error = Some(windows_core::Error::new(
+                                windows_core::HRESULT(0x80070057u32 as i32),
+                                &error.message(),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1658,23 +2305,23 @@ where
             // Capture TLS IErrorInfo before cleanup_failed_outputs or HRESULT::ok()
             // can clear or lose GetSource().
             let error = excep_info_error.unwrap_or_else(|| crate::com::com_error_from_hresult(hr));
-            cleanup_failed_outputs(parameters, &mut out_values);
+            cleanup_failed_outputs(parameters, slots);
             return Err(error);
         }
-        cleanup_failed_outputs(parameters, &mut out_values);
+        cleanup_failed_outputs(parameters, slots);
         return Err(excep_info_error.unwrap_or_else(|| {
             hr.ok()
                 .expect_err("a failing HRESULT must produce a windows-core error")
         }));
     }
     if let Some(error) = excep_info_error {
-        cleanup_failed_outputs(parameters, &mut out_values);
+        cleanup_failed_outputs(parameters, slots);
         return Err(error);
     }
 
     // Counted FillArray methods (for example GetMany) carry the actual count
     // as their UInt32 retval. Other FillArray methods write the full capacity.
-    let fill_array_actual_count = if fill_array_slots.is_empty() {
+    let fill_array_actual_count = if !has_fill_array {
         None
     } else {
         parameters
@@ -1682,48 +2329,68 @@ where
             .rev()
             .find(|param| param.is_out() && !param.is_fill_array())
             .filter(|param| param.typ.is_u32())
-            .and_then(|param| match out_values[param.value_index] {
-                AbiValue::U32(value) => Some(value),
+            .and_then(|param| match slots[param.value_index] {
+                OutSlot::Scalar(AbiValue::U32(value)) => Some(value),
                 _ => None,
             })
     };
 
     // Phase 4: Extract results
-    let mut result_values: Vec<NativeCallValue> =
-        Vec::with_capacity(out_count + usize::from(return_value.is_some()));
+    let mut single_result: Option<NativeCallValue> = None;
+    let mut result_values: Vec<NativeCallValue> = if output_mode == OutputMode::Single {
+        Vec::new()
+    } else {
+        Vec::with_capacity(out_count + usize::from(return_value.is_some()))
+    };
     let extraction_result = (|| -> windows_core::Result<()> {
+        let mut push_result = |value: NativeCallValue| {
+            if output_mode == OutputMode::Single {
+                debug_assert!(single_result.is_none());
+                single_result = Some(value);
+            } else {
+                result_values.push(value);
+            }
+        };
         for p in parameters {
-            if p.is_out() {
-                if optional_out_requests[p.value_index] == Some(false) {
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Null));
-                    continue;
+            if !p.is_out() {
+                continue;
+            }
+            let slot_ref = &mut slots[p.value_index];
+            if let OutSlot::Scalar(abi) = slot_ref {
+                let mut out_value = p.typ.from_out_value(abi).unwrap();
+                // Safety: null IUnknown crashes on clone/drop. Replace with Null variant.
+                out_value.sanitize_null_object();
+                let conversion_owns_native_value = !matches!(out_value, WinRTValue::RawPtr(_));
+                if conversion_owns_native_value && let AbiValue::Pointer(ptr) = abi {
+                    *ptr = std::ptr::null_mut();
                 }
-                if let Some(slot_idx) = fill_array_map[p.value_index] {
-                    // FillArray: transfer CoTaskMem buffer ownership to ArrayData
-                    let slot = &mut fill_array_slots[slot_idx];
+                push_result(NativeCallValue::WinRt(out_value));
+                continue;
+            }
+            match std::mem::replace(slot_ref, OutSlot::Empty) {
+                OutSlot::OptionalSkipped => {
+                    push_result(NativeCallValue::WinRt(WinRTValue::Null));
+                }
+                OutSlot::FillArray(mut slot) => {
                     let length = fill_array_actual_count
                         .map(|count| count.min(slot.capacity))
                         .unwrap_or(slot.capacity) as usize;
                     let ptr = slot.buffer_ptr as *mut c_void;
-                    slot.buffer_ptr = std::ptr::null_mut(); // prevent FillArraySlot::drop from freeing
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Array(
+                    slot.buffer_ptr = std::ptr::null_mut();
+                    push_result(NativeCallValue::WinRt(WinRTValue::Array(
                         crate::array::ArrayData::from_cotaskmem(
                             slot.element_type.clone(),
                             ptr,
                             length,
                         ),
                     )));
-                } else if let Some(slot_idx) = array_out_map[p.value_index] {
-                    // ReceiveArray: wrap callee-allocated CoTaskMem buffer directly.
-                    // ArrayData takes ownership and will CoTaskMemFree + release elements on drop.
-                    let slot = &mut array_out_slots[slot_idx];
+                }
+                OutSlot::ReceiveArray(mut slot) => {
                     let length = slot.length as usize;
                     let data_ptr = slot.data_ptr;
-                    // Null out data_ptr so ArrayOutSlot::drop won't double-free.
                     slot.data_ptr = std::ptr::null_mut();
                     let array_value = if data_ptr.is_null() || length == 0 {
                         if !data_ptr.is_null() {
-                            // Free empty but non-null buffer
                             unsafe {
                                 windows::Win32::System::Com::CoTaskMemFree(Some(data_ptr));
                             }
@@ -1736,20 +2403,24 @@ where
                             length,
                         )
                     };
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Array(array_value)));
-                } else if let Some(mut value) = bstr_out_values.remove(&p.value_index) {
+                    push_result(NativeCallValue::WinRt(WinRTValue::Array(array_value)));
+                }
+                OutSlot::Bstr(mut value) => {
                     let ptr = value.take().cast_mut().cast();
-                    out_values[p.value_index] = AbiValue::Pointer(ptr);
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::RawPtr(ptr)));
-                } else if let Some(guid) = guid_out_values[p.value_index].take() {
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Guid(*guid)));
-                } else if let Some(bytes) = native_struct_out_values[p.value_index].take() {
+                    // Preserve pointer for cleanup_failed_outputs if a later output fails extraction.
+                    *slot_ref = OutSlot::Scalar(AbiValue::Pointer(ptr));
+                    push_result(NativeCallValue::WinRt(WinRTValue::RawPtr(ptr)));
+                }
+                OutSlot::Guid(guid) => {
+                    push_result(NativeCallValue::WinRt(WinRTValue::Guid(guid)));
+                }
+                OutSlot::NativeStruct(bytes) => {
                     let layout = p
                         .typ
                         .native_struct_layout()
                         .expect("native struct output has a layout")
                         .clone();
-                    result_values.push(NativeCallValue::NativeStruct(
+                    push_result(NativeCallValue::NativeStruct(
                         crate::com::NativeStructValue::new(layout, bytes.to_vec()).map_err(
                             |error| {
                                 windows_core::Error::new(
@@ -1759,13 +2430,34 @@ where
                             },
                         )?,
                     ));
-                } else if let Some(bytes) = native_union_out_values.remove(&p.value_index) {
+                }
+                OutSlot::NativeStructPointer(Some(bytes)) => {
+                    let layout = p
+                        .typ
+                        .native_struct_layout()
+                        .expect("native struct output has a layout")
+                        .clone();
+                    push_result(NativeCallValue::NativeStruct(
+                        crate::com::NativeStructValue::new(layout, bytes.to_vec()).map_err(
+                            |error| {
+                                windows_core::Error::new(
+                                    windows_core::HRESULT(0x80070057u32 as i32),
+                                    &error.message(),
+                                )
+                            },
+                        )?,
+                    ));
+                }
+                OutSlot::NativeStructPointer(None) => {
+                    push_result(NativeCallValue::WinRt(WinRTValue::Null));
+                }
+                OutSlot::NativeUnion(bytes) => {
                     let layout = p
                         .typ
                         .native_union_layout()
                         .expect("native union output has a layout")
                         .clone();
-                    result_values.push(NativeCallValue::NativeUnion(
+                    push_result(NativeCallValue::NativeUnion(
                         crate::com::NativeUnionValue::from_returned_bytes(layout, bytes.to_vec())
                             .map_err(|error| {
                             windows_core::Error::new(
@@ -1774,22 +2466,22 @@ where
                             )
                         })?,
                     ));
-                } else if p.typ.is_nullable_native_struct_pointer() && p.is_in_out() {
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Null));
-                } else if let Some(value) = variant_out_values[p.value_index].take() {
+                }
+                OutSlot::Variant(value) => {
                     value.validate_supported().map_err(|error| {
                         windows_core::Error::new(
                             windows_core::HRESULT(0x80070057u32 as i32),
                             &error.message(),
                         )
                     })?;
-                    result_values.push(NativeCallValue::Variant(value));
-                } else if let Some(value) = safe_array_out_values[p.value_index].take() {
+                    push_result(NativeCallValue::Variant(value));
+                }
+                OutSlot::SafeArray(value) => {
                     if value.is_null() && p.typ.is_nullable_safe_array() {
-                        result_values.push(NativeCallValue::WinRt(WinRTValue::Null));
+                        push_result(NativeCallValue::WinRt(WinRTValue::Null));
                     } else {
-                        result_values.push(NativeCallValue::SafeArray(
-                            (*value)
+                        push_result(NativeCallValue::SafeArray(
+                            value
                                 .into_value(
                                     p.typ.safe_array_element(),
                                     p.typ.safe_array_interface_iid(),
@@ -1802,18 +2494,21 @@ where
                                 })?,
                         ));
                     }
-                } else if let Some(value) = prop_variant_out_values[p.value_index].take() {
+                }
+                OutSlot::PropVariant(value) => {
                     value.validate_supported().map_err(|error| {
                         windows_core::Error::new(
                             windows_core::HRESULT(0x80070057u32 as i32),
                             &error.message(),
                         )
                     })?;
-                    result_values.push(NativeCallValue::PropVariant(value));
-                } else if let Some(value) = excep_info_values.remove(&p.value_index) {
-                    result_values.push(NativeCallValue::ExcepInfo(value));
-                } else if let Some(value) = stat_stg_out_values.remove(&p.value_index) {
-                    result_values.push(NativeCallValue::StatStg(value.into_value().map_err(
+                    push_result(NativeCallValue::PropVariant(value));
+                }
+                OutSlot::ExcepInfoReady(value) => {
+                    push_result(NativeCallValue::ExcepInfo(value));
+                }
+                OutSlot::StatStg(value) => {
+                    push_result(NativeCallValue::StatStg((*value).into_value().map_err(
                         |error| {
                             windows_core::Error::new(
                                 windows_core::HRESULT(0x80070057u32 as i32),
@@ -1821,24 +2516,26 @@ where
                             )
                         },
                     )?));
-                } else if let Some(value) = format_etc_out_values.remove(&p.value_index) {
+                }
+                OutSlot::FormatEtc(value) => {
                     let value = if let Some(input_index) = p.canonical_format_input {
-                        value.into_canonical_value(
+                        (*value).into_canonical_value(
                             args.get_format_etc(input_index)
                                 .expect("validated canonical FORMATETC input"),
                             native_hresult.expect("canonical FORMATETC uses a semantic HRESULT"),
                         )
                     } else {
-                        value.into_value()
+                        (*value).into_value()
                     };
-                    result_values.push(NativeCallValue::FormatEtc(value.map_err(|error| {
+                    push_result(NativeCallValue::FormatEtc(value.map_err(|error| {
                         windows_core::Error::new(
                             windows_core::HRESULT(0x80070057u32 as i32),
                             &error.message(),
                         )
                     })?));
-                } else if let Some(value) = stg_medium_out_values.remove(&p.value_index) {
-                    result_values.push(NativeCallValue::StgMedium(value.into_value().map_err(
+                }
+                OutSlot::StgMedium(value) => {
+                    push_result(NativeCallValue::StgMedium((*value).into_value().map_err(
                         |error| {
                             windows_core::Error::new(
                                 windows_core::HRESULT(0x80070057u32 as i32),
@@ -1846,36 +2543,30 @@ where
                             )
                         },
                     )?));
-                } else if let Some(value) = audio_format_out_values.remove(&p.value_index) {
-                    match value.into_value(p.is_optional_out()).map_err(|error| {
+                }
+                OutSlot::AudioFormat(value) => {
+                    match (*value).into_value(p.is_optional_out()).map_err(|error| {
                         windows_core::Error::new(
                             windows_core::HRESULT(0x80070057u32 as i32),
                             &error.message(),
                         )
                     })? {
-                        Some(value) => result_values.push(NativeCallValue::AudioFormat(value)),
-                        None => result_values.push(NativeCallValue::WinRt(WinRTValue::Null)),
+                        Some(value) => push_result(NativeCallValue::AudioFormat(value)),
+                        None => push_result(NativeCallValue::WinRt(WinRTValue::Null)),
                     }
-                } else if let Some(struct_val) = struct_out_values[p.value_index].take() {
-                    result_values.push(NativeCallValue::WinRt(WinRTValue::Struct(struct_val)));
-                } else {
-                    let mut out_value = p.typ.from_out_value(&out_values[p.value_index]).unwrap();
-                    // Safety: null IUnknown crashes on clone/drop. Replace with Null variant.
-                    out_value.sanitize_null_object();
-                    let conversion_owns_native_value = !matches!(out_value, WinRTValue::RawPtr(_));
-                    result_values.push(NativeCallValue::WinRt(out_value));
-                    if conversion_owns_native_value
-                        && let AbiValue::Pointer(ptr) = &mut out_values[p.value_index]
-                    {
-                        *ptr = std::ptr::null_mut();
-                    }
+                }
+                OutSlot::Struct(struct_val) => {
+                    push_result(NativeCallValue::WinRt(WinRTValue::Struct(struct_val)));
+                }
+                OutSlot::Scalar(_) | OutSlot::ExcepInfo(_) | OutSlot::Empty => {
+                    unreachable!("out slot should have been handled");
                 }
             }
         }
         Ok(())
     })();
     if let Err(error) = extraction_result {
-        cleanup_failed_outputs(parameters, &mut out_values);
+        cleanup_failed_outputs(parameters, slots);
         if let MethodReturn::Value { cleanup, .. } = return_kind
             && *cleanup != crate::native_call::OutputCleanup::None
             && let Some(NativeCallValue::WinRt(WinRTValue::RawPtr(ptr))) = &return_value
@@ -1883,6 +2574,11 @@ where
             unsafe { cleanup.cleanup(*ptr) };
         }
         return Err(error);
+    }
+    if output_mode == OutputMode::Single {
+        debug_assert!(return_value.is_none() || single_result.is_none());
+        let final_value = return_value.or(single_result);
+        return Ok(DynamicCallOutcome::Single(final_value));
     }
     if let Some(value) = return_value {
         result_values.insert(0, value);
@@ -1939,5 +2635,41 @@ mod tests {
         union_storage.validate_canaries().unwrap();
         unsafe { union_storage.ptr.as_ptr().add(union_layout.size()).write(0) };
         assert!(union_storage.validate_canaries().is_err());
+    }
+
+    #[test]
+    fn bstr_call_value_stack_and_heap_paths_roundtrip_and_balance_frees() {
+        use super::{BstrCallValue, bstr_test_counts, bstr_test_lock, reset_bstr_test_counts};
+        use windows::Win32::Foundation::SysStringLen;
+
+        let _guard = bstr_test_lock();
+        let null_val = BstrCallValue::new(None).unwrap();
+        assert!(null_val.as_raw().is_null());
+        drop(null_val);
+
+        let exact_256 = "a".repeat(256);
+        // 150 CJK chars = 450 UTF-8 bytes (> 256) but 150 UTF-16 code units (<= 256, stays on stack).
+        let cjk_stack = "中".repeat(150);
+        // 300 UTF-16 code units (> 256, spills to heap Vec<u16>).
+        let long_heap = format!("{}😀\0tail", "x".repeat(300));
+        let embedded_nul = "ab\0cd😀ef".to_string();
+
+        reset_bstr_test_counts();
+        let cases: [&str; 5] = ["", &embedded_nul, &exact_256, &cjk_stack, &long_heap];
+        for text in cases {
+            let expected: Vec<u16> = text.encode_utf16().collect();
+            let bstr = BstrCallValue::new(Some(text)).unwrap();
+            let raw_ptr = bstr.as_raw();
+            assert!(!raw_ptr.is_null());
+            let raw_bstr: &windows_core::BSTR =
+                unsafe { &*(&raw_ptr as *const *const u16 as *const windows_core::BSTR) };
+            let len = unsafe { SysStringLen(raw_bstr) } as usize;
+            assert_eq!(len, expected.len());
+            let actual = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+            assert_eq!(actual, expected.as_slice());
+        }
+        let (allocs, frees) = bstr_test_counts();
+        assert_eq!(allocs, cases.len());
+        assert_eq!(frees, cases.len());
     }
 }

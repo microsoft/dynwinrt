@@ -451,6 +451,118 @@ pub struct CallPlanSpec {
     pub return_aggregate: Option<Arc<NativeAggregateLayout>>,
 }
 
+const INLINE_WIN32_PARAMS: usize = 8;
+const INLINE_WIN32_OUTPUTS: usize = 4;
+
+/// Fixed-capacity stack buffer that spills to `Vec` only when `len > N`.
+enum InlineSlice<T, const N: usize> {
+    Inline { data: [T; N], len: usize },
+    Heap(Vec<T>),
+}
+
+impl<T, const N: usize> InlineSlice<T, N> {
+    #[inline]
+    fn filled_with(len: usize, mut f: impl FnMut() -> T) -> Self {
+        if len <= N {
+            Self::Inline {
+                data: std::array::from_fn(|_| f()),
+                len,
+            }
+        } else {
+            let mut vec = Vec::with_capacity(len);
+            vec.resize_with(len, f);
+            Self::Heap(vec)
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { data, len } => &data[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Inline { data, len } => &mut data[..*len],
+            Self::Heap(vec) => vec.as_mut_slice(),
+        }
+    }
+}
+
+enum InlineWin32FfiArgs<'a> {
+    Inline {
+        data: [std::mem::MaybeUninit<Arg<'a>>; INLINE_WIN32_PARAMS],
+        len: usize,
+    },
+    Heap(Vec<Arg<'a>>),
+}
+
+impl<'a> InlineWin32FfiArgs<'a> {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= INLINE_WIN32_PARAMS {
+            Self::Inline {
+                data: [const { std::mem::MaybeUninit::uninit() }; INLINE_WIN32_PARAMS],
+                len: 0,
+            }
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: Arg<'a>) {
+        match self {
+            Self::Inline { data, len } => {
+                data[*len].write(value);
+                *len += 1;
+            }
+            Self::Heap(vec) => vec.push(value),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Arg<'a>] {
+        match self {
+            Self::Inline { data, len } => unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast::<Arg<'a>>(), *len)
+            },
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectWin32Arity {
+    Words(u8),
+    OneF32,
+    OneF64,
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[derive(Debug, Clone, Copy)]
+struct DirectWin32Output {
+    #[cfg(test)]
+    parameter_index: usize,
+    typ: Type,
+    on_success: ResultPolicy,
+    on_failure: ResultPolicy,
+    legacy_null_on_failure: bool,
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[derive(Debug, Clone, Copy)]
+struct DirectWin32Plan {
+    arity: DirectWin32Arity,
+    return_policies: Option<(ResultPolicy, ResultPolicy)>,
+    legacy_null_return_on_failure: bool,
+    output: Option<DirectWin32Output>,
+}
+
 #[derive(Debug)]
 struct PlannedParameter {
     spec: Parameter,
@@ -475,6 +587,13 @@ pub struct CallPlan {
     return_aggregate: Option<Arc<NativeAggregateLayout>>,
     contract: CallContract,
     legacy_surface: contract::LegacySurface,
+    has_resources: bool,
+    has_aggregates: bool,
+    has_overrides: bool,
+    has_return_value_override: bool,
+    owned_result_capacity: usize,
+    #[cfg(not(all(windows, target_pointer_width = "32")))]
+    direct_plan: Option<DirectWin32Plan>,
     cif: Cif,
 }
 
@@ -492,10 +611,10 @@ pub struct CallResult {
 }
 
 struct NativeOutputs<'a> {
-    values: Vec<AbiValue>,
+    values: InlineSlice<AbiValue, INLINE_WIN32_OUTPUTS>,
     parameters: &'a [PlannedParameter],
     initialized: bool,
-    cleanup: Vec<Cleanup>,
+    cleanup: InlineSlice<Cleanup, INLINE_WIN32_OUTPUTS>,
 }
 
 struct NativeReturn {
@@ -520,13 +639,15 @@ impl Drop for NativeOutputs<'_> {
         if !self.initialized {
             return;
         }
+        let values = self.values.as_mut_slice();
+        let cleanup = self.cleanup.as_slice();
         for parameter in self.parameters {
             if let Some(index) = parameter.output_index
-                && self.cleanup[index].owns_resource()
-                && let AbiValue::Pointer(pointer) = &mut self.values[index]
+                && cleanup[index].owns_resource()
+                && let AbiValue::Pointer(pointer) = &mut values[index]
             {
                 let value = std::mem::replace(pointer, std::ptr::null_mut());
-                if let Err(error) = unsafe { self.cleanup[index].run(value as usize) } {
+                if let Err(error) = unsafe { cleanup[index].run(value as usize) } {
                     crate::diagnostics::stderr_ln!(
                         "[dynwinrt] native output cleanup failed: {error}"
                     );
@@ -677,6 +798,43 @@ impl CallPlan {
                 CallingConvention::System => system_cif(argument_types, return_ffi_type),
                 CallingConvention::Cdecl => Cif::new(argument_types, return_ffi_type),
             };
+            let has_resources = parameters.iter().any(|parameter| {
+                parameter.spec.consumes_resource || parameter.spec.resource_cleanup != Cleanup::None
+            }) || !contract.resource_effects.is_empty();
+            let has_aggregates = spec.parameter_aggregates.iter().any(Option::is_some)
+                || pointees.iter().any(Option::is_some)
+                || spec.return_aggregate.is_some();
+            let has_overrides = contract
+                .results
+                .iter()
+                .any(|result| !result.overrides.is_empty());
+            let has_return_value_override = contract.results.iter().any(|result| {
+                result
+                    .overrides
+                    .iter()
+                    .any(|rule| rule.when.return_value.is_some())
+            });
+            let owned_result_capacity = contract
+                .results
+                .iter()
+                .filter(|result| {
+                    !matches!(result.target, ResultTarget::AggregateField { .. })
+                        && result
+                            .policies()
+                            .any(|policy| result_cleanup(*policy).owns_resource())
+                })
+                .count();
+            let direct_plan = build_direct_win32_plan(
+                &parameters,
+                output_count,
+                spec.return_type,
+                &contract,
+                &legacy_surface,
+                has_resources,
+                has_aggregates,
+                has_overrides,
+                owned_result_capacity,
+            );
 
             Ok(Arc::new(Self {
                 dll: spec.dll,
@@ -694,6 +852,12 @@ impl CallPlan {
                 return_aggregate: spec.return_aggregate,
                 contract,
                 legacy_surface,
+                has_resources,
+                has_aggregates,
+                has_overrides,
+                has_return_value_override,
+                owned_result_capacity,
+                direct_plan,
                 cif,
             }))
         }
@@ -721,11 +885,30 @@ impl CallPlan {
 
     /// Whether any direct return or native out slot can own a cleanup resource.
     pub fn has_owned_result_cleanup(&self) -> bool {
-        self.owned_result_capacity() != 0
+        self.owned_result_capacity != 0
     }
 
-    fn owned_result_capacity(&self) -> usize {
-        self.contract
+    #[cfg(all(test, not(all(windows, target_pointer_width = "32"))))]
+    pub(crate) fn recompute_fast_flags(&mut self) {
+        self.has_resources = self.parameters.iter().any(|parameter| {
+            parameter.spec.consumes_resource || parameter.spec.resource_cleanup != Cleanup::None
+        }) || !self.contract.resource_effects.is_empty();
+        self.has_aggregates = self.parameter_aggregates.iter().any(Option::is_some)
+            || self.parameter_pointees.iter().any(Option::is_some)
+            || self.return_aggregate.is_some();
+        self.has_overrides = self
+            .contract
+            .results
+            .iter()
+            .any(|result| !result.overrides.is_empty());
+        self.has_return_value_override = self.contract.results.iter().any(|result| {
+            result
+                .overrides
+                .iter()
+                .any(|rule| rule.when.return_value.is_some())
+        });
+        self.owned_result_capacity = self
+            .contract
             .results
             .iter()
             .filter(|result| {
@@ -734,7 +917,23 @@ impl CallPlan {
                         .policies()
                         .any(|policy| result_cleanup(*policy).owns_resource())
             })
-            .count()
+            .count();
+        self.direct_plan = build_direct_win32_plan(
+            &self.parameters,
+            self.output_count,
+            self.return_type,
+            &self.contract,
+            &self.legacy_surface,
+            self.has_resources,
+            self.has_aggregates,
+            self.has_overrides,
+            self.owned_result_capacity,
+        );
+    }
+
+    #[cfg(all(test, target_pointer_width = "64"))]
+    pub(crate) fn uses_direct_fast_path(&self) -> bool {
+        self.direct_plan.is_some()
     }
 
     /// Invokes the native function, retaining failed result cleanups in the
@@ -745,11 +944,183 @@ impl CallPlan {
     /// Every pointer and aggregate argument must remain valid for the complete
     /// native call and satisfy the contract used to construct this plan.
     pub unsafe fn invoke(&self, args: &[Value]) -> std::result::Result<CallResult, CallError> {
+        #[cfg(not(all(windows, target_pointer_width = "32")))]
+        if let Some(direct) = self.direct_plan
+            && args.len() == self.input_count
+        {
+            if args.is_empty()
+                || !args
+                    .iter()
+                    .any(|value| matches!(value, Value::Resource(_) | Value::AggregatePointer(_)))
+            {
+                return unsafe { self.invoke_direct(direct, args) };
+            }
+        }
         let mut result_owners = ResultOwners::default();
         unsafe { self.invoke_inner(args, &mut result_owners) }
             .map_err(|error| result_owners.into_error(error))
     }
 
+    #[cfg(not(all(windows, target_pointer_width = "32")))]
+    #[inline]
+    unsafe fn invoke_direct(
+        &self,
+        direct: DirectWin32Plan,
+        args: &[Value],
+    ) -> std::result::Result<CallResult, CallError> {
+        #[cold]
+        #[inline(never)]
+        fn err(error: Error) -> CallError {
+            ResultOwners::default().into_error(error)
+        }
+
+        let mut out_abi = AbiValue::Pointer(std::ptr::null_mut());
+        let mut words = [std::ptr::null_mut::<c_void>(); 4];
+        let mut f32_arg = 0.0f32;
+        let mut f64_arg = 0.0f64;
+
+        if !self.parameters.is_empty() {
+            if let Some(output) = direct.output {
+                out_abi = output.typ.default_abi_value();
+            }
+            for (index, parameter) in self.parameters.iter().enumerate() {
+                if parameter.output_index.is_some() {
+                    if parameter.spec.direction == Direction::InOut {
+                        out_abi = value_to_abi(
+                            parameter.spec.typ,
+                            &args[parameter.input_index.expect("in/out input")],
+                            parameter.spec.nullable,
+                            Cleanup::None,
+                            None,
+                        )
+                        .map_err(err)?;
+                    }
+                    words[index] = out_abi.as_mut_out_ptr();
+                } else {
+                    let abi = value_to_abi(
+                        parameter.spec.typ,
+                        &args[parameter.input_index.expect("input parameter")],
+                        parameter.spec.nullable,
+                        Cleanup::None,
+                        None,
+                    )
+                    .map_err(err)?;
+                    match direct.arity {
+                        DirectWin32Arity::OneF32 => {
+                            let AbiValue::F32(v) = abi else {
+                                unreachable!("validated f32 direct Win32 input");
+                            };
+                            f32_arg = v;
+                        }
+                        DirectWin32Arity::OneF64 => {
+                            let AbiValue::F64(v) = abi else {
+                                unreachable!("validated f64 direct Win32 input");
+                            };
+                            f64_arg = v;
+                        }
+                        DirectWin32Arity::Words(_) => {
+                            words[index] = abi_value_to_word(&abi);
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw_return = unsafe {
+            call_direct_win32_function(
+                self.function,
+                direct.arity,
+                &words,
+                f32_arg,
+                f64_arg,
+                self.return_type.map(Type::abi_type),
+            )
+        };
+        let last_error = self.capture_last_error.then(|| unsafe { GetLastError().0 });
+        let succeeded = if self.success_rule == SuccessRule::Always {
+            true
+        } else {
+            success_matches(self.success_rule, raw_return.as_ref()).map_err(err)?
+        };
+
+        let mut return_value = match (self.return_type, direct.return_policies) {
+            (Some(typ), Some((on_success, on_failure))) => {
+                let policy = if succeeded { on_success } else { on_failure };
+                match policy {
+                    ResultPolicy::Undefined {} => Some(Value::Unavailable),
+                    ResultPolicy::Defined { delivery, .. } => {
+                        #[cfg(test)]
+                        outcome_tests::check_result_decode(ResultTarget::Return {}).map_err(err)?;
+                        let value = raw_return.ok_or_else(|| {
+                            err(invalid_argument("Missing native return storage"))
+                        })?;
+                        if delivery == Delivery::Discard {
+                            Some(Value::Discarded)
+                        } else {
+                            Some(decode_plain_value(typ, value).map_err(err)?)
+                        }
+                    }
+                }
+            }
+            (None, None) => None,
+            _ => {
+                return Err(err(invalid_argument(
+                    "flat Win32 call plan produced an inconsistent return value",
+                )));
+            }
+        };
+        if !succeeded && direct.legacy_null_return_on_failure {
+            return_value = Some(Value::Handle(0));
+        }
+
+        let outputs = if let Some(out) = direct.output {
+            let policy = if succeeded {
+                out.on_success
+            } else {
+                out.on_failure
+            };
+            let decoded = match policy {
+                ResultPolicy::Undefined {} => {
+                    if !succeeded && out.legacy_null_on_failure {
+                        Value::Handle(0)
+                    } else {
+                        Value::Unavailable
+                    }
+                }
+                ResultPolicy::Defined { delivery, .. } => {
+                    #[cfg(test)]
+                    outcome_tests::check_result_decode(ResultTarget::Parameter {
+                        index: out.parameter_index,
+                    })
+                    .map_err(err)?;
+                    #[cfg(test)]
+                    outcome_tests::record_output_decode(0);
+                    let value = if delivery == Delivery::Discard {
+                        Value::Discarded
+                    } else {
+                        decode_plain_value(out.typ, out_abi).map_err(err)?
+                    };
+                    if !succeeded && out.legacy_null_on_failure {
+                        Value::Handle(0)
+                    } else {
+                        value
+                    }
+                }
+            };
+            vec![decoded]
+        } else {
+            Vec::new()
+        };
+
+        Ok(CallResult {
+            return_value,
+            outputs,
+            last_error,
+            succeeded,
+        })
+    }
+
+    #[inline(never)]
     unsafe fn invoke_inner(
         &self,
         args: &[Value],
@@ -764,227 +1135,285 @@ impl CallPlan {
                 args.len()
             )));
         }
-        for parameter in &self.parameters {
-            if !parameter.spec.consumes_resource {
-                continue;
-            }
-            let input_index = parameter
-                .input_index
-                .expect("consuming parameter is an input");
-            let Value::Resource(resource) = &args[input_index] else {
-                return Err(invalid_argument(
-                    "consuming Win32 parameters require a managed resource object",
-                ));
-            };
-            if resource.cleanup() != parameter.spec.resource_cleanup {
-                return Err(invalid_argument(
-                    "managed Win32 resource cleanup kind does not match the consuming parameter",
-                ));
-            }
-        }
+        let any_arg_resource = args.iter().any(|value| matches!(value, Value::Resource(_)));
+        let any_arg_aggregate_ptr = args
+            .iter()
+            .any(|value| matches!(value, Value::AggregatePointer(_)));
 
-        let mut input_resources = args
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| match value {
-                Value::Resource(resource) => Some((index, resource)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        input_resources.sort_by_key(|(_, resource)| Arc::as_ptr(resource) as usize);
-        if input_resources
-            .windows(2)
-            .any(|pair| Arc::ptr_eq(pair[0].1, pair[1].1))
-        {
-            return Err(invalid_argument(
-                "the same managed Win32 resource cannot occupy multiple parameters in one call",
-            ));
-        }
-        let mut aggregate_inputs = args
-            .iter()
-            .enumerate()
-            .filter_map(|(index, value)| {
-                if let Value::AggregatePointer(buffer) = value {
-                    Some((index, buffer))
-                } else {
-                    None
+        if self.has_resources {
+            for parameter in &self.parameters {
+                if !parameter.spec.consumes_resource {
+                    continue;
                 }
-            })
-            .collect::<Vec<_>>();
-        aggregate_inputs.sort_by_key(|(_, buffer)| Arc::as_ptr(buffer) as usize);
-        if aggregate_inputs
-            .windows(2)
-            .any(|pair| Arc::ptr_eq(pair[0].1, pair[1].1))
-        {
-            return Err(invalid_argument(
-                "the same native aggregate cannot occupy multiple parameters in one call",
-            ));
-        }
-        let mut aggregate_by_arg = vec![None; args.len()];
-        let mut aggregate_guards = Vec::with_capacity(aggregate_inputs.len());
-        for (index, buffer) in aggregate_inputs {
-            aggregate_by_arg[index] = Some(aggregate_guards.len());
-            aggregate_guards.push(buffer.lock());
-        }
-        for (index, layout) in self.parameter_pointees.iter().enumerate() {
-            let Some(layout) = layout else {
-                continue;
-            };
-            let input = self.parameters[index]
-                .input_index
-                .expect("validated pointee input");
-            match &args[input] {
-                Value::AggregatePointer(buffer) if buffer.layout().as_ref() == layout.as_ref() => {}
-                Value::Null if self.parameters[index].spec.nullable => {}
-                _ => {
+                let input_index = parameter
+                    .input_index
+                    .expect("consuming parameter is an input");
+                let Value::Resource(resource) = &args[input_index] else {
                     return Err(invalid_argument(
-                        "Native aggregate output requires matching managed caller storage",
+                        "consuming Win32 parameters require a managed resource object",
+                    ));
+                };
+                if resource.cleanup() != parameter.spec.resource_cleanup {
+                    return Err(invalid_argument(
+                        "managed Win32 resource cleanup kind does not match the consuming parameter",
                     ));
                 }
             }
         }
 
-        // Lock aggregate storage first, then one ordered set of input and retiring owners.
-        let mut resources = input_resources
-            .iter()
-            .map(|(index, resource)| (Some(*index), Arc::clone(resource)))
-            .collect::<Vec<_>>();
-        for (index, layout) in self.parameter_pointees.iter().enumerate() {
-            if layout.is_none() {
-                continue;
+        let mut input_resources = Vec::new();
+        if any_arg_resource {
+            input_resources = args
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| match value {
+                    Value::Resource(resource) => Some((index, resource)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            input_resources.sort_by_key(|(_, resource)| Arc::as_ptr(resource) as usize);
+            if input_resources
+                .windows(2)
+                .any(|pair| Arc::ptr_eq(pair[0].1, pair[1].1))
+            {
+                return Err(invalid_argument(
+                    "the same managed Win32 resource cannot occupy multiple parameters in one call",
+                ));
             }
-            let input = self.parameters[index]
-                .input_index
-                .expect("validated aggregate input");
-            if let Some(guard) = aggregate_by_arg[input] {
-                for resource in aggregate_guards[guard].owned_resources() {
-                    let identity = Arc::as_ptr(resource) as usize;
-                    if input_resources
-                        .binary_search_by_key(&identity, |(_, owner)| Arc::as_ptr(owner) as usize)
-                        .is_ok()
-                    {
-                        return Err(invalid_argument(
-                            "Cannot retire an aggregate output owner used as an input in the same call; take the field before reusing the output buffer",
-                        ));
-                    }
-                    resources.push((None, Arc::clone(resource)));
-                }
-            }
-        }
-        resources.sort_by_key(|(_, resource)| Arc::as_ptr(resource) as usize);
-        resources.dedup_by(|first, second| Arc::ptr_eq(&first.1, &second.1));
-        let mut resource_guard_by_arg = vec![None; args.len()];
-        let mut resource_guards = Vec::with_capacity(resources.len());
-        for (arg_index, resource) in &resources {
-            let access = if let Some(arg_index) = *arg_index {
-                let consumes_resource = self.parameters.iter().any(|parameter| {
-                    parameter.input_index == Some(arg_index) && parameter.spec.consumes_resource
-                });
-                let changes_completion_modes =
-                    self.parameters
-                        .iter()
-                        .enumerate()
-                        .any(|(index, parameter)| {
-                            parameter.input_index == Some(arg_index)
-                                && self.contract.changes_resource(index)
-                        });
-                if consumes_resource {
-                    ResourceAccess::Consume
-                } else if changes_completion_modes {
-                    ResourceAccess::MutateState("file completion modes")
-                } else {
-                    ResourceAccess::Borrow
-                }
-            } else {
-                ResourceAccess::Consume
-            };
-            let guard = resource.lock_for_call(access)?;
-            #[cfg(test)]
-            outcome_tests::record_call_lock(Arc::as_ptr(resource) as usize);
-            if let Some(arg_index) = *arg_index {
-                resource_guard_by_arg[arg_index] = Some(resource_guards.len());
-            }
-            resource_guards.push(guard);
         }
 
-        let input_storage = self
-            .parameters
-            .iter()
-            .enumerate()
-            .map(|(parameter_index, parameter)| {
-                if self.parameter_aggregates[parameter_index].is_some() {
-                    return Ok(None);
-                }
-                parameter
+        let mut aggregate_by_arg = Vec::new();
+        let mut aggregate_guards = Vec::new();
+        if any_arg_aggregate_ptr || self.has_aggregates {
+            let mut aggregate_inputs = args
+                .iter()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    if let Value::AggregatePointer(buffer) = value {
+                        Some((index, buffer))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            aggregate_inputs.sort_by_key(|(_, buffer)| Arc::as_ptr(buffer) as usize);
+            if aggregate_inputs
+                .windows(2)
+                .any(|pair| Arc::ptr_eq(pair[0].1, pair[1].1))
+            {
+                return Err(invalid_argument(
+                    "the same native aggregate cannot occupy multiple parameters in one call",
+                ));
+            }
+            aggregate_by_arg = vec![None; args.len()];
+            aggregate_guards = Vec::with_capacity(aggregate_inputs.len());
+            for (index, buffer) in aggregate_inputs {
+                aggregate_by_arg[index] = Some(aggregate_guards.len());
+                aggregate_guards.push(buffer.lock());
+            }
+            for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                let Some(layout) = layout else {
+                    continue;
+                };
+                let input = self.parameters[index]
                     .input_index
-                    .map(|index| {
-                        value_to_abi(
-                            parameter.spec.typ,
-                            &args[index],
-                            parameter.spec.nullable,
-                            parameter.spec.resource_cleanup,
-                            resource_guard_by_arg[index]
-                                .map(|guard_index| *resource_guards[guard_index]),
-                        )
-                    })
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let conditions = self
-            .contract
-            .results
-            .iter()
-            .map(|result| {
-                result
-                    .overrides
-                    .iter()
-                    .map(|rule| unsafe { contract::matches_inputs(&rule.when, &input_storage) })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut output_policies = vec![ResultPolicy::Undefined {}; self.output_count];
-        let mut legacy_null_outputs = vec![false; self.output_count];
-        let mut legacy_null_return = false;
-        let mut return_policy = None;
-        let output_values = self
-            .parameters
-            .iter()
-            .filter(|parameter| parameter.spec.direction.is_output())
-            .map(|parameter| {
-                if parameter.spec.direction == Direction::InOut {
-                    value_to_abi(
+                    .expect("validated pointee input");
+                match &args[input] {
+                    Value::AggregatePointer(buffer)
+                        if buffer.layout().as_ref() == layout.as_ref() => {}
+                    Value::Null if self.parameters[index].spec.nullable => {}
+                    _ => {
+                        return Err(invalid_argument(
+                            "Native aggregate output requires matching managed caller storage",
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Lock aggregate storage first, then one ordered set of input and retiring owners.
+        let mut resources = Vec::new();
+        let mut resource_guard_by_arg = Vec::new();
+        let mut resource_guards = Vec::new();
+        if !input_resources.is_empty() || !aggregate_guards.is_empty() {
+            resources = input_resources
+                .iter()
+                .map(|(index, resource)| (Some(*index), Arc::clone(resource)))
+                .collect::<Vec<_>>();
+            if self.has_aggregates {
+                for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                    if layout.is_none() {
+                        continue;
+                    }
+                    let input = self.parameters[index]
+                        .input_index
+                        .expect("validated aggregate input");
+                    if let Some(guard) = aggregate_by_arg[input] {
+                        for resource in aggregate_guards[guard].owned_resources() {
+                            let identity = Arc::as_ptr(resource) as usize;
+                            if input_resources
+                                .binary_search_by_key(&identity, |(_, owner)| {
+                                    Arc::as_ptr(owner) as usize
+                                })
+                                .is_ok()
+                            {
+                                return Err(invalid_argument(
+                                    "Cannot retire an aggregate output owner used as an input in the same call; take the field before reusing the output buffer",
+                                ));
+                            }
+                            resources.push((None, Arc::clone(resource)));
+                        }
+                    }
+                }
+            }
+            if !resources.is_empty() {
+                resources.sort_by_key(|(_, resource)| Arc::as_ptr(resource) as usize);
+                resources.dedup_by(|first, second| Arc::ptr_eq(&first.1, &second.1));
+                resource_guard_by_arg = vec![None; args.len()];
+                resource_guards = Vec::with_capacity(resources.len());
+                for (arg_index, resource) in &resources {
+                    let access = if let Some(arg_index) = *arg_index {
+                        let consumes_resource = self.parameters.iter().any(|parameter| {
+                            parameter.input_index == Some(arg_index)
+                                && parameter.spec.consumes_resource
+                        });
+                        let changes_completion_modes =
+                            self.parameters
+                                .iter()
+                                .enumerate()
+                                .any(|(index, parameter)| {
+                                    parameter.input_index == Some(arg_index)
+                                        && self.contract.changes_resource(index)
+                                });
+                        if consumes_resource {
+                            ResourceAccess::Consume
+                        } else if changes_completion_modes {
+                            ResourceAccess::MutateState("file completion modes")
+                        } else {
+                            ResourceAccess::Borrow
+                        }
+                    } else {
+                        ResourceAccess::Consume
+                    };
+                    let guard = resource.lock_for_call(access)?;
+                    #[cfg(test)]
+                    outcome_tests::record_call_lock(Arc::as_ptr(resource) as usize);
+                    if let Some(arg_index) = *arg_index {
+                        resource_guard_by_arg[arg_index] = Some(resource_guards.len());
+                    }
+                    resource_guards.push(guard);
+                }
+            }
+        }
+
+        let mut input_storage = InlineSlice::<Option<AbiValue>, INLINE_WIN32_PARAMS>::filled_with(
+            self.parameters.len(),
+            || None,
+        );
+        {
+            let slots = input_storage.as_mut_slice();
+            for (parameter_index, parameter) in self.parameters.iter().enumerate() {
+                if self.has_aggregates && self.parameter_aggregates[parameter_index].is_some() {
+                    continue;
+                }
+                if let Some(index) = parameter.input_index {
+                    let resource_bits = resource_guard_by_arg
+                        .get(index)
+                        .and_then(|slot| *slot)
+                        .map(|guard_index| *resource_guards[guard_index]);
+                    slots[parameter_index] = Some(value_to_abi(
                         parameter.spec.typ,
-                        &args[parameter.input_index.expect("in/out input")],
+                        &args[index],
                         parameter.spec.nullable,
                         parameter.spec.resource_cleanup,
-                        parameter
-                            .input_index
-                            .and_then(|index| resource_guard_by_arg[index])
-                            .map(|guard_index| *resource_guards[guard_index]),
-                    )
-                } else {
-                    Ok(parameter.spec.typ.default_abi_value())
+                        resource_bits,
+                    )?);
                 }
-            })
-            .collect::<Result<Vec<_>>>()?;
+            }
+        }
+        let input_storage_slice = input_storage.as_slice();
+        let conditions = if self.has_overrides {
+            self.contract
+                .results
+                .iter()
+                .map(|result| {
+                    result
+                        .overrides
+                        .iter()
+                        .map(|rule| unsafe {
+                            contract::matches_inputs(&rule.when, input_storage_slice)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let mut output_policies = InlineSlice::<ResultPolicy, INLINE_WIN32_OUTPUTS>::filled_with(
+            self.output_count,
+            || ResultPolicy::Undefined {},
+        );
+        let mut legacy_null_outputs =
+            InlineSlice::<bool, INLINE_WIN32_OUTPUTS>::filled_with(self.output_count, || false);
+        let mut legacy_null_return = false;
+        let mut return_policy = None;
+        let mut output_values =
+            InlineSlice::<AbiValue, INLINE_WIN32_OUTPUTS>::filled_with(self.output_count, || {
+                AbiValue::Pointer(std::ptr::null_mut())
+            });
+        {
+            let out_slots = output_values.as_mut_slice();
+            for parameter in self
+                .parameters
+                .iter()
+                .filter(|parameter| parameter.spec.direction.is_output())
+            {
+                let output_index = parameter.output_index.expect("output parameter index");
+                out_slots[output_index] = if parameter.spec.direction == Direction::InOut {
+                    let input_index = parameter.input_index.expect("in/out input");
+                    let resource_bits = resource_guard_by_arg
+                        .get(input_index)
+                        .and_then(|slot| *slot)
+                        .map(|guard_index| *resource_guards[guard_index]);
+                    value_to_abi(
+                        parameter.spec.typ,
+                        &args[input_index],
+                        parameter.spec.nullable,
+                        parameter.spec.resource_cleanup,
+                        resource_bits,
+                    )?
+                } else {
+                    parameter.spec.typ.default_abi_value()
+                };
+            }
+        }
         let mut output_storage = NativeOutputs {
             values: output_values,
             parameters: &self.parameters,
             initialized: false,
-            cleanup: vec![Cleanup::None; self.output_count],
+            cleanup: InlineSlice::filled_with(self.output_count, || Cleanup::None),
         };
-        debug_assert_eq!(output_storage.values.len(), self.output_count);
-        let output_pointers = output_storage
-            .values
-            .iter()
-            .map(|value| value.as_out_ptr() as *mut c_void)
-            .collect::<Vec<_>>();
+        debug_assert_eq!(output_storage.values.as_slice().len(), self.output_count);
+        let mut output_pointers = InlineSlice::<*mut c_void, INLINE_WIN32_OUTPUTS>::filled_with(
+            self.output_count,
+            std::ptr::null_mut,
+        );
+        for (dst, value) in output_pointers
+            .as_mut_slice()
+            .iter_mut()
+            .zip(output_storage.values.as_mut_slice().iter_mut())
+        {
+            *dst = value.as_mut_out_ptr();
+        }
+        let output_pointers_slice = output_pointers.as_slice();
 
-        let mut ffi_args = Vec::<Arg<'_>>::with_capacity(self.parameters.len());
+        let mut ffi_args = InlineWin32FfiArgs::with_capacity(self.parameters.len());
         for (index, parameter) in self.parameters.iter().enumerate() {
             if let Some(output_index) = parameter.output_index {
-                ffi_args.push(arg(&output_pointers[output_index]));
-            } else if let Some(expected) = &self.parameter_aggregates[index] {
+                ffi_args.push(arg(&output_pointers_slice[output_index]));
+            } else if self.has_aggregates
+                && let Some(expected) = &self.parameter_aggregates[index]
+            {
                 let input_index = parameter.input_index.expect("aggregate input index");
                 let Value::Aggregate { layout, pointer } = &args[input_index] else {
                     return Err(invalid_argument(
@@ -999,36 +1428,46 @@ impl CallPlan {
                 ffi_args.push(Arg::new(unsafe { &*pointer.cast::<u8>() }));
             } else {
                 ffi_args.push(abi_arg(
-                    input_storage[index]
+                    input_storage_slice[index]
                         .as_ref()
                         .expect("input parameter has ABI storage"),
                 ));
             }
         }
 
-        let mut aggregate_return_words = self
-            .return_aggregate
-            .as_ref()
-            .map(|layout| try_zeroed_words(layout.size()))
-            .transpose()?;
-        result_owners.reserve(self.owned_result_capacity())?;
-        for (index, layout) in self.parameter_pointees.iter().enumerate() {
-            let Some(layout) = layout else {
-                continue;
-            };
-            let input = self.parameters[index]
-                .input_index
-                .expect("validated aggregate input");
-            if let Some(guard) = aggregate_by_arg[input] {
-                aggregate_guards[guard].prepare_with_owned_cleanup(layout, |resource| {
-                    let identity = Arc::as_ptr(resource) as usize;
-                    let index = resources
-                        .binary_search_by_key(&identity, |(_, owner)| Arc::as_ptr(owner) as usize)
-                        .expect("registered aggregate result owner");
-                    resource_guards[index].close()
-                })?;
+        let mut aggregate_return_words = if self.has_aggregates {
+            self.return_aggregate
+                .as_ref()
+                .map(|layout| try_zeroed_words(layout.size()))
+                .transpose()?
+        } else {
+            None
+        };
+        if self.owned_result_capacity != 0 {
+            result_owners.reserve(self.owned_result_capacity)?;
+        }
+        if self.has_aggregates {
+            for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                let Some(layout) = layout else {
+                    continue;
+                };
+                let input = self.parameters[index]
+                    .input_index
+                    .expect("validated aggregate input");
+                if let Some(guard) = aggregate_by_arg[input] {
+                    aggregate_guards[guard].prepare_with_owned_cleanup(layout, |resource| {
+                        let identity = Arc::as_ptr(resource) as usize;
+                        let index = resources
+                            .binary_search_by_key(&identity, |(_, owner)| {
+                                Arc::as_ptr(owner) as usize
+                            })
+                            .expect("registered aggregate result owner");
+                        resource_guards[index].close()
+                    })?;
+                }
             }
         }
+        let ffi_args_slice = ffi_args.as_slice();
         let raw_return = if let (Some(layout), Some(words)) =
             (&self.return_aggregate, aggregate_return_words.as_mut())
         {
@@ -1038,7 +1477,7 @@ impl CallPlan {
             unsafe {
                 self.cif.call_return_into(
                     libffi::middle::CodePtr(self.function as *mut c_void),
-                    &ffi_args,
+                    ffi_args_slice,
                     Ret::new(bytes),
                 )
             };
@@ -1048,19 +1487,14 @@ impl CallPlan {
                 crate::call::call_native_function(
                     &self.cif,
                     self.function as *mut c_void,
-                    &ffi_args,
+                    ffi_args_slice,
                     self.return_type.map(Type::abi_type),
                 )
             }
         };
         let last_error = self.capture_last_error.then(|| unsafe { GetLastError().0 });
         let succeeded = success_matches(self.success_rule, raw_return.as_ref())?;
-        let return_bits = if self.contract.results.iter().any(|result| {
-            result
-                .overrides
-                .iter()
-                .any(|rule| rule.when.return_value.is_some())
-        }) {
+        let return_bits = if self.has_return_value_override {
             raw_return.as_ref().and_then(contract::abi_bits)
         } else {
             None
@@ -1069,27 +1503,34 @@ impl CallPlan {
             value: raw_return,
             cleanup: Cleanup::None,
         };
-        for (result, inputs_match) in self.contract.results.iter().zip(conditions) {
+        let output_policies_mut = output_policies.as_mut_slice();
+        let legacy_null_outputs_mut = legacy_null_outputs.as_mut_slice();
+        let output_cleanup_mut = output_storage.cleanup.as_mut_slice();
+        for (result_index, result) in self.contract.results.iter().enumerate() {
             let mut policy = if succeeded {
                 result.on_success
             } else {
                 result.on_failure
             };
             let mut overridden = false;
-            for (rule, inputs_match) in result.overrides.iter().zip(inputs_match) {
-                if inputs_match
-                    && rule
-                        .when
-                        .succeeded
-                        .is_none_or(|expected| expected == succeeded)
-                    && rule
-                        .when
-                        .return_value
-                        .is_none_or(|expected| return_bits == Some(expected))
+            if self.has_overrides {
+                for (rule, &inputs_match) in
+                    result.overrides.iter().zip(conditions[result_index].iter())
                 {
-                    policy = rule.policy;
-                    overridden = true;
-                    break;
+                    if inputs_match
+                        && rule
+                            .when
+                            .succeeded
+                            .is_none_or(|expected| expected == succeeded)
+                        && rule
+                            .when
+                            .return_value
+                            .is_none_or(|expected| return_bits == Some(expected))
+                    {
+                        policy = rule.policy;
+                        overridden = true;
+                        break;
+                    }
                 }
             }
             match result.target {
@@ -1104,11 +1545,11 @@ impl CallPlan {
                     let output = self.parameters[index]
                         .output_index
                         .expect("validated result target");
-                    output_policies[output] = policy;
-                    legacy_null_outputs[output] =
+                    output_policies_mut[output] = policy;
+                    legacy_null_outputs_mut[output] =
                         self.legacy_surface
                             .null_on_failure(result.target, succeeded, overridden);
-                    output_storage.cleanup[output] = result_cleanup(policy);
+                    output_cleanup_mut[output] = result_cleanup(policy);
                 }
                 ResultTarget::AggregateField { parameter, field } => {
                     let input = self.parameters[parameter]
@@ -1123,21 +1564,23 @@ impl CallPlan {
         }
         output_storage.initialized = true;
         // Publish every described aggregate's state before any field conversion or cleanup.
-        for (index, layout) in self.parameter_pointees.iter().enumerate() {
-            if layout.is_none() {
-                continue;
-            }
-            let input = self.parameters[index]
-                .input_index
-                .expect("validated aggregate input");
-            if let Some(guard_index) = aggregate_by_arg[input] {
-                let state = &mut aggregate_guards[guard_index];
-                state.succeeded = Some(succeeded);
-                state.native_recorded = true;
+        if self.has_aggregates {
+            for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                if layout.is_none() {
+                    continue;
+                }
+                let input = self.parameters[index]
+                    .input_index
+                    .expect("validated aggregate input");
+                if let Some(guard_index) = aggregate_by_arg[input] {
+                    let state = &mut aggregate_guards[guard_index];
+                    state.succeeded = Some(succeeded);
+                    state.native_recorded = true;
+                }
             }
         }
         // Commit native side effects before any fallible result processing.
-        if succeeded {
+        if succeeded && self.has_resources {
             for effect in &self.contract.resource_effects {
                 let ResourceEffect::AddFileCompletionModes {
                     handle_parameter,
@@ -1147,7 +1590,7 @@ impl CallPlan {
                     .input_index
                     .expect("validated resource state input");
                 if let Value::Resource(resource) = &args[input] {
-                    let Some(AbiValue::U8(flags)) = &input_storage[flags_parameter] else {
+                    let Some(AbiValue::U8(flags)) = &input_storage_slice[flags_parameter] else {
                         unreachable!("validated file completion mode flags");
                     };
                     resource
@@ -1172,43 +1615,50 @@ impl CallPlan {
                 result_owners.capture(ResultTarget::Return {}, value, &mut return_storage.cleanup)
             };
         }
-        for (index, parameter) in self.parameters.iter().enumerate() {
-            if let Some(output) = parameter.output_index {
-                unsafe {
-                    result_owners.capture(
-                        ResultTarget::Parameter { index },
-                        &output_storage.values[output],
-                        &mut output_storage.cleanup[output],
-                    )
-                };
+        if self.output_count != 0 {
+            let values = output_storage.values.as_slice();
+            let cleanup = output_storage.cleanup.as_mut_slice();
+            for (index, parameter) in self.parameters.iter().enumerate() {
+                if let Some(output) = parameter.output_index {
+                    unsafe {
+                        result_owners.capture(
+                            ResultTarget::Parameter { index },
+                            &values[output],
+                            &mut cleanup[output],
+                        )
+                    };
+                }
             }
         }
-        for (index, layout) in self.parameter_pointees.iter().enumerate() {
-            let Some(layout) = layout else {
-                continue;
-            };
-            let input = self.parameters[index]
-                .input_index
-                .expect("validated aggregate input");
-            let Some(guard_index) = aggregate_by_arg[input] else {
-                continue;
-            };
-            let state = &mut aggregate_guards[guard_index];
-            for (field_index, field) in layout.fields().iter().enumerate() {
-                let policy = state.policies[field_index];
-                if matches!(policy, ResultPolicy::Undefined {}) {
-                    state.results[field_index] = Some(Value::Unavailable);
+        if self.has_aggregates {
+            for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                let Some(layout) = layout else {
                     continue;
+                };
+                let input = self.parameters[index]
+                    .input_index
+                    .expect("validated aggregate input");
+                let Some(guard_index) = aggregate_by_arg[input] else {
+                    continue;
+                };
+                let state = &mut aggregate_guards[guard_index];
+                for (field_index, field) in layout.fields().iter().enumerate() {
+                    let policy = state.policies[field_index];
+                    if matches!(policy, ResultPolicy::Undefined {}) {
+                        state.results[field_index] = Some(Value::Unavailable);
+                        continue;
+                    }
+                    #[cfg(test)]
+                    outcome_tests::check_result_decode(ResultTarget::AggregateField {
+                        parameter: index,
+                        field: field_index,
+                    })?;
+                    let raw = state.read_abi(field);
+                    let value =
+                        self.decode_result(field.typ, raw, policy, args, input_storage_slice)?;
+                    state.raw_cleanup[field_index] = Cleanup::None;
+                    state.results[field_index] = Some(value);
                 }
-                #[cfg(test)]
-                outcome_tests::check_result_decode(ResultTarget::AggregateField {
-                    parameter: index,
-                    field: field_index,
-                })?;
-                let raw = state.read_abi(field);
-                let value = self.decode_result(field.typ, raw, policy, args, &input_storage)?;
-                state.raw_cleanup[field_index] = Cleanup::None;
-                state.results[field_index] = Some(value);
             }
         }
 
@@ -1259,7 +1709,9 @@ impl CallPlan {
                     Some(
                         match result_owners.decode(ResultTarget::Return {}, policy) {
                             Some(result) => result?,
-                            None => self.decode_result(typ, value, policy, args, &input_storage)?,
+                            None => {
+                                self.decode_result(typ, value, policy, args, input_storage_slice)?
+                            }
                         },
                     )
                 }
@@ -1276,12 +1728,18 @@ impl CallPlan {
         }
 
         let mut outputs = Vec::with_capacity(self.output_count);
+        let output_policies_slice = output_policies.as_slice();
+        let legacy_null_outputs_slice = legacy_null_outputs.as_slice();
+        let output_values_mut = output_storage.values.as_mut_slice();
         for (_parameter_index, parameter) in self.parameters.iter().enumerate() {
             let Some(output_index) = parameter.output_index else {
                 continue;
             };
-            if matches!(output_policies[output_index], ResultPolicy::Undefined {}) {
-                outputs.push(if legacy_null_outputs[output_index] {
+            if matches!(
+                output_policies_slice[output_index],
+                ResultPolicy::Undefined {}
+            ) {
+                outputs.push(if legacy_null_outputs_slice[output_index] {
                     Value::Handle(0)
                 } else {
                     Value::Unavailable
@@ -1295,25 +1753,25 @@ impl CallPlan {
             #[cfg(test)]
             outcome_tests::record_output_decode(output_index);
             let raw = std::mem::replace(
-                &mut output_storage.values[output_index],
+                &mut output_values_mut[output_index],
                 parameter.spec.typ.default_abi_value(),
             );
             let decoded = match result_owners.decode(
                 ResultTarget::Parameter {
                     index: _parameter_index,
                 },
-                output_policies[output_index],
+                output_policies_slice[output_index],
             ) {
                 Some(result) => result?,
                 None => self.decode_result(
                     parameter.spec.typ,
                     raw,
-                    output_policies[output_index],
+                    output_policies_slice[output_index],
                     args,
-                    &input_storage,
+                    input_storage_slice,
                 )?,
             };
-            outputs.push(if legacy_null_outputs[output_index] {
+            outputs.push(if legacy_null_outputs_slice[output_index] {
                 Value::Handle(0)
             } else {
                 decoded
@@ -1393,6 +1851,216 @@ impl CallPlan {
             }
         };
         Ok(result)
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[allow(clippy::too_many_arguments)]
+fn build_direct_win32_plan(
+    parameters: &[PlannedParameter],
+    output_count: usize,
+    return_type: Option<Type>,
+    contract: &CallContract,
+    legacy_surface: &contract::LegacySurface,
+    has_resources: bool,
+    has_aggregates: bool,
+    has_overrides: bool,
+    owned_result_capacity: usize,
+) -> Option<DirectWin32Plan> {
+    if cfg!(target_pointer_width = "32")
+        || has_resources
+        || has_aggregates
+        || has_overrides
+        || owned_result_capacity != 0
+        || parameters.len() > 4
+        || output_count > 1
+    {
+        return None;
+    }
+    let policy_is_plain = |policy: ResultPolicy| match policy {
+        ResultPolicy::Undefined {} => true,
+        ResultPolicy::Defined {
+            ownership: ResultOwnership::Value {} | ResultOwnership::Borrowed {},
+            ..
+        } => true,
+        ResultPolicy::Defined {
+            ownership: ResultOwnership::Owned { .. } | ResultOwnership::AliasInput { .. },
+            ..
+        } => false,
+    };
+
+    let arity = if parameters.len() == 1
+        && output_count == 0
+        && matches!(parameters[0].spec.typ, Type::F32 | Type::F64)
+    {
+        match parameters[0].spec.typ {
+            Type::F32 => DirectWin32Arity::OneF32,
+            Type::F64 => DirectWin32Arity::OneF64,
+            _ => unreachable!(),
+        }
+    } else if parameters
+        .iter()
+        .all(|p| p.output_index.is_some() || !matches!(p.spec.typ, Type::F32 | Type::F64))
+    {
+        DirectWin32Arity::Words(parameters.len() as u8)
+    } else {
+        return None;
+    };
+
+    let mut return_policies = None;
+    let mut legacy_null_return_on_failure = false;
+    let mut output = None;
+
+    for result in &contract.results {
+        if !policy_is_plain(result.on_success) || !policy_is_plain(result.on_failure) {
+            return None;
+        }
+        match result.target {
+            ResultTarget::Return {} => {
+                return_policies = Some((result.on_success, result.on_failure));
+                legacy_null_return_on_failure =
+                    legacy_surface.null_on_failure(result.target, false, false);
+            }
+            ResultTarget::Parameter { index } => {
+                let param = &parameters[index];
+                output = Some(DirectWin32Output {
+                    #[cfg(test)]
+                    parameter_index: index,
+                    typ: param.spec.typ,
+                    on_success: result.on_success,
+                    on_failure: result.on_failure,
+                    legacy_null_on_failure: legacy_surface.null_on_failure(
+                        result.target,
+                        false,
+                        false,
+                    ),
+                });
+            }
+            ResultTarget::AggregateField { .. } => return None,
+        }
+    }
+
+    if return_type.is_some() != return_policies.is_some() {
+        return None;
+    }
+    if output_count != usize::from(output.is_some()) {
+        return None;
+    }
+
+    Some(DirectWin32Plan {
+        arity,
+        return_policies,
+        legacy_null_return_on_failure,
+        output,
+    })
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[inline]
+fn abi_value_to_word(value: &AbiValue) -> *mut c_void {
+    match value {
+        AbiValue::Bool(v) => std::ptr::without_provenance_mut(usize::from(*v)),
+        AbiValue::I8(v) => std::ptr::without_provenance_mut(*v as isize as usize),
+        AbiValue::U8(v) => std::ptr::without_provenance_mut(usize::from(*v)),
+        AbiValue::I16(v) => std::ptr::without_provenance_mut(*v as isize as usize),
+        AbiValue::U16(v) => std::ptr::without_provenance_mut(usize::from(*v)),
+        AbiValue::I32(v) => std::ptr::without_provenance_mut(*v as isize as usize),
+        AbiValue::U32(v) => std::ptr::without_provenance_mut(*v as usize),
+        #[cfg(target_pointer_width = "64")]
+        AbiValue::I64(v) => std::ptr::without_provenance_mut(*v as usize),
+        #[cfg(target_pointer_width = "64")]
+        AbiValue::U64(v) => std::ptr::without_provenance_mut(*v as usize),
+        AbiValue::Pointer(p) => *p,
+        _ => unreachable!("non-word AbiValue reached direct Win32 word path"),
+    }
+}
+
+// On 64-bit Windows (`x86_64` and `aarch64`), `extern "system"` and `extern "C"` share
+// the exact same ABI; 32-bit targets reject `CallPlan::new` and never build `DirectWin32Plan`.
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[inline(always)]
+unsafe fn invoke_direct_win32_typed<R>(
+    function: usize,
+    arity: DirectWin32Arity,
+    words: &[*mut c_void; 4],
+    f32_arg: f32,
+    f64_arg: f64,
+) -> R {
+    let fptr = std::ptr::with_exposed_provenance::<c_void>(function);
+    match arity {
+        DirectWin32Arity::Words(0) => {
+            let f: unsafe extern "system" fn() -> R = unsafe { std::mem::transmute(fptr) };
+            unsafe { f() }
+        }
+        DirectWin32Arity::Words(1) => {
+            let f: unsafe extern "system" fn(*mut c_void) -> R =
+                unsafe { std::mem::transmute(fptr) };
+            unsafe { f(words[0]) }
+        }
+        DirectWin32Arity::Words(2) => {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> R =
+                unsafe { std::mem::transmute(fptr) };
+            unsafe { f(words[0], words[1]) }
+        }
+        DirectWin32Arity::Words(3) => {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> R =
+                unsafe { std::mem::transmute(fptr) };
+            unsafe { f(words[0], words[1], words[2]) }
+        }
+        DirectWin32Arity::Words(4) => {
+            let f: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+            ) -> R = unsafe { std::mem::transmute(fptr) };
+            unsafe { f(words[0], words[1], words[2], words[3]) }
+        }
+        DirectWin32Arity::OneF32 => {
+            let f: unsafe extern "system" fn(f32) -> R = unsafe { std::mem::transmute(fptr) };
+            unsafe { f(f32_arg) }
+        }
+        DirectWin32Arity::OneF64 => {
+            let f: unsafe extern "system" fn(f64) -> R = unsafe { std::mem::transmute(fptr) };
+            unsafe { f(f64_arg) }
+        }
+        DirectWin32Arity::Words(_) => unreachable!("direct Win32 supports 0..=4 args"),
+    }
+}
+
+#[cfg(not(all(windows, target_pointer_width = "32")))]
+#[inline]
+unsafe fn call_direct_win32_function(
+    function: usize,
+    arity: DirectWin32Arity,
+    words: &[*mut c_void; 4],
+    f32_arg: f32,
+    f64_arg: f64,
+    return_type: Option<AbiType>,
+) -> Option<AbiValue> {
+    macro_rules! go {
+        ($r:ty) => {
+            unsafe { invoke_direct_win32_typed::<$r>(function, arity, words, f32_arg, f64_arg) }
+        };
+    }
+    match return_type {
+        None => {
+            go!(());
+            None
+        }
+        Some(AbiType::Bool) => Some(AbiValue::Bool(go!(u8))),
+        Some(AbiType::I8) => Some(AbiValue::I8(go!(i8))),
+        Some(AbiType::U8) => Some(AbiValue::U8(go!(u8))),
+        Some(AbiType::I16) => Some(AbiValue::I16(go!(i16))),
+        Some(AbiType::U16) => Some(AbiValue::U16(go!(u16))),
+        Some(AbiType::I32) => Some(AbiValue::I32(go!(i32))),
+        Some(AbiType::U32) => Some(AbiValue::U32(go!(u32))),
+        Some(AbiType::I64) => Some(AbiValue::I64(go!(i64))),
+        Some(AbiType::U64) => Some(AbiValue::U64(go!(u64))),
+        Some(AbiType::F32) => Some(AbiValue::F32(go!(f32))),
+        Some(AbiType::F64) => Some(AbiValue::F64(go!(f64))),
+        Some(AbiType::Ptr) => Some(AbiValue::Pointer(go!(*mut c_void))),
+        Some(AbiType::Guid) => unreachable!("flat Win32 scalar Type has no Guid variant"),
     }
 }
 
@@ -2281,5 +2949,107 @@ mod tests {
             assert!(matches!(result.return_value, Some(Value::Handle(0))));
             assert_eq!(result.last_error, Some(126));
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn direct_fast_path_classification_and_execution_cover_0_to_4_args_and_fallback() {
+        // 0-arg GetCurrentProcessId uses direct fast path and matches real PID.
+        let pid_plan = unsafe {
+            CallPlan::new(CallPlanSpec {
+                dll: "kernel32.dll".into(),
+                entry_point: "GetCurrentProcessId".into(),
+                parameters: vec![],
+                return_type: Some(Type::U32),
+                return_cleanup: Cleanup::None,
+                success_rule: SuccessRule::Always,
+                capture_last_error: false,
+                calling_convention: CallingConvention::System,
+                parameter_aggregates: vec![],
+                return_aggregate: None,
+            })
+        }
+        .unwrap();
+        assert!(pid_plan.uses_direct_fast_path());
+        let expected_pid = unsafe { windows::Win32::System::Threading::GetCurrentProcessId() };
+        let pid_res = unsafe { pid_plan.invoke(&[]) }.unwrap();
+        assert!(pid_res.succeeded);
+        assert!(matches!(pid_res.return_value, Some(Value::U32(v)) if v == expected_pid));
+        assert!(pid_res.outputs.is_empty());
+
+        // 4-arg direct plan with In, In, InOut, In -> return + 1 output.
+        extern "system" fn combine4(a: i32, b: u32, inout_c: *mut i64, d: i8) -> i64 {
+            let prev = unsafe { *inout_c };
+            let updated = prev + i64::from(a) + i64::from(b);
+            unsafe { *inout_c = updated };
+            updated + i64::from(d)
+        }
+        let plan4 = fake_plan(
+            combine4 as *const () as usize,
+            vec![
+                Parameter::input(Type::I32, false),
+                Parameter::input(Type::U32, false),
+                Parameter::input_output(Type::I64, false, Cleanup::None),
+                Parameter::input(Type::I8, false),
+            ],
+            Some(Type::I64),
+            vec![None; 4],
+            None,
+        );
+        assert!(plan4.uses_direct_fast_path());
+        let res4 = unsafe {
+            plan4.invoke(&[
+                Value::I32(-10),
+                Value::U32(25),
+                Value::I64(100),
+                Value::I8(-5),
+            ])
+        }
+        .unwrap();
+        assert!(matches!(res4.return_value, Some(Value::I64(110))));
+        assert_eq!(res4.outputs.len(), 1);
+        assert!(matches!(res4.outputs[0], Value::I64(115)));
+
+        // > 4 args falls back to general inline-buffer libffi path and executes accurately.
+        extern "system" fn sum5(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 {
+            a + b + c + d + e
+        }
+        let plan5 = fake_plan(
+            sum5 as *const () as usize,
+            vec![Parameter::input(Type::I32, false); 5],
+            Some(Type::I32),
+            vec![None; 5],
+            None,
+        );
+        assert!(!plan5.uses_direct_fast_path());
+        let res5 = unsafe {
+            plan5.invoke(&[
+                Value::I32(1),
+                Value::I32(2),
+                Value::I32(3),
+                Value::I32(4),
+                Value::I32(5),
+            ])
+        }
+        .unwrap();
+        assert!(matches!(res5.return_value, Some(Value::I32(15))));
+
+        // Owned return cleanup must bypass direct fast path.
+        let owned_plan = unsafe {
+            CallPlan::new(CallPlanSpec {
+                dll: "kernel32.dll".into(),
+                entry_point: "GetCurrentProcessId".into(),
+                parameters: vec![],
+                return_type: Some(Type::Handle),
+                return_cleanup: Cleanup::CloseHandle,
+                success_rule: SuccessRule::ReturnValidHandle,
+                capture_last_error: true,
+                calling_convention: CallingConvention::System,
+                parameter_aggregates: vec![],
+                return_aggregate: None,
+            })
+        }
+        .unwrap();
+        assert!(!owned_plan.uses_direct_fast_path());
     }
 }
