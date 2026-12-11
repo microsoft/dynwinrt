@@ -9,11 +9,11 @@
 //! managed `IUnknown` COM interface pointers with full apartment/thread checks.
 
 use std::cell::RefCell;
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::mem::size_of;
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, Weak,
-    atomic::{AtomicIsize, Ordering},
+    atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
@@ -536,6 +536,49 @@ impl AlignedBlock {
     }
 }
 
+/// Lifetime token gating borrowed native pointers (`PCWSTR`, `PCSTR`,
+/// `REFGUID`, raw data pointers) passed into a synchronous COM sink callback.
+///
+/// The pointer is valid ONLY on `owner_thread` while `active` is true; an RAII
+/// guard in `invoke_sink_callback` clears `active` before returning to the
+/// native caller, preventing post-callback UAF and cross-thread races even
+/// under free-threaded Python.
+pub(crate) struct CallbackPointerScope {
+    active: AtomicBool,
+    owner_thread: ThreadId,
+}
+
+impl CallbackPointerScope {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: AtomicBool::new(true),
+            owner_thread: thread::current().id(),
+        })
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn verify_active(&self, operation: &str) -> PyResult<()> {
+        if thread::current().id() != self.owner_thread {
+            return Err(PyRuntimeError::new_err(format!(
+                "{operation} cannot access a COM callback borrowed pointer from another thread"
+            )));
+        }
+        if !self.is_active() {
+            return Err(PyRuntimeError::new_err(format!(
+                "{operation}: COM callback borrowed pointer is no longer valid after the callback has returned"
+            )));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) enum OwnedComStorage {
     WideString {
         ptr: *mut u16,
@@ -577,6 +620,7 @@ pub(crate) enum OwnedComStorage {
     FormatEtcRef(Arc<FormatEtcHolderInner>),
     StgMediumRef(Arc<StgMediumHolderInner>),
     AudioFormatRef(Arc<AudioFormatHolderInner>),
+    CallbackBorrowedPointer(Arc<CallbackPointerScope>),
 }
 
 impl Drop for OwnedComStorage {
@@ -647,7 +691,8 @@ impl Drop for OwnedComStorage {
             | Self::DispatchParamsRef(_)
             | Self::FormatEtcRef(_)
             | Self::StgMediumRef(_)
-            | Self::AudioFormatRef(_) => {}
+            | Self::AudioFormatRef(_)
+            | Self::CallbackBorrowedPointer(_) => {}
         }
     }
 }
@@ -757,6 +802,7 @@ pub(crate) enum ComValueKind {
     Handle,
     OwnedHandle,
     DataPointer,
+    CallbackPointer,
     Bstr,
     HString,
     Pwstr,
@@ -1297,6 +1343,12 @@ impl ComValueInner {
                 let pin = self.acquire_exclusive_lease(ExternalLease::None)?;
                 return Ok((PinnedComArg::Shared(value), pin));
             }
+            Some(OwnedComStorage::CallbackBorrowedPointer(scope)) => {
+                scope.verify_active(operation)?;
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                return Ok((PinnedComArg::Shared(value), pin));
+            }
             Some(_) => {
                 // Every mutable OwnedComStorage exposes a raw pointer into Rust-owned
                 // backing storage; require an exclusive lease to prevent aliasing and
@@ -1314,6 +1366,218 @@ impl ComValueInner {
             self.acquire_shared_lease(ExternalLease::None)?
         };
         Ok((PinnedComArg::Shared(value), pin))
+    }
+
+    pub(crate) fn pin_callback_output(
+        self: &Arc<Self>,
+        operation: &str,
+    ) -> PyResult<(PinnedComArg, ComInvocationPin)> {
+        let state = self.lock_live_state(operation)?;
+        if state.releasing {
+            return Err(PyRuntimeError::new_err(
+                "DynComValue is currently being released",
+            ));
+        }
+        match state.storage.as_ref() {
+            None => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(OwnedComStorage::NativeStructRef {
+                inner,
+                as_pointer: false,
+            }) => {
+                let (val, lease) = inner.acquire_shared_lease()?;
+                let pin = self.acquire_shared_lease(ExternalLease::NativeStruct(lease))?;
+                Ok((
+                    PinnedComArg::Owned(dynwinrt::com::Value::NativeStruct(val)),
+                    pin,
+                ))
+            }
+            Some(OwnedComStorage::VariantRef(inner)) => {
+                let (val, lease) = inner.acquire_dispatch(operation)?;
+                let pin = self.acquire_shared_lease(ExternalLease::Variant(lease))?;
+                Ok((PinnedComArg::Owned(dynwinrt::com::Value::Variant(val)), pin))
+            }
+            Some(OwnedComStorage::OwnedHandleRef(_) | OwnedComStorage::OwnedHandle { .. }) => {
+                Err(PyTypeError::new_err(format!(
+                    "{operation}: cannot return an owned Win32 handle (DynComOwnedHandle / OwnedHandle) \
+                     as a generic COM sink pointer/handle output because COM sink outputs do not transfer \
+                     Win32 handle ownership; return a borrowed numeric handle via DynComValue.from_handle() instead"
+                )))
+            }
+            Some(OwnedComStorage::CallbackBorrowedPointer(_)) => {
+                Err(PyTypeError::new_err(format!(
+                    "{operation}: cannot return a callback-borrowed pointer directly as a COM sink output \
+                     because its native storage expires when the callback returns; copy its value or construct \
+                     an explicit numeric handle via DynComValue.from_handle() instead"
+                )))
+            }
+            Some(OwnedComStorage::ImmutableBytes(_)) if state.kind == ComValueKind::Buffer => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(OwnedComStorage::ScratchBuffer { .. }) if state.kind == ComValueKind::Buffer => {
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                Ok((PinnedComArg::Shared(value), pin))
+            }
+            Some(_) => Err(PyTypeError::new_err(format!(
+                "{operation}: cannot return {:?} DynComValue backed by temporary local storage as a COM sink output; \
+                 return an owned BSTR, HSTRING, GUID, NativeStruct, Variant, Buffer, COM interface, or numeric pointer/handle",
+                state.kind
+            ))),
+        }
+    }
+
+    pub(crate) fn read_callback_wide_string(&self) -> PyResult<Option<String>> {
+        const OP: &str = "copy_callback_wide_string()";
+        let state = self.lock_live_state(OP)?;
+        if self.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read wide string while a native COM invocation is in flight",
+            ));
+        }
+        match (state.kind, state.storage.as_ref(), state.value_ref()) {
+            (
+                ComValueKind::CallbackPointer,
+                Some(OwnedComStorage::CallbackBorrowedPointer(scope)),
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) => {
+                scope.verify_active(OP)?;
+                if ptr.is_null() {
+                    Ok(None)
+                } else {
+                    unsafe { PCWSTR(ptr.cast()).to_string() }
+                        .map(Some)
+                        .map_err(|_| {
+                            PyValueError::new_err("COM callback wide string is not valid UTF-16")
+                        })
+                }
+            }
+            (
+                ComValueKind::Null,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)),
+            ) => Ok(None),
+            (ComValueKind::Pwstr, Some(OwnedComStorage::WideString { ptr, len }), _) => {
+                if ptr.is_null() {
+                    return Ok(None);
+                }
+                let words = unsafe { std::slice::from_raw_parts(*ptr, *len) };
+                let end = words.iter().position(|&c| c == 0).unwrap_or(words.len());
+                String::from_utf16(&words[..end]).map(Some).map_err(|_| {
+                    PyValueError::new_err("COM callback wide string is not valid UTF-16")
+                })
+            }
+            (
+                ComValueKind::Pwstr,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) if ptr.is_null() => Ok(None),
+            _ => Err(PyTypeError::new_err(format!(
+                "{OP} requires an active COM callback pointer, PWSTR, or null DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
+    }
+
+    pub(crate) fn read_callback_ansi_string(&self) -> PyResult<Option<String>> {
+        const OP: &str = "copy_callback_ansi_string()";
+        let state = self.lock_live_state(OP)?;
+        if self.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read ANSI string while a native COM invocation is in flight",
+            ));
+        }
+        match (state.kind, state.storage.as_ref(), state.value_ref()) {
+            (
+                ComValueKind::CallbackPointer,
+                Some(OwnedComStorage::CallbackBorrowedPointer(scope)),
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) => {
+                scope.verify_active(OP)?;
+                if ptr.is_null() {
+                    Ok(None)
+                } else {
+                    Ok(Some(
+                        unsafe { CStr::from_ptr(ptr.cast()) }
+                            .to_string_lossy()
+                            .into_owned(),
+                    ))
+                }
+            }
+            (
+                ComValueKind::Null,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)),
+            ) => Ok(None),
+            (ComValueKind::Pstr, Some(OwnedComStorage::AnsiString { ptr, len }), _) => {
+                if ptr.is_null() {
+                    return Ok(None);
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(*ptr, *len) };
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+                Ok(Some(String::from_utf8_lossy(&bytes[..end]).into_owned()))
+            }
+            (
+                ComValueKind::Pstr,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) if ptr.is_null() => Ok(None),
+            _ => Err(PyTypeError::new_err(format!(
+                "{OP} requires an active COM callback pointer, PSTR, or null DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
+    }
+
+    pub(crate) fn read_callback_guid(&self) -> PyResult<WinGUID> {
+        const OP: &str = "copy_callback_guid()";
+        let state = self.lock_live_state(OP)?;
+        if self.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read GUID while a native COM invocation is in flight",
+            ));
+        }
+        match (state.kind, state.storage.as_ref(), state.value_ref()) {
+            (
+                ComValueKind::CallbackPointer,
+                Some(OwnedComStorage::CallbackBorrowedPointer(scope)),
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) => {
+                scope.verify_active(OP)?;
+                if ptr.is_null() {
+                    Err(PyValueError::new_err("COM callback GUID pointer is null"))
+                } else {
+                    let guid = unsafe { ptr.cast::<GUID>().read_unaligned() };
+                    Ok(WinGUID(guid))
+                }
+            }
+            (
+                ComValueKind::Null,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)),
+            ) => Err(PyValueError::new_err("COM callback GUID pointer is null")),
+            (ComValueKind::RefGuid, Some(OwnedComStorage::Guid(ptr)), _) => {
+                if ptr.is_null() {
+                    Err(PyValueError::new_err("COM callback GUID pointer is null"))
+                } else {
+                    Ok(WinGUID(unsafe { **ptr }))
+                }
+            }
+            (
+                ComValueKind::RefGuid,
+                None,
+                Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))),
+            ) if ptr.is_null() => Err(PyValueError::new_err("COM callback GUID pointer is null")),
+            _ => Err(PyTypeError::new_err(format!(
+                "{OP} requires an active COM callback pointer or REFGUID DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
     }
 
     #[cfg(test)]
@@ -1749,7 +2013,7 @@ impl DynComValue {
             .collect()
     }
 
-    fn from_plain_value(value: dynwinrt::com::Value, has_com: bool) -> PyResult<Self> {
+    pub(crate) fn from_plain_value(value: dynwinrt::com::Value, has_com: bool) -> PyResult<Self> {
         match value {
             dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)) => {
                 Self::from_com_object(object)
@@ -1890,6 +2154,23 @@ impl DynComValue {
         }
     }
 
+    pub(crate) fn from_callback_input(
+        value: dynwinrt::com::Value,
+        has_com: bool,
+        callback_scope: &Arc<CallbackPointerScope>,
+    ) -> PyResult<Self> {
+        match value {
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)) => {
+                Ok(Self::new_with_storage(
+                    dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
+                    OwnedComStorage::CallbackBorrowedPointer(Arc::clone(callback_scope)),
+                    ComValueKind::CallbackPointer,
+                ))
+            }
+            other => Self::from_plain_value(other, has_com),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn release_for_test(&self, py: Python<'_>) -> PyResult<()> {
         self.inner.release_detached(py)
@@ -1900,6 +2181,37 @@ impl DynComValue {
         operation: &str,
     ) -> PyResult<(*mut c_void, ComInvocationPin)> {
         self.inner.pin_com_receiver_raw(operation)
+    }
+
+    pub(crate) fn pin_callback_output(
+        &self,
+        operation: &str,
+    ) -> PyResult<(PinnedComArg, ComInvocationPin)> {
+        self.inner.pin_callback_output(operation)
+    }
+
+    pub(crate) fn read_callback_wide_string(&self) -> PyResult<Option<String>> {
+        self.inner.read_callback_wide_string()
+    }
+
+    pub(crate) fn read_callback_ansi_string(&self) -> PyResult<Option<String>> {
+        self.inner.read_callback_ansi_string()
+    }
+
+    pub(crate) fn read_callback_guid(&self) -> PyResult<WinGUID> {
+        self.inner.read_callback_guid()
+    }
+
+    pub(crate) fn callback_bstr(&self) -> PyResult<Option<String>> {
+        let state = self.inner.lock_live_state("copy_callback_bstr()")?;
+        match state.value_ref() {
+            Some(dynwinrt::com::Value::Bstr(bstr)) => Ok(bstr.as_deref().map(str::to_owned)),
+            Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)) => Ok(None),
+            _ => Err(PyTypeError::new_err(format!(
+                "copy_callback_bstr() requires a BSTR DynComValue, not {:?}",
+                state.kind
+            ))),
+        }
     }
 
     pub(crate) fn pin_argument_with_mode(
@@ -2837,6 +3149,11 @@ impl DynComValue {
         ) {
             return false;
         }
+        if let Some(OwnedComStorage::CallbackBorrowedPointer(scope)) = state.storage.as_ref()
+            && !scope.is_active()
+        {
+            return true;
+        }
         match state.value_ref() {
             None => true,
             Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null)) => true,
@@ -3034,6 +3351,7 @@ impl DynComValue {
                 | OwnedComStorage::FormatEtcRef(_)
                 | OwnedComStorage::StgMediumRef(_)
                 | OwnedComStorage::AudioFormatRef(_)
+                | OwnedComStorage::CallbackBorrowedPointer(_)
                 | OwnedComStorage::WideString { .. }
                 | OwnedComStorage::AnsiString { .. } => {}
             }
@@ -3063,8 +3381,14 @@ impl DynComValue {
 
     fn to_handle(&self) -> PyResult<usize> {
         let state = self.inner.lock_live_state("DynComValue.to_handle()")?;
-        if let Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) = state.storage.as_ref() {
-            check_owned_handle_thread(*owner_thread, "DynComValue.to_handle()")?;
+        match state.storage.as_ref() {
+            Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) => {
+                check_owned_handle_thread(*owner_thread, "DynComValue.to_handle()")?;
+            }
+            Some(OwnedComStorage::CallbackBorrowedPointer(scope)) => {
+                scope.verify_active("DynComValue.to_handle()")?;
+            }
+            _ => {}
         }
         match state.value_ref() {
             Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr))) => {
@@ -3088,8 +3412,14 @@ impl DynComValue {
 
     fn to_pointer(&self) -> PyResult<usize> {
         let state = self.inner.lock_live_state("DynComValue.to_pointer()")?;
-        if let Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) = state.storage.as_ref() {
-            check_owned_handle_thread(*owner_thread, "DynComValue.to_pointer()")?;
+        match state.storage.as_ref() {
+            Some(OwnedComStorage::OwnedHandle { owner_thread, .. }) => {
+                check_owned_handle_thread(*owner_thread, "DynComValue.to_pointer()")?;
+            }
+            Some(OwnedComStorage::CallbackBorrowedPointer(scope)) => {
+                scope.verify_active("DynComValue.to_pointer()")?;
+            }
+            _ => {}
         }
         match state.value_ref() {
             Some(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(_))) => {
