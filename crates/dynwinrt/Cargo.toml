@@ -72,3 +72,7 @@ features = ["Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Applicatio
 [[bench]]
 name = "bench"
 harness = false
+
+[[bench]]
+name = "core_micro"
+harness = false
