@@ -56,6 +56,21 @@ pub(super) fn project_com_interface_with_session(
     winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComInterface, String> {
+    project_com_interface_with_flags_and_session(meta, winmd_paths, session)
+        .map(|(projected, _)| projected)
+}
+
+pub(super) fn project_com_interface_with_flags_and_session(
+    meta: &ComInterfaceMeta,
+    winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
+) -> Result<
+    (
+        ProjectedComInterface,
+        std::collections::BTreeSet<(String, String)>,
+    ),
+    String,
+> {
     let storage = model::borrowed::validate(meta, session)?
         .map(borrowed::project)
         .transpose()?;
@@ -63,10 +78,21 @@ pub(super) fn project_com_interface_with_session(
         let mut projected = project_com_reference_interface(meta)?;
         projected.evidence_dependencies = storage.as_ref().unwrap().evidence_dependencies.clone();
         projected.borrowed_storage = storage;
-        return Ok(projected);
+        return Ok((projected, std::collections::BTreeSet::new()));
     }
     let validated = model::validate_interface(meta)
         .map_err(|error| diagnostic_compatibility(meta, winmd_paths, session, error))?;
+    let flag_enums = validated
+        .semantic()
+        .referenced_enums()
+        .filter(|definition| definition.is_flags())
+        .map(|definition| {
+            (
+                definition.native_name().namespace().to_string(),
+                definition.native_name().name().to_string(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
     let mut projected = project_validated_interface(&validated, winmd_paths, session)
         .map_err(|error| diagnostic_compatibility(meta, winmd_paths, session, error))?;
     if storage
@@ -85,7 +111,7 @@ pub(super) fn project_com_interface_with_session(
         }
     }
     projected.borrowed_storage = storage;
-    Ok(projected)
+    Ok((projected, flag_enums))
 }
 
 pub(super) fn project_com_reference_interface(
@@ -601,13 +627,31 @@ pub(super) fn project_com_coclass_with_session(
     winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<ProjectedComCoclass, String> {
+    project_com_coclass_with_flags_and_session(meta, winmd_paths, session)
+        .map(|(projected, _)| projected)
+}
+
+pub(super) fn project_com_coclass_with_flags_and_session(
+    meta: &ComCoclassMeta,
+    winmd_paths: &str,
+    session: Option<&crate::com_metadata::ComMetadataSession>,
+) -> Result<
+    (
+        ProjectedComCoclass,
+        std::collections::BTreeSet<(String, String)>,
+    ),
+    String,
+> {
     let validated_coclass = model::validate_coclass(meta)?;
     let meta = validated_coclass.metadata();
-    let associated_interfaces = meta
-        .associated_interfaces
-        .iter()
-        .map(|interface| project_com_interface_with_session(interface, winmd_paths, session))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut associated_interfaces = Vec::with_capacity(meta.associated_interfaces.len());
+    let mut flag_enums = std::collections::BTreeSet::new();
+    for interface in &meta.associated_interfaces {
+        let (projected, flags) =
+            project_com_interface_with_flags_and_session(interface, winmd_paths, session)?;
+        associated_interfaces.push(projected);
+        flag_enums.extend(flags);
+    }
     let primary_interface = associated_interfaces
         .iter()
         .find(|interface| {
@@ -624,13 +668,16 @@ pub(super) fn project_com_coclass_with_session(
         })?;
     validate_coclass_enum_files(&meta.namespace, &meta.name, &associated_interfaces)?;
 
-    Ok(ProjectedComCoclass {
-        name: meta.name.clone(),
-        namespace: meta.namespace.clone(),
-        clsid: format_guid(validated_coclass.clsid().as_bytes()),
-        primary_interface,
-        associated_interfaces,
-    })
+    Ok((
+        ProjectedComCoclass {
+            name: meta.name.clone(),
+            namespace: meta.namespace.clone(),
+            clsid: format_guid(validated_coclass.clsid().as_bytes()),
+            primary_interface,
+            associated_interfaces,
+        },
+        flag_enums,
+    ))
 }
 
 fn validate_coclass_enum_files(

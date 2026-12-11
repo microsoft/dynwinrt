@@ -1485,7 +1485,56 @@ containers and use `@microsoft/dynwinrt/win32` for supported exports.
 See the [Win32 generation guide](../../../tools/dynwinrt-codegen/README.md#contract-driven-flat-win32)
 and [native contract boundary](../../architecture/flat-win32-contracts.md).
 
-## 13. Additional resources
+## 13. Python Classic COM (`--lang py`)
+
+Python Classic COM uses the same validated semantic IR and fail-closed contract
+registry as JavaScript, with a clean three-layer runtime package boundary while
+keeping the root `dynwinrt` module strictly WinRT-only:
+
+| Python module | Responsibility |
+| --- | --- |
+| `dynwinrt` | Public WinRT API; contains zero Classic COM symbols |
+| `dynwinrt.com` | Safe user-facing COM API: `ComApartment`, `initialize_com` / `uninitialize_com`, `COINIT_*` / `CLSCTX_*`, `project_as`, `get_error_info`, `activate_audio_interface_async`, `to_capsule` / `from_capsule`, `from_winrt` / `to_winrt`, and managed value/result/handle types (`DynComNativeStruct`, `DynComNativeStructArray`, `DynComNativeUnion`, `DynComOwnedHandle`, `DynComAllocation`, `DynComVariant`, `DynComSafeArrayBound`, `DynComSafeArray`, `DynComPropVariant`, `DynComDispatchParams`, `DynComExcepInfo`, `DynComDispatchInvokeResult`, `DynComStatStg`, `DynComFormatEtc`, `DynComStgMedium`, `DynComAudioFormat`, `DynComCapturePacketCopy`, `DynComBitmapCopy`, `DynComSinkHandle`). Never imports `dynwinrt.com.unsafe`. |
+| `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, `co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_alloc`, `malloc_get_size`, `malloc_realloc`, `create_sink_handle`, `create_object_handle`, `copy_callback_wide_string`, `copy_callback_ansi_string`, `copy_callback_guid`, `copy_callback_bstr`, `register_projection`, and `projection_iid`. Safe generated Python COM modules import only `dynwinrt.com` and `dynwinrt.com.abi` (never `dynwinrt.com.unsafe`). |
+| `dynwinrt.com.unsafe` | Strictly unsafe ownership adoption (`adopt_owned_handle`) and future raw-memory / `*Unsafe` primitives. |
+
+Generate typed `.py` + `.pyi` modules (with optional `--emit-wheel` packaging)
+from `Windows.Win32.winmd`:
+
+```powershell
+dynwinrt-codegen generate `
+  --winmd $winmd `
+  --class-name "Windows.Win32.UI.Shell.FileOpenDialog,Windows.Win32.UI.Shell.IFileDialogEvents,Windows.Win32.System.Ole.IDropTarget,Windows.Win32.Graphics.Imaging.IWICBitmap,Windows.Win32.Media.Audio.IAudioClient,Windows.Win32.Media.Audio.IAudioRenderClient,Windows.Win32.Media.Audio.IAudioCaptureClient,Windows.Win32.Media.MediaFoundation.IMFMediaBuffer,Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync" `
+  --lang py `
+  --output .\generated
+```
+
+Key Python COM conventions:
+
+- **Apartments & lifecycle**: prefer `with ComApartment(COINIT_APARTMENTTHREADED):`
+  (or `COINIT_MULTITHREADED`) and `with` blocks on generated COM wrappers for
+  deterministic release on the owning apartment thread.
+- **Sinks (`implement()` / `implementation()`)**: generated callback interfaces
+  expose `@classmethod implement(handlers, *additional)` and
+  `@classmethod implementation(handlers)` along with a typed
+  `<Interface>Handlers` `Protocol` (and matching dict handler typing). Pass
+  generated sink wrappers directly to COM methods such as `dialog.advise(events)`,
+  query composed interfaces with `target.as_interface(OtherInterface)`, and
+  inspect/disconnect lifecycle via `events.sink_handle` (or `with` exit).
+  Callbacks must be synchronous; `async def` and coroutine/awaitable return
+  values are rejected.
+- **Borrowed-copy transactions & `ContextEffect`**: `IAudioClient` / `2` / `3`
+  automatically record `with_context_effect(...)` provenance, `IWICBitmap`
+  exposes `read_locked_bgra8_copy(x, y, width, height) -> DynComBitmapCopy`,
+  and copy-only facades expose `IAudioRenderClient.write_frames_copy(data)` /
+  `write_silence(frames)`, `IAudioCaptureClient.read_packet_copy()`, and
+  `IMFMediaBuffer.read_copy()` / `replace_copy(data)`.
+- **Native one-shot audio activation**: generating
+  `Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync` emits
+  `activate_audio_interface_async(device_interface_path: str, interface_class: type[T]) -> asyncio.Future[T]`
+  (exported from `com` alongside `IAudioClient` and `IAudioEndpointVolume`).
+
+## 14. Additional resources
 
 - [Classic COM support scope and architecture](../../architecture/classic-com-support.md)
 - [Microsoft COM documentation](https://learn.microsoft.com/windows/win32/com/component-object-model--com--portal)

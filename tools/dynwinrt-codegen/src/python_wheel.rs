@@ -6,14 +6,18 @@
 //! Produces standard, deterministic DEFLATE-compressed ZIP wheels directly from a
 //! generated Python package directory without invoking Python or any external build frontend.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use miniz_oxide::deflate::compress_to_vec;
 use sha2::{Digest, Sha256};
 
-use dynwinrt_codegen::codegen::package::{PythonDistributionMetadata, normalize_pep440_version};
+use dynwinrt_codegen::codegen::package::{
+    PYTHON_COM_ROOT_INIT_PY, PYTHON_COM_ROOT_INIT_PYI, PythonDistributionMetadata,
+    normalize_pep440_version,
+};
 
+use crate::com_output_py::COM_PY_MANIFEST_FILE;
 use crate::output_tx::OutputView;
 
 pub(crate) fn is_safe_wheel_filename(name: &str) -> bool {
@@ -36,6 +40,7 @@ pub(crate) fn emit_wheel(
 ) -> Result<PathBuf, String> {
     let dist = normalize_dist_name(&metadata.distribution_name);
     let version = normalize_pep440_version(&metadata.package_version)?;
+    let top_levels = metadata.top_level_packages()?;
     let (pure, wheel_tags, file_tag) = if metadata.platform_tags.is_empty() {
         (
             true,
@@ -54,37 +59,145 @@ pub(crate) fn emit_wheel(
         )
     };
 
-    let src_rel = PathBuf::from("src");
-    let package_rel = src_rel.join(&metadata.import_name);
-    for dir in [&src_rel, &package_rel] {
-        let meta = project_root.symlink_metadata(dir).map_err(|error| {
+    let mut files = BTreeMap::<String, Vec<u8>>::new();
+    let mut seen_ci = BTreeSet::<String>::new();
+    if metadata.has_winrt_package {
+        let src_rel = PathBuf::from("src");
+        let package_rel = src_rel.join(&metadata.import_name);
+        for dir in [&src_rel, &package_rel] {
+            let meta = project_root.symlink_metadata(dir).map_err(|error| {
+                format!(
+                    "Cannot emit wheel: generated package directory '{}' cannot be inspected: {error}",
+                    project_root.display_path(dir).display()
+                )
+            })?;
+            if super::is_link_or_reparse_point(&meta) {
+                return Err(format!(
+                    "Refusing to emit wheel from linked directory '{}'",
+                    project_root.display_path(dir).display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "Cannot emit wheel: generated package directory '{}' does not exist",
+                    project_root.display_path(dir).display()
+                ));
+            }
+        }
+        let init_rel = package_rel.join("__init__.py");
+        let init_meta = project_root.symlink_metadata(&init_rel).map_err(|error| {
             format!(
-                "Cannot emit wheel: generated package directory '{}' cannot be inspected: {error}",
-                project_root.display_path(dir).display()
+                "Cannot emit wheel: package entrypoint '{}' cannot be inspected: {error}",
+                project_root.display_path(&init_rel).display()
             )
         })?;
-        if super::is_link_or_reparse_point(&meta) {
+        if super::is_link_or_reparse_point(&init_meta) {
             return Err(format!(
-                "Refusing to emit wheel from linked directory '{}'",
-                project_root.display_path(dir).display()
+                "Refusing to emit wheel from linked package entrypoint '{}'",
+                project_root.display_path(&init_rel).display()
             ));
         }
-        if !meta.is_dir() {
+        if !init_meta.is_file() {
             return Err(format!(
-                "Cannot emit wheel: generated package directory '{}' does not exist",
-                project_root.display_path(dir).display()
+                "Cannot emit wheel: package entrypoint '{}' is not a regular file",
+                project_root.display_path(&init_rel).display()
             ));
         }
+        if metadata.include_com_package {
+            check_mixed_com_collision(project_root, &package_rel, &metadata.import_name)?;
+        }
+        collect_package_files(
+            project_root,
+            &package_rel,
+            &package_rel,
+            &metadata.import_name,
+            &[],
+            &[],
+            &mut files,
+            &mut seen_ci,
+        )?;
     }
 
-    let mut files = BTreeMap::<String, Vec<u8>>::new();
-    collect_package_files(
-        project_root,
-        &package_rel,
-        &package_rel,
-        &metadata.import_name,
-        &mut files,
-    )?;
+    if metadata.include_com_package {
+        let com_rel = PathBuf::from("com");
+        let com_meta = project_root.symlink_metadata(&com_rel).map_err(|error| {
+            format!(
+                "Cannot emit wheel: generated COM package directory '{}' cannot be inspected: {error}",
+                project_root.display_path(&com_rel).display()
+            )
+        })?;
+        if super::is_link_or_reparse_point(&com_meta) {
+            return Err(format!(
+                "Refusing to emit wheel from linked directory '{}'",
+                project_root.display_path(&com_rel).display()
+            ));
+        }
+        if !com_meta.is_dir() {
+            return Err(format!(
+                "Cannot emit wheel: generated COM package directory '{}' does not exist",
+                project_root.display_path(&com_rel).display()
+            ));
+        }
+        for (required_name, role) in [
+            (COM_PY_MANIFEST_FILE, "COM generation manifest"),
+            ("__init__.py", "COM package entrypoint"),
+        ] {
+            let req_rel = com_rel.join(required_name);
+            let req_meta = project_root.symlink_metadata(&req_rel).map_err(|error| {
+                format!(
+                    "Cannot emit wheel: {role} '{}' cannot be inspected: {error}",
+                    project_root.display_path(&req_rel).display()
+                )
+            })?;
+            if super::is_link_or_reparse_point(&req_meta) {
+                return Err(format!(
+                    "Refusing to emit wheel from linked {role} '{}'",
+                    project_root.display_path(&req_rel).display()
+                ));
+            }
+            if !req_meta.is_file() {
+                return Err(format!(
+                    "Cannot emit wheel: {role} '{}' is not a regular file",
+                    project_root.display_path(&req_rel).display()
+                ));
+            }
+        }
+        let com_prefix = format!("{}/com", metadata.import_name);
+        collect_package_files(
+            project_root,
+            &com_rel,
+            &com_rel,
+            &com_prefix,
+            &[COM_PY_MANIFEST_FILE],
+            &["unsafe"],
+            &mut files,
+            &mut seen_ci,
+        )?;
+        if !metadata.has_winrt_package {
+            insert_wheel_file(
+                &mut files,
+                &mut seen_ci,
+                format!("{}/__init__.py", metadata.import_name),
+                PYTHON_COM_ROOT_INIT_PY.as_bytes().to_vec(),
+            )?;
+            if files.contains_key(&format!("{com_prefix}/__init__.pyi")) {
+                insert_wheel_file(
+                    &mut files,
+                    &mut seen_ci,
+                    format!("{}/__init__.pyi", metadata.import_name),
+                    PYTHON_COM_ROOT_INIT_PYI.as_bytes().to_vec(),
+                )?;
+            }
+            if files.contains_key(&format!("{com_prefix}/py.typed")) {
+                insert_wheel_file(
+                    &mut files,
+                    &mut seen_ci,
+                    format!("{}/py.typed", metadata.import_name),
+                    Vec::new(),
+                )?;
+            }
+        }
+    }
 
     let dist_info = format!("{dist}-{version}.dist-info");
     let metadata_text = format!(
@@ -110,7 +223,7 @@ pub(crate) fn emit_wheel(
     entries.push((format!("{dist_info}/WHEEL"), wheel_meta.into_bytes()));
     entries.push((
         format!("{dist_info}/top_level.txt"),
-        format!("{}\n", metadata.import_name).into_bytes(),
+        format!("{}\n", top_levels.join("\n")).into_bytes(),
     ));
     let entry_points_text = metadata.render_entry_points_txt();
     if !entry_points_text.is_empty() {
@@ -207,13 +320,56 @@ pub(crate) fn emit_wheel(
     Ok(wheel_rel)
 }
 
+pub(crate) fn check_mixed_com_collision(
+    project_root: &OutputView<'_>,
+    package_rel: &Path,
+    import_name: &str,
+) -> Result<(), String> {
+    if !project_root.is_dir(package_rel) {
+        return Ok(());
+    }
+    for entry in project_root.read_dir(package_rel)? {
+        let name = entry.file_name.to_string_lossy();
+        if name.eq_ignore_ascii_case("com")
+            || name.eq_ignore_ascii_case("com.py")
+            || name.eq_ignore_ascii_case("com.pyi")
+        {
+            return Err(format!(
+                "Cannot package mixed WinRT + Classic COM bindings: WinRT package '{}' already \
+                 contains '{}', which collides with the packaged '{import_name}.com' subpackage",
+                project_root.display_path(package_rel).display(),
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn insert_wheel_file(
+    out: &mut BTreeMap<String, Vec<u8>>,
+    seen_ci: &mut BTreeSet<String>,
+    arcname: String,
+    data: Vec<u8>,
+) -> Result<(), String> {
+    if !seen_ci.insert(arcname.to_ascii_lowercase()) || out.insert(arcname.clone(), data).is_some()
+    {
+        return Err(format!("Duplicate wheel archive entry '{arcname}'"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_package_files(
     project_root: &OutputView<'_>,
     package_root: &Path,
     current: &Path,
-    import_name: &str,
+    archive_prefix: &str,
+    exclude_root_files: &[&str],
+    exclude_root_dirs: &[&str],
     out: &mut BTreeMap<String, Vec<u8>>,
+    seen_ci: &mut BTreeSet<String>,
 ) -> Result<(), String> {
+    let at_root = current == package_root;
     let entries = project_root.read_dir(current)?;
     for entry in entries {
         let name_str = entry.file_name.to_string_lossy();
@@ -228,9 +384,24 @@ fn collect_package_files(
             if name_str == "__pycache__" {
                 continue;
             }
-            collect_package_files(project_root, package_root, logical_rel, import_name, out)?;
+            if at_root && exclude_root_dirs.iter().any(|dir| *dir == name_str) {
+                continue;
+            }
+            collect_package_files(
+                project_root,
+                package_root,
+                logical_rel,
+                archive_prefix,
+                exclude_root_files,
+                exclude_root_dirs,
+                out,
+                seen_ci,
+            )?;
         } else if entry.is_file {
             if name_str.ends_with(".pyc") || name_str.ends_with(".pyo") {
+                continue;
+            }
+            if at_root && exclude_root_files.iter().any(|file| *file == name_str) {
                 continue;
             }
             let relative = logical_rel.strip_prefix(package_root).map_err(|error| {
@@ -244,14 +415,19 @@ fn collect_package_files(
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            let arcname = format!("{import_name}/{rel_posix}");
+            let arcname = format!("{archive_prefix}/{rel_posix}");
             let data = project_root.read(logical_rel).map_err(|error| {
                 format!(
                     "Failed to read {}: {error}",
                     project_root.display_path(logical_rel).display()
                 )
             })?;
-            out.insert(arcname, data);
+            insert_wheel_file(out, seen_ci, arcname, data).map_err(|error| {
+                format!(
+                    "{error} while packaging '{}'",
+                    project_root.display_path(logical_rel).display()
+                )
+            })?;
         }
     }
     Ok(())
@@ -520,5 +696,139 @@ mod tests {
         let _ = fs::remove_dir(&dir_link);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn emit_wheel_packages_com_only_under_import_name_and_rejects_mixed_com_subpackage_collision() {
+        let root = std::env::temp_dir().join(format!(
+            "dynwinrt-wheel-com-only-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("com/windows/win32/system/com")).unwrap();
+        fs::create_dir_all(root.join("com/unsafe")).unwrap();
+        fs::create_dir_all(root.join("com/__pycache__")).unwrap();
+        fs::write(root.join("com/__init__.py"), "# Generated\n").unwrap();
+        fs::write(root.join("com/__init__.pyi"), "# Generated\n").unwrap();
+        fs::write(root.join("com/_com_runtime.py"), "# Generated\n").unwrap();
+        fs::write(root.join("com/py.typed"), "").unwrap();
+        fs::write(
+            root.join("com").join(COM_PY_MANIFEST_FILE),
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("com/windows/win32/system/com/i_malloc.py"),
+            "# Generated\nclass IMalloc: ...\n",
+        )
+        .unwrap();
+        fs::write(root.join("com/unsafe/raw.py"), "# excluded\n").unwrap();
+        fs::write(root.join("com/__pycache__/cached.pyc"), b"pyc").unwrap();
+
+        let view = OutputView::direct(&root);
+        let com_meta = PythonDistributionMetadata::with_packages(
+            &PythonPackageManifestInput {
+                distribution_name: "demo-com",
+                import_name: "demo_com",
+                package_version: "0.1.0-preview.25",
+                runtime_version: "0.1.0-preview.25",
+                namespace_packages: &[],
+            },
+            false,
+            &[],
+            false,
+            true,
+        );
+        let whl_rel = emit_wheel(&view, &com_meta, None).unwrap();
+        assert_eq!(
+            whl_rel.file_name().unwrap().to_string_lossy(),
+            "demo_com-0.1.0rc25-py3-none-any.whl"
+        );
+        assert!(com_meta.entry_points.is_empty());
+        assert_eq!(com_meta.top_level_packages().unwrap(), vec!["demo_com"]);
+
+        // Mixed WinRT + Classic COM where src/<import_name>/com already exists must fail closed.
+        fs::create_dir_all(root.join("src/demo_com/com")).unwrap();
+        fs::write(root.join("src/demo_com/__init__.py"), "# Generated\n").unwrap();
+        fs::write(root.join("src/demo_com/com/__init__.py"), "# WinRT Com\n").unwrap();
+        let colliding = PythonDistributionMetadata::with_packages(
+            &PythonPackageManifestInput {
+                distribution_name: "demo-com",
+                import_name: "demo_com",
+                package_version: "0.1.0",
+                runtime_version: "0.1.0",
+                namespace_packages: &[],
+            },
+            false,
+            &[],
+            true,
+            true,
+        );
+        let err = emit_wheel(&view, &colliding, None).unwrap_err();
+        assert!(
+            err.contains("collides with the packaged 'demo_com.com' subpackage"),
+            "expected collision diagnostic: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn emit_wheel_refuses_linked_entries_inside_com_package() {
+        let root = std::env::temp_dir().join(format!(
+            "dynwinrt-wheel-com-link-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outside = std::env::temp_dir().join(format!(
+            "dynwinrt-wheel-com-outside-{}-{}",
+            std::process::id(),
+            NEXT_TEST.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(root.join("com")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("com/__init__.py"), "# Generated\n").unwrap();
+        fs::write(
+            root.join("com").join(COM_PY_MANIFEST_FILE),
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        fs::write(outside.join("secret.py"), "SECRET = 1\n").unwrap();
+
+        let dir_link = root.join("com").join("linked_dir");
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&dir_link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        let view = OutputView::direct(&root);
+        let com_meta = PythonDistributionMetadata::with_packages(
+            &PythonPackageManifestInput {
+                distribution_name: "linked-com",
+                import_name: "linked_com",
+                package_version: "0.1.0",
+                runtime_version: "0.1.0",
+                namespace_packages: &[],
+            },
+            false,
+            &[],
+            false,
+            true,
+        );
+        let err = emit_wheel(&view, &com_meta, None).unwrap_err();
+        assert!(
+            err.contains("Refusing to package linked entry"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir(&dir_link);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

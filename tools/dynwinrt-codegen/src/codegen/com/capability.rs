@@ -18,6 +18,33 @@ pub const OFFICIAL_METADATA_VERSION: &str = "71.0.14-preview";
 pub const OFFICIAL_METADATA_SHA256: &str =
     "B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D";
 pub const REGENERATION_COMMAND: &str = "cargo run -p dynwinrt-codegen -- com-capability-census --winmd <Windows.Win32.winmd> --output-dir docs/status/generated";
+pub const PY_REGENERATION_COMMAND: &str = "cargo run -p dynwinrt-codegen -- com-capability-census --lang py --winmd <Windows.Win32.winmd> --output-dir <output-dir>";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CensusLang {
+    #[default]
+    Js,
+    Py,
+}
+
+impl CensusLang {
+    pub fn from_cli(value: &str) -> Result<Self, String> {
+        match value {
+            "js" => Ok(Self::Js),
+            "py" => Ok(Self::Py),
+            other => Err(format!(
+                "Unsupported Classic COM census language `{other}`; expected `js` or `py`"
+            )),
+        }
+    }
+
+    pub const fn regeneration_command(self) -> &'static str {
+        match self {
+            Self::Js => REGENERATION_COMMAND,
+            Self::Py => PY_REGENERATION_COMMAND,
+        }
+    }
+}
 
 const CATEGORIES: [&str; 21] = [
     "Scalar",
@@ -624,6 +651,15 @@ pub fn generate_capability_report(
     output_dir: &Path,
     emit_large_json: bool,
 ) -> Result<CapabilityReport, String> {
+    generate_capability_report_for_lang(winmd, output_dir, emit_large_json, CensusLang::Js)
+}
+
+pub fn generate_capability_report_for_lang(
+    winmd: &Path,
+    output_dir: &Path,
+    emit_large_json: bool,
+    lang: CensusLang,
+) -> Result<CapabilityReport, String> {
     let bytes =
         fs::read(winmd).map_err(|error| format!("Failed to read {}: {error}", winmd.display()))?;
     let typedefs = super::typedef_inventory::read_typedefs_from_bytes(&bytes)?;
@@ -660,7 +696,7 @@ pub fn generate_capability_report(
             "Microsoft.Windows.SDK.Win32Metadata {OFFICIAL_METADATA_VERSION}/Windows.Win32.winmd"
         ),
     };
-    let report = build_report(
+    let report = build_report_for_lang(
         &eligible,
         winmd_text,
         &session,
@@ -668,6 +704,7 @@ pub fn generate_capability_report(
         parsed_interface_identities,
         typedefs,
         addressable_type_definitions,
+        lang,
     )?;
     write_report_files(output_dir, &report, emit_large_json)?;
     Ok(report)
@@ -686,6 +723,7 @@ fn interface_identity(interface: &ComInterfaceMeta) -> String {
     )
 }
 
+#[cfg(test)]
 fn build_report(
     interfaces: &[ComInterfaceMeta],
     winmd: &str,
@@ -694,6 +732,29 @@ fn build_report(
     parsed_interface_identities: usize,
     typedefs: Vec<super::typedef_inventory::TypeDefRecord>,
     addressable_type_definitions: usize,
+) -> Result<CapabilityReport, String> {
+    build_report_for_lang(
+        interfaces,
+        winmd,
+        session,
+        metadata,
+        parsed_interface_identities,
+        typedefs,
+        addressable_type_definitions,
+        CensusLang::Js,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_report_for_lang(
+    interfaces: &[ComInterfaceMeta],
+    winmd: &str,
+    session: &crate::com_metadata::ComMetadataSession,
+    metadata: MetadataIdentity,
+    parsed_interface_identities: usize,
+    typedefs: Vec<super::typedef_inventory::TypeDefRecord>,
+    addressable_type_definitions: usize,
+    lang: CensusLang,
 ) -> Result<CapabilityReport, String> {
     let validate_embedded_registry_usage = metadata.sha256 == OFFICIAL_METADATA_SHA256;
     let mut details = Vec::with_capacity(interfaces.len());
@@ -709,7 +770,10 @@ fn build_report(
         registered_entry_records.extend(crate::com_metadata::collect_exact_registry_entries(
             interface,
         )?);
-        let safe_eval = super::evaluate_complete_js_interface(interface, winmd, session);
+        let safe_eval = match lang {
+            CensusLang::Js => super::evaluate_complete_js_interface(interface, winmd, session),
+            CensusLang::Py => super::evaluate_complete_py_interface(interface, winmd, session),
+        };
         let safe_complete = safe_eval.is_ok();
         let (safe_error, evidence_dependencies, safe_cleanup) = match safe_eval {
             Ok(eval) => (None, eval.evidence_dependencies, Some(eval.cleanup)),
@@ -985,6 +1049,7 @@ fn build_report(
         metadata_matched_entry_ids.len(),
         &exact_catalog,
         &metadata_matched_entry_ids,
+        lang,
     );
     Ok(CapabilityReport {
         summary,
@@ -2731,6 +2796,7 @@ fn layout_facts(layout: &RawNativeLayoutSet) -> BTreeSet<LayoutFact> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn summarize(
     metadata: MetadataIdentity,
     interfaces: &[InterfaceCapability],
@@ -2742,6 +2808,7 @@ fn summarize(
     metadata_matched_exact_entries: usize,
     exact_catalog: &BTreeMap<String, crate::contract_registry::ExactRegistryEntry>,
     metadata_matched_entry_ids: &BTreeSet<String>,
+    lang: CensusLang,
 ) -> CapabilitySummary {
     let safe_complete = interfaces
         .iter()
@@ -2919,7 +2986,7 @@ fn summarize(
     CapabilitySummary {
         schema_version: 3,
         metadata,
-        regeneration_command: REGENERATION_COMMAND.into(),
+        regeneration_command: lang.regeneration_command().into(),
         definitions: BTreeMap::from([
             (
                 "safe_complete".into(),
@@ -5315,6 +5382,7 @@ mod tests {
             0,
             &BTreeMap::new(),
             &BTreeSet::new(),
+            CensusLang::Js,
         );
         assert_eq!(summary.type_categories.len(), CATEGORIES.len());
         assert!(summary.type_categories.iter().all(|category| {

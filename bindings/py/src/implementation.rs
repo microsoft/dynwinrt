@@ -124,6 +124,12 @@ impl DynWinRTInterfacePlan {
 pub(crate) struct InterpreterState {
     stopping: AtomicBool,
     callbacks: Mutex<Vec<Weak<CallbackCell>>>,
+    com_sinks: Mutex<
+        Vec<(
+            Weak<dynwinrt::com::ComSinkControl>,
+            Weak<crate::com_sink::ComSinkCallbackCell>,
+        )>,
+    >,
 }
 
 impl InterpreterState {
@@ -145,8 +151,45 @@ impl InterpreterState {
         Ok(())
     }
 
-    fn shutdown(&self) {
+    pub(crate) fn register_com_sink(
+        &self,
+        control: &Arc<dynwinrt::com::ComSinkControl>,
+        callback: &Arc<crate::com_sink::ComSinkCallbackCell>,
+    ) -> PyResult<()> {
+        let mut sinks = self
+            .com_sinks
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("COM sink shutdown registry is poisoned"))?;
+        if self.stopping.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err(
+                "cannot create a COM sink while the interpreter is shutting down",
+            ));
+        }
+        sinks.retain(|(ctrl, cb)| ctrl.strong_count() != 0 || cb.strong_count() != 0);
+        sinks.push((Arc::downgrade(control), Arc::downgrade(callback)));
+        Ok(())
+    }
+
+    pub(crate) fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        let com_sinks = {
+            let mut registry = self
+                .com_sinks
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registry)
+        };
+        for (control, callback) in com_sinks {
+            // Keep the cell alive across `control.disconnect()` so Python decrefs
+            // execute outside any native control lock.
+            let kept = callback.upgrade();
+            if let Some(control) = control.upgrade() {
+                control.disconnect();
+            }
+            if let Some(cell) = kept {
+                cell.clear();
+            }
+        }
         let callbacks = {
             let mut registry = self
                 .callbacks

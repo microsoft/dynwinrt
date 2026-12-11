@@ -7,7 +7,7 @@
 use std::{ffi::c_void, sync::OnceLock};
 use windows::Win32::{
     Foundation::{FreeLibrary, GetLastError, HANDLE, HINSTANCE, HMODULE, HWND, SetLastError},
-    Graphics::Gdi::HGDIOBJ,
+    Graphics::Gdi::{HDC, HGDIOBJ},
     System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     UI::{
         HiDpi::DPI_AWARENESS_CONTEXT,
@@ -18,7 +18,9 @@ use windows_core::{BOOL, Error, PCSTR, PCWSTR, Result, s, w};
 
 type Export = unsafe extern "system" fn() -> isize;
 type DeleteObjectFn = unsafe extern "system" fn(HGDIOBJ) -> BOOL;
+type DeleteDcFn = unsafe extern "system" fn(HDC) -> BOOL;
 type DestroyIconFn = unsafe extern "system" fn(HICON) -> BOOL;
+type DestroyMenuFn = unsafe extern "system" fn(HMENU) -> BOOL;
 type DestroyWindowFn = unsafe extern "system" fn(HWND) -> BOOL;
 type CreateWindowExWFn = unsafe extern "system" fn(
     WINDOW_EX_STYLE,
@@ -94,7 +96,9 @@ macro_rules! export {
 }
 
 static DELETE_OBJECT: OnceLock<GdiObjectDeleter> = OnceLock::new();
+static DELETE_DC: OnceLock<DeleteDcFn> = OnceLock::new();
 static DESTROY_ICON: OnceLock<DestroyIconFn> = OnceLock::new();
+static DESTROY_MENU: OnceLock<DestroyMenuFn> = OnceLock::new();
 static DESTROY_WINDOW: OnceLock<DestroyWindowFn> = OnceLock::new();
 static CREATE_WINDOW: OnceLock<CreateWindowExWFn> = OnceLock::new();
 static DPI_API: OnceLock<DpiApi> = OnceLock::new();
@@ -141,6 +145,16 @@ impl GdiObjectDeleter {
     }
 }
 
+pub fn resolve_destroy_icon() -> Result<()> {
+    let _ = resolve(
+        &DESTROY_ICON,
+        "user32.dll",
+        || load(w!("user32.dll")),
+        |module| Ok(export!(module, "user32.dll", "DestroyIcon", DestroyIconFn)),
+    )?;
+    Ok(())
+}
+
 /// # Safety
 /// `icon` must satisfy the SDK DestroyIcon ownership requirements.
 pub unsafe fn destroy_icon(icon: HICON) -> Result<()> {
@@ -151,6 +165,50 @@ pub unsafe fn destroy_icon(icon: HICON) -> Result<()> {
         |module| Ok(export!(module, "user32.dll", "DestroyIcon", DestroyIconFn)),
     )?;
     unsafe { destroy(icon).ok() }
+}
+
+pub fn resolve_destroy_menu() -> Result<()> {
+    let _ = resolve(
+        &DESTROY_MENU,
+        "user32.dll",
+        || load(w!("user32.dll")),
+        |module| Ok(export!(module, "user32.dll", "DestroyMenu", DestroyMenuFn)),
+    )?;
+    Ok(())
+}
+
+/// # Safety
+/// `menu` must satisfy the SDK DestroyMenu ownership requirements.
+pub unsafe fn destroy_menu(menu: HMENU) -> Result<()> {
+    let destroy = resolve(
+        &DESTROY_MENU,
+        "user32.dll",
+        || load(w!("user32.dll")),
+        |module| Ok(export!(module, "user32.dll", "DestroyMenu", DestroyMenuFn)),
+    )?;
+    unsafe { destroy(menu).ok() }
+}
+
+pub fn resolve_delete_dc() -> Result<()> {
+    let _ = resolve(
+        &DELETE_DC,
+        "gdi32.dll",
+        || load(w!("gdi32.dll")),
+        |module| Ok(export!(module, "gdi32.dll", "DeleteDC", DeleteDcFn)),
+    )?;
+    Ok(())
+}
+
+/// # Safety
+/// `dc` must satisfy the SDK DeleteDC ownership requirements.
+pub unsafe fn delete_dc(dc: HDC) -> Result<()> {
+    let delete = resolve(
+        &DELETE_DC,
+        "gdi32.dll",
+        || load(w!("gdi32.dll")),
+        |module| Ok(export!(module, "gdi32.dll", "DeleteDC", DeleteDcFn)),
+    )?;
+    unsafe { delete(dc).ok() }
 }
 
 /// # Safety

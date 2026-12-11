@@ -176,10 +176,115 @@ pub(crate) fn log_progress_drain_timeout() {
     };
 }
 
+thread_local! {
+    /// Thread-local queue holding pointer-free internal terminal async settlement
+    /// notifications that arrived reentrantly on the active thread during a
+    /// Classic COM borrowed-copy transaction. Flushed immediately when the
+    /// outermost borrowed-copy transaction exits so terminal `asyncio.Future`s
+    /// never hang and no Python code runs reentrantly inside a transaction.
+    static DEFERRED_TERMINAL_NOTIFICATIONS: RefCell<Vec<Box<dyn FnOnce()>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn with_python_callback<R>(
     callback: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> Option<R> {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        return None;
+    }
     with_python_gate(true, callback)
+}
+
+/// Acquire Python for an internal terminal async settlement callback
+/// (`loop.call_soon_threadsafe(...)`). Callers must pair this with
+/// [`run_or_defer_terminal_notification`] so settlement never executes inside
+/// an active borrowed-copy transaction.
+pub(crate) fn with_python_terminal_callback<R>(
+    callback: impl for<'py> FnOnce(Python<'py>) -> R,
+) -> Option<R> {
+    with_python_gate(true, callback)
+}
+
+/// Run an internal terminal async notification immediately if no borrowed-copy
+/// transaction is active on this thread, or enqueue it on this thread to run
+/// as soon as the outermost borrowed-copy transaction exits.
+pub(crate) fn run_or_defer_terminal_notification(task: impl FnOnce() + 'static) {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        let pushed = DEFERRED_TERMINAL_NOTIFICATIONS
+            .try_with(|queue| {
+                if let Ok(mut entries) = queue.try_borrow_mut() {
+                    entries.push(Box::new(task));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !pushed {
+            log_unavailable_python_callback();
+        }
+        return;
+    }
+    task();
+}
+
+/// Flush any deferred internal terminal async notifications queued on the
+/// current thread once no borrowed-copy transaction remains active.
+pub(crate) fn flush_deferred_terminal_notifications() {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        return;
+    }
+    loop {
+        let batch = DEFERRED_TERMINAL_NOTIFICATIONS
+            .try_with(|queue| {
+                queue
+                    .try_borrow_mut()
+                    .map(|mut entries| std::mem::take(&mut *entries))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if batch.is_empty() {
+            break;
+        }
+        let mut iter = batch.into_iter();
+        while let Some(task) = iter.next() {
+            if dynwinrt::com::borrowed::callbacks_suppressed() {
+                let _ = DEFERRED_TERMINAL_NOTIFICATIONS.try_with(|queue| {
+                    if let Ok(mut entries) = queue.try_borrow_mut() {
+                        entries.push(task);
+                        entries.extend(iter);
+                    }
+                });
+                return;
+            }
+            let _ = dynwinrt::diagnostics::catch_ffi_unwind(task);
+        }
+    }
+}
+
+pub(crate) fn clear_deferred_terminal_notifications() {
+    let _ = DEFERRED_TERMINAL_NOTIFICATIONS.try_with(|queue| {
+        if let Ok(mut entries) = queue.try_borrow_mut() {
+            entries.clear();
+        }
+    });
+}
+
+/// RAII guard placed around borrowed-copy / context-effect transactions so any
+/// deferred terminal async notifications flush immediately upon exiting the
+/// outermost transaction, on both success and failure paths.
+pub(crate) struct DeferredTerminalFlushGuard;
+
+impl DeferredTerminalFlushGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for DeferredTerminalFlushGuard {
+    fn drop(&mut self) {
+        flush_deferred_terminal_notifications();
+    }
 }
 
 pub(crate) fn with_python_drop_gil<R>(
@@ -237,6 +342,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     INTERPRETER_ATEXIT_FINALIZING.store(true, Ordering::Release);
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     crate::async_runtime::deactivate_all_async_gates();
+    crate::com_completion::close_all_completion_signals();
     let deadline = Instant::now().checked_add(crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT);
     let self_permits = CURRENT_THREAD_CALLBACK_PERMITS
         .try_with(Cell::get)
@@ -245,6 +351,8 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let min_self_active = self_permits.max(self_callback_depth);
     let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
+    crate::com_completion::drain_current_thread_completions_for_atexit(py);
+    clear_deferred_terminal_notifications();
     if !callbacks_idle || remaining_ops > 0 {
         unsafe {
             OutputDebugStringA(
@@ -287,6 +395,8 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     )?;
     close_native_callback_gate()?;
     crate::async_runtime::deactivate_all_async_gates();
+    crate::com_completion::shutdown_live_completions(py);
+    clear_deferred_terminal_notifications();
     runtime.call_method0("shutdown")?;
     Ok(())
 }
@@ -442,6 +552,7 @@ fn native_apartment_diagnostic(message: &str) {
 
 thread_local! {
     static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static TOTAL_MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
     static MANAGED_STA_EPOCH: Cell<u64> = const { Cell::new(0) };
     static NEXT_STA_EPOCH: Cell<u64> = const { Cell::new(1) };
     static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -484,6 +595,12 @@ impl Drop for NativeCallbackGuard {
     }
 }
 
+pub(crate) fn is_in_native_callback() -> bool {
+    NATIVE_CALLBACK_DEPTH
+        .try_with(|depth| depth.get() != 0)
+        .unwrap_or(false)
+}
+
 struct PendingRetryGuard;
 
 impl PendingRetryGuard {
@@ -518,7 +635,7 @@ fn check_reentrant_uninitialize(operation: &str) -> PyResult<()> {
             ))
         })?;
     let final_apartment = if callback_active {
-        MANAGED_APARTMENT_DEPTH
+        TOTAL_MANAGED_APARTMENT_DEPTH
             .try_with(|depth| depth.get() <= 1)
             .map_err(|_| {
                 PyRuntimeError::new_err(
@@ -643,7 +760,7 @@ unsafe extern "system" {
     ) -> windows::core::HRESULT;
 }
 
-fn current_apartment_category() -> ApartmentCategory {
+pub(crate) fn current_apartment_category() -> ApartmentCategory {
     let mut apartment_type = APTTYPE::default();
     let mut qualifier = APTTYPEQUALIFIER::default();
     // Inspect the raw HRESULT directly instead of using windows' CoGetApartmentType().ok(),
@@ -693,8 +810,8 @@ fn thread_is_already_sta() -> bool {
     current_apartment_category() == ApartmentCategory::Sta
 }
 
-fn current_managed_sta_epoch() -> u64 {
-    MANAGED_APARTMENT_DEPTH
+pub(crate) fn current_managed_sta_epoch() -> u64 {
+    TOTAL_MANAGED_APARTMENT_DEPTH
         .try_with(|depth| {
             if depth.get() > 0 {
                 MANAGED_STA_EPOCH.get()
@@ -703,6 +820,41 @@ fn current_managed_sta_epoch() -> u64 {
             }
         })
         .unwrap_or(0)
+}
+
+pub(crate) fn total_managed_apartment_depth() -> usize {
+    TOTAL_MANAGED_APARTMENT_DEPTH
+        .try_with(Cell::get)
+        .unwrap_or(0)
+}
+
+pub(crate) fn record_shared_apartment_enter(is_sta: bool, was_already_sta: bool) {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current == 0 {
+            if is_sta && !was_already_sta {
+                let epoch = NEXT_STA_EPOCH.get();
+                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
+                MANAGED_STA_EPOCH.set(epoch);
+            } else {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+        total.set(current + 1);
+    });
+}
+
+pub(crate) fn record_shared_apartment_leave() {
+    let _ = TOTAL_MANAGED_APARTMENT_DEPTH.try_with(|total| {
+        let current = total.get();
+        if current > 0 {
+            let next = current - 1;
+            total.set(next);
+            if next == 0 {
+                MANAGED_STA_EPOCH.set(0);
+            }
+        }
+    });
 }
 
 pub(crate) fn current_native_owner_thread(owns_com: bool) -> Option<NativeOwner> {
@@ -812,18 +964,9 @@ fn enter_managed_apartment(apartment_type: i32) -> PyResult<()> {
     // external or outer STA (where RoInitialize returns S_FALSE).
     let was_already_sta = init_type == RO_INIT_SINGLETHREADED && thread_is_already_sta();
     unsafe { RoInitialize(init_type) }.map_err(map_windows_error)?;
+    record_shared_apartment_enter(init_type == RO_INIT_SINGLETHREADED, was_already_sta);
     MANAGED_APARTMENT_DEPTH.with(|depth| {
-        let current = depth.get();
-        if current == 0 {
-            if init_type == RO_INIT_SINGLETHREADED && !was_already_sta {
-                let epoch = NEXT_STA_EPOCH.get();
-                NEXT_STA_EPOCH.set(epoch.checked_add(1).unwrap_or(1));
-                MANAGED_STA_EPOCH.set(epoch);
-            } else {
-                MANAGED_STA_EPOCH.set(0);
-            }
-        }
-        depth.set(current + 1);
+        depth.set(depth.get() + 1);
     });
     Ok(())
 }
@@ -839,37 +982,77 @@ fn leave_managed_apartment_with_drain(
             "no successful dynwinrt RoInitialize call remains on this thread",
         ));
     }
-    if depth == 1 {
+    if total_managed_apartment_depth() == 1 {
         drain()?;
     }
     // Releasing an owner can run Python finalizers that successfully initialize again.
     MANAGED_APARTMENT_DEPTH.with(|state| {
-        let next = state.get() - 1;
-        state.set(next);
-        if next == 0 {
-            MANAGED_STA_EPOCH.set(0);
-        }
+        state.set(state.get() - 1);
     });
+    record_shared_apartment_leave();
     unsafe { windows::Win32::System::WinRT::RoUninitialize() };
     Ok(())
 }
 
-fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
     let owner = NativeOwner::current();
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+    let drained_before = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    py.import("dynwinrt.dynwinrt")?
+    let drained_registry = py
+        .import("dynwinrt.dynwinrt")?
         .getattr("_dynwinrt_drain_apartment_owners")?
-        .call0()?;
-    crate::async_runtime::drain_pending_cancelled_for_owner(
+        .call0()?
+        .is_truthy()?;
+    let drained_after = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
-    Ok(())
+    Ok(drained_before || drained_registry || drained_after)
+}
+
+thread_local! {
+    static SHARED_APARTMENT_DRAIN_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SharedApartmentDrainGuard;
+
+impl Drop for SharedApartmentDrainGuard {
+    fn drop(&mut self) {
+        let _ = SHARED_APARTMENT_DRAIN_IN_PROGRESS.try_with(|flag| flag.set(false));
+    }
+}
+
+/// Quiescent fixed-point final teardown across both Classic COM and WinRT
+/// apartment registries so objects spawned in one registry while draining the
+/// other are also drained before `CoUninitialize()` / `RoUninitialize()`.
+pub(crate) fn drain_all_shared_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    let already_draining = SHARED_APARTMENT_DRAIN_IN_PROGRESS
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(false);
+    if already_draining {
+        return Err(PyRuntimeError::new_err(
+            "COM/WinRT apartment teardown cannot be reentered on the same thread",
+        ));
+    }
+    let _guard = SharedApartmentDrainGuard;
+    for _ in 0..1024 {
+        let drained_com = crate::com::drain_all_com_apartment_state(py)?;
+        let drained_winrt = drain_winrt_apartment_owners(py)?;
+        if !drained_com && !drained_winrt {
+            return Ok(());
+        }
+    }
+    Err(PyRuntimeError::new_err(
+        "COM apartment cleanup did not settle across Classic COM and WinRT registries; retry on the owner thread.",
+    ))
+}
+
+fn drain_apartment_owners(py: Python<'_>) -> PyResult<()> {
+    drain_all_shared_apartment_owners(py)
 }
 
 fn leave_managed_apartment(py: Python<'_>, operation: &str) -> PyResult<()> {
@@ -891,6 +1074,7 @@ pub(crate) fn test_ro_uninitialize_with_cancelled_drain(py: Python<'_>) -> PyRes
             NativeOwner::current(),
             std::time::Duration::from_millis(50),
         )
+        .map(|_| ())
     });
     if result.is_err() {
         MANUAL_APARTMENT_DEPTH.with(|state| state.set(state.get() + 1));
@@ -1508,7 +1692,7 @@ pub fn retry_pending_apartment_close(py: Python<'_>) -> PyResult<()> {
 
 #[pyfunction]
 pub(crate) fn _managed_apartment_depth() -> usize {
-    managed_apartment_depth()
+    total_managed_apartment_depth()
 }
 
 // ======================================================================
@@ -2098,6 +2282,11 @@ unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
 unsafe impl SameThreadNative for &[dynwinrt::WinRTValue] {}
 unsafe impl SameThreadNative for &[(dynwinrt::WinRTValue, dynwinrt::WinRTValue)] {}
+unsafe impl SameThreadNative for dynwinrt::com::Value {}
+unsafe impl SameThreadNative for &[dynwinrt::com::Value] {}
+unsafe impl SameThreadNative for dynwinrt::com::PointerOutputKind {}
+unsafe impl SameThreadNative for Vec<(dynwinrt::com::Value, dynwinrt::com::PointerOutputKind)> {}
+unsafe impl SameThreadNative for &dynwinrt::com::MethodHandle {}
 unsafe impl SameThreadNative for dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for &dynwinrt::ArrayData {}
 unsafe impl SameThreadNative for dynwinrt::ValueTypeData {}
@@ -3020,6 +3209,7 @@ struct DynWinRTValueState {
     async_state: Option<Arc<crate::async_runtime::SharedAsyncState>>,
     weak_parent: Option<WeakParent>,
     composition_link: Option<ComposedValueLink>,
+    com_context: Option<crate::com_borrowed::RetainedComContextSlot>,
 }
 
 #[pyclass(frozen, weakref)]
@@ -3033,13 +3223,14 @@ pub struct DynWinRTValue {
 
 impl Clone for DynWinRTValue {
     fn clone(&self) -> Self {
-        let (value_arc, lifecycle, async_state, weak_parent) = {
+        let (value_arc, lifecycle, async_state, weak_parent, com_context) = {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             (
                 state.value.as_ref().map(Arc::clone),
                 state.lifecycle,
                 state.async_state.clone(),
                 state.weak_parent.clone(),
+                state.com_context.clone(),
             )
         };
         let cloned_value = value_arc.map(|v| Arc::new((*v).clone()));
@@ -3050,6 +3241,7 @@ impl Clone for DynWinRTValue {
                 async_state,
                 weak_parent,
                 composition_link: None,
+                com_context,
             }),
             owner: self.owner,
             access_any_thread: self.access_any_thread,
@@ -3503,6 +3695,7 @@ impl Drop for DynWinRTValue {
             std::mem::forget(state.value.take());
             std::mem::forget(state.async_state.take());
             std::mem::forget(state.weak_parent.take());
+            std::mem::forget(state.com_context.take());
             log_unsafe_native_owner_drop();
         }
     }
@@ -3591,7 +3784,8 @@ fn delegate_helper<'py>(
 }
 
 pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<()> {
-    if managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0 {
+    if total_managed_apartment_depth() == 0 && ACTIVE_PROJECTED_SCOPES.load(Ordering::Acquire) == 0
+    {
         return Ok(());
     }
     if let Some(track) = TRACK_NATIVE.get(py) {
@@ -3606,14 +3800,31 @@ pub(crate) fn tracked_detached_value(
     py: Python<'_>,
     detached: DetachedValue,
 ) -> PyResult<Py<DynWinRTValue>> {
+    tracked_detached_value_impl(py, detached, None)
+}
+
+pub(crate) fn tracked_detached_value_with_com_context(
+    py: Python<'_>,
+    detached: DetachedValue,
+    com_context: crate::com_borrowed::RetainedComContextSlot,
+) -> PyResult<Py<DynWinRTValue>> {
+    tracked_detached_value_impl(py, detached, Some(com_context))
+}
+
+fn tracked_detached_value_impl(
+    py: Python<'_>,
+    detached: DetachedValue,
+    com_context: Option<crate::com_borrowed::RetainedComContextSlot>,
+) -> PyResult<Py<DynWinRTValue>> {
     let owns_native = detached.value.contains_com_references();
     let output = Py::new(
         py,
-        DynWinRTValue::new_managed_with_policy(
+        DynWinRTValue::new_managed_with_policy_and_com_context(
             detached.value,
             detached.access_any_thread,
             detached.release_any_thread,
             detached.weak_parent,
+            com_context,
         ),
     )?;
     if owns_native {
@@ -3695,7 +3906,7 @@ pub(crate) fn callback_native_argument(
         let is_agile =
             detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
         let output = Py::new(py, DynWinRTValue::new_managed(value, is_agile))?;
-        if !is_agile && managed_apartment_depth() > 0 {
+        if !is_agile && total_managed_apartment_depth() > 0 {
             let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
                 PyRuntimeError::new_err("native callback lifetime tracker is missing")
             })?;
@@ -3876,6 +4087,7 @@ impl DynWinRTValue {
                 async_state: shared,
                 weak_parent: None,
                 composition_link: None,
+                com_context: None,
             }),
             owner: None,
             access_any_thread: false,
@@ -3894,6 +4106,22 @@ impl DynWinRTValue {
         release_any_thread: bool,
         weak_parent: Option<WeakParent>,
     ) -> Self {
+        Self::new_managed_with_policy_and_com_context(
+            value,
+            access_any_thread,
+            release_any_thread,
+            weak_parent,
+            None,
+        )
+    }
+
+    fn new_managed_with_policy_and_com_context(
+        value: dynwinrt::WinRTValue,
+        access_any_thread: bool,
+        release_any_thread: bool,
+        weak_parent: Option<WeakParent>,
+        com_context: Option<crate::com_borrowed::RetainedComContextSlot>,
+    ) -> Self {
         let owner = current_native_owner_thread(value.contains_com_references());
         let shared = Self::async_state_for_with_agility(&value, access_any_thread);
         Self {
@@ -3903,6 +4131,7 @@ impl DynWinRTValue {
                 async_state: shared,
                 weak_parent,
                 composition_link: None,
+                com_context,
             }),
             owner,
             access_any_thread,
@@ -4168,6 +4397,77 @@ impl DynWinRTValue {
                 value.get_type_kind()
             ))),
         }
+    }
+
+    /// Extract an owned `+1` `IUnknown` and any retained borrowed-copy COM
+    /// context slot from a live COM-object `DynWinRTValue`, enforcing apartment
+    /// and borrowed-copy idle checks off-GIL (Rust-internal WinRT↔COM bridge).
+    pub(crate) fn extract_com_iunknown_with_context(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+    ) -> PyResult<(IUnknown, Option<crate::com_borrowed::OwnedContextSlot>)> {
+        let current = self.probe_access_owner();
+        let (value_arc, com_context) = {
+            let state = self.lock_state()?;
+            self.ensure_live_state(&state, current)?;
+            let value_arc = state
+                .value
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(released_receiver_error)?;
+            (value_arc, state.com_context.clone())
+        };
+        let slot = com_context
+            .as_ref()
+            .map(|ctx| ctx.clone_slot_on_owner_thread(operation))
+            .transpose()?;
+        drop(com_context);
+        let kind_err = match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => None,
+            dynwinrt::WinRTValue::Async(_) => None,
+            other => Some(PyTypeError::new_err(format!(
+                "{operation} requires a live COM object DynWinRTValue, got {}",
+                value_kind(other)
+            ))),
+        };
+        if let Some(err) = kind_err {
+            if let Some(slot) = slot {
+                detach_native(py, slot, drop);
+            }
+            return Err(err);
+        }
+        let extracted = detach_native(
+            py,
+            crate::com_automation::NativeSend((value_arc, slot)),
+            |crate::com_automation::NativeSend((value_arc, slot))| {
+                let unk = match &*value_arc {
+                    dynwinrt::WinRTValue::Object(object) => object.clone(),
+                    dynwinrt::WinRTValue::Async(info) => info
+                        .info
+                        .cast::<IUnknown>()
+                        .map_err(dynwinrt::Error::WindowsError)?,
+                    _ => unreachable!("checked above"),
+                };
+                if let Some(ref s) = slot {
+                    s.ensure_tracked_idle_off_gil(&unk)?;
+                } else if dynwinrt::com::borrowed::has_live_contexts()?
+                    && let Some(id) = dynwinrt::com::borrowed::Identity::lookup(&unk)?
+                {
+                    id.ensure_idle()?;
+                }
+                Ok::<
+                    crate::com_automation::NativeSend<(
+                        IUnknown,
+                        Option<crate::com_borrowed::OwnedContextSlot>,
+                    )>,
+                    dynwinrt::Error,
+                >(crate::com_automation::NativeSend((unk, slot)))
+            },
+        )
+        .map_err(crate::com::map_com_error)?
+        .0;
+        Ok(extracted)
     }
 
     #[cfg(test)]
@@ -4895,7 +5195,7 @@ impl DynWinRTValue {
     /// cleanup without double-releasing COM references.
     fn release(&self) -> PyResult<()> {
         let current = self.probe_release_owner();
-        let (composition_link, shared, weak_parent, value) = {
+        let (composition_link, shared, weak_parent, value, com_context) = {
             let mut state = self.lock_state()?;
             if matches!(state.lifecycle, Lifecycle::Released) {
                 return Ok(());
@@ -4911,8 +5211,9 @@ impl DynWinRTValue {
             let shared = state.async_state.take();
             let weak_parent = state.weak_parent.take();
             let value = state.value.take();
+            let com_context = state.com_context.take();
             state.lifecycle = Lifecycle::Released;
-            (composition_link, shared, weak_parent, value)
+            (composition_link, shared, weak_parent, value, com_context)
         };
         if let Some(shared) = shared {
             shared.clear_raw_progress();
@@ -4920,6 +5221,7 @@ impl DynWinRTValue {
         drop(composition_link);
         drop(value);
         drop(weak_parent);
+        drop(com_context);
         Ok(())
     }
 
@@ -5068,21 +5370,10 @@ impl DynWinRTValue {
     }
 
     fn identity_raw(slf: &Bound<'_, Self>) -> PyResult<i64> {
-        let receiver = pin_object_receiver(slf, "identity_raw()")?;
-        detach_native(slf.py(), &receiver, |receiver| {
-            receiver
-                .cast::<IUnknown>()
-                .map(|identity| identity.as_raw() as usize as i64)
-        })
-        .map_err(map_windows_error)
-    }
-
-    /// COM QueryInterface — cast to a different interface.
-    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();
-        let (value_arc, weak_parent) = {
+        let (value_arc, com_context) = {
             let state = receiver_cell.lock_state()?;
             receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
@@ -5090,7 +5381,55 @@ impl DynWinRTValue {
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            (value_arc, state.weak_parent.clone())
+            (value_arc, state.com_context.clone())
+        };
+        let receiver = match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                PinnedReceiver::Object(object.clone())
+            }
+            dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
+            other => {
+                return Err(non_object_receiver_error(
+                    "identity_raw()",
+                    value_kind(other),
+                ));
+            }
+        };
+        detach_native(py, (&receiver, com_context), |(receiver, com_context)| {
+            if let Some(ref ctx) = com_context {
+                match receiver {
+                    PinnedReceiver::Object(object) => ctx.ensure_tracked_idle_off_gil(object)?,
+                    PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                }
+            }
+            let identity = match receiver {
+                PinnedReceiver::Object(object) => object.cast::<IUnknown>(),
+                PinnedReceiver::Async(info) => info.info.cast::<IUnknown>(),
+            }
+            .map_err(dynwinrt::Error::WindowsError)?;
+            Ok::<i64, dynwinrt::Error>(identity.as_raw() as usize as i64)
+        })
+        .map_err(map_dynwinrt_error)
+    }
+
+    /// COM QueryInterface — cast to a different interface.
+    fn cast(slf: &Bound<'_, Self>, iid: &WinGUID) -> PyResult<Py<DynWinRTValue>> {
+        let py = slf.py();
+        let receiver_cell = slf.get();
+        let current = receiver_cell.probe_access_owner();
+        let (value_arc, weak_parent, com_context) = {
+            let state = receiver_cell.lock_state()?;
+            receiver_cell.ensure_live_state(&state, current)?;
+            let value_arc = state
+                .value
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(released_receiver_error)?;
+            (
+                value_arc,
+                state.weak_parent.clone(),
+                state.com_context.clone(),
+            )
         };
         let has_owner = receiver_cell.owner.is_some();
         let access_any_thread = receiver_cell.access_any_thread;
@@ -5100,24 +5439,44 @@ impl DynWinRTValue {
                 PinnedReceiver::Object(object.clone())
             }
             dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
-            other => return Err(non_object_receiver_error("cast()", value_kind(other))),
+            other => {
+                return Err(non_object_receiver_error("cast()", value_kind(other)));
+            }
         };
         let iid = iid.0;
-        let mut value = detach_native(py, &receiver, move |receiver| {
-            let casted = receiver.query(&iid)?;
-            if has_owner {
-                Ok(DetachedValue::with_thread_policy(
-                    casted,
-                    access_any_thread,
-                    release_any_thread,
-                ))
-            } else {
-                DetachedValue::resolve_with_policy(casted, release_any_thread)
-            }
-        })
+        let (mut value, com_context) = detach_native(
+            py,
+            (&receiver, com_context),
+            move |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match receiver {
+                        PinnedReceiver::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?
+                        }
+                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                    }
+                }
+                let casted = receiver.query(&iid)?;
+                let detached = if has_owner {
+                    DetachedValue::with_thread_policy(casted, access_any_thread, release_any_thread)
+                } else {
+                    DetachedValue::resolve_with_policy(casted, release_any_thread)?
+                };
+                Ok::<
+                    (
+                        DetachedValue,
+                        Option<crate::com_borrowed::RetainedComContextSlot>,
+                    ),
+                    dynwinrt::Error,
+                >((detached, com_context))
+            },
+        )
         .map_err(map_dynwinrt_error)?;
         value.weak_parent = weak_parent;
-        tracked_detached_value(py, value)
+        match com_context {
+            Some(ctx) => tracked_detached_value_with_com_context(py, value, ctx),
+            None => tracked_detached_value(py, value),
+        }
     }
 
     /// Query the aggregated base (`inner`) implementation of `iid`, bypassing
@@ -5127,7 +5486,7 @@ impl DynWinRTValue {
         let py = slf.py();
         let receiver_cell = slf.get();
         let current = receiver_cell.probe_access_owner();
-        let (value_arc, weak_parent) = {
+        let (value_arc, weak_parent, com_context) = {
             let state = receiver_cell.lock_state()?;
             receiver_cell.ensure_live_state(&state, current)?;
             let value_arc = state
@@ -5135,7 +5494,11 @@ impl DynWinRTValue {
                 .as_ref()
                 .map(Arc::clone)
                 .ok_or_else(released_receiver_error)?;
-            (value_arc, state.weak_parent.clone())
+            (
+                value_arc,
+                state.weak_parent.clone(),
+                state.com_context.clone(),
+            )
         };
         let has_owner = receiver_cell.owner.is_some();
         let access_any_thread = receiver_cell.access_any_thread;
@@ -5145,24 +5508,44 @@ impl DynWinRTValue {
                 PinnedReceiver::Object(object.clone())
             }
             dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
-            other => return Err(non_object_receiver_error("cast_base()", value_kind(other))),
+            other => {
+                return Err(non_object_receiver_error("cast_base()", value_kind(other)));
+            }
         };
         let iid = iid.0;
-        let mut value = detach_native(py, &receiver, move |receiver| {
-            let casted = receiver.query_base(&iid)?;
-            if has_owner {
-                Ok(DetachedValue::with_thread_policy(
-                    casted,
-                    access_any_thread,
-                    release_any_thread,
-                ))
-            } else {
-                DetachedValue::resolve_with_policy(casted, release_any_thread)
-            }
-        })
+        let (mut value, com_context) = detach_native(
+            py,
+            (&receiver, com_context),
+            move |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match receiver {
+                        PinnedReceiver::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?
+                        }
+                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                    }
+                }
+                let casted = receiver.query_base(&iid)?;
+                let detached = if has_owner {
+                    DetachedValue::with_thread_policy(casted, access_any_thread, release_any_thread)
+                } else {
+                    DetachedValue::resolve_with_policy(casted, release_any_thread)?
+                };
+                Ok::<
+                    (
+                        DetachedValue,
+                        Option<crate::com_borrowed::RetainedComContextSlot>,
+                    ),
+                    dynwinrt::Error,
+                >((detached, com_context))
+            },
+        )
         .map_err(map_dynwinrt_error)?;
         value.weak_parent = weak_parent;
-        tracked_detached_value(py, value)
+        match com_context {
+            Some(ctx) => tracked_detached_value_with_com_context(py, value, ctx),
+            None => tracked_detached_value(py, value),
+        }
     }
 
     /// Invoke metadata-described Invoke on an IUnknown-rooted WinRT delegate.

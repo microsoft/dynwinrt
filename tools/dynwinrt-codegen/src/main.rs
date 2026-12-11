@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod com_output_js;
+mod com_output_py;
 mod native_dll_output;
 mod output_tx;
 mod python_output_paths;
@@ -200,6 +201,10 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         winmd: String,
 
+        /// Target language (`js` or `py`). Defaults to `js`.
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
+
         /// Emit one machine-readable JSON object.
         #[arg(long)]
         json: bool,
@@ -223,6 +228,10 @@ enum Commands {
         /// Directory receiving deterministic JSON, CSV, and Markdown reports.
         #[arg(long, value_name = "DIR")]
         output_dir: String,
+
+        /// Target language (`js` or `py`). Defaults to `js`.
+        #[arg(long, default_value = "js", value_parser = ["js", "py"])]
+        lang: String,
 
         /// Also emit large JSON duplicates of interface/type/shape CSV datasets.
         #[arg(long)]
@@ -375,6 +384,8 @@ enum Commands {
 #[derive(Debug, Serialize)]
 struct ComCensusResult {
     metadata: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lang: Option<String>,
     eligible_interfaces: usize,
     complete_interfaces: usize,
     incomplete_interfaces: usize,
@@ -388,7 +399,8 @@ fn main() {
     }
 }
 
-fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
+fn run_com_census(winmd: &str, lang: &str, json: bool) -> Result<(), String> {
+    let census_lang = com::capability::CensusLang::from_cli(lang)?;
     let session = com_metadata::ComMetadataSession::open(winmd)
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
     let interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session);
@@ -402,13 +414,22 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
         .collect::<Vec<_>>();
     let complete = eligible
         .iter()
-        .filter(|interface| {
-            com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+        .filter(|interface| match census_lang {
+            com::capability::CensusLang::Js => {
+                com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
+                    .is_ok()
+            }
+            com::capability::CensusLang::Py => {
+                com::generate_complete_py_com_interface_files_with_session(
+                    interface, winmd, &session,
+                )
                 .is_ok()
+            }
         })
         .count();
     let result = ComCensusResult {
         metadata: winmd.to_string(),
+        lang: (census_lang != com::capability::CensusLang::Js).then(|| lang.to_string()),
         eligible_interfaces: eligible.len(),
         complete_interfaces: complete,
         incomplete_interfaces: eligible.len() - complete,
@@ -424,9 +445,14 @@ fn run_com_census(winmd: &str, json: bool) -> Result<(), String> {
             serde_json::to_string(&result)
                 .map_err(|error| format!("Failed to serialize COM census: {error}"))?
         );
-    } else {
+    } else if census_lang == com::capability::CensusLang::Js {
         println!(
             "Classic COM complete interfaces: {}/{} ({:.6}%)",
+            result.complete_interfaces, result.eligible_interfaces, result.coverage_percent
+        );
+    } else {
+        println!(
+            "Classic COM complete interfaces ({lang}): {}/{} ({:.6}%)",
             result.complete_interfaces, result.eligible_interfaces, result.coverage_percent
         );
     }
@@ -636,8 +662,8 @@ fn run() -> Result<(), String> {
         Commands::Capabilities => {
             print_capabilities();
         }
-        Commands::ComCensus { winmd, json } => {
-            run_com_census(&winmd, json)?;
+        Commands::ComCensus { winmd, lang, json } => {
+            run_com_census(&winmd, &lang, json)?;
         }
         Commands::Win32Census { winmd, json } => {
             win32_census::run(&winmd, json)?;
@@ -645,12 +671,15 @@ fn run() -> Result<(), String> {
         Commands::ComCapabilityCensus {
             winmd,
             output_dir,
+            lang,
             large_json,
         } => {
-            let report = com::capability::generate_capability_report(
+            let census_lang = com::capability::CensusLang::from_cli(&lang)?;
+            let report = com::capability::generate_capability_report_for_lang(
                 Path::new(&winmd),
                 Path::new(&output_dir),
                 large_json,
+                census_lang,
             )?;
             println!(
                 "{}",
@@ -1242,11 +1271,7 @@ fn run() -> Result<(), String> {
                     "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
                 ));
             }
-            // Fail loud: classic-COM codegen only emits `.js` + `.d.ts`
-            // today. If the user asked for a different language
-            // (e.g. `--lang py`) but any requested target resolved to a
-            // classic-COM interface, reject the combination up front.
-            if lang != "js" && has_com_selection {
+            if !matches!(lang.as_str(), "js" | "py") && has_com_selection {
                 let mut offenders: Vec<String> = Vec::new();
                 if native_audio_completion {
                     offenders.push("Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync (native COM completion)".into());
@@ -1265,14 +1290,24 @@ fn run() -> Result<(), String> {
                 }
                 return Err(format!(
                     "`--lang {}` is not supported for classic-COM interfaces \
-                         (they emit only `.js` + `.d.ts` today). \
-                         Offending inputs: {}. Re-run with `--lang js`, or split the \
-                         invocation so the WinRT classes are generated with `--lang {}` and \
-                         the COM classes with `--lang js`.",
+                         (use `--lang js` or `--lang py`). \
+                         Offending inputs: {}.",
                     lang,
                     offenders.join(", "),
-                    lang
                 ));
+            }
+            if lang == "py" && has_com_selection {
+                let layout =
+                    PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
+                let has_existing_winrt =
+                    output_view.is_file(layout.package_prefix().join("__init__.py"));
+                if !has_winrt_selection && !has_existing_winrt && bootstrap.is_some() {
+                    return Err(
+                        "--winappsdk-version requires a WinRT package in src/<import_name>/; \
+                         generate WinRT targets or omit --winappsdk-version."
+                            .into(),
+                    );
+                }
             }
 
             if !has_winrt_selection
@@ -1356,9 +1391,192 @@ fn run() -> Result<(), String> {
                 }
             }
 
+            // Classic COM occupies its own `com/` subpackage so its symbols
+            // cannot collide with or leak into the WinRT root surface.
+            if has_com_selection && lang == "py" {
+                let com_view = output_view.scoped("com");
+                let com_session = get_com_session()
+                    .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
+
+                let mut generated = Vec::with_capacity(
+                    com_interfaces.len()
+                        + com_coclasses.len()
+                        + usize::from(native_audio_completion),
+                );
+                if native_audio_completion {
+                    let out =
+                        com::generate_py_audio_completion_files_with_session(&winmd, com_session)?;
+                    let module = com::canonical_py_module_path(
+                        com_metadata::completion::AUDIO_NAMESPACE,
+                        com_metadata::completion::AUDIO_EXPORT,
+                    )?;
+                    let mut files = vec![(format!("{module}.py"), out.py)];
+                    if pyi {
+                        files.push((format!("{module}.pyi"), out.pyi));
+                    }
+                    files.extend(out.extra_files);
+                    generated.push(com_output_py::PlannedPyComRoot {
+                        root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
+                        name: com_metadata::completion::AUDIO_EXPORT.into(),
+                        files,
+                    });
+                }
+                for com_iface in &com_interfaces {
+                    let root = format!(
+                        "{}.{}",
+                        com_iface.interface.namespace, com_iface.interface.name
+                    );
+                    let name = com_iface.interface.name.clone();
+                    let out = com::generate_py_com_interface_files_with_session(
+                        com_iface,
+                        &winmd,
+                        com_session,
+                    )
+                    .map_err(|safe_error| {
+                        format!(
+                            "Classic-COM Python safe codegen for {root} failed: {safe_error}. \
+                             (*Unsafe raw companions are not yet available for `--lang py`; \
+                             use `--lang js` for unsafe COM companions.)"
+                        )
+                    })?;
+                    let module =
+                        com::canonical_py_module_path(&com_iface.interface.namespace, &name)?;
+                    let mut files = vec![(format!("{module}.py"), out.py)];
+                    if pyi {
+                        files.push((format!("{module}.pyi"), out.pyi));
+                    }
+                    files.extend(out.extra_files);
+                    generated.push(com_output_py::PlannedPyComRoot { root, name, files });
+                }
+                for coclass in &com_coclasses {
+                    let root = format!("{}.{}", coclass.namespace, coclass.name);
+                    let out = com::generate_py_com_coclass_files_with_session(
+                        coclass,
+                        &winmd,
+                        com_session,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Classic-COM Python coclass codegen for {} failed: {}",
+                            coclass.name, e
+                        )
+                    })?;
+                    let module = com::canonical_py_module_path(&coclass.namespace, &coclass.name)?;
+                    let mut files = vec![(format!("{module}.py"), out.py)];
+                    if pyi {
+                        files.push((format!("{module}.pyi"), out.pyi));
+                    }
+                    files.extend(out.extra_files);
+                    generated.push(com_output_py::PlannedPyComRoot {
+                        root,
+                        name: coclass.name.clone(),
+                        files,
+                    });
+                }
+
+                let (planned_files, root_files) =
+                    com_output_py::collect_planned_py_com_files(&generated, pyi)?;
+
+                if !dry_run {
+                    com_view.ensure_safe_parent(".dynwinrt-write-check")?;
+                    let manifest_update = com_output_py::prepare_py_com_manifest_view(
+                        &com_view,
+                        &root_files,
+                        &planned_files,
+                        pyi,
+                    )?;
+                    let remove_py_typed = manifest_update.remove_py_typed;
+                    com_output_py::apply_py_com_manifest_view(&com_view, manifest_update)?;
+                    if !pyi {
+                        com_output_py::remove_generated_py_com_stubs_view(
+                            &com_view,
+                            remove_py_typed,
+                        )?;
+                    }
+                    for (file_name, content) in &planned_files {
+                        com_view.ensure_safe_destination(file_name)?;
+                        com_view
+                            .write_str(file_name, content)
+                            .map_err(|e| format!("Failed to write {}: {}", file_name, e))?;
+                    }
+                    let warn_paths =
+                        com_output_py::write_py_com_package_indexes_view(&com_view, pyi)?;
+                    python_output_paths::warn(final_output_dir, &warn_paths)?;
+                } else {
+                    let mut dry_run_paths = BTreeSet::new();
+                    for file in planned_files.keys() {
+                        let rel = Path::new("com").join(file);
+                        dry_run_paths.insert(rel.clone());
+                        let mut parent = rel.parent();
+                        while let Some(dir) = parent
+                            && !dir.as_os_str().is_empty()
+                        {
+                            dry_run_paths.insert(dir.join("__init__.py"));
+                            if pyi {
+                                dry_run_paths.insert(dir.join("__init__.pyi"));
+                            }
+                            parent = dir.parent();
+                        }
+                    }
+                    python_output_paths::warn(
+                        final_output_dir,
+                        &dry_run_paths.into_iter().collect::<Vec<_>>(),
+                    )?;
+                }
+
+                for output in &generated {
+                    if dry_run {
+                        println!("[dry-run] Would generate {} (Python COM)", output.name);
+                    } else {
+                        let main_count = if pyi { 2 } else { 1 };
+                        let emitted = output
+                            .files
+                            .iter()
+                            .filter(|(f, _)| pyi || !f.ends_with(".pyi"))
+                            .count();
+                        println!(
+                            "Generated {} ({} primary + {} extras, Python COM)",
+                            output.name,
+                            main_count,
+                            emitted.saturating_sub(main_count)
+                        );
+                    }
+                }
+
+                if !has_winrt_selection {
+                    let mut emitted_wheel: Option<PathBuf> = None;
+                    if !dry_run {
+                        if let Some(bootstrap) = bootstrap {
+                            bootstrap.write(&output_view, pyi)?;
+                        }
+                        if let Some(native_dlls) = native_dlls {
+                            native_dlls.write(&output_view, pyi)?;
+                        }
+                        emitted_wheel = finalize_python_packaging_and_wheel_view(
+                            &output_view,
+                            output_transaction.as_ref(),
+                            final_output_dir,
+                            emit_wheel,
+                            false,
+                            pyi,
+                            true,
+                        )?;
+                    }
+                    drop(com_view);
+                    drop(output_view);
+                    if let Some(transaction) = output_transaction.take() {
+                        transaction.commit()?;
+                    }
+                    if let Some(wheel_path) = emitted_wheel {
+                        println!("Emitted wheel {}", wheel_path.display());
+                    }
+                    return Ok(());
+                }
+            }
+
             // Classic COM occupies its own ESM subpackage so its symbols
             // cannot collide with or leak into the WinRT root barrel.
-            if has_com_selection {
+            if has_com_selection && lang == "js" {
                 let com_view = output_view.scoped("com");
                 let mut unsafe_metadata = None;
                 let com_session = get_com_session()
@@ -1787,54 +2005,15 @@ fn run() -> Result<(), String> {
             }
             let mut emitted_wheel: Option<PathBuf> = None;
             if lang == "py" && !dry_run {
-                write_python_pyinstaller_hooks_view(&output_view, final_output_dir)?;
-                write_python_package_manifest_view(&output_view, final_output_dir)?;
-                let previous_emitted_wheel = read_python_emitted_wheel_view(&output_view)?;
-                let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
-                if emit_wheel {
-                    let metadata =
-                        python_distribution_metadata_view(&output_view, final_output_dir)?;
-                    if let Some(transaction) = output_transaction.as_ref() {
-                        let src_key = com::windows_relative_path_key("src")?;
-                        let pkg_key = com::windows_relative_path_key(&format!(
-                            "src/{}",
-                            metadata.import_name
-                        ))?;
-                        let dist_key = com::windows_relative_path_key("dist")?;
-                        for link in transaction.retained_links() {
-                            if link.windows_key == src_key
-                                || link.windows_key == pkg_key
-                                || link.windows_key.starts_with(&format!("{pkg_key}/"))
-                                || link.windows_key == dist_key
-                                || link.windows_key.starts_with(&format!("{dist_key}/"))
-                            {
-                                return Err(format!(
-                                    "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
-                                    link.display_path
-                                ));
-                            }
-                        }
-                    }
-                    let wheel_rel = python_wheel::emit_wheel(
-                        &output_view,
-                        &metadata,
-                        previous_emitted_wheel.as_deref(),
-                    )?;
-                    if let Some(name) = wheel_rel.file_name().and_then(|n| n.to_str()) {
-                        recorded_emitted_wheel = Some(name.to_string());
-                    }
-                    emitted_wheel = Some(final_output_dir.join(&wheel_rel));
-                }
-                write_python_generator_metadata_view(&output_view, recorded_emitted_wheel)?;
-                let all_freshly_written = output_transaction
-                    .as_ref()
-                    .is_some_and(|transaction| !transaction.had_existing_output);
-                let files = write_python_generated_inventory_with_freshness_view(
+                emitted_wheel = finalize_python_packaging_and_wheel_view(
                     &output_view,
+                    output_transaction.as_ref(),
+                    final_output_dir,
+                    emit_wheel,
+                    true,
                     pyi,
-                    all_freshly_written,
+                    false,
                 )?;
-                python_output_paths::warn(final_output_dir, &files)?;
             }
             drop(output_view);
             if let Some(transaction) = output_transaction.take() {
@@ -7736,14 +7915,25 @@ fn python_distribution_metadata_view(
     let distribution_name = import_name.replace('_', "-");
     let version = env!("CARGO_PKG_VERSION");
     let pkg_prefix = layout.package_prefix();
-    let namespace_packages = if output.is_dir(&pkg_prefix) {
+    let include_com_package = is_manifest_owned_py_com_dir_view(output, Path::new("com"));
+    let has_winrt_package = output.is_file(pkg_prefix.join("__init__.py")) || !include_com_package;
+    if has_winrt_package && include_com_package {
+        python_wheel::check_mixed_com_collision(output, &pkg_prefix, import_name)?;
+    }
+    let namespace_packages = if has_winrt_package && output.is_dir(&pkg_prefix) {
         collect_python_namespace_packages_view(&output.scoped(&pkg_prefix))?
     } else {
         Vec::new()
     };
     let winappsdk = output.is_file(winappsdk_output::MANIFEST);
+    if winappsdk && !has_winrt_package {
+        return Err(
+            "Windows App SDK bootstrap packaging requires a WinRT package in src/<import_name>/"
+                .into(),
+        );
+    }
     let platform_tags = effective_python_platform_tags_view(output)?;
-    Ok(package::PythonDistributionMetadata::new(
+    let metadata = package::PythonDistributionMetadata::with_packages(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
             import_name,
@@ -7753,7 +7943,77 @@ fn python_distribution_metadata_view(
         },
         winappsdk,
         &platform_tags,
-    ))
+        has_winrt_package,
+        include_com_package,
+    );
+    metadata.top_level_packages()?;
+    Ok(metadata)
+}
+
+fn finalize_python_packaging_and_wheel_view(
+    output_view: &OutputView<'_>,
+    output_transaction: Option<&OutputTransaction>,
+    final_output_dir: &Path,
+    emit_wheel: bool,
+    write_winrt_inventory: bool,
+    pyi: bool,
+    mark_com_owns_root_manifest: bool,
+) -> Result<Option<PathBuf>, String> {
+    let layout = PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
+    if output_view.is_file(layout.package_prefix().join("__init__.py")) {
+        write_python_pyinstaller_hooks_view(output_view, final_output_dir)?;
+    }
+    write_python_package_manifest_view(output_view, final_output_dir)?;
+    if mark_com_owns_root_manifest {
+        com_output_py::mark_py_com_owns_root_manifest_view(&output_view.scoped("com"))?;
+    }
+    let previous_emitted_wheel = read_python_emitted_wheel_view(output_view)?;
+    let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
+    let mut emitted_wheel = None;
+    if emit_wheel {
+        let metadata = python_distribution_metadata_view(output_view, final_output_dir)?;
+        if let Some(transaction) = output_transaction {
+            let src_key = com::windows_relative_path_key("src")?;
+            let pkg_key = com::windows_relative_path_key(&format!("src/{}", metadata.import_name))?;
+            let com_key = com::windows_relative_path_key("com")?;
+            let dist_key = com::windows_relative_path_key("dist")?;
+            for link in transaction.retained_links() {
+                let in_winrt = metadata.has_winrt_package
+                    && (link.windows_key == src_key
+                        || link.windows_key == pkg_key
+                        || link.windows_key.starts_with(&format!("{pkg_key}/")));
+                let in_com = metadata.include_com_package
+                    && (link.windows_key == com_key
+                        || link.windows_key.starts_with(&format!("{com_key}/")));
+                let in_dist = link.windows_key == dist_key
+                    || link.windows_key.starts_with(&format!("{dist_key}/"));
+                if in_winrt || in_com || in_dist {
+                    return Err(format!(
+                        "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
+                        link.display_path
+                    ));
+                }
+            }
+        }
+        let wheel_rel =
+            python_wheel::emit_wheel(output_view, &metadata, previous_emitted_wheel.as_deref())?;
+        if let Some(name) = wheel_rel.file_name().and_then(|n| n.to_str()) {
+            recorded_emitted_wheel = Some(name.to_string());
+        }
+        emitted_wheel = Some(final_output_dir.join(&wheel_rel));
+    }
+    write_python_generator_metadata_view(output_view, recorded_emitted_wheel)?;
+    if write_winrt_inventory {
+        let all_freshly_written =
+            output_transaction.is_some_and(|transaction| !transaction.had_existing_output);
+        let files = write_python_generated_inventory_with_freshness_view(
+            output_view,
+            pyi,
+            all_freshly_written,
+        )?;
+        python_output_paths::warn(final_output_dir, &files)?;
+    }
+    Ok(emitted_wheel)
 }
 
 fn cleanup_legacy_python_packaging_files_view(output: &OutputView<'_>) -> Result<(), String> {
@@ -7807,12 +8067,29 @@ fn write_python_package_manifest(output_dir: &Path, final_output_dir: &Path) -> 
     write_python_package_manifest_view(&OutputView::direct(output_dir), final_output_dir)
 }
 
+fn com_manifest_owns_root_manifest_view(output: &OutputView<'_>) -> Result<bool, String> {
+    let com_view = output.scoped("com");
+    Ok(com_output_py::read_py_com_manifest_view(&com_view)?
+        .is_some_and(|manifest| manifest.owns_root_manifest))
+}
+
+fn is_generated_python_manifest_owned_view(
+    output: &OutputView<'_>,
+    relative_path: &Path,
+) -> Result<bool, String> {
+    if python_inventory_contains_view(output, relative_path)? {
+        return Ok(true);
+    }
+    com_manifest_owns_root_manifest_view(output)
+}
+
 fn write_python_package_manifest_view(
     output: &OutputView<'_>,
     final_output_dir: &Path,
 ) -> Result<(), String> {
     for name in ["pyproject.toml", "_dynwinrt_build.py"] {
-        if output.exists(name) && !python_inventory_contains_view(output, Path::new(name))? {
+        if output.exists(name) && !is_generated_python_manifest_owned_view(output, Path::new(name))?
+        {
             return Err(format!(
                 "Refusing to overwrite existing non-generated manifest '{}'",
                 final_output_dir.join(name).display()
@@ -7938,7 +8215,10 @@ fn prepare_python_output_layout_view(
     let layout = PythonOutputLayout::new(&output.logical_root(), final_output)?;
     if output.is_file(PYTHON_GENERATOR_METADATA) {
         let previous = python_output_layout_view(output)?;
-        if previous.import_name != layout.import_name {
+        if previous.import_name != layout.import_name
+            && (output.is_file(PYTHON_GENERATED_INVENTORY)
+                || output.is_dir(previous.package_prefix()))
+        {
             // Validate retained resources before relocating their ownership records.
             winappsdk_output::prepare(output, "py", "dynwinrt", None)?;
             native_dll_output::prepare(output, "py", "dynwinrt", None)?;
@@ -8518,10 +8798,23 @@ fn is_safe_relative_path(path: &Path) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn is_manifest_owned_py_com_dir_view(output: &OutputView<'_>, rel_dir: &Path) -> bool {
+    rel_dir
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+        && rel_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("com"))
+        && output.is_file(rel_dir.join(com_output_py::COM_PY_MANIFEST_FILE))
+}
+
 fn is_generated_python_namespace_view(
     output: &OutputView<'_>,
     rel_dir: &Path,
 ) -> Result<bool, String> {
+    if is_manifest_owned_py_com_dir_view(output, rel_dir) {
+        return Ok(false);
+    }
     let init = rel_dir.join("__init__.py");
     if !output.is_file(&init) {
         return Ok(false);
@@ -13312,6 +13605,129 @@ from .third.facade import IWidgetHandlers as IWidgetHandlers, Stable as PublicSt
                 );
             }
         }
+    }
+
+    #[test]
+    fn python_collector_excludes_com_only_when_com_manifest_is_present() {
+        // Without com/.dynwinrt-com-py-manifest.json, a pure-WinRT `com/`
+        // generated namespace directory must remain tracked by the WinRT collector.
+        let pure_winrt = test_directory("pure-winrt-com-ns");
+        let com_dir = pure_winrt.join("com");
+        fs::create_dir_all(&com_dir).unwrap();
+        fs::write(com_dir.join("__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(
+            com_dir.join("widget.py"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+
+        let pure_files = collect_generated_python_files(&pure_winrt, false, false).unwrap();
+        assert!(
+            pure_files
+                .iter()
+                .any(|p| p == &Path::new("com").join("widget.py")),
+            "pure-WinRT com/ namespace must NOT be excluded without COM manifest: {pure_files:?}"
+        );
+
+        // Once com/.dynwinrt-com-py-manifest.json exists, the collector skips
+        // the Classic COM package directory.
+        fs::write(
+            com_dir.join(com_output_py::COM_PY_MANIFEST_FILE),
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        let with_com = collect_generated_python_files(&pure_winrt, false, false).unwrap();
+        assert!(
+            !with_com.iter().any(|p| p.starts_with("com")),
+            "recognized Classic COM com/ package must be excluded from WinRT inventory: {with_com:?}"
+        );
+    }
+
+    #[test]
+    fn winrt_stub_removal_and_cleanup_preserve_manifest_owned_com_and_clean_pure_winrt_com() {
+        // 1. Manifest-owned Classic COM under `com/` MUST be preserved by both
+        // `remove_all_generated_python_stubs` and `clean_python_generated_output`
+        // (even without a prior WinRT inventory file).
+        let with_com = test_directory("winrt-cleanup-preserves-com");
+        let com_nested = with_com.join("com/windows/win32/system/com");
+        fs::create_dir_all(&com_nested).unwrap();
+        let com_manifest = with_com
+            .join("com")
+            .join(com_output_py::COM_PY_MANIFEST_FILE);
+        fs::write(
+            &com_manifest,
+            "{\"version\":1,\"pyi\":true,\"owns_py_typed\":true,\"roots\":{}}\n",
+        )
+        .unwrap();
+        fs::write(with_com.join("com/__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(with_com.join("com/__init__.pyi"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(with_com.join("com/py.typed"), "").unwrap();
+        fs::write(
+            with_com.join("com/_com_runtime.pyi"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+        fs::write(
+            com_nested.join("i_sequential_stream.py"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+        fs::write(
+            com_nested.join("i_sequential_stream.pyi"),
+            GENERATED_PYTHON_HEADER,
+        )
+        .unwrap();
+
+        // Also seed a WinRT stub at root to confirm WinRT cleanup still works.
+        fs::write(
+            with_com.join("winrt_only.pyi"),
+            format!("{GENERATED_PYTHON_HEADER}class WinRT: ...\n"),
+        )
+        .unwrap();
+
+        remove_all_generated_python_stubs(&with_com).unwrap();
+        assert!(!with_com.join("winrt_only.pyi").exists());
+        assert!(com_manifest.is_file());
+        assert!(with_com.join("com/py.typed").is_file());
+        assert!(with_com.join("com/__init__.pyi").is_file());
+        assert!(with_com.join("com/_com_runtime.pyi").is_file());
+        assert!(com_nested.join("i_sequential_stream.pyi").is_file());
+
+        clean_python_generated_output(&with_com).unwrap();
+        assert!(com_manifest.is_file());
+        assert!(with_com.join("com/py.typed").is_file());
+        assert!(with_com.join("com/__init__.py").is_file());
+        assert!(with_com.join("com/__init__.pyi").is_file());
+        assert!(with_com.join("com/_com_runtime.pyi").is_file());
+        assert!(com_nested.join("i_sequential_stream.py").is_file());
+        assert!(com_nested.join("i_sequential_stream.pyi").is_file());
+
+        // 2. Pure-WinRT `com/` namespace (NO COM manifest) MUST still be cleaned
+        // by both `remove_all_generated_python_stubs` and `clean_python_generated_output`.
+        let pure_winrt = test_directory("winrt-cleanup-cleans-pure-com");
+        let pure_com = pure_winrt.join("com");
+        fs::create_dir_all(&pure_com).unwrap();
+        fs::write(pure_com.join("__init__.py"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(pure_com.join("__init__.pyi"), GENERATED_PYTHON_HEADER).unwrap();
+        fs::write(
+            pure_com.join("widget.py"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+        fs::write(
+            pure_com.join("widget.pyi"),
+            format!("{GENERATED_PYTHON_HEADER}class Widget: ...\n"),
+        )
+        .unwrap();
+
+        remove_all_generated_python_stubs(&pure_winrt).unwrap();
+        assert!(!pure_com.join("__init__.pyi").exists());
+        assert!(!pure_com.join("widget.pyi").exists());
+        assert!(pure_com.join("widget.py").is_file());
+
+        clean_python_generated_output(&pure_winrt).unwrap();
+        assert!(!pure_com.join("__init__.py").exists());
+        assert!(!pure_com.join("widget.py").exists());
     }
 
     #[test]

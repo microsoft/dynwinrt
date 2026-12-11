@@ -421,13 +421,22 @@ class PackageChecker:
     def check_exports(self, path, module):
         """Facade `_EXPORTS` maps names to `('.module', 'symbol')` lazy imports."""
         for node in module.tree.body:
-            if not (
-                isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Name) and target.id == "_EXPORTS" for target in node.targets)
-                and isinstance(node.value, ast.Dict)
+            if isinstance(node, ast.Assign) and any(
+                isinstance(target, ast.Name) and target.id == "_EXPORTS" for target in node.targets
             ):
+                value_node = node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "_EXPORTS"
+                and node.value is not None
+            ):
+                value_node = node.value
+            else:
                 continue
-            for value in node.value.values:
+            if not isinstance(value_node, ast.Dict):
+                continue
+            for value in value_node.values:
                 if not (
                     isinstance(value, ast.Tuple)
                     and len(value.elts) == 2
@@ -494,8 +503,14 @@ def main():
     problems = []
     for package in args.packages:
         checker = PackageChecker(package)
-        if not os.path.isfile(os.path.join(checker.root, "_runtime.py")):
-            print(f"{package}: not a generated Python package (no _runtime.py)", file=sys.stderr)
+        if not (
+            os.path.isfile(os.path.join(checker.root, "_runtime.py"))
+            or os.path.isfile(os.path.join(checker.root, "_com_runtime.py"))
+        ):
+            print(
+                f"{package}: not a generated Python package (no _runtime.py or _com_runtime.py)",
+                file=sys.stderr,
+            )
             return 2
         problems.extend(f"{package}: {problem}" for problem in checker.check())
     for problem in problems[: args.limit]:
