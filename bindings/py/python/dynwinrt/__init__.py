@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-from typing import TYPE_CHECKING as _TYPE_CHECKING
+import typing as _typing
 
 from . import dynwinrt as dynwinrt
 from .dynwinrt import *
@@ -16,8 +16,18 @@ from ._winappsdk import (
     init_winappsdk as init_winappsdk,
 )
 
-if _TYPE_CHECKING:
+if _typing.TYPE_CHECKING:
     from ._events import AsyncEventScope as AsyncEventScope
+else:
+
+    def __getattr__(name: str) -> object:
+        if name == "AsyncEventScope":
+            from ._events import AsyncEventScope
+
+            globals()["AsyncEventScope"] = AsyncEventScope
+            return AsyncEventScope
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __doc__ = dynwinrt.__doc__
 __all__ = [
@@ -27,15 +37,6 @@ __all__ = [
     "RUNTIME_CAPABILITIES",
     "WinAppSDKInitializeOptions",
 ]
-
-
-def __getattr__(name: str) -> object:
-    if name == "AsyncEventScope":
-        from ._events import AsyncEventScope
-
-        globals()["AsyncEventScope"] = AsyncEventScope
-        return AsyncEventScope
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
