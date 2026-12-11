@@ -179,6 +179,9 @@ pub(crate) fn log_progress_drain_timeout() {
 pub(crate) fn with_python_callback<R>(
     callback: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> Option<R> {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        return None;
+    }
     with_python_gate(true, callback)
 }
 
@@ -237,6 +240,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     INTERPRETER_ATEXIT_FINALIZING.store(true, Ordering::Release);
     PYTHON_SHUTTING_DOWN.store(true, Ordering::Release);
     crate::async_runtime::deactivate_all_async_gates();
+    crate::com_completion::close_all_completion_signals();
     let deadline = Instant::now().checked_add(crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT);
     let self_permits = CURRENT_THREAD_CALLBACK_PERMITS
         .try_with(Cell::get)
@@ -245,6 +249,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let min_self_active = self_permits.max(self_callback_depth);
     let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
+    crate::com_completion::drain_current_thread_completions_for_atexit(py);
     if !callbacks_idle || remaining_ops > 0 {
         unsafe {
             OutputDebugStringA(
@@ -287,6 +292,8 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     )?;
     close_native_callback_gate()?;
     crate::async_runtime::deactivate_all_async_gates();
+    crate::com_completion::close_all_completion_signals();
+    crate::com_completion::drain_current_thread_completions_for_atexit(py);
     runtime.call_method0("shutdown")?;
     Ok(())
 }

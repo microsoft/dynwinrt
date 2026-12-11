@@ -11,7 +11,14 @@ name = "dynwinrt"
 crate-type = ["cdylib"]
 
 [features]
-test-hooks = ["dynwinrt/test-hooks", "dep:tokio"]
+test-hooks = [
+    "dynwinrt/test-hooks",
+    "dep:tokio",
+    "windows/Win32_Media_Audio",
+    "windows/Win32_Media_Audio_Endpoints",
+    "windows/Win32_System_Com_StructuredStorage",
+    "windows/Win32_System_Threading",
+]
 
 [build-dependencies]
 pyo3-build-config = "0.30.1"
@@ -40,6 +47,10 @@ features = [
 [dev-dependencies.windows]
 version = ">=0.59, <=0.62"
 features = [
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
     "Win32_System_Threading",

@@ -28,6 +28,14 @@ use crate::com_automation::{
     has_pending_apartment_automation, safe_array_element_type_from_name,
     value_has_com_interfaces_off_gil, variant_has_com_interfaces_off_gil,
 };
+use crate::com_borrowed::{
+    DynComBitmapCopy, DynComBorrowedCopyPlan, DynComCapturePacketCopy, OwnedContextSlot,
+    borrowed_invalid_argument, ensure_slots_idle_off_gil, parse_context_effect,
+};
+use crate::com_completion::{
+    _dispatch_com_completion, DynComAsync, activate_audio_interface_async,
+    drain_com_apartment_completions, has_pending_apartment_completions,
+};
 use crate::com_input::{
     ApartmentArg, CLSCTX_ALL, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
     CLSCTX_REMOTE_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, ClsCtxArg,
@@ -135,6 +143,9 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
     let deadline = Instant::now() + FOREIGN_DROP_DRAIN_TIMEOUT;
     let mut drained_any = false;
     for _ in 0..1024 {
+        if drain_com_apartment_completions(py)? {
+            drained_any = true;
+        }
         if drain_com_apartment_capsules(py)? {
             drained_any = true;
         }
@@ -150,7 +161,8 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         if drain_foreign_com_drops(Some(py)) > 0 {
             drained_any = true;
         }
-        if has_pending_apartment_capsules()
+        if has_pending_apartment_completions()
+            || has_pending_apartment_capsules()
             || has_pending_apartment_allocations()
             || has_pending_apartment_automation()
             || has_pending_apartment_values()
@@ -1442,6 +1454,13 @@ impl DynComMethodSig {
         Ok(next)
     }
 
+    fn with_context_effect(&self, descriptor: &str) -> PyResult<Self> {
+        let effect = parse_context_effect(descriptor)?;
+        let mut next = self.clone();
+        next.native = next.native.with_context_effect(effect);
+        Ok(next)
+    }
+
     fn void_return(&self) -> Self {
         let mut next = self.clone();
         next.native = next.native.returns_void();
@@ -1603,22 +1622,27 @@ pub struct DynComMethodHandle {
     input_requires_exclusive: Arc<[bool]>,
 }
 
-/// Holds all pinned COM invocation inputs and leases so both normal completion
-/// and early argument-preparation errors drop `pinned_args` BEFORE `arg_pins`
-/// and `receiver_pin`, always while detached off the Python GIL.
+/// Holds all pinned COM invocation inputs, context slots, and leases so both
+/// normal completion and early argument-preparation errors drop `pinned_args`
+/// and context slots BEFORE `arg_pins` and `receiver_pin`, always off-GIL.
 struct DetachedInvokeCleanup {
     pinned_args: Vec<PinnedComArg>,
+    arg_slots: Vec<OwnedContextSlot>,
+    receiver_slot: Option<OwnedContextSlot>,
     arg_pins: Vec<ComInvocationPin>,
     receiver_pin: Option<ComInvocationPin>,
 }
 
-// Safety: holds only pure native COM/WinRT values and invocation leases; never
-// touches Python objects and is executed synchronously on the same OS thread.
+// Safety: holds only pure native COM/WinRT values, thread-checked context slots,
+// and invocation leases; never touches Python objects and executes synchronously
+// on the same OS thread.
 unsafe impl SameThreadNative for DetachedInvokeCleanup {}
 
 impl DetachedInvokeCleanup {
     fn release(self) {
         drop(self.pinned_args);
+        drop(self.arg_slots);
+        drop(self.receiver_slot);
         drop(self.arg_pins);
         drop(self.receiver_pin);
     }
@@ -1633,8 +1657,10 @@ impl DynComMethodHandle {
         operation: &str,
     ) -> PyResult<(*mut c_void, DetachedInvokeCleanup)> {
         drain_foreign_com_drops(Some(py));
-        let (raw_obj, receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
+        let (raw_obj, receiver_pin, receiver_slot) =
+            receiver.get().pin_receiver_with_context(operation)?;
         let mut pinned_args = Vec::new();
+        let mut arg_slots = Vec::new();
         let mut arg_pins = Vec::new();
         let prepare_res: PyResult<()> = (|| {
             if let Some(args) = args {
@@ -1661,17 +1687,20 @@ impl DynComMethodHandle {
                         .get(index)
                         .copied()
                         .unwrap_or(false);
-                    let (pinned_val, pin) = com_arg
+                    let (pinned_val, pin, slots) = com_arg
                         .get()
                         .pin_argument_with_mode(operation, exclusive_hint)?;
                     pinned_args.push(pinned_val);
                     arg_pins.push(pin);
+                    arg_slots.extend(slots);
                 }
             }
             Ok(())
         })();
         let cleanup = DetachedInvokeCleanup {
             pinned_args,
+            arg_slots,
+            receiver_slot: Some(receiver_slot),
             arg_pins,
             receiver_pin: Some(receiver_pin),
         };
@@ -1703,19 +1732,132 @@ impl DynComMethodHandle {
                         PinnedComArg::Shared(arc) => arc.0.clone(),
                     })
                     .collect();
-                let res = unsafe {
-                    method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
-                };
+                let res: dynwinrt::Result<
+                    Vec<(
+                        dynwinrt::com::Value,
+                        dynwinrt::com::PointerOutputKind,
+                        Option<OwnedContextSlot>,
+                    )>,
+                > = (|| {
+                    ensure_slots_idle_off_gil(&cleanup.arg_slots)?;
+                    let receiver_slot = cleanup
+                        .receiver_slot
+                        .as_ref()
+                        .ok_or_else(|| borrowed_invalid_argument("Missing receiver context"))?;
+                    let borrowed_view = unsafe { IUnknown::from_raw_borrowed(&raw_obj.0) }
+                        .ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                E_POINTER,
+                            ))
+                        })?;
+                    if method.has_context_effect() {
+                        let context =
+                            receiver_slot.get_or_create_identity_off_gil(borrowed_view)?;
+                        let managed = unsafe {
+                            dynwinrt::com::borrowed::invoke_managed(
+                                method,
+                                &context,
+                                borrowed_view,
+                                native_args.as_slice(),
+                            )
+                        }?;
+                        let owner = ComOwner::current();
+                        let output_context = managed.output_context;
+                        let mut out = Vec::with_capacity(managed.values.len());
+                        let mut iter = managed.values.into_iter();
+                        let attach_res: dynwinrt::Result<()> = (|| {
+                            for (value, kind) in iter.by_ref() {
+                                let retained_slot = if let Some(ref ctx) = output_context {
+                                    match (&value, kind) {
+                                        (
+                                            dynwinrt::com::Value::WinRt(
+                                                dynwinrt::WinRTValue::Object(obj),
+                                            ),
+                                            _,
+                                        ) => {
+                                            let slot =
+                                                OwnedContextSlot::for_object_off_gil(obj, owner);
+                                            slot.retain_identity_off_gil(ctx.clone())?;
+                                            Some(slot)
+                                        }
+                                        (
+                                            dynwinrt::com::Value::WinRt(
+                                                dynwinrt::WinRTValue::RawPtr(ptr),
+                                            ),
+                                            dynwinrt::com::PointerOutputKind::Com,
+                                        ) if !ptr.is_null() => {
+                                            let borrowed =
+                                                unsafe { IUnknown::from_raw_borrowed(ptr) }
+                                                    .ok_or_else(|| {
+                                                        borrowed_invalid_argument(
+                                                            "COM context output is null",
+                                                        )
+                                                    })?;
+                                            let slot = OwnedContextSlot::for_object_off_gil(
+                                                borrowed, owner,
+                                            );
+                                            if let Err(err) =
+                                                slot.retain_identity_off_gil(ctx.clone())
+                                            {
+                                                drop(unsafe { IUnknown::from_raw(*ptr) });
+                                                return Err(err);
+                                            }
+                                            Some(slot)
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                out.push((value, kind, retained_slot));
+                            }
+                            Ok(())
+                        })();
+                        drop(output_context);
+                        drop(context);
+                        if let Err(err) = attach_res {
+                            for (value, kind) in iter {
+                                if let (
+                                    dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
+                                    dynwinrt::com::PointerOutputKind::Com,
+                                ) = (value, kind)
+                                    && !ptr.is_null()
+                                {
+                                    drop(unsafe { IUnknown::from_raw(ptr) });
+                                }
+                            }
+                            for (value, kind, _) in out {
+                                if let (
+                                    dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(ptr)),
+                                    dynwinrt::com::PointerOutputKind::Com,
+                                ) = (value, kind)
+                                    && !ptr.is_null()
+                                {
+                                    drop(unsafe { IUnknown::from_raw(ptr) });
+                                }
+                            }
+                            return Err(err);
+                        }
+                        Ok(out)
+                    } else {
+                        receiver_slot.ensure_tracked_idle_off_gil(borrowed_view)?;
+                        let pairs = unsafe {
+                            method
+                                .invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
+                        }?;
+                        Ok(pairs.into_iter().map(|(v, k)| (v, k, None)).collect())
+                    }
+                })();
                 drop(native_args);
                 // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until all
                 // returned outputs are published and registered in the apartment.
-                let classified = res.map(|pairs| {
+                let classified = res.map(|triples| {
                     NativeSend(
-                        pairs
+                        triples
                             .into_iter()
-                            .map(|(value, kind)| {
+                            .map(|(value, kind, slot)| {
                                 let has_com = value_has_com_interfaces_off_gil(&value);
-                                (value, kind, has_com)
+                                (value, kind, has_com, slot)
                             })
                             .collect::<Vec<_>>(),
                     )
@@ -1724,8 +1866,8 @@ impl DynComMethodHandle {
             },
         );
         let published = match raw_results {
-            Ok(pairs) => {
-                DynComValue::from_invoke_outputs_detached(py, pairs.0, &self.output_contracts)
+            Ok(quads) => {
+                DynComValue::from_invoke_outputs_detached(py, quads.0, &self.output_contracts)
             }
             Err(err) => Err(map_com_error(err)),
         };
@@ -1788,7 +1930,19 @@ impl DynComMethodHandle {
                         PinnedComArg::Shared(arc) => arc.0.clone(),
                     })
                     .collect();
-                let res = unsafe { method.invoke_dispatch(raw_obj.0, native_args.as_slice()) };
+                let res = (|| {
+                    ensure_slots_idle_off_gil(&cleanup.arg_slots)?;
+                    if let Some(receiver_slot) = cleanup.receiver_slot.as_ref() {
+                        let borrowed_view = unsafe { IUnknown::from_raw_borrowed(&raw_obj.0) }
+                            .ok_or_else(|| {
+                                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                    E_POINTER,
+                                ))
+                            })?;
+                        receiver_slot.ensure_tracked_idle_off_gil(borrowed_view)?;
+                    }
+                    unsafe { method.invoke_dispatch(raw_obj.0, native_args.as_slice()) }
+                })();
                 drop(native_args);
                 // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until the
                 // invoke result is published and apartment-tracked.
@@ -2710,11 +2864,15 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_class::<DynComFormatEtc>()?;
     m.add_class::<DynComStgMedium>()?;
     m.add_class::<DynComAudioFormat>()?;
+    m.add_class::<DynComCapturePacketCopy>()?;
+    m.add_class::<DynComBitmapCopy>()?;
     m.add_class::<DynComType>()?;
     m.add_class::<DynComMethodSig>()?;
     m.add_class::<DynComInterface>()?;
     m.add_class::<DynComMethodHandle>()?;
     m.add_class::<DynComValue>()?;
+    m.add_class::<DynComBorrowedCopyPlan>()?;
+    m.add_class::<DynComAsync>()?;
 
     // Functions
     m.add_function(wrap_pyfunction!(initialize_com, &m)?)?;
@@ -2734,6 +2892,41 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(to_capsule, &m)?)?;
     m.add_function(wrap_pyfunction!(from_capsule, &m)?)?;
     m.add_function(wrap_pyfunction!(parse_guid_value, &m)?)?;
+    m.add_function(wrap_pyfunction!(activate_audio_interface_async, &m)?)?;
+    m.add_function(wrap_pyfunction!(_dispatch_com_completion, &m)?)?;
+
+    #[cfg(feature = "test-hooks")]
+    {
+        m.add_class::<crate::com_borrowed::DynComBorrowedCopyTestFixture>()?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_borrowed::_test_com_borrowed_descriptor,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_borrowed::_test_com_effect_descriptor,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_completion::test_hooks::_test_com_completion_configure,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_completion::test_hooks::_test_com_completion_stats,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_completion::test_hooks::_test_com_completion_release,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_completion::test_hooks::_test_com_completion_close_owner,
+            &m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            crate::com_completion::test_hooks::_test_com_completion_descriptor,
+            &m
+        )?)?;
+    }
 
     parent.add_submodule(&m)?;
     Ok(())

@@ -1,0 +1,972 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Comprehensive tests for W7-7 Python Classic COM borrowed-copy transactions
+(`DynComBorrowedCopyPlan`, `DynComCapturePacketCopy`, `DynComBitmapCopy`,
+`DynComMethodSig.with_context_effect`) and bounded native one-shot completion
+(`activate_audio_interface_async`, `DynComAsync.activate_audio_interface`)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import asyncio
+import contextvars
+import copy
+import ctypes
+from importlib import import_module
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import dynwinrt
+import dynwinrt.com as com
+import dynwinrt.com.unsafe as com_unsafe
+from dynwinrt import WinGUID
+from dynwinrt.com import (
+    COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
+    ComApartment,
+    DynComAudioFormat,
+    DynComBitmapCopy,
+    DynComCapturePacketCopy,
+    DynComVariant,
+    activate_audio_interface_async,
+    from_capsule,
+)
+from dynwinrt.com.unsafe import (
+    DynComAsync,
+    DynComBorrowedCopyPlan,
+    DynComInterface,
+    DynComMethodSig,
+    DynComType,
+    DynComValue,
+    co_create_instance,
+)
+
+# Stock-Windows CLSIDs / IIDs / pixel formats
+IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
+CLSID_WIC_IMAGING_FACTORY = "CACAF262-9370-4615-A13B-9F5539DA4C0A"
+IID_IWIC_IMAGING_FACTORY = "EC5EC8A9-C395-4314-9C77-54D7A935FF70"
+GUID_WIC_PIXEL_FORMAT_32BPP_BGRA = "6FDDC324-4E03-4BFE-B185-3D77768DC90F"
+GUID_WIC_PIXEL_FORMAT_24BPP_BGR = "6FDDC324-4E03-4BFE-B185-3D77768DC90C"
+
+IID_IAUDIO_CLIENT = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+IID_IAUDIO_CLIENT3 = "7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42"
+IID_IAUDIO_RENDER_CLIENT = "F294ACFC-3146-4483-A7BF-ADDCA7C260E2"
+IID_IAUDIO_CAPTURE_CLIENT = "C8ADBD64-E71E-48A0-A4DE-185C395CD317"
+IID_IAUDIO_ENDPOINT_VOLUME = "5CDF2C82-841E-4546-9722-0CF74078229A"
+IID_IMF_MEDIA_BUFFER = "045FA593-8799-42B8-BC8D-8968C6453507"
+
+CO_E_NOTINITIALIZED = -2147221008  # 0x800401F0
+E_ACCESSDENIED = -2147024891  # 0x80070005
+E_FAIL = -2147467259  # 0x80004005
+E_NOINTERFACE = -2147467262  # 0x80004002
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REGISTRY_PATH = _REPO_ROOT / "crates" / "dynwinrt-com-contracts" / "src" / "registry.json"
+_REGISTRY: dict[str, Any] = json.loads(_REGISTRY_PATH.read_text(encoding="utf-8"))
+
+_NATIVE_MOD: Any = import_module("dynwinrt.dynwinrt")
+_NATIVE_COM: Any = getattr(_NATIVE_MOD, "_com")
+_HAS_TEST_HOOKS: bool = hasattr(_NATIVE_COM, "DynComBorrowedCopyTestFixture")
+
+
+def _copy_descriptor(copy_id: str) -> dict[str, Any]:
+    for entry in _REGISTRY["copies"]:
+        if entry["id"] == copy_id:
+            return copy.deepcopy(entry)
+    raise AssertionError(f"Unknown copy descriptor id: {copy_id}")
+
+
+def _effect_descriptor(effect: str) -> dict[str, Any]:
+    for entry in _REGISTRY["evidence"]:
+        if entry.get("effect") == effect:
+            return {
+                "version": 1,
+                "effect": effect,
+                "metadata_sha256": _REGISTRY["copies"][0]["metadata_sha256"],
+                "fingerprint": entry["fingerprint"],
+            }
+    raise AssertionError(f"Unknown context effect: {effect}")
+
+
+def _completion_descriptor() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "kind": "audio-activation",
+        "library": "MMDevAPI.dll",
+        "export": "ActivateAudioInterfaceAsync",
+        "calling_convention": "system",
+        "has_this": False,
+        "start_parameters": [
+            "utf16-path",
+            "ref-iid",
+            "null-prop-variant",
+            "native-signal",
+            "owned-operation",
+        ],
+        "handler": {
+            "iid": "41d949ab-9862-444a-80f6-c261334da5eb",
+            "root": "IUnknown",
+            "slot": 3,
+            "input": "borrowed-operation",
+            "return_type": "hresult",
+        },
+        "result": {
+            "iid": "72a22d78-cde4-431d-b8cc-843a71199b6d",
+            "root": "IUnknown",
+            "slot": 3,
+            "outputs": [
+                "hresult",
+                "nullable-owned-interface",
+            ],
+            "return_type": "hresult",
+        },
+        "allowed_targets": [
+            "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2",
+            "5cdf2c82-841e-4546-9722-0cf74078229a",
+        ],
+    }
+
+
+def _run_in_thread(fn: Any) -> Any:
+    result: list[Any] = []
+    error: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            result.append(fn())
+        except BaseException as exc:  # noqa: BLE001
+            error.append(exc)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    thread.join(timeout=30)
+    assert not thread.is_alive(), "worker thread timed out"
+    if error:
+        raise error[0]
+    return result[0]
+
+
+def _create_live_wic_bitmap(
+    width: int,
+    height: int,
+    pixel_format: str,
+    stride: int,
+    pixels: bytes,
+) -> DynComValue:
+    factory_iface = DynComInterface.register_iunknown(
+        "IWICImagingFactory", IID_IWIC_IMAGING_FACTORY
+    ).add_method_at(
+        20,
+        "CreateBitmapFromMemory",
+        DynComMethodSig()
+        .add_in(DynComType.u32())
+        .add_in(DynComType.u32())
+        .add_in(DynComType.refguid())
+        .add_in(DynComType.u32())
+        .add_in(DynComType.u32())
+        .add_input_buffer(DynComType.u8(), 4, count_in_bytes=True)
+        .add_out(DynComType.owned_com_pointer()),
+    )
+    create_from_mem = factory_iface.method(20)
+    with co_create_instance(CLSID_WIC_IMAGING_FACTORY, IID_IWIC_IMAGING_FACTORY) as factory:
+        bitmap = create_from_mem.invoke(
+            factory,
+            [
+                DynComValue.from_u32(width),
+                DynComValue.from_u32(height),
+                DynComValue.from_refguid(pixel_format),
+                DynComValue.from_u32(stride),
+                DynComValue.from_input_buffer(pixels),
+            ],
+        )
+        assert bitmap is not None
+        return bitmap
+
+
+def _create_live_mf_memory_buffer(max_length: int) -> DynComValue:
+    mfplat = ctypes.WinDLL("Mfplat.dll")
+    mf_create = mfplat.MFCreateMemoryBuffer
+    mf_create.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)]
+    mf_create.restype = ctypes.c_int32
+    raw_ptr = ctypes.c_void_p()
+    hr = mf_create(max_length, ctypes.byref(raw_ptr))
+    assert hr == 0, f"MFCreateMemoryBuffer failed: {hr:#x}"
+    assert raw_ptr.value
+
+    new_cap = ctypes.pythonapi.PyCapsule_New
+    new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    new_cap.restype = ctypes.py_object
+    capsule = new_cap(raw_ptr.value, b"dynwinrt.com.IUnknown", None)
+    return from_capsule(capsule, adopt=True)
+
+
+# ======================================================================
+# 1. Strict WinRT root isolation, export partitioning & test-hooks gate
+# ======================================================================
+
+
+def test_winrt_root_isolation_and_export_partitioning() -> None:
+    root_all = set(dynwinrt.__all__)
+    native_all = set(_NATIVE_MOD.__all__)
+    com_all = set(com.__all__)
+    unsafe_all = set(com_unsafe.__all__)
+
+    new_symbols = {
+        "DynComBorrowedCopyPlan",
+        "DynComCapturePacketCopy",
+        "DynComBitmapCopy",
+        "DynComAsync",
+        "activate_audio_interface_async",
+        "DynComBorrowedCopyTestFixture",
+        "_test_com_completion_configure",
+        "_test_com_completion_stats",
+    }
+    assert root_all.isdisjoint(new_symbols)
+    assert native_all.isdisjoint(new_symbols)
+    for name in new_symbols:
+        assert not hasattr(dynwinrt, name)
+
+    # Safe Tier 1 exports value types + activate_audio_interface_async, never low-level plans.
+    assert {
+        "DynComCapturePacketCopy",
+        "DynComBitmapCopy",
+        "activate_audio_interface_async",
+    }.issubset(com_all)
+    assert "DynComBorrowedCopyPlan" not in com_all
+    assert "DynComAsync" not in com_all
+    assert not hasattr(com, "DynComBorrowedCopyPlan")
+    assert not hasattr(com, "DynComAsync")
+
+    # Tier 2a exports everything from Tier 1 plus low-level plan/async facades.
+    assert {
+        "DynComCapturePacketCopy",
+        "DynComBitmapCopy",
+        "activate_audio_interface_async",
+        "DynComBorrowedCopyPlan",
+        "DynComAsync",
+    }.issubset(unsafe_all)
+
+    # Never expose test-hooks fixtures on public Python modules.
+    for mod in (com, com_unsafe):
+        assert not hasattr(mod, "DynComBorrowedCopyTestFixture")
+        assert not hasattr(mod, "_test_com_completion_configure")
+
+    if os.environ.get("DYNWINRT_EXPECT_NO_TEST_HOOKS") == "1":
+        assert not _HAS_TEST_HOOKS, "production .pyd must not ship test-hooks fixtures"
+        assert not hasattr(_NATIVE_COM, "_test_com_completion_configure")
+        assert not hasattr(_NATIVE_COM, "_test_com_borrowed_descriptor")
+
+
+# ======================================================================
+# 2. Borrowed-copy & ContextEffect descriptor admission / fail-closed
+# ======================================================================
+
+
+def test_borrowed_copy_plan_admits_all_four_contracts_and_rejects_drift() -> None:
+    for copy_id in ("audio-render", "audio-capture", "bitmap-bgra8", "media-buffer"):
+        plan = DynComBorrowedCopyPlan.prepare(json.dumps(_copy_descriptor(copy_id)))
+        assert "DynComBorrowedCopyPlan" in repr(plan)
+
+    edits: list[Any] = [
+        lambda d: d.__setitem__("version", 1),
+        lambda d: d.__setitem__("id", "unreviewed"),
+        lambda d: d["calls"][0].__setitem__("evidence", "unknown.Lock"),
+        lambda d: d["calls"][0]["bindings"][1].__setitem__("unit", "frames"),
+        lambda d: d["calls"][0]["bindings"][1].__setitem__("name", "current"),
+        lambda d: d["operations"][0]["after"][0].__setitem__("length", "forward-output"),
+        lambda d: d["operations"][1].__setitem__("commit", []),
+        lambda d: d["operations"][0].__setitem__("cleanup", None),
+        lambda d: d.__setitem__("extra", True),
+    ]
+    for edit in edits:
+        changed = _copy_descriptor("media-buffer")
+        edit(changed)
+        with pytest.raises(ValueError, match="regenerate"):
+            DynComBorrowedCopyPlan.prepare(json.dumps(changed))
+
+    with pytest.raises(TypeError):
+        DynComBorrowedCopyPlan.prepare(123)  # type: ignore[arg-type]
+
+
+def test_context_effect_descriptor_validation_and_abi_checks() -> None:
+    for effect in ("audio-initialize", "audio-initialize-shared", "audio-get-service"):
+        sig = DynComMethodSig().with_context_effect(json.dumps(_effect_descriptor(effect)))
+        assert isinstance(sig, DynComMethodSig)
+
+    mutators: tuple[Callable[[dict[str, Any]], None], ...] = (
+        lambda d: d.__setitem__("version", 2),
+        lambda d: d.__setitem__("effect", "unknown-effect"),
+        lambda d: d.__setitem__("metadata_sha256", "0" * 64),
+        lambda d: d.__setitem__("fingerprint", "bad"),
+        lambda d: d.__setitem__("extra", 1),
+    )
+    for mutate in mutators:
+        changed = _effect_descriptor("audio-initialize")
+        mutate(changed)
+        with pytest.raises(ValueError):
+            DynComMethodSig().with_context_effect(json.dumps(changed))
+
+    # Wrong IID / slot / ABI fails closed at interface registration.
+    wrong_iface = DynComInterface.register_iunknown(
+        "FakeAudioClient", "109302CE-8B8E-4E90-AD9C-5B988ABC94B1"
+    )
+    bad_sig = (
+        DynComMethodSig()
+        .add_in(DynComType.refiid())
+        .add_out(DynComType.owned_com_pointer())
+        .with_context_effect(json.dumps(_effect_descriptor("audio-get-service")))
+    )
+    with pytest.raises(OSError):
+        wrong_iface.add_method_at(14, "GetService", bad_sig)
+
+
+# ======================================================================
+# 3. Live stock-Windows IWICBitmap borrowed-copy tests (STA + MTA)
+# ======================================================================
+
+
+def test_live_wic_bitmap_read_locked_bgra8_copy_sta_and_mta() -> None:
+    plan = DynComBorrowedCopyPlan.prepare(json.dumps(_copy_descriptor("bitmap-bgra8")))
+
+    def sta_work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # 3x2 32bpp BGRA bitmap: row 0 = [0..11], row 1 = [12..23]
+            pixels = bytes(range(24))
+            with _create_live_wic_bitmap(
+                3, 2, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA, 12, pixels
+            ) as bmp:
+                full = plan.read_locked_bgra8_copy(bmp, 0, 0, 3, 2)
+                assert isinstance(full, DynComBitmapCopy)
+                assert full.width == 3
+                assert full.height == 2
+                assert full.stride == 12
+                assert full.data == pixels
+                assert "width=3" in repr(full)
+                assert "stride=12" in repr(full)
+
+                # Sub-rectangle x=1, y=0, width=2, height=2 -> tightly packed stride=8.
+                cropped = plan.read_locked_bgra8_copy(bmp, 1, 0, 2, 2)
+                assert cropped.width == 2
+                assert cropped.height == 2
+                assert cropped.stride == 8
+                assert cropped.data == pixels[4:12] + pixels[16:24]
+
+                # Bounds, negative/zero, and non-integer argument rejection.
+                with pytest.raises(OSError, match="dimensions"):
+                    plan.read_locked_bgra8_copy(bmp, 0, 0, 4, 2)
+                with pytest.raises(OSError, match="nonnegative|positive"):
+                    plan.read_locked_bgra8_copy(bmp, -1, 0, 2, 2)
+                with pytest.raises(OSError, match="nonnegative|positive"):
+                    plan.read_locked_bgra8_copy(bmp, 0, 0, 0, 2)
+                with pytest.raises(TypeError):
+                    plan.read_locked_bgra8_copy(bmp, 0, 0, 2.5, 2)  # type: ignore[arg-type]
+                with pytest.raises(TypeError):
+                    plan.read_locked_bgra8_copy(bmp, True, 0, 2, 2)
+
+                # Wrong thread rejects before touching native COM.
+                with pytest.raises(RuntimeError, match="owning COM apartment thread"):
+                    _run_in_thread(lambda: plan.read_locked_bgra8_copy(bmp, 0, 0, 1, 1))
+
+            # Released DynComValue rejects cleanly.
+            with pytest.raises(RuntimeError, match="released"):
+                plan.read_locked_bgra8_copy(bmp, 0, 0, 1, 1)
+
+            # Non-BGRA8 bitmap (24bppBGR) fails closed.
+            with _create_live_wic_bitmap(
+                2, 2, GUID_WIC_PIXEL_FORMAT_24BPP_BGR, 8, bytes(16)
+            ) as bgr24:
+                with pytest.raises(OSError, match="32bpp BGRA"):
+                    plan.read_locked_bgra8_copy(bgr24, 0, 0, 2, 2)
+
+            # Foreign-thread drop of a DynComValue carrying an OwnedContextSlot
+            # drains safely on the owning apartment thread at ComApartment exit.
+            foreign_box: list[Any] = [
+                _create_live_wic_bitmap(
+                    2, 2, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA, 8, bytes(16)
+                )
+            ]
+            assert plan.read_locked_bgra8_copy(foreign_box[0], 0, 0, 2, 2).stride == 8
+
+            def drop_foreign() -> None:
+                foreign_box.clear()
+
+            _run_in_thread(drop_foreign)
+
+    def mta_work() -> None:
+        with ComApartment(COINIT_MULTITHREADED):
+            with _create_live_wic_bitmap(
+                2, 2, GUID_WIC_PIXEL_FORMAT_32BPP_BGRA, 8, bytes(16)
+            ) as bmp:
+                with pytest.raises(OSError, match="STA apartment"):
+                    plan.read_locked_bgra8_copy(bmp, 0, 0, 2, 2)
+
+    _run_in_thread(sta_work)
+    _run_in_thread(mta_work)
+
+
+# ======================================================================
+# 4. Live stock-Windows IMFMediaBuffer read_copy / replace_copy tests
+# ======================================================================
+
+
+def test_live_mf_media_buffer_read_copy_and_replace_copy() -> None:
+    plan = DynComBorrowedCopyPlan.prepare(json.dumps(_copy_descriptor("media-buffer")))
+
+    def work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            with _create_live_mf_memory_buffer(16) as media:
+                assert plan.read_copy(media) == b""
+
+                # Mutable bytearray + memoryview slice are snapshotted pre-detach.
+                mutable = bytearray(b"\x01\x02\x03\x04\x05\x06")
+                plan.replace_copy(media, mutable)
+                mutable[0] = 0xFF
+                assert plan.read_copy(media) == b"\x01\x02\x03\x04\x05\x06"
+
+                view = memoryview(bytearray(b"\xAA\xBB\xCC\xDD\xEE"))[1:4]
+                plan.replace_copy(media, view)
+                assert plan.read_copy(media) == b"\xBB\xCC\xDD"
+
+                plan.replace_copy(media, b"")
+                assert plan.read_copy(media) == b""
+
+                # Over-capacity & invalid buffer type fail closed.
+                with pytest.raises(OSError, match="capacity"):
+                    plan.replace_copy(media, bytes(17))
+                with pytest.raises(TypeError):
+                    plan.replace_copy(media, "not-a-buffer")  # type: ignore[arg-type]
+
+    _run_in_thread(work)
+
+
+# ======================================================================
+# 5. Live asyncio activate_audio_interface_async & DynComAsync tests
+# ======================================================================
+
+
+def test_activate_audio_interface_async_validation_and_live_mmdevapi() -> None:
+    desc_json = json.dumps(_completion_descriptor())
+
+    # Outside asyncio event loop -> RuntimeError.
+    def no_loop_work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            with pytest.raises(RuntimeError, match="no running event loop"):
+                activate_audio_interface_async("dev", IID_IAUDIO_CLIENT)
+
+    _run_in_thread(no_loop_work)
+
+    # Inside asyncio in a truly uninitialized process (no process-wide implicit MTA)
+    # -> OSError(CO_E_NOTINITIALIZED, stage="apartment").
+    uninit_code = r"""
+import asyncio
+import dynwinrt.com as com
+
+async def run():
+    try:
+        await com.activate_audio_interface_async(
+            "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+        )
+    except OSError as exc:
+        assert exc.winerror == -2147221008, exc.winerror
+        assert getattr(exc, "stage", None) == "apartment", getattr(exc, "stage", None)
+        return
+    raise AssertionError("expected OSError(CO_E_NOTINITIALIZED)")
+
+asyncio.run(run())
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", uninit_code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    # Descriptor drift, bad inputs, unsupported targets, and real MMDevAPI error handling.
+    def sta_async_work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            async def run() -> None:
+                # Input validation
+                with pytest.raises(TypeError):
+                    await activate_audio_interface_async(123, IID_IAUDIO_CLIENT)  # type: ignore[arg-type]
+                with pytest.raises(ValueError) as nul_err:
+                    await activate_audio_interface_async("a\0b", IID_IAUDIO_CLIENT)
+                assert getattr(nul_err.value, "stage", None) == "input"
+                with pytest.raises(ValueError) as bad_target:
+                    await activate_audio_interface_async("dev", IID_IUNKNOWN)
+                assert getattr(bad_target.value, "stage", None) == "input"
+
+                # Accepts WinGUID, uuid.UUID, and str IID forms (validated before native start).
+                desc_edits: tuple[Callable[[dict[str, Any]], None], ...] = (
+                    lambda d: d.__setitem__("version", 2),
+                    lambda d: d.__setitem__("has_this", True),
+                    lambda d: d.__setitem__("library", "C:\\untrusted\\MMDevAPI.dll"),
+                    lambda d: d["handler"].__setitem__("slot", 4),
+                    lambda d: d.__setitem__("extra", 1),
+                )
+                for bad_desc_edit in desc_edits:
+                    tampered = _completion_descriptor()
+                    bad_desc_edit(tampered)
+                    with pytest.raises(ValueError) as desc_err:
+                        await DynComAsync.activate_audio_interface(
+                            json.dumps(tampered),
+                            "dev",
+                            uuid.UUID(IID_IAUDIO_CLIENT),
+                        )
+                    assert getattr(desc_err.value, "stage", None) == "descriptor"
+
+                # Live MMDevAPI.dll call with a synthetic nonexistent device path fails
+                # cleanly with a real Windows HRESULT (at start or activation stage).
+                with pytest.raises(OSError) as live_err:
+                    await DynComAsync.activate_audio_interface(
+                        desc_json,
+                        "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}",
+                        WinGUID.parse(IID_IAUDIO_CLIENT),
+                    )
+                assert live_err.value.winerror is not None
+                assert live_err.value.winerror < 0
+                assert getattr(live_err.value, "stage", None) in {
+                    "start",
+                    "activation",
+                    "result",
+                }
+
+            asyncio.run(run())
+
+    _run_in_thread(sta_async_work)
+
+
+def test_live_default_audio_endpoint_activation_smoke() -> None:
+    """Best-effort live smoke against the real Windows default render endpoint
+    when an audio render device is present on the host."""
+
+    def work() -> None:
+        with dynwinrt.RoApartment(dynwinrt.RO_INIT_SINGLETHREADED):
+            with ComApartment(COINIT_APARTMENTTHREADED):
+                factory = dynwinrt.DynWinRTValue.activation_factory(
+                    "Windows.Media.Devices.MediaDevice"
+                )
+                statics_iid = WinGUID.parse("aa2d9a40-909f-4bba-bf8b-0c0d296f14f0")
+                statics = dynwinrt.DynWinRTType.register_interface(
+                    "IMediaDeviceStatics",
+                    statics_iid,
+                )
+                s0 = dynwinrt.DynWinRTMethodSig().add_out(dynwinrt.DynWinRTType.hstring())
+                s1 = (
+                    dynwinrt.DynWinRTMethodSig()
+                    .add_in(dynwinrt.DynWinRTType.i32_type())
+                    .add_out(dynwinrt.DynWinRTType.hstring())
+                )
+                (
+                    statics.add_method("GetAudioCaptureSelector", s0)
+                    .add_method("GetAudioRenderSelector", s0)
+                    .add_method("GetDefaultAudioCaptureId", s1)
+                    .add_method("GetDefaultAudioRenderId", s1)
+                )
+                statics_obj = factory.cast(statics_iid)
+                try:
+                    render_path = (
+                        statics.method(9)
+                        .invoke(statics_obj, [dynwinrt.DynWinRTValue.from_i32(0)])
+                        .to_string()
+                    )
+                finally:
+                    statics_obj.release()
+                    factory.release()
+                if not render_path:
+                    pytest.skip("No default audio render endpoint present on this host")
+
+                volume_iface = DynComInterface.register_iunknown(
+                    "IAudioEndpointVolume", IID_IAUDIO_ENDPOINT_VOLUME
+                ).add_method_at(
+                    5,
+                    "GetChannelCount",
+                    DynComMethodSig().add_out(DynComType.u32()),
+                )
+
+                async def activate() -> int:
+                    fut = activate_audio_interface_async(
+                        render_path, uuid.UUID(IID_IAUDIO_ENDPOINT_VOLUME)
+                    )
+                    assert isinstance(fut, asyncio.Future)
+                    vol = await fut
+                    try:
+                        ch_val = volume_iface.method(5).invoke(vol, [])
+                        assert ch_val is not None
+                        return ch_val.to_int()
+                    finally:
+                        vol.release()
+
+                channels = asyncio.run(activate())
+                assert channels > 0
+
+    _run_in_thread(work)
+
+
+# ======================================================================
+# 6. Subprocess atexit shutdown safety (clean exit with pending completion)
+# ======================================================================
+
+
+def test_subprocess_atexit_and_apartment_close_clean_exit() -> None:
+    code = r"""
+import asyncio
+import dynwinrt.com as com
+
+with com.ComApartment(com.COINIT_APARTMENTTHREADED):
+    async def main():
+        # Start against invalid device path and cancel immediately before exit.
+        try:
+            fut = com.activate_audio_interface_async(
+                "\\\\?\\SWD#MMDEVAPI#{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}",
+                "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2",
+            )
+            fut.cancel()
+        except OSError:
+            pass
+    asyncio.run(main())
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+# ======================================================================
+# 7. Deterministic test-hooks fixture tests (run when test-hooks enabled)
+# ======================================================================
+
+
+@pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
+def test_fixture_audio_render_capture_provenance_and_poison() -> None:
+    FixtureCls: Any = _NATIVE_COM.DynComBorrowedCopyTestFixture
+    render_plan = DynComBorrowedCopyPlan.prepare(_NATIVE_COM._test_com_borrowed_descriptor("audio-render"))
+    capture_plan = DynComBorrowedCopyPlan.prepare(_NATIVE_COM._test_com_borrowed_descriptor("audio-capture"))
+    media_plan = DynComBorrowedCopyPlan.prepare(_NATIVE_COM._test_com_borrowed_descriptor("media-buffer"))
+
+    init_desc = _NATIVE_COM._test_com_effect_descriptor("audio-initialize")
+    init_shared_desc = _NATIVE_COM._test_com_effect_descriptor("audio-initialize-shared")
+    get_service_desc = _NATIVE_COM._test_com_effect_descriptor("audio-get-service")
+
+    audio_client_iface = (
+        DynComInterface.register_iunknown("IAudioClient", IID_IAUDIO_CLIENT)
+        .add_method_at(
+            3,
+            "Initialize",
+            DynComMethodSig()
+            .add_in(DynComType.i32())
+            .add_in(DynComType.u32())
+            .add_in(DynComType.i64())
+            .add_in(DynComType.i64())
+            .add_in(DynComType.audio_format())
+            .add_nullable_in(DynComType.refguid())
+            .with_context_effect(init_desc),
+        )
+        .add_method_at(
+            14,
+            "GetService",
+            DynComMethodSig()
+            .add_in(DynComType.refiid())
+            .add_out(DynComType.owned_com_pointer())
+            .with_context_effect(get_service_desc),
+        )
+    )
+    audio_client3_iface = (
+        DynComInterface.register_iunknown("IAudioClient3", IID_IAUDIO_CLIENT3)
+        .add_method_at(
+            20,
+            "InitializeSharedAudioStream",
+            DynComMethodSig()
+            .add_in(DynComType.u32())
+            .add_in(DynComType.u32())
+            .add_in(DynComType.audio_format())
+            .add_nullable_in(DynComType.refguid())
+            .with_context_effect(init_shared_desc),
+        )
+        .add_method_at(
+            14,
+            "GetService",
+            DynComMethodSig()
+            .add_in(DynComType.refiid())
+            .add_out(DynComType.owned_com_pointer())
+            .with_context_effect(get_service_desc),
+        )
+    )
+
+    def work() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # Render + alias survival + exact frames + silence + poison
+            f = FixtureCls()
+            client = f.object("client")
+            render_alias = f.object("render")
+            fmt = DynComAudioFormat.pcm(2, 48000, 16)
+            audio_client_iface.method(3).invoke(
+                client,
+                [
+                    DynComValue.from_i32(0),
+                    DynComValue.from_u32(0),
+                    DynComValue.from_i64(10000),
+                    DynComValue.from_i64(0),
+                    DynComValue.from_audio_format(fmt),
+                    DynComValue.from_refguid(None),
+                ],
+            )
+            render = audio_client_iface.method(14).invoke(
+                client, [DynComValue.from_refiid(IID_IAUDIO_RENDER_CLIENT)]
+            )
+            assert render is not None
+            client.release()
+            render.release()
+            f.release_owners()
+            assert "drop.client" not in f.events()
+
+            payload = bytearray(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+            with pytest.raises(OSError, match="frame count"):
+                render_plan.write_frames_copy(render_alias, payload, 1)
+            render_plan.write_frames_copy(render_alias, payload, 2)
+            assert f.bytes()[:8] == bytes(payload)
+            render_plan.write_silence(render_alias, 2)
+            assert "render.release.2.2" in f.events()
+            render_alias.release()
+            assert "drop.client" in f.events()
+
+            # Capture: empty -> None, silent -> data=None, data -> owned bytes & timestamps
+            fc = FixtureCls()
+            c_client = fc.object("client")
+            audio_client3_iface.method(20).invoke(
+                c_client,
+                [
+                    DynComValue.from_u32(0),
+                    DynComValue.from_u32(2),
+                    DynComValue.from_audio_format(fmt),
+                    DynComValue.from_refguid(None),
+                ],
+            )
+            capture = audio_client3_iface.method(14).invoke(
+                c_client, [DynComValue.from_refiid(IID_IAUDIO_CAPTURE_CLIENT)]
+            )
+            assert capture is not None
+            fc.configure("captureHr", 0x08890001)
+            assert capture_plan.read_packet_copy(capture) is None
+            fc.configure("captureHr", 0)
+            fc.configure("captureFlags", 6)
+            fc.configure("captureNull", 1)
+            silent = capture_plan.read_packet_copy(capture)
+            assert isinstance(silent, DynComCapturePacketCopy)
+            assert silent.kind == "silent"
+            assert silent.data is None
+            assert silent.timestamps_valid is False
+            assert silent.device_position is None
+            assert silent.qpc_position is None
+            assert silent.frames == 2
+
+            fc.configure("captureFlags", 1)
+            fc.configure("captureNull", 0)
+            pkt = capture_plan.read_packet_copy(capture)
+            assert isinstance(pkt, DynComCapturePacketCopy)
+            assert pkt.kind == "data"
+            assert pkt.data == bytes(range(8))
+            assert pkt.timestamps_valid is True
+            assert pkt.device_position == 123
+            assert pkt.qpc_position == 456
+            capture.release()
+            c_client.release()
+
+            # Media buffer poison propagates to aliases, DynComVariant, and interface_array
+            fm = FixtureCls()
+            media = fm.object("media")
+            alias = fm.object("mediaUnknown")
+            input_var = DynComVariant.from_unknown(alias)
+            input_arr = DynComValue.from_interface_array(IID_IMF_MEDIA_BUFFER, [alias])
+            fm.configure("mediaUnlockHr", 0x80004005)
+            with pytest.raises(OSError):
+                media_plan.read_copy(media)
+            media.release()
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(alias)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_variant(input_var)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_interface_array(IID_IMF_MEDIA_BUFFER, [alias])
+            input_arr.release()
+            input_var.release()
+            alias.release()
+            fm.release_owners()
+            assert "drop.media" in fm.events()
+
+    _run_in_thread(work)
+
+
+@pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
+def test_fixture_native_completion_modes_cancellation_and_teardown() -> None:
+    configure = _NATIVE_COM._test_com_completion_configure
+    stats = _NATIVE_COM._test_com_completion_stats
+    release_held = _NATIVE_COM._test_com_completion_release
+    desc_json = _NATIVE_COM._test_com_completion_descriptor()
+    test_path = "dynwinrt-test-render"
+
+    audio_client_iface = DynComInterface.register_iunknown(
+        "IAudioClient", IID_IAUDIO_CLIENT
+    ).add_method_at(4, "GetBufferSize", DynComMethodSig().add_out(DynComType.u32()))
+    endpoint_iface = DynComInterface.register_iunknown(
+        "IAudioEndpointVolume", IID_IAUDIO_ENDPOINT_VOLUME
+    ).add_method_at(5, "GetChannelCount", DynComMethodSig().add_out(DynComType.u32()))
+
+    async def wait_clean(expected_results: int) -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            s = stats()
+            if s["operation_created"] == s["operation_dropped"] and s["signals_live"] == 0:
+                break
+            await asyncio.sleep(0.005)
+        s = stats()
+        assert s["pending"] == 0
+        assert s["result_created"] == expected_results
+        assert s["result_dropped"] == expected_results
+        assert s["wrong_thread"] == 0
+        assert s["marshaling_errors"] == 0
+        assert s["callback_errors"] == 0
+
+    def run_for_apartment(apt_type: int) -> None:
+        tag: contextvars.ContextVar[str] = contextvars.ContextVar("tag", default="")
+
+        async def scenario() -> None:
+            for mode in ("mta", "early", "duplicate"):
+                configure(mode)
+                token = tag.set(mode)
+                try:
+                    fut = activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+                    assert stats()["result_calls"] == 0
+                    val = await fut
+                    assert tag.get() == mode
+                    try:
+                        frames = audio_client_iface.method(4).invoke(val, [])
+                        assert frames is not None and frames.to_int() == 384
+                    finally:
+                        val.release()
+                finally:
+                    tag.reset(token)
+                await wait_clean(1)
+
+            # IAudioEndpointVolume target
+            configure("mta")
+            vol = await DynComAsync.activate_audio_interface(
+                desc_json, test_path, IID_IAUDIO_ENDPOINT_VOLUME
+            )
+            try:
+                ch = endpoint_iface.method(5).invoke(vol, [])
+                assert ch is not None and ch.to_int() == 2
+            finally:
+                vol.release()
+            await wait_clean(1)
+
+            # All failure modes preserve exact stage & winerror and leak zero objects.
+            failure_cases = [
+                ("start-failure", "start", E_ACCESSDENIED, 0),
+                ("early-start-failure", "start", E_ACCESSDENIED, 0),
+                ("start-null", "start", None, 0),
+                ("outer-failure", "result", E_FAIL, 0),
+                ("outer-failure-written", "result", E_FAIL, 1),
+                ("inner-failure", "activation", E_ACCESSDENIED, 0),
+                ("inner-failure-written", "activation", E_ACCESSDENIED, 1),
+                ("null-result", "result", None, 0),
+                ("projection-failure", "projection", E_NOINTERFACE, 1),
+            ]
+            for mode, expected_stage, expected_hr, expected_created in failure_cases:
+                configure(mode)
+                with pytest.raises((OSError, RuntimeError)) as exc_info:
+                    await activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+                assert getattr(exc_info.value, "stage", None) == expected_stage, mode
+                if expected_hr is not None:
+                    assert isinstance(exc_info.value, OSError)
+                    assert exc_info.value.winerror == expected_hr, mode
+                await wait_clean(expected_created)
+
+            # Cancellation releases pending record cleanly before held job fires.
+            configure("held")
+            fut = activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+            fut.cancel()
+            await asyncio.sleep(0)
+            assert stats()["pending"] == 0
+            release_held()
+            await wait_clean(0)
+
+            # MAX_PENDING (256) cap enforced cleanly.
+            configure("held")
+            pending_futs = [
+                activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+                for _ in range(256)
+            ]
+            with pytest.raises(RuntimeError, match="limit.*256"):
+                activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+            for f in pending_futs:
+                f.cancel()
+            await asyncio.sleep(0)
+            release_held()
+            await wait_clean(0)
+
+        try:
+            with ComApartment(apt_type):
+                asyncio.run(scenario())
+
+            # Apartment close while a completion is held rejects future and cleans up.
+            async def teardown_scenario() -> None:
+                configure("held")
+                apt = ComApartment(apt_type)
+                apt.__enter__()
+                fut = activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+                assert stats()["pending"] == 1
+                apt.close()
+                assert stats()["pending"] == 0
+                with pytest.raises(RuntimeError) as close_err:
+                    await fut
+                assert getattr(close_err.value, "stage", None) == "dispatch"
+                release_held()
+                await wait_clean(0)
+
+            asyncio.run(teardown_scenario())
+
+            # Closed event loop leaves a dangling held future; next loop prunes it
+            # before enforcing MAX_PENDING (256) and ComApartment drains cleanly.
+            with ComApartment(apt_type):
+                configure("held")
+
+                async def leave_dangling() -> None:
+                    _ = activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+
+                asyncio.run(leave_dangling())
+                assert stats()["pending"] == 1
+
+                async def verify_pruned() -> None:
+                    futs = [
+                        activate_audio_interface_async(test_path, IID_IAUDIO_CLIENT)
+                        for _ in range(256)
+                    ]
+                    assert stats()["pending"] == 256
+                    for f in futs:
+                        f.cancel()
+                    await asyncio.sleep(0)
+                    release_held()
+                    await wait_clean(0)
+
+                asyncio.run(verify_pruned())
+        finally:
+            configure(None)
+
+    _run_in_thread(lambda: run_for_apartment(COINIT_APARTMENTTHREADED))
+    _run_in_thread(lambda: run_for_apartment(COINIT_MULTITHREADED))

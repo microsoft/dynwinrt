@@ -1,6 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+import asyncio
 import sys
 from collections.abc import Mapping, Sequence
 from types import TracebackType
@@ -19,6 +20,8 @@ from dynwinrt.com import (
     ComApartment as ComApartment,
     DynComAllocation as DynComAllocation,
     DynComAudioFormat as DynComAudioFormat,
+    DynComBitmapCopy as DynComBitmapCopy,
+    DynComCapturePacketCopy as DynComCapturePacketCopy,
     DynComDispatchInvokeResult as DynComDispatchInvokeResult,
     DynComDispatchParams as DynComDispatchParams,
     DynComExcepInfo as DynComExcepInfo,
@@ -33,6 +36,7 @@ from dynwinrt.com import (
     DynComStatStg as DynComStatStg,
     DynComStgMedium as DynComStgMedium,
     DynComVariant as DynComVariant,
+    activate_audio_interface_async as activate_audio_interface_async,
     from_capsule as from_capsule,
     from_winrt as from_winrt,
     initialize_com as initialize_com,
@@ -75,8 +79,11 @@ __all__ = [
     "DynComFormatEtc",
     "DynComStgMedium",
     "DynComAudioFormat",
+    "DynComCapturePacketCopy",
+    "DynComBitmapCopy",
     "initialize_com",
     "uninitialize_com",
+    "activate_audio_interface_async",
     "co_create_instance",
     "co_get_class_object",
     "co_get_malloc",
@@ -92,6 +99,8 @@ __all__ = [
     "DynComInterface",
     "DynComMethodHandle",
     "DynComValue",
+    "DynComBorrowedCopyPlan",
+    "DynComAsync",
     "register_projection",
     "projection_iid",
     "project_as",
@@ -317,6 +326,7 @@ class DynComMethodSig:
         input_param_index: SupportsIndex,
         output_param_index: SupportsIndex,
     ) -> DynComMethodSig: ...
+    def with_context_effect(self, descriptor: str) -> DynComMethodSig: ...
     def void_return(self) -> DynComMethodSig: ...
     def direct(self, ret_type: DynComType) -> DynComMethodSig: ...
 
@@ -537,3 +547,44 @@ class DynComValue:
     def take_variant_list(self) -> list[DynComVariant]: ...
     def read_utf16(self) -> str: ...
     def read_ansi(self) -> str: ...
+
+
+@final
+class DynComBorrowedCopyPlan:
+    @staticmethod
+    def prepare(descriptor: str) -> DynComBorrowedCopyPlan: ...
+    def write_frames_copy(
+        self,
+        obj: DynComValue,
+        data: _Buffer,
+        frames: SupportsIndex | None = ...,
+    ) -> None: ...
+    def write_silence(
+        self,
+        obj: DynComValue,
+        frames: SupportsIndex,
+    ) -> None: ...
+    def read_packet_copy(
+        self,
+        obj: DynComValue,
+    ) -> DynComCapturePacketCopy | None: ...
+    def read_copy(self, obj: DynComValue) -> bytes: ...
+    def replace_copy(self, obj: DynComValue, data: _Buffer) -> None: ...
+    def read_locked_bgra8_copy(
+        self,
+        obj: DynComValue,
+        x: SupportsIndex,
+        y: SupportsIndex,
+        width: SupportsIndex,
+        height: SupportsIndex,
+    ) -> DynComBitmapCopy: ...
+
+
+@final
+class DynComAsync:
+    @staticmethod
+    def activate_audio_interface(
+        descriptor: str,
+        device_interface_path: str,
+        interface_iid: _GuidLike,
+    ) -> asyncio.Future[DynComValue]: ...
