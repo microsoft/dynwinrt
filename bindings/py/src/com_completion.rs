@@ -38,7 +38,8 @@ use crate::com_input::parse_guid;
 use crate::com_value::{ComOwner, DynComValue, drain_foreign_com_drops};
 use crate::runtime::{
     ApartmentCategory, SameThreadNative, detach_native, ensure_python_callbacks_open,
-    log_unsafe_native_owner_drop, python_gil_usable, with_python_callback,
+    log_unsafe_native_owner_drop, python_gil_usable, run_or_defer_terminal_notification,
+    with_python_terminal_callback,
 };
 
 const MAX_PENDING: usize = 256;
@@ -49,33 +50,51 @@ const IID_ACTIVATE_OPERATION: GUID = GUID::from_u128(0x72a22d78_cde4_431d_b8cc_8
 const IID_AUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
 const IID_AUDIO_ENDPOINT_VOLUME: GUID = GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a);
 
-/// Global pointer-free registry of active `CompletionSignal`s so interpreter
-/// `atexit` shutdown can close every signal across all threads without touching
-/// any `!Send` COM operation or Python object.
-static ALL_ACTIVE_SIGNALS: LazyLock<Mutex<Vec<Weak<CompletionSignal>>>> =
+struct ActiveCompletionEntry {
+    token: u64,
+    owner_thread: std::thread::ThreadId,
+    signal: Weak<CompletionSignal>,
+    dispatcher: Weak<CompletionDispatcher>,
+}
+
+/// Global pointer-free registry of active completions (no COM pointers and no
+/// strong `Py<PyAny>`) so both `atexit` and explicit `shutdown_python_callbacks()`
+/// can close signals and settle live `asyncio.Future`s across threads safely.
+static ALL_ACTIVE_COMPLETIONS: LazyLock<Mutex<Vec<ActiveCompletionEntry>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn register_active_signal(signal: &Arc<CompletionSignal>) {
-    let mut list = ALL_ACTIVE_SIGNALS
+fn register_active_completion(
+    token: u64,
+    owner_thread: std::thread::ThreadId,
+    signal: &Arc<CompletionSignal>,
+    dispatcher: &Arc<CompletionDispatcher>,
+) {
+    let mut list = ALL_ACTIVE_COMPLETIONS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if list.len() >= 128 {
-        list.retain(|weak| weak.strong_count() > 0);
+        list.retain(|entry| entry.signal.strong_count() > 0 || entry.dispatcher.strong_count() > 0);
     }
-    list.push(Arc::downgrade(signal));
+    list.push(ActiveCompletionEntry {
+        token,
+        owner_thread,
+        signal: Arc::downgrade(signal),
+        dispatcher: Arc::downgrade(dispatcher),
+    });
 }
 
 /// Close every live native completion signal across all threads during
-/// interpreter shutdown (`atexit`). Safe to call from any thread.
+/// interpreter shutdown (`atexit`). Safe to call from any thread without
+/// touching Python refcounts.
 pub(crate) fn close_all_completion_signals() {
-    let signals = {
-        let mut list = ALL_ACTIVE_SIGNALS
+    let entries = {
+        let mut list = ALL_ACTIVE_COMPLETIONS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *list)
     };
-    for weak in signals {
-        if let Some(signal) = weak.upgrade() {
+    for entry in entries {
+        if let Some(signal) = entry.signal.upgrade() {
             signal.close();
         }
     }
@@ -759,6 +778,122 @@ pub(crate) fn drain_com_apartment_completions(py: Python<'_>) -> PyResult<bool> 
     Ok(true)
 }
 
+fn reject_pending_for_shutdown(py: Python<'_>, mut pending: Box<PendingCompletion>) {
+    pending.disarm();
+    pending.release_native_with_py(py);
+    let fut_done = pending
+        .future
+        .call_method0(py, "done")
+        .and_then(|v| v.extract::<bool>(py))
+        .unwrap_or(true);
+    if !fut_done {
+        let err = map_completion_error(
+            py,
+            CompletionError::contract(
+                "dispatch",
+                "Python callbacks were shut down before native completion delivered",
+            ),
+        );
+        let _ = pending
+            .future
+            .call_method1(py, "set_exception", (err.value(py),));
+    }
+    drop(pending);
+}
+
+#[pyfunction]
+pub(crate) fn _abort_com_completion_for_shutdown(py: Python<'_>, token: u64) -> PyResult<()> {
+    drain_foreign_com_drops(Some(py));
+    let taken = OWNER_COMPLETIONS
+        .try_with(|cell| {
+            let Ok(mut table) = cell.try_borrow_mut() else {
+                return None;
+            };
+            match table.records.get(&token) {
+                Some(OwnerRecord::Pending(_)) => match table.records.remove(&token) {
+                    Some(OwnerRecord::Pending(pending)) => Some(pending),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(pending) = taken {
+        reject_pending_for_shutdown(py, pending);
+    }
+    Ok(())
+}
+
+/// Live explicit shutdown handler for `shutdown_python_callbacks(py)`: closes
+/// all active signals, immediately settles and cleans up current-thread pending
+/// `asyncio.Future`s, and schedules owner-thread settlement onto any other
+/// thread's open `asyncio` event loop so no live Future is ever stranded pending.
+pub(crate) fn shutdown_live_completions(py: Python<'_>) {
+    let entries = {
+        let mut list = ALL_ACTIVE_COMPLETIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *list)
+    };
+    let current_thread = std::thread::current().id();
+    let abort_cb = wrap_pyfunction!(_abort_com_completion_for_shutdown, py)
+        .ok()
+        .map(|cb| cb.into_any().unbind());
+
+    for entry in entries {
+        if let Some(signal) = entry.signal.upgrade() {
+            signal.close();
+        }
+        if let Some(dispatcher) = entry.dispatcher.upgrade() {
+            dispatcher.active.store(false, Ordering::Release);
+            if entry.owner_thread != current_thread
+                && let Some(ref cb) = abort_cb
+            {
+                let closed = dispatcher
+                    .event_loop
+                    .call_method0(py, "is_closed")
+                    .and_then(|v| v.extract::<bool>(py))
+                    .unwrap_or(true);
+                if !closed {
+                    let _ = dispatcher.event_loop.call_method1(
+                        py,
+                        "call_soon_threadsafe",
+                        (cb.clone_ref(py), entry.token),
+                    );
+                }
+            }
+            drop(dispatcher);
+        }
+    }
+
+    let pending_list: Vec<Box<PendingCompletion>> = OWNER_COMPLETIONS
+        .try_with(|cell| {
+            let Ok(mut table) = cell.try_borrow_mut() else {
+                return Vec::new();
+            };
+            let keys: Vec<u64> = table
+                .records
+                .iter()
+                .filter_map(|(&token, record)| {
+                    matches!(record, OwnerRecord::Pending(_)).then_some(token)
+                })
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for token in keys {
+                if let Some(OwnerRecord::Pending(pending)) = table.records.remove(&token) {
+                    out.push(pending);
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+
+    for pending in pending_list {
+        reject_pending_for_shutdown(py, pending);
+    }
+}
+
 /// Best-effort shutdown drain for `atexit` (`_dynwinrt_close_callback_gate`).
 pub(crate) fn drain_current_thread_completions_for_atexit(py: Python<'_>) {
     close_all_completion_signals();
@@ -1032,20 +1167,26 @@ fn start_with_plan(
             if weak_dispatcher.strong_count() == 0 {
                 return;
             }
-            let _ = with_python_callback(|py| {
-                let Some(dispatcher) = weak_dispatcher.upgrade() else {
-                    return;
-                };
-                if !dispatcher.active.load(Ordering::Acquire) {
-                    drop(dispatcher);
+            let weak_dispatcher = Weak::clone(&weak_dispatcher);
+            run_or_defer_terminal_notification(move || {
+                if weak_dispatcher.strong_count() == 0 {
                     return;
                 }
-                let _ = schedule_dispatch(py, &dispatcher, token);
-                drop(dispatcher);
+                let _ = with_python_terminal_callback(|py| {
+                    let Some(dispatcher) = weak_dispatcher.upgrade() else {
+                        return;
+                    };
+                    if !dispatcher.active.load(Ordering::Acquire) {
+                        drop(dispatcher);
+                        return;
+                    }
+                    let _ = schedule_dispatch(py, &dispatcher, token);
+                    drop(dispatcher);
+                });
             });
         });
     });
-    register_active_signal(&signal);
+    register_active_completion(token, owner.thread, &signal, &dispatcher);
     #[cfg(feature = "test-hooks")]
     test_hooks::observe_signal(Arc::downgrade(&signal));
 
@@ -1383,6 +1524,18 @@ pub(crate) mod test_hooks {
         let jobs = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
         if !jobs.is_empty() {
             spawn_jobs(jobs);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn deliver_held_synchronously_on_current_thread() {
+        let jobs = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+        for job in jobs {
+            let operation = job.operation.resolve().unwrap();
+            let handler = job.handler.resolve().unwrap();
+            deliver(&handler, &operation, &job.stats, false);
+            drop(handler);
+            drop(operation);
         }
     }
 
@@ -2251,5 +2404,150 @@ mod tests {
                 "dispatch"
             );
         });
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn terminal_notifications_delivered_during_borrowed_copy_are_deferred_and_flushed() {
+        use std::rc::Rc;
+
+        std::thread::spawn(|| {
+            Python::initialize();
+            let _apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap();
+            Python::attach(|py| {
+                // Start an asyncio loop on this STA thread and enter a coroutine that
+                // starts a held native audio activation, then runs a borrowed-copy
+                // transaction whose native Lock() synchronously fires BOTH the
+                // ActivateCompleted signal AND a WinRT-style deferred terminal callback
+                // on the exact same thread while callbacks_suppressed() == true.
+                let asyncio = py.import("asyncio").unwrap();
+                let loop_obj = asyncio.call_method0("new_event_loop").unwrap();
+                asyncio
+                    .call_method1("set_event_loop", (&loop_obj,))
+                    .unwrap();
+
+                let saw_suppressed = Arc::new(AtomicBool::new(false));
+                let user_cb_rejected = Arc::new(AtomicBool::new(false));
+                let winrt_ran_during_tx = Arc::new(AtomicBool::new(false));
+                let winrt_ran = Arc::new(AtomicBool::new(false));
+
+                let saw_suppressed_hook = Arc::clone(&saw_suppressed);
+                let user_cb_rejected_hook = Arc::clone(&user_cb_rejected);
+                let winrt_ran_during_tx_hook = Arc::clone(&winrt_ran_during_tx);
+                let winrt_ran_hook = Arc::clone(&winrt_ran);
+
+                let fixture = dynwinrt::com::borrowed::testing::CopyFixture::default();
+                let media_unk = fixture.object("media").unwrap();
+                let media = Py::new(py, DynComValue::from_com_object(media_unk).unwrap()).unwrap();
+                let media_desc =
+                    crate::com_borrowed::_test_com_borrowed_descriptor("media-buffer").unwrap();
+                let plan =
+                    crate::com_borrowed::DynComBorrowedCopyPlan::prepare_for_test(&media_desc)
+                        .unwrap();
+
+                fixture.hook(Some(Rc::new(move |event| {
+                    if event == "media.acquire" {
+                        let suppressed = dynwinrt::com::borrowed::callbacks_suppressed();
+                        saw_suppressed_hook.store(suppressed, Ordering::SeqCst);
+                        // Synchronous user callbacks must remain strictly suppressed!
+                        let user_res = crate::runtime::with_python_callback(|_| 1usize);
+                        user_cb_rejected_hook.store(user_res.is_none(), Ordering::SeqCst);
+
+                        // Trigger WinRT-style internal terminal notification on this thread.
+                        let flag = Arc::clone(&winrt_ran_hook);
+                        run_or_defer_terminal_notification(move || {
+                            flag.store(true, Ordering::SeqCst);
+                        });
+                        // Trigger COM one-shot ActivateCompleted synchronously on this thread.
+                        test_hooks::deliver_held_synchronously_on_current_thread();
+
+                        // Neither terminal notification may run reentrantly inside the transaction!
+                        winrt_ran_during_tx_hook
+                            .store(winrt_ran_hook.load(Ordering::SeqCst), Ordering::SeqCst);
+                    }
+                })));
+
+                test_hooks::_test_com_completion_configure(Some("held")).unwrap();
+
+                // Run the activation start inside the loop (so asyncio.get_running_loop() works).
+                let start_fn = pyo3::types::PyCFunction::new_closure(
+                    py,
+                    None,
+                    None,
+                    move |args, _kwargs| -> PyResult<Py<PyAny>> {
+                        let py = args.py();
+                        let path = "dynwinrt-test-render".into_pyobject(py)?.into_any();
+                        let iid = "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+                            .into_pyobject(py)?
+                            .into_any();
+                        activate_audio_interface_async(py, &path, &iid)
+                    },
+                )
+                .unwrap();
+
+                let runner_ns = pyo3::types::PyDict::new(py);
+                runner_ns.set_item("start_fn", start_fn).unwrap();
+                py.run(
+                    c"
+async def _start_coro():
+    return start_fn()
+",
+                    Some(&runner_ns),
+                    None,
+                )
+                .unwrap();
+                let fut = loop_obj
+                    .call_method1(
+                        "run_until_complete",
+                        (runner_ns
+                            .get_item("_start_coro")
+                            .unwrap()
+                            .unwrap()
+                            .call0()
+                            .unwrap(),),
+                    )
+                    .unwrap();
+                assert!(!fut.call_method0("done").unwrap().extract::<bool>().unwrap());
+
+                // Execute borrowed-copy read_copy: hook fires ActivateCompleted + WinRT terminal
+                // notification on THIS thread while callbacks_suppressed() == true; exit guard
+                // flushes both immediately when the transaction completes.
+                let copied = plan.read_copy_for_test(py, media.bind(py)).unwrap();
+                assert_eq!(copied, vec![0, 1, 2, 3]);
+
+                assert!(saw_suppressed.load(Ordering::SeqCst));
+                assert!(user_cb_rejected.load(Ordering::SeqCst));
+                assert!(
+                    !winrt_ran_during_tx.load(Ordering::SeqCst),
+                    "deferred terminal notification must not run reentrantly inside transaction"
+                );
+                assert!(
+                    winrt_ran.load(Ordering::SeqCst),
+                    "deferred terminal notification must flush on transaction exit"
+                );
+
+                // The asyncio Future MUST settle cleanly (not hang!) on the next loop turn!
+                let activated = loop_obj
+                    .call_method1("run_until_complete", (&fut,))
+                    .unwrap();
+                let com_val = activated.cast::<DynComValue>().unwrap();
+                assert!(
+                    !activated
+                        .call_method0("is_released")
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+                com_val.get().inner.release_detached(py).unwrap();
+
+                media.bind(py).get().inner.release_detached(py).unwrap();
+                test_hooks::_test_com_completion_configure(None).unwrap();
+                loop_obj.call_method0("close").unwrap();
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

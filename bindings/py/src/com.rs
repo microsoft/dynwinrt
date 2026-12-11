@@ -33,8 +33,9 @@ use crate::com_borrowed::{
     borrowed_invalid_argument, ensure_slots_idle_off_gil, parse_context_effect,
 };
 use crate::com_completion::{
-    _dispatch_com_completion, DynComAsync, activate_audio_interface_async,
-    drain_com_apartment_completions, has_pending_apartment_completions,
+    _abort_com_completion_for_shutdown, _dispatch_com_completion, DynComAsync,
+    activate_audio_interface_async, drain_com_apartment_completions,
+    has_pending_apartment_completions,
 };
 use crate::com_input::{
     ApartmentArg, CLSCTX_ALL, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
@@ -89,10 +90,10 @@ pub(crate) fn map_com_error(error: dynwinrt::Error) -> PyErr {
     }
 }
 use crate::runtime::{
-    ApartmentCategory, DynWinRTValue, SameThreadNative, TABLE, WinGUID, current_apartment_category,
-    detach_native, drain_all_shared_apartment_owners, is_in_native_callback,
-    log_unsafe_native_owner_drop, python_gil_usable, record_shared_apartment_enter,
-    record_shared_apartment_leave, total_managed_apartment_depth,
+    ApartmentCategory, DeferredTerminalFlushGuard, DynWinRTValue, SameThreadNative, TABLE, WinGUID,
+    current_apartment_category, detach_native, drain_all_shared_apartment_owners,
+    is_in_native_callback, log_unsafe_native_owner_drop, python_gil_usable,
+    record_shared_apartment_enter, record_shared_apartment_leave, total_managed_apartment_depth,
 };
 
 const DEFAULT_CAPSULE_NAME: &str = "dynwinrt.com.IUnknown";
@@ -1719,6 +1720,10 @@ impl DynComMethodHandle {
         operation: &str,
     ) -> PyResult<Vec<DynComValue>> {
         let (raw_obj, cleanup) = self.prepare_invoke_cleanup(py, receiver, args, operation)?;
+        let _flush = self
+            .inner
+            .has_context_effect()
+            .then(DeferredTerminalFlushGuard::new);
         let method = &self.inner;
         let (raw_results, cleanup) = detach_native(
             py,
@@ -2894,6 +2899,7 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(parse_guid_value, &m)?)?;
     m.add_function(wrap_pyfunction!(activate_audio_interface_async, &m)?)?;
     m.add_function(wrap_pyfunction!(_dispatch_com_completion, &m)?)?;
+    m.add_function(wrap_pyfunction!(_abort_com_completion_for_shutdown, &m)?)?;
 
     #[cfg(feature = "test-hooks")]
     {

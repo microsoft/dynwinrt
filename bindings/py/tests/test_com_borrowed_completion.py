@@ -37,6 +37,8 @@ from dynwinrt.com import (
     DynComAudioFormat,
     DynComBitmapCopy,
     DynComCapturePacketCopy,
+    DynComDispatchParams,
+    DynComSafeArray,
     DynComVariant,
     activate_audio_interface_async,
     from_capsule,
@@ -787,25 +789,98 @@ def test_fixture_audio_render_capture_provenance_and_poison() -> None:
             capture.release()
             c_client.release()
 
-            # Media buffer poison propagates to aliases, DynComVariant, and interface_array
+            # Media buffer poison propagates to aliases, DynComVariant, interface_array,
+            # AND Automation clones/extractions created BEFORE poisoning!
             fm = FixtureCls()
+            fm_clean = FixtureCls()
             media = fm.object("media")
             alias = fm.object("mediaUnknown")
+            clean_media = fm_clean.object("media")
             input_var = DynComVariant.from_unknown(alias)
+            clean_var = DynComVariant.from_unknown(clean_media)
             input_arr = DynComValue.from_interface_array(IID_IMF_MEDIA_BUFFER, [alias])
+            sa_of_unk = DynComSafeArray.from_unknown([alias])
+            var_of_sa = DynComVariant.from_safe_array(sa_of_unk)
+            sa_of_vars = DynComSafeArray.from_variant([input_var, clean_var])
+            dp = DynComDispatchParams([input_var, clean_var])
+
+            # Extract clones/children BEFORE forcing Unlock to fail (poison).
+            dp_copy = dp.copy()
+            dp_args = dp.arguments()
+            sa_vars = sa_of_vars.to_variants()
+            sa_list = sa_of_vars.to_list()
+            extracted_sa = var_of_sa.to_safe_array()
+            extracted_sa_py = var_of_sa.to_python()
+            extracted_unk = input_var.to_interface()
+            extracted_unk_py = input_var.to_python()
+            extracted_ifaces = sa_of_unk.to_interfaces()
+            assert extracted_unk is not None
+            assert isinstance(extracted_unk_py, DynComValue)
+            assert isinstance(extracted_sa_py, DynComSafeArray)
+            assert extracted_ifaces[0] is not None
+
+            # Now poison `media` and release the original wrapper.
             fm.configure("mediaUnlockHr", 0x80004005)
             with pytest.raises(OSError):
                 media_plan.read_copy(media)
             media.release()
+
+            # Every pre-existing alias, clone, and extracted child MUST see poison.
             with pytest.raises(OSError, match="poisoned"):
                 media_plan.read_copy(alias)
             with pytest.raises(OSError, match="poisoned"):
                 DynComValue.from_variant(input_var)
             with pytest.raises(OSError, match="poisoned"):
                 DynComValue.from_interface_array(IID_IMF_MEDIA_BUFFER, [alias])
-            input_arr.release()
-            input_var.release()
-            alias.release()
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_dispatch_params(dp)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_dispatch_params(dp_copy)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_variant(dp_args[0])
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_variant(sa_vars[0])
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_variant(sa_list[0])
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_safe_array(extracted_sa)
+            with pytest.raises(OSError, match="poisoned"):
+                DynComValue.from_safe_array(extracted_sa_py)
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(extracted_unk)
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(extracted_unk_py)
+            with pytest.raises(OSError, match="poisoned"):
+                media_plan.read_copy(extracted_ifaces[0])
+
+            # Clean sibling variants extracted alongside poisoned ones remain healthy!
+            clean_wrapped_1 = DynComValue.from_variant(dp_args[1])
+            clean_wrapped_2 = DynComValue.from_variant(sa_vars[1])
+            clean_wrapped_1.release()
+            clean_wrapped_2.release()
+
+            for item in (
+                extracted_ifaces[0],
+                extracted_unk_py,
+                extracted_unk,
+                extracted_sa_py,
+                extracted_sa,
+                *sa_list,
+                *sa_vars,
+                *dp_args,
+                dp_copy,
+                dp,
+                sa_of_vars,
+                var_of_sa,
+                sa_of_unk,
+                input_arr,
+                clean_var,
+                input_var,
+                clean_media,
+                alias,
+            ):
+                item.release()
+            fm_clean.release_owners()
             fm.release_owners()
             assert "drop.media" in fm.events()
 
@@ -970,3 +1045,76 @@ def test_fixture_native_completion_modes_cancellation_and_teardown() -> None:
 
     _run_in_thread(lambda: run_for_apartment(COINIT_APARTMENTTHREADED))
     _run_in_thread(lambda: run_for_apartment(COINIT_MULTITHREADED))
+
+
+@pytest.mark.skipif(not _HAS_TEST_HOOKS, reason="requires test-hooks build")
+def test_shutdown_python_callbacks_settles_live_completion_futures() -> None:
+    """Explicit `shutdown_python_callbacks()` must settle outstanding Futures
+    on both the calling thread and other threads' live asyncio loops rather
+    than stranding them permanently pending."""
+    code = r"""
+import asyncio
+import threading
+import dynwinrt
+import dynwinrt.com as com
+from importlib import import_module
+
+_com = import_module("dynwinrt.dynwinrt")._com
+IID_IAUDIO_CLIENT = "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
+
+# 1. Cross-thread scenario: worker thread holds a pending completion on its own loop;
+#    main thread calls shutdown_python_callbacks(); worker's await MUST wake up!
+worker_ready = threading.Event()
+worker_errors = []
+
+def worker():
+    try:
+        with com.ComApartment(com.COINIT_APARTMENTTHREADED):
+            _com._test_com_completion_configure("held")
+            async def run_worker():
+                fut = com.activate_audio_interface_async("dynwinrt-test-render", IID_IAUDIO_CLIENT)
+                worker_ready.set()
+                try:
+                    await asyncio.wait_for(fut, timeout=10.0)
+                    raise AssertionError("expected RuntimeError on shutdown")
+                except RuntimeError as exc:
+                    assert getattr(exc, "stage", None) == "dispatch", getattr(exc, "stage", None)
+            asyncio.run(run_worker())
+    except BaseException as exc:
+        worker_errors.append(exc)
+    finally:
+        worker_ready.set()
+
+t = threading.Thread(target=worker)
+t.start()
+assert worker_ready.wait(timeout=10.0)
+
+# 2. Same-thread scenario: start a pending completion on main thread, then call
+#    shutdown_python_callbacks() and verify fut.done() is immediately True!
+with com.ComApartment(com.COINIT_APARTMENTTHREADED):
+    _com._test_com_completion_configure("held")
+    async def run_main():
+        fut = com.activate_audio_interface_async("dynwinrt-test-render", IID_IAUDIO_CLIENT)
+        assert not fut.done()
+        dynwinrt.shutdown_python_callbacks()
+        assert fut.done(), "shutdown_python_callbacks() must not strand live Future pending"
+        try:
+            await fut
+            raise AssertionError("expected RuntimeError on shutdown")
+        except RuntimeError as exc:
+            assert getattr(exc, "stage", None) == "dispatch", getattr(exc, "stage", None)
+    asyncio.run(run_main())
+
+t.join(timeout=10.0)
+assert not t.is_alive(), "worker thread hung waiting for shutdown settlement"
+assert not worker_errors, f"worker error: {worker_errors}"
+_com._test_com_completion_release()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

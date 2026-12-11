@@ -16,19 +16,22 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use dynwinrt::com::borrowed::{
-    BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, Identity, contracts,
+    BorrowedCopyContract, BorrowedCopyPlan, ContextEffect, ContextIdleStatus, Identity, contracts,
 };
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyOSError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use windows::Win32::Foundation::E_POINTER;
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER};
 use windows::core::{HRESULT, IUnknown, Interface as _};
 
 use crate::com::map_com_error;
 use crate::com_automation::NativeSend;
 use crate::com_input::{parse_i32, parse_u32, snapshot_bytes_like};
 use crate::com_value::{ComInvocationPin, ComOwner, DynComValue, RawComPtr};
-use crate::runtime::{SameThreadNative, TABLE, detach_native, log_unsafe_native_owner_drop};
+use crate::runtime::{
+    DeferredTerminalFlushGuard, SameThreadNative, TABLE, detach_native,
+    log_unsafe_native_owner_drop,
+};
 
 // ======================================================================
 // Thread-affine shared canonical COM Identity sidecar slot
@@ -247,8 +250,81 @@ pub(crate) fn ensure_slots_idle_off_gil(slots: &[OwnedContextSlot]) -> dynwinrt:
     Ok(())
 }
 
+/// Pure-Rust idle check for Python entry points that NEVER constructs
+/// `windows_core::Error` or invokes `RoOriginateErrorW` / `GetErrorInfo`.
+/// Callers must invoke this AFTER dropping any internal holder `MutexGuard`.
 pub(crate) fn ensure_slots_idle_py(slots: &[OwnedContextSlot]) -> PyResult<()> {
-    ensure_slots_idle_off_gil(slots).map_err(map_com_error)
+    let mut needs_live_check = false;
+    for slot in slots {
+        if slot.owner != ComOwner::current() {
+            return Err(PyOSError::new_err((
+                0,
+                "Borrowed-copy context used from a different COM apartment or thread",
+                Option::<String>::None,
+                E_INVALIDARG.0,
+            )));
+        }
+        if !slot.slot_raw.is_null()
+            && let Some(existing) = unsafe { &*slot.slot_raw }.borrow().clone()
+        {
+            match existing.idle_status() {
+                ContextIdleStatus::Idle => continue,
+                ContextIdleStatus::WrongThread => {
+                    return Err(PyOSError::new_err((
+                        0,
+                        "Borrowed-copy context used from a different apartment thread",
+                        Option::<String>::None,
+                        E_INVALIDARG.0,
+                    )));
+                }
+                ContextIdleStatus::Poisoned => {
+                    return Err(PyOSError::new_err((
+                        0,
+                        "Borrowed-copy context is poisoned",
+                        Option::<String>::None,
+                        E_INVALIDARG.0,
+                    )));
+                }
+                ContextIdleStatus::Busy => {
+                    return Err(PyOSError::new_err((
+                        0,
+                        "Borrowed-copy context is busy (reentrant operation rejected)",
+                        Option::<String>::None,
+                        E_INVALIDARG.0,
+                    )));
+                }
+            }
+        }
+        if slot.identity_error.is_some() || slot.slot_raw.is_null() {
+            needs_live_check = true;
+        }
+    }
+    if needs_live_check {
+        let has_live = dynwinrt::com::borrowed::has_live_contexts()
+            .map_err(|_| PyRuntimeError::new_err("COM identity owner registry is poisoned"))?;
+        if has_live {
+            for slot in slots {
+                if let Some((hr, message)) = &slot.identity_error {
+                    let code = hr.unwrap_or(E_INVALIDARG.0);
+                    return Err(PyOSError::new_err((
+                        0,
+                        message.clone(),
+                        Option::<String>::None,
+                        code,
+                    )));
+                }
+                if slot.slot_raw.is_null() {
+                    return Err(PyOSError::new_err((
+                        0,
+                        "COM borrowed-copy context slot is uninitialized",
+                        Option::<String>::None,
+                        E_INVALIDARG.0,
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn clone_slots_on_owner_thread(
@@ -539,6 +615,7 @@ impl DynComBorrowedCopyPlan {
         let expected_frames = frames.map(|value| parse_u32(value, "frames")).transpose()?;
         let bytes = snapshot_bytes_like(data, "data")?;
         let lease = pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.write_frames_copy()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         detach_native(
             py,
@@ -567,6 +644,7 @@ impl DynComBorrowedCopyPlan {
     ) -> PyResult<()> {
         let frames = parse_u32(frames, "frames")?;
         let lease = pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.write_silence()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         detach_native(py, (plan, lease), move |(plan, lease)| {
             let res = (|| {
@@ -586,6 +664,7 @@ impl DynComBorrowedCopyPlan {
         obj: &Bound<'_, DynComValue>,
     ) -> PyResult<Option<DynComCapturePacketCopy>> {
         let lease = pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.read_packet_copy()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         let packet = detach_native(py, (plan, lease), move |(plan, lease)| {
             let res = (|| {
@@ -606,6 +685,7 @@ impl DynComBorrowedCopyPlan {
         obj: &Bound<'_, DynComValue>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let lease = pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.read_copy()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         let bytes = detach_native(py, (plan, lease), move |(plan, lease)| {
             let res = (|| {
@@ -628,6 +708,7 @@ impl DynComBorrowedCopyPlan {
     ) -> PyResult<()> {
         let bytes = snapshot_bytes_like(data, "data")?;
         let lease = pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.replace_copy()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         detach_native(
             py,
@@ -662,6 +743,7 @@ impl DynComBorrowedCopyPlan {
         ];
         let lease =
             pin_borrowed_receiver(py, obj, "DynComBorrowedCopyPlan.read_locked_bgra8_copy()")?;
+        let _flush = DeferredTerminalFlushGuard::new();
         let plan = &self.0;
         let copy = detach_native(py, (plan, lease), move |(plan, lease)| {
             let res = (|| {
@@ -679,6 +761,21 @@ impl DynComBorrowedCopyPlan {
 
     fn __repr__(&self) -> &'static str {
         "DynComBorrowedCopyPlan(<prepared>)"
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+impl DynComBorrowedCopyPlan {
+    pub(crate) fn prepare_for_test(descriptor: &str) -> PyResult<Self> {
+        Self::prepare(descriptor)
+    }
+
+    pub(crate) fn read_copy_for_test(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynComValue>,
+    ) -> PyResult<Vec<u8>> {
+        Ok(self.read_copy(py, obj)?.as_bytes().to_vec())
     }
 }
 
@@ -1114,6 +1211,47 @@ mod tests {
                     .release_detached(py)
                     .unwrap();
                 assert!(fixture.events().iter().any(|e| e == "drop.client"));
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn ensure_slots_idle_py_reports_poison_without_touching_com_error_info() {
+        std::thread::spawn(|| {
+            Python::initialize();
+            let _apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap();
+            Python::attach(|py| {
+                let fixture = DynComBorrowedCopyTestFixture::new();
+                let media = Py::new(py, fixture.object("media").unwrap()).unwrap();
+                let media_desc = _test_com_borrowed_descriptor("media-buffer").unwrap();
+                let plan = DynComBorrowedCopyPlan::prepare(&media_desc).unwrap();
+
+                let fail_hr = 0x80004005u32.into_pyobject(py).unwrap().into_any();
+                fixture.configure("mediaUnlockHr", &fail_hr).unwrap();
+                assert!(plan.read_copy(py, media.bind(py)).is_err());
+
+                // Clear any existing thread-local COM IErrorInfo before calling ensure_slots_idle_py.
+                let _ = dynwinrt::com::get_error_info();
+                let (_raw, pin, slot) = media
+                    .bind(py)
+                    .get()
+                    .pin_receiver_with_context("test")
+                    .unwrap();
+                let err = ensure_slots_idle_py(&[slot]).unwrap_err();
+                assert!(err.is_instance_of::<PyOSError>(py));
+                assert!(err.to_string().contains("poisoned"));
+                // Pure-Rust status check must NOT call RoOriginateErrorW / SetErrorInfo.
+                assert!(
+                    dynwinrt::com::get_error_info().unwrap().is_none(),
+                    "ensure_slots_idle_py must not populate COM IErrorInfo"
+                );
+                detach_native(py, pin, drop);
+                media.bind(py).get().inner.release_detached(py).unwrap();
             });
         })
         .join()

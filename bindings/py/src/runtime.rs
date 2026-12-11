@@ -176,6 +176,16 @@ pub(crate) fn log_progress_drain_timeout() {
     };
 }
 
+thread_local! {
+    /// Thread-local queue holding pointer-free internal terminal async settlement
+    /// notifications that arrived reentrantly on the active thread during a
+    /// Classic COM borrowed-copy transaction. Flushed immediately when the
+    /// outermost borrowed-copy transaction exits so terminal `asyncio.Future`s
+    /// never hang and no Python code runs reentrantly inside a transaction.
+    static DEFERRED_TERMINAL_NOTIFICATIONS: RefCell<Vec<Box<dyn FnOnce()>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn with_python_callback<R>(
     callback: impl for<'py> FnOnce(Python<'py>) -> R,
 ) -> Option<R> {
@@ -183,6 +193,98 @@ pub(crate) fn with_python_callback<R>(
         return None;
     }
     with_python_gate(true, callback)
+}
+
+/// Acquire Python for an internal terminal async settlement callback
+/// (`loop.call_soon_threadsafe(...)`). Callers must pair this with
+/// [`run_or_defer_terminal_notification`] so settlement never executes inside
+/// an active borrowed-copy transaction.
+pub(crate) fn with_python_terminal_callback<R>(
+    callback: impl for<'py> FnOnce(Python<'py>) -> R,
+) -> Option<R> {
+    with_python_gate(true, callback)
+}
+
+/// Run an internal terminal async notification immediately if no borrowed-copy
+/// transaction is active on this thread, or enqueue it on this thread to run
+/// as soon as the outermost borrowed-copy transaction exits.
+pub(crate) fn run_or_defer_terminal_notification(task: impl FnOnce() + 'static) {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        let pushed = DEFERRED_TERMINAL_NOTIFICATIONS
+            .try_with(|queue| {
+                if let Ok(mut entries) = queue.try_borrow_mut() {
+                    entries.push(Box::new(task));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !pushed {
+            log_unavailable_python_callback();
+        }
+        return;
+    }
+    task();
+}
+
+/// Flush any deferred internal terminal async notifications queued on the
+/// current thread once no borrowed-copy transaction remains active.
+pub(crate) fn flush_deferred_terminal_notifications() {
+    if dynwinrt::com::borrowed::callbacks_suppressed() {
+        return;
+    }
+    loop {
+        let batch = DEFERRED_TERMINAL_NOTIFICATIONS
+            .try_with(|queue| {
+                queue
+                    .try_borrow_mut()
+                    .map(|mut entries| std::mem::take(&mut *entries))
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        if batch.is_empty() {
+            break;
+        }
+        let mut iter = batch.into_iter();
+        while let Some(task) = iter.next() {
+            if dynwinrt::com::borrowed::callbacks_suppressed() {
+                let _ = DEFERRED_TERMINAL_NOTIFICATIONS.try_with(|queue| {
+                    if let Ok(mut entries) = queue.try_borrow_mut() {
+                        entries.push(task);
+                        entries.extend(iter);
+                    }
+                });
+                return;
+            }
+            let _ = dynwinrt::diagnostics::catch_ffi_unwind(task);
+        }
+    }
+}
+
+pub(crate) fn clear_deferred_terminal_notifications() {
+    let _ = DEFERRED_TERMINAL_NOTIFICATIONS.try_with(|queue| {
+        if let Ok(mut entries) = queue.try_borrow_mut() {
+            entries.clear();
+        }
+    });
+}
+
+/// RAII guard placed around borrowed-copy / context-effect transactions so any
+/// deferred terminal async notifications flush immediately upon exiting the
+/// outermost transaction, on both success and failure paths.
+pub(crate) struct DeferredTerminalFlushGuard;
+
+impl DeferredTerminalFlushGuard {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl Drop for DeferredTerminalFlushGuard {
+    fn drop(&mut self) {
+        flush_deferred_terminal_notifications();
+    }
 }
 
 pub(crate) fn with_python_drop_gil<R>(
@@ -250,6 +352,7 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let callbacks_idle = py.detach(|| wait_callbacks_idle_until(deadline, min_self_active));
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
     crate::com_completion::drain_current_thread_completions_for_atexit(py);
+    clear_deferred_terminal_notifications();
     if !callbacks_idle || remaining_ops > 0 {
         unsafe {
             OutputDebugStringA(
@@ -292,8 +395,8 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     )?;
     close_native_callback_gate()?;
     crate::async_runtime::deactivate_all_async_gates();
-    crate::com_completion::close_all_completion_signals();
-    crate::com_completion::drain_current_thread_completions_for_atexit(py);
+    crate::com_completion::shutdown_live_completions(py);
+    clear_deferred_terminal_notifications();
     runtime.call_method0("shutdown")?;
     Ok(())
 }

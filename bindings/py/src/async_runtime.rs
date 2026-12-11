@@ -14,8 +14,9 @@ use crate::runtime::{
     DetachedValue, DynWinRTValue, NativeOwner, callback_native_argument,
     current_native_owner_thread, detach_native, ensure_native_access_thread,
     ensure_native_owner_thread, ensure_python_callbacks_open, log_unsafe_native_owner_drop,
-    must_quarantine_owner, native_value_is_agile_core, track_native_owner, tracked_detached_value,
-    with_python_callback, wrap_python_callback_context,
+    must_quarantine_owner, native_value_is_agile_core, run_or_defer_terminal_notification,
+    track_native_owner, tracked_detached_value, with_python_callback,
+    with_python_terminal_callback, wrap_python_callback_context,
 };
 use dynwinrt::AsyncStatus;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -1850,16 +1851,23 @@ impl AsyncOperation {
                 if !active.load(Ordering::Acquire) || weak_dispatcher.strong_count() == 0 {
                     return;
                 }
-                let _ = with_python_callback(|py| {
-                    let Some(dispatcher) = weak_dispatcher.upgrade() else {
+                let active = active.clone();
+                let weak_dispatcher = weak_dispatcher.clone();
+                run_or_defer_terminal_notification(move || {
+                    if !active.load(Ordering::Acquire) || weak_dispatcher.strong_count() == 0 {
                         return;
-                    };
-                    if active.load(Ordering::Acquire) {
-                        if let Err(error) = dispatcher.settle(py, status.0) {
+                    }
+                    let _ = with_python_terminal_callback(|py| {
+                        let Some(dispatcher) = weak_dispatcher.upgrade() else {
+                            return;
+                        };
+                        if active.load(Ordering::Acquire)
+                            && let Err(error) = dispatcher.settle(py, status.0)
+                        {
                             error.write_unraisable(py, Some(dispatcher.terminal_future.bind(py)));
                         }
-                    }
-                    drop(dispatcher);
+                        drop(dispatcher);
+                    });
                 });
             });
         }
