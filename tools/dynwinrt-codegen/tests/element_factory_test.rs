@@ -253,13 +253,28 @@ fn element_factory_projects_js_callback_constructor() {
         &HashMap::new(),
     );
     let js = render_js::render(&projected);
+    let esm_js = render_js::render_with_format(
+        &projected,
+        dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Esm,
+    );
     let dts = render_dts::render(&projected);
     let py = common::generate_interface(&interface, &known_types, &HashSet::new());
     let pyi = common::generate_interface_stub(&interface, &known_types, &HashSet::new());
 
     assert!(js.contains("DynWinRtElementFactory.create"));
     assert!(js.contains("const elements = new Map()"));
-    assert!(js.contains("DynWinRtElementFactory.create((__load_UIElement()).IID_UIElement"));
+    assert!(
+        js.contains("DynWinRtElementFactory.create((__get_IID_UIElement()),"),
+        "CJS IElementFactory.create must resolve IID_UIElement via lazy ref-marker getter:\n{js}"
+    );
+    assert!(
+        !js.contains("const { IID_UIElement }"),
+        "IID_UIElement must stay lazily loaded in CJS to avoid circular require cycles:\n{js}"
+    );
+    assert!(
+        esm_js.contains("DynWinRtElementFactory.create(IID_UIElement,"),
+        "ESM IElementFactory.create must import IID_UIElement directly:\n{esm_js}"
+    );
     assert!(js.contains("nativeElement.identityRaw()"));
     assert!(!js.contains("nativeElement = _unwrap(element).cast("));
     assert!(js.contains("Object.defineProperty(recycleArgs, 'element'"));
@@ -288,6 +303,199 @@ fn element_factory_projects_js_callback_constructor() {
     assert!(py.contains("def release_callbacks(self):"));
     assert!(pyi.contains("get_element: Callable[['ElementFactoryGetArgs'], 'UIElement']"));
     assert!(pyi.contains("def release_callbacks(self) -> None: ..."));
+
+    // Execute generated IElementFactory.create() in Node under BOTH CJS and ESM
+    // against a mock runtime to prove IID_UIElement resolves cleanly at runtime.
+    let tmp = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-element-factory-node-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for (label, is_esm, rendered) in [("cjs", false, &js), ("esm", true, &esm_js)] {
+        let dir = tmp.join(label);
+        let mock_pkg = dir.join("node_modules/@microsoft/dynwinrt");
+        std::fs::create_dir_all(&mock_pkg).unwrap();
+        if is_esm {
+            std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+            std::fs::write(
+                mock_pkg.join("package.json"),
+                r#"{"name":"@microsoft/dynwinrt","type":"module","main":"index.js","exports":{".":"./index.js"}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                mock_pkg.join("index.js"),
+                r#"
+export const state = { seenIid: null, released: false, getCb: null, recycleCb: null };
+export const WinGuid = { parse: (s) => s };
+export class DynWinRtMethodSig { addIn() { return this; } addOut() { return this; } }
+export const DynWinRtType = {
+  interface: (g) => g,
+  runtimeClass: (n, d) => [n, d],
+  registerInterface: () => ({ addMethod() { return this; }, method() { return {}; } }),
+};
+export class DynWinRtValue {}
+export class DynWinRtArray {}
+export class DynWinRtDelegate {}
+export const DynWinRtInterfacePlan = { create: () => ({}) };
+export const DynWinRtImplementation = {};
+export const DynWinRtImplementationHandle = {};
+export const DynWinRtElementFactory = {
+  create(iid, getCb, recycleCb) {
+    state.seenIid = iid;
+    state.getCb = getCb;
+    state.recycleCb = recycleCb;
+    return {
+      toValue: () => ({ release() {} }),
+      releaseCallbacks: () => { state.released = true; },
+    };
+  },
+};
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("lifetime.js"),
+                dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_ESM_JS,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("UIElement.js"),
+                "export const IID_UIElement = 'iid-ui-element';\nexport class UIElement { constructor(o) { this._obj = o; } }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("ElementFactoryGetArgs.js"),
+                "export class ElementFactoryGetArgs { static _fromNative(v) { return { raw: v }; } }\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("ElementFactoryRecycleArgs.js"),
+                "export class ElementFactoryRecycleArgs { static _fromNative(v) { return { element: v }; } }\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::write(
+                mock_pkg.join("package.json"),
+                r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                mock_pkg.join("index.js"),
+                r#"
+'use strict';
+const state = { seenIid: null, released: false, getCb: null, recycleCb: null };
+module.exports = {
+  state,
+  WinGuid: { parse: (s) => s },
+  DynWinRtMethodSig: class { addIn() { return this; } addOut() { return this; } },
+  DynWinRtType: {
+    interface: (g) => g,
+    runtimeClass: (n, d) => [n, d],
+    registerInterface: () => ({ addMethod() { return this; }, method() { return {}; } }),
+  },
+  DynWinRtValue: class {},
+  DynWinRtArray: class {},
+  DynWinRtDelegate: class {},
+  DynWinRtInterfacePlan: { create: () => ({}) },
+  DynWinRtImplementation: {},
+  DynWinRtImplementationHandle: {},
+  DynWinRtElementFactory: {
+    create(iid, getCb, recycleCb) {
+      state.seenIid = iid;
+      state.getCb = getCb;
+      state.recycleCb = recycleCb;
+      return {
+        toValue: () => ({ release() {} }),
+        releaseCallbacks: () => { state.released = true; },
+      };
+    },
+  },
+};
+"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("lifetime.js"),
+                dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("UIElement.js"),
+                "exports.IID_UIElement = 'iid-ui-element';\nexports.UIElement = class UIElement { constructor(o) { this._obj = o; } };\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("ElementFactoryGetArgs.js"),
+                "exports.ElementFactoryGetArgs = class ElementFactoryGetArgs { static _fromNative(v) { return { raw: v }; } };\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("ElementFactoryRecycleArgs.js"),
+                "exports.ElementFactoryRecycleArgs = class ElementFactoryRecycleArgs { static _fromNative(v) { return { element: v }; } };\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(dir.join("IElementFactory.js"), rendered).unwrap();
+
+        let script = if is_esm {
+            r#"
+import assert from 'node:assert/strict';
+import { state } from '@microsoft/dynwinrt';
+import { IElementFactory } from './IElementFactory.js';
+
+const nativeElem = { identityRaw: () => 42n };
+const wrapper = { _obj: nativeElem, tag: 'custom-elem' };
+let recycled = null;
+const factory = IElementFactory.create(
+  (args) => { assert.equal(args.raw, 'arg-in'); return wrapper; },
+  (args) => { recycled = args.element; },
+);
+assert.equal(state.seenIid, 'iid-ui-element');
+assert.equal(state.getCb('arg-in'), nativeElem);
+state.recycleCb({ _obj: { identityRaw: () => 42n } });
+assert.equal(recycled, wrapper);
+factory.releaseCallbacks();
+assert.equal(state.released, true);
+"#
+        } else {
+            r#"
+'use strict';
+const assert = require('node:assert/strict');
+const { state } = require('@microsoft/dynwinrt');
+const { IElementFactory } = require('./IElementFactory.js');
+
+const nativeElem = { identityRaw: () => 42n };
+const wrapper = { _obj: nativeElem, tag: 'custom-elem' };
+let recycled = null;
+const factory = IElementFactory.create(
+  (args) => { assert.equal(args.raw, 'arg-in'); return wrapper; },
+  (args) => { recycled = args.element; },
+);
+assert.equal(state.seenIid, 'iid-ui-element');
+assert.equal(state.getCb('arg-in'), nativeElem);
+state.recycleCb({ _obj: { identityRaw: () => 42n } });
+assert.equal(recycled, wrapper);
+factory.releaseCallbacks();
+assert.equal(state.released, true);
+"#
+        };
+        let mut cmd = std::process::Command::new("node");
+        if is_esm {
+            cmd.arg("--input-type=module");
+        }
+        let out = cmd
+            .args(["-e", script])
+            .current_dir(&dir)
+            .output()
+            .expect("run node");
+        assert!(
+            out.status.success(),
+            "IElementFactory.create() Node test ({label}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]

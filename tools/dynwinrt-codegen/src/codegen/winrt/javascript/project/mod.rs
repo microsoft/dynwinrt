@@ -3120,18 +3120,14 @@ pub fn project_interface_with_required(
         && context.metadata_type_name(&iface.namespace, &iface.name) == "IElementFactory"
     {
         imports[0].symbols.push("DynWinRtElementFactory".into());
-        let ui_element_iid_expr = if context.module_format() == super::JavaScriptModuleFormat::Esm {
-            imports.push(ProjectedImport {
-                symbols: vec!["IID_UIElement".into()],
-                from: "./UIElement.js".into(),
-                runtime_only: true,
-                dts_only: false,
-                is_runtime_package: false,
-            });
-            ref_marker("IID_UIElement")
-        } else {
-            "(__load_UIElement()).IID_UIElement".into()
-        };
+        imports.push(ProjectedImport {
+            symbols: vec!["IID_UIElement".into()],
+            from: "./UIElement.js".into(),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+        let ui_element_iid_expr = ref_marker("IID_UIElement");
         let get_args_ref = ref_marker("ElementFactoryGetArgs");
         let recycle_args_ref = ref_marker("ElementFactoryRecycleArgs");
         members.push(ProjectedMember::Method(ProjectedMethod {

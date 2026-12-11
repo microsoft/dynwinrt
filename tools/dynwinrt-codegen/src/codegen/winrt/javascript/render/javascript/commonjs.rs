@@ -313,8 +313,7 @@ pub(super) fn convert_to_cjs_with_lazy(
         }
 
         if !lazy.is_empty() {
-            let load_ident = format!("__load_{var_name}");
-            if lazy.len() == 1 && !transformed_body.contains(&load_ident) {
+            if lazy.len() == 1 {
                 let (exported, local) = lazy[0];
                 single_lazy_modules.push((module.as_str(), exported, local));
             } else {
