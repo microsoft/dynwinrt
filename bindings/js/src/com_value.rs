@@ -5,10 +5,147 @@
 //! bookkeeping are independent so conversion never discards a cleanup obligation.
 
 use crate::{
-  com, com_input, com_raw, js_storage::CallStorage, winui_dispatcher_loop_exited, DynWinRTValue,
+  com, com_input, com_raw, js_storage::CallStorage, value::DynWinRTValueState,
+  winui_dispatcher_loop_exited, DynWinRTValue,
 };
+use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::mem;
 use windows::core::{IUnknown, Interface, GUID};
+
+static NULL_WINRT: dynwinrt::WinRTValue = dynwinrt::WinRTValue::Null;
+
+struct ClearedValueState {
+  _winrt: dynwinrt::WinRTValue,
+  _storage: Option<CallStorage>,
+  _com: ComValueState,
+  _memory_buffer_parent: Option<std::sync::Arc<windows::core::Weak<IUnknown>>>,
+}
+
+enum RawPtrCleanup {
+  None,
+  Com(*mut std::ffi::c_void),
+  CoTaskMem(*mut std::ffi::c_void),
+  Bstr(*mut std::ffi::c_void),
+}
+
+impl RawPtrCleanup {
+  fn run(self) {
+    match self {
+      Self::None => {}
+      Self::Com(ptr) => {
+        if !ptr.is_null() {
+          drop(unsafe { IUnknown::from_raw(ptr) });
+        }
+      }
+      Self::CoTaskMem(ptr) => {
+        if !ptr.is_null() {
+          unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(ptr)) };
+        }
+      }
+      Self::Bstr(ptr) => {
+        if !ptr.is_null() {
+          drop(unsafe { windows::core::BSTR::from_raw(ptr.cast()) });
+        }
+      }
+    }
+  }
+}
+
+impl DynWinRTValueState {
+  #[inline]
+  pub(crate) fn visible_winrt(&self) -> &dynwinrt::WinRTValue {
+    if self.released {
+      &NULL_WINRT
+    } else {
+      &self.winrt
+    }
+  }
+
+  #[inline]
+  pub(crate) fn has_com_payload(&self) -> bool {
+    !matches!(self.com.payload, ComPayload::None)
+  }
+
+  #[inline]
+  pub(crate) fn ensure_com_apartment(&self) -> napi::Result<()> {
+    let current = std::thread::current().id();
+    match &self.com.apartment {
+      Some(binding) if binding.owner_thread == current => Ok(()),
+      Some(_) => Err(napi::Error::from_reason(
+        "Classic COM object used from a different apartment thread",
+      )),
+      None => Err(napi::Error::from_reason(
+        "Classic COM object must be apartment-bound before native invocation",
+      )),
+    }
+  }
+
+  #[inline]
+  pub(crate) fn ensure_existing_com_apartment(&self) -> napi::Result<()> {
+    if let Some(inputs) = &self.com.inputs {
+      if inputs.is_apartment_bound() {
+        inputs.ensure_owner()?;
+      }
+    }
+    if self.com.apartment.is_some() {
+      self.ensure_com_apartment()
+    } else {
+      Ok(())
+    }
+  }
+
+  fn take_raw_ptr_cleanup(&mut self) -> RawPtrCleanup {
+    let ptr = match &self.winrt {
+      dynwinrt::WinRTValue::RawPtr(ptr) => *ptr,
+      _ => return RawPtrCleanup::None,
+    };
+    let provenance = self.com.pointer.provenance;
+    self.winrt = dynwinrt::WinRTValue::Null;
+    self.com.pointer.provenance = PointerProvenance::None;
+    if ptr.is_null() {
+      return RawPtrCleanup::None;
+    }
+    match provenance {
+      PointerProvenance::ComOutput => RawPtrCleanup::Com(ptr),
+      PointerProvenance::CoTaskMemOutput => RawPtrCleanup::CoTaskMem(ptr),
+      PointerProvenance::BstrOutput => RawPtrCleanup::Bstr(ptr),
+      PointerProvenance::OwnedHandleOutput(_)
+      | PointerProvenance::None
+      | PointerProvenance::Borrowed
+      | PointerProvenance::DetachedCom
+      | PointerProvenance::UnclassifiedOutput => RawPtrCleanup::None,
+    }
+  }
+
+  fn take_owned_for_release(&mut self) -> (RawPtrCleanup, ClearedValueState) {
+    let raw_cleanup = self.take_raw_ptr_cleanup();
+    let cleared = ClearedValueState {
+      _winrt: mem::replace(&mut self.winrt, dynwinrt::WinRTValue::Null),
+      _storage: self.storage.take(),
+      _com: mem::take(&mut self.com),
+      _memory_buffer_parent: self.memory_buffer_parent.take(),
+    };
+    self.released = true;
+    (raw_cleanup, cleared)
+  }
+
+  fn take_com_buffer_inner(&mut self) -> Option<dynwinrt::com::ComBufferValue> {
+    match mem::take(&mut self.com.payload) {
+      ComPayload::Buffer(value) => Some(value),
+      other => {
+        self.com.payload = other;
+        None
+      }
+    }
+  }
+
+  fn automation_mut_inner(&mut self) -> Option<&mut AutomationValue> {
+    match &mut self.com.payload {
+      ComPayload::Automation(value) => Some(value),
+      _ => None,
+    }
+  }
+}
 
 #[derive(Default)]
 pub(crate) struct ComValueState {
@@ -410,11 +547,19 @@ impl ComApartmentBinding {
 }
 
 impl DynWinRTValue {
+  fn from_state(state: DynWinRTValueState) -> Self {
+    Self {
+      state: RefCell::new(state),
+      active_borrows: Cell::new(0),
+      deferred_release: Cell::new(false),
+    }
+  }
+
   pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
     let inputs = com_input::winrt_has_interfaces(&value).then(com_input::InputBindings::deferred);
     let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
-    Self {
+    Self::from_state(DynWinRTValueState {
       winrt: value,
       released: false,
       storage: None,
@@ -424,93 +569,189 @@ impl DynWinRTValue {
       },
       async_state,
       memory_buffer_parent: None,
-    }
+    })
+  }
+
+  pub(crate) fn async_state_clone(
+    &self,
+  ) -> Option<std::sync::Arc<crate::async_promise::SharedJsAsyncState>> {
+    self.state.borrow().async_state.clone()
   }
 
   pub(crate) fn is_released(&self) -> bool {
-    self.released
+    self.state.borrow().released
+  }
+
+  pub(crate) fn ensure_not_actively_borrowed(&self) -> napi::Result<()> {
+    if self.active_borrows.get() > 0 {
+      return Err(napi::Error::from_reason(
+        "Cannot mutate or consume a DynWinRtValue while an active native call is borrowing it",
+      ));
+    }
+    Ok(())
   }
 
   pub(crate) fn memory_buffer_parent(
     &self,
-  ) -> Option<&std::sync::Arc<windows::core::Weak<IUnknown>>> {
-    self.memory_buffer_parent.as_ref()
+  ) -> Option<std::sync::Arc<windows::core::Weak<IUnknown>>> {
+    let state = self.state.borrow();
+    if state.released {
+      None
+    } else {
+      state.memory_buffer_parent.clone()
+    }
   }
 
   pub(crate) fn set_memory_buffer_parent(
-    &mut self,
+    &self,
     parent: Option<std::sync::Arc<windows::core::Weak<IUnknown>>>,
   ) {
-    self.memory_buffer_parent = parent;
+    let mut state = self.state.borrow_mut();
+    if !state.released {
+      state.memory_buffer_parent = parent;
+    }
   }
 
-  pub(crate) fn winrt(&self) -> &dynwinrt::WinRTValue {
-    &self.winrt
+  pub(crate) fn winrt(&self) -> Ref<'_, dynwinrt::WinRTValue> {
+    Ref::map(self.state.borrow(), DynWinRTValueState::visible_winrt)
   }
 
-  pub(crate) fn winrt_mut(&mut self) -> &mut dynwinrt::WinRTValue {
-    &mut self.winrt
+  pub(crate) fn replace_winrt(
+    &self,
+    replacement: dynwinrt::WinRTValue,
+  ) -> napi::Result<dynwinrt::WinRTValue> {
+    self.ensure_not_actively_borrowed()?;
+    let mut state = self.state.borrow_mut();
+    if state.released {
+      if replacement.is_null_object() {
+        return Ok(dynwinrt::WinRTValue::Null);
+      }
+      return Err(napi::Error::from_reason(
+        "Cannot replace the native value of a released DynWinRtValue",
+      ));
+    }
+    Ok(mem::replace(&mut state.winrt, replacement))
   }
 
-  pub(crate) fn input_bindings(&self) -> Option<&com_input::InputBindings> {
-    self.com.inputs.as_ref()
+  pub(crate) fn input_bindings(&self) -> Option<Ref<'_, com_input::InputBindings>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      (!state.released)
+        .then_some(state.com.inputs.as_ref())
+        .flatten()
+    })
+    .ok()
   }
 
-  pub(crate) fn set_input_bindings(&mut self, inputs: Option<com_input::InputBindings>) {
-    self.com.inputs = inputs;
+  pub(crate) fn set_input_bindings(&self, inputs: Option<com_input::InputBindings>) {
+    let mut state = self.state.borrow_mut();
+    if !state.released {
+      state.com.inputs = inputs;
+    }
   }
 
-  pub(crate) fn com_binding(&self) -> Option<&ComApartmentBinding> {
-    self.com.apartment.as_ref()
+  pub(crate) fn com_binding(&self) -> Option<ComApartmentBinding> {
+    let state = self.state.borrow();
+    if state.released {
+      None
+    } else {
+      state.com.apartment.clone()
+    }
   }
 
-  pub(crate) fn take_com_binding(&mut self) -> Option<ComApartmentBinding> {
-    self.com.apartment.take()
+  pub(crate) fn take_com_binding(&self) -> Option<ComApartmentBinding> {
+    let mut state = self.state.borrow_mut();
+    if state.released {
+      None
+    } else {
+      state.com.apartment.take()
+    }
   }
 
-  pub(crate) fn set_com_binding(&mut self, binding: Option<ComApartmentBinding>) {
-    self.com.apartment = binding;
+  pub(crate) fn set_com_binding(&self, binding: Option<ComApartmentBinding>) {
+    let mut state = self.state.borrow_mut();
+    if !state.released {
+      state.com.apartment = binding;
+    }
   }
 
-  pub(crate) fn com_sink_control(&self) -> Option<&std::sync::Arc<dynwinrt::com::ComSinkControl>> {
-    self.com.sink_control.as_ref()
+  pub(crate) fn com_sink_control(&self) -> Option<std::sync::Arc<dynwinrt::com::ComSinkControl>> {
+    let state = self.state.borrow();
+    if state.released {
+      None
+    } else {
+      state.com.sink_control.clone()
+    }
   }
 
   pub(crate) fn set_com_sink_control(
-    &mut self,
+    &self,
     control: Option<std::sync::Arc<dynwinrt::com::ComSinkControl>>,
   ) {
-    self.com.sink_control = control;
+    let mut state = self.state.borrow_mut();
+    if !state.released {
+      state.com.sink_control = control;
+    }
   }
 
-  pub(crate) fn copy_com_bookkeeping_from(&mut self, source: &Self) {
-    self.com.apartment = source.com.apartment.clone();
-    self.com.sink_control = source.com.sink_control.clone();
-    self.com.inputs = source
-      .com
-      .inputs
-      .as_ref()
-      .map(com_input::InputBindings::copy_bookkeeping);
+  pub(crate) fn copy_com_bookkeeping_from(&self, source: &Self) {
+    let (apartment, sink_control, inputs) = {
+      let src = source.state.borrow();
+      if src.released {
+        (None, None, None)
+      } else {
+        (
+          src.com.apartment.clone(),
+          src.com.sink_control.clone(),
+          src
+            .com
+            .inputs
+            .as_ref()
+            .map(com_input::InputBindings::copy_bookkeeping),
+        )
+      }
+    };
+    let mut dst = self.state.borrow_mut();
+    if !dst.released {
+      dst.com.apartment = apartment;
+      dst.com.sink_control = sink_control;
+      dst.com.inputs = inputs;
+    }
   }
 
-  pub(crate) fn pointer_owner(&self) -> Option<&NativePointerOwner> {
-    self.com.pointer.owner.as_ref()
+  pub(crate) fn pointer_owner(&self) -> Option<Ref<'_, NativePointerOwner>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      (!state.released)
+        .then_some(state.com.pointer.owner.as_ref())
+        .flatten()
+    })
+    .ok()
   }
 
-  pub(crate) fn call_storage(&self) -> Option<&CallStorage> {
-    self.storage.as_ref()
+  pub(crate) fn call_storage(&self) -> Option<Ref<'_, CallStorage>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      (!state.released)
+        .then_some(state.storage.as_ref())
+        .flatten()
+    })
+    .ok()
   }
 
   pub(crate) fn has_pointer_owner(&self) -> bool {
-    self.storage.is_some() || self.com.pointer.owner.is_some()
+    let state = self.state.borrow();
+    !state.released && (state.storage.is_some() || state.com.pointer.owner.is_some())
   }
 
   pub(crate) fn pointer_provenance(&self) -> PointerProvenance {
-    self.com.pointer.provenance
+    let state = self.state.borrow();
+    if state.released {
+      PointerProvenance::None
+    } else {
+      state.com.pointer.provenance
+    }
   }
 
-  pub(crate) fn clear_pointer_provenance(&mut self) {
-    self.com.pointer.provenance = PointerProvenance::None;
+  pub(crate) fn clear_pointer_provenance(&self) {
+    self.state.borrow_mut().com.pointer.provenance = PointerProvenance::None;
   }
 
   pub(crate) fn validate_call_storage(&self) -> napi::Result<()> {
@@ -528,149 +769,214 @@ impl DynWinRTValue {
     Ok(())
   }
 
-  pub(crate) fn native_struct(&self) -> Option<&dynwinrt::com::NativeStructValue> {
-    match &self.com.payload {
-      ComPayload::NativeStruct(value) => Some(value),
-      _ => None,
-    }
-  }
-
-  pub(crate) fn com_buffer(&self) -> Option<&dynwinrt::com::ComBufferValue> {
-    match &self.com.payload {
-      ComPayload::Buffer(value) => Some(value),
-      _ => None,
-    }
-  }
-
-  pub(crate) fn take_com_buffer(&mut self) -> Option<dynwinrt::com::ComBufferValue> {
-    match mem::take(&mut self.com.payload) {
-      ComPayload::Buffer(value) => Some(value),
-      other => {
-        self.com.payload = other;
-        None
+  pub(crate) fn native_struct(&self) -> Option<Ref<'_, dynwinrt::com::NativeStructValue>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      if state.released {
+        return None;
       }
-    }
+      match &state.com.payload {
+        ComPayload::NativeStruct(value) => Some(value),
+        _ => None,
+      }
+    })
+    .ok()
   }
 
-  pub(crate) fn automation(&self) -> Option<&AutomationValue> {
-    match &self.com.payload {
-      ComPayload::Automation(value) => Some(value),
-      _ => None,
-    }
+  pub(crate) fn com_buffer(&self) -> Option<Ref<'_, dynwinrt::com::ComBufferValue>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      if state.released {
+        return None;
+      }
+      match &state.com.payload {
+        ComPayload::Buffer(value) => Some(value),
+        _ => None,
+      }
+    })
+    .ok()
   }
 
-  pub(crate) fn automation_mut(&mut self) -> Option<&mut AutomationValue> {
-    match &mut self.com.payload {
-      ComPayload::Automation(value) => Some(value),
-      _ => None,
+  pub(crate) fn take_com_buffer(&self) -> Option<dynwinrt::com::ComBufferValue> {
+    if self.active_borrows.get() > 0 {
+      return None;
     }
+    let mut state = self.state.borrow_mut();
+    if state.released {
+      return None;
+    }
+    state.take_com_buffer_inner()
   }
 
-  pub(crate) fn clear_automation(&mut self) {
-    if matches!(self.com.payload, ComPayload::Automation(_)) {
-      self.com.payload = ComPayload::None;
+  pub(crate) fn automation(&self) -> Option<Ref<'_, AutomationValue>> {
+    Ref::filter_map(self.state.borrow(), |state| {
+      if state.released {
+        return None;
+      }
+      match &state.com.payload {
+        ComPayload::Automation(value) => Some(value),
+        _ => None,
+      }
+    })
+    .ok()
+  }
+
+  pub(crate) fn automation_mut(&self) -> Option<RefMut<'_, AutomationValue>> {
+    if self.active_borrows.get() > 0 {
+      return None;
+    }
+    RefMut::filter_map(self.state.borrow_mut(), |state| {
+      if state.released {
+        return None;
+      }
+      state.automation_mut_inner()
+    })
+    .ok()
+  }
+
+  pub(crate) fn clear_automation(&self) {
+    let mut state = self.state.borrow_mut();
+    if matches!(state.com.payload, ComPayload::Automation(_)) {
+      state.com.payload = ComPayload::None;
     }
   }
 
   pub(crate) fn has_com_payload(&self) -> bool {
-    !matches!(self.com.payload, ComPayload::None)
+    let state = self.state.borrow();
+    !state.released && state.has_com_payload()
   }
 
-  pub(crate) fn release_value(&mut self) -> napi::Result<()> {
-    if let Some(inputs) = &self.com.inputs {
-      if inputs.is_apartment_bound() {
-        inputs.ensure_owner()?;
+  #[cold]
+  #[inline(never)]
+  pub(crate) fn finish_deferred_release(&self) {
+    let (raw_cleanup, cleared) = {
+      let mut state = self.state.borrow_mut();
+      state.take_owned_for_release()
+    };
+    raw_cleanup.run();
+    drop(cleared);
+  }
+
+  pub(crate) fn release_value(&self) -> napi::Result<()> {
+    let owned_handle_cleanup = {
+      let state = self.state.borrow();
+      if state.released {
+        return Ok(());
       }
+      state.ensure_existing_com_apartment()?;
+      if self.active_borrows.get() == 0 {
+        match (&state.winrt, state.com.pointer.provenance) {
+          (dynwinrt::WinRTValue::RawPtr(ptr), PointerProvenance::OwnedHandleOutput(cleanup))
+            if !ptr.is_null() =>
+          {
+            Some((ptr.addr(), cleanup))
+          }
+          _ => None,
+        }
+      } else {
+        None
+      }
+    };
+
+    if let Some((addr, cleanup)) = owned_handle_cleanup {
+      // Run fallible owned-handle cleanup before clearing state so failures
+      // preserve the exact pointer and provenance for caller retry.
+      com::DynComOwnedHandle::cleanup_address(addr, cleanup)?;
     }
-    if self.com.apartment.is_some() {
-      self.ensure_com_apartment()?;
+
+    if self.active_borrows.get() > 0 {
+      let mut state = self.state.borrow_mut();
+      state.released = true;
+      self.deferred_release.set(true);
+      return Ok(());
     }
-    self.release_native_pointer_output()?;
-    self.winrt = dynwinrt::WinRTValue::Null;
-    self.released = true;
-    self.storage = None;
-    self.com.pointer.owner = None;
-    self.com.pointer.provenance = PointerProvenance::None;
-    self.com.payload = ComPayload::None;
-    self.com.apartment = None;
-    self.com.inputs = None;
-    self.com.sink_control = None;
-    self.memory_buffer_parent = None;
+
+    let (raw_cleanup, cleared) = {
+      let mut state = self.state.borrow_mut();
+      if state.released {
+        return Ok(());
+      }
+      state.take_owned_for_release()
+    };
+    // Drop native owners AFTER releasing the RefCell borrow so even reentrant
+    // COM Release() callbacks never observe an active borrow.
+    raw_cleanup.run();
+    drop(cleared);
     Ok(())
   }
 
-  pub(crate) fn bind_current_com_apartment(&mut self) -> napi::Result<()> {
+  pub(crate) fn bind_current_com_apartment(&self) -> napi::Result<()> {
     self.bind_current_com_apartment_opt(None)
   }
 
-  pub(crate) fn bind_current_com_apartment_in(&mut self, env: napi::Env) -> napi::Result<()> {
+  pub(crate) fn bind_current_com_apartment_in(&self, env: napi::Env) -> napi::Result<()> {
     self.bind_current_com_apartment_opt(Some(env))
   }
 
-  fn bind_current_com_apartment_opt(&mut self, env: Option<napi::Env>) -> napi::Result<()> {
-    if !matches!(
-      self.winrt,
-      dynwinrt::WinRTValue::Object(_) | dynwinrt::WinRTValue::Async(_)
-    ) {
-      return Err(napi::Error::from_reason(
-        "Classic COM apartment binding requires a managed COM object",
-      ));
-    }
-    if let Some(inputs) = &self.com.inputs {
+  fn bind_current_com_apartment_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
+    let (object, inputs, has_apartment) = {
+      let state = self.state.borrow();
+      let winrt = state.visible_winrt();
+      if !matches!(
+        winrt,
+        dynwinrt::WinRTValue::Object(_) | dynwinrt::WinRTValue::Async(_)
+      ) {
+        return Err(napi::Error::from_reason(
+          "Classic COM apartment binding requires a managed COM object",
+        ));
+      }
+      let inputs = state
+        .com
+        .inputs
+        .as_ref()
+        .map(com_input::InputBindings::copy_bookkeeping);
+      let current = std::thread::current().id();
+      if state
+        .com
+        .apartment
+        .as_ref()
+        .is_some_and(|binding| binding.owner_thread != current)
+      {
+        return Err(napi::Error::from_reason(
+          "Classic COM object is already bound to a different apartment thread",
+        ));
+      }
+      let object = winrt.as_object().ok_or_else(|| {
+        napi::Error::from_reason("Classic COM apartment binding requires a managed COM object")
+      })?;
+      (object, inputs, state.com.apartment.is_some())
+    };
+    if let Some(inputs) = &inputs {
       inputs.bind_current_apartment_opt(env)?;
     }
-    let current = std::thread::current().id();
-    if self
-      .com
-      .apartment
-      .as_ref()
-      .is_some_and(|binding| binding.owner_thread != current)
-    {
-      return Err(napi::Error::from_reason(
-        "Classic COM object is already bound to a different apartment thread",
-      ));
-    }
-    if self.winrt.as_object().is_none() {
-      return Err(napi::Error::from_reason(
-        "Classic COM apartment binding requires a managed COM object",
-      ));
-    }
-    if self.com.apartment.is_none() {
-      self.com.apartment = Some(ComApartmentBinding::for_object(
-        &self.winrt.as_object().expect("checked COM object"),
-      ));
+    if !has_apartment {
+      let binding = ComApartmentBinding::for_object(&object);
+      let mut state = self.state.borrow_mut();
+      if !state.released && state.com.apartment.is_none() {
+        state.com.apartment = Some(binding);
+      }
     }
     self.existing_com_context_opt(env)?;
-    if let Some(inputs) = &self.com.inputs {
-      inputs.attach(self.com.apartment.as_ref().expect("bound COM object"))?;
+    if let (Some(inputs), Some(binding)) = (&inputs, self.com_binding()) {
+      inputs.attach(&binding)?;
     }
     Ok(())
   }
 
   pub(crate) fn ensure_com_apartment(&self) -> napi::Result<()> {
-    let current = std::thread::current().id();
-    match &self.com.apartment {
-      Some(binding) if binding.owner_thread == current => Ok(()),
-      Some(_) => Err(napi::Error::from_reason(
-        "Classic COM object used from a different apartment thread",
-      )),
-      None => Err(napi::Error::from_reason(
+    let state = self.state.borrow();
+    if state.released {
+      return Err(napi::Error::from_reason(
         "Classic COM object must be apartment-bound before native invocation",
-      )),
+      ));
     }
+    state.ensure_com_apartment()
   }
 
   pub(crate) fn ensure_existing_com_apartment(&self) -> napi::Result<()> {
-    if let Some(inputs) = &self.com.inputs {
-      if inputs.is_apartment_bound() {
-        inputs.ensure_owner()?;
-      }
+    let state = self.state.borrow();
+    if state.released {
+      return Ok(());
     }
-    if self.com.apartment.is_some() {
-      self.ensure_com_apartment()
-    } else {
-      Ok(())
-    }
+    state.ensure_existing_com_apartment()
   }
 
   #[cfg(test)]
@@ -693,16 +999,30 @@ impl DynWinRTValue {
     &self,
     env: Option<napi::Env>,
   ) -> napi::Result<dynwinrt::com::borrowed::Identity> {
-    self.ensure_com_apartment()?;
-    let binding = self.com.apartment.as_ref().expect("checked apartment");
-    binding.ensure_identity_opt(env)?;
-    if let Some(context) = binding.context.borrow().as_ref() {
-      return Ok(context.clone());
-    }
-    let object = self
-      .winrt
-      .as_object()
-      .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
+    let (binding, object) = {
+      let state = self.state.borrow();
+      if state.released {
+        return Err(napi::Error::from_reason(
+          "Classic COM object must be apartment-bound before native invocation",
+        ));
+      }
+      state.ensure_com_apartment()?;
+      let binding = state
+        .com
+        .apartment
+        .as_ref()
+        .expect("checked apartment")
+        .clone();
+      binding.ensure_identity_opt(env)?;
+      if let Some(context) = binding.context.borrow().as_ref() {
+        return Ok(context.clone());
+      }
+      let object = state
+        .visible_winrt()
+        .as_object()
+        .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
+      (binding, object)
+    };
     let context = dynwinrt::com::borrowed::Identity::for_object(&object)
       .map_err(|error| throw_dynwinrt_opt(env, error))?;
     *binding.context.borrow_mut() = Some(context.clone());
@@ -713,18 +1033,32 @@ impl DynWinRTValue {
     &self,
     env: Option<napi::Env>,
   ) -> napi::Result<Option<dynwinrt::com::borrowed::Identity>> {
-    self.ensure_com_apartment()?;
-    let binding = self.com.apartment.as_ref().expect("checked apartment");
-    binding.ensure_identity_opt(env)?;
-    let object = match &self.winrt {
-      dynwinrt::WinRTValue::Object(object) => object,
-      dynwinrt::WinRTValue::Async(value) => (&value.info).into(),
-      _ => return Err(napi::Error::from_reason("COM object is released")),
+    let (binding, object) = {
+      let state = self.state.borrow();
+      if state.released {
+        return Err(napi::Error::from_reason(
+          "Classic COM object must be apartment-bound before native invocation",
+        ));
+      }
+      state.ensure_com_apartment()?;
+      let binding = state
+        .com
+        .apartment
+        .as_ref()
+        .expect("checked apartment")
+        .clone();
+      binding.ensure_identity_opt(env)?;
+      let object = state
+        .visible_winrt()
+        .as_object()
+        .ok_or_else(|| napi::Error::from_reason("COM object is released"))?;
+      (binding, object)
     };
     binding
-      .refresh_context(object)
+      .refresh_context(&object)
       .map_err(|error| throw_dynwinrt_opt(env, error))?;
-    Ok(binding.context.borrow().clone())
+    let context = binding.context.borrow().clone();
+    Ok(context)
   }
 
   #[cfg(test)]
@@ -750,48 +1084,62 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn retain_com_context(
-    &mut self,
+    &self,
     context: dynwinrt::com::borrowed::Identity,
   ) -> napi::Result<()> {
-    let object = match &self.winrt {
-      dynwinrt::WinRTValue::Object(object) => object,
-      dynwinrt::WinRTValue::RawPtr(pointer)
-        if self.com.pointer.provenance == PointerProvenance::ComOutput =>
-      {
-        unsafe { IUnknown::from_raw_borrowed(pointer) }
-          .ok_or_else(|| napi::Error::from_reason("COM context output is null"))?
-      }
-      _ => {
-        return Err(napi::Error::from_reason(
-          "COM context requires an owned interface output",
-        ))
-      }
+    let (object, inputs) = {
+      let state = self.state.borrow();
+      let object = match state.visible_winrt() {
+        dynwinrt::WinRTValue::Object(object) => object.clone(),
+        dynwinrt::WinRTValue::RawPtr(pointer)
+          if state.com.pointer.provenance == PointerProvenance::ComOutput =>
+        {
+          unsafe { IUnknown::from_raw_borrowed(pointer) }
+            .ok_or_else(|| napi::Error::from_reason("COM context output is null"))?
+            .clone()
+        }
+        _ => {
+          return Err(napi::Error::from_reason(
+            "COM context requires an owned interface output",
+          ))
+        }
+      };
+      let inputs = state
+        .com
+        .inputs
+        .as_ref()
+        .map(com_input::InputBindings::copy_bookkeeping);
+      (object, inputs)
     };
-    let binding = ComApartmentBinding::for_object(object);
+    let binding = ComApartmentBinding::for_object(&object);
     *binding.context.borrow_mut() = Some(context);
-    self.com.apartment = Some(binding);
-    if let Some(inputs) = &self.com.inputs {
-      inputs.attach(self.com.apartment.as_ref().unwrap())?;
+    if let Some(inputs) = &inputs {
+      inputs.attach(&binding)?;
     }
-    self.com.apartment.as_ref().unwrap().ensure_identity()
+    binding.ensure_identity()?;
+    let mut state = self.state.borrow_mut();
+    if !state.released {
+      state.com.apartment = Some(binding);
+    }
+    Ok(())
   }
 
   pub(crate) fn with_pointer_owner(value: dynwinrt::WinRTValue, owner: NativePointerOwner) -> Self {
-    let mut result = Self::with_borrowed_pointer(value);
-    result.com.pointer.owner = Some(owner);
+    let result = Self::with_borrowed_pointer(value);
+    result.state.borrow_mut().com.pointer.owner = Some(owner);
     result
   }
 
   pub(crate) fn with_call_storage(value: dynwinrt::WinRTValue, storage: CallStorage) -> Self {
-    let mut result = Self::with_borrowed_pointer(value);
-    result.storage = Some(storage);
+    let result = Self::with_borrowed_pointer(value);
+    result.state.borrow_mut().storage = Some(storage);
     result
   }
 
   pub(crate) fn with_borrowed_pointer(value: dynwinrt::WinRTValue) -> Self {
     let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
-    Self {
+    Self::from_state(DynWinRTValueState {
       winrt: value,
       released: false,
       storage: None,
@@ -804,15 +1152,15 @@ impl DynWinRTValue {
       },
       async_state,
       memory_buffer_parent: None,
-    }
+    })
   }
 
   pub(crate) fn with_detached_com_owner(
     value: dynwinrt::WinRTValue,
     owner: std::sync::Arc<com_raw::RawComReference>,
   ) -> Self {
-    let mut result = Self::with_pointer_owner(value, NativePointerOwner::RawCom(owner));
-    result.com.pointer.provenance = PointerProvenance::DetachedCom;
+    let result = Self::with_pointer_owner(value, NativePointerOwner::RawCom(owner));
+    result.state.borrow_mut().com.pointer.provenance = PointerProvenance::DetachedCom;
     result
   }
 
@@ -820,8 +1168,8 @@ impl DynWinRTValue {
     buffer: dynwinrt::com::ComBufferValue,
     storage: CallStorage,
   ) -> Self {
-    let mut result = Self::with_call_storage(dynwinrt::WinRTValue::Null, storage);
-    result.com.payload = ComPayload::Buffer(buffer);
+    let result = Self::with_call_storage(dynwinrt::WinRTValue::Null, storage);
+    result.state.borrow_mut().com.payload = ComPayload::Buffer(buffer);
     result
   }
 
@@ -849,14 +1197,17 @@ impl DynWinRTValue {
     } else {
       None
     };
-    let mut result = Self::new(value);
-    if let (Some(inputs), Some(binding)) = (&result.com.inputs, &apartment) {
-      inputs
-        .attach(binding)
-        .expect("native COM output belongs to the current thread");
+    let result = Self::new(value);
+    {
+      let mut state = result.state.borrow_mut();
+      if let (Some(inputs), Some(binding)) = (&state.com.inputs, &apartment) {
+        inputs
+          .attach(binding)
+          .expect("native COM output belongs to the current thread");
+      }
+      state.com.pointer.provenance = provenance;
+      state.com.apartment = apartment;
     }
-    result.com.pointer.provenance = provenance;
-    result.com.apartment = apartment;
     result
   }
 
@@ -865,16 +1216,16 @@ impl DynWinRTValue {
     output_kind: dynwinrt::com::PointerOutputKind,
   ) -> Self {
     let inputs = com_input::InputBindings::capture(&value);
-    let mut result = match value {
+    let result = match value {
       dynwinrt::com::Value::WinRt(value) => Self::from_com_result(value, output_kind),
       dynwinrt::com::Value::NativeStruct(value) => {
-        let mut result = Self::new(dynwinrt::WinRTValue::Null);
-        result.com.payload = ComPayload::NativeStruct(value);
+        let result = Self::new(dynwinrt::WinRTValue::Null);
+        result.state.borrow_mut().com.payload = ComPayload::NativeStruct(value);
         result
       }
       dynwinrt::com::Value::Buffer(value) => {
-        let mut result = Self::new(dynwinrt::WinRTValue::Null);
-        result.com.payload = ComPayload::Buffer(value);
+        let result = Self::new(dynwinrt::WinRTValue::Null);
+        result.state.borrow_mut().com.payload = ComPayload::Buffer(value);
         result
       }
       value @ (dynwinrt::com::Value::Bstr(_)
@@ -888,12 +1239,12 @@ impl DynWinRTValue {
       | dynwinrt::com::Value::FormatEtc(_)
       | dynwinrt::com::Value::StgMedium(_)
       | dynwinrt::com::Value::AudioFormat(_)) => {
-        let mut result = Self::new(dynwinrt::WinRTValue::Null);
-        result.com.payload = ComPayload::Automation(AutomationValue::new(value));
+        let result = Self::new(dynwinrt::WinRTValue::Null);
+        result.state.borrow_mut().com.payload = ComPayload::Automation(AutomationValue::new(value));
         result
       }
     };
-    result.com.inputs = inputs.contains_interfaces().then_some(inputs);
+    result.state.borrow_mut().com.inputs = inputs.contains_interfaces().then_some(inputs);
     result
   }
 
@@ -902,13 +1253,17 @@ impl DynWinRTValue {
   }
 
   pub(crate) fn check_com_input_state_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
-    if let Some(inputs) = &self.com.inputs {
+    let state = self.state.borrow();
+    if state.released {
+      return Ok(());
+    }
+    if let Some(inputs) = &state.com.inputs {
       inputs.ensure_idle_opt(env)?;
     }
-    if let Some(binding) = &self.com.apartment {
+    if let Some(binding) = &state.com.apartment {
       binding.ensure_idle_opt(env)?;
     }
-    if let Some(automation) = self.automation() {
+    if let ComPayload::Automation(automation) = &state.com.payload {
       automation.ensure_owner_thread()?;
     }
     Ok(())
@@ -925,10 +1280,23 @@ impl DynWinRTValue {
   pub(crate) fn admit_com_input_opt(&self, env: Option<napi::Env>) -> napi::Result<()> {
     self.check_com_input_state_opt(env)?;
     self.ensure_existing_com_apartment()?;
-    if let Some(inputs) = &self.com.inputs {
-      inputs.admit_winrt_opt(&self.winrt, env)?;
+    let (inputs_and_winrt, has_apartment) = {
+      let state = self.state.borrow();
+      if state.released {
+        (None, false)
+      } else {
+        let inputs_and_winrt = state
+          .com
+          .inputs
+          .as_ref()
+          .map(|inputs| (inputs.copy_bookkeeping(), state.winrt.clone()));
+        (inputs_and_winrt, state.com.apartment.is_some())
+      }
+    };
+    if let Some((inputs, winrt)) = inputs_and_winrt {
+      inputs.admit_winrt_opt(&winrt, env)?;
     }
-    if self.com.apartment.is_some() {
+    if has_apartment {
       self.ensure_tracked_com_idle_opt(env)?;
     }
     Ok(())
@@ -944,75 +1312,42 @@ impl DynWinRTValue {
 
   fn to_com_value_opt(&self, env: Option<napi::Env>) -> napi::Result<dynwinrt::com::Value> {
     self.admit_com_input_opt(env)?;
-    match &self.com.payload {
+    let state = self.state.borrow();
+    if state.released {
+      return Ok(dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null));
+    }
+    match &state.com.payload {
       ComPayload::Automation(value) => value.to_com_value(),
       ComPayload::Buffer(value) => Ok(dynwinrt::com::Value::Buffer(value.clone())),
       ComPayload::NativeStruct(value) => Ok(dynwinrt::com::Value::NativeStruct(value.clone())),
-      ComPayload::None => Ok(dynwinrt::com::Value::WinRt(self.winrt.clone())),
+      ComPayload::None => Ok(dynwinrt::com::Value::WinRt(state.winrt.clone())),
     }
-  }
-
-  pub(crate) fn release_native_pointer_output(&mut self) -> napi::Result<()> {
-    let ptr = match &self.winrt {
-      dynwinrt::WinRTValue::RawPtr(ptr) => *ptr,
-      _ => return Ok(()),
-    };
-    let provenance = self.com.pointer.provenance;
-    if let PointerProvenance::OwnedHandleOutput(cleanup) = provenance {
-      if !ptr.is_null() {
-        com::DynComOwnedHandle::cleanup_address(ptr.addr(), cleanup)?;
-      }
-      self.winrt = dynwinrt::WinRTValue::Null;
-      self.com.pointer.provenance = PointerProvenance::None;
-      return Ok(());
-    }
-    self.winrt = dynwinrt::WinRTValue::Null;
-    self.com.pointer.provenance = PointerProvenance::None;
-    if ptr.is_null() {
-      return Ok(());
-    }
-    match provenance {
-      PointerProvenance::ComOutput => {
-        drop(unsafe { IUnknown::from_raw(ptr) });
-      }
-      PointerProvenance::CoTaskMemOutput => unsafe {
-        windows::Win32::System::Com::CoTaskMemFree(Some(ptr));
-      },
-      PointerProvenance::BstrOutput => {
-        drop(unsafe { windows::core::BSTR::from_raw(ptr.cast()) });
-      }
-      PointerProvenance::OwnedHandleOutput(_) => unreachable!(),
-      PointerProvenance::None
-      | PointerProvenance::Borrowed
-      | PointerProvenance::DetachedCom
-      | PointerProvenance::UnclassifiedOutput => {}
-    }
-    Ok(())
   }
 }
 
 impl Drop for DynWinRTValue {
   fn drop(&mut self) {
-    if self
+    let state = self.state.get_mut();
+    if state
       .com
       .inputs
       .as_ref()
       .is_some_and(|inputs| inputs.is_apartment_bound() && !inputs.is_owner())
-      || self
+      || state
         .com
         .apartment
         .as_ref()
         .is_some_and(|binding| binding.owner_thread != std::thread::current().id())
     {
-      let value = mem::replace(&mut self.winrt, dynwinrt::WinRTValue::Null);
+      let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
-      if let Some(binding) = self.com.apartment.take() {
+      if let Some(binding) = state.com.apartment.take() {
         mem::forget(binding);
       }
-      if let Some(value) = self.take_com_buffer() {
+      if let Some(value) = state.take_com_buffer_inner() {
         mem::forget(value);
       }
-      if let Some(parent) = self.memory_buffer_parent.take() {
+      if let Some(parent) = state.memory_buffer_parent.take() {
         mem::forget(parent);
       }
       return;
@@ -1022,23 +1357,34 @@ impl Drop for DynWinRTValue {
     // them into a destroyed DXamlCore; normal application teardown must call
     // release()/releaseProjected() before this process-exit fallback is needed.
     if winui_dispatcher_loop_exited() {
-      self.com.pointer.provenance = PointerProvenance::None;
-      let value = mem::replace(&mut self.winrt, dynwinrt::WinRTValue::Null);
+      state.com.pointer.provenance = PointerProvenance::None;
+      let value = mem::replace(&mut state.winrt, dynwinrt::WinRTValue::Null);
       mem::forget(value);
-      if let Some(value) = self.take_com_buffer() {
+      if let Some(value) = state.take_com_buffer_inner() {
         mem::forget(value);
       }
-      if let Some(value) = self.automation_mut() {
+      if let Some(value) = state.automation_mut_inner() {
         value.leak_for_shutdown();
       }
-      if let Some(binding) = self.com.apartment.take() {
+      if let Some(binding) = state.com.apartment.take() {
         mem::forget(binding);
       }
-      if let Some(parent) = self.memory_buffer_parent.take() {
+      if let Some(parent) = state.memory_buffer_parent.take() {
         mem::forget(parent);
       }
+    } else if let (
+      dynwinrt::WinRTValue::RawPtr(ptr),
+      PointerProvenance::OwnedHandleOutput(cleanup),
+    ) = (&state.winrt, state.com.pointer.provenance)
+    {
+      let ptr = *ptr;
+      state.winrt = dynwinrt::WinRTValue::Null;
+      state.com.pointer.provenance = PointerProvenance::None;
+      if !ptr.is_null() {
+        let _ = com::DynComOwnedHandle::cleanup_address(ptr.addr(), cleanup);
+      }
     } else {
-      let _ = self.release_native_pointer_output();
+      state.take_raw_ptr_cleanup().run();
     }
   }
 }
@@ -1051,7 +1397,7 @@ pub(crate) fn collect_invocation_leases(
   for arg in args {
     arg.validate_call_storage()?;
     if let Some(owner) = arg.pointer_owner() {
-      match owner {
+      match &*owner {
         NativePointerOwner::RawMemory(allocation) => {
           raw_memory.push(allocation.acquire_invocation_lease()?);
         }

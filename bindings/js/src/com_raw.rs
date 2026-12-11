@@ -564,7 +564,7 @@ fn query_owned_com_value(
 }
 
 fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Result<DynWinRTValue> {
-  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -3187,7 +3187,10 @@ mod tests {
 
   fn preserved_hresult(values: &[DynWinRTValue]) -> i32 {
     match values.first().map(|value| value.winrt()) {
-      Some(dynwinrt::WinRTValue::HResult(value)) => value.0,
+      Some(value) if matches!(&*value, dynwinrt::WinRTValue::HResult(_)) => match &*value {
+        dynwinrt::WinRTValue::HResult(hr) => hr.0,
+        _ => unreachable!(),
+      },
       other => panic!("expected preserved HRESULT, found {other:?}"),
     }
   }
@@ -5613,7 +5616,7 @@ mod tests {
     let mutated_second = 0x5555666677778888u64.wrapping_add(0x0102030405060708);
     assert!(matches!(
       mutation_result.as_slice(),
-      [value] if matches!(value.winrt(), dynwinrt::WinRTValue::U64(value)
+      [value] if matches!(&*value.winrt(), dynwinrt::WinRTValue::U64(value)
         if *value == mutated_first ^ mutated_second)
     ));
     assert_eq!(guarded_original[0], 0xa5);
@@ -5876,7 +5879,10 @@ mod tests {
       &[&input],
     )
     .unwrap();
-    assert!(matches!(by_value[0].winrt(), dynwinrt::WinRTValue::U32(42)));
+    assert!(matches!(
+      &*by_value[0].winrt(),
+      dynwinrt::WinRTValue::U32(42)
+    ));
 
     let pointer = invoke_raw_aggregate_method(
       &table,
@@ -5887,7 +5893,10 @@ mod tests {
       &[&input],
     )
     .unwrap();
-    assert!(matches!(pointer[0].winrt(), dynwinrt::WinRTValue::U32(42)));
+    assert!(matches!(
+      &*pointer[0].winrt(),
+      dynwinrt::WinRTValue::U32(42)
+    ));
 
     let output = invoke_raw_aggregate_method(
       &table,
@@ -6577,7 +6586,7 @@ mod tests {
     assert_eq!(null.address_bits().unwrap(), 0);
     assert!(null.is_null().unwrap());
     assert!(matches!(
-      null.to_value().unwrap().winrt(),
+      &*null.to_value().unwrap().winrt(),
       dynwinrt::WinRTValue::RawPtr(pointer) if pointer.is_null()
     ));
   }

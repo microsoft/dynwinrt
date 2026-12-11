@@ -101,7 +101,7 @@ pub(crate) fn array_values(
 ) -> napi::Result<Vec<DynWinRTValue>> {
   (0..data.len())
     .map(|i| {
-      let mut value = DynWinRTValue::new(
+      let value = DynWinRTValue::new(
         data
           .try_get(i)
           .map_err(|e| napi::Error::from_reason(e.message()))?,
@@ -322,7 +322,7 @@ impl DynWinRTArray {
   }
 
   fn element_value(&self, index: usize) -> DynWinRTValue {
-    let mut value = DynWinRTValue::new(self.0.get(index));
+    let value = DynWinRTValue::new(self.0.get(index));
     if let Some(inputs) = &self.1 {
       value.set_input_bindings(Some(inputs.element_bookkeeping(index)));
     }
@@ -1009,7 +1009,7 @@ impl DynWinRTArray {
   ) -> napi::Result<DynWinRTArray> {
     let wvals = values
       .iter()
-      .map(|v| v.checked_winrt_value().cloned())
+      .map(|v| Ok(v.checked_winrt_value()?.clone()))
       .collect::<napi::Result<Vec<_>>>()?;
     let inputs = com_input::InputBindings::inherit(&values);
     Ok(DynWinRTArray(
@@ -1022,7 +1022,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Array(self.0.clone()));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Array(self.0.clone()));
     if let Some(inputs) = &self.1 {
       value.set_input_bindings(Some(inputs.copy_bookkeeping()));
     }

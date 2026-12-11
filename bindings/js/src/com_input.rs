@@ -221,7 +221,7 @@ impl InputBindings {
         .map(|value| {
           value
             .input_bindings()
-            .map_or_else(Self::deferred, Self::copy_bookkeeping)
+            .map_or_else(Self::deferred, |inputs| inputs.copy_bookkeeping())
         })
         .collect(),
       None,

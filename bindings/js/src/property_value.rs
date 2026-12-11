@@ -353,7 +353,7 @@ fn extract_unboxed_data(value: Data, depth: usize) -> Result<UnboxedNode, UnboxE
 fn rollback_created_wrappers(env: sys::napi_env, wrappers: &[sys::napi_value]) {
   for &raw in wrappers.iter().rev() {
     let _ = unsafe {
-      crate::native_class_ref::with_mut::<DynWinRTValue, _>(env, raw, |value| {
+      crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, raw, |value| {
         let _ = value.release();
         Ok(())
       })
@@ -616,7 +616,8 @@ pub fn unbox_object<'env>(
 
   let unbox_result = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_target, |raw| {
-      dynwinrt::unbox_property_value(raw.checked_winrt_value()?)
+      let winrt = raw.checked_winrt_value()?.clone();
+      dynwinrt::unbox_property_value(&winrt)
         .map_err(|error| napi::Error::from_reason(error.message()))
     })
   }?;
@@ -783,7 +784,7 @@ fn extract_native_object<'env>(
     unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, candidate.raw(), |native| {
         let winrt = native.checked_winrt_value()?;
-        if !is_winrt_object_value(winrt) {
+        if !is_winrt_object_value(&winrt) {
           return Err(napi::Error::new(
             napi::Status::InvalidArg,
             format!(

@@ -365,7 +365,7 @@ pub(crate) fn invoke_composed<'env>(
   let _leases = crate::com_value::collect_invocation_leases(&args)?;
   let wrt_args = args
     .iter()
-    .map(|arg| arg.checked_winrt_value().cloned())
+    .map(|arg| Ok(arg.checked_winrt_value()?.clone()))
     .collect::<napi::Result<Vec<_>>>()?;
   let outer_index = crate::js_numbers::js_u32(outer_index, "outerIndex")? as usize;
   let inner_output_index =

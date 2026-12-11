@@ -371,7 +371,7 @@ impl DynWinRTStruct {
       .map_err(|error| napi::Error::from_reason(error.message()))?
     {
       Some(object) => {
-        let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+        let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
         if let Some(inputs) = &self.1[index] {
           value.set_input_bindings(Some(inputs.copy_bookkeeping()));
         }
@@ -407,7 +407,7 @@ impl DynWinRTStruct {
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
     if value.input_bindings().is_some() {
       value.set_input_bindings(Some(com_input::InputBindings::fields(&self.1)));
     }

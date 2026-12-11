@@ -21,6 +21,7 @@ import {
   isTypedPropertyValue,
   msToWinrtTimeSpan,
   objectValueView,
+  rawGetI32,
   rawGetString,
   roInitialize,
   sameWinrtObject,
@@ -1470,7 +1471,9 @@ test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and 
   t.throws(() => reentryIface.method(11).invoke(reentryView, [own(t, DynWinRtValue.i32(7))]))
   t.is(invalidArgCalls, 1)
 
-  // MemoryBuffer.CreateReference preserves attach_memory_buffer_parent across getObjOnIid and invoke.
+  // Reentrant receiver.release() on the sole COM reference across IMemoryBuffer::CreateReference
+  // (getObj, invoke, invokeAll) and regular fast getters/setters/nested calls must neither UAF
+  // nor alias &mut DynWinRTValue.
   const mbFactoryIid = WinGuid.parse('fbc4dd2b-245b-11e4-af98-689423260cf8')
   const iMemoryBufferIid = WinGuid.parse('fbc4dd2a-245b-11e4-af98-689423260cf8')
   const iMemRefIid = WinGuid.parse('fbc4dd29-245b-11e4-af98-689423260cf8')
@@ -1485,6 +1488,136 @@ test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and 
     .addMethod('Close', new DynWinRtMethodSig())
     .method(6)
   const mbFactory = own(t, own(t, DynWinRtValue.activationFactory('Windows.Foundation.MemoryBuffer')).cast(mbFactoryIid))
+  const backingMb = own(t, createMb.invokeU32(mbFactory, 8))
+  const backingMbClosable = own(t, backingMb.cast(closableIid))
+
+  for (const mode of ['getObj', 'invoke', 'invokeAll'] as const) {
+    let view: DynWinRtValue | null = null
+    let sawReleasedInsideCallback = false
+    let reentrantCallRejected = false
+    const mbImpl = DynWinRtImplementation.create(
+      [
+        DynWinRtInterfacePlan.create('IMemoryBufferReentrantRelease', DynWinRtType.interface(iMemoryBufferIid), [
+          {
+            name: 'CreateReference',
+            vtableIndex: 6,
+            signature: new DynWinRtMethodSig().addOut(DynWinRtType.interface(iMemRefIid)),
+          },
+        ]),
+      ],
+      () => {
+        view!.release()
+        sawReleasedInsideCallback = view!.isNull()
+        try {
+          createRef.getObj(view!)
+        } catch {
+          reentrantCallRejected = true
+        }
+        return [createRef.getObj(backingMb)]
+      },
+      `DynWinRT.Tests.ReentrantMemoryBuffer.${mode}`,
+    )
+    t.teardown(() => mbImpl.dispose())
+    const root = mbImpl.toValue()
+    view = root.cast(iMemoryBufferIid)
+    // Drop root and owner ref so `view` holds the sole COM reference (strong_count === 1).
+    root.release()
+    mbImpl.release()
+
+    const returnedRef =
+      mode === 'getObj'
+        ? own(t, createRef.getObj(view))
+        : mode === 'invoke'
+          ? own(t, createRef.invoke(view, []))
+          : own(t, createRef.invokeAll(view, [])[0])
+    t.true(sawReleasedInsideCallback, `${mode}: view must appear logically released immediately`)
+    t.true(reentrantCallRejected, `${mode}: reentrant call on released view must fail closed`)
+    t.true(view.isNull(), `${mode}: view must remain null after deferred release`)
+    t.throws(() => sameWinrtObject(view, returnedRef), { message: /released/ })
+    t.throws(() => createRef.getObj(view), { message: /not an Object/ })
+    t.false(returnedRef.isNull(), `${mode}: returned IMemoryBufferReference must be valid`)
+    returnedRef.withByteView((bytes) => {
+      t.is(bytes.byteLength, 8)
+    })
+    const refClosable = own(t, returnedRef.cast(closableIid))
+    closableClose.invoke(refClosable, [])
+  }
+  closableClose.invoke(backingMbClosable, [])
+
+  // Reentrant receiver.release() during fast getters, setters, raw getters, and nested calls.
+  const recvReleaseIid = WinGuid.parse('a7b2c3d4-e5f6-4a12-9b34-567890abcdef')
+  const recvReleaseIface = DynWinRtType.registerInterface('IReceiverReentrantReleaseTest', recvReleaseIid)
+    .addMethod('get_Num', new DynWinRtMethodSig().addOut(DynWinRtType.i32()))
+    .addMethod('get_Text', new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
+    .addMethod('put_Num', new DynWinRtMethodSig().addIn(DynWinRtType.i32()))
+    .addMethod('put_Text', new DynWinRtMethodSig().addIn(DynWinRtType.hstring()))
+    .addMethod('get_Nested', new DynWinRtMethodSig().addOut(DynWinRtType.i32()))
+
+  for (const op of ['getI32', 'getString', 'rawGetI32', 'rawGetString', 'setI32', 'setHstring', 'nested'] as const) {
+    let view: DynWinRtValue | null = null
+    let lastNum = 0
+    let lastText = ''
+    const implObj = DynWinRtImplementation.create(
+      [
+        DynWinRtInterfacePlan.create('IReceiverReentrantReleaseTest', DynWinRtType.interface(recvReleaseIid), [
+          { name: 'get_Num', vtableIndex: 6, signature: new DynWinRtMethodSig().addOut(DynWinRtType.i32()) },
+          { name: 'get_Text', vtableIndex: 7, signature: new DynWinRtMethodSig().addOut(DynWinRtType.hstring()) },
+          { name: 'put_Num', vtableIndex: 8, signature: new DynWinRtMethodSig().addIn(DynWinRtType.i32()) },
+          { name: 'put_Text', vtableIndex: 9, signature: new DynWinRtMethodSig().addIn(DynWinRtType.hstring()) },
+          { name: 'get_Nested', vtableIndex: 10, signature: new DynWinRtMethodSig().addOut(DynWinRtType.i32()) },
+        ]),
+      ],
+      (_ifaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => {
+        if (vtableIndex === 10) {
+          const inner = recvReleaseIface.method(7).getString(view!)
+          t.is(inner, 'released-inner')
+          t.true(view!.isNull())
+          return [DynWinRtValue.i32(77)]
+        }
+        view!.release()
+        t.true(view!.isNull())
+        if (vtableIndex === 6) return [DynWinRtValue.i32(123)]
+        if (vtableIndex === 7) return [DynWinRtValue.hstring(op === 'nested' ? 'released-inner' : 'released-ok')]
+        if (vtableIndex === 8) {
+          lastNum = args[0].toNumber()
+          return []
+        }
+        if (vtableIndex === 9) {
+          lastText = args[0].toString()
+          return []
+        }
+        return []
+      },
+      `DynWinRT.Tests.ReceiverReentrant.${op}`,
+    )
+    t.teardown(() => implObj.dispose())
+    const root = implObj.toValue()
+    view = root.cast(recvReleaseIid)
+    root.release()
+    implObj.release()
+
+    if (op === 'getI32') {
+      t.is(recvReleaseIface.method(6).getI32(view), 123)
+    } else if (op === 'getString') {
+      t.is(recvReleaseIface.method(7).getString(view), 'released-ok')
+    } else if (op === 'rawGetI32') {
+      t.is(rawGetI32(recvReleaseIface.method(6), view), 123)
+    } else if (op === 'rawGetString') {
+      t.is(rawGetString(recvReleaseIface.method(7), view), 'released-ok')
+    } else if (op === 'setI32') {
+      recvReleaseIface.method(8).setI32(view, 456)
+      t.is(lastNum, 456)
+    } else if (op === 'setHstring') {
+      recvReleaseIface.method(9).setHstring(view, 'hello-reentrant')
+      t.is(lastText, 'hello-reentrant')
+    } else if (op === 'nested') {
+      t.is(recvReleaseIface.method(10).getI32(view), 77)
+    }
+    t.true(view.isNull())
+    t.throws(() => recvReleaseIface.method(6).getI32(view), { message: /not an Object/ })
+  }
+
+  // MemoryBuffer.CreateReference preserves attach_memory_buffer_parent across getObjOnIid and invoke.
   const mb = own(t, createMb.invokeU32(mbFactory, 16))
   const mbClosable = own(t, mb.cast(closableIid))
   const refViaOnIid = own(t, createRef.getObjOnIid(mbClosable, iMemoryBufferIid))

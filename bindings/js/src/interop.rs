@@ -256,7 +256,7 @@ fn extract_winrt_receiver(
   unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_raw, |native| {
       let winrt = native.checked_winrt_value()?;
-      match winrt {
+      match &*winrt {
         dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => Ok(object.clone()),
         dynwinrt::WinRTValue::Async(_) => winrt.as_object().ok_or_else(|| {
           napi::Error::new(

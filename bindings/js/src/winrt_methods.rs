@@ -2,15 +2,17 @@
 // Licensed under the MIT License.
 
 use crate::{
-  com_value, scheduled_start, utf16::JsHString, winrt_composition, DynWinRTType, DynWinRTValue,
-  DynWinRtCompositionResult, DynWinRtOverrideInterfaceSpec, WinGUID, TABLE,
+  com_value, scheduled_start,
+  utf16::JsHString,
+  value::{ObjectOrAsyncReceiver, ReceiverBorrowGuard},
+  winrt_composition, DynWinRTType, DynWinRTValue, DynWinRtCompositionResult,
+  DynWinRtOverrideInterfaceSpec, WinGUID, TABLE,
 };
 use napi::{
   bindgen_prelude::{BigInt, Either, Function, PromiseRaw, Unknown},
   Env,
 };
 use napi_derive::napi;
-use std::marker::PhantomData;
 use windows::core::{IUnknown, Interface, GUID};
 
 native_class! {
@@ -71,7 +73,7 @@ unsafe impl Send for DynWinRTMethodHandle {}
 unsafe impl Sync for DynWinRTMethodHandle {}
 
 enum BorrowedRawReceiver<'a> {
-  Borrowed(*mut std::ffi::c_void, PhantomData<&'a IUnknown>),
+  Borrowed(ReceiverBorrowGuard<'a>),
   Owned(IUnknown),
 }
 
@@ -79,24 +81,9 @@ impl BorrowedRawReceiver<'_> {
   #[inline]
   fn as_raw(&self) -> *mut std::ffi::c_void {
     match self {
-      Self::Borrowed(raw, _) => *raw,
+      Self::Borrowed(guard) => guard.as_raw(),
       Self::Owned(object) => object.as_raw(),
     }
-  }
-}
-
-#[inline]
-fn checked_object_raw(obj: &DynWinRTValue, error: &str) -> napi::Result<*mut std::ffi::c_void> {
-  match obj.checked_winrt_value()? {
-    dynwinrt::WinRTValue::Object(o) => {
-      let raw = o.as_raw();
-      if raw.is_null() {
-        Err(napi::Error::from_reason(error))
-      } else {
-        Ok(raw)
-      }
-    }
-    _ => Err(napi::Error::from_reason(error)),
   }
 }
 
@@ -106,16 +93,9 @@ fn borrow_object_receiver_raw<'a>(
   obj: &'a DynWinRTValue,
   error: &str,
 ) -> napi::Result<Result<BorrowedRawReceiver<'a>, windows::core::Error>> {
-  match obj.checked_winrt_value()? {
-    dynwinrt::WinRTValue::Object(o) => {
-      let raw = o.as_raw();
-      if raw.is_null() {
-        Err(napi::Error::from_reason(error))
-      } else {
-        Ok(Ok(BorrowedRawReceiver::Borrowed(raw, PhantomData)))
-      }
-    }
-    dynwinrt::WinRTValue::Async(a) => {
+  match obj.borrow_object_or_async(error)? {
+    ObjectOrAsyncReceiver::Object(guard) => Ok(Ok(BorrowedRawReceiver::Borrowed(guard))),
+    ObjectOrAsyncReceiver::Async(info) => {
       let target_iid = method.interface_iid();
       if target_iid == GUID::zeroed() {
         return Err(napi::Error::from_reason(
@@ -123,7 +103,7 @@ fn borrow_object_receiver_raw<'a>(
         ));
       }
       let mut queried = std::ptr::null_mut();
-      let hr = unsafe { a.info.query(&target_iid, &mut queried) };
+      let hr = unsafe { info.query(&target_iid, &mut queried) };
       if let Err(err) = hr.ok() {
         return Ok(Err(err));
       }
@@ -136,7 +116,6 @@ fn borrow_object_receiver_raw<'a>(
         IUnknown::from_raw(queried)
       })))
     }
-    _ => Err(napi::Error::from_reason(error)),
   }
 }
 
@@ -170,17 +149,14 @@ fn query_receiver_on_iid_raw(
     ));
   }
   let mut queried = std::ptr::null_mut();
-  let hr = match obj.checked_winrt_value()? {
-    dynwinrt::WinRTValue::Object(object) => {
-      if object.as_raw().is_null() {
-        return Err(napi::Error::from_reason(error));
-      }
+  let hr = match obj.borrow_object_or_async(error)? {
+    ObjectOrAsyncReceiver::Object(guard) => {
+      let raw = guard.as_raw();
+      let object = unsafe { IUnknown::from_raw_borrowed(&raw) }
+        .ok_or_else(|| napi::Error::from_reason(error))?;
       unsafe { object.query(&iid.0, &mut queried) }
     }
-    dynwinrt::WinRTValue::Async(async_info) => unsafe {
-      async_info.info.query(&iid.0, &mut queried)
-    },
-    _ => return Err(napi::Error::from_reason(error)),
+    ObjectOrAsyncReceiver::Async(info) => unsafe { info.query(&iid.0, &mut queried) },
   };
   if let Err(err) = hr.ok() {
     return Ok(Err(err));
@@ -213,7 +189,7 @@ fn query_receiver_on_iid(
 fn checked_winrt_args(args: &[&DynWinRTValue]) -> napi::Result<Vec<dynwinrt::WinRTValue>> {
   args
     .iter()
-    .map(|arg| arg.checked_winrt_value().cloned())
+    .map(|arg| Ok(arg.checked_winrt_value()?.clone()))
     .collect()
 }
 
@@ -296,7 +272,8 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
-    let raw = checked_object_raw(obj, "invoke() requires an Object value")?;
+    let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
+    let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
     let _leases = com_value::collect_invocation_leases(&args)?;
     let result = match args.as_slice() {
@@ -354,7 +331,8 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
-    let raw = checked_object_raw(obj, "invoke_all() requires an Object value")?;
+    let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
+    let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
     let _leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
@@ -876,10 +854,10 @@ pub fn raw_get_string(
   method: &DynWinRTMethodHandle,
   #[napi(ts_arg_type = "DynWinRtValue")] obj: &DynWinRTValue,
 ) -> napi::Result<JsHString> {
-  let raw = checked_object_raw(obj, "not an Object")?;
+  let receiver = obj.borrow_object_raw("not an Object")?;
   method
     .0
-    .call_getter_hstring(raw)
+    .call_getter_hstring(receiver.as_raw())
     .map(JsHString)
     .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
 }
@@ -891,10 +869,10 @@ pub fn raw_get_i32(
   method: &DynWinRTMethodHandle,
   #[napi(ts_arg_type = "DynWinRtValue")] obj: &DynWinRTValue,
 ) -> napi::Result<i32> {
-  let raw = checked_object_raw(obj, "not an Object")?;
+  let receiver = obj.borrow_object_raw("not an Object")?;
   method
     .0
-    .call_getter_i32(raw)
+    .call_getter_i32(receiver.as_raw())
     .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
 }
 
@@ -1266,5 +1244,108 @@ mod tests {
     assert_eq!(obj.refs.load(Ordering::Relaxed), 1);
 
     drop(async_val);
+  }
+
+  #[test]
+  fn reentrant_release_defers_physical_drop_until_outermost_borrow_guard_exits() {
+    let released_flag = Arc::new(AtomicUsize::new(0));
+    #[repr(C)]
+    struct DropFlagVtbl {
+      query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+      get_iids: unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+      get_runtime_class_name: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+      get_trust_level: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+      get_value: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+    }
+    #[repr(C)]
+    struct DropFlagObject {
+      vtbl: *const DropFlagVtbl,
+      refs: AtomicU32,
+      add_ref_calls: AtomicUsize,
+      destroyed: Arc<AtomicUsize>,
+    }
+    unsafe extern "system" fn df_qi(
+      _: *mut c_void,
+      _: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      unsafe { *out = std::ptr::null_mut() };
+      HRESULT(0x80004002u32 as i32)
+    }
+    unsafe extern "system" fn df_add_ref(this: *mut c_void) -> u32 {
+      let obj = unsafe { &*this.cast::<DropFlagObject>() };
+      obj.add_ref_calls.fetch_add(1, Ordering::Relaxed);
+      obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    unsafe extern "system" fn df_release(this: *mut c_void) -> u32 {
+      let obj = unsafe { &*this.cast::<DropFlagObject>() };
+      let prev = obj.refs.fetch_sub(1, Ordering::Release);
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        obj.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(unsafe { Box::from_raw(this.cast::<DropFlagObject>()) });
+        0
+      } else {
+        prev - 1
+      }
+    }
+    static DF_VTBL: DropFlagVtbl = DropFlagVtbl {
+      query_interface: df_qi,
+      add_ref: df_add_ref,
+      release: df_release,
+      get_iids: counting_stub_iids,
+      get_runtime_class_name: counting_stub_name,
+      get_trust_level: counting_stub_trust,
+      get_value: counting_get_value,
+    };
+
+    let raw = Box::into_raw(Box::new(DropFlagObject {
+      vtbl: &DF_VTBL,
+      refs: AtomicU32::new(1),
+      add_ref_calls: AtomicUsize::new(0),
+      destroyed: Arc::clone(&released_flag),
+    }));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+      IUnknown::from_raw(raw.cast())
+    }));
+    let table = dynwinrt::MetadataTable::new();
+    let handle = table
+      .register_interface("IDeferredReleaseTest", TARGET_IID)
+      .add_method(
+        "get_Value",
+        dynwinrt::MethodSignature::new(&table).add_out(table.i32_type()),
+      )
+      .method(6)
+      .unwrap();
+
+    {
+      let outer = value.borrow_object_raw("not an Object").unwrap();
+      {
+        let inner = value.borrow_object_raw("not an Object").unwrap();
+        assert_eq!(handle.call_getter_i32(inner.as_raw()).unwrap(), 42);
+        // Simulate reentrant JS `value.release()` while nested guards are live.
+        value.release().unwrap();
+        assert!(value.is_released());
+        assert!(value.is_null());
+        assert!(value.borrow_object_raw("not an Object").is_err());
+        assert!(value.ensure_not_actively_borrowed().is_err());
+        // Physical COM reference is STILL alive and performed 0 AddRefs.
+        assert_eq!(released_flag.load(Ordering::SeqCst), 0);
+        assert_eq!(unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed), 0);
+        // Idempotent second reentrant release().
+        value.release().unwrap();
+        assert_eq!(released_flag.load(Ordering::SeqCst), 0);
+      }
+      // Inner guard exited, outer guard still pins the COM object alive.
+      assert_eq!(released_flag.load(Ordering::SeqCst), 0);
+      assert_eq!(handle.call_getter_i32(outer.as_raw()).unwrap(), 42);
+    }
+    // Outermost guard dropped -> physical IUnknown::Release() ran deterministically.
+    assert_eq!(released_flag.load(Ordering::SeqCst), 1);
+    assert!(value.is_released());
+    assert!(value.is_null());
   }
 }
