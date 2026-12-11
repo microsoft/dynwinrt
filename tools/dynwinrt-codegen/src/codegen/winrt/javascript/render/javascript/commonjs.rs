@@ -184,6 +184,8 @@ pub(super) fn convert_to_cjs_with_lazy(
     // Track every lazy symbol across every sibling so the body rewrite pass
     // knows what identifiers to rewrap.
     let mut all_lazy_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut single_lazy_modules: Vec<(&str, &str)> = Vec::new();
+    let mut multi_lazy_blocks: Vec<(&str, String, Vec<&String>)> = Vec::new();
 
     for module in &sibling_order {
         let symbols = &sibling_symbols[module];
@@ -246,20 +248,48 @@ pub(super) fn convert_to_cjs_with_lazy(
         }
 
         if !lazy.is_empty() {
-            out.push_str(&format!("let __m_{};\n", var_name));
-            out.push_str(&format!(
-                "const __load_{0} = () => (__m_{0} ??= require('./{1}.js'));\n",
-                var_name, module
-            ));
-            for sym in lazy {
-                // Per-symbol getter: returns the *real* value from the loaded
-                // sibling module — no Proxy in sight.
-                out.push_str(&format!(
-                    "const __get_{0} = () => __load_{1}().{0};\n",
-                    sym, var_name
-                ));
+            let load_ident = format!("__load_{var_name}");
+            if lazy.len() == 1 && !transformed_body.contains(&load_ident) {
+                let sym = lazy[0];
+                single_lazy_modules.push((module.as_str(), sym.as_str()));
                 all_lazy_symbols.insert(sym.to_string());
+            } else {
+                for sym in &lazy {
+                    all_lazy_symbols.insert((*sym).clone());
+                }
+                multi_lazy_blocks.push((module.as_str(), var_name, lazy));
             }
+        }
+    }
+
+    if single_lazy_modules.len() >= 2 {
+        out.push_str("const __lg = (f, k) => { let m; return () => (m ??= f())[k]; };\n");
+        for (module, sym) in single_lazy_modules {
+            out.push_str(&format!(
+                "const __get_{sym} = __lg(() => require('./{module}.js'), '{sym}');\n"
+            ));
+        }
+    } else {
+        for (module, sym) in single_lazy_modules {
+            let var_name = sanitize_ident(module);
+            out.push_str(&format!(
+                "let __m_{var_name};\nconst __get_{sym} = () => (__m_{var_name} ??= require('./{module}.js')).{sym};\n"
+            ));
+        }
+    }
+    for (module, var_name, lazy) in multi_lazy_blocks {
+        out.push_str(&format!("let __m_{};\n", var_name));
+        out.push_str(&format!(
+            "const __load_{0} = () => (__m_{0} ??= require('./{1}.js'));\n",
+            var_name, module
+        ));
+        for sym in lazy {
+            // Per-symbol getter: returns the *real* value from the loaded
+            // sibling module — no Proxy in sight.
+            out.push_str(&format!(
+                "const __get_{0} = () => __load_{1}().{0};\n",
+                sym, var_name
+            ));
         }
     }
 
@@ -509,10 +539,20 @@ fn parse_import_line(line: &str) -> Option<(Vec<String>, String)> {
     Some((symbols, source.to_string()))
 }
 
-/// Turn a module basename into a valid JS identifier stem. WinRT type names use
-/// only [A-Za-z0-9_], so this is defensive against any future codegen additions.
+/// Turn a module specifier into a compact, valid JS identifier stem.
+/// Short simple basenames (`lifetime`, `UIElement`, `WwwFormUrlDecoder`) stay
+/// verbatim; relative paths and long parameterized module names collapse to a
+/// short leaf prefix plus a deterministic FNV-1a hash so lazy CJS loaders don't
+/// repeat 150-character paths five times per sibling import.
 fn sanitize_ident(name: &str) -> String {
-    let sanitized = name
+    let simple = !name.is_empty()
+        && name.len() <= 40
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if simple {
+        return name.to_string();
+    }
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    let stem: String = leaf
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' {
@@ -521,14 +561,15 @@ fn sanitize_ident(name: &str) -> String {
                 '_'
             }
         })
-        .collect::<String>();
-    if sanitized == name {
-        sanitized
+        .take(24)
+        .collect();
+    let hash = name.as_bytes().iter().fold(0x811c9dc5u32, |hash, byte| {
+        (hash ^ u32::from(*byte)).wrapping_mul(0x01000193)
+    });
+    if stem.is_empty() {
+        format!("m_{hash:08x}")
     } else {
-        let hash = name.as_bytes().iter().fold(0x811c9dc5u32, |hash, byte| {
-            (hash ^ u32::from(*byte)).wrapping_mul(0x01000193)
-        });
-        format!("{sanitized}_{hash:08x}")
+        format!("{stem}_{hash:08x}")
     }
 }
 

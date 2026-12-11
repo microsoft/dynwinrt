@@ -53,12 +53,14 @@ use super::method::{
 };
 use super::naming::{capitalize, infer_const_type, to_camel_case};
 use super::signature::{
-    array_element_kind, build_args_expr, build_args_expr_for_method, build_args_expr_owned,
-    build_args_expr_owned_for_method, collect_runtime_class_iid_consts, convert_array_return,
-    convert_return, generate_interface_registration, interface_method_call,
-    is_identity_lookup_param, js_argument_kind, normalize_unsigned_flags,
-    normalize_unsigned_flags_array, params_need_owned_inputs, params_need_owned_inputs_for_method,
-    ref_marker, ts_dynwinrt_type, type_contains_ibuffer_input, type_contains_object_input,
+    REF_MARKER_PREFIX, REF_MARKER_SUFFIX, array_element_kind, build_args_expr,
+    build_args_expr_for_method, build_args_expr_owned, build_args_expr_owned_for_method,
+    collect_runtime_class_iid_consts, convert_array_return, convert_return, enum_type_export_name,
+    format_enum_type_expr, generate_interface_registration, interface_method_accessor,
+    interface_method_call, interface_mixin_export_name, is_identity_lookup_param, js_argument_kind,
+    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
+    params_need_owned_inputs_for_method, ref_marker, shared_interface_registration,
+    ts_dynwinrt_type, type_contains_ibuffer_input, type_contains_object_input,
     type_needs_owned_inputs, wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 
@@ -914,14 +916,21 @@ pub fn project_class(
     // default interface *and* one of its required interfaces (a well-known
     // pattern in `Windows.ApplicationModel.Core`).
     let mut emitted_reg_vars: HashSet<String> = HashSet::new();
-    let push_registration =
-        |registrations: &mut Vec<String>, emitted: &mut HashSet<String>, iface: &InterfaceMeta| {
-            let var_name = format!("_{}", iface.name);
-            if !emitted.insert(var_name.clone()) {
-                return;
-            }
-            registrations.push(generate_interface_registration(context, iface, &var_name));
-        };
+    let push_registration = |registrations: &mut Vec<ProjectedRegistration>,
+                             emitted: &mut HashSet<String>,
+                             iface: &InterfaceMeta| {
+        let var_name = format!("_{}", iface.name);
+        if !emitted.insert(var_name.clone()) {
+            return;
+        }
+        if iface.name != class.name && context.can_reuse_shared_interface_registration(iface) {
+            registrations.push(shared_interface_registration(&iface.name));
+        } else {
+            registrations.push(generate_interface_registration(
+                context, iface, &var_name, false,
+            ));
+        }
+    };
     if let Some(ref iface) = class.default_interface {
         push_registration(&mut registrations, &mut emitted_reg_vars, iface);
     }
@@ -1435,11 +1444,23 @@ pub fn project_class(
         })
         .collect::<HashSet<_>>();
 
+    // Track `(member_index, mixin_iface_name, pre_merge_method_name)` for
+    // flattened members originating from a shared mixin interface so we can
+    // delegate eligible members to `_castProto_<Iface>()` after overload
+    // merging while keeping `members` complete for `.d.ts` and `WritableProps`.
+    let mut mixin_member_candidates: Vec<(usize, String, Option<String>)> = Vec::new();
+    let mut mixin_iface_order: Vec<String> = Vec::new();
+
     for req_iface in &class.required_interfaces {
         if req_iface.iid.is_empty() {
             continue;
         }
         let is_imported = imported_names.contains(&req_iface.name);
+        let is_shared_mixin =
+            req_iface.name != class.name && context.is_shared_interface_mixin(req_iface);
+        if is_shared_mixin && !mixin_iface_order.contains(&req_iface.name) {
+            mixin_iface_order.push(req_iface.name.clone());
+        }
 
         let reg_var = format!("_{}", req_iface.name);
         let iid_const = format!("IID_{}", req_iface.name);
@@ -1542,7 +1563,15 @@ pub fn project_class(
                     continue;
                 }
                 if main_method_signatures.insert(pm.overload_signature_key()) {
+                    let idx = members.len();
                     members.push(member.clone());
+                    if is_shared_mixin && !pm.is_static && !pm.js_only {
+                        mixin_member_candidates.push((
+                            idx,
+                            req_iface.name.clone(),
+                            Some(pm.name.clone()),
+                        ));
+                    }
                 }
             } else if matches!(
                 member,
@@ -1567,7 +1596,18 @@ pub fn project_class(
                     members.push(member.clone());
                 }
             } else if main_member_names.insert(name) {
+                let idx = members.len();
                 members.push(member.clone());
+                if is_shared_mixin {
+                    let eligible = match member {
+                        ProjectedMember::Property(p) => !p.is_static,
+                        ProjectedMember::Event(e) => !e.is_static,
+                        _ => false,
+                    };
+                    if eligible {
+                        mixin_member_candidates.push((idx, req_iface.name.clone(), None));
+                    }
+                }
             }
         }
 
@@ -1611,12 +1651,87 @@ pub fn project_class(
         }
     }
 
-    // Check if _unwrap is used
-    let needs_unwrap = check_needs_unwrap(&members, &required_ifaces);
+    // Decide which flattened required-interface members can be delegated to
+    // shared `_castProto_<Iface>()` mixins. Any instance method name
+    // contributed by more than one interface (or renamed by
+    // `merge_overload_names`, or overloaded with an inline required-interface
+    // wrapper) stays emitted directly on the class.
+    let candidate_owner_by_idx: HashMap<usize, (&str, Option<&str>)> = mixin_member_candidates
+        .iter()
+        .map(|(idx, iface_name, pre_name)| (*idx, (iface_name.as_str(), pre_name.as_deref())))
+        .collect();
+    let mut method_owners: HashMap<String, HashSet<Option<&str>>> = HashMap::new();
+    for (idx, member) in members.iter().enumerate() {
+        if let ProjectedMember::Method(method) = member
+            && !method.is_static
+            && !method.js_only
+        {
+            let owner = candidate_owner_by_idx
+                .get(&idx)
+                .map(|(iface_name, _)| *iface_name);
+            method_owners
+                .entry(method.name.clone())
+                .or_default()
+                .insert(owner);
+        }
+    }
+    for ri in &required_ifaces {
+        for member in &ri.members {
+            if let ProjectedMember::Method(method) = member
+                && !method.is_static
+                && !method.js_only
+            {
+                method_owners
+                    .entry(method.name.clone())
+                    .or_default()
+                    .insert(None);
+            }
+        }
+    }
+
+    let mut mixin_delegated_members: HashSet<usize> = HashSet::new();
+    let mut active_mixins: HashSet<&str> = HashSet::new();
+    for (idx, iface_name, pre_name) in &mixin_member_candidates {
+        let can_delegate = match &members[*idx] {
+            ProjectedMember::Property(p) => !p.is_static,
+            ProjectedMember::Event(e) => !e.is_static,
+            ProjectedMember::Method(m) => {
+                !m.is_static
+                    && !m.js_only
+                    && pre_name.as_deref() == Some(m.name.as_str())
+                    && method_owners
+                        .get(&m.name)
+                        .is_some_and(|owners| owners.len() == 1)
+            }
+            _ => false,
+        };
+        if can_delegate {
+            mixin_delegated_members.insert(*idx);
+            active_mixins.insert(iface_name.as_str());
+        }
+    }
+    let shared_mixins: Vec<String> = mixin_iface_order
+        .into_iter()
+        .filter(|name| active_mixins.contains(name.as_str()))
+        .collect();
+
+    // Check if _unwrap is used by non-delegated JS members
+    let non_delegated_members: Vec<&ProjectedMember> = members
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !mixin_delegated_members.contains(idx))
+        .map(|(_, member)| member)
+        .collect();
+    let needs_unwrap = non_delegated_members
+        .iter()
+        .copied()
+        .chain(required_ifaces.iter().flat_map(|ri| ri.members.iter()))
+        .any(member_needs_unwrap);
     add_legacy_event_imports(
         &mut imports,
-        members
+        non_delegated_members
             .iter()
+            .copied()
             .chain(required_ifaces.iter().flat_map(|iface| &iface.members)),
     );
 
@@ -1787,7 +1902,7 @@ pub fn project_class(
                 props: extract_writable_props(&members),
             });
 
-    ProjectedFile {
+    let mut file = ProjectedFile {
         name: class.name.clone(),
         flags_helper: context.flags_helper.clone(),
         imports,
@@ -1805,12 +1920,333 @@ pub fn project_class(
             composable,
             runtime_class_registration,
             writable_props,
+            shared_mixins,
+            mixin_delegated_members,
         }],
         enums: vec![],
         ifaces: vec![],
         delegates: vec![],
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: class.has_default_constructor,
+    };
+    finalize_projected_file_shared_imports(&mut file);
+    file
+}
+
+fn finalize_projected_file_shared_imports(file: &mut ProjectedFile) {
+    fn collect_ident_accessors(text: &str, accessors: &mut HashSet<String>) {
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        while i < len {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                let start = i;
+                i += 1;
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                let tok = &text[start..i];
+                if (tok.starts_with("_m") && tok.len() > 2) || tok.starts_with("_getIter_") {
+                    accessors.insert(tok.to_string());
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn collect_enum_markers(text: &str, enums: &mut BTreeSet<String>) {
+        let enum_prefix = format!("{REF_MARKER_PREFIX}_enumType_");
+        let mut cursor = 0usize;
+        while let Some(rel) = text[cursor..].find(&enum_prefix) {
+            let start = cursor + rel + enum_prefix.len();
+            let rest = &text[start..];
+            let Some(end) = rest.find(REF_MARKER_SUFFIX) else {
+                break;
+            };
+            let name = &rest[..end];
+            if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            {
+                enums.insert(name.to_string());
+                cursor = start + end + REF_MARKER_SUFFIX.len();
+            } else {
+                cursor = start;
+            }
+        }
+    }
+
+    fn scan_text(text: &str, accessors: &mut HashSet<String>, enums: &mut BTreeSet<String>) {
+        collect_ident_accessors(text, accessors);
+        collect_enum_markers(text, enums);
+    }
+
+    fn visit_member(
+        member: &ProjectedMember,
+        accessors: &mut HashSet<String>,
+        enums: &mut BTreeSet<String>,
+    ) {
+        match member {
+            ProjectedMember::Constructor(ctor) => {
+                for line in &ctor.body_lines {
+                    scan_text(line, accessors, enums);
+                }
+            }
+            ProjectedMember::FromNative { obj_expr, .. } => scan_text(obj_expr, accessors, enums),
+            ProjectedMember::Property(prop) => {
+                scan_text(&prop.getter_expr, accessors, enums);
+                if let Some(ref setter) = prop.setter_line {
+                    scan_text(setter, accessors, enums);
+                }
+            }
+            ProjectedMember::Method(method) => {
+                scan_text(&method.invoke_expr, accessors, enums);
+                if let Some(ref s) = method.sync_return_expr {
+                    scan_text(s, accessors, enums);
+                }
+                if let Some(ref s) = method.async_convert_v {
+                    scan_text(s, accessors, enums);
+                }
+                if let Some(ref s) = method.progress_convert {
+                    scan_text(s, accessors, enums);
+                }
+                if let Some(ref s) = method.array_return_expr {
+                    scan_text(s, accessors, enums);
+                }
+            }
+            ProjectedMember::Event(event) => {
+                if !event.subscribe_name.is_empty() && event.delegate_create.is_some() {
+                    accessors.insert(interface_method_accessor(&event.add_iface_var));
+                }
+                if event.remove_vtable_index.is_some()
+                    || (event.subscribe_name.is_empty() && !event.unsubscribe_name.is_empty())
+                {
+                    accessors.insert(interface_method_accessor(&event.remove_iface_var));
+                }
+                if let Some(ref create) = event.delegate_create {
+                    scan_text(create, accessors, enums);
+                }
+                if let Some(ref legacy) = event.legacy_callback {
+                    scan_text(&legacy.callback, accessors, enums);
+                    if let Some(ref guard) = legacy.runtime_guard {
+                        scan_text(guard, accessors, enums);
+                    }
+                }
+                scan_text(&event.add_obj_expr, accessors, enums);
+                scan_text(&event.remove_obj_expr, accessors, enums);
+            }
+            ProjectedMember::Symbol(sym) => match &sym.kind {
+                SymbolKind::Iterator { body_lines, .. } => {
+                    for line in body_lines {
+                        scan_text(line, accessors, enums);
+                    }
+                }
+                SymbolKind::MapEntries {
+                    iter_helper,
+                    key_convert,
+                    value_convert,
+                    ..
+                } => {
+                    scan_text(iter_helper, accessors, enums);
+                    scan_text(key_convert, accessors, enums);
+                    scan_text(value_convert, accessors, enums);
+                }
+                SymbolKind::MapKeys {
+                    iter_helper,
+                    key_convert,
+                    ..
+                } => {
+                    scan_text(iter_helper, accessors, enums);
+                    scan_text(key_convert, accessors, enums);
+                }
+                SymbolKind::MapValues {
+                    iter_helper,
+                    value_convert,
+                    ..
+                } => {
+                    scan_text(iter_helper, accessors, enums);
+                    scan_text(value_convert, accessors, enums);
+                }
+                _ => {}
+            },
+            ProjectedMember::AsCast
+            | ProjectedMember::Close { .. }
+            | ProjectedMember::WithByteView(_) => {}
+        }
+    }
+
+    // 1. Collect all referenced `_m*`/`_getIter_*` accessors and `_enumType_*` markers from the file body.
+    let mut referenced_accessors: HashSet<String> = HashSet::new();
+    let mut referenced_enums: BTreeSet<String> = BTreeSet::new();
+
+    for iid in &file.iid_consts {
+        scan_text(
+            &iid.rhs_expr,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+    }
+    for s in &file.structs {
+        scan_text(
+            &s.type_expr,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        for line in &s.pack_body {
+            scan_text(line, &mut referenced_accessors, &mut referenced_enums);
+        }
+        for line in &s.unpack_body {
+            scan_text(line, &mut referenced_accessors, &mut referenced_enums);
+        }
+    }
+    for class in &file.classes {
+        for field in &class.static_cache_fields {
+            scan_text(field, &mut referenced_accessors, &mut referenced_enums);
+        }
+        for accessor in &class.static_accessors {
+            scan_text(accessor, &mut referenced_accessors, &mut referenced_enums);
+        }
+        for (idx, member) in class.members.iter().enumerate() {
+            if class.mixin_delegated_members.contains(&idx) {
+                continue;
+            }
+            visit_member(member, &mut referenced_accessors, &mut referenced_enums);
+        }
+        for ri in &class.required_ifaces {
+            for member in &ri.members {
+                visit_member(member, &mut referenced_accessors, &mut referenced_enums);
+            }
+        }
+        if let Some(ref comp) = class.composable {
+            for table in &comp.base_slot_tables {
+                scan_text(table, &mut referenced_accessors, &mut referenced_enums);
+            }
+            scan_text(
+                &comp.support_code,
+                &mut referenced_accessors,
+                &mut referenced_enums,
+            );
+            scan_text(
+                &comp.override_tables,
+                &mut referenced_accessors,
+                &mut referenced_enums,
+            );
+            for method in &comp.base_methods {
+                scan_text(
+                    &method.js_body,
+                    &mut referenced_accessors,
+                    &mut referenced_enums,
+                );
+            }
+        }
+    }
+    for iface in &file.ifaces {
+        if let Some(ref direct) = iface.direct_closable_dispose {
+            referenced_accessors.insert(interface_method_accessor(&direct.reg_var));
+        }
+        scan_text(
+            &iface.implementation.support_code,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        scan_text(
+            &iface.implementation.factory_body,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        for member in &iface.members {
+            visit_member(member, &mut referenced_accessors, &mut referenced_enums);
+        }
+        for member in &iface.shared_mixin_members {
+            visit_member(member, &mut referenced_accessors, &mut referenced_enums);
+        }
+    }
+    for delegate in &file.delegates {
+        scan_text(
+            &delegate.iid_rhs,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        scan_text(
+            &delegate.param_types_expr,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        scan_text(
+            &delegate.projection.support_code,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+        scan_text(
+            &delegate.projection.factory_body,
+            &mut referenced_accessors,
+            &mut referenced_enums,
+        );
+    }
+
+    // 2. Prune unreferenced non-exported registrations (e.g. IStringable when
+    //    `toString()` delegates through `IStringable.from(this._obj)`).
+    file.registrations
+        .retain(|reg| reg.exported || referenced_accessors.contains(&reg.accessor_name));
+
+    // 3. Emit runtime-only imports for retained shared registrations, and scan
+    //    retained inline registrations for shared enum type markers.
+    let mut shared_reg_imports: Vec<(String, String)> = Vec::new();
+    for reg in &file.registrations {
+        if let Some(ref module_name) = reg.shared_from_module {
+            shared_reg_imports.push((module_name.clone(), reg.accessor_name.clone()));
+        } else {
+            collect_enum_markers(&reg.inline_code, &mut referenced_enums);
+        }
+    }
+    shared_reg_imports.sort();
+    shared_reg_imports.dedup();
+    for (module_name, accessor) in shared_reg_imports {
+        file.imports.push(ProjectedImport {
+            symbols: vec![accessor],
+            from: format!("./{module_name}.js"),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+    }
+
+    // 3b. Emit deterministic runtime-only imports for shared prototype mixins.
+    let mut mixin_imports: BTreeSet<String> = BTreeSet::new();
+    for class in &file.classes {
+        for mixin_iface in &class.shared_mixins {
+            if mixin_iface != &file.name {
+                mixin_imports.insert(mixin_iface.clone());
+            }
+        }
+    }
+    for mixin_iface in mixin_imports {
+        file.imports.push(ProjectedImport {
+            symbols: vec![interface_mixin_export_name(&mixin_iface)],
+            from: format!("./{mixin_iface}.js"),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
+    }
+
+    // 4. Emit deterministic runtime-only imports for all referenced shared enums.
+    for enum_name in referenced_enums {
+        if enum_name == file.name {
+            continue;
+        }
+        file.imports.push(ProjectedImport {
+            symbols: vec![enum_type_export_name(&enum_name)],
+            from: format!("./{enum_name}.js"),
+            runtime_only: true,
+            dts_only: false,
+            is_runtime_package: false,
+        });
     }
 }
 
@@ -2299,11 +2735,20 @@ pub fn project_interface_with_required(
     for target_iface in std::iter::once(iface).chain(required_ifaces.iter().copied()) {
         let var_name = format!("_{}", target_iface.name);
         if emitted_reg_vars.insert(var_name.clone()) {
-            registrations.push(generate_interface_registration(
-                context,
-                target_iface,
-                &var_name,
-            ));
+            let is_primary = std::ptr::eq(target_iface, iface);
+            if !is_primary
+                && target_iface.name != iface.name
+                && context.can_reuse_shared_interface_registration(target_iface)
+            {
+                registrations.push(shared_interface_registration(&target_iface.name));
+            } else {
+                registrations.push(generate_interface_registration(
+                    context,
+                    target_iface,
+                    &var_name,
+                    is_primary,
+                ));
+            }
         }
     }
 
@@ -2714,7 +3159,46 @@ pub fn project_interface_with_required(
         None
     };
 
-    ProjectedFile {
+    // Project QI-casting prototype mixin members for standalone non-delegate,
+    // non-parameterized interfaces.
+    let mut shared_mixin_members = Vec::new();
+    if context.is_shared_interface_mixin(iface) {
+        let iid_const = format!("IID_{}", iface.name);
+        let temp_target = InvokeTarget::TemporaryCast {
+            iid_const: &iid_const,
+        };
+        for method in &iface.methods {
+            if should_skip_raw_collection_method(iface, &method.name) {
+                continue;
+            }
+            if let Some(m) = project_instance_method(
+                context,
+                &iface_var,
+                temp_target,
+                method,
+                known_types,
+                &delegate_names,
+                Some(iface),
+                delegate_sigs,
+            ) {
+                let keep = match &m {
+                    ProjectedMember::Property(p) => !p.is_static,
+                    ProjectedMember::Method(pm) => !pm.is_static && !pm.js_only,
+                    ProjectedMember::Event(e) => !e.is_static,
+                    _ => false,
+                };
+                if keep {
+                    shared_mixin_members.push(m);
+                }
+            }
+        }
+        let _ = merge_overload_names(&mut shared_mixin_members);
+        add_legacy_event_imports(&mut imports, shared_mixin_members.iter());
+    }
+
+    let needs_unwrap = needs_unwrap || shared_mixin_members.iter().any(member_needs_unwrap);
+
+    let mut file = ProjectedFile {
         name: iface.name.clone(),
         flags_helper: context.flags_helper.clone(),
         imports,
@@ -2730,6 +3214,7 @@ pub fn project_interface_with_required(
             has_static_from: !iface.iid.is_empty() || iface.generic_piid.is_some(),
             has_parameterized_cast,
             members,
+            shared_mixin_members,
             is_delegate: false,
             is_closable,
             direct_closable_dispose,
@@ -2738,7 +3223,9 @@ pub fn project_interface_with_required(
         delegates: vec![],
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: false,
-    }
+    };
+    finalize_projected_file_shared_imports(&mut file);
+    file
 }
 
 /// Project a standalone WinRT struct into a ProjectedFile.
@@ -2829,7 +3316,7 @@ pub fn project_struct(
         .iter()
         .any(|s| s.pack_body.iter().any(|line| line.contains("_unwrap(")));
 
-    Some(ProjectedFile {
+    let mut file = ProjectedFile {
         name: name.clone(),
         flags_helper: context.flags_helper.clone(),
         imports,
@@ -2842,22 +3329,37 @@ pub fn project_struct(
         delegates: vec![],
         needs_unwrap_helper: needs_unwrap,
         needs_activation_factory: false,
-    })
+    };
+    finalize_projected_file_shared_imports(&mut file);
+    Some(file)
 }
 
 /// Project an enum into a ProjectedFile.
 pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
-    let (name, members_meta, is_flags, enum_doc, enum_dep) = match en {
+    project_enum_with_context(&JavaScriptProjectionContext::default(), en)
+}
+
+/// Project an enum into a ProjectedFile using `context` for canonical metadata
+/// names (when the enum's projected JS identifier differs from its WinMD name).
+pub fn project_enum_with_context(
+    context: &JavaScriptProjectionContext,
+    en: &TypeMeta,
+) -> Option<ProjectedFile> {
+    let (namespace, name, members_meta, underlying, is_flags, enum_doc, enum_dep) = match en {
         TypeMeta::Enum {
+            namespace,
             name,
             members,
+            underlying,
             is_flags,
             doc,
             deprecated,
             ..
         } => (
+            namespace,
             name,
             members,
+            underlying.as_ref(),
             *is_flags,
             doc.as_deref(),
             deprecated.as_deref(),
@@ -2869,11 +3371,17 @@ pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
         .iter()
         .map(|m| ProjectedEnumMember {
             name: m.name.clone(),
-            value: m.numeric_value(en.underlying_type()),
+            value: m.numeric_value(underlying),
             doc: m.doc.clone(),
         })
         .collect();
 
+    let full_name = format!(
+        "{}.{}",
+        namespace,
+        context.metadata_type_name(namespace, name)
+    );
+    let type_expr = format_enum_type_expr("T", &full_name, members_meta, underlying);
     let doc = build_doc_info(enum_doc, enum_dep, None, &[]);
 
     Some(ProjectedFile {
@@ -2889,6 +3397,7 @@ pub fn project_enum(en: &TypeMeta) -> Option<ProjectedFile> {
             is_flags,
             doc,
             members,
+            type_expr,
         }],
         ifaces: vec![],
         delegates: vec![],
@@ -3062,7 +3571,7 @@ fn project_delegate_with_names(
         known_types,
         &mut imports,
     );
-    ProjectedFile {
+    let mut file = ProjectedFile {
         name: iface.name.clone(),
         flags_helper: context.flags_helper.clone(),
         imports,
@@ -3090,7 +3599,9 @@ fn project_delegate_with_names(
         }],
         needs_unwrap_helper: false,
         needs_activation_factory: false,
-    }
+    };
+    finalize_projected_file_shared_imports(&mut file);
+    file
 }
 
 // ======================================================================
@@ -3643,59 +4154,27 @@ fn async_inner_type(rt: Option<&TypeMeta>) -> Option<&TypeMeta> {
     }
 }
 
-fn check_needs_unwrap(members: &[ProjectedMember], req_ifaces: &[ProjectedRequiredIface]) -> bool {
-    if check_needs_unwrap_simple(members) {
-        return true;
-    }
-    for ri in req_ifaces {
-        if check_needs_unwrap_simple(&ri.members) {
-            return true;
+fn member_needs_unwrap(m: &ProjectedMember) -> bool {
+    match m {
+        ProjectedMember::Constructor(pc) => pc.body_lines.iter().any(|line| contains_unwrap(line)),
+        ProjectedMember::Method(pm) => {
+            contains_unwrap(&pm.invoke_expr)
+                || pm.sync_return_expr.as_deref().is_some_and(contains_unwrap)
         }
+        ProjectedMember::Property(pp) => {
+            contains_unwrap(&pp.getter_expr)
+                || pp.setter_line.as_deref().is_some_and(contains_unwrap)
+        }
+        ProjectedMember::Event(pe) => pe
+            .legacy_callback
+            .as_ref()
+            .is_some_and(|legacy| contains_unwrap(&legacy.callback)),
+        _ => false,
     }
-    false
 }
 
 fn check_needs_unwrap_simple(members: &[ProjectedMember]) -> bool {
-    for m in members {
-        match m {
-            ProjectedMember::Constructor(pc) => {
-                if pc.body_lines.iter().any(|line| contains_unwrap(line)) {
-                    return true;
-                }
-            }
-            ProjectedMember::Method(pm) => {
-                if contains_unwrap(&pm.invoke_expr) {
-                    return true;
-                }
-                if pm
-                    .sync_return_expr
-                    .as_deref()
-                    .map_or(false, contains_unwrap)
-                {
-                    return true;
-                }
-            }
-            ProjectedMember::Property(pp) => {
-                if contains_unwrap(&pp.getter_expr) {
-                    return true;
-                }
-                if pp.setter_line.as_deref().map_or(false, contains_unwrap) {
-                    return true;
-                }
-            }
-            ProjectedMember::Event(pe) => {
-                if pe
-                    .legacy_callback
-                    .as_ref()
-                    .is_some_and(|legacy| contains_unwrap(&legacy.callback))
-                {
-                    return true;
-                }
-            }
-            _ => {}
-        }
-    }
-    false
+    members.iter().any(member_needs_unwrap)
 }
 
 fn contains_unwrap(s: &str) -> bool {

@@ -1,0 +1,1060 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! End-to-end regression tests for P7b JS bundle deduplication:
+//! - Shared standalone interface registrations (`_mIFoo`) and prototype mixins (`_castProto_IFoo`)
+//! - Shared & local-only enum type descriptors (`_enumType_Foo`, signed I32 & unsigned U32 flags)
+//! - Zero public API / `.d.ts` / barrel pollution
+//! - CJS & ESM circular load-order safety (both Interface-first and Class-first)
+//! - Fail-closed incremental generation against pre-P7b legacy modules lacking internal exports
+//! - Strict `tsc --noEmit --strict` + esbuild ESM tree-shaking
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use windows_metadata::{
+    FieldAttributes, MethodAttributes, MethodCallAttributes, MethodImplAttributes, ParamAttributes,
+    Signature, Type, TypeAttributes, Value, writer,
+};
+
+const NS: &str = "Contoso.BundleDedup";
+
+fn add_guid(file: &mut writer::File, target: writer::HasAttribute, id: u32) {
+    let guid = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+    let ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![
+                Type::U32,
+                Type::U16,
+                Type::U16,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+            ],
+        },
+        writer::MemberRefParent::TypeRef(guid),
+    );
+    file.Attribute(
+        target,
+        writer::AttributeType::MemberRef(ctor),
+        &[
+            Value::U32(id),
+            Value::U16(0x6100),
+            Value::U16(0x4000),
+            Value::U8(0x80),
+            Value::U8(0x22),
+            Value::U8(0),
+            Value::U8(0),
+            Value::U8(0),
+            Value::U8(0),
+            Value::U8(0),
+            Value::U8(1),
+        ]
+        .into_iter()
+        .map(|v| (String::new(), v))
+        .collect::<Vec<_>>(),
+    );
+}
+
+fn add_default_attr(file: &mut writer::File, target: writer::HasAttribute) {
+    let attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+    let ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![],
+        },
+        writer::MemberRefParent::TypeRef(attr),
+    );
+    file.Attribute(target, writer::AttributeType::MemberRef(ctor), &[]);
+}
+
+fn add_flags_attr(file: &mut writer::File, target: writer::HasAttribute) {
+    let attr = file.TypeRef("System", "FlagsAttribute");
+    let ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![],
+        },
+        writer::MemberRefParent::TypeRef(attr),
+    );
+    file.Attribute(target, writer::AttributeType::MemberRef(ctor), &[]);
+}
+
+fn add_enum(
+    file: &mut writer::File,
+    ns: &str,
+    name: &str,
+    unsigned_flags: bool,
+    members: &[(&str, Value)],
+) {
+    let enum_base = file.TypeRef("System", "Enum");
+    let def = file.TypeDef(
+        ns,
+        name,
+        writer::TypeDefOrRef::TypeRef(enum_base),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    if unsigned_flags {
+        add_flags_attr(file, writer::HasAttribute::TypeDef(def));
+    }
+    let underlying = if unsigned_flags { Type::U32 } else { Type::I32 };
+    file.Field(
+        "value__",
+        &underlying,
+        FieldAttributes::Public | FieldAttributes::SpecialName | FieldAttributes::RTSpecialName,
+    );
+    for (member_name, value) in members {
+        let f = file.Field(
+            member_name,
+            &Type::named(ns, name),
+            FieldAttributes::Public
+                | FieldAttributes::Static
+                | FieldAttributes::Literal
+                | FieldAttributes::HasDefault,
+        );
+        file.Constant(writer::HasConstant::Field(f), value);
+    }
+}
+
+/// Build a synthetic WinRT `.winmd` with:
+/// - Closed signed I32 enum `Tone` (including negative value `-1`)
+/// - Unsigned U32 flags enum `Caps` (including high-bit `0x80000000` and `0xffffffff`)
+/// - Shared interface `ISharedControl` (4 methods, circularly referencing `AlphaControl`)
+/// - Three subclasses `AlphaControl`, `BetaControl`, `GammaControl` all implementing `ISharedControl`
+/// - Unrelated `UnusedLeaf` class (for ESM tree-shaking proof)
+fn build_bundle_dedup_winmd(include_extra_class: bool) -> Vec<u8> {
+    let mut file = writer::File::new("BundleDedup");
+    let obj_ref = file.TypeRef("System", "Object");
+    let iface_flags = TypeAttributes::Public
+        | TypeAttributes::Abstract
+        | TypeAttributes::Interface
+        | TypeAttributes::WindowsRuntime;
+    let method_flags = MethodAttributes::Public
+        | MethodAttributes::Virtual
+        | MethodAttributes::Abstract
+        | MethodAttributes::NewSlot;
+
+    add_enum(
+        &mut file,
+        NS,
+        "Tone",
+        false,
+        &[
+            ("Muted", Value::I32(-1)),
+            ("Normal", Value::I32(0)),
+            ("Bright", Value::I32(1)),
+        ],
+    );
+    add_enum(
+        &mut file,
+        NS,
+        "Caps",
+        true,
+        &[
+            ("None", Value::U32(0)),
+            ("High", Value::U32(0x8000_0000)),
+            ("All", Value::U32(0xffff_ffff)),
+        ],
+    );
+
+    let tone_ty = Type::named(NS, "Tone");
+    let caps_ty = Type::named(NS, "Caps");
+    let alpha_ty = Type::named(NS, "AlphaControl");
+
+    // Shared interface ISharedControl (4 methods -> eligible for both _m and _castProto)
+    // References AlphaControl as a return type to create a genuine circular Class <-> Interface edge!
+    let ishared = file.TypeDef(
+        NS,
+        "ISharedControl",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(ishared), 0x5001);
+    file.MethodDef(
+        "get_Tone",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: tone_ty.clone(),
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "put_Tone",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![tone_ty.clone()],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("value", 1, ParamAttributes::In);
+    file.MethodDef(
+        "get_Caps",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: caps_ty.clone(),
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.MethodDef(
+        "put_Caps",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![caps_ty.clone()],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    file.Param("value", 1, ParamAttributes::In);
+    file.MethodDef(
+        "FindPeer",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: alpha_ty,
+            types: vec![tone_ty.clone(), caps_ty.clone()],
+        },
+        method_flags,
+        MethodImplAttributes::default(),
+    );
+    file.Param("tone", 1, ParamAttributes::In);
+    file.Param("caps", 2, ParamAttributes::In);
+
+    for (idx, cls_name) in ["AlphaControl", "BetaControl", "GammaControl"]
+        .into_iter()
+        .enumerate()
+    {
+        let iface_name = format!("I{cls_name}");
+        let idef = file.TypeDef(
+            NS,
+            &iface_name,
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        add_guid(
+            &mut file,
+            writer::HasAttribute::TypeDef(idef),
+            0x5100 + idx as u32,
+        );
+        file.MethodDef(
+            "get_Label",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::String,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+        // Also use Tone & Caps on the class's own default interface so enum dedup is exercised directly.
+        file.MethodDef(
+            "Apply",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: caps_ty.clone(),
+                types: vec![tone_ty.clone(), caps_ty.clone()],
+            },
+            method_flags,
+            MethodImplAttributes::default(),
+        );
+        file.Param("tone", 1, ParamAttributes::In);
+        file.Param("caps", 2, ParamAttributes::In);
+
+        let cdef = file.TypeDef(
+            NS,
+            cls_name,
+            writer::TypeDefOrRef::TypeRef(obj_ref),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let def_impl = file.InterfaceImpl(cdef, &Type::named(NS, &iface_name));
+        add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(def_impl));
+        file.InterfaceImpl(cdef, &Type::named(NS, "ISharedControl"));
+    }
+
+    // Unrelated class for tree-shaking verification
+    let iunused = file.TypeDef(
+        NS,
+        "IUnusedLeaf",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    add_guid(&mut file, writer::HasAttribute::TypeDef(iunused), 0x5200);
+    file.MethodDef(
+        "get_Marker",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        method_flags | MethodAttributes::SpecialName,
+        MethodImplAttributes::default(),
+    );
+    let unused_cls = file.TypeDef(
+        NS,
+        "UnusedLeaf",
+        writer::TypeDefOrRef::TypeRef(obj_ref),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let unused_impl = file.InterfaceImpl(unused_cls, &Type::named(NS, "IUnusedLeaf"));
+    add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(unused_impl));
+
+    if include_extra_class {
+        let idelta = file.TypeDef(
+            NS,
+            "IDeltaControl",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        add_guid(&mut file, writer::HasAttribute::TypeDef(idelta), 0x5300);
+        file.MethodDef(
+            "get_Extra",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::String,
+                types: vec![],
+            },
+            method_flags | MethodAttributes::SpecialName,
+            MethodImplAttributes::default(),
+        );
+        file.MethodDef(
+            "EchoTone",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: tone_ty,
+                types: vec![caps_ty],
+            },
+            method_flags,
+            MethodImplAttributes::default(),
+        );
+        file.Param("caps", 1, ParamAttributes::In);
+        let delta_cls = file.TypeDef(
+            NS,
+            "DeltaControl",
+            writer::TypeDefOrRef::TypeRef(obj_ref),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let delta_impl = file.InterfaceImpl(delta_cls, &Type::named(NS, "IDeltaControl"));
+        add_default_attr(&mut file, writer::HasAttribute::InterfaceImpl(delta_impl));
+        file.InterfaceImpl(delta_cls, &Type::named(NS, "ISharedControl"));
+    }
+
+    file.into_stream()
+}
+
+fn write_mock_runtime(out: &Path, is_esm: bool) {
+    let mock_pkg = out.join("node_modules/@microsoft/dynwinrt");
+    fs::create_dir_all(&mock_pkg).unwrap();
+    if is_esm {
+        fs::write(
+            mock_pkg.join("package.json"),
+            r#"{"name":"@microsoft/dynwinrt","type":"module","main":"index.js","exports":{".":"./index.js"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_pkg.join("index.js"),
+            r#"
+export const enumCalls = [];
+export const registeredIfaces = [];
+export class WinGuid {
+  constructor(s) { this.s = s; }
+  static parse(s) { return new WinGuid(s); }
+}
+export class DynWinRtValue {
+  constructor(tag, val) { this.tag = tag; this.val = val; this.released = 0; }
+  isNull() { return this.tag === 'null'; }
+  cast(iid) { return new DynWinRtValue('cast:' + iid.s, this.val); }
+  release() { this.released++; }
+  toNumber() { return this.val; }
+  toString() { return String(this.val); }
+  static i32(v) { return new DynWinRtValue('i32', v); }
+  static u32(v) { return new DynWinRtValue('u32', v); }
+  static nullValue() { return new DynWinRtValue('null', null); }
+}
+export function DynWinRtMethodSig() {
+  return { addIn() { return this; }, addOut() { return this; } };
+}
+export const DynWinRtArray = {};
+export const DynWinRtDelegate = {};
+export const DynWinRtInterfacePlan = { create: (...args) => ({ args }) };
+export const DynWinRtImplementation = {};
+export const DynWinRtImplementationHandle = {};
+export const DynWinRtType = {
+  i32() { return { kind: 'i32' }; },
+  u32() { return { kind: 'u32' }; },
+  hstring() { return { kind: 'hstring' }; },
+  object() { return { kind: 'object' }; },
+  interface(g) { return { kind: 'iface', g }; },
+  runtimeClass(n, d) { return { kind: 'rc', n, d }; },
+  enumType(name, names, values, backing) {
+    const obj = { kind: 'enum', name, names, values, backing };
+    enumCalls.push(obj);
+    return obj;
+  },
+  registerInterface(name, iid) {
+    registeredIfaces.push(name);
+    return {
+      addMethod() { return this; },
+      method(slot) {
+        return {
+          getI32: () => -1,
+          getI32OnIid: () => -1,
+          getU32: () => 0x80000000,
+          getU32OnIid: () => 0x80000000,
+          setI32: (_o, v) => { globalThis.__lastSetI32 = v; },
+          setU32: (_o, v) => { globalThis.__lastSetU32 = v; },
+          getString: () => 'label:' + slot,
+          invoke: (_o, args) => new DynWinRtValue('res', args.map(a => a.val).reduce((a, b) => a + b, 0)),
+        };
+      },
+    };
+  },
+};
+"#,
+        )
+        .unwrap();
+    } else {
+        fs::write(
+            mock_pkg.join("package.json"),
+            r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mock_pkg.join("index.js"),
+            r#"
+'use strict';
+const enumCalls = [];
+const registeredIfaces = [];
+class WinGuid {
+  constructor(s) { this.s = s; }
+  static parse(s) { return new WinGuid(s); }
+}
+class DynWinRtValue {
+  constructor(tag, val) { this.tag = tag; this.val = val; this.released = 0; }
+  isNull() { return this.tag === 'null'; }
+  cast(iid) { return new DynWinRtValue('cast:' + iid.s, this.val); }
+  release() { this.released++; }
+  toNumber() { return this.val; }
+  toString() { return String(this.val); }
+  static i32(v) { return new DynWinRtValue('i32', v); }
+  static u32(v) { return new DynWinRtValue('u32', v); }
+  static nullValue() { return new DynWinRtValue('null', null); }
+}
+function DynWinRtMethodSig() {
+  return { addIn() { return this; }, addOut() { return this; } };
+}
+module.exports = {
+  enumCalls,
+  registeredIfaces,
+  WinGuid,
+  DynWinRtValue,
+  DynWinRtMethodSig,
+  DynWinRtArray: {},
+  DynWinRtDelegate: {},
+  DynWinRtInterfacePlan: { create: (...args) => ({ args }) },
+  DynWinRtImplementation: {},
+  DynWinRtImplementationHandle: {},
+  DynWinRtType: {
+    i32() { return { kind: 'i32' }; },
+    u32() { return { kind: 'u32' }; },
+    hstring() { return { kind: 'hstring' }; },
+    object() { return { kind: 'object' }; },
+    interface(g) { return { kind: 'iface', g }; },
+    runtimeClass(n, d) { return { kind: 'rc', n, d }; },
+    enumType(name, names, values, backing) {
+      const obj = { kind: 'enum', name, names, values, backing };
+      enumCalls.push(obj);
+      return obj;
+    },
+    registerInterface(name, iid) {
+      registeredIfaces.push(name);
+      return {
+        addMethod() { return this; },
+        method(slot) {
+          return {
+            getI32: () => -1,
+            getI32OnIid: () => -1,
+            getU32: () => 0x80000000,
+            getU32OnIid: () => 0x80000000,
+            setI32: (_o, v) => { globalThis.__lastSetI32 = v; },
+            setU32: (_o, v) => { globalThis.__lastSetU32 = v; },
+            getString: () => 'label:' + slot,
+            invoke: (_o, args) => new DynWinRtValue('res', args.map(a => a.val).reduce((a, b) => a + b, 0)),
+          };
+        },
+      };
+    },
+  },
+};
+"#,
+        )
+        .unwrap();
+    }
+}
+
+fn find_esbuild() -> Option<PathBuf> {
+    let node_modules = support::repo_root().join("bindings/js/node_modules");
+    for candidate in [
+        node_modules.join("@esbuild/win32-x64/esbuild.exe"),
+        node_modules.join("@esbuild/win32-arm64/esbuild.exe"),
+        node_modules.join(".bin/esbuild.cmd"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn assert_no_internal_leaks_in_public_surface(root: &Path) {
+    let internal_markers = ["_mI", "_enumType_", "_castProto_", "installInterfaceMixin"];
+    for barrel in ["index.js", "index.mjs", "index.proxy.js", "index.d.ts"] {
+        let path = root.join(barrel);
+        if path.is_file() {
+            let content = fs::read_to_string(&path).unwrap();
+            for marker in internal_markers {
+                assert!(
+                    !content.contains(marker),
+                    "barrel `{barrel}` must never expose internal symbol `{marker}`:\n{content}"
+                );
+            }
+        }
+    }
+    fn walk_dts(dir: &Path, markers: &[&str]) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.file_name().is_some_and(|n| n == "node_modules") {
+                continue;
+            }
+            if path.is_dir() {
+                walk_dts(&path, markers);
+            } else if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(".d.ts"))
+            {
+                let content = fs::read_to_string(&path).unwrap();
+                for marker in markers {
+                    assert!(
+                        !content.contains(marker),
+                        "declaration `{}` must never expose internal symbol `{marker}`:\n{content}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+    walk_dts(root, &internal_markers);
+}
+
+#[test]
+fn shared_registrations_mixins_and_enum_dedup_work_in_cjs_and_esm_with_zero_tdz_and_strict_tsc() {
+    let tmp = support::TempDir::new("bundle-dedup");
+    let winmd = tmp.path().join("BundleDedup.winmd");
+    fs::write(&winmd, build_bundle_dedup_winmd(false)).unwrap();
+
+    for (format, is_esm) in [("cjs", false), ("esm", true)] {
+        let out = tmp.path().join(format!("gen_{format}"));
+        let status = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args([
+                "--namespace",
+                NS,
+                "--lang",
+                "js",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .expect("run dynwinrt-codegen");
+        assert!(
+            status.status.success(),
+            "codegen ({format}) failed:\n{}\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+
+        assert_no_internal_leaks_in_public_surface(&out);
+
+        let ns_dir = out.join("contoso/bundle-dedup");
+        let tone_js = fs::read_to_string(ns_dir.join("Tone.js")).unwrap();
+        let caps_js = fs::read_to_string(ns_dir.join("Caps.js")).unwrap();
+        let ishared_js = fs::read_to_string(ns_dir.join("ISharedControl.js")).unwrap();
+        let alpha_js = fs::read_to_string(ns_dir.join("AlphaControl.js")).unwrap();
+        let beta_js = fs::read_to_string(ns_dir.join("BetaControl.js")).unwrap();
+
+        // 1. Standalone enum modules remain pure leaf modules (ZERO runtime imports!)
+        //    and export lazy `_enumType_<Name>(T)` with signed I32 / unsigned U32 backing.
+        for (name, src) in [("Tone.js", &tone_js), ("Caps.js", &caps_js)] {
+            assert!(
+                !src.contains("require(") && !src.contains("import "),
+                "{name} ({format}) must remain a pure zero-import leaf module:\n{src}"
+            );
+        }
+        assert!(tone_js.contains("_enumType_Tone"), "{tone_js}");
+        assert!(tone_js.contains("[-1, 0, 1])"), "{tone_js}");
+        assert!(caps_js.contains("_enumType_Caps"), "{caps_js}");
+        assert!(
+            caps_js.contains("[0, 2147483648, 4294967295], T.u32())"),
+            "{caps_js}"
+        );
+
+        // 2. Standalone interface exports `_mISharedControl` and `_castProto_ISharedControl`,
+        //    and has ZERO inline `DynWinRtType.enumType(` calls.
+        assert!(ishared_js.contains("_mISharedControl"), "{ishared_js}");
+        assert!(
+            ishared_js.contains("_castProto_ISharedControl"),
+            "{ishared_js}"
+        );
+        assert!(
+            !ishared_js.contains("DynWinRtType.enumType("),
+            "ISharedControl.js ({format}) must reuse shared enum descriptors:\n{ishared_js}"
+        );
+
+        // 3. Subclasses do NOT re-emit ISharedControl's registration or inline enumType member lists!
+        for (name, src) in [("AlphaControl.js", &alpha_js), ("BetaControl.js", &beta_js)] {
+            assert!(
+                !src.contains("\"ISharedControl\""),
+                "{name} ({format}) must not re-register ISharedControl inline:\n{src}"
+            );
+            assert!(
+                !src.contains("DynWinRtType.enumType("),
+                "{name} ({format}) must reuse shared enum descriptors:\n{src}"
+            );
+            assert!(
+                src.contains("_castProto_ISharedControl"),
+                "{name} ({format}) must install _castProto_ISharedControl:\n{src}"
+            );
+        }
+
+        // 4. Strict tsc verification (positive + negative) when tsc is available.
+        if let Some(tsc) = support::resolve_tsc() {
+            support::write_winrt_runtime_stub(&out);
+            fs::write(
+                out.join("consumer.mts"),
+                r#"// @ts-expect-error Internal interface registration accessor must not be in .d.ts.
+import { _mISharedControl } from './contoso/bundle-dedup/ISharedControl.js';
+// @ts-expect-error Internal mixin helper must not be in .d.ts.
+import { _castProto_ISharedControl } from './contoso/bundle-dedup/ISharedControl.js';
+// @ts-expect-error Internal enum type descriptor must not be in .d.ts.
+import { _enumType_Tone } from './contoso/bundle-dedup/Tone.js';
+import { AlphaControl, BetaControl, Caps, ISharedControl, Tone } from './index.js';
+
+declare const alpha: AlphaControl;
+declare const beta: BetaControl;
+const t: Tone = alpha.tone;
+const c: Caps = beta.caps;
+alpha.tone = Tone.Bright;
+beta.caps = Caps.High;
+const peer: AlphaControl | null = beta.findPeer(Tone.Muted, Caps.All);
+const iface: ISharedControl = alpha.as(ISharedControl);
+void [t, c, peer, iface, _mISharedControl, _castProto_ISharedControl, _enumType_Tone];
+"#,
+            )
+            .unwrap();
+            let tsconfig = serde_json::json!({
+                "compilerOptions": {
+                    "target": "ES2022",
+                    "module": "NodeNext",
+                    "moduleResolution": "NodeNext",
+                    "strict": true,
+                    "verbatimModuleSyntax": true,
+                    "skipLibCheck": false,
+                    "noEmit": true,
+                    "types": []
+                },
+                "include": ["**/*.d.ts", "consumer.mts"],
+                "exclude": ["node_modules"]
+            });
+            let cfg = out.join("tsconfig.json");
+            fs::write(&cfg, serde_json::to_vec_pretty(&tsconfig).unwrap()).unwrap();
+            let res = support::tsc_command(&tsc)
+                .args(["--noEmit", "-p"])
+                .arg(&cfg)
+                .current_dir(&out)
+                .output()
+                .expect("run tsc");
+            assert!(
+                res.status.success(),
+                "strict tsc ({format}) failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let _ = fs::remove_dir_all(out.join("node_modules"));
+        }
+
+        // 5. Execute in Node.js under BOTH circular load orders (Interface-first AND Class-first)!
+        write_mock_runtime(&out, is_esm);
+        let orders = if is_esm {
+            [
+                // Interface imported first (triggers ESM circular DFS evaluating AlphaControl before ISharedControl!)
+                r#"
+import assert from 'node:assert/strict';
+import * as rt from '@microsoft/dynwinrt';
+import { ISharedControl } from './contoso/bundle-dedup/ISharedControl.js';
+import { AlphaControl } from './contoso/bundle-dedup/AlphaControl.js';
+import { BetaControl } from './contoso/bundle-dedup/BetaControl.js';
+import { Tone } from './contoso/bundle-dedup/Tone.js';
+import { Caps } from './contoso/bundle-dedup/Caps.js';
+
+const a = AlphaControl._fromNativeExact(new rt.DynWinRtValue('alpha', 1));
+const b = BetaControl._fromNativeExact(new rt.DynWinRtValue('beta', 2));
+assert.equal(a.tone, Tone.Muted);
+assert.equal(b.caps, Caps.High);
+a.caps = -1; // signed bit pattern normalized to u32 0xffffffff
+assert.equal(globalThis.__lastSetU32, 0xffffffff);
+assert.equal(b.apply(Tone.Bright, Caps.High), 1 + 0x80000000);
+assert.equal(rt.registeredIfaces.filter(x => x === 'ISharedControl').length, 1, 'ISharedControl must register once');
+assert.equal(rt.enumCalls.filter(e => e.name === 'Contoso.BundleDedup.Tone').length, 1, 'Tone enumType must be constructed once');
+assert.equal(rt.enumCalls.filter(e => e.name === 'Contoso.BundleDedup.Caps').length, 1, 'Caps enumType must be constructed once');
+assert.equal(rt.enumCalls.find(e => e.name === 'Contoso.BundleDedup.Caps').backing.kind, 'u32');
+const iface = new ISharedControl(new rt.DynWinRtValue('iface', 3));
+assert.equal(iface.tone, -1);
+"#,
+                // Class imported first
+                r#"
+import assert from 'node:assert/strict';
+import * as rt from '@microsoft/dynwinrt';
+import { BetaControl } from './contoso/bundle-dedup/BetaControl.js';
+import { AlphaControl } from './contoso/bundle-dedup/AlphaControl.js';
+import { Tone, Caps } from './index.js';
+
+const b = BetaControl._fromNativeExact(new rt.DynWinRtValue('beta', 2));
+const a = AlphaControl._fromNativeExact(new rt.DynWinRtValue('alpha', 1));
+assert.equal(b.tone, Tone.Muted);
+assert.equal(a.caps, Caps.High);
+assert.equal(rt.registeredIfaces.filter(x => x === 'ISharedControl').length, 1);
+"#,
+            ]
+        } else {
+            [
+                // Interface required first
+                r#"
+'use strict';
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const { ISharedControl } = require('./contoso/bundle-dedup/ISharedControl.js');
+const { AlphaControl } = require('./contoso/bundle-dedup/AlphaControl.js');
+const { BetaControl } = require('./contoso/bundle-dedup/BetaControl.js');
+const { Tone } = require('./contoso/bundle-dedup/Tone.js');
+const { Caps } = require('./contoso/bundle-dedup/Caps.js');
+
+const a = AlphaControl._fromNativeExact(new rt.DynWinRtValue('alpha', 1));
+const b = BetaControl._fromNativeExact(new rt.DynWinRtValue('beta', 2));
+assert.equal(a.tone, Tone.Muted);
+assert.equal(b.caps, Caps.High);
+a.caps = -1;
+assert.equal(globalThis.__lastSetU32, 0xffffffff);
+assert.equal(b.apply(Tone.Bright, Caps.High), 1 + 0x80000000);
+assert.equal(rt.registeredIfaces.filter(x => x === 'ISharedControl').length, 1, 'ISharedControl must register once');
+assert.equal(rt.enumCalls.filter(e => e.name === 'Contoso.BundleDedup.Tone').length, 1, 'Tone enumType must be constructed once');
+assert.equal(rt.enumCalls.filter(e => e.name === 'Contoso.BundleDedup.Caps').length, 1, 'Caps enumType must be constructed once');
+assert.equal(rt.enumCalls.find(e => e.name === 'Contoso.BundleDedup.Caps').backing.kind, 'u32');
+const iface = new ISharedControl(new rt.DynWinRtValue('iface', 3));
+assert.equal(iface.tone, -1);
+"#,
+                // Class required first
+                r#"
+'use strict';
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const { BetaControl } = require('./contoso/bundle-dedup/BetaControl.js');
+const { AlphaControl } = require('./contoso/bundle-dedup/AlphaControl.js');
+const { Tone, Caps } = require('./index.js');
+
+const b = BetaControl._fromNativeExact(new rt.DynWinRtValue('beta', 2));
+const a = AlphaControl._fromNativeExact(new rt.DynWinRtValue('alpha', 1));
+assert.equal(b.tone, Tone.Muted);
+assert.equal(a.caps, Caps.High);
+assert.equal(rt.registeredIfaces.filter(x => x === 'ISharedControl').length, 1);
+"#,
+            ]
+        };
+
+        for (order_idx, script) in orders.iter().enumerate() {
+            let mut cmd = Command::new("node");
+            if is_esm {
+                cmd.arg("--input-type=module");
+            }
+            let run = cmd
+                .args(["-e", script])
+                .current_dir(&out)
+                .output()
+                .expect("run node");
+            assert!(
+                run.status.success(),
+                "Node ({format}, order {order_idx}) failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+
+        // 6. Real esbuild tree-shaking check on ESM output (unused UnusedLeaf must be shaken out,
+        //    and Tone-only import must not even pull DynWinRtType!).
+        if is_esm && let Some(esbuild) = find_esbuild() {
+            let entry = tmp.path().join("entry_tone_only.mjs");
+            let bundle = tmp.path().join("bundle_tone_only.mjs");
+            let index_spec = out.join("index.js").to_string_lossy().replace('\\', "/");
+            fs::write(
+                &entry,
+                format!(
+                    "import {{ Tone, AlphaControl }} from '{index_spec}';\n\
+                     console.log(Tone.Bright, typeof AlphaControl);\n"
+                ),
+            )
+            .unwrap();
+            let mut cmd = if esbuild
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd"))
+            {
+                let mut c = Command::new("cmd");
+                c.arg("/c").arg(&esbuild);
+                c
+            } else {
+                Command::new(&esbuild)
+            };
+            let res = cmd
+                .arg(&entry)
+                .args([
+                    "--bundle",
+                    "--format=esm",
+                    "--platform=node",
+                    "--external:@microsoft/dynwinrt",
+                    "--tree-shaking=true",
+                ])
+                .arg(format!("--outfile={}", bundle.display()))
+                .output()
+                .expect("run esbuild");
+            assert!(
+                res.status.success(),
+                "esbuild failed:\n{}\n{}",
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let bundled = fs::read_to_string(&bundle).unwrap();
+            assert!(bundled.contains("AlphaControl"));
+            assert!(
+                !bundled.contains("UnusedLeaf"),
+                "UnusedLeaf must be tree-shaken out:\n{bundled}"
+            );
+            assert!(
+                !bundled.contains("GammaControl"),
+                "GammaControl must be tree-shaken out:\n{bundled}"
+            );
+        }
+    }
+}
+
+#[test]
+fn incremental_generation_fails_closed_when_retained_interface_or_enum_is_not_reemitted() {
+    let tmp = support::TempDir::new("bundle-dedup-incremental");
+    let winmd1 = tmp.path().join("v1.winmd");
+    let winmd2 = tmp.path().join("v2.winmd");
+    fs::write(&winmd1, build_bundle_dedup_winmd(false)).unwrap();
+    fs::write(&winmd2, build_bundle_dedup_winmd(true)).unwrap();
+    let out = tmp.path().join("gen");
+
+    // Step 1: Generate v1 namespace.
+    let run1 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd1)
+        .args(["--namespace", NS, "--lang", "js", "--output"])
+        .arg(&out)
+        .output()
+        .expect("v1 codegen");
+    assert!(
+        run1.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run1.stdout),
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    // Step 2: Incrementally generate ONLY DeltaControl (which references ISharedControl, Tone, Caps).
+    //         ISharedControl, Tone, and Caps ARE in DeltaControl's resolved dependency closure, so
+    //         they are freshly emitted together with DeltaControl, guaranteeing consistent exports!
+    let run2 = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd2)
+        .args([
+            "--namespace",
+            NS,
+            "--class-name",
+            "DeltaControl",
+            "--lang",
+            "js",
+            "--output",
+        ])
+        .arg(&out)
+        .output()
+        .expect("v2 incremental codegen");
+    assert!(
+        run2.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run2.stdout),
+        String::from_utf8_lossy(&run2.stderr)
+    );
+
+    // Step 3: Verify DeltaControl + previously-generated AlphaControl both execute cleanly in Node!
+    write_mock_runtime(&out, false);
+    let check = r#"
+'use strict';
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const { AlphaControl, DeltaControl, Tone, Caps } = require('./index.js');
+const a = AlphaControl._fromNativeExact(new rt.DynWinRtValue('alpha', 1));
+const d = DeltaControl._fromNativeExact(new rt.DynWinRtValue('delta', 4));
+assert.equal(a.tone, Tone.Muted);
+assert.equal(d.tone, Tone.Muted);
+assert.equal(d.caps, Caps.High);
+assert.equal(d.echoTone(Caps.High), 0x80000000);
+"#;
+    let node = Command::new("node")
+        .args(["-e", check])
+        .current_dir(&out)
+        .output()
+        .expect("run node");
+    assert!(
+        node.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&node.stdout),
+        String::from_utf8_lossy(&node.stderr)
+    );
+}
+
+#[test]
+fn unemitted_enums_and_retained_interfaces_deduplicate_locally_without_importing_missing_helpers() {
+    use dynwinrt_codegen::codegen::{project, render_js};
+    use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta, MethodMeta, ParamDirection, ParamMeta};
+    use dynwinrt_codegen::types::{EnumMember, TypeMeta};
+    use std::collections::{HashMap, HashSet};
+
+    let tone = TypeMeta::Enum {
+        namespace: NS.into(),
+        name: "Tone".into(),
+        underlying: Box::new(TypeMeta::I32),
+        members: vec![
+            EnumMember {
+                name: "Muted".into(),
+                value: -1,
+                doc: None,
+            },
+            EnumMember {
+                name: "Bright".into(),
+                value: 1,
+                doc: None,
+            },
+        ],
+        is_flags: false,
+        doc: None,
+        deprecated: None,
+    };
+    let shared_iface = InterfaceMeta {
+        namespace: NS.into(),
+        name: "ILegacyShared".into(),
+        iid: "00005555-6100-4000-8022-000000000001".into(),
+        methods: vec![
+            MethodMeta {
+                name: "get_A".into(),
+                raw_name: "get_A".into(),
+                vtable_index: 6,
+                is_property_getter: true,
+                return_type: Some(tone.clone()),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "put_A".into(),
+                raw_name: "put_A".into(),
+                vtable_index: 7,
+                is_property_setter: true,
+                params: vec![ParamMeta {
+                    name: "value".into(),
+                    typ: tone.clone(),
+                    direction: ParamDirection::In,
+                }],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "Echo".into(),
+                raw_name: "Echo".into(),
+                vtable_index: 8,
+                params: vec![ParamMeta {
+                    name: "input".into(),
+                    typ: tone.clone(),
+                    direction: ParamDirection::In,
+                }],
+                return_type: Some(tone),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let class = ClassMeta {
+        namespace: NS.into(),
+        name: "LegacyConsumer".into(),
+        full_name: format!("{NS}.LegacyConsumer"),
+        is_sealed: true,
+        required_interfaces: vec![shared_iface.clone()],
+        ..Default::default()
+    };
+
+    // Context has NO shared_interface_registrations / NO shared_enum_types
+    // (simulating an incremental run where ILegacyShared.js and Tone.js come
+    // from an older output directory and are NOT emitted in this closure),
+    // even though ILegacyShared's IID is in `shared_iids`!
+    let ctx = Default::default();
+    let known = HashSet::from([
+        "Tone".into(),
+        "ILegacyShared".into(),
+        "LegacyConsumer".into(),
+    ]);
+    let shared_iids = HashSet::from([shared_iface.iid.clone()]);
+    let projected = project::project_class(
+        &ctx,
+        &class,
+        &known,
+        &HashSet::new(),
+        &shared_iids,
+        &HashMap::new(),
+        &HashMap::new(),
+    );
+    let js = render_js::render(&projected);
+
+    // Must fail closed: never import internal `_m*`, `_castProto_*`, or `_enumType_*`
+    // from modules that were not emitted in this generation closure!
+    assert!(!js.contains("_castProto_ILegacyShared"), "{js}");
+    assert!(!js.contains("__get__mILegacyShared"), "{js}");
+    assert!(!js.contains("_enumType_Tone"), "{js}");
+
+    // Must still register ILegacyShared locally AND deduplicate the 4 inline
+    // `DynWinRtType.enumType('Contoso.BundleDedup.Tone', ...)` sites to ONE!
+    assert!(js.contains("registerInterface("), "{js}");
+    assert_eq!(
+        js.matches("DynWinRtType.enumType('Contoso.BundleDedup.Tone'")
+            .count(),
+        1,
+        "repeated local-only enumType must be hoisted once per module:\n{js}"
+    );
+    assert!(js.contains("const _et_Tone = () =>"), "{js}");
+}

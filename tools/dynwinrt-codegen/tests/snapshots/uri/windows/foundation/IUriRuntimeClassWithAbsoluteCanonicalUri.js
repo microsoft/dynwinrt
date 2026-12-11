@@ -9,8 +9,8 @@ const __get_impl = () => __load_lifetime().impl;
 
 const IID_IUriRuntimeClassWithAbsoluteCanonicalUri = WinGuid.parse('758d9661-221c-480f-a339-50656673f46f');
 
-let _c_IUriRuntimeClassWithAbsoluteCanonicalUri, _s_IUriRuntimeClassWithAbsoluteCanonicalUri;
-const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeClassWithAbsoluteCanonicalUri ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeClassWithAbsoluteCanonicalUri ??= DynWinRtType.registerInterface(
+let _c_IUriRuntimeC_35567eeb, _s_IUriRuntimeC_35567eeb;
+const _mIUriRuntimeClassWithAbsoluteCanonicalUri = (s) => (_s_IUriRuntimeC_35567eeb ??= [])[s] ??= (__get_bindMethodHandle())((_c_IUriRuntimeC_35567eeb ??= DynWinRtType.registerInterface(
         "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
         .addMethod("get_AbsoluteCanonicalUri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))
         .addMethod("get_DisplayIri", new DynWinRtMethodSig().addOut(DynWinRtType.hstring()))).method(s), DynWinRtValue);
@@ -39,21 +39,21 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri {
     static _fromNativeBorrowed(obj) { return IUriRuntimeClassWithAbsoluteCanonicalUri.from(obj); }
 
     static implementation(handlers) {
-        const __impl = (__get_impl());
-        const h6 = __impl.handler(handlers, "getAbsoluteCanonicalUri", "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri");
-        const h7 = __impl.handler(handlers, "getDisplayIri", "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri");
+        const __impl = (__get_impl()), __n = "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri";
+        const h6 = __impl.handler(handlers, "getAbsoluteCanonicalUri", __n);
+        const h7 = __impl.handler(handlers, "getDisplayIri", __n);
         const plan = __getImplementationPlan();
         return __impl.descriptor(plan, (vtableIndex, args) => {
             switch (vtableIndex) {
                 case 6: {
-                    if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __impl.sync(h6(), "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri.getAbsoluteCanonicalUri");
-                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri.getAbsoluteCanonicalUri.result"))(result))];
+                    __impl.argc(args, 0);
+                    const result = __impl.sync(h6(), `${__n}.getAbsoluteCanonicalUri`);
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', `${__n}.getAbsoluteCanonicalUri.result`))(result))];
                 }
                 case 7: {
-                    if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __impl.sync(h7(), "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri.getDisplayIri");
-                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IUriRuntimeClassWithAbsoluteCanonicalUri.getDisplayIri.result"))(result))];
+                    __impl.argc(args, 0);
+                    const result = __impl.sync(h7(), `${__n}.getDisplayIri`);
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', `${__n}.getDisplayIri.result`))(result))];
                 }
                 default: throw new RangeError('unknown implementation vtable slot');
             }
@@ -77,4 +77,5 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri {
     }
 }
 exports.IID_IUriRuntimeClassWithAbsoluteCanonicalUri = IID_IUriRuntimeClassWithAbsoluteCanonicalUri;
+exports._mIUriRuntimeClassWithAbsoluteCanonicalUri = _mIUriRuntimeClassWithAbsoluteCanonicalUri;
 exports.IUriRuntimeClassWithAbsoluteCanonicalUri = IUriRuntimeClassWithAbsoluteCanonicalUri;

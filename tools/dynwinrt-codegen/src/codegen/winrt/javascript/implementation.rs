@@ -218,8 +218,7 @@ impl Projector<'_> {
                     unreachable!()
                 };
                 format!(
-                    "DynWinRtType.structType({}, [{}])",
-                    quote(&format!("{namespace}.{name}")),
+                    "DynWinRtType.structType('{namespace}.{name}', [{}])",
                     fields
                         .iter()
                         .map(|field| self.native(field))
@@ -236,7 +235,7 @@ impl Projector<'_> {
                     } else {
                         "interface"
                     };
-                    format!("DynWinRtType.{kind}(WinGuid.parse({}))", quote(iid))
+                    format!("DynWinRtType.{kind}(WinGuid.parse('{iid}'))")
                 }
                 TypeMeta::RuntimeClass {
                     namespace,
@@ -250,18 +249,17 @@ impl Projector<'_> {
                         false,
                     )
                     .expect("validated type");
+                    let full_name = format!(
+                        "{namespace}.{}",
+                        self.context.metadata_type_name(namespace, name)
+                    );
                     format!(
-                        "DynWinRtType.runtimeClass({}, {})",
-                        quote(&format!(
-                            "{namespace}.{}",
-                            self.context.metadata_type_name(namespace, name)
-                        )),
+                        "DynWinRtType.runtimeClass('{full_name}', {})",
                         self.native(&default)
                     )
                 }
                 TypeMeta::Parameterized { piid, args, .. } => format!(
-                    "DynWinRtType.parameterized(WinGuid.parse({}), [{}])",
-                    quote(piid),
+                    "DynWinRtType.parameterized(WinGuid.parse('{piid}'), [{}])",
                     args.iter()
                         .map(|typ| self
                             .native(&validate_type(typ, false).expect("validated argument")))
@@ -1399,9 +1397,8 @@ fn project_validated(
         ));
         let slot = method.vtable_index;
         bindings.push(format!(
-            "        const h{slot} = __impl.handler(handlers, {}, {});",
+            "        const h{slot} = __impl.handler(handlers, {}, __n);",
             quote(&handler),
-            quote(&plan.name)
         ));
         descriptors.push(format!(
             "{{ name: {}, vtableIndex: {slot}, signature: {} }}",
@@ -1428,7 +1425,7 @@ fn project_validated(
             .join(", ");
         let label = format!("{}.{}", plan.name, handler);
         dispatch.push_str(&format!(
-            "                case {slot}: {{\n                    if (args.length !== {}) throw new TypeError('implementation argument count mismatch');\n                    const result = __impl.sync(h{slot}({args}), {});\n", method.input_count, quote(&label)
+            "                case {slot}: {{\n                    __impl.argc(args, {});\n                    const result = __impl.sync(h{slot}({args}), {});\n", method.input_count, quote(&label)
         ));
         let names = projector.output_names(method)?;
         let mut outputs = Vec::new();
@@ -1497,9 +1494,35 @@ fn project_validated(
     if !plan.delegates.is_empty() {
         bindings.push("        if (typeof DynWinRtValue.prototype.invokeDelegate !== 'function') throw new TypeError('this interface requires WinRT delegate invocation support in the runtime');".into());
     }
+    // Replace repeated `"<plan.name>.<suffix>"` error-label literals inside
+    // `dispatch` with `` `${__n}.<suffix>` `` (exact same runtime error strings).
+    let label_prefix = format!("\"{}.", plan.name);
+    if dispatch.contains(&label_prefix) {
+        let mut compact = String::with_capacity(dispatch.len());
+        let mut rest = dispatch.as_str();
+        while let Some(pos) = rest.find(&label_prefix) {
+            compact.push_str(&rest[..pos]);
+            let after_prefix = &rest[pos + label_prefix.len()..];
+            if let Some(end_quote) = after_prefix.find('"') {
+                let suffix = &after_prefix[..end_quote];
+                if !suffix.contains(['\\', '`', '$', '\n']) {
+                    compact.push_str("`${__n}.");
+                    compact.push_str(suffix);
+                    compact.push('`');
+                    rest = &after_prefix[end_quote + 1..];
+                    continue;
+                }
+            }
+            compact.push_str(&label_prefix);
+            rest = after_prefix;
+        }
+        compact.push_str(rest);
+        dispatch = compact;
+    }
     let impl_ref = ref_marker("impl");
     let mut factory_body = format!(
-        "    static implementation(handlers) {{\n        const __impl = {impl_ref};\n{}\n        const plan = __getImplementationPlan();\n        return __impl.descriptor(plan, (vtableIndex, args) => {{\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return {impl_ref}.implement(DynWinRtImplementationHandle, this, handlers, additional);\n    }}\n",
+        "    static implementation(handlers) {{\n        const __impl = {impl_ref}, __n = {};\n{}\n        const plan = __getImplementationPlan();\n        return __impl.descriptor(plan, (vtableIndex, args) => {{\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return {impl_ref}.implement(DynWinRtImplementationHandle, this, handlers, additional);\n    }}\n",
+        quote(&plan.name),
         bindings.join("\n")
     );
     factory_body.push_str(&format!(

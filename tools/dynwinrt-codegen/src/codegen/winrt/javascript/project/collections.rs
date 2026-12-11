@@ -93,7 +93,7 @@ pub(super) fn project_collection_helpers(
     delegate_sigs: &HashMap<String, String>,
     members: &mut Vec<ProjectedMember>,
     imports: &mut Vec<ProjectedImport>,
-    registrations: &mut Vec<String>,
+    registrations: &mut Vec<ProjectedRegistration>,
     target: InvokeTarget<'_>,
 ) {
     let object_expr = target.obj_expr();
@@ -682,16 +682,20 @@ pub(super) fn project_collection_helpers(
 
             // JS Map iteration protocol: [Symbol.iterator], entries, keys, values, forEach
             let iter_helper = format!("_getIter_{}", iface.name);
-            let helper_sig = format!("const {iter_helper} =");
-            if !registrations.iter().any(|r| r.contains(&helper_sig)) {
+            if !registrations.iter().any(|r| r.accessor_name == iter_helper) {
                 let key_abi = ts_dynwinrt_type(context, &iface.generic_args[0]);
                 let val_abi = ts_dynwinrt_type(context, &iface.generic_args[1]);
                 let cache_var = format!("_{}_iterCache", iface.name);
                 let meta_fn = ref_marker("createWinRtMapIterMeta");
-                registrations.push(format!(
-                    "let {cache_var};\n\
-                     const {iter_helper} = () => ({cache_var} ??= {meta_fn}(DynWinRtType, DynWinRtMethodSig, WinGuid, {key_abi}, {val_abi}));\n"
-                ));
+                registrations.push(ProjectedRegistration {
+                    accessor_name: iter_helper.clone(),
+                    shared_from_module: None,
+                    exported: false,
+                    inline_code: format!(
+                        "let {cache_var};\n\
+                         const {iter_helper} = () => ({cache_var} ??= {meta_fn}(DynWinRtType, DynWinRtMethodSig, WinGuid, {key_abi}, {val_abi}));\n"
+                    ),
+                });
             }
             let key_convert = methods::convert_projected_return(
                 context,

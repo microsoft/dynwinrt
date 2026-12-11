@@ -475,6 +475,19 @@ impl JavaScriptRuntimeClassesMode {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedInterfaceRegistration {
+    pub iid: String,
+    pub generic_piid: Option<String>,
+    pub methods: Vec<(String, usize)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedEnumType {
+    pub full_name: String,
+    pub is_u32: bool,
+}
+
 /// Immutable naming and import configuration for one JavaScript WinRT projection.
 ///
 /// A context owns the complete native-identity-to-module mapping. Keeping it
@@ -489,6 +502,9 @@ pub struct JavaScriptProjectionContext {
         Arc<HashMap<JavaScriptTypeIdentity, BTreeMap<String, BTreeSet<String>>>>,
     helper_flags_u32_conflicts: Arc<BTreeSet<String>>,
     runtime_classes: Arc<HashMap<JavaScriptTypeIdentity, JavaScriptRuntimeClassRecord>>,
+    shared_interface_registrations: Arc<HashMap<String, SharedInterfaceRegistration>>,
+    shared_interface_mixins: Arc<std::collections::HashSet<String>>,
+    shared_enum_types: Arc<HashMap<String, SharedEnumType>>,
     raw_object_returns: bool,
     module_format: JavaScriptModuleFormat,
     runtime_classes_mode: JavaScriptRuntimeClassesMode,
@@ -830,6 +846,116 @@ impl JavaScriptProjectionContext {
             }
         }
         self.runtime_classes = Arc::new(map);
+    }
+
+    /// Record the standalone non-delegate interfaces actually emitted in the
+    /// current generation closure so classes and flattened interfaces can reuse
+    /// their exported `_m<Name>` lazy registration accessors and (for non-generic
+    /// interfaces) their hoisted `_castProto_<Name>()` QI-casting prototype
+    /// mixins. Because mixin eligibility depends solely on the interface itself
+    /// (never on how many classes appear in the current batch), sequential
+    /// incremental runs and combined multi-namespace runs produce byte-identical
+    /// output and never drop a mixin export relied upon by prior runs.
+    pub fn configure_shared_interface_registrations<'a>(
+        &mut self,
+        interfaces: impl IntoIterator<Item = &'a InterfaceMeta>,
+    ) {
+        const ICLOSABLE_IID: &str = "30d5a829-7fa4-4026-83bb-d75bae4ea99e";
+        const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
+        let mut map = HashMap::new();
+        let mut mixins = std::collections::HashSet::new();
+        for iface in interfaces {
+            if iface.is_delegate()
+                || iface.iid.is_empty()
+                || iface.name.contains("__")
+                || self.output_target(&iface.name).is_none()
+            {
+                continue;
+            }
+            if iface.generic_piid.is_none()
+                && iface.methods.len() >= 3
+                && !iface.iid.eq_ignore_ascii_case(ICLOSABLE_IID)
+                && !iface.iid.eq_ignore_ascii_case(ISTRINGABLE_IID)
+            {
+                mixins.insert(iface.name.clone());
+            }
+            map.insert(
+                iface.name.clone(),
+                SharedInterfaceRegistration {
+                    iid: iface.iid.clone(),
+                    generic_piid: iface.generic_piid.clone(),
+                    methods: iface
+                        .methods
+                        .iter()
+                        .map(|m| (m.name.clone(), m.vtable_index))
+                        .collect(),
+                },
+            );
+        }
+        self.shared_interface_registrations = Arc::new(map);
+        self.shared_interface_mixins = Arc::new(mixins);
+    }
+
+    pub(crate) fn can_reuse_shared_interface_registration(&self, iface: &InterfaceMeta) -> bool {
+        let Some(entry) = self.shared_interface_registrations.get(&iface.name) else {
+            return false;
+        };
+        entry.iid == iface.iid
+            && entry.generic_piid == iface.generic_piid
+            && entry.methods.len() == iface.methods.len()
+            && entry
+                .methods
+                .iter()
+                .zip(iface.methods.iter())
+                .all(|((name, slot), method)| name == &method.name && *slot == method.vtable_index)
+    }
+
+    pub(crate) fn is_shared_interface_mixin(&self, iface: &InterfaceMeta) -> bool {
+        self.shared_interface_mixins.contains(&iface.name)
+            && self.can_reuse_shared_interface_registration(iface)
+    }
+
+    /// Record the standalone enum modules actually emitted in the current
+    /// generation closure so referencing modules can reuse their lazy
+    /// `_enumType_<Name>(DynWinRtType)` descriptors instead of repeating member
+    /// arrays inline.
+    pub fn configure_shared_enum_types<'a>(
+        &mut self,
+        enums: impl IntoIterator<Item = &'a TypeMeta>,
+    ) {
+        let mut map = HashMap::new();
+        for typ in enums {
+            let TypeMeta::Enum {
+                namespace,
+                name,
+                underlying,
+                ..
+            } = typ
+            else {
+                continue;
+            };
+            if name.contains('<') || name.contains("__") || self.output_target(name).is_none() {
+                continue;
+            }
+            let full_name = format!("{namespace}.{}", self.metadata_type_name(namespace, name));
+            let is_u32 = matches!(underlying.as_ref(), TypeMeta::U32);
+            map.insert(name.clone(), SharedEnumType { full_name, is_u32 });
+        }
+        self.shared_enum_types = Arc::new(map);
+    }
+
+    pub(crate) fn can_reuse_shared_enum_type(
+        &self,
+        namespace: &str,
+        name: &str,
+        underlying: &TypeMeta,
+    ) -> bool {
+        let Some(entry) = self.shared_enum_types.get(name) else {
+            return false;
+        };
+        let full_name = format!("{namespace}.{}", self.metadata_type_name(namespace, name));
+        let is_u32 = matches!(underlying, TypeMeta::U32);
+        entry.full_name == full_name && entry.is_u32 == is_u32
     }
 
     pub fn is_unsealed_runtime_class(&self, namespace: &str, projected_name: &str) -> bool {
@@ -1949,6 +2075,9 @@ pub fn create_javascript_projection_context_with_options(
         helper_compatibility_aliases: Arc::new(HashMap::new()),
         helper_flags_u32_conflicts: Arc::new(BTreeSet::new()),
         runtime_classes: Arc::new(HashMap::new()),
+        shared_interface_registrations: Arc::new(HashMap::new()),
+        shared_interface_mixins: Arc::new(std::collections::HashSet::new()),
+        shared_enum_types: Arc::new(HashMap::new()),
         raw_object_returns: false,
         module_format: JavaScriptModuleFormat::Cjs,
         runtime_classes_mode,

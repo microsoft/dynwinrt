@@ -17,7 +17,6 @@ use output_tx::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::time::Duration;
 
@@ -67,16 +66,6 @@ struct Cli {
     command: Commands,
 }
 
-fn worker_count(task_count: usize) -> usize {
-    if task_count <= 1 {
-        return 1;
-    }
-    let cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    cpus.min(task_count)
-}
-
 fn parallel_map_indexed_with_init<T: Sync, R: Send, I, F>(
     items: &[T],
     init_thread: I,
@@ -86,53 +75,14 @@ where
     I: Fn() + Sync,
     F: Fn(&T) -> R + Sync,
 {
-    let workers = worker_count(items.len());
-    if workers <= 1 {
-        init_thread();
-        return items.iter().map(&f).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let batches: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let next = &next;
-            let init_thread = &init_thread;
-            let f = &f;
-            handles.push(scope.spawn(move || {
-                init_thread();
-                let mut local = Vec::new();
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    if idx >= items.len() {
-                        break;
-                    }
-                    local.push((idx, f(&items[idx])));
-                }
-                local
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("codegen worker thread panicked"))
-            .collect()
-    });
-    let mut ordered: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
-    for batch in batches {
-        for (idx, value) in batch {
-            ordered[idx] = Some(value);
-        }
-    }
-    ordered
-        .into_iter()
-        .map(|item| item.expect("every parallel work item must produce a result"))
-        .collect()
+    dynwinrt_codegen::parallel::map_indexed_with_init(items, init_thread, f)
 }
 
 fn parallel_map_indexed<T: Sync, R: Send, F>(items: &[T], f: F) -> Vec<R>
 where
     F: Fn(&T) -> R + Sync,
 {
-    parallel_map_indexed_with_init(items, || {}, f)
+    dynwinrt_codegen::parallel::map_indexed(items, f)
 }
 
 fn resolve_dependencies_for_lang_with_session(
@@ -412,21 +362,19 @@ fn run_com_census(winmd: &str, lang: &str, json: bool) -> Result<(), String> {
                     && interface.interface.name == "ITextHost2")
         })
         .collect::<Vec<_>>();
-    let complete = eligible
-        .iter()
-        .filter(|interface| match census_lang {
-            com::capability::CensusLang::Js => {
-                com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
-                    .is_ok()
-            }
-            com::capability::CensusLang::Py => {
-                com::generate_complete_py_com_interface_files_with_session(
-                    interface, winmd, &session,
-                )
+    let complete = parallel_map_indexed(&eligible, |interface| match census_lang {
+        com::capability::CensusLang::Js => {
+            com::generate_complete_com_interface_files_with_session(interface, winmd, &session)
                 .is_ok()
-            }
-        })
-        .count();
+        }
+        com::capability::CensusLang::Py => {
+            com::generate_complete_py_com_interface_files_with_session(interface, winmd, &session)
+                .is_ok()
+        }
+    })
+    .into_iter()
+    .filter(|ok| *ok)
+    .count();
     let result = ComCensusResult {
         metadata: winmd.to_string(),
         lang: (census_lang != com::capability::CensusLang::Js).then(|| lang.to_string()),
@@ -1398,81 +1346,101 @@ fn run() -> Result<(), String> {
                 let com_session = get_com_session()
                     .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
 
-                let mut generated = Vec::with_capacity(
+                enum PyComWorkItem<'a> {
+                    AudioCompletion,
+                    Interface(&'a com_metadata::ComInterfaceMeta),
+                    Coclass(&'a com_metadata::ComCoclassMeta),
+                }
+
+                let mut work_items = Vec::with_capacity(
                     com_interfaces.len()
                         + com_coclasses.len()
                         + usize::from(native_audio_completion),
                 );
                 if native_audio_completion {
-                    let out =
-                        com::generate_py_audio_completion_files_with_session(&winmd, com_session)?;
-                    let module = com::canonical_py_module_path(
-                        com_metadata::completion::AUDIO_NAMESPACE,
-                        com_metadata::completion::AUDIO_EXPORT,
-                    )?;
-                    let mut files = vec![(format!("{module}.py"), out.py)];
-                    if pyi {
-                        files.push((format!("{module}.pyi"), out.pyi));
-                    }
-                    files.extend(out.extra_files);
-                    generated.push(com_output_py::PlannedPyComRoot {
-                        root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
-                        name: com_metadata::completion::AUDIO_EXPORT.into(),
-                        files,
-                    });
+                    work_items.push(PyComWorkItem::AudioCompletion);
                 }
-                for com_iface in &com_interfaces {
-                    let root = format!(
-                        "{}.{}",
-                        com_iface.interface.namespace, com_iface.interface.name
-                    );
-                    let name = com_iface.interface.name.clone();
-                    let out = com::generate_py_com_interface_files_with_session(
-                        com_iface,
-                        &winmd,
-                        com_session,
-                    )
-                    .map_err(|safe_error| {
-                        format!(
-                            "Classic-COM Python safe codegen for {root} failed: {safe_error}. \
-                             (*Unsafe raw companions are not yet available for `--lang py`; \
-                             use `--lang js` for unsafe COM companions.)"
+                work_items.extend(com_interfaces.iter().map(PyComWorkItem::Interface));
+                work_items.extend(com_coclasses.iter().map(PyComWorkItem::Coclass));
+
+                let projected_results = parallel_map_indexed(&work_items, |item| match item {
+                    PyComWorkItem::AudioCompletion => {
+                        let out = com::generate_py_audio_completion_files_with_session(
+                            &winmd,
+                            com_session,
+                        )?;
+                        let module = com::canonical_py_module_path(
+                            com_metadata::completion::AUDIO_NAMESPACE,
+                            com_metadata::completion::AUDIO_EXPORT,
+                        )?;
+                        let mut files = vec![(format!("{module}.py"), out.py)];
+                        if pyi {
+                            files.push((format!("{module}.pyi"), out.pyi));
+                        }
+                        files.extend(out.extra_files);
+                        Ok(com_output_py::PlannedPyComRoot {
+                            root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
+                            name: com_metadata::completion::AUDIO_EXPORT.into(),
+                            files,
+                        })
+                    }
+                    PyComWorkItem::Interface(com_iface) => {
+                        let root = format!(
+                            "{}.{}",
+                            com_iface.interface.namespace, com_iface.interface.name
+                        );
+                        let name = com_iface.interface.name.clone();
+                        let out = com::generate_py_com_interface_files_with_session(
+                            com_iface,
+                            &winmd,
+                            com_session,
                         )
-                    })?;
-                    let module =
-                        com::canonical_py_module_path(&com_iface.interface.namespace, &name)?;
-                    let mut files = vec![(format!("{module}.py"), out.py)];
-                    if pyi {
-                        files.push((format!("{module}.pyi"), out.pyi));
+                        .map_err(|safe_error| {
+                            format!(
+                                "Classic-COM Python safe codegen for {root} failed: {safe_error}. \
+                                 (*Unsafe raw companions are not yet available for `--lang py`; \
+                                 use `--lang js` for unsafe COM companions.)"
+                            )
+                        })?;
+                        let module =
+                            com::canonical_py_module_path(&com_iface.interface.namespace, &name)?;
+                        let mut files = vec![(format!("{module}.py"), out.py)];
+                        if pyi {
+                            files.push((format!("{module}.pyi"), out.pyi));
+                        }
+                        files.extend(out.extra_files);
+                        Ok(com_output_py::PlannedPyComRoot { root, name, files })
                     }
-                    files.extend(out.extra_files);
-                    generated.push(com_output_py::PlannedPyComRoot { root, name, files });
-                }
-                for coclass in &com_coclasses {
-                    let root = format!("{}.{}", coclass.namespace, coclass.name);
-                    let out = com::generate_py_com_coclass_files_with_session(
-                        coclass,
-                        &winmd,
-                        com_session,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "Classic-COM Python coclass codegen for {} failed: {}",
-                            coclass.name, e
+                    PyComWorkItem::Coclass(coclass) => {
+                        let root = format!("{}.{}", coclass.namespace, coclass.name);
+                        let out = com::generate_py_com_coclass_files_with_session(
+                            coclass,
+                            &winmd,
+                            com_session,
                         )
-                    })?;
-                    let module = com::canonical_py_module_path(&coclass.namespace, &coclass.name)?;
-                    let mut files = vec![(format!("{module}.py"), out.py)];
-                    if pyi {
-                        files.push((format!("{module}.pyi"), out.pyi));
+                        .map_err(|e| {
+                            format!(
+                                "Classic-COM Python coclass codegen for {} failed: {}",
+                                coclass.name, e
+                            )
+                        })?;
+                        let module =
+                            com::canonical_py_module_path(&coclass.namespace, &coclass.name)?;
+                        let mut files = vec![(format!("{module}.py"), out.py)];
+                        if pyi {
+                            files.push((format!("{module}.pyi"), out.pyi));
+                        }
+                        files.extend(out.extra_files);
+                        Ok(com_output_py::PlannedPyComRoot {
+                            root,
+                            name: coclass.name.clone(),
+                            files,
+                        })
                     }
-                    files.extend(out.extra_files);
-                    generated.push(com_output_py::PlannedPyComRoot {
-                        root,
-                        name: coclass.name.clone(),
-                        files,
-                    });
-                }
+                });
+                let generated = projected_results
+                    .into_iter()
+                    .collect::<Result<Vec<_>, String>>()?;
 
                 let (planned_files, root_files) =
                     com_output_py::collect_planned_py_com_files(&generated, pyi)?;
@@ -1493,12 +1461,11 @@ fn run() -> Result<(), String> {
                             remove_py_typed,
                         )?;
                     }
-                    for (file_name, content) in &planned_files {
+                    for file_name in planned_files.keys() {
                         com_view.ensure_safe_destination(file_name)?;
-                        com_view
-                            .write_str(file_name, content)
-                            .map_err(|e| format!("Failed to write {}: {}", file_name, e))?;
                     }
+                    let batch: Vec<(&String, &String)> = planned_files.iter().collect();
+                    com_view.write_str_batch(&batch)?;
                     let warn_paths =
                         com_output_py::write_py_com_package_indexes_view(&com_view, pyi)?;
                     python_output_paths::warn(final_output_dir, &warn_paths)?;
@@ -1578,7 +1545,9 @@ fn run() -> Result<(), String> {
             // cannot collide with or leak into the WinRT root barrel.
             if has_com_selection && lang == "js" {
                 let com_view = output_view.scoped("com");
-                let mut unsafe_metadata = None;
+                let unsafe_metadata: std::sync::OnceLock<
+                    Result<com::capability::MetadataSetIdentity, String>,
+                > = std::sync::OnceLock::new();
                 let com_session = get_com_session()
                     .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
 
@@ -1590,87 +1559,125 @@ fn run() -> Result<(), String> {
                 // from a prior, separate invocation (incremental
                 // generation) are untouched either way, since we never
                 // delete anything here.
-                let mut generated = Vec::with_capacity(com_interfaces.len() + com_coclasses.len());
-                if native_audio_completion {
-                    let out =
-                        com::generate_audio_completion_files_with_session(&winmd, com_session)?;
-                    let module = com::canonical_module_path(
-                        com_metadata::completion::AUDIO_NAMESPACE,
-                        com_metadata::completion::AUDIO_EXPORT,
-                    )?;
-                    let mut files = vec![
-                        (format!("{module}.js"), out.js),
-                        (format!("{module}.d.ts"), out.dts),
-                    ];
-                    files.extend(out.extra_files);
-                    generated.push(PlannedComRoot {
-                        root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
-                        name: com_metadata::completion::AUDIO_EXPORT.into(),
-                        files,
-                        unsafe_support: None,
-                        summary: None,
-                        no_callable_error: None,
-                    });
+                enum JsComWorkItem<'a> {
+                    AudioCompletion,
+                    Interface(&'a com_metadata::ComInterfaceMeta),
+                    Coclass(&'a com_metadata::ComCoclassMeta),
                 }
-                for com_iface in &com_interfaces {
-                    let root = format!(
-                        "{}.{}",
-                        com_iface.interface.namespace, com_iface.interface.name
-                    );
-                    let name = com_iface.interface.name.clone();
-                    match com::generate_com_interface_files_with_session(
-                        com_iface,
-                        &winmd,
-                        com_session,
-                    ) {
-                        Ok(out) => {
-                            let module =
-                                com::canonical_module_path(&com_iface.interface.namespace, &name)?;
+
+                let mut work_items = Vec::with_capacity(
+                    com_interfaces.len()
+                        + com_coclasses.len()
+                        + usize::from(native_audio_completion),
+                );
+                if native_audio_completion {
+                    work_items.push(JsComWorkItem::AudioCompletion);
+                }
+                work_items.extend(com_interfaces.iter().map(JsComWorkItem::Interface));
+                work_items.extend(com_coclasses.iter().map(JsComWorkItem::Coclass));
+
+                let projected_results = parallel_map_indexed_with_init(
+                    &work_items,
+                    || project::set_import_name(&import_name),
+                    |item| match item {
+                        JsComWorkItem::AudioCompletion => {
+                            let out = com::generate_audio_completion_files_with_session(
+                                &winmd,
+                                com_session,
+                            )?;
+                            let module = com::canonical_module_path(
+                                com_metadata::completion::AUDIO_NAMESPACE,
+                                com_metadata::completion::AUDIO_EXPORT,
+                            )?;
                             let mut files = vec![
                                 (format!("{module}.js"), out.js),
                                 (format!("{module}.d.ts"), out.dts),
                             ];
                             files.extend(out.extra_files);
-                            generated.push(PlannedComRoot {
-                                root,
-                                name,
+                            Ok(PlannedComRoot {
+                                root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync"
+                                    .into(),
+                                name: com_metadata::completion::AUDIO_EXPORT.into(),
                                 files,
                                 unsafe_support: None,
                                 summary: None,
                                 no_callable_error: None,
-                            });
+                            })
                         }
-                        Err(safe_error) => {
-                            if unsafe_metadata.is_none() {
-                                unsafe_metadata =
-                                    Some(com::capability::metadata_set_identity_for_session(
-                                        com_session,
-                                    )?);
-                            }
-                            let unsafe_output =
+                        JsComWorkItem::Interface(com_iface) => {
+                            let root = format!(
+                                "{}.{}",
+                                com_iface.interface.namespace, com_iface.interface.name
+                            );
+                            let name = com_iface.interface.name.clone();
+                            match com::generate_com_interface_files_with_session(
+                                com_iface,
+                                &winmd,
+                                com_session,
+                            ) {
+                                Ok(out) => {
+                                    let module = com::canonical_module_path(
+                                        &com_iface.interface.namespace,
+                                        &name,
+                                    )?;
+                                    let mut files = vec![
+                                        (format!("{module}.js"), out.js),
+                                        (format!("{module}.d.ts"), out.dts),
+                                    ];
+                                    files.extend(out.extra_files);
+                                    Ok(PlannedComRoot {
+                                        root,
+                                        name,
+                                        files,
+                                        unsafe_support: None,
+                                        summary: None,
+                                        no_callable_error: None,
+                                    })
+                                }
+                                Err(safe_error) => {
+                                    let identity = unsafe_metadata
+                                        .get_or_init(|| {
+                                            com::capability::metadata_set_identity_for_session(
+                                                com_session,
+                                            )
+                                        })
+                                        .as_ref()
+                                        .map_err(Clone::clone)?;
+                                    let unsafe_output =
                                     com::generate_unsafe_interface_files_with_metadata(
                                         com_iface,
-                                        unsafe_metadata.as_ref().unwrap(),
+                                        identity,
                                     )
                                     .map_err(|error| {
                                         format!(
                                             "Classic-COM unsafe codegen for {name} failed after safe projection failed ({safe_error}): {error}"
                                         )
                                     })?;
-                            let files = match (unsafe_output.js.clone(), unsafe_output.dts.clone())
-                            {
-                                (Some(js), Some(dts)) => vec![
-                                    (format!("unsafe/{}.js", unsafe_output.module_path), js),
-                                    (format!("unsafe/{}.d.ts", unsafe_output.module_path), dts),
-                                ],
-                                (None, None) => Vec::new(),
-                                _ => {
-                                    return Err(format!(
-                                        "Classic-COM unsafe codegen for {name} produced an incomplete class"
-                                    ));
-                                }
-                            };
-                            let no_callable_error = (unsafe_output.metadata_complete_methods
+                                    let files = match (
+                                        unsafe_output.js.clone(),
+                                        unsafe_output.dts.clone(),
+                                    ) {
+                                        (Some(js), Some(dts)) => vec![
+                                            (
+                                                format!("unsafe/{}.js", unsafe_output.module_path),
+                                                js,
+                                            ),
+                                            (
+                                                format!(
+                                                    "unsafe/{}.d.ts",
+                                                    unsafe_output.module_path
+                                                ),
+                                                dts,
+                                            ),
+                                        ],
+                                        (None, None) => Vec::new(),
+                                        _ => {
+                                            return Err(format!(
+                                                "Classic-COM unsafe codegen for {name} produced an incomplete class"
+                                            ));
+                                        }
+                                    };
+                                    let no_callable_error = (unsafe_output.metadata_complete_methods
                                     + unsafe_output.manual_methods
                                     == 0)
                                     .then(|| {
@@ -1692,45 +1699,54 @@ fn run() -> Result<(), String> {
                                                 .expect("serializing string reasons cannot fail")
                                         )
                                     });
-                            generated.push(PlannedComRoot {
-                                root,
-                                name,
-                                files,
-                                unsafe_support: Some(unsafe_output.support),
-                                summary: Some((
-                                    unsafe_output.metadata_complete_methods,
-                                    unsafe_output.manual_methods,
-                                    unsafe_output.blocked_methods,
-                                )),
-                                no_callable_error,
-                            });
+                                    Ok(PlannedComRoot {
+                                        root,
+                                        name,
+                                        files,
+                                        unsafe_support: Some(unsafe_output.support),
+                                        summary: Some((
+                                            unsafe_output.metadata_complete_methods,
+                                            unsafe_output.manual_methods,
+                                            unsafe_output.blocked_methods,
+                                        )),
+                                        no_callable_error,
+                                    })
+                                }
+                            }
                         }
-                    }
-                }
-                for coclass in &com_coclasses {
-                    let out =
-                        com::generate_com_coclass_files_with_session(coclass, &winmd, com_session)
+                        JsComWorkItem::Coclass(coclass) => {
+                            let out = com::generate_com_coclass_files_with_session(
+                                coclass,
+                                &winmd,
+                                com_session,
+                            )
                             .map_err(|e| {
                                 format!(
                                     "Classic-COM coclass codegen for {} failed: {}",
                                     coclass.name, e
                                 )
                             })?;
-                    let module = com::canonical_module_path(&coclass.namespace, &coclass.name)?;
-                    let mut files = vec![
-                        (format!("{module}.js"), out.js),
-                        (format!("{module}.d.ts"), out.dts),
-                    ];
-                    files.extend(out.extra_files);
-                    generated.push(PlannedComRoot {
-                        root: format!("{}.{}", coclass.namespace, coclass.name),
-                        name: coclass.name.clone(),
-                        files,
-                        unsafe_support: None,
-                        summary: None,
-                        no_callable_error: None,
-                    });
-                }
+                            let module =
+                                com::canonical_module_path(&coclass.namespace, &coclass.name)?;
+                            let mut files = vec![
+                                (format!("{module}.js"), out.js),
+                                (format!("{module}.d.ts"), out.dts),
+                            ];
+                            files.extend(out.extra_files);
+                            Ok(PlannedComRoot {
+                                root: format!("{}.{}", coclass.namespace, coclass.name),
+                                name: coclass.name.clone(),
+                                files,
+                                unsafe_support: None,
+                                summary: None,
+                                no_callable_error: None,
+                            })
+                        }
+                    },
+                );
+                let generated = projected_results
+                    .into_iter()
+                    .collect::<Result<Vec<_>, String>>()?;
 
                 let (mut planned_files, mut root_files) = collect_planned_com_files(&generated)?;
 
@@ -1763,12 +1779,11 @@ fn run() -> Result<(), String> {
                         &planned_files,
                     )?;
                     apply_com_generation_manifest_view(&com_view, manifest_update)?;
-                    for (file_name, content) in &planned_files {
+                    for file_name in planned_files.keys() {
                         com_view.ensure_safe_destination(file_name)?;
-                        com_view
-                            .write_str(file_name, content)
-                            .map_err(|e| format!("Failed to write {}: {}", file_name, e))?;
                     }
+                    let batch: Vec<(&String, &String)> = planned_files.iter().collect();
+                    com_view.write_str_batch(&batch)?;
                     if unsafe_package.remove_existing {
                         remove_generated_unsafe_package_files_view(&com_view)?;
                     }
@@ -4322,14 +4337,42 @@ fn write_generation_plan_modules_view(
         }
         tasks.push((js_rel, dts_rel, js.as_str(), dts.as_str()));
     }
-    let results = parallel_map_indexed(&tasks, |(js_rel, dts_rel, js, dts)| {
-        write_generated_javascript_file_verified_parent_view(output, js_rel, js)?;
-        write_generated_javascript_file_verified_parent_view(output, dts_rel, dts)?;
-        Ok::<(), String>(())
-    });
-    for result in results {
+    let mut batch: Vec<(&Path, &str)> = Vec::with_capacity(tasks.len() * 2);
+    for (js_rel, dts_rel, js, dts) in &tasks {
+        batch.push((js_rel.as_path(), *js));
+        batch.push((dts_rel.as_path(), *dts));
+    }
+    let check_existing = |rel: &Path| -> Result<(), String> {
+        match output.symlink_metadata(rel) {
+            Ok(metadata) if is_link_or_reparse_point(&metadata) => Err(format!(
+                "Refusing to write generated JavaScript through linked file '{}'",
+                output.display_path(rel).display()
+            )),
+            Ok(metadata) if metadata.is_file() => {
+                if !output
+                    .file_starts_with(rel, b"// Generated by dynwinrt-codegen")
+                    .unwrap_or(false)
+                {
+                    return Err(format!(
+                        "Refusing to overwrite non-generated JavaScript binding '{}'",
+                        output.display_path(rel).display()
+                    ));
+                }
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "Failed to inspect generated JavaScript destination {}: {error}",
+                output.display_path(rel).display()
+            )),
+        }
+    };
+    let check_results = parallel_map_indexed(&batch, |(rel, _)| check_existing(rel));
+    for result in check_results {
         result?;
     }
+    output.write_str_batch(&batch)?;
     if !tasks.is_empty() {
         let mut lines = String::new();
         for (js_rel, _, _, _) in &tasks {
@@ -5116,6 +5159,23 @@ fn generate_js_files_with_structs_view(
         emitted_class_names.insert(class.name.clone());
     }
 
+    // Configure closure-scoped shared standalone interface registrations,
+    // shared required-interface prototype mixins, and enum type descriptors
+    // strictly from modules emitted in THIS generation closure (never from
+    // stale/retained prior-run modules).
+    let mut closure_context = context.clone();
+    closure_context.configure_shared_interface_registrations(work_items.iter().filter_map(
+        |item| match item {
+            JsWorkItem::Interface(iface) => Some(*iface),
+            _ => None,
+        },
+    ));
+    closure_context.configure_shared_enum_types(work_items.iter().filter_map(|item| match item {
+        JsWorkItem::Enum(en) => Some(*en),
+        _ => None,
+    }));
+    let context = &closure_context;
+
     let runtime_import = context.runtime_import_name().to_string();
     let projected_modules = parallel_map_indexed_with_init(
         &work_items,
@@ -5133,7 +5193,7 @@ fn generate_js_files_with_structs_view(
                 );
                 emit_javascript_projected_file(context, projected).map(Some)
             }
-            JsWorkItem::Enum(en) => match project::project_enum(en) {
+            JsWorkItem::Enum(en) => match project::project_enum_with_context(context, en) {
                 Some(projected) => emit_javascript_projected_file(context, projected).map(Some),
                 None => Ok(None),
             },
@@ -6058,53 +6118,60 @@ fn generate_py_files_with_precomputed_structs_view(
         PyModuleTask::Class { class, module } => {
             let (code, stub) = python::generate_class_pair(context, class, shared_iids, pyi);
             let rel = format!("{module}.py");
-            pkg_view.write_str(&rel, &code)?;
+            let stage_path = pkg_view.stage_path(&rel);
+            let mut files = vec![(rel, code)];
             if let Some(stub) = stub {
-                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
+                files.push((format!("{module}.pyi"), stub));
             }
-            Ok::<Option<PathBuf>, String>(Some(pkg_view.stage_path(&rel)))
+            (files, Some(stage_path))
         }
         PyModuleTask::Enum { en, module } => {
+            let mut files = Vec::new();
             let mut written = None;
             if let Some(code) = python::generate_enum(context, en) {
                 let rel = format!("{module}.py");
-                pkg_view.write_str(&rel, &code)?;
                 written = Some(pkg_view.stage_path(&rel));
+                files.push((rel, code));
             }
             if pyi && let Some(stub) = python_stub::generate_enum_stub(context, en) {
-                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
+                files.push((format!("{module}.pyi"), stub));
             }
-            Ok(written)
+            (files, written)
         }
         PyModuleTask::Interface { iface, module } => {
             let code = python::generate_interface(context, iface);
             let rel = format!("{module}.py");
-            pkg_view.write_str(&rel, &code)?;
+            let stage_path = pkg_view.stage_path(&rel);
+            let mut files = vec![(rel, code)];
             if pyi {
                 let stub = python_stub::generate_interface_stub(context, iface);
-                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
+                files.push((format!("{module}.pyi"), stub));
             }
-            Ok(Some(pkg_view.stage_path(&rel)))
+            (files, Some(stage_path))
         }
         PyModuleTask::Struct { typ, module } => {
+            let mut files = Vec::new();
             let mut written = None;
             if let Some(code) = python::generate_struct(context, typ) {
                 let rel = format!("{module}.py");
-                pkg_view.write_str(&rel, &code)?;
                 written = Some(pkg_view.stage_path(&rel));
+                files.push((rel, code));
             }
             if pyi && let Some(stub) = python_stub::generate_struct_stub(context, typ) {
-                pkg_view.write_str(format!("{module}.pyi"), &stub)?;
+                files.push((format!("{module}.pyi"), stub));
             }
-            Ok(written)
+            (files, written)
         }
     });
+    let mut pending_writes: Vec<(String, String)> = Vec::with_capacity(results.len() * 2);
     let mut generated_paths = Vec::with_capacity(results.len());
-    for result in results {
-        if let Some(path) = result? {
+    for (files, path) in results {
+        pending_writes.extend(files);
+        if let Some(path) = path {
             generated_paths.push(path);
         }
     }
+    pkg_view.write_str_batch(&pending_writes)?;
     if !generated_paths.is_empty() {
         let mut lines = String::new();
         for filepath in &generated_paths {
@@ -6833,12 +6900,7 @@ fn write_python_package_indexes_with_structs_view(
     for result in planned_groups {
         pending_writes.extend(result?);
     }
-    let write_results = parallel_map_indexed(&pending_writes, |(rel, content)| {
-        pkg_view.write_str(rel, content).map(|_| ())
-    });
-    for result in write_results {
-        result?;
-    }
+    pkg_view.write_str_batch(&pending_writes)?;
     write_python_type_inventory_view(output, &all_types)?;
     Ok(())
 }

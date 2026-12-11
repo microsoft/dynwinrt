@@ -39,21 +39,21 @@ class IWwwFormUrlDecoderEntry {
     static _fromNativeBorrowed(obj) { return IWwwFormUrlDecoderEntry.from(obj); }
 
     static implementation(handlers) {
-        const __impl = (__get_impl());
-        const h6 = __impl.handler(handlers, "getName", "Windows.Foundation.IWwwFormUrlDecoderEntry");
-        const h7 = __impl.handler(handlers, "getValue", "Windows.Foundation.IWwwFormUrlDecoderEntry");
+        const __impl = (__get_impl()), __n = "Windows.Foundation.IWwwFormUrlDecoderEntry";
+        const h6 = __impl.handler(handlers, "getName", __n);
+        const h7 = __impl.handler(handlers, "getValue", __n);
         const plan = __getImplementationPlan();
         return __impl.descriptor(plan, (vtableIndex, args) => {
             switch (vtableIndex) {
                 case 6: {
-                    if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __impl.sync(h6(), "Windows.Foundation.IWwwFormUrlDecoderEntry.getName");
-                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IWwwFormUrlDecoderEntry.getName.result"))(result))];
+                    __impl.argc(args, 0);
+                    const result = __impl.sync(h6(), `${__n}.getName`);
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', `${__n}.getName.result`))(result))];
                 }
                 case 7: {
-                    if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __impl.sync(h7(), "Windows.Foundation.IWwwFormUrlDecoderEntry.getValue");
-                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IWwwFormUrlDecoderEntry.getValue.result"))(result))];
+                    __impl.argc(args, 0);
+                    const result = __impl.sync(h7(), `${__n}.getValue`);
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', `${__n}.getValue.result`))(result))];
                 }
                 default: throw new RangeError('unknown implementation vtable slot');
             }
@@ -77,4 +77,5 @@ class IWwwFormUrlDecoderEntry {
     }
 }
 exports.IID_IWwwFormUrlDecoderEntry = IID_IWwwFormUrlDecoderEntry;
+exports._mIWwwFormUrlDecoderEntry = _mIWwwFormUrlDecoderEntry;
 exports.IWwwFormUrlDecoderEntry = IWwwFormUrlDecoderEntry;

@@ -150,6 +150,9 @@ fn snapshot_uri_class() {
         .filter(|interface| interface.generic_piid.is_none())
         .map(|interface| interface.iid.clone())
         .collect::<HashSet<_>>();
+    let mut context = context;
+    context.configure_shared_interface_registrations(&all_interfaces);
+    context.configure_shared_enum_types(&all_enums);
     let (delegate_sigs, delegate_sig_refs) = project::build_delegate_signatures(
         &context,
         &all_interfaces,
@@ -980,11 +983,15 @@ fn data_package_view_projects_text_async_overloads_and_hstring_results() {
     let code = render_js::render(&projected);
     let declarations = render_dts::render(&projected);
 
+    assert!(code.contains("const _sig = () => new DynWinRtMethodSig();"));
+    assert!(code.contains("const _T = DynWinRtType;"));
+    assert!(
+        code.contains(
+            ".addMethod(\"GetTextAsync\", _sig().addOut(_T.iAsyncOperation(_T.hstring())))"
+        )
+    );
     assert!(code.contains(
-        ".addMethod(\"GetTextAsync\", new DynWinRtMethodSig().addOut(DynWinRtType.iAsyncOperation(DynWinRtType.hstring())))"
-    ));
-    assert!(code.contains(
-        ".addMethod(\"GetCustomTextAsync\", new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.iAsyncOperation(DynWinRtType.hstring())))"
+        ".addMethod(\"GetCustomTextAsync\", _sig().addIn(_T.hstring()).addOut(_T.iAsyncOperation(_T.hstring())))"
     ));
     assert!(code.contains("async _getTextAsync_1(signal)"));
     assert!(code.contains("async _getTextAsync_2(formatId, signal)"));
