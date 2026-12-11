@@ -200,7 +200,7 @@ impl OwnedContextSlot {
         }
     }
 
-    fn verify_owner_native(&self) -> dynwinrt::Result<()> {
+    pub(crate) fn verify_owner_native(&self) -> dynwinrt::Result<()> {
         if self.owner != ComOwner::current() {
             return Err(borrowed_invalid_argument(
                 "Borrowed-copy context used from a different COM apartment or thread",
