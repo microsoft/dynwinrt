@@ -596,7 +596,7 @@ fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -
 // DynComType, DynComMethodSig, DynComInterface, DynComMethodHandle
 // ======================================================================
 
-#[pyclass(frozen, from_py_object, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, from_py_object, module = "dynwinrt.com.abi")]
 #[derive(Clone)]
 pub struct DynComType {
     inner: Option<dynwinrt::com::Type>,
@@ -1099,7 +1099,7 @@ impl Default for MethodContractMeta {
     }
 }
 
-#[pyclass(frozen, from_py_object, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, from_py_object, module = "dynwinrt.com.abi")]
 #[derive(Clone)]
 pub struct DynComMethodSig {
     native: dynwinrt::com::MethodSignature,
@@ -1512,7 +1512,7 @@ impl DynComMethodSig {
     }
 }
 
-#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, module = "dynwinrt.com.abi")]
 pub struct DynComInterface {
     inner: dynwinrt::com::Interface,
     method_meta: Arc<RwLock<BTreeMap<usize, MethodContractMeta>>>,
@@ -1644,7 +1644,7 @@ impl DynComInterface {
     }
 }
 
-#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+#[pyclass(frozen, module = "dynwinrt.com.abi")]
 pub struct DynComMethodHandle {
     inner: dynwinrt::com::MethodHandle,
     output_contracts: Arc<[PyOutputContract]>,

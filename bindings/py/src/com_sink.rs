@@ -6,7 +6,7 @@
 //!
 //! Bridges core `dynwinrt::com::{create_sink_handle, create_object_handle,
 //! ComSinkControl, SinkCallbackResult}` into Python under `dynwinrt.com`
-//! (`DynComSinkHandle`) and `dynwinrt.com.unsafe` (`create_sink_handle`,
+//! (`DynComSinkHandle`) and `dynwinrt.com.abi` (`create_sink_handle`,
 //! `create_object_handle`, `copy_callback_*`).
 //!
 //! Hard invariants enforced across every path:
@@ -1367,7 +1367,7 @@ impl DynComSinkHandle {
 }
 
 // ======================================================================
-// Creation & callback pointer reading functions (`dynwinrt.com.unsafe`)
+// Creation & callback pointer reading functions (`dynwinrt.com.abi`)
 // ======================================================================
 
 fn create_com_sink_with_interpreter(

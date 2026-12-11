@@ -5,39 +5,54 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import assert_type
 
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import (
     CLSCTX_INPROC_SERVER,
     DynComAllocation,
+    DynComBitmapCopy,
+    DynComCapturePacketCopy,
     DynComDispatchParams,
     DynComFormatEtc,
     DynComPropVariant,
+    DynComSinkHandle,
     DynComStatStg,
     DynComStgMedium,
     DynComVariant,
     from_capsule,
+    get_error_info,
     project_as,
     to_capsule,
 )
-from dynwinrt.com.unsafe import DynComValue
+from dynwinrt.com.abi import DynComValue
 from com import (
+    FDE_OVERWRITE_RESPONSE,
+    FDE_SHAREVIOLATION_RESPONSE,
     FILEOPENDIALOGOPTIONS,
     FILEOPERATION_FLAGS,
     FileOpenDialog,
     FileOperation,
+    IAudioCaptureClient,
+    IAudioClient,
+    IAudioEndpointVolume,
+    IAudioRenderClient,
     IClassFactory,
     ICreateErrorInfo,
     IDataObject,
     IDataTransferManagerInterop,
     IDispatch,
+    IDropTarget,
     IEnumString,
     IErrorInfo,
+    IFileDialogEvents,
+    IFileDialogEventsHandlers,
     IFileOpenDialog,
     IFileOperation2,
     IInitializeWithWindow,
     IMalloc,
+    IMFMediaBuffer,
     IPersistFile,
     IPropertyStore,
     ISequentialStream,
@@ -48,11 +63,14 @@ from com import (
     ITaskbarList4,
     IWICBitmap,
     IWICImagingFactory,
+    POINTL,
     SHOW_WINDOW_CMD,
     STREAM_SEEK,
     TBPFLAG,
     TaskbarList,
     WICBitmapCreateCacheOption,
+    activate_audio_interface_async,
+    create_pointl,
     create_propertykey,
     create_rect,
     create_thumbbutton_array,
@@ -210,3 +228,89 @@ def check_dispatch_wic_infra_interop(
         assert_type(dtm.get_for_window(hwnd), DynWinRTValue)
     with ISystemMediaTransportControlsInterop.create() as smtc:
         assert_type(smtc.get_for_window(hwnd), DynWinRTValue)
+    assert_type(get_error_info(), DynComValue | None)
+
+
+class _SampleDialogEvents:
+    def on_file_ok(self, pfd: DynComValue) -> int | None:
+        return 0
+
+    def on_folder_changing(self, pfd: DynComValue, folder: DynComValue) -> int | None:
+        return None
+
+    def on_folder_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_selection_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_share_violation(
+        self, pfd: DynComValue, psi: DynComValue
+    ) -> FDE_SHAREVIOLATION_RESPONSE:
+        return FDE_SHAREVIOLATION_RESPONSE.FDESVR_DEFAULT
+
+    def on_type_change(self, pfd: DynComValue) -> int | None:
+        return None
+
+    def on_overwrite(
+        self, pfd: DynComValue, psi: DynComValue
+    ) -> FDE_OVERWRITE_RESPONSE:
+        return FDE_OVERWRITE_RESPONSE.FDEOR_DEFAULT
+
+
+async def check_phase3_sinks_borrowed_and_completion(
+    dialog: FileOpenDialog,
+    bmp: IWICBitmap,
+    render_client: IAudioRenderClient,
+    capture_client: IAudioCaptureClient,
+    mf_buf: IMFMediaBuffer,
+) -> None:
+    proto_handlers: IFileDialogEventsHandlers = _SampleDialogEvents()
+    with IFileDialogEvents.implement(proto_handlers) as events:
+        assert_type(events, IFileDialogEvents)
+        assert_type(events.native_value, DynComValue)
+        assert_type(events.sink_handle, DynComSinkHandle | None)
+        cookie = dialog.advise(events)
+        dialog.unadvise(cookie)
+
+    secondary = IFileDialogEvents.implementation(
+        {
+            "on_file_ok": lambda pfd: 0,
+            "on_folder_changing": lambda pfd, folder: None,
+            "on_folder_change": lambda pfd: None,
+            "on_selection_change": lambda pfd: None,
+            "on_share_violation": lambda pfd, psi: 0,
+            "on_type_change": lambda pfd: None,
+            "on_overwrite": lambda pfd, psi: 0,
+        }
+    )
+    with IDropTarget.implement(
+        {
+            "drag_enter": lambda data_obj, key_state, pt, effect: effect,
+            "drag_over": lambda key_state, pt, effect: effect,
+            "drag_leave": lambda: None,
+            "drop": lambda data_obj, key_state, pt, effect: effect,
+        },
+        secondary,
+    ) as target:
+        assert_type(target.as_interface(IFileDialogEvents), IFileDialogEvents)
+        pt: POINTL = create_pointl()
+        _eff = target.drag_over(0, pt, 0)
+        _ = _eff
+
+    assert_type(bmp.read_locked_bgra8_copy(0, 0, 4, 2), DynComBitmapCopy)
+    render_client.write_frames_copy(b"\x00" * 16)
+    render_client.write_silence(4)
+    assert_type(capture_client.read_packet_copy(), DynComCapturePacketCopy | None)
+    assert_type(mf_buf.read_copy(), bytes)
+    mf_buf.replace_copy(b"abcd")
+
+    fut_client: asyncio.Future[IAudioClient] = activate_audio_interface_async(
+        "dev", IAudioClient
+    )
+    client: IAudioClient = await fut_client
+    fut_vol: asyncio.Future[IAudioEndpointVolume] = activate_audio_interface_async(
+        "dev", IAudioEndpointVolume
+    )
+    vol: IAudioEndpointVolume = await fut_vol
+    _ = (client, vol)

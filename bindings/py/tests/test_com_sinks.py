@@ -3,7 +3,7 @@
 
 """Comprehensive live Windows COM, native ABI, lifecycle, concurrency, GC cycle,
 and apartment-drain tests for W7-6 (Phase 3.1): Python Classic COM Sinks runtime
-(`dynwinrt.com.DynComSinkHandle` and `dynwinrt.com.unsafe.create_sink_handle` /
+(`dynwinrt.com.DynComSinkHandle` and `dynwinrt.com.abi.create_sink_handle` /
 `create_object_handle`)."""
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import pytest
 
 import dynwinrt
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import (
@@ -41,12 +42,11 @@ from dynwinrt.com import (
     DynComVariant,
     to_capsule,
 )
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComInterface,
     DynComMethodSig,
     DynComType,
     DynComValue,
-    adopt_owned_handle,
     co_create_instance,
     copy_callback_ansi_string,
     copy_callback_bstr,
@@ -55,6 +55,7 @@ from dynwinrt.com.unsafe import (
     create_object_handle,
     create_sink_handle,
 )
+from dynwinrt.com.unsafe import adopt_owned_handle
 
 # Stock-Windows Classic COM CLSIDs & IIDs
 IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
@@ -245,10 +246,11 @@ def test_sink_exports_isolated_from_winrt_root() -> None:
     assert native_all.isdisjoint(sink_symbols)
     assert not hasattr(DynWinRTValue, "com_sink_control")
 
-    # Tier 1 Safe surface exposes only the handle type; creation/pointer helpers are Tier 2a unsafe.
+    # Tier 1 Safe surface exposes only the handle type; creation/pointer helpers are in dynwinrt.com.abi.
     assert "DynComSinkHandle" in com.__all__
-    assert "DynComSinkHandle" in com_unsafe.__all__
-    for unsafe_fn in (
+    assert "DynComSinkHandle" not in com_abi.__all__
+    assert "DynComSinkHandle" not in com_unsafe.__all__
+    for abi_fn in (
         "create_sink_handle",
         "create_object_handle",
         "copy_callback_wide_string",
@@ -256,8 +258,9 @@ def test_sink_exports_isolated_from_winrt_root() -> None:
         "copy_callback_guid",
         "copy_callback_bstr",
     ):
-        assert unsafe_fn not in com.__all__
-        assert unsafe_fn in com_unsafe.__all__
+        assert abi_fn not in com.__all__
+        assert abi_fn in com_abi.__all__
+        assert abi_fn not in com_unsafe.__all__
 
     # DynComSinkHandle is non-constructible directly from Python.
     handle_ctor: Any = DynComSinkHandle
@@ -271,7 +274,7 @@ def test_sink_creation_requires_initialized_com_apartment() -> None:
     MTA from earlier WinRT tests cannot mask uninitialized-apartment behavior)."""
     script = f"""
 import ctypes
-import dynwinrt.com.unsafe as u
+import dynwinrt.com.abi as u
 
 CO_E_NOTINITIALIZED = {CO_E_NOTINITIALIZED}
 ole32 = ctypes.WinDLL("ole32")
@@ -1559,7 +1562,7 @@ def test_sta_com_apartment_drains_host_sink_handler_cycle_cleanly() -> None:
 def test_interpreter_shutdown_disconnects_retained_com_sinks_cleanly() -> None:
     script = """
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as u
+import dynwinrt.com.abi as u
 
 com.initialize_com(com.COINIT_APARTMENTTHREADED)
 iface = u.DynComInterface.register_iunknown(
@@ -1595,27 +1598,27 @@ def test_com_sinks_stubs_mypy_and_pyright_strict(tmp_path: Path) -> None:
 from __future__ import annotations
 from dynwinrt import WinGUID
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
-iface = com_unsafe.DynComInterface.register_iunknown(
+iface = com_abi.DynComInterface.register_iunknown(
     "Tests.ITypedSink", "90123456-BBBB-4000-8000-000000000001"
-).add_method_at(3, "Ping", com_unsafe.DynComMethodSig())
+).add_method_at(3, "Ping", com_abi.DynComMethodSig())
 
 
-def _sink_cb(slot: int, *args: com_unsafe.DynComValue) -> int:
+def _sink_cb(slot: int, *args: com_abi.DynComValue) -> int:
     _ = (slot, args)
     return 0
 
 
-def _obj_cb(iid: str, slot: int, *args: com_unsafe.DynComValue) -> int:
+def _obj_cb(iid: str, slot: int, *args: com_abi.DynComValue) -> int:
     _ = (iid, slot, args)
     return 0
 
 
-with com_unsafe.create_sink_handle(iface, _sink_cb) as sink:
+with com_abi.create_sink_handle(iface, _sink_cb) as sink:
     _h: com.DynComSinkHandle = sink
-    _v: com_unsafe.DynComValue = sink.value
-    _v2: com_unsafe.DynComValue = sink.to_value()
+    _v: com_abi.DynComValue = sink.value
+    _v2: com_abi.DynComValue = sink.to_value()
     _disc: bool = sink.is_disconnected
     _closed: bool = sink.is_closed
     _rel: bool = sink.is_released
@@ -1625,13 +1628,13 @@ with com_unsafe.create_sink_handle(iface, _sink_cb) as sink:
     sink.release()
     sink.dispose()
 
-with com_unsafe.create_object_handle([iface], _obj_cb) as obj:
-    _obj_v: com_unsafe.DynComValue = obj.value
+with com_abi.create_object_handle([iface], _obj_cb) as obj:
+    _obj_v: com_abi.DynComValue = obj.value
 
-_ws: str | None = com_unsafe.copy_callback_wide_string(_v)
-_as: str | None = com_unsafe.copy_callback_ansi_string(_v)
-_g: WinGUID = com_unsafe.copy_callback_guid(_v)
-_bs: str | None = com_unsafe.copy_callback_bstr(_v)
+_ws: str | None = com_abi.copy_callback_wide_string(_v)
+_as: str | None = com_abi.copy_callback_ansi_string(_v)
+_g: WinGUID = com_abi.copy_callback_guid(_v)
+_bs: str | None = com_abi.copy_callback_bstr(_v)
 _ = (_h, _v2, _disc, _closed, _rel, _iids, _err, _obj_v, _ws, _as, _g, _bs)
 """.strip()
         + "\n",
@@ -1642,7 +1645,7 @@ _ = (_h, _v2, _disc, _closed, _rel, _iids, _err, _obj_v, _ws, _as, _g, _bs)
         """
 from __future__ import annotations
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 
 def _sink_cb(slot: int) -> int:
@@ -1656,10 +1659,10 @@ def _obj_cb(iid: str, slot: int) -> int:
 
 _leak = com.create_sink_handle  # type: ignore[attr-defined]
 _leak2 = com.create_object_handle  # type: ignore[attr-defined]
-com_unsafe.create_sink_handle("not-an-iface", _sink_cb)  # type: ignore[arg-type]
-com_unsafe.create_object_handle(123, _obj_cb)  # type: ignore[arg-type]
-com_unsafe.copy_callback_wide_string("not-a-val")  # type: ignore[arg-type]
-com_unsafe.copy_callback_guid(123)  # type: ignore[arg-type]
+com_abi.create_sink_handle("not-an-iface", _sink_cb)  # type: ignore[arg-type]
+com_abi.create_object_handle(123, _obj_cb)  # type: ignore[arg-type]
+com_abi.copy_callback_wide_string("not-a-val")  # type: ignore[arg-type]
+com_abi.copy_callback_guid(123)  # type: ignore[arg-type]
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -1725,7 +1728,7 @@ com_unsafe.copy_callback_guid(123)  # type: ignore[arg-type]
             """
 from __future__ import annotations
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 
 def _sink_cb(slot: int) -> int:
@@ -1739,10 +1742,10 @@ def _obj_cb(iid: str, slot: int) -> int:
 
 com.create_sink_handle  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 com.create_object_handle  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
-com_unsafe.create_sink_handle("not-an-iface", _sink_cb)  # pyright: ignore[reportArgumentType]
-com_unsafe.create_object_handle(123, _obj_cb)  # pyright: ignore[reportArgumentType]
-com_unsafe.copy_callback_wide_string("not-a-val")  # pyright: ignore[reportArgumentType]
-com_unsafe.copy_callback_guid(123)  # pyright: ignore[reportArgumentType]
+com_abi.create_sink_handle("not-an-iface", _sink_cb)  # pyright: ignore[reportArgumentType]
+com_abi.create_object_handle(123, _obj_cb)  # pyright: ignore[reportArgumentType]
+com_abi.copy_callback_wide_string("not-a-val")  # pyright: ignore[reportArgumentType]
+com_abi.copy_callback_guid(123)  # pyright: ignore[reportArgumentType]
 """.strip()
             + "\n",
             encoding="utf-8",

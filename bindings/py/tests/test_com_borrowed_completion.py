@@ -30,6 +30,7 @@ import pytest
 
 import dynwinrt
 import dynwinrt.com as com
+import dynwinrt.com.abi as com_abi
 import dynwinrt.com.unsafe as com_unsafe
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import (
@@ -48,7 +49,7 @@ from dynwinrt.com import (
     to_capsule,
     to_winrt,
 )
-from dynwinrt.com.unsafe import (
+from dynwinrt.com.abi import (
     DynComAsync,
     DynComBorrowedCopyPlan,
     DynComInterface,
@@ -228,6 +229,7 @@ def test_winrt_root_isolation_and_export_partitioning() -> None:
     root_all = set(dynwinrt.__all__)
     native_all = set(_NATIVE_MOD.__all__)
     com_all = set(com.__all__)
+    abi_all = set(com_abi.__all__)
     unsafe_all = set(com_unsafe.__all__)
 
     new_symbols = {
@@ -256,17 +258,17 @@ def test_winrt_root_isolation_and_export_partitioning() -> None:
     assert not hasattr(com, "DynComBorrowedCopyPlan")
     assert not hasattr(com, "DynComAsync")
 
-    # Tier 2a exports everything from Tier 1 plus low-level plan/async facades.
+    # `dynwinrt.com.abi` exports low-level plan/async facades without re-exporting safe value types.
+    assert {"DynComBorrowedCopyPlan", "DynComAsync"}.issubset(abi_all)
     assert {
         "DynComCapturePacketCopy",
         "DynComBitmapCopy",
         "activate_audio_interface_async",
-        "DynComBorrowedCopyPlan",
-        "DynComAsync",
-    }.issubset(unsafe_all)
+    }.isdisjoint(abi_all)
+    assert unsafe_all == {"adopt_owned_handle"}
 
     # Never expose test-hooks fixtures on public Python modules.
-    for mod in (com, com_unsafe):
+    for mod in (com, com_abi, com_unsafe):
         assert not hasattr(mod, "DynComBorrowedCopyTestFixture")
         assert not hasattr(mod, "_test_com_completion_configure")
 
@@ -1444,19 +1446,19 @@ import uuid
 
 from dynwinrt import WinGUID
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 
-async def exercise(val: com_unsafe.DynComValue, desc: str) -> None:
-    sig: com_unsafe.DynComMethodSig = (
-        com_unsafe.DynComMethodSig()
-        .add_in(com_unsafe.DynComType.refiid())
-        .add_out(com_unsafe.DynComType.owned_com_pointer())
+async def exercise(val: com_abi.DynComValue, desc: str) -> None:
+    sig: com_abi.DynComMethodSig = (
+        com_abi.DynComMethodSig()
+        .add_in(com_abi.DynComType.refiid())
+        .add_out(com_abi.DynComType.owned_com_pointer())
         .with_context_effect(desc)
     )
     _ = sig
 
-    plan: com_unsafe.DynComBorrowedCopyPlan = com_unsafe.DynComBorrowedCopyPlan.prepare(desc)
+    plan: com_abi.DynComBorrowedCopyPlan = com_abi.DynComBorrowedCopyPlan.prepare(desc)
     plan.write_frames_copy(val, b"\\x00" * 8)
     plan.write_frames_copy(val, bytearray(8), 2)
     plan.write_frames_copy(val, memoryview(bytearray(8)), 2)
@@ -1483,18 +1485,18 @@ async def exercise(val: com_unsafe.DynComValue, desc: str) -> None:
     bmp_s: int = bmp.stride
     _ = (bmp_data, bmp_w, bmp_h, bmp_s)
 
-    fut_str: asyncio.Future[com_unsafe.DynComValue] = com.activate_audio_interface_async(
+    fut_str: asyncio.Future[com_abi.DynComValue] = com.activate_audio_interface_async(
         "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2"
     )
-    fut_uuid: asyncio.Future[com_unsafe.DynComValue] = com_unsafe.activate_audio_interface_async(
+    fut_uuid: asyncio.Future[com_abi.DynComValue] = com.activate_audio_interface_async(
         "dev", uuid.UUID("5cdf2c82-841e-4546-9722-0cf74078229a")
     )
-    fut_guid: asyncio.Future[com_unsafe.DynComValue] = com_unsafe.DynComAsync.activate_audio_interface(
+    fut_guid: asyncio.Future[com_abi.DynComValue] = com_abi.DynComAsync.activate_audio_interface(
         desc, "dev", WinGUID.parse("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")
     )
-    _a: com_unsafe.DynComValue = await fut_str
-    _b: com_unsafe.DynComValue = await fut_uuid
-    _c: com_unsafe.DynComValue = await fut_guid
+    _a: com_abi.DynComValue = await fut_str
+    _b: com_abi.DynComValue = await fut_uuid
+    _c: com_abi.DynComValue = await fut_guid
     _ = (_a, _b, _c)
 """.strip()
         + "\n",
@@ -1509,12 +1511,12 @@ from __future__ import annotations
 from typing import Literal
 
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 
 def check_errors(
-    val: com_unsafe.DynComValue,
-    plan: com_unsafe.DynComBorrowedCopyPlan,
+    val: com_abi.DynComValue,
+    plan: com_abi.DynComBorrowedCopyPlan,
     pkt: com.DynComCapturePacketCopy,
     bmp: com.DynComBitmapCopy,
 ) -> None:
@@ -1522,9 +1524,9 @@ def check_errors(
     _leak2 = com.DynComAsync  # type: ignore[attr-defined]
     com.activate_audio_interface_async(123, "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # type: ignore[arg-type]
     com.activate_audio_interface_async("dev", 123)  # type: ignore[arg-type]
-    com_unsafe.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # type: ignore[arg-type]
-    com_unsafe.DynComBorrowedCopyPlan.prepare(123)  # type: ignore[arg-type]
-    com_unsafe.DynComMethodSig().with_context_effect(123)  # type: ignore[arg-type]
+    com_abi.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # type: ignore[arg-type]
+    com_abi.DynComBorrowedCopyPlan.prepare(123)  # type: ignore[arg-type]
+    com_abi.DynComMethodSig().with_context_effect(123)  # type: ignore[arg-type]
     plan.write_frames_copy(val, "not-a-buffer")  # type: ignore[arg-type]
     plan.write_silence(val, 1.5)  # type: ignore[arg-type]
     plan.read_locked_bgra8_copy(val, 0, 0, 2.5, 2)  # type: ignore[arg-type]
@@ -1579,12 +1581,12 @@ from __future__ import annotations
 from typing import Literal
 
 import dynwinrt.com as com
-import dynwinrt.com.unsafe as com_unsafe
+import dynwinrt.com.abi as com_abi
 
 
 def check_errors(
-    val: com_unsafe.DynComValue,
-    plan: com_unsafe.DynComBorrowedCopyPlan,
+    val: com_abi.DynComValue,
+    plan: com_abi.DynComBorrowedCopyPlan,
     pkt: com.DynComCapturePacketCopy,
     bmp: com.DynComBitmapCopy,
 ) -> None:
@@ -1592,9 +1594,9 @@ def check_errors(
     com.DynComAsync  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
     com.activate_audio_interface_async(123, "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # pyright: ignore[reportArgumentType]
     com.activate_audio_interface_async("dev", 123)  # pyright: ignore[reportArgumentType]
-    com_unsafe.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # pyright: ignore[reportArgumentType]
-    com_unsafe.DynComBorrowedCopyPlan.prepare(123)  # pyright: ignore[reportArgumentType]
-    com_unsafe.DynComMethodSig().with_context_effect(123)  # pyright: ignore[reportArgumentType]
+    com_abi.DynComAsync.activate_audio_interface(123, "dev", "1cb9ad4c-dbfa-4c32-b178-c2f568a703b2")  # pyright: ignore[reportArgumentType]
+    com_abi.DynComBorrowedCopyPlan.prepare(123)  # pyright: ignore[reportArgumentType]
+    com_abi.DynComMethodSig().with_context_effect(123)  # pyright: ignore[reportArgumentType]
     plan.write_frames_copy(val, "not-a-buffer")  # pyright: ignore[reportArgumentType]
     plan.write_silence(val, 1.5)  # pyright: ignore[reportArgumentType]
     plan.read_locked_bgra8_copy(val, 0, 0, 2.5, 2)  # pyright: ignore[reportArgumentType]

@@ -10,8 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::ir::{
-    ActivationPlan, ComPrimitive, ComScalarRepr, ComType, ProjectedComCoclass, ProjectedComEnum,
+    ActivationPlan, ComPrimitive, ComReturnConvention, ComScalarRepr, ComSinkReturnConvention,
+    ComType, CopyArguments, CopyResult, ProjectedComCoclass, ProjectedComEnum,
     ProjectedComInterface, ProjectedComMethod, ProjectedComMethodKind, ProjectedComParam,
+    ProjectedNativeCompletion,
 };
 use super::naming::py_method_name;
 
@@ -66,6 +68,40 @@ pub(super) struct PyProjectedMethod {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PyProjectedSinkMethod {
+    pub(super) vtable_index: usize,
+    pub(super) handler_name: String,
+    pub(super) return_convention: ComSinkReturnConvention,
+    pub(super) output_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PySinkPlan {
+    pub(super) methods: Vec<PyProjectedSinkMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::codegen::com) struct PyBorrowedOperation {
+    pub(in crate::codegen::com) name: &'static str,
+    pub(super) runtime_method: &'static str,
+    pub(super) arguments: CopyArguments,
+    pub(super) result: CopyResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::codegen::com) struct PyProjectedBorrowedCopy {
+    pub(super) descriptor: String,
+    pub(in crate::codegen::com) operations: Vec<PyBorrowedOperation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::codegen::com) struct PyProjectedBorrowedStorage {
+    pub(in crate::codegen::com) copy: Option<PyProjectedBorrowedCopy>,
+    pub(super) context_effects: BTreeMap<usize, String>,
+    pub(super) copy_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PyProjectedInterface {
     pub(super) name: String,
     pub(super) namespace: String,
@@ -76,6 +112,14 @@ pub(super) struct PyProjectedInterface {
     pub(super) activation: ActivationPlan,
     pub(super) referenced_enums: Vec<ProjectedComEnum>,
     pub(super) flag_enums: BTreeSet<(String, String)>,
+    pub(super) sink: Option<PySinkPlan>,
+    pub(in crate::codegen::com) borrowed_storage: Option<PyProjectedBorrowedStorage>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::codegen::com) struct PyProjectedNativeCompletion {
+    pub(super) plan: ProjectedNativeCompletion,
+    pub(in crate::codegen::com) function_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,18 +209,36 @@ pub(super) fn finalize_py_interface(
     meta: &ProjectedComInterface,
     flag_enums: &BTreeSet<(String, String)>,
 ) -> Result<PyProjectedInterface, String> {
-    if meta
-        .borrowed_storage
-        .as_ref()
-        .is_some_and(|storage| storage.copy_only)
-    {
-        return Err(format!(
-            "{}.{}: bounded owned-copy COM facade is not yet supported for Python (Phase 3)",
-            meta.namespace, meta.name
-        ));
-    }
-
+    validate_py_surface_names(meta)?;
     let methods = group_py_overloads(meta.methods.clone(), &meta.name)?;
+    let borrowed_storage =
+        meta.borrowed_storage
+            .as_ref()
+            .map(|storage| PyProjectedBorrowedStorage {
+                copy: storage.copy.as_ref().map(|copy| PyProjectedBorrowedCopy {
+                    descriptor: copy.descriptor.clone(),
+                    operations: copy
+                        .operations
+                        .iter()
+                        .map(|op| PyBorrowedOperation {
+                            name: op.op.snake_name(),
+                            runtime_method: op.op.snake_name(),
+                            arguments: op.arguments,
+                            result: op.result,
+                        })
+                        .collect(),
+                }),
+                context_effects: storage.context_effects.clone(),
+                copy_only: storage.copy_only,
+            });
+
+    let borrowed_names: BTreeSet<&str> = borrowed_storage
+        .as_ref()
+        .and_then(|storage| storage.copy.as_ref())
+        .into_iter()
+        .flat_map(|copy| copy.operations.iter().map(|op| op.name))
+        .collect();
+
     for method in &methods {
         let public_name = method
             .overload
@@ -196,7 +258,18 @@ pub(super) fn finalize_py_interface(
                     | "from_value"
                     | "release"
             ) || (matches!(meta.activation, ActivationPlan::WinRtFactory { .. })
-                && public_name == "create");
+                && public_name == "create")
+                || (meta.sink.is_some()
+                    && matches!(
+                        public_name,
+                        "_sink"
+                            | "native_value"
+                            | "as_interface"
+                            | "sink_handle"
+                            | "implementation"
+                            | "implement"
+                    ))
+                || borrowed_names.contains(public_name);
         if collides_with_wrapper {
             return Err(format!(
                 "{}.{} projected Python method `{public_name}` conflicts with the COM wrapper API",
@@ -204,6 +277,32 @@ pub(super) fn finalize_py_interface(
             ));
         }
     }
+
+    let sink = meta.sink.as_ref().map(|sink_plan| {
+        let sink_methods = sink_plan
+            .methods
+            .iter()
+            .map(|sink_method| {
+                let py_method = methods
+                    .iter()
+                    .find(|method| method.semantic.vtable_index == sink_method.vtable_index)
+                    .expect("validated sink method exists in finalized Python methods");
+                let handler_name = py_method.overload.as_ref().map_or_else(
+                    || py_method.py_name.clone(),
+                    |overload| overload.impl_name.trim_start_matches('_').to_string(),
+                );
+                PyProjectedSinkMethod {
+                    vtable_index: sink_method.vtable_index,
+                    handler_name,
+                    return_convention: sink_method.return_convention,
+                    output_count: sink_method.output_count,
+                }
+            })
+            .collect();
+        PySinkPlan {
+            methods: sink_methods,
+        }
+    });
 
     Ok(PyProjectedInterface {
         name: meta.name.clone(),
@@ -215,7 +314,113 @@ pub(super) fn finalize_py_interface(
         activation: meta.activation.clone(),
         referenced_enums: meta.referenced_enums.clone(),
         flag_enums: flag_enums.clone(),
+        sink,
+        borrowed_storage,
     })
+}
+
+pub(in crate::codegen::com) fn finalize_py_native_completion(
+    plan: ProjectedNativeCompletion,
+) -> PyProjectedNativeCompletion {
+    let function_name = py_method_name(&plan.export);
+    PyProjectedNativeCompletion {
+        plan,
+        function_name,
+    }
+}
+
+fn validate_py_surface_names(meta: &ProjectedComInterface) -> Result<(), String> {
+    if meta.sink.is_none() {
+        return Ok(());
+    }
+    let handlers_name = format!("{}Handlers", meta.name);
+    let handlers_identity = format!("handlers {}.{}", meta.namespace, meta.name);
+    let check = |name: &str, identity: String| {
+        if name == handlers_name && identity != handlers_identity {
+            return Err(format!(
+                "projected Python module identifier `{name}` is ambiguous between `{handlers_identity}` and `{identity}`"
+            ));
+        }
+        Ok(())
+    };
+    for definition in &meta.referenced_enums {
+        check(
+            &definition.name,
+            format!("enum {}.{}", definition.namespace, definition.name),
+        )?;
+    }
+    for method in &meta.methods {
+        for typ in method
+            .params
+            .iter()
+            .map(|param| &param.typ)
+            .chain(method.results.iter().map(|result| &result.typ))
+            .chain(match &method.return_convention {
+                ComReturnConvention::Direct(typ) => Some(typ),
+                ComReturnConvention::HResult
+                | ComReturnConvention::SemanticHResult
+                | ComReturnConvention::DispatchInvokeHResult
+                | ComReturnConvention::Void => None,
+            })
+        {
+            match typ {
+                ComType::NativePod { layout } | ComType::NativePodPointer { layout } => check(
+                    &layout.name,
+                    format!("native POD {}.{}", layout.namespace, layout.name),
+                )?,
+                ComType::NativeUnionPointer { layout } => check(
+                    &layout.name,
+                    format!("native union {}.{}", layout.namespace, layout.name),
+                )?,
+                ComType::ScalarAlias {
+                    namespace, name, ..
+                } => check(name, format!("scalar alias {namespace}.{name}"))?,
+                ComType::PointerAlias {
+                    namespace, name, ..
+                } => check(name, format!("pointer alias {namespace}.{name}"))?,
+                ComType::Enum {
+                    namespace, name, ..
+                } => check(name, format!("enum {namespace}.{name}"))?,
+                ComType::TypedBuffer { element } => {
+                    if let ComType::NativePod { layout } = element.as_ref() {
+                        check(
+                            &layout.name,
+                            format!("native POD {}.{}", layout.namespace, layout.name),
+                        )?;
+                    }
+                }
+                ComType::Primitive(_)
+                | ComType::NativeIsize
+                | ComType::NativeUsize
+                | ComType::Win32Bool
+                | ComType::HResult
+                | ComType::Guid
+                | ComType::GuidPointer
+                | ComType::HString
+                | ComType::RawPointer
+                | ComType::ExactNullPointer
+                | ComType::AllocatorPointer
+                | ComType::ConsumedAllocatorPointer
+                | ComType::InspectedAllocatorPointer
+                | ComType::Bstr
+                | ComType::Variant
+                | ComType::VariantByValue
+                | ComType::SafeArray { .. }
+                | ComType::PropVariant
+                | ComType::DispatchParams
+                | ComType::ExcepInfo
+                | ComType::StatStg
+                | ComType::FormatEtc
+                | ComType::StgMedium
+                | ComType::AudioFormat
+                | ComType::ManagedInterface { .. }
+                | ComType::CoTaskMemWideString
+                | ComType::StringArray { .. }
+                | ComType::OwningArray { .. } => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn finalize_py_coclass(

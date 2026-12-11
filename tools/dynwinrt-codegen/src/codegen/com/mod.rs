@@ -17,6 +17,7 @@ use crate::com_metadata::{ComCoclassMeta, ComInterfaceMeta};
 
 pub use completion::{
     generate_audio_completion_files, generate_audio_completion_files_with_session,
+    generate_py_audio_completion_files, generate_py_audio_completion_files_with_session,
     validate_audio_completion,
 };
 pub use generated_unsafe::{
@@ -138,7 +139,7 @@ pub(in crate::codegen::com) fn evaluate_complete_py_interface(
     winmd_paths: &str,
     session: &crate::com_metadata::ComMetadataSession,
 ) -> Result<SafeInterfaceEvaluation, String> {
-    let (mut projected, flag_enums) =
+    let (projected, flag_enums) =
         project::project_com_interface_with_flags_and_session(meta, winmd_paths, Some(session))?;
     let _output = python::render_projected_py_interface_closure(
         &projected,
@@ -151,12 +152,6 @@ pub(in crate::codegen::com) fn evaluate_complete_py_interface(
             "Bounded owned-copy projection only; full native interface remains unsupported".into(),
         );
     }
-    // Python COM does not yet emit borrowed-copy helpers or audio-context
-    // effects (Phase 3); report only exact evidence actually consumed.
-    projected.evidence_dependencies.remove_exact_families(&[
-        crate::contract_registry::ExactFamilyId::BorrowedCopy,
-        crate::contract_registry::ExactFamilyId::AudioContext,
-    ]);
     Ok(SafeInterfaceEvaluation {
         cleanup: safe_cleanup_availability_of(&projected),
         evidence_dependencies: projected.evidence_dependencies,
