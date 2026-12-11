@@ -2074,6 +2074,28 @@ impl ComBufferValue {
         matches!(self.storage, ComBufferStorage::OwnedCom { .. })
     }
 
+    pub fn has_variants(&self) -> bool {
+        matches!(self.storage, ComBufferStorage::OwnedVariants { .. })
+    }
+
+    /// Bounded zero-callback pure-ABI VARTYPE/storage check (O(n) in top-level
+    /// element count for variant arrays, with bounded pure-ABI inspection of
+    /// nested `SAFEARRAY`s; zero native COM calls or `RoOriginateErrorW`)
+    /// indicating whether this buffer may hold COM interface pointers.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        match &self.storage {
+            ComBufferStorage::InterfaceArray { values, .. } => !values.is_empty(),
+            ComBufferStorage::OwnedCom { values } => {
+                values.iter().any(|v| !matches!(v, WinRTValue::Null))
+            }
+            ComBufferStorage::VariantArray { values }
+            | ComBufferStorage::OwnedVariants { values } => {
+                values.iter().any(VariantValue::may_hold_com_interfaces)
+            }
+            _ => false,
+        }
+    }
+
     pub fn into_com_values(self) -> result::Result<Vec<WinRTValue>> {
         match self.storage {
             ComBufferStorage::OwnedCom { values } => Ok(values),

@@ -4,7 +4,8 @@
 use core::{ffi::c_void, mem::ManuallyDrop};
 use std::{
     cell::UnsafeCell,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex},
+    thread::{self, ThreadId},
 };
 
 use windows::{
@@ -41,6 +42,8 @@ use crate::result;
 const E_INVALIDARG: windows_core::HRESULT = windows_core::HRESULT(0x80070057u32 as i32);
 const E_OUTOFMEMORY: windows_core::HRESULT = windows_core::HRESULT(0x8007000Eu32 as i32);
 const MAX_SAFEARRAY_RANK: usize = 8;
+const MAX_VARIANT_INSPECT_DEPTH: usize = 16;
+const MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS: usize = 4096;
 
 fn invalid_argument(message: impl AsRef<str>) -> result::Error {
     result::Error::WindowsError(windows_core::Error::new(E_INVALIDARG, message.as_ref()))
@@ -157,8 +160,197 @@ impl std::fmt::Debug for VariantData {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReentrantLockError {
+    Poisoned,
+    ActiveNativeCall,
+    DepthOverflow,
+    NativeCallDepthOverflow,
+}
+
+struct ReentrantLockState {
+    owner: Option<ThreadId>,
+    depth: usize,
+    native_call_depth: usize,
+    #[cfg(test)]
+    waiters: usize,
+}
+
+/// Reentrant per-thread lock serializing OLEAUT32's non-thread-safe operations
+/// (`VariantCopy`, `SafeArrayAccessData`, `SafeArrayCopy`) across threads while
+/// permitting same-thread reentrant reads from synchronous COM callbacks.
+///
+/// While an owning thread holds an active native COM invocation lock
+/// (`native_call_depth > 0`), cross-thread attempts fail closed immediately
+/// instead of blocking, preventing cross-thread callback deadlocks.
+struct ReentrantThreadLock {
+    kind: &'static str,
+    state: Mutex<ReentrantLockState>,
+    available: Condvar,
+}
+
+impl ReentrantThreadLock {
+    fn new(kind: &'static str) -> Self {
+        Self {
+            kind,
+            state: Mutex::new(ReentrantLockState {
+                owner: None,
+                depth: 0,
+                native_call_depth: 0,
+                #[cfg(test)]
+                waiters: 0,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiters
+    }
+
+    fn map_lock_error(&self, error: ReentrantLockError) -> result::Error {
+        match error {
+            ReentrantLockError::Poisoned => {
+                invalid_argument(format!("{} access lock is poisoned", self.kind))
+            }
+            ReentrantLockError::ActiveNativeCall => invalid_argument(format!(
+                "{} is currently locked by an active native COM call on another thread",
+                self.kind
+            )),
+            ReentrantLockError::DepthOverflow => {
+                invalid_argument(format!("{} reentrant lock depth overflow", self.kind))
+            }
+            ReentrantLockError::NativeCallDepthOverflow => {
+                invalid_argument(format!("{} native call lock depth overflow", self.kind))
+            }
+        }
+    }
+
+    fn lock(&self) -> result::Result<ReentrantThreadGuard<'_>> {
+        self.acquire_raw(false)
+            .map_err(|error| self.map_lock_error(error))
+    }
+
+    fn lock_for_native_call(&self) -> result::Result<ReentrantThreadGuard<'_>> {
+        self.acquire_raw(true)
+            .map_err(|error| self.map_lock_error(error))
+    }
+
+    /// Pure-Rust lock acquisition that never constructs a `windows_core::Error`
+    /// (never invokes `RoOriginateErrorW`/`GetErrorInfo`) and always drops the
+    /// internal mutex guard before returning an error or notifying waiters.
+    fn acquire_raw(
+        &self,
+        for_native_call: bool,
+    ) -> std::result::Result<ReentrantThreadGuard<'_>, ReentrantLockError> {
+        let current = thread::current().id();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ReentrantLockError::Poisoned)?;
+        while let Some(owner) = guard.owner {
+            if owner == current {
+                break;
+            }
+            if guard.native_call_depth > 0 {
+                drop(guard);
+                return Err(ReentrantLockError::ActiveNativeCall);
+            }
+            #[cfg(test)]
+            {
+                guard.waiters += 1;
+            }
+            let wait_result = self.available.wait(guard);
+            #[cfg(test)]
+            {
+                guard = match wait_result {
+                    Ok(mut next) => {
+                        next.waiters -= 1;
+                        next
+                    }
+                    Err(_) => return Err(ReentrantLockError::Poisoned),
+                };
+            }
+            #[cfg(not(test))]
+            {
+                guard = wait_result.map_err(|_| ReentrantLockError::Poisoned)?;
+            }
+        }
+        let Some(next_depth) = guard.depth.checked_add(1) else {
+            drop(guard);
+            return Err(ReentrantLockError::DepthOverflow);
+        };
+        let mut escalated_to_native_call = false;
+        if for_native_call {
+            let prev_native_depth = guard.native_call_depth;
+            let Some(next_native_depth) = guard.native_call_depth.checked_add(1) else {
+                drop(guard);
+                return Err(ReentrantLockError::NativeCallDepthOverflow);
+            };
+            guard.native_call_depth = next_native_depth;
+            escalated_to_native_call = prev_native_depth == 0;
+        }
+        guard.owner = Some(current);
+        guard.depth = next_depth;
+        drop(guard);
+        if escalated_to_native_call {
+            self.available.notify_all();
+        }
+        Ok(ReentrantThreadGuard {
+            lock: self,
+            native_call: for_native_call,
+        })
+    }
+}
+
+struct ReentrantThreadGuard<'a> {
+    lock: &'a ReentrantThreadLock,
+    native_call: bool,
+}
+
+impl Drop for ReentrantThreadGuard<'_> {
+    fn drop(&mut self) {
+        let should_notify = {
+            let mut guard = self
+                .lock
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.depth = guard.depth.saturating_sub(1);
+            if self.native_call {
+                guard.native_call_depth = guard.native_call_depth.saturating_sub(1);
+            }
+            if guard.depth == 0 {
+                guard.owner = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            self.lock.available.notify_all();
+        }
+    }
+}
+
 struct VariantInner {
     raw: UnsafeCell<VARIANT>,
+    access_lock: ReentrantThreadLock,
+}
+
+pub(crate) struct VariantNativeGuard<'a> {
+    _guard: ReentrantThreadGuard<'a>,
+    raw: *const VARIANT,
+}
+
+impl VariantNativeGuard<'_> {
+    pub(crate) fn as_raw(&self) -> *const VARIANT {
+        self.raw
+    }
 }
 
 impl Drop for VariantInner {
@@ -186,6 +378,7 @@ impl VariantValue {
         Self {
             inner: Arc::new(VariantInner {
                 raw: UnsafeCell::new(raw),
+                access_lock: ReentrantThreadLock::new("VARIANT"),
             }),
         }
     }
@@ -386,7 +579,7 @@ impl VariantValue {
     }
 
     pub fn from_safe_array(value: &SafeArrayValue) -> result::Result<Self> {
-        let native = value.lock_native()?;
+        let native = value.lock_read()?;
         let copy = unsafe { SafeArrayCopy(native.as_raw()) }.map_err(windows_error)?;
         let result = Self::empty();
         unsafe {
@@ -404,7 +597,23 @@ impl VariantValue {
         unsafe { self.record().vt.0 }
     }
 
+    /// Bounded zero-callback ABI-only check indicating whether this `VARIANT`
+    /// may hold COM interface pointers. Never invokes `AddRef`,
+    /// `QueryInterface`, `Release`, `VariantCopy`, `SafeArrayAccessData`,
+    /// `SafeArrayLock`, or `RoOriginateErrorW`/`GetErrorInfo`.
+    ///
+    /// Fails closed (`true`) if the internal access lock cannot be acquired,
+    /// if the `VARTYPE` or `SAFEARRAY` header is unsupported, or if nested
+    /// `SAFEARRAY` inspection exceeds inline depth/element bounds.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        let Ok(_access) = self.inner.access_lock.acquire_raw(false) else {
+            return true;
+        };
+        raw_variant_may_hold_com_interfaces_bounded(unsafe { &*self.raw() }, 0)
+    }
+
     pub fn data(&self) -> result::Result<VariantData> {
+        let _access = self.inner.access_lock.lock()?;
         let typ = self.variant_type()?;
         let payload = unsafe { self.payload() };
         Ok(match typ {
@@ -463,6 +672,7 @@ impl VariantValue {
     }
 
     pub(crate) fn copy_raw(&self) -> result::Result<VARIANT> {
+        let _access = self.inner.access_lock.lock()?;
         self.validate_supported()?;
         let mut copy = unsafe { VariantInit() };
         if let Err(error) = unsafe { VariantCopy(&mut copy, self.raw()) } {
@@ -470,6 +680,18 @@ impl VariantValue {
             return Err(windows_error(error));
         }
         Ok(copy)
+    }
+
+    pub(crate) fn lock_native(&self) -> result::Result<VariantNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock_for_native_call()?;
+        Ok(VariantNativeGuard {
+            _guard: guard,
+            raw: self.raw(),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        self.raw() as usize
     }
 
     pub(crate) fn raw(&self) -> *const VARIANT {
@@ -586,6 +808,18 @@ struct DispatchParamsInner {
     raw: UnsafeCell<DISPPARAMS>,
     arguments: Box<[VARIANT]>,
     named_dispids: Box<[i32]>,
+    access_lock: ReentrantThreadLock,
+}
+
+pub(crate) struct DispatchParamsNativeGuard<'a> {
+    _guard: ReentrantThreadGuard<'a>,
+    raw: *mut DISPPARAMS,
+}
+
+impl DispatchParamsNativeGuard<'_> {
+    pub(crate) fn as_raw(&self) -> *mut DISPPARAMS {
+        self.raw
+    }
 }
 
 impl Drop for DispatchParamsInner {
@@ -666,6 +900,7 @@ impl DispatchParamsValue {
                 raw: UnsafeCell::new(raw),
                 arguments: native_arguments,
                 named_dispids: native_named_dispids,
+                access_lock: ReentrantThreadLock::new("DISPPARAMS"),
             }),
         })
     }
@@ -674,8 +909,25 @@ impl DispatchParamsValue {
         self.inner.arguments.len()
     }
 
+    /// Bounded zero-callback ABI-only inspection (O(n) in top-level argument
+    /// count, with bounded pure-ABI inspection of nested `SAFEARRAY`s)
+    /// indicating whether any contained argument may hold a COM interface
+    /// pointer. Never invokes COM methods or `RoOriginateErrorW`/`GetErrorInfo`.
+    ///
+    /// Fails closed (`true`) if the internal access lock cannot be acquired.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        let Ok(_access) = self.inner.access_lock.acquire_raw(false) else {
+            return true;
+        };
+        self.inner
+            .arguments
+            .iter()
+            .any(|raw| raw_variant_may_hold_com_interfaces_bounded(raw, 0))
+    }
+
     #[doc(hidden)]
     pub fn arguments(&self) -> result::Result<Vec<VariantValue>> {
+        let _access = self.inner.access_lock.lock()?;
         self.inner
             .arguments
             .iter()
@@ -691,6 +943,18 @@ impl DispatchParamsValue {
 
     pub fn named_dispids(&self) -> Vec<i32> {
         self.inner.named_dispids.iter().rev().copied().collect()
+    }
+
+    pub(crate) fn lock_native(&self) -> result::Result<DispatchParamsNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock_for_native_call()?;
+        Ok(DispatchParamsNativeGuard {
+            _guard: guard,
+            raw: self.raw_mut(),
+        })
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        self.raw_mut() as usize
     }
 
     pub(crate) fn raw_mut(&self) -> *mut DISPPARAMS {
@@ -828,24 +1092,38 @@ fn drop_excep_bstr(value: &mut ManuallyDrop<BSTR>) {
     drop(owned);
 }
 
-fn variant_type(vartype: u16) -> result::Result<VariantType> {
-    if vartype & VT_BYREF.0 != 0 {
-        return Err(invalid_argument(format!(
-            "VARIANT BYREF combinations are not supported (VARTYPE 0x{vartype:04x})"
-        )));
-    }
+fn decode_safe_array_element_type(vartype: u16) -> Option<SafeArrayElementType> {
+    Some(match vartype {
+        value if value == VT_I1.0 => SafeArrayElementType::I8,
+        value if value == VT_UI1.0 => SafeArrayElementType::U8,
+        value if value == VT_I2.0 => SafeArrayElementType::I16,
+        value if value == VT_UI2.0 => SafeArrayElementType::U16,
+        value if value == VT_I4.0 => SafeArrayElementType::I32,
+        value if value == VT_UI4.0 => SafeArrayElementType::U32,
+        value if value == VT_I8.0 => SafeArrayElementType::I64,
+        value if value == VT_UI8.0 => SafeArrayElementType::U64,
+        value if value == VT_R4.0 => SafeArrayElementType::F32,
+        value if value == VT_R8.0 => SafeArrayElementType::F64,
+        value if value == VT_BOOL.0 => SafeArrayElementType::Bool,
+        value if value == VT_BSTR.0 => SafeArrayElementType::Bstr,
+        value if value == VT_UNKNOWN.0 => SafeArrayElementType::Unknown,
+        value if value == VT_DISPATCH.0 => SafeArrayElementType::Dispatch,
+        value if value == VT_VARIANT.0 => SafeArrayElementType::Variant,
+        _ => return None,
+    })
+}
 
+fn decode_variant_type(vartype: u16) -> Option<VariantType> {
+    if vartype & VT_BYREF.0 != 0 {
+        return None;
+    }
     if vartype & VT_ARRAY.0 != 0 {
         if vartype & !(VT_ARRAY.0 | VT_TYPEMASK.0) != 0 {
-            return Err(invalid_argument(format!(
-                "unsupported VARIANT array flags in VARTYPE 0x{vartype:04x}"
-            )));
+            return None;
         }
-
-        return SafeArrayElementType::from_vartype(vartype & VT_TYPEMASK.0)
-            .map(VariantType::SafeArray);
+        return decode_safe_array_element_type(vartype & VT_TYPEMASK.0).map(VariantType::SafeArray);
     }
-    Ok(match vartype {
+    Some(match vartype {
         value if value == VT_EMPTY.0 => VariantType::Empty,
         value if value == VT_NULL.0 => VariantType::Null,
         value if value == VT_I1.0 => VariantType::I8,
@@ -864,12 +1142,175 @@ fn variant_type(vartype: u16) -> result::Result<VariantType> {
         value if value == VT_BSTR.0 => VariantType::Bstr,
         value if value == VT_UNKNOWN.0 => VariantType::Unknown,
         value if value == VT_DISPATCH.0 => VariantType::Dispatch,
-        _ => {
+        _ => return None,
+    })
+}
+
+/// Bounded zero-callback pure-ABI inspection of a raw `SAFEARRAY` indicating
+/// whether it may hold COM interface pointers. Never calls `AddRef`,
+/// `QueryInterface`, `Release`, `SafeArrayAccessData`, `SafeArrayLock`, or
+/// `RoOriginateErrorW`/`GetErrorInfo`.
+///
+/// Fails closed (`true`) on invalid ranks (`cDims == 0 || cDims > MAX_SAFEARRAY_RANK`),
+/// arithmetic overflow, mismatched `cbElements`, invalid `pvData`, scan/depth
+/// bound overflow, or unsupported nested `VARTYPE`s.
+fn raw_safe_array_may_hold_com_interfaces(
+    parray: *mut SAFEARRAY,
+    element_type: SafeArrayElementType,
+    depth: usize,
+) -> bool {
+    if parray.is_null() {
+        return false;
+    }
+    match element_type {
+        SafeArrayElementType::I8
+        | SafeArrayElementType::U8
+        | SafeArrayElementType::I16
+        | SafeArrayElementType::U16
+        | SafeArrayElementType::I32
+        | SafeArrayElementType::U32
+        | SafeArrayElementType::I64
+        | SafeArrayElementType::U64
+        | SafeArrayElementType::F32
+        | SafeArrayElementType::F64
+        | SafeArrayElementType::Bool
+        | SafeArrayElementType::Bstr => return false,
+        SafeArrayElementType::Unknown
+        | SafeArrayElementType::Dispatch
+        | SafeArrayElementType::Variant => {}
+    }
+
+    let c_dims = unsafe { (*parray).cDims } as usize;
+    if c_dims == 0 || c_dims > MAX_SAFEARRAY_RANK {
+        return true;
+    }
+    let bounds_offset = std::mem::offset_of!(SAFEARRAY, rgsabound);
+    let bounds_ptr = unsafe {
+        parray
+            .cast::<u8>()
+            .add(bounds_offset)
+            .cast::<SAFEARRAYBOUND>()
+    };
+    let mut total_elements = 1usize;
+    for dim in 0..c_dims {
+        let count = unsafe { (*bounds_ptr.add(dim)).cElements } as usize;
+        let Some(next) = total_elements.checked_mul(count) else {
+            return true;
+        };
+        total_elements = next;
+    }
+    if total_elements == 0 {
+        return false;
+    }
+    if depth >= MAX_VARIANT_INSPECT_DEPTH || total_elements > MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS {
+        return true;
+    }
+
+    let cb_elements = unsafe { (*parray).cbElements } as usize;
+    let pv_data = unsafe { (*parray).pvData };
+    match element_type {
+        SafeArrayElementType::Unknown | SafeArrayElementType::Dispatch => {
+            let elem_size = std::mem::size_of::<*mut c_void>();
+            let elem_align = std::mem::align_of::<*mut c_void>();
+            if cb_elements != elem_size
+                || pv_data.is_null()
+                || !(pv_data as usize).is_multiple_of(elem_align)
+                || total_elements
+                    .checked_mul(elem_size)
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                return true;
+            }
+            let slots = unsafe {
+                std::slice::from_raw_parts(pv_data.cast::<*mut c_void>(), total_elements)
+            };
+            slots.iter().any(|ptr| !ptr.is_null())
+        }
+        SafeArrayElementType::Variant => {
+            let elem_size = std::mem::size_of::<VARIANT>();
+            let elem_align = std::mem::align_of::<VARIANT>();
+            if cb_elements != elem_size
+                || pv_data.is_null()
+                || !(pv_data as usize).is_multiple_of(elem_align)
+                || total_elements
+                    .checked_mul(elem_size)
+                    .is_none_or(|bytes| bytes > isize::MAX as usize)
+            {
+                return true;
+            }
+            let slots =
+                unsafe { std::slice::from_raw_parts(pv_data.cast::<VARIANT>(), total_elements) };
+            slots
+                .iter()
+                .any(|slot| raw_variant_may_hold_com_interfaces_bounded(slot, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Bounded zero-callback pure-ABI inspection of a raw `VARIANT` indicating
+/// whether it may hold COM interface pointers. Never calls `AddRef`,
+/// `QueryInterface`, `Release`, `VariantCopy`, `SafeArrayAccessData`,
+/// `SafeArrayLock`, or `RoOriginateErrorW`/`GetErrorInfo`.
+///
+/// Fails closed (`true`) on unknown/unsupported `VARTYPE`s, invalid array
+/// headers, or nested `SAFEARRAY` scan/depth bound overflow.
+fn raw_variant_may_hold_com_interfaces_bounded(raw: &VARIANT, depth: usize) -> bool {
+    let record = unsafe {
+        &*((&raw.Anonymous.Anonymous as *const ManuallyDrop<VARIANT_0_0>).cast::<VARIANT_0_0>())
+    };
+    match decode_variant_type(record.vt.0) {
+        Some(
+            VariantType::Empty
+            | VariantType::Null
+            | VariantType::I8
+            | VariantType::U8
+            | VariantType::I16
+            | VariantType::U16
+            | VariantType::I32
+            | VariantType::U32
+            | VariantType::Int
+            | VariantType::UInt
+            | VariantType::I64
+            | VariantType::U64
+            | VariantType::F32
+            | VariantType::F64
+            | VariantType::Bool
+            | VariantType::Bstr,
+        ) => false,
+        Some(VariantType::Unknown) => unsafe { record.Anonymous.punkVal.is_some() },
+        Some(VariantType::Dispatch) => unsafe { record.Anonymous.pdispVal.is_some() },
+        Some(VariantType::SafeArray(element_type)) => {
+            let parray = unsafe { record.Anonymous.parray };
+            raw_safe_array_may_hold_com_interfaces(parray, element_type, depth)
+        }
+        None => true,
+    }
+}
+
+fn variant_type(vartype: u16) -> result::Result<VariantType> {
+    if let Some(typ) = decode_variant_type(vartype) {
+        return Ok(typ);
+    }
+    if vartype & VT_BYREF.0 != 0 {
+        return Err(invalid_argument(format!(
+            "VARIANT BYREF combinations are not supported (VARTYPE 0x{vartype:04x})"
+        )));
+    }
+
+    if vartype & VT_ARRAY.0 != 0 {
+        if vartype & !(VT_ARRAY.0 | VT_TYPEMASK.0) != 0 {
             return Err(invalid_argument(format!(
-                "unsupported VARIANT VARTYPE 0x{vartype:04x}"
+                "unsupported VARIANT array flags in VARTYPE 0x{vartype:04x}"
             )));
         }
-    })
+
+        return SafeArrayElementType::from_vartype(vartype & VT_TYPEMASK.0)
+            .map(VariantType::SafeArray);
+    }
+    Err(invalid_argument(format!(
+        "unsupported VARIANT VARTYPE 0x{vartype:04x}"
+    )))
 }
 
 #[cfg(test)]
@@ -979,27 +1420,10 @@ impl SafeArrayElementType {
     }
 
     fn from_vartype(vartype: u16) -> result::Result<Self> {
-        Ok(match vartype {
-            value if value == VT_I1.0 => Self::I8,
-            value if value == VT_UI1.0 => Self::U8,
-            value if value == VT_I2.0 => Self::I16,
-            value if value == VT_UI2.0 => Self::U16,
-            value if value == VT_I4.0 => Self::I32,
-            value if value == VT_UI4.0 => Self::U32,
-            value if value == VT_I8.0 => Self::I64,
-            value if value == VT_UI8.0 => Self::U64,
-            value if value == VT_R4.0 => Self::F32,
-            value if value == VT_R8.0 => Self::F64,
-            value if value == VT_BOOL.0 => Self::Bool,
-            value if value == VT_BSTR.0 => Self::Bstr,
-            value if value == VT_UNKNOWN.0 => Self::Unknown,
-            value if value == VT_DISPATCH.0 => Self::Dispatch,
-            value if value == VT_VARIANT.0 => Self::Variant,
-            _ => {
-                return Err(invalid_argument(format!(
-                    "unsupported SAFEARRAY element VARTYPE 0x{vartype:04x}"
-                )));
-            }
+        decode_safe_array_element_type(vartype).ok_or_else(|| {
+            invalid_argument(format!(
+                "unsupported SAFEARRAY element VARTYPE 0x{vartype:04x}"
+            ))
         })
     }
 }
@@ -1086,11 +1510,11 @@ struct SafeArrayInner {
     interface_iid: Option<GUID>,
     bounds: Vec<SafeArrayBound>,
     length: usize,
-    access_lock: Mutex<()>,
+    access_lock: ReentrantThreadLock,
 }
 
 pub(crate) struct SafeArrayNativeGuard<'a> {
-    _guard: MutexGuard<'a, ()>,
+    _guard: ReentrantThreadGuard<'a>,
     raw: *mut SAFEARRAY,
 }
 
@@ -1406,7 +1830,7 @@ impl SafeArrayValue {
                 interface_iid: expected_interface_iid.or(descriptor_interface_iid),
                 bounds,
                 length,
-                access_lock: Mutex::new(()),
+                access_lock: ReentrantThreadLock::new("SAFEARRAY"),
             }),
         })
     }
@@ -1431,12 +1855,23 @@ impl SafeArrayValue {
         self.len() == 0
     }
 
+    /// Bounded zero-callback pure-ABI check indicating whether this `SAFEARRAY`
+    /// may hold COM interface pointers. Never invokes `AddRef`,
+    /// `QueryInterface`, `Release`, `SafeArrayAccessData`, `SafeArrayLock`, or
+    /// `RoOriginateErrorW`/`GetErrorInfo`.
+    ///
+    /// Fails closed (`true`) if the internal access lock cannot be acquired,
+    /// if the array header is invalid, if scan/depth bounds are exceeded, or if
+    /// any nested element has an unsupported `VARTYPE`.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        let Ok(_access) = self.inner.access_lock.acquire_raw(false) else {
+            return true;
+        };
+        raw_safe_array_may_hold_com_interfaces(self.inner.raw, self.inner.element_type, 0)
+    }
+
     pub fn elements(&self) -> result::Result<Vec<SafeArrayElementValue>> {
-        let _access = self
-            .inner
-            .access_lock
-            .lock()
-            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        let _access = self.inner.access_lock.lock()?;
         let guard = unsafe { SafeArrayDataGuard::new(self.inner.raw)? };
         let read_result =
             read_safe_array_elements(guard.data, self.inner.element_type, self.inner.length);
@@ -1446,12 +1881,16 @@ impl SafeArrayValue {
         Ok(values)
     }
 
+    pub(crate) fn lock_read(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
+        let guard = self.inner.access_lock.lock()?;
+        Ok(SafeArrayNativeGuard {
+            _guard: guard,
+            raw: self.inner.raw,
+        })
+    }
+
     pub(crate) fn lock_native(&self) -> result::Result<SafeArrayNativeGuard<'_>> {
-        let guard = self
-            .inner
-            .access_lock
-            .lock()
-            .map_err(|_| invalid_argument("SAFEARRAY access lock is poisoned"))?;
+        let guard = self.inner.access_lock.lock_for_native_call()?;
         Ok(SafeArrayNativeGuard {
             _guard: guard,
             raw: self.inner.raw,
@@ -1629,8 +2068,7 @@ fn write_safe_array_elements(
                     let SafeArrayElementValue::Variant(value) = value else {
                         unreachable!("validated SAFEARRAY element kind")
                     };
-                    output.add(index).write(VariantInit());
-                    VariantCopy(output.add(index), value.raw()).map_err(windows_error)?;
+                    output.add(index).write(value.copy_raw()?);
                 }
             }
         }
@@ -2120,6 +2558,52 @@ impl PropVariantValue {
         propvariant_type(self.vartype())
     }
 
+    /// Zero-callback pure-ABI check indicating whether this `PROPVARIANT` may
+    /// hold COM interface pointers or an unsupported `VARTYPE`. Never invokes
+    /// COM methods or `RoOriginateErrorW`/`GetErrorInfo`.
+    pub fn may_hold_com_interfaces(&self) -> bool {
+        !matches!(
+            decode_propvariant_type(self.vartype()),
+            Some(
+                PropVariantType::Empty
+                    | PropVariantType::Null
+                    | PropVariantType::I8
+                    | PropVariantType::U8
+                    | PropVariantType::I16
+                    | PropVariantType::U16
+                    | PropVariantType::I32
+                    | PropVariantType::U32
+                    | PropVariantType::Int
+                    | PropVariantType::UInt
+                    | PropVariantType::I64
+                    | PropVariantType::U64
+                    | PropVariantType::F32
+                    | PropVariantType::F64
+                    | PropVariantType::Bool
+                    | PropVariantType::String
+                    | PropVariantType::Guid
+                    | PropVariantType::FileTime
+                    | PropVariantType::Blob
+                    | PropVariantType::Vector(
+                        PropVariantVectorType::I8
+                            | PropVariantVectorType::U8
+                            | PropVariantVectorType::I16
+                            | PropVariantVectorType::U16
+                            | PropVariantVectorType::I32
+                            | PropVariantVectorType::U32
+                            | PropVariantVectorType::I64
+                            | PropVariantVectorType::U64
+                            | PropVariantVectorType::F32
+                            | PropVariantVectorType::F64
+                            | PropVariantVectorType::Bool
+                            | PropVariantVectorType::String
+                            | PropVariantVectorType::Guid
+                            | PropVariantVectorType::FileTime
+                    )
+            )
+        )
+    }
+
     pub fn data(&self) -> result::Result<PropVariantData> {
         let typ = self.propvariant_type()?;
         let payload = unsafe { self.payload() };
@@ -2199,21 +2683,38 @@ impl PropVariantValue {
     }
 }
 
-fn propvariant_type(vartype: u16) -> result::Result<PropVariantType> {
+fn decode_propvariant_vector_type(vartype: u16) -> Option<PropVariantVectorType> {
+    Some(match vartype {
+        value if value == VT_I1.0 => PropVariantVectorType::I8,
+        value if value == VT_UI1.0 => PropVariantVectorType::U8,
+        value if value == VT_I2.0 => PropVariantVectorType::I16,
+        value if value == VT_UI2.0 => PropVariantVectorType::U16,
+        value if value == VT_I4.0 => PropVariantVectorType::I32,
+        value if value == VT_UI4.0 => PropVariantVectorType::U32,
+        value if value == VT_I8.0 => PropVariantVectorType::I64,
+        value if value == VT_UI8.0 => PropVariantVectorType::U64,
+        value if value == VT_R4.0 => PropVariantVectorType::F32,
+        value if value == VT_R8.0 => PropVariantVectorType::F64,
+        value if value == VT_BOOL.0 => PropVariantVectorType::Bool,
+        value if value == VT_LPWSTR.0 => PropVariantVectorType::String,
+        value if value == VT_CLSID.0 => PropVariantVectorType::Guid,
+        value if value == VT_FILETIME.0 => PropVariantVectorType::FileTime,
+        _ => return None,
+    })
+}
+
+fn decode_propvariant_type(vartype: u16) -> Option<PropVariantType> {
     if vartype & VT_BYREF.0 != 0 {
-        return Err(invalid_argument(format!(
-            "PROPVARIANT BYREF combinations are not supported (VARTYPE 0x{vartype:04x})"
-        )));
+        return None;
     }
     if vartype & VT_VECTOR.0 != 0 {
         if vartype & !(VT_VECTOR.0 | VT_TYPEMASK.0) != 0 {
-            return Err(invalid_argument(format!(
-                "unsupported PROPVARIANT vector flags in VARTYPE 0x{vartype:04x}"
-            )));
+            return None;
         }
-        return propvariant_vector_type(vartype & VT_TYPEMASK.0).map(PropVariantType::Vector);
+        return decode_propvariant_vector_type(vartype & VT_TYPEMASK.0)
+            .map(PropVariantType::Vector);
     }
-    Ok(match vartype {
+    Some(match vartype {
         value if value == VT_EMPTY.0 => PropVariantType::Empty,
         value if value == VT_NULL.0 => PropVariantType::Null,
         value if value == VT_I1.0 => PropVariantType::I8,
@@ -2233,41 +2734,44 @@ fn propvariant_type(vartype: u16) -> result::Result<PropVariantType> {
         value if value == VT_CLSID.0 => PropVariantType::Guid,
         value if value == VT_FILETIME.0 => PropVariantType::FileTime,
         value if value == VT_BLOB.0 => PropVariantType::Blob,
-        _ => {
-            return Err(invalid_argument(format!(
-                "unsupported PROPVARIANT VARTYPE 0x{vartype:04x}"
-            )));
-        }
+        _ => return None,
     })
 }
 
-fn propvariant_vector_type(vartype: u16) -> result::Result<PropVariantVectorType> {
-    Ok(match vartype {
-        value if value == VT_I1.0 => PropVariantVectorType::I8,
-        value if value == VT_UI1.0 => PropVariantVectorType::U8,
-        value if value == VT_I2.0 => PropVariantVectorType::I16,
-        value if value == VT_UI2.0 => PropVariantVectorType::U16,
-        value if value == VT_I4.0 => PropVariantVectorType::I32,
-        value if value == VT_UI4.0 => PropVariantVectorType::U32,
-        value if value == VT_I8.0 => PropVariantVectorType::I64,
-        value if value == VT_UI8.0 => PropVariantVectorType::U64,
-        value if value == VT_R4.0 => PropVariantVectorType::F32,
-        value if value == VT_R8.0 => PropVariantVectorType::F64,
-        value if value == VT_BOOL.0 => PropVariantVectorType::Bool,
-        value if value == VT_LPWSTR.0 => PropVariantVectorType::String,
-        value if value == VT_CLSID.0 => PropVariantVectorType::Guid,
-        value if value == VT_FILETIME.0 => PropVariantVectorType::FileTime,
-        value if value == VT_VARIANT.0 => {
-            return Err(invalid_argument(
-                "nested VT_VECTOR | VT_VARIANT PROPVARIANT values are not supported",
-            ));
-        }
-        _ => {
+fn propvariant_type(vartype: u16) -> result::Result<PropVariantType> {
+    if let Some(typ) = decode_propvariant_type(vartype) {
+        return Ok(typ);
+    }
+    if vartype & VT_BYREF.0 != 0 {
+        return Err(invalid_argument(format!(
+            "PROPVARIANT BYREF combinations are not supported (VARTYPE 0x{vartype:04x})"
+        )));
+    }
+    if vartype & VT_VECTOR.0 != 0 {
+        if vartype & !(VT_VECTOR.0 | VT_TYPEMASK.0) != 0 {
             return Err(invalid_argument(format!(
-                "unsupported PROPVARIANT vector element VARTYPE 0x{vartype:04x}"
+                "unsupported PROPVARIANT vector flags in VARTYPE 0x{vartype:04x}"
             )));
         }
-    })
+        return propvariant_vector_type(vartype & VT_TYPEMASK.0).map(PropVariantType::Vector);
+    }
+    Err(invalid_argument(format!(
+        "unsupported PROPVARIANT VARTYPE 0x{vartype:04x}"
+    )))
+}
+
+fn propvariant_vector_type(vartype: u16) -> result::Result<PropVariantVectorType> {
+    if let Some(typ) = decode_propvariant_vector_type(vartype) {
+        return Ok(typ);
+    }
+    if vartype == VT_VARIANT.0 {
+        return Err(invalid_argument(
+            "nested VT_VECTOR | VT_VARIANT PROPVARIANT values are not supported",
+        ));
+    }
+    Err(invalid_argument(format!(
+        "unsupported PROPVARIANT vector element VARTYPE 0x{vartype:04x}"
+    )))
 }
 
 fn write_propvariant_vector(
@@ -2839,5 +3343,562 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn reentrant_locks_allow_same_thread_and_fail_closed_cross_thread_during_native_call() {
+        let sa = SafeArrayValue::new(
+            SafeArrayElementType::I32,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::I32(10),
+                SafeArrayElementValue::I32(20),
+            ],
+        )
+        .unwrap();
+        let var = VariantValue::from_safe_array(&sa).unwrap();
+        let dp = DispatchParamsValue::new(std::slice::from_ref(&var), &[]).unwrap();
+
+        // Hold native-call locks on the current thread
+        let _sa_guard = sa.lock_native().unwrap();
+        let _var_guard = var.lock_native().unwrap();
+        let _dp_guard = dp.lock_native().unwrap();
+
+        // Same-thread reentrant reads succeed immediately
+        assert_eq!(sa.elements().unwrap().len(), 2);
+        assert!(matches!(var.data().unwrap(), VariantData::SafeArray(_)));
+        let copied = var.copy_raw().unwrap();
+        let _ = unsafe { VariantClear(&mut { copied }) };
+        assert_eq!(dp.arguments().unwrap().len(), 1);
+
+        // Cross-thread reads fail closed immediately (no hang / deadlock!)
+        let sa_ptr = &sa as *const SafeArrayValue as usize;
+        let var_ptr = &var as *const VariantValue as usize;
+        let dp_ptr = &dp as *const DispatchParamsValue as usize;
+        let worker = std::thread::spawn(move || {
+            let sa_ref = unsafe { &*(sa_ptr as *const SafeArrayValue) };
+            let var_ref = unsafe { &*(var_ptr as *const VariantValue) };
+            let dp_ref = unsafe { &*(dp_ptr as *const DispatchParamsValue) };
+            let e1 = sa_ref.elements().unwrap_err();
+            assert!(e1.message().contains("active native COM call"));
+            let e2 = var_ref.data().unwrap_err();
+            assert!(e2.message().contains("active native COM call"));
+            let e3 = var_ref.copy_raw().unwrap_err();
+            assert!(e3.message().contains("active native COM call"));
+            let e4 = dp_ref.arguments().unwrap_err();
+            assert!(e4.message().contains("active native COM call"));
+        });
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_native_call_escalation_wakes_and_fails_closed_waiting_threads() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let lock = Arc::new(ReentrantThreadLock::new("SAFEARRAY"));
+        let read_guard = lock.lock().unwrap();
+
+        let (done_tx1, done_rx1) = mpsc::channel();
+        let waiter_lock1 = Arc::clone(&lock);
+        let waiter1 = std::thread::spawn(move || {
+            let result = waiter_lock1.lock();
+            let _ = done_tx1.send(result.err().map(|err| err.message()));
+        });
+
+        let (done_tx2, done_rx2) = mpsc::channel();
+        let waiter_lock2 = Arc::clone(&lock);
+        let waiter2 = std::thread::spawn(move || {
+            let result = waiter_lock2.lock_for_native_call();
+            let _ = done_tx2.send(result.err().map(|err| err.message()));
+        });
+
+        // Deterministically wait until both contenders are parked on the Condvar.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock.waiter_count() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for contender threads to park on ReentrantThreadLock"
+            );
+            std::thread::yield_now();
+        }
+
+        // Reentrantly escalate native_call_depth 0 -> 1 on Thread A; both parked
+        // waiters must wake promptly and fail closed while Thread A still holds
+        // both guards.
+        let native_guard = lock.lock_for_native_call().unwrap();
+
+        for (label, rx) in [("ordinary lock", done_rx1), ("native call lock", done_rx2)] {
+            let msg = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!("{label} contender did not wake promptly on 0 -> 1 native_call_depth escalation")
+                })
+                .unwrap_or_else(|| panic!("{label} contender unexpectedly acquired lock"));
+            assert!(
+                msg.contains("active native COM call"),
+                "unexpected error for {label}: {msg}"
+            );
+        }
+
+        waiter1.join().unwrap();
+        waiter2.join().unwrap();
+        drop(native_guard);
+        drop(read_guard);
+    }
+
+    #[test]
+    fn variant_and_dispatch_params_may_hold_com_interfaces_is_zero_callback_and_accurate() {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, E_POINTER};
+        use windows::Win32::System::Com::{IDispatch_Vtbl, ITypeInfo};
+        use windows::Win32::System::Variant::VT_DATE;
+        use windows_core::{HRESULT, IUnknown_Vtbl, PCWSTR};
+
+        #[repr(C)]
+        struct ProbeDispatch {
+            vtable: *const IDispatch_Vtbl,
+            ref_count: AtomicU32,
+            qi_calls: Arc<AtomicU32>,
+            addref_calls: Arc<AtomicU32>,
+            release_calls: Arc<AtomicU32>,
+        }
+
+        unsafe extern "system" fn probe_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.qi_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            if out.is_null() {
+                return E_POINTER;
+            }
+            if !iid.is_null() {
+                let requested = unsafe { *iid };
+                if requested == IUnknown::IID || requested == IDispatch::IID {
+                    unsafe {
+                        probe_addref(this);
+                        *out = this;
+                    }
+                    return HRESULT(0);
+                }
+            }
+            unsafe { *out = std::ptr::null_mut() };
+            E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn probe_addref(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.addref_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            obj.ref_count.fetch_add(1, AtomicOrdering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn probe_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<ProbeDispatch>() };
+            obj.release_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            let remaining = obj.ref_count.fetch_sub(1, AtomicOrdering::SeqCst) - 1;
+            if remaining == 0 {
+                drop(unsafe { Box::from_raw(this.cast::<ProbeDispatch>()) });
+            }
+            remaining
+        }
+
+        unsafe extern "system" fn probe_get_type_info_count(
+            _this: *mut c_void,
+            pctinfo: *mut u32,
+        ) -> HRESULT {
+            if !pctinfo.is_null() {
+                unsafe { *pctinfo = 0 };
+            }
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_get_type_info(
+            _this: *mut c_void,
+            _itinfo: u32,
+            _lcid: u32,
+            pptinfo: *mut *mut c_void,
+        ) -> HRESULT {
+            if !pptinfo.is_null() {
+                unsafe { *pptinfo = std::ptr::null_mut() };
+            }
+            let _ = std::mem::size_of::<ITypeInfo>();
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_get_ids_of_names(
+            _this: *mut c_void,
+            _riid: *const GUID,
+            _rgsznames: *const PCWSTR,
+            _cnames: u32,
+            _lcid: u32,
+            _rgdispid: *mut i32,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        unsafe extern "system" fn probe_invoke(
+            _this: *mut c_void,
+            _dispidmember: i32,
+            _riid: *const GUID,
+            _lcid: u32,
+            _wflags: windows::Win32::System::Com::DISPATCH_FLAGS,
+            _pdispparams: *const DISPPARAMS,
+            _pvarresult: *mut VARIANT,
+            _pexcepinfo: *mut EXCEPINFO,
+            _puargerr: *mut u32,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        static PROBE_DISPATCH_VTBL: IDispatch_Vtbl = IDispatch_Vtbl {
+            base__: IUnknown_Vtbl {
+                QueryInterface: probe_qi,
+                AddRef: probe_addref,
+                Release: probe_release,
+            },
+            GetTypeInfoCount: probe_get_type_info_count,
+            GetTypeInfo: probe_get_type_info,
+            GetIDsOfNames: probe_get_ids_of_names,
+            Invoke: probe_invoke,
+        };
+
+        let qi_calls = Arc::new(AtomicU32::new(0));
+        let addref_calls = Arc::new(AtomicU32::new(0));
+        let release_calls = Arc::new(AtomicU32::new(0));
+        let raw = Box::into_raw(Box::new(ProbeDispatch {
+            vtable: &PROBE_DISPATCH_VTBL,
+            ref_count: AtomicU32::new(1),
+            qi_calls: Arc::clone(&qi_calls),
+            addref_calls: Arc::clone(&addref_calls),
+            release_calls: Arc::clone(&release_calls),
+        }))
+        .cast::<c_void>();
+        let unk = unsafe { IUnknown::from_raw(raw) };
+
+        // Scalars & null interface variants -> false
+        assert!(!VariantValue::empty().may_hold_com_interfaces());
+        assert!(!VariantValue::null().may_hold_com_interfaces());
+        assert!(!VariantValue::from_i32(7).may_hold_com_interfaces());
+        assert!(
+            !VariantValue::from_bstr("hi")
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        let var_unk_null = VariantValue::from_unknown(None);
+        let var_disp_null = VariantValue::from_dispatch(None).unwrap();
+        assert!(!var_unk_null.may_hold_com_interfaces());
+        assert!(!var_disp_null.may_hold_com_interfaces());
+
+        // Non-null VT_UNKNOWN / VT_DISPATCH -> true with ZERO COM callbacks!
+        let var_unk = VariantValue::from_unknown(Some(&unk));
+        let var_disp = VariantValue::from_dispatch(Some(&unk)).unwrap();
+        let dp_null_only = DispatchParamsValue::new(
+            &[
+                var_unk_null.clone(),
+                var_disp_null.clone(),
+                VariantValue::from_i32(7),
+            ],
+            &[],
+        )
+        .unwrap();
+        let dp_with_com =
+            DispatchParamsValue::new(&[var_unk_null.clone(), var_unk.clone()], &[]).unwrap();
+
+        qi_calls.store(0, AtomicOrdering::SeqCst);
+        addref_calls.store(0, AtomicOrdering::SeqCst);
+        release_calls.store(0, AtomicOrdering::SeqCst);
+
+        assert!(var_unk.may_hold_com_interfaces());
+        assert!(var_disp.may_hold_com_interfaces());
+        assert!(!dp_null_only.may_hold_com_interfaces());
+        assert!(dp_with_com.may_hold_com_interfaces());
+
+        assert_eq!(qi_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(addref_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(release_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // Scalar SAFEARRAY in VARIANT -> false
+        let sa_i32 = SafeArrayValue::new(
+            SafeArrayElementType::I32,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![SafeArrayElementValue::I32(1), SafeArrayElementValue::I32(2)],
+        )
+        .unwrap();
+        assert!(
+            !VariantValue::from_safe_array(&sa_i32)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+
+        // Empty 1D and 2D SAFEARRAY(VARIANT) / SAFEARRAY(UNKNOWN) in VARIANT -> false
+        let sa_empty_var_1d = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 0).unwrap()],
+            vec![],
+        )
+        .unwrap();
+        let sa_empty_var_2d = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![
+                SafeArrayBound::new(0, 3).unwrap(),
+                SafeArrayBound::new(0, 0).unwrap(),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let sa_empty_unk = SafeArrayValue::new(
+            SafeArrayElementType::Unknown,
+            vec![SafeArrayBound::new(0, 0).unwrap()],
+            vec![],
+        )
+        .unwrap();
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_var_1d)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_var_2d)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        assert!(
+            !VariantValue::from_safe_array(&sa_empty_unk)
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+
+        // Pure-scalar / null-interface / nested pure-scalar SAFEARRAY(VARIANT) -> false (zero callbacks!)
+        let sa_scalar_var = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::Variant(VariantValue::from_i32(7)),
+                SafeArrayElementValue::Variant(VariantValue::from_unknown(None)),
+            ],
+        )
+        .unwrap();
+        let var_nested_scalar = VariantValue::from_safe_array(&sa_scalar_var).unwrap();
+        let sa_nested_scalar = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 1).unwrap()],
+            vec![SafeArrayElementValue::Variant(var_nested_scalar.clone())],
+        )
+        .unwrap();
+        let sa_unk_nulls = SafeArrayValue::new(
+            SafeArrayElementType::Unknown,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::Unknown(None),
+                SafeArrayElementValue::Unknown(None),
+            ],
+        )
+        .unwrap();
+        assert!(!sa_scalar_var.may_hold_com_interfaces());
+        assert!(!var_nested_scalar.may_hold_com_interfaces());
+        assert!(!sa_nested_scalar.may_hold_com_interfaces());
+        assert!(!sa_unk_nulls.may_hold_com_interfaces());
+
+        // Mixed SAFEARRAY(VARIANT) [scalar, non_null_unk] & SAFEARRAY(IUnknown) [None, Some(&unk)] -> true (zero callbacks!)
+        let sa_mixed_var = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::Variant(VariantValue::from_i32(7)),
+                SafeArrayElementValue::Variant(var_unk.clone()),
+            ],
+        )
+        .unwrap();
+        let var_mixed_sa = VariantValue::from_safe_array(&sa_mixed_var).unwrap();
+        let sa_unk_non_null = SafeArrayValue::new(
+            SafeArrayElementType::Unknown,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::Unknown(None),
+                SafeArrayElementValue::Unknown(Some(unk.clone())),
+            ],
+        )
+        .unwrap();
+
+        qi_calls.store(0, AtomicOrdering::SeqCst);
+        addref_calls.store(0, AtomicOrdering::SeqCst);
+        release_calls.store(0, AtomicOrdering::SeqCst);
+
+        assert!(sa_mixed_var.may_hold_com_interfaces());
+        assert!(var_mixed_sa.may_hold_com_interfaces());
+        assert!(sa_unk_non_null.may_hold_com_interfaces());
+        assert_eq!(qi_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(addref_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(release_calls.load(AtomicOrdering::SeqCst), 0);
+
+        // SAFEARRAY(VARIANT) containing unsupported [VT_DATE, scalar] fails closed -> true
+        let sa_with_date = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, 2).unwrap()],
+            vec![
+                SafeArrayElementValue::Variant(VariantValue::from_i32(1)),
+                SafeArrayElementValue::Variant(VariantValue::from_i32(2)),
+            ],
+        )
+        .unwrap();
+        unsafe {
+            let guard = SafeArrayDataGuard::new(sa_with_date.inner.raw).unwrap();
+            let first = &mut *guard.data.cast::<VARIANT>();
+            set_variant_vartype_for_test(first, VT_DATE.0);
+            guard.finish().unwrap();
+        }
+        assert!(sa_with_date.may_hold_com_interfaces());
+
+        // Oversized SAFEARRAY(VARIANT) (> MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS) fails closed -> true
+        let oversized_count = MAX_SAFEARRAY_INLINE_SCAN_ELEMENTS + 1;
+        let sa_oversized = SafeArrayValue::new(
+            SafeArrayElementType::Variant,
+            vec![SafeArrayBound::new(0, oversized_count as u32).unwrap()],
+            (0..oversized_count)
+                .map(|_| SafeArrayElementValue::Variant(VariantValue::from_i32(1)))
+                .collect(),
+        )
+        .unwrap();
+        assert!(sa_oversized.may_hold_com_interfaces());
+
+        // PROPVARIANT: supported scalar/vector -> false; unsupported VT_DATE -> true
+        assert!(!PropVariantValue::from_u32(42).may_hold_com_interfaces());
+        assert!(
+            !PropVariantValue::from_string("ok")
+                .unwrap()
+                .may_hold_com_interfaces()
+        );
+        let pv_unsupported = PropVariantValue::empty();
+        unsafe { pv_unsupported.set_vartype(VT_DATE) };
+        assert!(pv_unsupported.may_hold_com_interfaces());
+
+        // Verify ZERO RoOriginateErrorW / GetErrorInfo side effects on unsupported VARTYPE,
+        // rank-0 SAFEARRAY, unsupported PROPVARIANT, and contended lock_native()!
+        windows_link::link!("oleaut32.dll" "system" fn SetErrorInfo(
+            reserved: u32,
+            error_info: *mut c_void
+        ) -> HRESULT);
+        windows_link::link!("oleaut32.dll" "system" fn GetErrorInfo(
+            reserved: u32,
+            error_info: *mut *mut c_void
+        ) -> HRESULT);
+        windows_link::link!("oleaut32.dll" "system" fn CreateErrorInfo(
+            create_error_info: *mut *mut c_void
+        ) -> HRESULT);
+
+        let mut raw_date = unsafe { VariantInit() };
+        unsafe { set_variant_vartype_for_test(&mut raw_date, VT_DATE.0) };
+
+        let mut rank0_sa: SAFEARRAY = unsafe { std::mem::zeroed() };
+        rank0_sa.cDims = 0;
+        let mut raw_rank0_var = ManuallyDrop::new(unsafe { VariantInit() });
+        unsafe {
+            let record = &mut *((&mut raw_rank0_var.Anonymous.Anonymous
+                as *mut ManuallyDrop<VARIANT_0_0>)
+                .cast::<VARIANT_0_0>());
+            record.vt = VARENUM(VT_ARRAY.0 | VT_VARIANT.0);
+            record.Anonymous.parray = &mut rank0_sa;
+        }
+
+        let var_contended = VariantValue::from_i32(9);
+        let sa_contended = SafeArrayValue::new(
+            SafeArrayElementType::I32,
+            vec![SafeArrayBound::new(0, 1).unwrap()],
+            vec![SafeArrayElementValue::I32(1)],
+        )
+        .unwrap();
+        let dp_contended =
+            DispatchParamsValue::new(std::slice::from_ref(&var_contended), &[]).unwrap();
+        let _var_guard = var_contended.lock_native().unwrap();
+        let _sa_guard = sa_contended.lock_native().unwrap();
+        let _dp_guard = dp_contended.lock_native().unwrap();
+
+        let var_c_ptr = &var_contended as *const VariantValue as usize;
+        let sa_c_ptr = &sa_contended as *const SafeArrayValue as usize;
+        let dp_c_ptr = &dp_contended as *const DispatchParamsValue as usize;
+        let raw_date_ptr = &raw_date as *const VARIANT as usize;
+        let raw_rank0_ptr = (&*raw_rank0_var) as *const VARIANT as usize;
+        let pv_u_ptr = &pv_unsupported as *const PropVariantValue as usize;
+
+        std::thread::spawn(move || {
+            let mut apt =
+                crate::com::enter_com_apartment(crate::com::ApartmentType::SingleThreaded)
+                    .expect("enter STA")
+                    .into_explicit();
+
+            let check_all = || {
+                assert!(raw_variant_may_hold_com_interfaces_bounded(
+                    unsafe { &*(raw_date_ptr as *const VARIANT) },
+                    0
+                ));
+                assert!(raw_variant_may_hold_com_interfaces_bounded(
+                    unsafe { &*(raw_rank0_ptr as *const VARIANT) },
+                    0
+                ));
+                assert!(
+                    unsafe { &*(pv_u_ptr as *const PropVariantValue) }.may_hold_com_interfaces()
+                );
+                assert!(unsafe { &*(var_c_ptr as *const VariantValue) }.may_hold_com_interfaces());
+                assert!(unsafe { &*(sa_c_ptr as *const SafeArrayValue) }.may_hold_com_interfaces());
+                assert!(
+                    unsafe { &*(dp_c_ptr as *const DispatchParamsValue) }.may_hold_com_interfaces()
+                );
+            };
+
+            // (a) With cleared TLS IErrorInfo, GetErrorInfo(0) must still return None (S_FALSE).
+            assert_eq!(unsafe { SetErrorInfo(0, std::ptr::null_mut()) }, HRESULT(0));
+            check_all();
+            let mut out_err = std::ptr::null_mut();
+            let hr = unsafe { GetErrorInfo(0, &mut out_err) };
+            assert_eq!(hr, HRESULT(1), "expected S_FALSE with empty TLS IErrorInfo");
+            assert!(out_err.is_null());
+
+            // (b) With a live sentinel IErrorInfo installed in TLS, classifiers must NOT
+            //     call RoOriginateErrorW or GetErrorInfo (sentinel pointer stays intact!).
+            let mut create_raw = std::ptr::null_mut();
+            assert_eq!(unsafe { CreateErrorInfo(&mut create_raw) }, HRESULT(0));
+            let create_unk = unsafe { IUnknown::from_raw(create_raw) };
+            let sentinel: windows::Win32::System::Com::IErrorInfo =
+                create_unk.cast().expect("QI IErrorInfo");
+            let sentinel_raw = sentinel.as_raw();
+            assert_eq!(unsafe { SetErrorInfo(0, sentinel_raw) }, HRESULT(0));
+
+            check_all();
+
+            let mut taken_raw = std::ptr::null_mut();
+            assert_eq!(unsafe { GetErrorInfo(0, &mut taken_raw) }, HRESULT(0));
+            assert_eq!(
+                taken_raw, sentinel_raw,
+                "may_hold_com_interfaces() must not disturb thread-local IErrorInfo"
+            );
+            drop(unsafe { IUnknown::from_raw(taken_raw) });
+            drop(sentinel);
+            drop(create_unk);
+            apt.dispose().expect("dispose STA");
+        })
+        .join()
+        .unwrap();
+
+        drop(_dp_guard);
+        drop(_sa_guard);
+        drop(_var_guard);
+        let _ = unsafe { VariantClear(&mut raw_date) };
+
+        drop(sa_oversized);
+        drop(sa_with_date);
+        drop(sa_unk_non_null);
+        drop(var_mixed_sa);
+        drop(sa_mixed_var);
+        drop(sa_unk_nulls);
+        drop(sa_nested_scalar);
+        drop(var_nested_scalar);
+        drop(sa_scalar_var);
+        drop(dp_with_com);
+        drop(dp_null_only);
+        drop(var_disp);
+        drop(var_unk);
+        drop(unk);
     }
 }

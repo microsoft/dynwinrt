@@ -21,6 +21,13 @@ use pyo3::types::PySequence;
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
 use windows::core::{IUnknown, Interface as _};
 
+use crate::com_automation::{
+    DynComAudioFormat, DynComDispatchInvokeResult, DynComDispatchParams, DynComExcepInfo,
+    DynComFormatEtc, DynComPropVariant, DynComSafeArray, DynComSafeArrayBound, DynComStatStg,
+    DynComStgMedium, DynComVariant, NativeSend, drain_com_apartment_automation,
+    has_pending_apartment_automation, safe_array_element_type_from_name,
+    value_has_com_interfaces_off_gil, variant_has_com_interfaces_off_gil,
+};
 use crate::com_input::{
     ApartmentArg, CLSCTX_ALL, CLSCTX_INPROC_HANDLER, CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER,
     CLSCTX_REMOTE_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, ClsCtxArg,
@@ -134,6 +141,9 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         if drain_com_apartment_allocations(py)? {
             drained_any = true;
         }
+        if drain_com_apartment_automation(py)? {
+            drained_any = true;
+        }
         if drain_com_apartment_values(py)? {
             drained_any = true;
         }
@@ -142,6 +152,7 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         }
         if has_pending_apartment_capsules()
             || has_pending_apartment_allocations()
+            || has_pending_apartment_automation()
             || has_pending_apartment_values()
         {
             continue;
@@ -887,6 +898,100 @@ impl DynComType {
     }
 
     #[staticmethod]
+    fn variant() -> Self {
+        Self::new(dynwinrt::com::Type::variant(), "variant", false)
+    }
+
+    #[staticmethod]
+    fn variant_by_value() -> Self {
+        Self::new(
+            dynwinrt::com::Type::variant_by_value(),
+            "variant_by_value",
+            false,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (element_type=None, *, interface_iid=None, nullable=false))]
+    fn safe_array(
+        element_type: Option<&str>,
+        interface_iid: Option<&Bound<'_, PyAny>>,
+        nullable: bool,
+    ) -> PyResult<Self> {
+        let Some(elem_name) = element_type else {
+            if interface_iid.is_some() || nullable {
+                return Err(PyValueError::new_err(
+                    "safe_array() with interface_iid or nullable=True requires an explicit element_type",
+                ));
+            }
+            return Ok(Self::new(
+                dynwinrt::com::Type::safe_array(),
+                "safe_array",
+                false,
+            ));
+        };
+        let elem = safe_array_element_type_from_name(elem_name)?;
+        let iid = interface_iid
+            .map(|v| parse_guid(v, "interface_iid"))
+            .transpose()?;
+        let typ = match (iid, nullable) {
+            (Some(iid), false) if elem == dynwinrt::com::SafeArrayElementType::Unknown => {
+                dynwinrt::com::Type::typed_interface_safe_array(iid)
+            }
+            (Some(iid), true) if elem == dynwinrt::com::SafeArrayElementType::Unknown => {
+                dynwinrt::com::Type::nullable_typed_interface_safe_array(iid)
+            }
+            (Some(_), _) => {
+                return Err(PyValueError::new_err(
+                    "Exact SAFEARRAY interface_iid requires element_type='unknown'",
+                ));
+            }
+            (None, false) => dynwinrt::com::Type::typed_safe_array(elem),
+            (None, true) => dynwinrt::com::Type::nullable_typed_safe_array(elem),
+        };
+        Ok(Self::new(typ, "safe_array", false))
+    }
+
+    #[staticmethod]
+    fn prop_variant() -> Self {
+        Self::new(dynwinrt::com::Type::prop_variant(), "prop_variant", false)
+    }
+
+    #[staticmethod]
+    fn dispatch_params() -> Self {
+        Self::new(
+            dynwinrt::com::Type::dispatch_params(),
+            "dispatch_params",
+            false,
+        )
+    }
+
+    #[staticmethod]
+    fn excep_info() -> Self {
+        Self::new(dynwinrt::com::Type::excep_info(), "excep_info", false)
+    }
+
+    #[staticmethod]
+    fn stat_stg() -> Self {
+        Self::new(dynwinrt::com::Type::stat_stg(), "stat_stg", false)
+    }
+
+    #[staticmethod]
+    fn format_etc() -> Self {
+        Self::new(dynwinrt::com::Type::format_etc(), "format_etc", false)
+    }
+
+    #[staticmethod]
+    fn stg_medium() -> Self {
+        Self::new(dynwinrt::com::Type::stg_medium(), "stg_medium", false)
+    }
+
+    #[staticmethod]
+    fn audio_format() -> Self {
+        Self::new(dynwinrt::com::Type::audio_format(), "audio_format", false)
+    }
+
+    #[staticmethod]
     fn data_pointer() -> Self {
         Self::new(dynwinrt::com::Type::pointer(), "data_pointer", true)
     }
@@ -939,6 +1044,7 @@ enum SigReturnMeta {
     HResult,
     SemanticHResult,
     EnumeratorNextHResult,
+    DispatchInvokeHResult,
     Void,
     Direct(PyOutputContract),
 }
@@ -1018,7 +1124,8 @@ impl DynComMethodSig {
 
         let mut output_contracts = Vec::new();
         match self.return_meta {
-            SigReturnMeta::HResult | SigReturnMeta::Void => {}
+            SigReturnMeta::HResult | SigReturnMeta::Void | SigReturnMeta::DispatchInvokeHResult => {
+            }
             SigReturnMeta::SemanticHResult | SigReturnMeta::EnumeratorNextHResult => {
                 output_contracts.push(PyOutputContract::Default);
             }
@@ -1316,6 +1423,25 @@ impl DynComMethodSig {
         next
     }
 
+    fn capture_dispatch_invoke_hresult(&self) -> Self {
+        let mut next = self.clone();
+        next.native = next.native.capture_dispatch_invoke_hresult();
+        next.return_meta = SigReturnMeta::DispatchInvokeHResult;
+        next
+    }
+
+    fn canonical_format_etc_result(
+        &self,
+        input_param_index: &Bound<'_, PyAny>,
+        output_param_index: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let input = parse_usize(input_param_index, "input_param_index")?;
+        let output = parse_usize(output_param_index, "output_param_index")?;
+        let mut next = self.clone();
+        next.native = next.native.canonical_format_etc_result(input, output);
+        Ok(next)
+    }
+
     fn void_return(&self) -> Self {
         let mut next = self.clone();
         next.native = next.native.returns_void();
@@ -1499,13 +1625,13 @@ impl DetachedInvokeCleanup {
 }
 
 impl DynComMethodHandle {
-    fn invoke_common(
+    fn prepare_invoke_cleanup(
         &self,
         py: Python<'_>,
         receiver: &Bound<'_, DynComValue>,
         args: Option<&Bound<'_, PyAny>>,
         operation: &str,
-    ) -> PyResult<Vec<DynComValue>> {
+    ) -> PyResult<(*mut c_void, DetachedInvokeCleanup)> {
         drain_foreign_com_drops(Some(py));
         let (raw_obj, receiver_pin) = receiver.get().pin_receiver_raw(operation)?;
         let mut pinned_args = Vec::new();
@@ -1553,8 +1679,19 @@ impl DynComMethodHandle {
             detach_native(py, cleanup, DetachedInvokeCleanup::release);
             return Err(err);
         }
+        Ok((raw_obj, cleanup))
+    }
+
+    fn invoke_common(
+        &self,
+        py: Python<'_>,
+        receiver: &Bound<'_, DynComValue>,
+        args: Option<&Bound<'_, PyAny>>,
+        operation: &str,
+    ) -> PyResult<Vec<DynComValue>> {
+        let (raw_obj, cleanup) = self.prepare_invoke_cleanup(py, receiver, args, operation)?;
         let method = &self.inner;
-        let raw_results = detach_native(
+        let (raw_results, cleanup) = detach_native(
             py,
             (method, RawComPtr(raw_obj), cleanup),
             move |(method, raw_obj, mut cleanup)| {
@@ -1570,12 +1707,30 @@ impl DynComMethodHandle {
                     method.invoke_values_with_output_kinds(raw_obj.0, native_args.as_slice())
                 };
                 drop(native_args);
-                cleanup.release();
-                res
+                // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until all
+                // returned outputs are published and registered in the apartment.
+                let classified = res.map(|pairs| {
+                    NativeSend(
+                        pairs
+                            .into_iter()
+                            .map(|(value, kind)| {
+                                let has_com = value_has_com_interfaces_off_gil(&value);
+                                (value, kind, has_com)
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                });
+                (classified, cleanup)
             },
-        )
-        .map_err(map_com_error)?;
-        DynComValue::from_invoke_outputs(raw_results, &self.output_contracts)
+        );
+        let published = match raw_results {
+            Ok(pairs) => {
+                DynComValue::from_invoke_outputs_detached(py, pairs.0, &self.output_contracts)
+            }
+            Err(err) => Err(map_com_error(err)),
+        };
+        detach_native(py, cleanup, DetachedInvokeCleanup::release);
+        published
     }
 }
 
@@ -1605,6 +1760,76 @@ impl DynComMethodHandle {
         args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Vec<DynComValue>> {
         self.invoke_common(py, receiver, args, "DynComMethodHandle.invoke_all()")
+    }
+
+    #[pyo3(signature = (receiver, args=None))]
+    fn invoke_dispatch(
+        &self,
+        py: Python<'_>,
+        receiver: &Bound<'_, DynComValue>,
+        args: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<DynComDispatchInvokeResult> {
+        let (raw_obj, cleanup) = self.prepare_invoke_cleanup(
+            py,
+            receiver,
+            args,
+            "DynComMethodHandle.invoke_dispatch()",
+        )?;
+        let method = &self.inner;
+        let (captured, cleanup) = detach_native(
+            py,
+            (method, RawComPtr(raw_obj), cleanup),
+            move |(method, raw_obj, mut cleanup)| {
+                let native_args: Vec<dynwinrt::com::Value> = cleanup
+                    .pinned_args
+                    .drain(..)
+                    .map(|arg| match arg {
+                        PinnedComArg::Owned(v) => v,
+                        PinnedComArg::Shared(arc) => arc.0.clone(),
+                    })
+                    .collect();
+                let res = unsafe { method.invoke_dispatch(raw_obj.0, native_args.as_slice()) };
+                drop(native_args);
+                // Keep `receiver_pin` and `arg_pins` alive in `cleanup` until the
+                // invoke result is published and apartment-tracked.
+                let classified = res.map(|invoke_result| {
+                    let (hresult, result, excep_info, arg_err, finalization_error) =
+                        invoke_result.into_parts();
+                    let result_has_com = result
+                        .as_ref()
+                        .is_some_and(variant_has_com_interfaces_off_gil);
+                    NativeSend((
+                        hresult,
+                        result,
+                        result_has_com,
+                        excep_info,
+                        arg_err,
+                        finalization_error.map(|e| e.message()),
+                    ))
+                });
+                (classified, cleanup)
+            },
+        );
+        let published = match captured {
+            Ok(NativeSend((
+                hresult,
+                result,
+                result_has_com,
+                excep_info,
+                arg_err,
+                finalization_error,
+            ))) => DynComDispatchInvokeResult::from_core(
+                hresult,
+                result,
+                result_has_com,
+                excep_info,
+                arg_err,
+                finalization_error,
+            ),
+            Err(err) => Err(map_com_error(err)),
+        };
+        detach_native(py, cleanup, DetachedInvokeCleanup::release);
+        published
     }
 }
 
@@ -2474,6 +2699,17 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_class::<DynComNativeUnion>()?;
     m.add_class::<DynComOwnedHandle>()?;
     m.add_class::<DynComAllocation>()?;
+    m.add_class::<DynComVariant>()?;
+    m.add_class::<DynComSafeArrayBound>()?;
+    m.add_class::<DynComSafeArray>()?;
+    m.add_class::<DynComPropVariant>()?;
+    m.add_class::<DynComDispatchParams>()?;
+    m.add_class::<DynComExcepInfo>()?;
+    m.add_class::<DynComDispatchInvokeResult>()?;
+    m.add_class::<DynComStatStg>()?;
+    m.add_class::<DynComFormatEtc>()?;
+    m.add_class::<DynComStgMedium>()?;
+    m.add_class::<DynComAudioFormat>()?;
     m.add_class::<DynComType>()?;
     m.add_class::<DynComMethodSig>()?;
     m.add_class::<DynComInterface>()?;

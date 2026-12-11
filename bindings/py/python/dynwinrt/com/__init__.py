@@ -26,6 +26,17 @@ DynComNativeStructArray = _native_com.DynComNativeStructArray
 DynComNativeUnion = _native_com.DynComNativeUnion
 DynComOwnedHandle = _native_com.DynComOwnedHandle
 DynComAllocation = _native_com.DynComAllocation
+DynComVariant = _native_com.DynComVariant
+DynComSafeArrayBound = _native_com.DynComSafeArrayBound
+DynComSafeArray = _native_com.DynComSafeArray
+DynComPropVariant = _native_com.DynComPropVariant
+DynComDispatchParams = _native_com.DynComDispatchParams
+DynComExcepInfo = _native_com.DynComExcepInfo
+DynComDispatchInvokeResult = _native_com.DynComDispatchInvokeResult
+DynComStatStg = _native_com.DynComStatStg
+DynComFormatEtc = _native_com.DynComFormatEtc
+DynComStgMedium = _native_com.DynComStgMedium
+DynComAudioFormat = _native_com.DynComAudioFormat
 initialize_com = _native_com.initialize_com
 uninitialize_com = _native_com.uninitialize_com
 to_capsule = _native_com.to_capsule
@@ -47,6 +58,17 @@ __all__ = [
     "DynComNativeUnion",
     "DynComOwnedHandle",
     "DynComAllocation",
+    "DynComVariant",
+    "DynComSafeArrayBound",
+    "DynComSafeArray",
+    "DynComPropVariant",
+    "DynComDispatchParams",
+    "DynComExcepInfo",
+    "DynComDispatchInvokeResult",
+    "DynComStatStg",
+    "DynComFormatEtc",
+    "DynComStgMedium",
+    "DynComAudioFormat",
     "initialize_com",
     "uninitialize_com",
     "project_as",

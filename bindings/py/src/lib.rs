@@ -8,6 +8,7 @@ use pyo3::prelude::*;
 mod array_buffer;
 mod async_runtime;
 mod com;
+mod com_automation;
 mod com_input;
 mod com_resources;
 mod com_structs;
