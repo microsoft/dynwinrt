@@ -177,9 +177,24 @@ fn py_any_to_json(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json
     )))
 }
 
+fn map_raw_error(error: dynwinrt::com::raw::RawError) -> PyErr {
+    use dynwinrt::com::raw::RawErrorKind;
+    match error.kind() {
+        RawErrorKind::Overflow => PyOverflowError::new_err(error.into_message()),
+        RawErrorKind::InvalidArgument | RawErrorKind::OutOfBounds => {
+            PyValueError::new_err(error.into_message())
+        }
+        RawErrorKind::Released
+        | RawErrorKind::WrongThread
+        | RawErrorKind::Poisoned
+        | RawErrorKind::AllocationFailed => PyRuntimeError::new_err(error.into_message()),
+    }
+}
+
 fn descriptor_to_json(descriptor: &Bound<'_, PyAny>) -> PyResult<(String, serde_json::Value)> {
     if let Ok(text) = descriptor.cast::<PyString>() {
         let raw = text.to_str()?;
+        dynwinrt::com::raw::validate_descriptor_size(raw).map_err(map_raw_error)?;
         let root: serde_json::Value = serde_json::from_str(raw).map_err(|err| {
             PyValueError::new_err(format!("Invalid native descriptor JSON: {err}"))
         })?;
@@ -190,6 +205,7 @@ fn descriptor_to_json(descriptor: &Bound<'_, PyAny>) -> PyResult<(String, serde_
         let serialized = serde_json::to_string(&root).map_err(|err| {
             PyValueError::new_err(format!("Failed to serialize native descriptor: {err}"))
         })?;
+        dynwinrt::com::raw::validate_descriptor_size(&serialized).map_err(map_raw_error)?;
         return Ok((serialized, root));
     }
     Err(PyTypeError::new_err(format!(
@@ -199,321 +215,24 @@ fn descriptor_to_json(descriptor: &Bound<'_, PyAny>) -> PyResult<(String, serde_
 }
 
 fn current_architecture_key() -> PyResult<&'static str> {
-    #[cfg(target_arch = "x86")]
-    {
-        Ok("x86")
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        Ok("x64")
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        Ok("arm64")
-    }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        Err(PyRuntimeError::new_err(
-            "Classic COM native aggregates support only x86, x64, and ARM64",
-        ))
-    }
-}
-
-fn json_usize(value: &serde_json::Value, name: &str) -> PyResult<usize> {
-    value
-        .get(name)
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .ok_or_else(|| {
-            PyValueError::new_err(format!(
-                "Native aggregate descriptor field `{name}` must be a non-negative integer"
-            ))
-        })
-}
-
-fn enter_native_aggregate(name: &str, stack: &mut Vec<String>) -> PyResult<()> {
-    if stack.len() >= MAX_NATIVE_AGGREGATE_DEPTH {
-        return Err(PyValueError::new_err(format!(
-            "Native aggregate `{name}` exceeds maximum nesting depth of {MAX_NATIVE_AGGREGATE_DEPTH}"
-        )));
-    }
-    if stack.iter().any(|active| active == name) {
-        return Err(PyValueError::new_err(format!(
-            "Native aggregate descriptor contains a recursive cycle through `{name}`"
-        )));
-    }
-    stack.push(name.to_owned());
-    Ok(())
-}
-
-fn parse_struct_scalar(kind: &str) -> Option<dynwinrt::com::NativeStructScalar> {
-    use dynwinrt::com::NativeStructScalar;
-    Some(match kind {
-        "i8" => NativeStructScalar::I8,
-        "u8" => NativeStructScalar::U8,
-        "i16" => NativeStructScalar::I16,
-        "u16" => NativeStructScalar::U16,
-        "i32" => NativeStructScalar::I32,
-        "u32" => NativeStructScalar::U32,
-        "i64" => NativeStructScalar::I64,
-        "u64" => NativeStructScalar::U64,
-        "f32" => NativeStructScalar::F32,
-        "f64" => NativeStructScalar::F64,
-        "isize" => NativeStructScalar::ISize,
-        "usize" => NativeStructScalar::USize,
-        _ => return None,
-    })
-}
-
-fn parse_native_struct_variant_with_stack(
-    name: &str,
-    layout: &serde_json::Value,
-    stack: &mut Vec<String>,
-) -> PyResult<Arc<dynwinrt::com::NativeStructLayout>> {
-    enter_native_aggregate(name, stack)?;
-    let result = parse_native_struct_variant_body(name, layout, stack);
-    stack.pop();
-    result
-}
-
-fn parse_native_struct_variant_body(
-    name: &str,
-    layout: &serde_json::Value,
-    stack: &mut Vec<String>,
-) -> PyResult<Arc<dynwinrt::com::NativeStructLayout>> {
-    let size = json_usize(layout, "size")?;
-    let alignment = json_usize(layout, "alignment")?;
-    let fields_json = layout
-        .get("fields")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| PyValueError::new_err("Native struct descriptor is missing `fields`"))?;
-    let mut fields = Vec::with_capacity(fields_json.len());
-    for field in fields_json {
-        let field_name = field
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| PyValueError::new_err("Native struct field is missing `name`"))?;
-        let offset = json_usize(field, "offset")?;
-        let count = u32::try_from(json_usize(field, "count")?)
-            .map_err(|_| PyOverflowError::new_err("Native struct field count exceeds u32"))?;
-        let typ = field
-            .get("type")
-            .ok_or_else(|| PyValueError::new_err("Native struct field is missing `type`"))?;
-        let kind = typ
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| PyValueError::new_err("Native struct field type is missing `kind`"))?;
-        let field_type = if let Some(scalar) = parse_struct_scalar(kind) {
-            dynwinrt::com::NativeStructFieldType::Scalar(scalar)
-        } else {
-            match kind {
-                "guid" => dynwinrt::com::NativeStructFieldType::Guid,
-                "pointer" => dynwinrt::com::NativeStructFieldType::Pointer,
-                "struct" => {
-                    let nested_name = typ
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| {
-                            PyValueError::new_err("Nested native struct is missing `name`")
-                        })?;
-                    let nested_layout = typ.get("layout").ok_or_else(|| {
-                        PyValueError::new_err("Nested native struct is missing `layout`")
-                    })?;
-                    dynwinrt::com::NativeStructFieldType::Struct(
-                        parse_native_struct_variant_with_stack(nested_name, nested_layout, stack)?,
-                    )
-                }
-                "union" => {
-                    let nested_name = typ
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| {
-                            PyValueError::new_err("Nested native union is missing `name`")
-                        })?;
-                    let nested_layout = typ.get("layout").ok_or_else(|| {
-                        PyValueError::new_err("Nested native union is missing `layout`")
-                    })?;
-                    dynwinrt::com::NativeStructFieldType::Union(
-                        parse_native_union_variant_with_stack(nested_name, nested_layout, stack)?,
-                    )
-                }
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "Unsupported native struct field kind `{kind}`"
-                    )));
-                }
-            }
-        };
-        fields.push(
-            dynwinrt::com::NativeStructField::new(field_name, offset, count, field_type)
-                .map_err(|err| PyValueError::new_err(err.message()))?,
-        );
-    }
-    dynwinrt::com::NativeStructLayout::new(name, size, alignment, fields)
-        .map(Arc::new)
-        .map_err(|err| PyValueError::new_err(err.message()))
-}
-
-fn parse_native_union_variant_with_stack(
-    name: &str,
-    layout: &serde_json::Value,
-    stack: &mut Vec<String>,
-) -> PyResult<Arc<dynwinrt::com::NativeUnionLayout>> {
-    enter_native_aggregate(name, stack)?;
-    let result = parse_native_union_variant_body(name, layout, stack);
-    stack.pop();
-    result
-}
-
-fn parse_native_union_variant_body(
-    name: &str,
-    layout: &serde_json::Value,
-    stack: &mut Vec<String>,
-) -> PyResult<Arc<dynwinrt::com::NativeUnionLayout>> {
-    let size = json_usize(layout, "size")?;
-    let alignment = json_usize(layout, "alignment")?;
-    let fields_json = layout
-        .get("fields")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| PyValueError::new_err("Native union descriptor is missing `fields`"))?;
-    let mut fields = Vec::with_capacity(fields_json.len());
-    for field in fields_json {
-        let field_name = field
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| PyValueError::new_err("Native union field is missing `name`"))?;
-        let count = u32::try_from(json_usize(field, "count")?)
-            .map_err(|_| PyOverflowError::new_err("Native union field count exceeds u32"))?;
-        let typ = field
-            .get("type")
-            .ok_or_else(|| PyValueError::new_err("Native union field is missing `type`"))?;
-        let kind = typ
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| PyValueError::new_err("Native union field type is missing `kind`"))?;
-        let field_type = if let Some(scalar) = parse_struct_scalar(kind) {
-            dynwinrt::com::NativeUnionFieldType::Scalar(scalar)
-        } else {
-            match kind {
-                "guid" => dynwinrt::com::NativeUnionFieldType::Guid,
-                "pointer" => dynwinrt::com::NativeUnionFieldType::Pointer,
-                "struct" => {
-                    let nested_name = typ
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| {
-                            PyValueError::new_err("Nested native struct is missing `name`")
-                        })?;
-                    let nested_layout = typ.get("layout").ok_or_else(|| {
-                        PyValueError::new_err("Nested native struct is missing `layout`")
-                    })?;
-                    dynwinrt::com::NativeUnionFieldType::Struct(
-                        parse_native_struct_variant_with_stack(nested_name, nested_layout, stack)?,
-                    )
-                }
-                "union" => {
-                    let nested_name = typ
-                        .get("name")
-                        .and_then(serde_json::Value::as_str)
-                        .ok_or_else(|| {
-                            PyValueError::new_err("Nested native union is missing `name`")
-                        })?;
-                    let nested_layout = typ.get("layout").ok_or_else(|| {
-                        PyValueError::new_err("Nested native union is missing `layout`")
-                    })?;
-                    dynwinrt::com::NativeUnionFieldType::Union(
-                        parse_native_union_variant_with_stack(nested_name, nested_layout, stack)?,
-                    )
-                }
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "Unsupported native union field kind `{kind}`"
-                    )));
-                }
-            }
-        };
-        fields.push(
-            dynwinrt::com::NativeUnionField::new(field_name, count, field_type)
-                .map_err(|err| PyValueError::new_err(err.message()))?,
-        );
-    }
-    let complete = layout
-        .get("complete")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let parsed = dynwinrt::com::NativeUnionLayout::new(name, size, alignment, fields)
-        .map_err(|err| PyValueError::new_err(err.message()))?;
-    let parsed = if complete {
-        parsed
-            .with_complete_raw_by_value()
-            .map_err(|err| PyValueError::new_err(err.message()))?
-    } else {
-        parsed
-    };
-    Ok(Arc::new(parsed))
+    dynwinrt::com::raw::host_architecture()
+        .map_err(|err| PyRuntimeError::new_err(err.into_message()))
 }
 
 pub(crate) fn parse_native_struct_descriptor(
     descriptor: &Bound<'_, PyAny>,
 ) -> PyResult<(String, Arc<dynwinrt::com::NativeStructLayout>)> {
     let (canonical, root) = descriptor_to_json(descriptor)?;
-    let name = root
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| PyValueError::new_err("Native struct descriptor is missing `name`"))?;
-    let arch = current_architecture_key()?;
-    let layout = root.get(arch).ok_or_else(|| {
-        PyValueError::new_err(format!("Native struct descriptor is missing `{arch}`"))
-    })?;
-    let parsed = parse_native_struct_variant_with_stack(name, layout, &mut Vec::new())?;
-    let mut parsed = Arc::try_unwrap(parsed)
-        .map_err(|_| PyRuntimeError::new_err("Native struct layout is unexpectedly shared"))?;
-    if let Some(initializers) = root.get("initializers") {
-        let initializers = initializers.as_array().ok_or_else(|| {
-            PyValueError::new_err("Native struct `initializers` must be an array")
-        })?;
-        for initializer in initializers {
-            let kind = initializer
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    PyValueError::new_err("Native struct initializer is missing `kind`")
-                })?;
-            let field = initializer
-                .get("field")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    PyValueError::new_err("Native struct initializer is missing `field`")
-                })?;
-            parsed = match kind {
-                "sizeOfLayout" => parsed
-                    .with_size_field_initializer(field)
-                    .map_err(|err| PyValueError::new_err(err.message()))?,
-                _ => {
-                    return Err(PyValueError::new_err(format!(
-                        "Unsupported native struct initializer `{kind}`"
-                    )));
-                }
-            };
-        }
-    }
-    Ok((canonical, Arc::new(parsed)))
+    let layout = dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)?;
+    Ok((canonical, layout))
 }
 
 pub(crate) fn parse_native_union_descriptor(
     descriptor: &Bound<'_, PyAny>,
 ) -> PyResult<(String, Arc<dynwinrt::com::NativeUnionLayout>)> {
     let (canonical, root) = descriptor_to_json(descriptor)?;
-    let name = root
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| PyValueError::new_err("Native union descriptor is missing `name`"))?;
-    let arch = current_architecture_key()?;
-    let layout = root.get(arch).ok_or_else(|| {
-        PyValueError::new_err(format!("Native union descriptor is missing `{arch}`"))
-    })?;
-    let parsed = parse_native_union_variant_with_stack(name, layout, &mut Vec::new())?;
-    Ok((canonical, parsed))
+    let layout = dynwinrt::com::raw::parse_native_union_value(&root).map_err(map_raw_error)?;
+    Ok((canonical, layout))
 }
 
 /// Build a canonical JSON descriptor string from a core `NativeStructLayout`

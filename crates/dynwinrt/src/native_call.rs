@@ -94,7 +94,7 @@ pub(crate) enum OutputCleanup {
     VariantClear,
     SafeArrayDestroy,
     PropVariantClear,
-    DeleteObject,
+    OwnedHandle(crate::com::OwnedHandleCleanup),
 }
 
 #[cfg(test)]
@@ -133,15 +133,9 @@ impl OutputCleanup {
             Self::VariantClear => crate::com::automation::cleanup_variant(ptr),
             Self::SafeArrayDestroy => crate::com::automation::cleanup_safearray(ptr),
             Self::PropVariantClear => crate::com::automation::cleanup_propvariant(ptr),
-            Self::DeleteObject => {
-                unsafe {
-                    let _ = crate::system_helpers::GdiObjectDeleter::prepared().delete(
-                        windows::Win32::Graphics::Gdi::HGDIOBJ(
-                            std::ptr::with_exposed_provenance_mut(ptr.addr()),
-                        ),
-                    );
-                };
-            }
+            Self::OwnedHandle(handle_cleanup) => unsafe {
+                handle_cleanup.cleanup_prepared_ptr(ptr);
+            },
         }
     }
 }
@@ -1341,7 +1335,7 @@ pub(crate) struct PreparedMethod {
 pub struct Method {
     info: MethodInfo,
     strategy: Arc<PreparedCall>,
-    needs_gdi_cleanup: bool,
+    required_handle_helpers: u8,
     com_error_info: bool,
 }
 
@@ -2309,10 +2303,40 @@ impl Drop for InlineBoundParams {
     }
 }
 
+const HANDLE_HELPER_DELETE_OBJECT: u8 = 1 << 0;
+const HANDLE_HELPER_DESTROY_ICON: u8 = 1 << 1;
+const HANDLE_HELPER_DESTROY_MENU: u8 = 1 << 2;
+const HANDLE_HELPER_DELETE_DC: u8 = 1 << 3;
+
+fn handle_helper_bit(cleanup: OutputCleanup) -> u8 {
+    use crate::com::OwnedHandleCleanup;
+    match cleanup {
+        OutputCleanup::OwnedHandle(OwnedHandleCleanup::DeleteObject) => HANDLE_HELPER_DELETE_OBJECT,
+        OutputCleanup::OwnedHandle(OwnedHandleCleanup::DestroyIcon) => HANDLE_HELPER_DESTROY_ICON,
+        OutputCleanup::OwnedHandle(OwnedHandleCleanup::DestroyMenu) => HANDLE_HELPER_DESTROY_MENU,
+        OutputCleanup::OwnedHandle(OwnedHandleCleanup::DeleteDC) => HANDLE_HELPER_DELETE_DC,
+        _ => 0,
+    }
+}
+
 impl Method {
     fn prepare_output_cleanup(&self) -> windows_core::Result<()> {
-        if self.needs_gdi_cleanup {
-            crate::system_helpers::GdiObjectDeleter::resolve()?;
+        use crate::com::OwnedHandleCleanup;
+        let bits = self.required_handle_helpers;
+        if bits == 0 {
+            return Ok(());
+        }
+        if bits & HANDLE_HELPER_DELETE_OBJECT != 0 {
+            OwnedHandleCleanup::DeleteObject.resolve_helper()?;
+        }
+        if bits & HANDLE_HELPER_DESTROY_ICON != 0 {
+            OwnedHandleCleanup::DestroyIcon.resolve_helper()?;
+        }
+        if bits & HANDLE_HELPER_DESTROY_MENU != 0 {
+            OwnedHandleCleanup::DestroyMenu.resolve_helper()?;
+        }
+        if bits & HANDLE_HELPER_DELETE_DC != 0 {
+            OwnedHandleCleanup::DeleteDC.resolve_helper()?;
         }
         Ok(())
     }
@@ -2329,21 +2353,16 @@ impl Method {
 
     /// Rebind metadata without changing the completed method's ABI shape.
     pub(crate) fn from_parts(info: MethodInfo, strategy: Arc<PreparedCall>) -> Self {
-        let needs_gdi_cleanup = info
-            .parameters
-            .iter()
-            .any(|parameter| parameter.output_cleanup == OutputCleanup::DeleteObject)
-            || matches!(
-                info.return_kind,
-                MethodReturn::Value {
-                    cleanup: OutputCleanup::DeleteObject,
-                    ..
-                }
-            );
+        let mut required_handle_helpers = info.parameters.iter().fold(0u8, |mask, parameter| {
+            mask | handle_helper_bit(parameter.output_cleanup)
+        });
+        if let MethodReturn::Value { cleanup, .. } = info.return_kind {
+            required_handle_helpers |= handle_helper_bit(cleanup);
+        }
         Self {
             info,
             strategy,
-            needs_gdi_cleanup,
+            required_handle_helpers,
             com_error_info: false,
         }
     }

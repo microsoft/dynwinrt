@@ -2,14 +2,10 @@
 // Licensed under the MIT License.
 
 use std::{
-  alloc::{alloc_zeroed, dealloc, Layout},
   ffi::c_void,
   sync::{Arc, Mutex, MutexGuard},
   thread::ThreadId,
 };
-
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use napi::bindgen_prelude::{BigInt, Buffer, Either, Unknown};
 use napi::Env;
@@ -17,48 +13,29 @@ use napi_derive::napi;
 use windows::core::{IUnknown, Interface as _};
 
 use super::{
-  com::{
-    copy_optional_unshared_uint8_bytes, native_struct_layout, native_union_layout,
-    with_unshared_uint8_bytes, DynComType,
-  },
+  com::{copy_optional_unshared_uint8_bytes, with_unshared_uint8_bytes, DynComType},
   DynWinRTValue, WinGUID,
 };
 use crate::com_value::NativePointerOwner;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
-const RAW_MAX_AGGREGATE_BYTE_SIZE: usize = 1024 * 1024;
-const RAW_MAX_AGGREGATE_NESTING_DEPTH: usize = 32;
-const RAW_MAX_FIXED_FIELD_EXPANSION: usize = 65_536;
-const RAW_MAX_LIBFFI_ELEMENTS: usize = 65_536;
 
-struct AllocationState {
-  address: usize,
-  ownership: RawStorageOwnership,
+pub(super) use dynwinrt::com::raw::RawInvocationLease;
+
+pub(super) struct RawAllocation(Arc<dynwinrt::com::raw::RawAllocation>);
+
+fn map_raw_error(error: dynwinrt::com::raw::RawError) -> napi::Error {
+  napi::Error::from_reason(error.into_message())
 }
 
-#[derive(Clone, Copy)]
-enum RawStorageOwnership {
-  Owned(Layout),
-  External,
-}
-
-struct RawAllocationStorage {
-  state: AllocationState,
-  #[cfg(test)]
-  deallocated: Arc<AtomicBool>,
-}
-
-pub(super) struct RawAllocation {
-  owner_thread: ThreadId,
-  size: usize,
-  alignment: usize,
-  storage: Mutex<Option<Arc<RawAllocationStorage>>>,
-  #[cfg(test)]
-  deallocated: Arc<AtomicBool>,
-}
-
-pub(super) struct RawInvocationLease {
-  _storage: Arc<RawAllocationStorage>,
+fn map_raw_cleanup_error(
+  env: Option<Env>,
+  error: dynwinrt::com::raw::RawCleanupError,
+) -> napi::Error {
+  match error {
+    dynwinrt::com::raw::RawCleanupError::Raw(error) => map_raw_error(error),
+    dynwinrt::com::raw::RawCleanupError::Windows(error) => throw_raw_windows_error(env, error),
+  }
 }
 
 struct RawComSlot {
@@ -274,61 +251,9 @@ impl Drop for RawComReference {
 
 impl RawAllocation {
   fn allocate(size: usize, alignment: usize) -> napi::Result<Arc<Self>> {
-    if size == 0 {
-      return Err(napi::Error::from_reason(
-        "DynComRawMemory.allocate(): size must be greater than zero",
-      ));
-    }
-    if alignment == 0 || !alignment.is_power_of_two() {
-      return Err(napi::Error::from_reason(
-        "DynComRawMemory.allocate(): alignment must be a nonzero power of two",
-      ));
-    }
-    let layout = Layout::from_size_align(size, alignment).map_err(|_| {
-      napi::Error::from_reason(
-        "DynComRawMemory.allocate(): size and alignment exceed platform layout limits",
-      )
-    })?;
-
-    // Safety: `layout` is valid and nonzero. A null result is reported as an
-    // allocation error rather than passed to `handle_alloc_error`.
-    let pointer = unsafe { alloc_zeroed(layout) };
-    if pointer.is_null() {
-      return Err(napi::Error::from_reason(format!(
-        "DynComRawMemory.allocate(): failed to allocate {size} bytes with alignment {alignment}",
-      )));
-    }
-    let address = pointer.expose_provenance();
-    if address.checked_add(size).is_none() {
-      // Safety: this successful allocation has not been published and uses
-      // the same validated layout passed to `alloc_zeroed`.
-      unsafe {
-        dealloc(pointer, layout);
-      }
-      return Err(napi::Error::from_reason(
-        "DynComRawMemory.allocate(): allocation address plus size overflowed",
-      ));
-    }
-
-    #[cfg(test)]
-    let deallocated = Arc::new(AtomicBool::new(false));
-    let storage = Arc::new(RawAllocationStorage {
-      state: AllocationState {
-        address,
-        ownership: RawStorageOwnership::Owned(layout),
-      },
-      #[cfg(test)]
-      deallocated: deallocated.clone(),
-    });
-
-    Ok(Arc::new(Self {
-      owner_thread: std::thread::current().id(),
-      size,
-      alignment,
-      storage: Mutex::new(Some(storage)),
-      #[cfg(test)]
-      deallocated,
-    }))
+    dynwinrt::com::raw::RawAllocation::allocate(size, alignment)
+      .map(|inner| Arc::new(Self(inner)))
+      .map_err(map_raw_error)
   }
 
   fn external(
@@ -337,159 +262,45 @@ impl RawAllocation {
     alignment: usize,
     context: &str,
   ) -> napi::Result<Arc<Self>> {
-    if alignment == 0 || !alignment.is_power_of_two() {
-      return Err(napi::Error::from_reason(format!(
-        "{context}: alignment must be a nonzero power of two",
-      )));
-    }
-    Layout::from_size_align(size, alignment).map_err(|_| {
-      napi::Error::from_reason(format!(
-        "{context}: size and alignment exceed platform layout limits",
-      ))
-    })?;
-    if address == 0 && size != 0 {
-      return Err(napi::Error::from_reason(format!(
-        "{context}: a nonempty view requires a non-null address",
-      )));
-    }
-    if address != 0 && address % alignment != 0 {
-      return Err(napi::Error::from_reason(format!(
-        "{context}: address must be aligned to {alignment} bytes",
-      )));
-    }
-    address.checked_add(size).ok_or_else(|| {
-      napi::Error::from_reason(format!("{context}: address plus byte length overflowed",))
-    })?;
-
-    #[cfg(test)]
-    let deallocated = Arc::new(AtomicBool::new(false));
-    let storage = Arc::new(RawAllocationStorage {
-      state: AllocationState {
-        address,
-        ownership: RawStorageOwnership::External,
-      },
-      #[cfg(test)]
-      deallocated: deallocated.clone(),
-    });
-    Ok(Arc::new(Self {
-      owner_thread: std::thread::current().id(),
-      size,
-      alignment,
-      storage: Mutex::new(Some(storage)),
-      #[cfg(test)]
-      deallocated,
-    }))
+    dynwinrt::com::raw::RawAllocation::external(address, size, alignment, context)
+      .map(|inner| Arc::new(Self(inner)))
+      .map_err(map_raw_error)
   }
 
-  fn ensure_owner_thread(&self) -> napi::Result<()> {
-    if std::thread::current().id() == self.owner_thread {
-      Ok(())
-    } else {
-      Err(napi::Error::from_reason(
-        "Raw COM memory used from a different thread",
-      ))
-    }
+  fn inner(&self) -> &dynwinrt::com::raw::RawAllocation {
+    &self.0
   }
 
-  fn lock_storage(&self) -> napi::Result<MutexGuard<'_, Option<Arc<RawAllocationStorage>>>> {
-    self
-      .storage
-      .lock()
-      .map_err(|_| napi::Error::from_reason("Raw COM memory lock is poisoned"))
+  fn size(&self) -> usize {
+    self.0.size()
   }
 
-  fn live_storage(&self) -> napi::Result<Arc<RawAllocationStorage>> {
-    self.ensure_owner_thread()?;
-    self
-      .lock_storage()?
-      .as_ref()
-      .cloned()
-      .ok_or_else(|| napi::Error::from_reason("Raw COM memory has been released"))
+  fn alignment(&self) -> usize {
+    self.0.alignment()
   }
 
   pub(super) fn validate_live(&self) -> napi::Result<()> {
-    self.live_storage().map(drop)
+    self.0.validate_live().map_err(map_raw_error)
   }
 
   pub(super) fn acquire_invocation_lease(&self) -> napi::Result<RawInvocationLease> {
-    self
-      .live_storage()
-      .map(|storage| RawInvocationLease { _storage: storage })
+    self.0.acquire_invocation_lease().map_err(map_raw_error)
   }
 
   fn checked_offset(&self, offset: usize, width: usize) -> napi::Result<()> {
-    let end = offset
-      .checked_add(width)
-      .ok_or_else(|| napi::Error::from_reason("Raw COM memory offset plus width overflowed"))?;
-    if end > self.size {
-      return Err(napi::Error::from_reason(format!(
-        "Raw COM memory range [{offset}, {end}) exceeds allocation size {}",
-        self.size
-      )));
-    }
-    Ok(())
-  }
-
-  fn with_range<T>(
-    &self,
-    offset: usize,
-    width: usize,
-    operation: impl FnOnce(*mut u8) -> T,
-  ) -> napi::Result<T> {
-    self.checked_offset(offset, width)?;
-    let storage = self.live_storage()?;
-    let address = storage
-      .state
-      .address
-      .checked_add(offset)
-      .expect("validated raw memory address range");
-    let pointer = std::ptr::with_exposed_provenance_mut::<u8>(address);
-
-    // Safety: `storage` keeps the allocation live without holding the mutex,
-    // and checked construction plus `checked_offset` proves that `address` is
-    // within or one byte past the bounded view. For external views the caller
-    // explicitly guarantees that the range remains valid. The operation
-    // receives no lifetime beyond this call.
-    Ok(operation(pointer))
+    self.0.checked_offset(offset, width).map_err(map_raw_error)
   }
 
   fn pointer_address(&self, offset: usize) -> napi::Result<usize> {
-    self.with_range(offset, 0, |pointer| pointer.expose_provenance())
+    self.0.pointer_address(offset).map_err(map_raw_error)
   }
 
-  fn with_aligned_value<T, R>(
-    &self,
-    offset: usize,
-    operation: impl FnOnce(*mut T) -> napi::Result<R>,
-  ) -> napi::Result<R> {
-    self.with_range(offset, std::mem::size_of::<T>(), |pointer| {
-      if pointer as usize % std::mem::align_of::<T>() != 0 {
-        return Err(napi::Error::from_reason(format!(
-          "Raw cleanup storage must be aligned to {} bytes",
-          std::mem::align_of::<T>()
-        )));
-      }
-      operation(pointer.cast())
-    })?
+  fn validate_exact_output_slot(&self) -> napi::Result<()> {
+    self.0.validate_exact_output_slot().map_err(map_raw_error)
   }
 
   fn read_bytes(&self, offset: usize, width: usize) -> napi::Result<Vec<u8>> {
-    self.with_range(offset, width, |pointer| {
-      let mut result = Vec::new();
-      result.try_reserve_exact(width).map_err(|_| {
-        napi::Error::from_reason(format!(
-          "Raw COM memory read could not allocate a {width}-byte result",
-        ))
-      })?;
-      result.resize(width, 0);
-      if width != 0 {
-        // Safety: both ranges are valid for `width` bytes and do not overlap.
-        unsafe {
-          std::ptr::copy_nonoverlapping(pointer.cast_const(), result.as_mut_ptr(), width);
-        }
-      }
-      Ok(result)
-    })?
+    self.0.read_bytes(offset, width).map_err(map_raw_error)
   }
 
   /// # Safety
@@ -502,82 +313,36 @@ impl RawAllocation {
     source: *const u8,
     length: usize,
   ) -> napi::Result<()> {
-    self.with_range(offset, length, |pointer| {
-      if length != 0 {
-        // Safety: the caller validates the source, `with_range` validates the
-        // destination, and `copy` provides memmove semantics for overlap.
-        unsafe {
-          std::ptr::copy(source, pointer, length);
-        }
-      }
-    })
+    unsafe { self.0.write_bytes_from_pointer(offset, source, length) }.map_err(map_raw_error)
   }
 
   fn read_native<const N: usize>(&self, offset: usize) -> napi::Result<[u8; N]> {
-    let bytes = self.read_bytes(offset, N)?;
-    Ok(
-      bytes
-        .try_into()
-        .expect("raw read length matches the requested primitive width"),
-    )
+    self.0.read_native(offset).map_err(map_raw_error)
   }
 
   fn write_native<const N: usize>(&self, offset: usize, bytes: [u8; N]) -> napi::Result<()> {
-    unsafe { self.write_bytes_from_pointer(offset, bytes.as_ptr(), bytes.len()) }
+    self.0.write_native(offset, bytes).map_err(map_raw_error)
   }
 
   fn read_usize(&self, offset: usize) -> napi::Result<usize> {
-    #[cfg(target_pointer_width = "64")]
-    {
-      self
-        .read_native(offset)
-        .map(u64::from_ne_bytes)
-        .map(|value| value as usize)
-    }
-    #[cfg(target_pointer_width = "32")]
-    {
-      self
-        .read_native(offset)
-        .map(u32::from_ne_bytes)
-        .map(|value| value as usize)
-    }
+    self.0.read_usize(offset).map_err(map_raw_error)
   }
 
   fn write_usize(&self, offset: usize, value: usize) -> napi::Result<()> {
-    self.write_native(offset, value.to_ne_bytes())
+    self.0.write_usize(offset, value).map_err(map_raw_error)
   }
 
   fn release(&self) -> napi::Result<()> {
-    self.ensure_owner_thread()?;
-    let storage = self.lock_storage()?.take();
-    drop(storage);
-    Ok(())
+    self.0.release().map_err(map_raw_error)
   }
 
   fn released(&self) -> napi::Result<bool> {
-    self.ensure_owner_thread()?;
-    Ok(self.lock_storage()?.is_none())
+    self.0.released().map_err(map_raw_error)
   }
 
   #[cfg(test)]
   fn deallocated(&self) -> bool {
-    self.deallocated.load(Ordering::Acquire)
-  }
-}
-
-impl Drop for RawAllocationStorage {
-  fn drop(&mut self) {
-    if let RawStorageOwnership::Owned(layout) = self.state.ownership {
-      #[cfg(test)]
-      self.deallocated.store(true, Ordering::Release);
-      let pointer = std::ptr::with_exposed_provenance_mut::<u8>(self.state.address);
-      // Safety: `address` came from the unique successful allocation for this
-      // exact `layout`, and this storage owner is created once for that
-      // allocation. Its final Arc drop therefore deallocates exactly once.
-      unsafe {
-        dealloc(pointer, layout);
-      }
-    }
+    self.0.is_physically_deallocated()
   }
 }
 
@@ -660,20 +425,7 @@ impl DynComRaw {
 
   #[napi(js_name = "__validateExactOutputSlot")]
   pub fn validate_exact_output_slot(memory: &DynComRawMemory) -> napi::Result<()> {
-    memory.allocation.validate_live()?;
-    let width = std::mem::size_of::<usize>();
-    if memory.allocation.size < width {
-      return Err(napi::Error::from_reason(
-        "Exact interface output slot is smaller than pointer width",
-      ));
-    }
-    let address = memory.allocation.pointer_address(0)?;
-    if memory.allocation.alignment < width || address % width != 0 {
-      return Err(napi::Error::from_reason(
-        "Exact interface output slot is not pointer-aligned",
-      ));
-    }
-    Ok(())
+    memory.allocation.validate_exact_output_slot()
   }
 }
 
@@ -695,58 +447,21 @@ fn cleanup_external_ui_handle(
 
 impl DynComRawCleanup {
   fn local_free_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("localFree")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    let result = unsafe {
-      windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(
-        std::ptr::with_exposed_provenance_mut(address),
-      )))
-    };
-    if !result.0.is_null() {
-      return Err(throw_raw_windows_error(
-        env,
-        windows::core::Error::from_thread(),
-      ));
-    }
-    pointer.consume_external_cleanup();
-    Ok(())
+    cleanup_external_ui_handle(env, pointer, "localFree", |address| unsafe {
+      dynwinrt::com::raw::local_free(address)
+    })
   }
 
   fn global_free_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("globalFree")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    let result =
-      unsafe { raw_global_free(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
-    if !result.is_null() {
-      return Err(throw_raw_windows_error(
-        env,
-        windows::core::Error::from_thread(),
-      ));
-    }
-    pointer.consume_external_cleanup();
-    Ok(())
+    cleanup_external_ui_handle(env, pointer, "globalFree", |address| unsafe {
+      dynwinrt::com::raw::global_free(address)
+    })
   }
 
   fn safe_array_destroy_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("safeArrayDestroy")?;
-    if address == 0 {
-      pointer.consume_external_cleanup();
-      return Ok(());
-    }
-    unsafe {
-      windows::Win32::System::Ole::SafeArrayDestroy(std::ptr::with_exposed_provenance::<
-        windows::Win32::System::Com::SAFEARRAY,
-      >(address))
-    }
-    .map_err(|error| throw_raw_windows_error(env, error))?;
-    pointer.consume_external_cleanup();
-    Ok(())
+    cleanup_external_ui_handle(env, pointer, "safeArrayDestroy", |address| unsafe {
+      dynwinrt::com::raw::safe_array_destroy(address)
+    })
   }
 
   fn variant_clear_impl(
@@ -755,12 +470,8 @@ impl DynComRawCleanup {
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
     let offset = optional_offset(offset, "variantClear() offset")?;
-    memory
-      .allocation
-      .with_aligned_value::<windows::Win32::System::Variant::VARIANT, _>(offset, |value| {
-        unsafe { windows::Win32::System::Variant::VariantClear(value) }
-          .map_err(|error| throw_raw_windows_error(env, error))
-      })
+    unsafe { dynwinrt::com::raw::variant_clear_in(memory.allocation.inner(), offset) }
+      .map_err(|error| map_raw_cleanup_error(env, error))
   }
 
   fn prop_variant_clear_impl(
@@ -769,47 +480,25 @@ impl DynComRawCleanup {
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
     let offset = optional_offset(offset, "propVariantClear() offset")?;
-    memory
-      .allocation
-      .with_aligned_value::<windows::Win32::System::Com::StructuredStorage::PROPVARIANT, _>(
-        offset,
-        |value| {
-          unsafe { windows::Win32::System::Com::StructuredStorage::PropVariantClear(value) }
-            .map_err(|error| throw_raw_windows_error(env, error))
-        },
-      )
+    unsafe { dynwinrt::com::raw::prop_variant_clear_in(memory.allocation.inner(), offset) }
+      .map_err(|error| map_raw_cleanup_error(env, error))
   }
 
   fn close_handle_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    let address = pointer.external_cleanup_address("closeHandle")?;
-    unsafe {
-      windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
-        std::ptr::with_exposed_provenance_mut(address),
-      ))
-    }
-    .map_err(|error| throw_raw_windows_error(env, error))?;
-    pointer.consume_external_cleanup();
-    Ok(())
+    cleanup_external_ui_handle(env, pointer, "closeHandle", |address| unsafe {
+      dynwinrt::com::raw::close_handle(address)
+    })
   }
 
   fn destroy_icon_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
     cleanup_external_ui_handle(env, pointer, "destroyIcon", |address| unsafe {
-      dynwinrt::system_helpers::destroy_icon(windows::Win32::UI::WindowsAndMessaging::HICON(
-        std::ptr::with_exposed_provenance_mut(address),
-      ))
+      dynwinrt::com::raw::destroy_icon(address)
     })
   }
 
   fn delete_object_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
-    cleanup_external_ui_handle(env, pointer, "deleteObject", |address| {
-      let deleter = dynwinrt::system_helpers::GdiObjectDeleter::resolve()?;
-      unsafe {
-        deleter
-          .delete(windows::Win32::Graphics::Gdi::HGDIOBJ(
-            std::ptr::with_exposed_provenance_mut(address),
-          ))
-          .ok()
-      }
+    cleanup_external_ui_handle(env, pointer, "deleteObject", |address| unsafe {
+      dynwinrt::com::raw::delete_object(address)
     })
   }
 
@@ -865,14 +554,8 @@ impl DynComRawCleanup {
   #[napi]
   pub fn co_task_mem_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
     let address = pointer.take_external_cleanup_address("coTaskMemFree")?;
-    if address != 0 {
-      unsafe {
-        windows::Win32::System::Com::CoTaskMemFree(Some(std::ptr::with_exposed_provenance_mut::<
-          c_void,
-        >(address)));
-      }
-    }
-    Ok(())
+    unsafe { dynwinrt::com::raw::co_task_mem_free(address) }
+      .map_err(|error| throw_raw_windows_error(None, error))
   }
 
   #[napi(js_name = "localFree")]
@@ -888,12 +571,8 @@ impl DynComRawCleanup {
   #[napi]
   pub fn sys_free_string(pointer: &mut DynComRawPointer) -> napi::Result<()> {
     let address = pointer.take_external_cleanup_address("sysFreeString")?;
-    if address != 0 {
-      drop(unsafe {
-        windows::core::BSTR::from_raw(std::ptr::with_exposed_provenance_mut::<u16>(address))
-      });
-    }
-    Ok(())
+    unsafe { dynwinrt::com::raw::sys_free_string(address) }
+      .map_err(|error| throw_raw_windows_error(None, error))
   }
 
   #[napi(js_name = "safeArrayDestroy")]
@@ -925,19 +604,8 @@ impl DynComRawCleanup {
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
     let offset = optional_offset(offset, "releaseStgMedium() offset")?;
-    memory
-      .allocation
-      .with_aligned_value::<windows::Win32::System::Com::STGMEDIUM, _>(offset, |value| {
-        unsafe {
-          windows::Win32::System::Ole::ReleaseStgMedium(value);
-          std::ptr::write_bytes(
-            value.cast::<u8>(),
-            0,
-            std::mem::size_of::<windows::Win32::System::Com::STGMEDIUM>(),
-          );
-        }
-        Ok(())
-      })
+    unsafe { dynwinrt::com::raw::release_stg_medium_in(memory.allocation.inner(), offset) }
+      .map_err(|error| map_raw_cleanup_error(None, error))
   }
 
   #[napi(js_name = "closeHandle")]
@@ -1219,9 +887,8 @@ impl DynComRawStructLayout {
 impl DynComRawStructLayout {
   #[napi(factory)]
   pub fn from_descriptor(descriptor: String) -> napi::Result<Self> {
-    validate_raw_aggregate_descriptor_limits(&descriptor, RawDescriptorKind::Struct)?;
-    let layout = native_struct_layout(&descriptor)?;
-    validate_raw_qualified_name(layout.name())?;
+    let layout =
+      dynwinrt::com::raw::parse_raw_struct_descriptor(&descriptor).map_err(map_raw_error)?;
     Ok(Self { descriptor, layout })
   }
 
@@ -1349,9 +1016,8 @@ impl DynComRawUnionLayout {
 impl DynComRawUnionLayout {
   #[napi(factory)]
   pub fn from_descriptor(descriptor: String) -> napi::Result<Self> {
-    validate_raw_aggregate_descriptor_limits(&descriptor, RawDescriptorKind::Union)?;
-    let layout = native_union_layout(&descriptor)?;
-    validate_raw_qualified_name(layout.name())?;
+    let layout =
+      dynwinrt::com::raw::parse_raw_union_descriptor(&descriptor).map_err(map_raw_error)?;
     Ok(Self { descriptor, layout })
   }
 
@@ -1504,12 +1170,12 @@ impl DynComRawMemory {
 
   #[napi(getter)]
   pub fn size(&self) -> BigInt {
-    BigInt::from(self.allocation.size as u64)
+    BigInt::from(self.allocation.size() as u64)
   }
 
   #[napi(getter)]
   pub fn alignment(&self) -> BigInt {
-    BigInt::from(self.allocation.alignment as u64)
+    BigInt::from(self.allocation.alignment() as u64)
   }
 
   #[napi(getter)]
@@ -1985,579 +1651,33 @@ fn optional_offset(value: Option<Either<BigInt, f64>>, context: &str) -> napi::R
     .map(|value| value.unwrap_or(0))
 }
 
-fn validate_raw_qualified_name(name: &str) -> napi::Result<()> {
-  let segments = name.split('.').collect::<Vec<_>>();
-  if segments.len() < 2
-    || segments
-      .iter()
-      .any(|segment| segment.is_empty() || segment.trim() != *segment)
-  {
-    return Err(napi::Error::from_reason(
-      "Raw aggregate identity must be a qualified dot-separated name",
-    ));
-  }
-  Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum RawDescriptorKind {
-  Struct,
-  Union,
-}
-
-#[derive(Clone, Copy)]
-struct RawAggregateMetrics {
-  size: usize,
-  expanded_fields: usize,
-  libffi_elements: usize,
-}
-
-#[derive(Clone, Copy)]
-struct RawFieldMetrics {
-  size: usize,
-  expanded_fields: usize,
-  libffi_elements: usize,
-}
-
-fn validate_raw_aggregate_descriptor_limits(
+fn validate_raw_by_value_descriptor(
   descriptor: &str,
-  kind: RawDescriptorKind,
+  kind: dynwinrt::com::raw::RawDescriptorKind,
 ) -> napi::Result<()> {
-  let root: serde_json::Value = serde_json::from_str(descriptor).map_err(|error| {
-    napi::Error::from_reason(format!("Invalid raw aggregate descriptor: {error}"))
-  })?;
-  let name = root
-    .get("name")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate descriptor is missing `name`"))?;
-  let layout = root.get(raw_host_architecture()).ok_or_else(|| {
-    napi::Error::from_reason(format!(
-      "Raw aggregate descriptor is missing `{}`",
-      raw_host_architecture()
-    ))
-  })?;
-  validate_raw_layout_limits(name, layout, kind, &mut Vec::new()).map(|_| ())
+  dynwinrt::com::raw::validate_by_value_descriptor(descriptor, kind).map_err(map_raw_error)
 }
 
-fn validate_raw_by_value_descriptor(descriptor: &str, kind: RawDescriptorKind) -> napi::Result<()> {
-  let root: serde_json::Value = serde_json::from_str(descriptor).map_err(|error| {
-    napi::Error::from_reason(format!("Invalid raw aggregate descriptor: {error}"))
-  })?;
-  validate_raw_by_value_schema(&root, kind)?;
-  let layout = root.get(raw_host_architecture()).ok_or_else(|| {
-    napi::Error::from_reason(format!(
-      "Raw aggregate descriptor is missing `{}`",
-      raw_host_architecture()
-    ))
-  })?;
-  let contains_union = validate_raw_by_value_layout(layout, kind, true)?;
-  #[cfg(target_arch = "aarch64")]
-  if contains_union {
-    return Err(napi::Error::from_reason(
-      "Raw ARM64 by-value unions are compile-validated but disabled until an executable ARM64 ABI oracle is available",
-    ));
-  }
-  let _ = contains_union;
-  Ok(())
-}
+#[cfg(test)]
+use dynwinrt::com::raw::{
+  MAX_AGGREGATE_BYTE_SIZE as RAW_MAX_AGGREGATE_BYTE_SIZE,
+  MAX_FIXED_FIELD_EXPANSION as RAW_MAX_FIXED_FIELD_EXPANSION,
+  MAX_LIBFFI_ELEMENTS as RAW_MAX_LIBFFI_ELEMENTS,
+};
 
+use dynwinrt::com::raw::RawDescriptorKind;
+
+#[cfg(test)]
 fn validate_raw_by_value_schema(
   root: &serde_json::Value,
   kind: RawDescriptorKind,
 ) -> napi::Result<()> {
-  let root_keys: &[&str] = match kind {
-    RawDescriptorKind::Struct => &["name", "x86", "x64", "arm64", "initializers"],
-    RawDescriptorKind::Union => &["name", "x86", "x64", "arm64"],
-  };
-  validate_exact_raw_keys(root, root_keys, "root descriptor")?;
-  let name = root
-    .get("name")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate descriptor is missing `name`"))?;
-  validate_raw_qualified_name(name)?;
-
-  let mut architecture_count = 0usize;
-  for architecture in ["x86", "x64", "arm64"] {
-    if let Some(layout) = root.get(architecture) {
-      architecture_count += 1;
-      validate_raw_schema_layout(name, layout, kind, &mut Vec::new())?;
-    }
-  }
-  if architecture_count == 0 {
-    return Err(napi::Error::from_reason(
-      "Raw aggregate descriptor must contain at least one architecture layout",
-    ));
-  }
-
-  if let Some(initializers) = root.get("initializers") {
-    let initializers = initializers.as_array().ok_or_else(|| {
-      napi::Error::from_reason("Raw struct descriptor `initializers` must be an array")
-    })?;
-    for initializer in initializers {
-      validate_exact_raw_keys(initializer, &["kind", "field"], "initializer")?;
-      let initializer_kind = initializer
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Raw struct initializer is missing `kind`"))?;
-      if initializer_kind != "sizeOfLayout" {
-        return Err(napi::Error::from_reason(format!(
-          "Unsupported raw struct initializer `{initializer_kind}`"
-        )));
-      }
-      initializer
-        .get("field")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Raw struct initializer is missing `field`"))?;
-    }
-  }
-  Ok(())
+  dynwinrt::com::raw::validate_by_value_schema(root, kind).map_err(map_raw_error)
 }
 
-fn validate_raw_schema_layout(
-  name: &str,
-  layout: &serde_json::Value,
-  kind: RawDescriptorKind,
-  stack: &mut Vec<String>,
-) -> napi::Result<()> {
-  validate_raw_qualified_name(name)?;
-  if stack.len() >= RAW_MAX_AGGREGATE_NESTING_DEPTH {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate `{name}` exceeds the nesting limit of {RAW_MAX_AGGREGATE_NESTING_DEPTH}",
-    )));
-  }
-  if stack.iter().any(|active| active == name) {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate descriptor contains a recursive cycle through `{name}`",
-    )));
-  }
-  stack.push(name.to_string());
-  let result = validate_raw_schema_layout_body(name, layout, kind, stack);
-  stack.pop();
-  result
-}
-
-fn validate_raw_schema_layout_body(
-  name: &str,
-  layout: &serde_json::Value,
-  kind: RawDescriptorKind,
-  stack: &mut Vec<String>,
-) -> napi::Result<()> {
-  match kind {
-    RawDescriptorKind::Struct => {
-      validate_exact_raw_keys(layout, &["size", "alignment", "fields"], "struct layout")?
-    }
-    RawDescriptorKind::Union => {
-      validate_exact_raw_keys(
-        layout,
-        &["size", "alignment", "fields", "complete"],
-        "union layout",
-      )?;
-      if layout.get("complete").and_then(serde_json::Value::as_bool) != Some(true) {
-        return Err(napi::Error::from_reason(format!(
-          "Raw by-value union `{name}` requires `complete: true`",
-        )));
-      }
-    }
-  }
-  raw_descriptor_usize(layout, "size")?;
-  raw_descriptor_usize(layout, "alignment")?;
-  let fields = layout
-    .get("fields")
-    .and_then(serde_json::Value::as_array)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate descriptor is missing `fields`"))?;
-  for field in fields {
-    let allowed_keys: &[&str] = match kind {
-      RawDescriptorKind::Struct => &["name", "offset", "count", "type"],
-      RawDescriptorKind::Union => &["name", "count", "type"],
-    };
-    validate_exact_raw_keys(field, allowed_keys, "aggregate field")?;
-    field
-      .get("name")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field is missing `name`"))?;
-    if matches!(kind, RawDescriptorKind::Struct) {
-      raw_descriptor_usize(field, "offset")?;
-    }
-    let count = raw_descriptor_usize(field, "count")?;
-    if count == 0 {
-      return Err(napi::Error::from_reason(
-        "Raw aggregate field `count` must be nonzero",
-      ));
-    }
-    let typ = field
-      .get("type")
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field is missing `type`"))?;
-    validate_raw_schema_type(typ, stack)?;
-  }
-  Ok(())
-}
-
-fn validate_raw_schema_type(typ: &serde_json::Value, stack: &mut Vec<String>) -> napi::Result<()> {
-  let kind = typ
-    .get("kind")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate field type is missing `kind`"))?;
-  match kind {
-    "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "f32" | "f64" | "isize"
-    | "usize" | "guid" | "pointer" => validate_exact_raw_keys(typ, &["kind"], "scalar field type"),
-    "struct" | "union" => {
-      validate_exact_raw_keys(typ, &["kind", "name", "layout"], "nested aggregate type")?;
-      let name = typ
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Nested raw aggregate is missing `name`"))?;
-      let layout = typ
-        .get("layout")
-        .ok_or_else(|| napi::Error::from_reason("Nested raw aggregate is missing `layout`"))?;
-      validate_raw_schema_layout(
-        name,
-        layout,
-        if kind == "struct" {
-          RawDescriptorKind::Struct
-        } else {
-          RawDescriptorKind::Union
-        },
-        stack,
-      )
-    }
-    _ => Err(napi::Error::from_reason(format!(
-      "Unsupported raw by-value aggregate field kind `{kind}`",
-    ))),
-  }
-}
-
-fn validate_exact_raw_keys(
-  value: &serde_json::Value,
-  allowed: &[&str],
-  context: &str,
-) -> napi::Result<()> {
-  let object = value
-    .as_object()
-    .ok_or_else(|| napi::Error::from_reason(format!("Raw by-value {context} must be an object")))?;
-  for key in object.keys() {
-    if allowed.iter().any(|allowed| *allowed == key) {
-      continue;
-    }
-    if is_explicitly_unsupported_raw_key(key) {
-      return Err(napi::Error::from_reason(format!(
-        "Raw by-value {context} uses unsupported ABI marker `{key}`",
-      )));
-    }
-    return Err(napi::Error::from_reason(format!(
-      "Raw by-value {context} contains unknown key `{key}`",
-    )));
-  }
-  Ok(())
-}
-
-fn is_explicitly_unsupported_raw_key(key: &str) -> bool {
-  let normalized = key
-    .chars()
-    .filter(|character| !matches!(character, '-' | '_'))
-    .flat_map(char::to_lowercase)
-    .collect::<String>();
-  matches!(
-    normalized.as_str(),
-    "packed"
-      | "pack"
-      | "bitwidth"
-      | "bitfield"
-      | "vector"
-      | "hva"
-      | "flexible"
-      | "flexiblearray"
-      | "overaligned"
-      | "customalignment"
-      | "opaque"
-      | "nontrivial"
-      | "selectedmember"
-      | "selectedmemberonly"
-      | "incomplete"
-  )
-}
-
-fn validate_raw_by_value_layout(
-  layout: &serde_json::Value,
-  kind: RawDescriptorKind,
-  top_level: bool,
-) -> napi::Result<bool> {
-  let size = raw_descriptor_usize(layout, "size")?;
-  if matches!(kind, RawDescriptorKind::Union)
-    && layout.get("complete").and_then(serde_json::Value::as_bool) != Some(true)
-  {
-    return Err(napi::Error::from_reason(
-      "Raw by-value union layouts require `complete: true` to assert that every alternative is described",
-    ));
-  }
-  #[cfg(not(target_arch = "x86_64"))]
-  let _ = size;
-  #[cfg(not(target_arch = "x86_64"))]
-  let _ = top_level;
-  #[cfg(target_arch = "x86_64")]
-  if top_level && matches!(size, 3 | 5 | 6 | 7) {
-    return Err(napi::Error::from_reason(format!(
-      "Raw Win64 by-value aggregate size {size} is rejected because bundled libffi 3.5.2 has an irregular-size argument passing/copy defect for 3/5/6/7-byte structures",
-    )));
-  }
-  let fields = layout
-    .get("fields")
-    .and_then(serde_json::Value::as_array)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate descriptor is missing `fields`"))?;
-  let mut contains_union = matches!(kind, RawDescriptorKind::Union);
-  for field in fields {
-    let typ = field
-      .get("type")
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field is missing `type`"))?;
-    match typ.get("kind").and_then(serde_json::Value::as_str) {
-      Some("struct") | Some("union") => {
-        let nested_kind = if typ.get("kind").and_then(serde_json::Value::as_str) == Some("union") {
-          RawDescriptorKind::Union
-        } else {
-          RawDescriptorKind::Struct
-        };
-        let nested = typ
-          .get("layout")
-          .ok_or_else(|| napi::Error::from_reason("Nested raw aggregate is missing `layout`"))?;
-        contains_union |= validate_raw_by_value_layout(nested, nested_kind, false)?;
-      }
-      Some(_) => {}
-      None => {
-        return Err(napi::Error::from_reason(
-          "Raw aggregate field type is missing `kind`",
-        ));
-      }
-    }
-  }
-  Ok(contains_union)
-}
-
-fn validate_raw_layout_limits(
-  name: &str,
-  layout: &serde_json::Value,
-  kind: RawDescriptorKind,
-  stack: &mut Vec<String>,
-) -> napi::Result<RawAggregateMetrics> {
-  validate_raw_qualified_name(name)?;
-  if stack.len() >= RAW_MAX_AGGREGATE_NESTING_DEPTH {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate `{name}` exceeds the nesting limit of {RAW_MAX_AGGREGATE_NESTING_DEPTH}",
-    )));
-  }
-  if stack.iter().any(|active| active == name) {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate descriptor contains a recursive cycle through `{name}`",
-    )));
-  }
-  stack.push(name.to_string());
-  let result = validate_raw_layout_limits_body(name, layout, kind, stack);
-  stack.pop();
-  result
-}
-
-fn validate_raw_layout_limits_body(
-  name: &str,
-  layout: &serde_json::Value,
-  kind: RawDescriptorKind,
-  stack: &mut Vec<String>,
-) -> napi::Result<RawAggregateMetrics> {
-  let size = raw_descriptor_usize(layout, "size")?;
-  if size > RAW_MAX_AGGREGATE_BYTE_SIZE {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate `{name}` size {size} exceeds the {RAW_MAX_AGGREGATE_BYTE_SIZE}-byte limit",
-    )));
-  }
-  let fields = layout
-    .get("fields")
-    .and_then(serde_json::Value::as_array)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate descriptor is missing `fields`"))?;
-  if fields.len() > RAW_MAX_FIXED_FIELD_EXPANSION {
-    return Err(napi::Error::from_reason(format!(
-      "Raw aggregate `{name}` field count exceeds the {RAW_MAX_FIXED_FIELD_EXPANSION}-field expansion limit",
-    )));
-  }
-
-  let mut expanded_fields = 0usize;
-  let mut libffi_elements = 0usize;
-  let mut struct_fields = Vec::new();
-  if matches!(kind, RawDescriptorKind::Struct) {
-    struct_fields
-      .try_reserve_exact(fields.len())
-      .map_err(|_| napi::Error::from_reason("Raw aggregate field validation allocation failed"))?;
-  }
-  for field in fields {
-    let count = raw_descriptor_usize(field, "count")?;
-    if count == 0 || count > RAW_MAX_FIXED_FIELD_EXPANSION {
-      return Err(napi::Error::from_reason(format!(
-        "Raw aggregate `{name}` field count must be between 1 and {RAW_MAX_FIXED_FIELD_EXPANSION}",
-      )));
-    }
-    let typ = field
-      .get("type")
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field is missing `type`"))?;
-    let metrics = raw_field_metrics(typ, stack)?;
-    let field_expansion = metrics
-      .expanded_fields
-      .checked_mul(count)
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field expansion overflow"))?;
-    expanded_fields = expanded_fields
-      .checked_add(field_expansion)
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate field expansion overflow"))?;
-    if expanded_fields > RAW_MAX_FIXED_FIELD_EXPANSION {
-      return Err(napi::Error::from_reason(format!(
-        "Raw aggregate `{name}` expands beyond {RAW_MAX_FIXED_FIELD_EXPANSION} fixed fields",
-      )));
-    }
-
-    if matches!(kind, RawDescriptorKind::Struct) {
-      let offset = raw_descriptor_usize(field, "offset")?;
-      let field_size = metrics
-        .size
-        .checked_mul(count)
-        .ok_or_else(|| napi::Error::from_reason("Raw aggregate field byte size overflow"))?;
-      let field_ffi_elements = metrics
-        .libffi_elements
-        .checked_mul(count)
-        .ok_or_else(|| napi::Error::from_reason("Raw aggregate libffi expansion overflow"))?;
-      struct_fields.push((offset, field_size, field_ffi_elements));
-    }
-  }
-
-  if matches!(kind, RawDescriptorKind::Struct) {
-    struct_fields.sort_unstable_by_key(|field| field.0);
-    let mut cursor = 0usize;
-    for (offset, field_size, field_ffi_elements) in struct_fields {
-      let padding = offset.checked_sub(cursor).ok_or_else(|| {
-        napi::Error::from_reason(format!("Raw aggregate `{name}` fields overlap"))
-      })?;
-      libffi_elements = libffi_elements
-        .checked_add(padding)
-        .and_then(|value| value.checked_add(field_ffi_elements))
-        .ok_or_else(|| napi::Error::from_reason("Raw aggregate libffi expansion overflow"))?;
-      if libffi_elements > RAW_MAX_LIBFFI_ELEMENTS {
-        return Err(napi::Error::from_reason(format!(
-          "Raw aggregate `{name}` expands beyond {RAW_MAX_LIBFFI_ELEMENTS} libffi elements",
-        )));
-      }
-      cursor = offset
-        .checked_add(field_size)
-        .ok_or_else(|| napi::Error::from_reason("Raw aggregate field end overflow"))?;
-    }
-    let tail_padding = size.checked_sub(cursor).ok_or_else(|| {
-      napi::Error::from_reason(format!("Raw aggregate `{name}` fields exceed its size"))
-    })?;
-    libffi_elements = libffi_elements
-      .checked_add(tail_padding)
-      .ok_or_else(|| napi::Error::from_reason("Raw aggregate libffi expansion overflow"))?;
-    if libffi_elements > RAW_MAX_LIBFFI_ELEMENTS {
-      return Err(napi::Error::from_reason(format!(
-        "Raw aggregate `{name}` expands beyond {RAW_MAX_LIBFFI_ELEMENTS} libffi elements",
-      )));
-    }
-  }
-
-  Ok(RawAggregateMetrics {
-    size,
-    expanded_fields,
-    libffi_elements,
-  })
-}
-
-fn raw_field_metrics(
-  typ: &serde_json::Value,
-  stack: &mut Vec<String>,
-) -> napi::Result<RawFieldMetrics> {
-  let kind = typ
-    .get("kind")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Raw aggregate field type is missing `kind`"))?;
-  let scalar = |size| {
-    Ok(RawFieldMetrics {
-      size,
-      expanded_fields: 1,
-      libffi_elements: 1,
-    })
-  };
-  match kind {
-    "i8" | "u8" => scalar(1),
-    "i16" | "u16" => scalar(2),
-    "i32" | "u32" | "f32" => scalar(4),
-    "i64" | "u64" | "f64" => scalar(8),
-    "isize" | "usize" | "pointer" => scalar(std::mem::size_of::<usize>()),
-    "guid" => Ok(RawFieldMetrics {
-      size: 16,
-      expanded_fields: 1,
-      libffi_elements: 11,
-    }),
-    "struct" => {
-      let name = typ
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Nested raw struct is missing `name`"))?;
-      let layout = typ
-        .get("layout")
-        .ok_or_else(|| napi::Error::from_reason("Nested raw struct is missing `layout`"))?;
-      let metrics = validate_raw_layout_limits(name, layout, RawDescriptorKind::Struct, stack)?;
-      Ok(RawFieldMetrics {
-        size: metrics.size,
-        expanded_fields: metrics.expanded_fields,
-        libffi_elements: metrics.libffi_elements,
-      })
-    }
-    "union" => {
-      let name = typ
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Nested raw union is missing `name`"))?;
-      let layout = typ
-        .get("layout")
-        .ok_or_else(|| napi::Error::from_reason("Nested raw union is missing `layout`"))?;
-      let metrics = validate_raw_layout_limits(name, layout, RawDescriptorKind::Union, stack)?;
-      Ok(RawFieldMetrics {
-        size: metrics.size,
-        expanded_fields: metrics.expanded_fields,
-        // A nonhomogeneous carrier can expand to one element per byte. This
-        // conservative bound keeps raw libffi construction within its limit.
-        libffi_elements: metrics.size,
-      })
-    }
-    _ => Err(napi::Error::from_reason(format!(
-      "Unsupported raw aggregate field kind `{kind}`",
-    ))),
-  }
-}
-
-fn raw_descriptor_usize(value: &serde_json::Value, name: &str) -> napi::Result<usize> {
-  value
-    .get(name)
-    .and_then(serde_json::Value::as_u64)
-    .and_then(|value| usize::try_from(value).ok())
-    .ok_or_else(|| {
-      napi::Error::from_reason(format!("Raw aggregate descriptor has invalid `{name}`"))
-    })
-}
-
+#[cfg(test)]
 fn raw_host_architecture() -> &'static str {
-  #[cfg(target_arch = "x86")]
-  {
-    "x86"
-  }
-  #[cfg(target_arch = "x86_64")]
-  {
-    "x64"
-  }
-  #[cfg(target_arch = "aarch64")]
-  {
-    "arm64"
-  }
-  #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-  {
-    "unsupported"
-  }
-}
-
-unsafe fn raw_global_free(pointer: *mut c_void) -> *mut c_void {
-  windows::core::link!("kernel32.dll" "system" fn GlobalFree(memory: *mut c_void) -> *mut c_void);
-  unsafe { GlobalFree(pointer) }
+  dynwinrt::com::raw::host_architecture().unwrap_or("unsupported")
 }
 
 #[cfg(test)]
@@ -3159,8 +2279,7 @@ mod tests {
   unsafe extern "system" fn raw_medium_owner_release(this: *mut c_void) -> u32 {
     let owner = unsafe { &mut *this.cast::<RawMediumReleaseOwner>() };
     if owner.releases.fetch_add(1, AtomicOrdering::Relaxed) == 0 {
-      let result = unsafe { raw_global_free(owner.hglobal.0) };
-      if result.is_null() {
+      if unsafe { dynwinrt::com::raw::global_free(owner.hglobal.0 as usize) }.is_ok() {
         owner.global_frees.fetch_add(1, AtomicOrdering::Relaxed);
       }
       owner.hglobal = windows::Win32::Foundation::HGLOBAL(std::ptr::null_mut());
@@ -4065,7 +3184,7 @@ mod tests {
     )
     .unwrap();
     let returned = medium
-      .read_bytes(number(0), number(medium.allocation.size))
+      .read_bytes(number(0), number(medium.allocation.size()))
       .unwrap();
     let returned = unsafe {
       std::ptr::read_unaligned(
@@ -4099,10 +3218,10 @@ mod tests {
     assert_eq!(owner.global_frees.load(AtomicOrdering::Relaxed), 1);
     assert_eq!(
       medium
-        .read_bytes(number(0), number(medium.allocation.size))
+        .read_bytes(number(0), number(medium.allocation.size()))
         .unwrap()
         .as_ref(),
-      vec![0; medium.allocation.size]
+      vec![0; medium.allocation.size()]
     );
 
     let direct_hglobal = unsafe {
@@ -4125,7 +3244,7 @@ mod tests {
     )
     .unwrap();
     let returned = medium
-      .read_bytes(number(0), number(medium.allocation.size))
+      .read_bytes(number(0), number(medium.allocation.size()))
       .unwrap();
     let returned = unsafe {
       std::ptr::read_unaligned(
