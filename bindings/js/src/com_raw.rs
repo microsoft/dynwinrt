@@ -256,13 +256,18 @@ impl RawAllocation {
       .map_err(map_raw_error)
   }
 
-  fn external(
+  /// # Safety
+  ///
+  /// Caller must uphold the full [`dynwinrt::com::raw::RawAllocation::external`]
+  /// safety contract for `[address, address + size)`.
+  unsafe fn external(
     address: usize,
     size: usize,
     alignment: usize,
     context: &str,
   ) -> napi::Result<Arc<Self>> {
-    dynwinrt::com::raw::RawAllocation::external(address, size, alignment, context)
+    // Safety: forwarded to caller via this method's `# Safety` contract.
+    unsafe { dynwinrt::com::raw::RawAllocation::external(address, size, alignment, context) }
       .map(|inner| Arc::new(Self(inner)))
       .map_err(map_raw_error)
   }
@@ -1132,12 +1137,18 @@ impl DynComRawMemory {
     let address = js_usize(address, "DynComRawMemory.fromUnsafeAddress() address")?;
     let size = js_usize(size, "DynComRawMemory.fromUnsafeAddress() size")?;
     let alignment = js_usize(alignment, "DynComRawMemory.fromUnsafeAddress() alignment")?;
-    RawAllocation::external(
-      address,
-      size,
-      alignment,
-      "DynComRawMemory.fromUnsafeAddress()",
-    )
+    // Safety: explicit JS `@microsoft/dynwinrt/com/unsafe` host boundary —
+    // callers of `fromUnsafeAddress()` assume responsibility for ensuring
+    // `[address, address + size)` remains live, aligned, initialized for reads,
+    // and race-free for the entire lifetime of this view and any derived leases.
+    unsafe {
+      RawAllocation::external(
+        address,
+        size,
+        alignment,
+        "DynComRawMemory.fromUnsafeAddress()",
+      )
+    }
     .map(|allocation| Self { allocation })
   }
 
@@ -1159,12 +1170,18 @@ impl DynComRawMemory {
       | RawPointerKind::External(_)
       | RawPointerKind::Consumed => pointer.address_bits()?,
     };
-    RawAllocation::external(
-      address,
-      size,
-      alignment,
-      "DynComRawMemory.fromUnsafePointer()",
-    )
+    // Safety: explicit JS `@microsoft/dynwinrt/com/unsafe` host boundary —
+    // callers of `fromUnsafePointer()` assume responsibility for ensuring the
+    // pointee range `[address, address + size)` stays live, aligned, initialized
+    // for reads, and race-free across this view and any derived leases.
+    unsafe {
+      RawAllocation::external(
+        address,
+        size,
+        alignment,
+        "DynComRawMemory.fromUnsafePointer()",
+      )
+    }
     .map(|allocation| Self { allocation })
   }
 
@@ -2426,8 +2443,11 @@ mod tests {
 
     let base = raw_memory(width * 2, width);
     let address = base.pointer(None).unwrap().address_bits().unwrap() + 1;
+    // Safety: `base` is zero-initialized for `width * 2` bytes, outlives
+    // `misaligned`, and `[address, address + width)` lies strictly inside it.
     let misaligned = DynComRawMemory {
-      allocation: RawAllocation::external(address, width, 1, "misaligned exact output").unwrap(),
+      allocation: unsafe { RawAllocation::external(address, width, 1, "misaligned exact output") }
+        .unwrap(),
     };
     assert!(DynComRaw::validate_exact_output_slot(&misaligned)
       .unwrap_err()
@@ -5796,12 +5816,16 @@ mod tests {
   #[test]
   fn bounded_external_memory_is_bound_to_the_creating_thread() {
     let mut backing = ExternalBlock([0; 32]);
-    let allocation = RawAllocation::external(
-      backing.0.as_mut_ptr().expose_provenance(),
-      backing.0.len(),
-      16,
-      "test external view",
-    )
+    // Safety: `backing` is zero-initialized, 16-byte aligned, exclusively owned
+    // by this test frame, and outlives `allocation` (which is joined before drop).
+    let allocation = unsafe {
+      RawAllocation::external(
+        backing.0.as_mut_ptr().expose_provenance(),
+        backing.0.len(),
+        16,
+        "test external view",
+      )
+    }
     .unwrap();
     std::thread::spawn(move || allocation.read_bytes(0, 1).unwrap_err())
       .join()

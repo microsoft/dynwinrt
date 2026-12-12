@@ -322,7 +322,26 @@ impl RawAllocation {
     }
 
     /// Create a bounded non-owning view over an externally managed address.
-    pub fn external(
+    ///
+    /// # Safety
+    ///
+    /// Safe methods on the returned [`RawAllocation`] (`read_bytes`,
+    /// `write_bytes`, `read_native`, `write_native`, `with_range`,
+    /// `acquire_aligned_lease`, etc.) dereference `[address, address + size)`
+    /// directly, and [`Arc`]-backed [`RawInvocationLease`]s cannot extend an
+    /// externally owned allocation's lifetime. The caller must guarantee:
+    ///
+    /// 1. For `size > 0`, `[address, address + size)` points to live,
+    ///    readable/writable native memory aligned to `alignment` (and derived
+    ///    from exposed provenance valid for the full range) for the entire
+    ///    lifetime of the returned `Arc<RawAllocation>` **and** every derived
+    ///    [`Self::slice`] view and [`RawInvocationLease`] until all of them
+    ///    are released or dropped.
+    /// 2. Any byte read through this view or its slices is initialized (no
+    ///    uninitialized memory, trap representation, or volatile/MMIO UB), and
+    ///    no concurrent writes or mutations violate Rust aliasing rules or
+    ///    introduce data races while accesses or leases are active.
+    pub unsafe fn external(
         address: usize,
         size: usize,
         alignment: usize,
@@ -2120,12 +2139,16 @@ mod tests {
         assert!(mem.is_physically_deallocated());
 
         let mut stack_buf = [0u64; 4];
-        let ext = RawAllocation::external(
-            stack_buf.as_mut_ptr().expose_provenance(),
-            size_of_val(&stack_buf),
-            align_of::<u64>(),
-            "test",
-        )
+        // Safety: `stack_buf` is initialized, aligned to `align_of::<u64>()`,
+        // exclusively owned by this test frame, and outlives `ext`.
+        let ext = unsafe {
+            RawAllocation::external(
+                stack_buf.as_mut_ptr().expose_provenance(),
+                size_of_val(&stack_buf),
+                align_of::<u64>(),
+                "test",
+            )
+        }
         .unwrap();
         ext.write_native(8, 0xCAFE_BABEu64.to_ne_bytes()).unwrap();
         assert_eq!(stack_buf[1], 0xCAFE_BABEu64);
