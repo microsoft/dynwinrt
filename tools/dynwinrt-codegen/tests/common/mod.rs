@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use dynwinrt_codegen::codegen::python::{self, PythonProjectionContext};
 use dynwinrt_codegen::codegen::python_stub;
@@ -85,22 +86,25 @@ pub fn resolve_mypy() -> Option<PathBuf> {
 }
 
 pub fn resolve_mypy_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
-    let python = resolve_python();
-    match Command::new(&python)
-        .args(["-m", "mypy", "--version"])
-        .output()
-    {
-        Ok(output) if output.status.success() => Some(python),
-        result => {
-            assert!(
-                !required,
-                "{reason} requires mypy under {}, but `-m mypy --version` failed: {result:?}",
+    static MYPY_PROBE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    let probe = MYPY_PROBE.get_or_init(|| {
+        let python = resolve_python();
+        match Command::new(&python)
+            .args(["-m", "mypy", "--version"])
+            .output()
+        {
+            Ok(output) if output.status.success() => Ok(python),
+            result => Err(format!(
+                "mypy under {} failed `-m mypy --version`: {result:?}",
                 python.display()
-            );
-            eprintln!(
-                "Skipping: mypy unavailable under {}; set DYNWINRT_TEST_PYTHON.",
-                python.display()
-            );
+            )),
+        }
+    });
+    match probe {
+        Ok(python) => Some(python.clone()),
+        Err(detail) => {
+            assert!(!required, "{reason} requires {detail}");
+            eprintln!("Skipping: {detail}; set DYNWINRT_TEST_PYTHON.");
             None
         }
     }
@@ -111,38 +115,54 @@ pub fn resolve_pyright() -> Option<PathBuf> {
 }
 
 pub fn resolve_pyright_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
-    if let Some(configured) = std::env::var_os("DYNWINRT_PYRIGHT") {
-        let path = PathBuf::from(configured);
-        if path.components().count() > 1 {
-            assert!(
-                path.is_file(),
-                "Configured DYNWINRT_PYRIGHT does not exist: {}",
-                path.display()
-            );
+    static PYRIGHT_PROBE: OnceLock<Result<PathBuf, (bool, String)>> = OnceLock::new();
+    let probe = PYRIGHT_PROBE.get_or_init(|| {
+        if let Some(configured) = std::env::var_os("DYNWINRT_PYRIGHT") {
+            let path = PathBuf::from(configured);
+            if path.components().count() > 1 && !path.is_file() {
+                return Err((
+                    true,
+                    format!(
+                        "Configured DYNWINRT_PYRIGHT does not exist: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            let check = Command::new(&path).arg("--version").output();
+            if matches!(&check, Ok(output) if output.status.success()) {
+                return Ok(path);
+            }
+            return Err((
+                true,
+                format!(
+                    "Configured DYNWINRT_PYRIGHT could not run {}: {check:?}",
+                    path.display()
+                ),
+            ));
         }
-        let check = Command::new(&path).arg("--version").output();
-        assert!(
-            matches!(&check, Ok(output) if output.status.success()),
-            "Configured DYNWINRT_PYRIGHT could not run {}: {check:?}",
-            path.display()
-        );
-        return Some(path);
-    }
-    for candidate in [PathBuf::from("pyright.cmd"), PathBuf::from("pyright")] {
-        if Command::new(&candidate)
-            .arg("--version")
-            .output()
-            .is_ok_and(|output| output.status.success())
-        {
-            return Some(candidate);
+        for candidate in [PathBuf::from("pyright.cmd"), PathBuf::from("pyright")] {
+            if Command::new(&candidate)
+                .arg("--version")
+                .output()
+                .is_ok_and(|output| output.status.success())
+            {
+                return Ok(candidate);
+            }
+        }
+        Err((
+            false,
+            "pyright unavailable; set DYNWINRT_PYRIGHT or install pyright on PATH".to_string(),
+        ))
+    });
+    match probe {
+        Ok(path) => Some(path.clone()),
+        Err((explicit, detail)) => {
+            assert!(!explicit, "{detail}");
+            assert!(!required, "{reason} requires pyright: {detail}");
+            eprintln!("Skipping: {detail}");
+            None
         }
     }
-    assert!(
-        !required,
-        "{reason} requires pyright; set DYNWINRT_PYRIGHT or install pyright on PATH"
-    );
-    eprintln!("Skipping: pyright unavailable; set DYNWINRT_PYRIGHT.");
-    None
 }
 
 pub fn python_package_dir(project: &std::path::Path) -> std::path::PathBuf {
