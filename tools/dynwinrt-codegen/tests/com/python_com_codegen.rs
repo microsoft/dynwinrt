@@ -209,48 +209,152 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
     let stubs_dir = tmp.path().join("runtime_stubs");
     stage_python_runtime_stubs(&stubs_dir);
 
-    let targets = [
-        ("Windows.Win32.UI.Shell", "TaskbarList"),
-        ("Windows.Win32.UI.Shell", "IShellLinkW"),
-        ("Windows.Win32.System.Com", "IPersistFile"),
-        ("Windows.Win32.System.Com", "IMalloc"),
-        ("Windows.Win32.System.Com", "IClassFactory"),
-        ("Windows.Win32.System.Com", "IErrorInfo"),
-        ("Windows.Win32.System.Com", "ISequentialStream"),
-        ("Windows.Win32.UI.Shell", "IDataTransferManagerInterop"),
+    // Exercise 3 sequential explicit-root CLI passes across distinct Win32 namespaces
+    // into the same output directory to verify cross-namespace incremental retention,
+    // manifest ownership, re-export preservation, and strict mypy/pyright/import parity.
+    let namespace_batches = [
+        (
+            "Windows.Win32.UI.Shell",
+            &[
+                "TaskbarList",
+                "IShellLinkW",
+                "IDataTransferManagerInterop",
+                "IInitializeWithWindow",
+            ][..],
+        ),
+        (
+            "Windows.Win32.System.Com",
+            &[
+                "IPersistFile",
+                "IMalloc",
+                "IClassFactory",
+                "IErrorInfo",
+                "ISequentialStream",
+                "IEnumString",
+                "IEnumUnknown",
+            ][..],
+        ),
         (
             "Windows.Win32.System.WinRT",
-            "ISystemMediaTransportControlsInterop",
+            &["ISystemMediaTransportControlsInterop"][..],
         ),
-        ("Windows.Win32.UI.Shell", "IInitializeWithWindow"),
-        ("Windows.Win32.System.Com", "IEnumString"),
-        ("Windows.Win32.System.Com", "IEnumUnknown"),
     ];
 
-    let target_list = targets
-        .iter()
-        .map(|(ns, name)| format!("{ns}.{name}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let output = Command::new(codegen_bin())
-        .args([
-            "generate",
-            "--winmd",
-            winmd.to_str().unwrap(),
-            "--class-name",
-            &target_list,
-            "--lang",
-            "py",
-            "--output",
-            out_dir.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke dynwinrt-codegen");
-    assert!(
-        output.status.success(),
-        "Failed generating {target_list}:\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    for (ns, names) in namespace_batches {
+        let class_list = names.join(",");
+        let output = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--namespace",
+                ns,
+                "--class-name",
+                &class_list,
+                "--lang",
+                "py",
+                "--output",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke dynwinrt-codegen");
+        assert!(
+            output.status.success(),
+            "Failed generating {ns} ({class_list}):\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let com_dir = out_dir.join("com");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(com_dir.join(".dynwinrt-com-py-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let roots = manifest["roots"]
+        .as_object()
+        .expect("manifest roots object");
+    let root_init_py = fs::read_to_string(com_dir.join("__init__.py")).unwrap();
+    let root_init_pyi = fs::read_to_string(com_dir.join("__init__.pyi")).unwrap();
+    for (ns, names) in namespace_batches {
+        for name in names {
+            let root_key = format!("{ns}.{name}");
+            let owned = roots
+                .get(&root_key)
+                .and_then(|v| v.as_array())
+                .unwrap_or_else(|| {
+                    panic!("manifest missing retained root {root_key} after cross-namespace passes")
+                });
+            assert!(
+                !owned.is_empty(),
+                "manifest root {root_key} should own generated files"
+            );
+            for rel in owned {
+                let rel_str = rel.as_str().expect("manifest path string");
+                assert!(
+                    com_dir.join(rel_str).is_file(),
+                    "retained manifest file missing for {root_key}: {rel_str}"
+                );
+            }
+            assert!(
+                root_init_py.contains(name) && root_init_pyi.contains(name),
+                "com/__init__.py(i) lost cross-namespace re-export {name}"
+            );
+        }
+    }
+
+    // Verify retained cross-namespace symbols remain importable after all 3 sequential passes.
+    let import_probe = format!(
+        "{RUNTIMELESS_COM_STUB_PREAMBLE}\n{}",
+        r#"
+_install_stub_runtime()
+sys.path.insert(0, sys.argv[1])
+from com import (
+    IClassFactory,
+    IDataTransferManagerInterop,
+    IEnumString,
+    IEnumUnknown,
+    IErrorInfo,
+    IInitializeWithWindow,
+    IMalloc,
+    IPersistFile,
+    ISequentialStream,
+    IShellLinkW,
+    ISystemMediaTransportControlsInterop,
+    TaskbarList,
+)
+from com.windows.win32.ui.shell import ITaskbarList4
+for sym in (
+    IClassFactory,
+    IDataTransferManagerInterop,
+    IEnumString,
+    IEnumUnknown,
+    IErrorInfo,
+    IInitializeWithWindow,
+    IMalloc,
+    IPersistFile,
+    ISequentialStream,
+    IShellLinkW,
+    ISystemMediaTransportControlsInterop,
+    ITaskbarList4,
+    TaskbarList,
+):
+    assert sym is not None
+print("cross-namespace-import-ok")
+"#
     );
+    let import_out = Command::new(common::resolve_python())
+        .env_remove("PYTHONPATH")
+        .args(["-I", "-c", &import_probe])
+        .arg(&out_dir)
+        .output()
+        .expect("import cross-namespace retained COM package");
+    assert!(
+        import_out.status.success(),
+        "cross-namespace import parity check failed:\n{}\n{}",
+        String::from_utf8_lossy(&import_out.stdout),
+        String::from_utf8_lossy(&import_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&import_out.stdout).contains("cross-namespace-import-ok"));
 
     // Positive & negative consumer checks exercising generated APIs strictly.
     let positive_file = tmp.path().join("consumer_positive.py");
