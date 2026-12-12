@@ -320,8 +320,8 @@ pub(crate) fn drain_com_apartment_raw_com_ptrs(py: Python<'_>) -> PyResult<bool>
     ))
 }
 
-#[derive(Clone, Copy)]
 struct TransferReceipt {
+    dispatch_state: Weak<AtomicU8>,
     slot_address: usize,
     com_address: usize,
 }
@@ -493,7 +493,11 @@ impl PyRawComReference {
         py: Python<'_>,
         memory: &dynwinrt::com::raw::RawAllocation,
         offset: usize,
+        dispatch_state: Option<&DynComRawDispatchState>,
     ) -> PyResult<()> {
+        if let Some(ds) = dispatch_state {
+            ds.ensure_ready()?;
+        }
         self.owner
             .verify_current("DynComRawOwnedComPointer.transfer_to()")?;
         let leased_slot = {
@@ -504,6 +508,9 @@ impl PyRawComReference {
                 ));
             };
             if Arc::strong_count(slot) == 1 {
+                if let Some(ds) = dispatch_state {
+                    ds.ensure_ready()?;
+                }
                 let slot_address = memory.pointer_address(offset).map_err(map_raw_error)?;
                 let com_address = slot.value.as_raw() as usize;
                 memory
@@ -513,7 +520,8 @@ impl PyRawComReference {
                     .slot
                     .take()
                     .expect("validated live COM reference remains present");
-                state.last_transfer = Some(TransferReceipt {
+                state.last_transfer = dispatch_state.map(|ds| TransferReceipt {
+                    dispatch_state: Arc::downgrade(&ds.state),
                     slot_address,
                     com_address,
                 });
@@ -543,19 +551,22 @@ impl PyRawComReference {
             let mut state = self.lock_value()?;
             match state.slot.as_ref() {
                 Some(current) if Arc::ptr_eq(current, &leased_slot) => {
-                    let slot_address = memory.pointer_address(offset).map_err(map_raw_error);
-                    slot_address.and_then(|slot_address| {
+                    let ready = match dispatch_state {
+                        Some(ds) => ds.ensure_ready(),
+                        None => Ok(()),
+                    };
+                    ready.and_then(|()| {
+                        let slot_address = memory.pointer_address(offset).map_err(map_raw_error)?;
                         let com_address = transferred.as_raw() as usize;
                         memory
                             .write_usize(offset, com_address)
-                            .map_err(map_raw_error)
-                            .map(|()| {
-                                state.last_transfer = Some(TransferReceipt {
-                                    slot_address,
-                                    com_address,
-                                });
-                                state.slot.take()
-                            })
+                            .map_err(map_raw_error)?;
+                        state.last_transfer = dispatch_state.map(|ds| TransferReceipt {
+                            dispatch_state: Arc::downgrade(&ds.state),
+                            slot_address,
+                            com_address,
+                        });
+                        Ok(state.slot.take())
                     })
                 }
                 _ => Err(PyRuntimeError::new_err(
@@ -582,7 +593,6 @@ impl PyRawComReference {
         memory: &dynwinrt::com::raw::RawAllocation,
         offset: usize,
     ) -> PyResult<()> {
-        dispatch_state.ensure_can_rollback()?;
         self.owner
             .verify_current("DynComRaw._rollback_transfer()")?;
         let mut state = self.lock_value()?;
@@ -591,15 +601,27 @@ impl PyRawComReference {
                 "DynComRaw._rollback_transfer(): target DynComRawOwnedComPointer is already live",
             ));
         }
-        let Some(receipt) = state.last_transfer else {
+        let Some(receipt) = state.last_transfer.as_ref() else {
             return Err(PyRuntimeError::new_err(
-                "DynComRaw._rollback_transfer(): target DynComRawOwnedComPointer has no pending transfer_to() to roll back",
+                "DynComRaw._rollback_transfer(): target DynComRawOwnedComPointer has no dispatch-bound transfer to roll back",
             ));
         };
+        // Verify exact dispatch-state identity BEFORE transitioning `READY -> ROLLED_BACK`
+        // so an unrelated fresh `READY` state can neither authorize rollback nor
+        // be mutated as a side effect.
+        let matches_state = receipt
+            .dispatch_state
+            .upgrade()
+            .is_some_and(|bound| Arc::ptr_eq(&bound, &dispatch_state.state));
+        if !matches_state {
+            return Err(PyRuntimeError::new_err(
+                "DynComRaw._rollback_transfer(): dispatch state does not match the transfer's DynComRawDispatchState",
+            ));
+        }
         let slot_address = memory.pointer_address(offset).map_err(map_raw_error)?;
         if slot_address != receipt.slot_address {
             return Err(PyValueError::new_err(
-                "DynComRaw._rollback_transfer(): memory slot does not match the destination of transfer_to()",
+                "DynComRaw._rollback_transfer(): memory slot does not match the destination of _transfer_for_dispatch()",
             ));
         }
         let address = memory.read_usize(offset).map_err(map_raw_error)?;
@@ -613,13 +635,17 @@ impl PyRawComReference {
                 "DynComRaw._rollback_transfer(): slot pointer no longer matches the transferred COM pointer",
             ));
         }
-        // Re-check dispatch state immediately before mutating slot/ownership.
-        dispatch_state.ensure_can_rollback()?;
+        // Atomically transition `READY -> ROLLED_BACK` (serializing against
+        // `_invoke_all_tracked`'s `READY -> IN_FLIGHT`) or accept an already
+        // `FAILED_PRE_DISPATCH` / `ROLLED_BACK` state; reject `IN_FLIGHT`/`ENTERED`.
+        dispatch_state.claim_for_rollback()?;
         memory.write_usize(offset, 0).map_err(map_raw_error)?;
         state.last_transfer = None;
-        // Safety: `transfer_to` moved one `+1` COM reference into `memory` at
-        // `offset`, the slot was verified against `receipt`, read and zeroed
-        // atomically under lock, and native dispatch never entered.
+        // Safety: `_transfer_for_dispatch` moved one `+1` COM reference into
+        // `memory` at `offset` bound to this exact `dispatch_state`, the slot
+        // was verified against `receipt`, `dispatch_state` is now permanently
+        // non-dispatchable (`ROLLED_BACK` or `FAILED_PRE_DISPATCH`), and the
+        // slot was zeroed atomically under lock.
         let restored =
             unsafe { IUnknown::from_raw(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
         let tracked = track_raw_com_ref_if_in_apartment(self);
@@ -802,6 +828,7 @@ pub(crate) const DISPATCH_STATE_READY: u8 = 0;
 pub(crate) const DISPATCH_STATE_IN_FLIGHT: u8 = 1;
 pub(crate) const DISPATCH_STATE_ENTERED: u8 = 2;
 pub(crate) const DISPATCH_STATE_FAILED_PRE_DISPATCH: u8 = 3;
+pub(crate) const DISPATCH_STATE_ROLLED_BACK: u8 = 4;
 
 /// Single-use internal dispatch-entry tracker used by generated `*Unsafe`
 /// companions. Registered on `_com` only and excluded from
@@ -812,16 +839,44 @@ pub struct DynComRawDispatchState {
 }
 
 impl DynComRawDispatchState {
-    fn ensure_can_rollback(&self) -> PyResult<()> {
-        match self.state.load(Ordering::Acquire) {
-            DISPATCH_STATE_READY | DISPATCH_STATE_FAILED_PRE_DISPATCH => Ok(()),
-            DISPATCH_STATE_IN_FLIGHT => Err(PyRuntimeError::new_err(
-                "cannot roll back a COM pointer transfer while native dispatch is in flight",
-            )),
-            DISPATCH_STATE_ENTERED => Err(PyRuntimeError::new_err(
-                "cannot roll back a COM pointer transfer after native dispatch entered",
-            )),
-            _ => Err(PyRuntimeError::new_err("invalid DynComRawDispatchState")),
+    fn ensure_ready(&self) -> PyResult<()> {
+        if self.state.load(Ordering::Acquire) == DISPATCH_STATE_READY {
+            Ok(())
+        } else {
+            Err(PyRuntimeError::new_err(
+                "DynComRaw._transfer_for_dispatch(): DynComRawDispatchState is no longer ready",
+            ))
+        }
+    }
+
+    fn claim_for_rollback(&self) -> PyResult<()> {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            match current {
+                DISPATCH_STATE_READY => match self.state.compare_exchange_weak(
+                    DISPATCH_STATE_READY,
+                    DISPATCH_STATE_ROLLED_BACK,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Ok(()),
+                    Err(observed) => current = observed,
+                },
+                DISPATCH_STATE_FAILED_PRE_DISPATCH | DISPATCH_STATE_ROLLED_BACK => return Ok(()),
+                DISPATCH_STATE_IN_FLIGHT => {
+                    return Err(PyRuntimeError::new_err(
+                        "cannot roll back a COM pointer transfer while native dispatch is in flight",
+                    ));
+                }
+                DISPATCH_STATE_ENTERED => {
+                    return Err(PyRuntimeError::new_err(
+                        "cannot roll back a COM pointer transfer after native dispatch entered",
+                    ));
+                }
+                _ => {
+                    return Err(PyRuntimeError::new_err("invalid DynComRawDispatchState"));
+                }
+            }
         }
     }
 }
@@ -894,6 +949,21 @@ impl DynComRaw {
         }
         let _guard = DispatchStateGuard(Arc::clone(&state.state));
         method.invoke_all_tracked_impl(py, receiver, args, Arc::clone(&state.state))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (state, owner, slot, offset = StrictUsizeArg::ZERO))]
+    fn _transfer_for_dispatch(
+        py: Python<'_>,
+        state: &DynComRawDispatchState,
+        owner: &DynComRawOwnedComPointer,
+        slot: &DynComRawMemory,
+        offset: StrictUsizeArg,
+    ) -> PyResult<()> {
+        drain_foreign_com_drops(Some(py));
+        owner
+            .state
+            .transfer_to_memory(py, &slot.allocation, offset.0, Some(state))
     }
 
     #[staticmethod]
@@ -2264,7 +2334,7 @@ impl DynComRawOwnedComPointer {
     ) -> PyResult<()> {
         drain_foreign_com_drops(Some(py));
         self.state
-            .transfer_to_memory(py, &memory.allocation, offset.0)
+            .transfer_to_memory(py, &memory.allocation, offset.0, None)
     }
 
     #[pyo3(signature = (iid=None))]
@@ -3236,14 +3306,19 @@ mod tests {
             Python::attach(|py| {
                 unsafe { CoInitializeEx(None, WIN_STA).ok().expect("STA init") };
                 let mut obj = GilCheckingComObject::new();
+                let mut obj2 = GilCheckingComObject::new();
                 let raw = obj.as_raw();
+                let raw2 = obj2.as_raw();
 
                 let owner = DynComRawOwnedComPointer {
                     state: PyRawComReference::new(unsafe { IUnknown::from_raw(raw) }).unwrap(),
                 };
+                let owner2 = DynComRawOwnedComPointer {
+                    state: PyRawComReference::new(unsafe { IUnknown::from_raw(raw2) }).unwrap(),
+                };
                 let slot = DynComRawMemory {
                     allocation: dynwinrt::com::raw::RawAllocation::allocate(
-                        size_of::<usize>(),
+                        size_of::<usize>() * 2,
                         align_of::<usize>(),
                     )
                     .unwrap(),
@@ -3256,11 +3331,6 @@ mod tests {
                     .unwrap(),
                 };
 
-                owner.transfer_to(py, &slot, StrictUsizeArg::ZERO).unwrap();
-                assert!(owner.is_released().unwrap());
-                assert_eq!(slot.allocation.read_usize(0).unwrap(), raw as usize);
-
-                // Simulate a pre-dispatch validation failure (bad receiver -> `_dispatch_entered == false`).
                 let iface = DynComInterface::register_iunknown_for_test(
                     "Tests.IPreDispatchFail",
                     GUID::from_u128(0x11112222_3333_4444_5555_666677778888),
@@ -3269,7 +3339,165 @@ mod tests {
                 let iface = iface.add_method_at_for_test(3, "Noop", &sig);
                 let method = iface.method_for_test(3);
                 let bad_receiver = Py::new(py, DynComValue::null_value_internal()).unwrap();
+
+                #[repr(C)]
+                struct CountingRecv {
+                    vtable: *const *mut c_void,
+                    vtable_calls: AtomicU32,
+                }
+                unsafe extern "system" fn noop_qi(
+                    this: *mut c_void,
+                    iid: *const GUID,
+                    result: *mut *mut c_void,
+                ) -> HRESULT {
+                    if unsafe { *iid } == IUnknown::IID {
+                        unsafe { *result = this };
+                        HRESULT(0)
+                    } else {
+                        unsafe { *result = std::ptr::null_mut() };
+                        E_NOINTERFACE
+                    }
+                }
+                unsafe extern "system" fn noop_addref(_this: *mut c_void) -> u32 {
+                    2
+                }
+                unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
+                    1
+                }
+                unsafe extern "system" fn noop_method(this: *mut c_void) -> HRESULT {
+                    let recv = unsafe { &*this.cast::<CountingRecv>() };
+                    recv.vtable_calls.fetch_add(1, Ordering::AcqRel);
+                    HRESULT(0)
+                }
+                let vtable: [*mut c_void; 4] = [
+                    noop_qi as *mut c_void,
+                    noop_addref as *mut c_void,
+                    noop_release as *mut c_void,
+                    noop_method as *mut c_void,
+                ];
+                let mut recv = Box::new(CountingRecv {
+                    vtable: vtable.as_ptr(),
+                    vtable_calls: AtomicU32::new(0),
+                });
+                let recv_val = Py::new(
+                    py,
+                    DynComValue::from_com_object(unsafe {
+                        IUnknown::from_raw((&mut *recv as *mut CountingRecv).cast())
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+                // 1. Ordinary `owner.transfer_to()` is NOT bound to any dispatch state
+                //    and MUST NOT be rollbackable via `_rollback_transfer`!
+                let fresh_state = DynComRaw::_create_dispatch_state();
+                owner.transfer_to(py, &slot, StrictUsizeArg::ZERO).unwrap();
+                let ordinary_err = DynComRaw::_rollback_transfer(
+                    &fresh_state,
+                    &owner,
+                    &slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap_err();
+                assert!(ordinary_err.is_instance_of::<PyRuntimeError>(py));
+                // Unrelated `fresh_state` must NOT have been mutated to ROLLED_BACK.
+                assert_eq!(
+                    fresh_state.state.load(Ordering::Acquire),
+                    DISPATCH_STATE_READY
+                );
+                // Re-adopt via assume_transferred so we have a clean live `owner` again.
+                let slot0_ptr = DynComRawPointer {
+                    kind: Mutex::new(RawPointerKind::External(
+                        slot.allocation.read_usize(0).unwrap(),
+                    )),
+                };
+                slot.allocation.write_usize(0, 0).unwrap();
+                let owner =
+                    DynComRawOwnedComPointer::assume_transferred(py, &slot0_ptr, None).unwrap();
+
+                // 2. Multiple transfers bound to the SAME `READY` state roll back in
+                //    reverse order and transition `READY -> ROLLED_BACK`, blocking any
+                //    subsequent `_invoke_all_tracked` (`vtable_calls == 0`)!
+                let ready_state = DynComRaw::_create_dispatch_state();
+                let offset1 = StrictUsizeArg(size_of::<usize>());
+                DynComRaw::_transfer_for_dispatch(
+                    py,
+                    &ready_state,
+                    &owner,
+                    &slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap();
+                DynComRaw::_transfer_for_dispatch(py, &ready_state, &owner2, &slot, offset1)
+                    .unwrap();
+                // Unrelated `fresh_state` (still READY) MUST fail closed without touching
+                // slot, owner, or `fresh_state`!
+                let wrong_ready_err =
+                    DynComRaw::_rollback_transfer(&fresh_state, &owner2, &slot, offset1)
+                        .unwrap_err();
+                assert!(wrong_ready_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(owner2.is_released().unwrap());
+                assert_eq!(
+                    slot.allocation.read_usize(offset1.0).unwrap(),
+                    raw2 as usize
+                );
+                assert_eq!(
+                    fresh_state.state.load(Ordering::Acquire),
+                    DISPATCH_STATE_READY
+                );
+
+                // Roll back BOTH transfers on `ready_state` in reverse order.
+                DynComRaw::_rollback_transfer(&ready_state, &owner2, &slot, offset1).unwrap();
+                assert_eq!(
+                    ready_state.state.load(Ordering::Acquire),
+                    DISPATCH_STATE_ROLLED_BACK
+                );
+                DynComRaw::_rollback_transfer(&ready_state, &owner, &slot, StrictUsizeArg::ZERO)
+                    .unwrap();
+                assert!(!owner.is_released().unwrap());
+                assert!(!owner2.is_released().unwrap());
+                assert_eq!(slot.allocation.read_usize(0).unwrap(), 0);
+                assert_eq!(slot.allocation.read_usize(offset1.0).unwrap(), 0);
+
+                // Subsequent `_invoke_all_tracked` on rolled-back `ready_state` MUST fail
+                // closed with RuntimeError and `vtable_calls == 0`!
+                let post_rb_invoke_err = DynComRaw::_invoke_all_tracked(
+                    py,
+                    &method,
+                    recv_val.bind(py),
+                    None,
+                    &ready_state,
+                )
+                .err()
+                .expect("expected RuntimeError invoking rolled-back state");
+                assert!(post_rb_invoke_err.is_instance_of::<PyRuntimeError>(py));
+                assert_eq!(recv.vtable_calls.load(Ordering::Acquire), 0);
+                // `_transfer_for_dispatch` on a non-READY state must also fail closed.
+                assert!(
+                    DynComRaw::_transfer_for_dispatch(
+                        py,
+                        &ready_state,
+                        &owner,
+                        &slot,
+                        StrictUsizeArg::ZERO,
+                    )
+                    .is_err()
+                );
+
+                // 3. Multiple transfers bound to a `FAILED_PRE_DISPATCH` state roll back
+                //    in reverse order; mismatched slot and unrelated FAILED_PRE_DISPATCH
+                //    states are rejected!
                 let failed_state = DynComRaw::_create_dispatch_state();
+                DynComRaw::_transfer_for_dispatch(
+                    py,
+                    &failed_state,
+                    &owner,
+                    &slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap();
+                DynComRaw::_transfer_for_dispatch(py, &failed_state, &owner2, &slot, offset1)
+                    .unwrap();
                 assert!(
                     DynComRaw::_invoke_all_tracked(
                         py,
@@ -3307,12 +3535,16 @@ mod tests {
                 );
                 other_slot.release().unwrap();
 
-                // Roll back the transfer atomically into the SAME `owner` instance!
+                // Roll back BOTH transfers in reverse order on `failed_state`.
+                DynComRaw::_rollback_transfer(&failed_state, &owner2, &slot, offset1).unwrap();
                 DynComRaw::_rollback_transfer(&failed_state, &owner, &slot, StrictUsizeArg::ZERO)
                     .unwrap();
                 assert!(!owner.is_released().unwrap());
+                assert!(!owner2.is_released().unwrap());
                 assert_eq!(owner.address().unwrap(), raw as usize);
+                assert_eq!(owner2.address().unwrap(), raw2 as usize);
                 assert_eq!(slot.allocation.read_usize(0).unwrap(), 0);
+                assert_eq!(slot.allocation.read_usize(offset1.0).unwrap(), 0);
                 // Rolling back again into a live owner must fail closed.
                 assert!(
                     DynComRaw::_rollback_transfer(
@@ -3324,56 +3556,18 @@ mod tests {
                     .is_err()
                 );
 
-                // Now test post-dispatch behavior: enter a live vtable call,
-                // verify second `_invoke_all_tracked` on same state fails closed
-                // WITHOUT erasing `_dispatch_entered == true`, and verify
-                // `_rollback_transfer` fails closed when state is ENTERED!
-                unsafe extern "system" fn noop_qi(
-                    this: *mut c_void,
-                    iid: *const GUID,
-                    result: *mut *mut c_void,
-                ) -> HRESULT {
-                    if unsafe { *iid } == IUnknown::IID {
-                        unsafe { *result = this };
-                        HRESULT(0)
-                    } else {
-                        unsafe { *result = std::ptr::null_mut() };
-                        E_NOINTERFACE
-                    }
-                }
-                unsafe extern "system" fn noop_addref(_this: *mut c_void) -> u32 {
-                    2
-                }
-                unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
-                    1
-                }
-                unsafe extern "system" fn noop_method(_this: *mut c_void) -> HRESULT {
-                    HRESULT(0)
-                }
-                let vtable: [*mut c_void; 4] = [
-                    noop_qi as *mut c_void,
-                    noop_addref as *mut c_void,
-                    noop_release as *mut c_void,
-                    noop_method as *mut c_void,
-                ];
-                #[repr(C)]
-                struct NoopRecv {
-                    vtable: *const *mut c_void,
-                }
-                let mut recv = Box::new(NoopRecv {
-                    vtable: vtable.as_ptr(),
-                });
-                let recv_val = Py::new(
+                // 4. Post-dispatch (`ENTERED`): neither the entered state NOR a fresh
+                //    `READY` state NOR an unrelated `FAILED_PRE_DISPATCH` state can
+                //    authorize rollback!
+                let entered_state = DynComRaw::_create_dispatch_state();
+                DynComRaw::_transfer_for_dispatch(
                     py,
-                    DynComValue::from_com_object(unsafe {
-                        IUnknown::from_raw((&mut *recv as *mut NoopRecv).cast())
-                    })
-                    .unwrap(),
+                    &entered_state,
+                    &owner,
+                    &slot,
+                    StrictUsizeArg::ZERO,
                 )
                 .unwrap();
-
-                owner.transfer_to(py, &slot, StrictUsizeArg::ZERO).unwrap();
-                let entered_state = DynComRaw::_create_dispatch_state();
                 DynComRaw::_invoke_all_tracked(
                     py,
                     &method,
@@ -3383,6 +3577,7 @@ mod tests {
                 )
                 .unwrap();
                 assert!(DynComRaw::_dispatch_entered(&entered_state));
+                assert_eq!(recv.vtable_calls.load(Ordering::Acquire), 1);
 
                 // Second call on the same state must fail with RuntimeError AND
                 // preserve `_dispatch_entered(&entered_state) == true`!
@@ -3398,27 +3593,33 @@ mod tests {
                 assert!(second_err.is_instance_of::<PyRuntimeError>(py));
                 assert!(DynComRaw::_dispatch_entered(&entered_state));
 
-                // Rolling back with an entered state MUST fail closed with RuntimeError!
-                let rb_err = DynComRaw::_rollback_transfer(
-                    &entered_state,
-                    &owner,
-                    &slot,
-                    StrictUsizeArg::ZERO,
-                )
-                .unwrap_err();
-                assert!(rb_err.is_instance_of::<PyRuntimeError>(py));
-                assert!(owner.is_released().unwrap());
-                assert_eq!(slot.allocation.read_usize(0).unwrap(), raw as usize);
+                // Rolling back with entered state, fresh READY state, or unrelated
+                // FAILED_PRE_DISPATCH state MUST all fail closed with RuntimeError!
+                for bad_state in [&entered_state, &fresh_state, &failed_state] {
+                    let rb_err = DynComRaw::_rollback_transfer(
+                        bad_state,
+                        &owner,
+                        &slot,
+                        StrictUsizeArg::ZERO,
+                    )
+                    .unwrap_err();
+                    assert!(rb_err.is_instance_of::<PyRuntimeError>(py));
+                    assert!(owner.is_released().unwrap());
+                    assert_eq!(slot.allocation.read_usize(0).unwrap(), raw as usize);
+                }
 
-                // Clean up slot via assume_transferred + release.
+                // Clean up slot via assume_transferred + release, and release owner2.
                 let slot_ptr = DynComRawPointer {
                     kind: Mutex::new(RawPointerKind::External(raw as usize)),
                 };
                 let reclaimed =
                     DynComRawOwnedComPointer::assume_transferred(py, &slot_ptr, None).unwrap();
                 reclaimed.release(py).unwrap();
+                owner2.release(py).unwrap();
                 assert_eq!(obj.releases.load(Ordering::Acquire), 1);
                 assert_eq!(obj.on_gil_releases.load(Ordering::Acquire), 0);
+                assert_eq!(obj2.releases.load(Ordering::Acquire), 1);
+                assert_eq!(obj2.on_gil_releases.load(Ordering::Acquire), 0);
 
                 recv_val.bind(py).get().release_for_test(py).unwrap();
                 slot.release().unwrap();

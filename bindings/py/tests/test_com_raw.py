@@ -656,31 +656,88 @@ def test_tracked_dispatch_rollback_and_reentrant_leases_via_live_com_sink():
                 # After return, invocation lease dropped -> shell_link (+1) + dest_slot (+1) == 2!
                 assert _iunknown_refcount(addr) == 2
 
-                # Post-entry `_rollback_transfer` MUST fail closed with RuntimeError!
-                with pytest.raises(RuntimeError, match="after native dispatch entered"):
+                # Ordinary `transfer_to` (not bound via `_transfer_for_dispatch`) cannot
+                # be rolled back via `_rollback_transfer`, even with a fresh READY state.
+                fresh_state = DynComRaw._create_dispatch_state()
+                with pytest.raises(RuntimeError, match="no dispatch-bound transfer"):
                     DynComRaw._rollback_transfer(entered_state, owner, dest_slot, 0)
+                with pytest.raises(RuntimeError, match="no dispatch-bound transfer"):
+                    DynComRaw._rollback_transfer(fresh_state, owner, dest_slot, 0)
                 assert owner.is_released
                 assert dest_slot.read_pointer(0).address == addr
 
-                # Clean up `dest_slot`'s +1 and verify pre-dispatch rollback succeeds cleanly!
+                # Clean up `dest_slot`'s +1.
                 DynComRawOwnedComPointer.assume_transferred(dest_slot.read_pointer(0)).release()
                 dest_slot.write_pointer(0, DynComRawPointer.null())
                 assert _iunknown_refcount(addr) == 1
 
-                rollback_owner = DynComRawOwnedComPointer.add_ref(shell_link)
-                rollback_state = DynComRaw._create_dispatch_state()
-                rollback_owner.transfer_to(dest_slot, 0)
-                with pytest.raises(TypeError):
-                    DynComRaw._invoke_all_tracked(method, DynComValue.null_value(), [], rollback_state)
-                assert not DynComRaw._dispatch_entered(rollback_state)
-                DynComRaw._rollback_transfer(rollback_state, rollback_owner, dest_slot, 0)
-                assert not rollback_owner.is_released
-                assert rollback_owner.address == addr
-                assert dest_slot.read_pointer(0).is_null
-                assert _iunknown_refcount(addr) == 2
+                # Dispatch-bound multi-transfer rollback tests on both READY and FAILED_PRE_DISPATCH,
+                # plus unrelated-state and post-entry rollback rejection!
+                with DynComRawMemory.allocate(PTR_SIZE * 2, PTR_SIZE) as two_slots:
+                    # (a) READY state with 2 transfers rolls back both in reverse order,
+                    #     transitions READY -> ROLLED_BACK, and blocks subsequent dispatch!
+                    calls = [0]
+                    noop_iface = DynComInterface.register_iunknown("Tests.INoopSink", str(uuid.uuid4()))
+                    noop_iface = noop_iface.add_method_at(3, "Noop", DynComMethodSig().hresult())
+                    noop_method = noop_iface.method(3)
 
-                rollback_owner.release()
-                assert _iunknown_refcount(addr) == 1
+                    def noop_cb(_slot: int, *_args: DynComValue) -> int:
+                        calls[0] += 1
+                        return 0
+
+                    with create_sink_handle(noop_iface, noop_cb) as noop_sink:
+                        o1 = DynComRawOwnedComPointer.add_ref(shell_link)
+                        o2 = DynComRawOwnedComPointer.add_ref(shell_link)
+                        ready_state = DynComRaw._create_dispatch_state()
+                        DynComRaw._transfer_for_dispatch(ready_state, o1, two_slots, 0)
+                        DynComRaw._transfer_for_dispatch(ready_state, o2, two_slots, PTR_SIZE)
+
+                        # Unrelated fresh READY state MUST fail closed without touching slots/owners.
+                        with pytest.raises(RuntimeError, match="does not match"):
+                            DynComRaw._rollback_transfer(fresh_state, o2, two_slots, PTR_SIZE)
+                        assert o2.is_released
+                        assert two_slots.read_pointer(PTR_SIZE).address == addr
+
+                        # Roll back both on `ready_state` in reverse order.
+                        DynComRaw._rollback_transfer(ready_state, o2, two_slots, PTR_SIZE)
+                        DynComRaw._rollback_transfer(ready_state, o1, two_slots, 0)
+                        assert not o1.is_released and not o2.is_released
+                        assert two_slots.read_pointer(0).is_null
+                        assert two_slots.read_pointer(PTR_SIZE).is_null
+
+                        # Rolled-back state can NEVER enter `_invoke_all_tracked` (`calls == 0`)!
+                        with pytest.raises(RuntimeError, match="only be used once"):
+                            DynComRaw._invoke_all_tracked(noop_method, noop_sink.value, [], ready_state)
+                        assert calls[0] == 0
+
+                        # (b) FAILED_PRE_DISPATCH with 2 transfers rolls back both in reverse order.
+                        fail_state = DynComRaw._create_dispatch_state()
+                        DynComRaw._transfer_for_dispatch(fail_state, o1, two_slots, 0)
+                        DynComRaw._transfer_for_dispatch(fail_state, o2, two_slots, PTR_SIZE)
+                        with pytest.raises(TypeError):
+                            DynComRaw._invoke_all_tracked(noop_method, DynComValue.null_value(), [], fail_state)
+                        assert not DynComRaw._dispatch_entered(fail_state)
+                        DynComRaw._rollback_transfer(fail_state, o2, two_slots, PTR_SIZE)
+                        DynComRaw._rollback_transfer(fail_state, o1, two_slots, 0)
+                        assert not o1.is_released and not o2.is_released
+                        assert _iunknown_refcount(addr) == 3
+
+                        # (c) ENTERED state rejects rollback with entered state, fresh READY state,
+                        #     AND unrelated FAILED_PRE_DISPATCH state!
+                        post_state = DynComRaw._create_dispatch_state()
+                        DynComRaw._transfer_for_dispatch(post_state, o1, two_slots, 0)
+                        DynComRaw._invoke_all_tracked(noop_method, noop_sink.value, [], post_state)
+                        assert DynComRaw._dispatch_entered(post_state)
+                        assert calls[0] == 1
+                        for wrong_or_entered in (post_state, fresh_state, fail_state):
+                            with pytest.raises(RuntimeError):
+                                DynComRaw._rollback_transfer(wrong_or_entered, o1, two_slots, 0)
+                        assert o1.is_released
+                        assert two_slots.read_pointer(0).address == addr
+
+                        DynComRawOwnedComPointer.assume_transferred(two_slots.read_pointer(0)).release()
+                        o2.release()
+                        assert _iunknown_refcount(addr) == 1
 
             dest_slot.release()
             shell_link.release()
