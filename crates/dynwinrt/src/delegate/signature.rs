@@ -274,18 +274,14 @@ pub fn try_create_delegate_with_signature(
 }
 
 /// Create an IUnknown-rooted slot-3 delegate from a complete WinRT signature
-/// and wrap it in a `WinRTValue::Object` with verified `(iid, is_inspectable = false)` provenance.
+/// and wrap it in a fail-closed unverified `WinRTValue::Object`.
 pub fn try_create_delegate_value_with_signature(
     iid: GUID,
     signature: MethodSignature,
     policy: DelegateThreadingPolicy,
     callback: SignatureDelegateCallback,
 ) -> crate::result::Result<WinRTValue> {
-    try_create_delegate_with_signature(iid, signature, policy, callback).map(|delegate| {
-        // Safety: `SignatureDelegate::create` validated `iid` and constructed a
-        // delegate vtable implementing `iid` (`IUnknown`-rooted, not `IInspectable`).
-        unsafe { WinRTValue::object_from_verified_abi(delegate, iid, false) }
-    })
+    try_create_delegate_with_signature(iid, signature, policy, callback).map(WinRTValue::object)
 }
 
 pub(super) fn create_legacy(

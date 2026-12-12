@@ -541,11 +541,7 @@ pub fn try_create_delegate_value(
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
 ) -> crate::result::Result<WinRTValue> {
-    try_create_delegate(delegate_iid, param_types, callback).map(|delegate| {
-        // Safety: `try_create_delegate` validated `delegate_iid` and built a
-        // delegate COM object implementing `delegate_iid` (`IUnknown`-rooted).
-        unsafe { WinRTValue::object_from_verified_abi(delegate, delegate_iid, false) }
-    })
+    try_create_delegate(delegate_iid, param_types, callback).map(WinRTValue::object)
 }
 
 /// Convenience: create a delegate and wrap as WinRTValue::Object.

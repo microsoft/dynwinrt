@@ -20,10 +20,18 @@ use crate::{
 ///   proven otherwise.
 /// - When `known_iid == GUID::zeroed()`, `is_inspectable` is forced to `false` so
 ///   unknown pointers always fail closed to `QueryInterface`.
-/// - Safe callers outside `dynwinrt` can obtain verified provenance ONLY through
-///   a live `QueryInterface` call (`ComObject::query_interface` / `WinRTValue::query_interface`
-///   / `WinRTValue::cast`) or from a typed native ABI output inside `dynwinrt`;
-///   provenance cannot be forged by safe Rust code.
+/// - Verified `(known_iid, is_inspectable)` provenance is constructed ONLY from
+///   four indisputable runtime-proven sources:
+///   1. Live `QueryInterface(&iid)` (`ComObject::query_interface`, `WinRTValue::cast`,
+///      `com::query_interface`, `coerce_input_object`).
+///   2. Windows OS activation APIs with exact IID (`ro_get_activation_factory_2`,
+///      `co_create_instance`, `co_get_class_object`, `co_get_malloc`).
+///   3. Statically-typed `windows-rs` `T: Interface` objects (`box_property_value`,
+///      `copy_to_ibuffer`, `box_ireference`).
+///   4. Our own Rust `IInspectable`-rooted COM collection implementations
+///      (`create_vector_value_from_values`, `create_map_value_from_values`).
+///   Caller-authored FFI method outputs, dynamic delegates, and raw arrays remain
+///   fail-closed unverified (`GUID::zeroed()`, `false`).
 #[derive(Debug, Clone)]
 pub struct ComObject {
     raw: IUnknown,

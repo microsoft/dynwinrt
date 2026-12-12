@@ -1169,6 +1169,21 @@ pub fn create_vector_from_values(
     Ok(new_vector(storage, plan.spec().clone(), iids, vtables))
 }
 
+/// Create an `IVector<T>` COM object from `WinRTValue` items and wrap it with
+/// verified provenance for its offset-0 `IIterable<T>` (`IInspectable`-rooted) vtable.
+pub fn create_vector_value_from_values(
+    items: &[crate::WinRTValue],
+    element_type: &crate::TypeHandle,
+    iids: VectorIids,
+) -> crate::Result<crate::WinRTValue> {
+    let iterable_iid = iids.iterable;
+    let vector = create_vector_from_values(items, element_type, iids)?;
+    // Safety: `SingleThreadedVector` is a Rust `#[repr(C)]` struct whose offset-0
+    // vtable is `ITERABLE_VTBL` (inheriting `IInspectableVtbl`) and `create_vector_from_values`
+    // validated `iids == element_type.table().vector_iids(element_type)`.
+    Ok(unsafe { crate::WinRTValue::object_from_verified_abi(vector, iterable_iid, true) })
+}
+
 /// Create an IVector<T> COM object from a Vec of IUnknown items (reference types).
 ///
 /// Prefer [`create_vector_from_values`] for checked construction.

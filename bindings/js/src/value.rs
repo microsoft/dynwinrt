@@ -811,9 +811,10 @@ impl DynWinRTValue {
       wrt_items.push(item.clone_checked_winrt_value()?);
     }
     let inherited = com_input::InputBindings::inherit(&items);
-    let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
-      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
-    let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(vector));
+    let vector =
+      dynwinrt::vector::create_vector_value_from_values(&wrt_items, &element_type.0, iids)
+        .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
+    let result = DynWinRTValue::new(vector);
     if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }
@@ -847,9 +848,10 @@ impl DynWinRTValue {
       ));
     }
     let inherited = com_input::InputBindings::inherit(&all_inputs);
-    let map = dynwinrt::map::create_map_from_values(&entries, &key_type.0, &value_type.0, iids)
-      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
-    let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(map));
+    let map =
+      dynwinrt::map::create_map_value_from_values(&entries, &key_type.0, &value_type.0, iids)
+        .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
+    let result = DynWinRTValue::new(map);
     if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }

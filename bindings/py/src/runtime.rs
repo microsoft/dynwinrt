@@ -6391,8 +6391,8 @@ impl DynWinRTValue {
         let iids = TABLE.vector_iids(&element_type);
         let vector = detach_native(py, wrt_items.as_slice(), move |wrt_items| {
             let vector =
-                dynwinrt::vector::create_vector_from_values(wrt_items, &element_type, iids)?;
-            DetachedValue::resolve(dynwinrt::WinRTValue::object(vector))
+                dynwinrt::vector::create_vector_value_from_values(wrt_items, &element_type, iids)?;
+            DetachedValue::resolve(vector)
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, vector)
@@ -6421,8 +6421,9 @@ impl DynWinRTValue {
         let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
             keys.into_iter().zip(values).collect();
         let map = detach_native(py, entries.as_slice(), move |entries| {
-            let map = dynwinrt::map::create_map_from_values(entries, &key_type, &value_type, iids)?;
-            DetachedValue::resolve(dynwinrt::WinRTValue::object(map))
+            let map =
+                dynwinrt::map::create_map_value_from_values(entries, &key_type, &value_type, iids)?;
+            DetachedValue::resolve(map)
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, map)
