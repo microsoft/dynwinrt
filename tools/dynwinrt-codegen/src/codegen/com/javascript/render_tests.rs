@@ -1731,19 +1731,33 @@ fn camel_case_basic() {
 fn default_runtime_import_uses_com_subpath() {
     let previous = crate::codegen::project::get_import_name();
     crate::codegen::project::set_import_name("@microsoft/dynwinrt");
-    assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/unsafe");
+    assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
+    assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
+    assert_eq!(
+        com_raw_runtime_import_name(),
+        "@microsoft/dynwinrt/com/unsafe/raw"
+    );
+    crate::codegen::project::set_import_name("@microsoft/dynwinrt/com");
+    assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
+    assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
+    assert_eq!(
+        com_raw_runtime_import_name(),
+        "@microsoft/dynwinrt/com/unsafe/raw"
+    );
+    crate::codegen::project::set_import_name("@microsoft/dynwinrt/com/abi");
+    assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
     assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
     assert_eq!(
         com_raw_runtime_import_name(),
         "@microsoft/dynwinrt/com/unsafe/raw"
     );
     crate::codegen::project::set_import_name("../dist/com.js");
-    assert_eq!(com_runtime_import_name(), "../dist/com-unsafe.js");
+    assert_eq!(com_runtime_import_name(), "../dist/com-abi.js");
     assert_eq!(com_public_import_name(), "../dist/com.js");
     assert_eq!(com_raw_runtime_import_name(), "../dist/com-unsafe-raw.js");
     assert_eq!(
         com_runtime_import_name_for_module("Windows.Win32.System.Com"),
-        "../../../../../dist/com-unsafe.js"
+        "../../../../../dist/com-abi.js"
     );
     assert_eq!(
         com_public_import_name_for_module("Windows.Win32.System.Com"),
@@ -1753,6 +1767,10 @@ fn default_runtime_import_uses_com_subpath() {
         com_raw_runtime_import_name_for_depth(5),
         "../../../../../../dist/com-unsafe-raw.js"
     );
+    crate::codegen::project::set_import_name("../dist/com-abi.js");
+    assert_eq!(com_runtime_import_name(), "../dist/com-abi.js");
+    assert_eq!(com_public_import_name(), "../dist/com.js");
+    assert_eq!(com_raw_runtime_import_name(), "../dist/com-unsafe-raw.js");
     crate::codegen::project::set_import_name("./mycom.js");
     assert_eq!(com_runtime_import_name(), "./mycom.js");
     assert_eq!(com_public_import_name(), "./mycom.js");
@@ -1762,6 +1780,119 @@ fn default_runtime_import_uses_com_subpath() {
         "../../../../mycom.js"
     );
     crate::codegen::project::set_import_name(&previous);
+}
+
+#[test]
+fn safe_generated_com_outputs_import_com_abi_and_never_com_unsafe() {
+    let previous = crate::codegen::project::get_import_name();
+    crate::codegen::project::set_import_name("@microsoft/dynwinrt");
+
+    let iface = ProjectedComInterface {
+        name: "ISampleSafe".into(),
+        namespace: "Windows.Win32.UI.Shell".into(),
+        iid: "11111111-2222-3333-4444-555555555555".into(),
+        base_iids: Vec::new(),
+        is_iunknown_rooted: true,
+        methods: Vec::new(),
+        activation: ActivationPlan::None,
+        referenced_enums: Vec::new(),
+        sink: None,
+        evidence_dependencies: crate::contract_registry::EvidenceDependencies::default(),
+        borrowed_storage: None,
+    };
+    let arch = crate::codegen::com::ir::NativePodArchitectureLayout {
+        size: 16,
+        alignment: 4,
+        fields: vec![crate::codegen::com::ir::NativePodField {
+            name: "left".into(),
+            offset: 0,
+            count: 1,
+            typ: crate::codegen::com::ir::NativePodFieldType::Scalar(
+                crate::codegen::com::ir::NativePodScalar::I32,
+            ),
+        }],
+    };
+    let pod = NativePodLayout {
+        namespace: "Windows.Win32.Foundation".into(),
+        name: "RECT".into(),
+        initializers: Vec::new(),
+        x86: arch.clone(),
+        x64: arch.clone(),
+        arm64: arch,
+    };
+    let coclass = ProjectedComCoclass {
+        name: "SampleCoclass".into(),
+        namespace: "Windows.Win32.UI.Shell".into(),
+        clsid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+        primary_interface: iface.clone(),
+        associated_interfaces: vec![iface.clone()],
+    };
+
+    let iface_out = render_com_interface(&iface).unwrap();
+    let coclass_out = render_com_coclass(&coclass).unwrap();
+    let (pod_js, pod_dts) = render_native_pod_files(&pod);
+    let runtime_js = super::super::runtime::render_com_runtime_js(&com_runtime_import_name());
+
+    crate::codegen::project::set_import_name(&previous);
+
+    assert!(
+        iface_out
+            .js
+            .contains("require('@microsoft/dynwinrt/com/abi')"),
+        "safe COM interface JS must import @microsoft/dynwinrt/com/abi:\n{}",
+        iface_out.js
+    );
+    assert!(
+        coclass_out
+            .js
+            .contains("require('@microsoft/dynwinrt/com/abi')"),
+        "safe COM coclass JS must import @microsoft/dynwinrt/com/abi:\n{}",
+        coclass_out.js
+    );
+    assert!(
+        pod_js.contains("require('@microsoft/dynwinrt/com/abi')"),
+        "safe COM POD JS must import @microsoft/dynwinrt/com/abi:\n{}",
+        pod_js
+    );
+    assert!(
+        runtime_js.contains("require(\"@microsoft/dynwinrt/com/abi\")"),
+        "_com_runtime.js must import @microsoft/dynwinrt/com/abi:\n{runtime_js}"
+    );
+
+    for (label, content) in [
+        ("iface.js", iface_out.js.as_str()),
+        ("iface.d.ts", iface_out.dts.as_str()),
+        ("coclass.js", coclass_out.js.as_str()),
+        ("coclass.d.ts", coclass_out.dts.as_str()),
+        ("pod.js", pod_js.as_str()),
+        ("pod.d.ts", pod_dts.as_str()),
+        ("_com_runtime.js", runtime_js.as_str()),
+    ] {
+        assert!(
+            !content.contains("/com/unsafe"),
+            "safe generated file {label} must not import /com/unsafe:\n{content}"
+        );
+    }
+    for (file_name, content) in iface_out
+        .extra_files
+        .iter()
+        .chain(coclass_out.extra_files.iter())
+    {
+        assert!(
+            !content.contains("/com/unsafe"),
+            "extra generated safe COM file {file_name} must not import /com/unsafe:\n{content}"
+        );
+    }
+    for (label, content) in [
+        ("iface.d.ts", iface_out.dts.as_str()),
+        ("coclass.d.ts", coclass_out.dts.as_str()),
+        ("pod.d.ts", pod_dts.as_str()),
+    ] {
+        assert!(
+            !content.contains("/com/abi"),
+            "public declaration {label} must import types from /com, not /com/abi:\n{content}"
+        );
+    }
 }
 
 #[test]
@@ -3582,7 +3713,7 @@ fn com_lazy_interface_caches_method_handles_without_proxy() {
         output.js
     );
 
-    let runtime_js = super::super::runtime::render_com_runtime_js("@microsoft/dynwinrt/com/unsafe");
+    let runtime_js = super::super::runtime::render_com_runtime_js("@microsoft/dynwinrt/com/abi");
     let script = format!(
         r#"
 const assert = require('node:assert/strict');

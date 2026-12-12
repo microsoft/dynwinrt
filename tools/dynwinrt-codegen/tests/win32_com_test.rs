@@ -2115,8 +2115,8 @@ fn import_name_flag_is_honored_by_com_path() {
     assert!(
         default_out
             .js
-            .contains("require('@microsoft/dynwinrt/com/unsafe')"),
-        "after restoring, default import must use '@microsoft/dynwinrt/com/unsafe':\n{}",
+            .contains("require('@microsoft/dynwinrt/com/abi')"),
+        "after restoring, default import must use '@microsoft/dynwinrt/com/abi':\n{}",
         default_out.js
     );
 }
