@@ -6,27 +6,49 @@ import {
   DynComApartment,
   DynComAudioFormat,
   DynComClsCtx,
+  DynComDispatchInvokeResult,
   DynComDispatchParams,
   DynComError,
   DynComExcepInfo,
   DynComOwnedHandle,
   DynComPropVariant,
   DynComSafeArray,
+  DynComSink,
   DynComStatStg,
   DynComStgMedium,
   DynComVariant,
   WinGuid,
   coUninitialize,
   enterComApartment,
+  getErrorInfo,
   initializeCom,
 } from '../../dist/com.js'
-import { DynCom, DynComInterface, DynComSink } from '../../dist/com-unsafe.js'
+import {
+  DynCom,
+  DynComBorrowedCopyPlan,
+  DynComInterface,
+  DynComMethodHandle,
+  DynComMethodSig,
+  DynComType,
+  __activateAudioInterfaceAsync,
+  __comProjectionIid,
+  __registerComProjection,
+} from '../../dist/com-abi.js'
 import {
   DynComRawMemory,
   DynComRawOwnedComPointer,
   DynComRawStructLayout,
   DynComRawUnionLayout,
+  DynComUnsafe,
+} from '../../dist/com-unsafe.js'
+import {
+  DynComRawMemory as AliasRawMemory,
+  DynComRawOwnedComPointer as AliasRawOwnedComPointer,
 } from '../../dist/com-unsafe-raw.js'
+
+import type * as WinRtRoot from '../../dist/winrt.js'
+import type * as ComTier1 from '../../dist/com.js'
+import type * as ComAbiTier2 from '../../dist/com-abi.js'
 
 function positiveUsage(
   iface: DynComInterface,
@@ -34,11 +56,13 @@ function positiveUsage(
   excepInfo: DynComExcepInfo,
   statStg: DynComStatStg,
   ownedHandle: DynComOwnedHandle,
+  invokeResult: DynComDispatchInvokeResult,
   err: DynComError,
 ): void {
   initializeCom()
   initializeCom(0)
   coUninitialize()
+  const errInfo = getErrorInfo()
 
   const apt: DynComApartment = enterComApartment(1)
   const aptType: number = apt.apartmentType
@@ -64,22 +88,30 @@ function positiveUsage(
   const audio = DynComAudioFormat.fromBuffer(u8)
   const audioEx = DynComAudioFormat.waveFormatEx(1, 2, 48000, 192000, 4, 16, u8)
   const prop = DynComPropVariant.blob(u8)
-  const mem = DynComRawMemory.allocate(16, 8)
+  using mem = DynComRawMemory.allocate(16, 8)
   mem.writeBytes(0, u8)
   const rawStruct = DynComRawStructLayout.fromDescriptor('{}').createValue(u8)
   const rawUnion = DynComRawUnionLayout.fromDescriptor('{}').createValue('f', u8)
 
-  // Dispose methods on COM resources.
+  // Dispose methods & `using` on COM resources (including promoted DynComDispatchInvokeResult).
   allocation.dispose()
   excepInfo.dispose()
   statStg.dispose()
   ownedHandle.dispose()
   prop.dispose()
-  mem.dispose()
+  const invokeReleased: boolean = invokeResult.released
+  invokeResult.release()
+  invokeResult.dispose()
+  {
+    using disposableInvoke: DynComDispatchInvokeResult = invokeResult
+    using disposableRawMem: AliasRawMemory = AliasRawMemory.allocate(8, 8)
+    using disposableOwned: AliasRawOwnedComPointer = AliasRawOwnedComPointer.addRef(obj)
+    void [disposableInvoke, disposableRawMem, disposableOwned]
+  }
   const v = DynComVariant.i32(1)
   const sa = DynComSafeArray.i32([1])
   const dp = new DynComDispatchParams([v])
-  const owned = DynComRawOwnedComPointer.addRef(obj)
+  using owned = DynComRawOwnedComPointer.addRef(obj)
   v.dispose()
   sa.dispose()
   dp.dispose()
@@ -90,6 +122,7 @@ function positiveUsage(
   const stage: string | undefined = err.stage
 
   void [
+    errInfo,
     aptType,
     aptDisposed,
     factory,
@@ -101,23 +134,61 @@ function positiveUsage(
     audioEx,
     rawStruct,
     rawUnion,
+    invokeReleased,
     hr,
     code,
     stage,
+    DynComBorrowedCopyPlan,
+    DynComMethodHandle,
+    DynComMethodSig,
+    DynComType,
+    DynComUnsafe,
+    __registerComProjection,
+    __comProjectionIid,
+    __activateAudioInterfaceAsync,
   ]
 }
 
-function negativeUsage(): void {
+function negativeUsage(
+  winrtRoot: typeof WinRtRoot,
+  comTier1: typeof ComTier1,
+  comAbiTier2: typeof ComAbiTier2,
+): void {
   // @ts-expect-error DynComApartment has no public runtime constructor.
   new DynComApartment()
   // @ts-expect-error DynComSink has no public runtime constructor.
   new DynComSink()
+  // @ts-expect-error DynComDispatchInvokeResult has no public runtime constructor.
+  new DynComDispatchInvokeResult()
   // @ts-expect-error clsctx must be a number, not a string.
   DynCom.coCreateInstance('00021401-0000-0000-c000-000000000046', WinGuid.parse('00000000-0000-0000-c000-000000000046'), 'CLSCTX_ALL')
   // @ts-expect-error initializeCom rejects string apartment mode.
   initializeCom('MTA')
   // @ts-expect-error enterComApartment rejects string apartment mode.
   enterComApartment('STA')
+
+  // @ts-expect-error WinRT root must not expose Classic COM symbols.
+  void winrtRoot.DynCom
+  // @ts-expect-error WinRT root must not expose getErrorInfo.
+  void winrtRoot.getErrorInfo
+  // @ts-expect-error WinRT root must not expose DynComSink.
+  void winrtRoot.DynComSink
+  // @ts-expect-error WinRT root must not expose DynComDispatchInvokeResult.
+  void winrtRoot.DynComDispatchInvokeResult
+  // @ts-expect-error Tier 1 /com must not expose Tier 2 DynCom ABI plumbing.
+  void comTier1.DynCom
+  // @ts-expect-error Tier 1 /com must not expose Tier 3 DynComUnsafe.
+  void comTier1.DynComUnsafe
+  // @ts-expect-error Tier 1 /com must not expose Tier 3 DynComRawMemory.
+  void comTier1.DynComRawMemory
+  // @ts-expect-error Tier 2 /com/abi must not expose Tier 3 DynComUnsafe.
+  void comAbiTier2.DynComUnsafe
+  // @ts-expect-error Tier 2 /com/abi must not expose Tier 3 DynComUnsafeInterface.
+  void comAbiTier2.DynComUnsafeInterface
+  // @ts-expect-error Tier 2 /com/abi must not expose Tier 3 DynComRawMemory.
+  void comAbiTier2.DynComRawMemory
+  // @ts-expect-error Tier 2 /com/abi must not expose Tier 3 DynComRawOwnedComPointer.
+  void comAbiTier2.DynComRawOwnedComPointer
 }
 
 void [positiveUsage, negativeUsage]

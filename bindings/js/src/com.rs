@@ -2116,11 +2116,37 @@ native_class! {
 
 native_class! {
   pub struct DynComDispatchInvokeResult {
+    owner_thread: std::thread::ThreadId,
+    released: bool,
     hresult: i32,
     result: Option<DynWinRTValue>,
     excep_info: Option<DynWinRTValue>,
     arg_err: Option<u32>,
     finalization_error: Option<String>,
+  }
+}
+
+impl DynComDispatchInvokeResult {
+  fn ensure_owner_thread(&self) -> napi::Result<()> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(
+        "Apartment-bound DynComDispatchInvokeResult used from a different thread",
+      ));
+    }
+    Ok(())
+  }
+}
+
+impl Drop for DynComDispatchInvokeResult {
+  fn drop(&mut self) {
+    if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
+      if let Some(result) = self.result.take() {
+        std::mem::forget(result);
+      }
+      if let Some(excep_info) = self.excep_info.take() {
+        std::mem::forget(excep_info);
+      }
+    }
   }
 }
 
@@ -2141,14 +2167,57 @@ impl DynComDispatchInvokeResult {
     self.finalization_error.clone()
   }
 
-  #[napi]
-  pub fn take_result(&mut self) -> Option<DynWinRTValue> {
-    self.result.take()
+  #[napi(getter)]
+  pub fn released(&self) -> bool {
+    self.released
   }
 
   #[napi]
-  pub fn take_excep_info(&mut self) -> Option<DynWinRTValue> {
-    self.excep_info.take()
+  pub fn take_result(&mut self) -> napi::Result<Option<DynWinRTValue>> {
+    self.ensure_owner_thread()?;
+    if self.released {
+      return Err(napi::Error::from_reason(
+        "DynComDispatchInvokeResult has been released",
+      ));
+    }
+    Ok(self.result.take())
+  }
+
+  #[napi]
+  pub fn take_excep_info(&mut self) -> napi::Result<Option<DynWinRTValue>> {
+    self.ensure_owner_thread()?;
+    if self.released {
+      return Err(napi::Error::from_reason(
+        "DynComDispatchInvokeResult has been released",
+      ));
+    }
+    Ok(self.excep_info.take())
+  }
+
+  #[napi]
+  pub fn release(&mut self) -> napi::Result<()> {
+    self.ensure_owner_thread()?;
+    self.released = true;
+    let mut first_error = None;
+    if let Some(result) = self.result.take() {
+      if let Err(error) = result.release() {
+        first_error.get_or_insert(error);
+      }
+    }
+    if let Some(excep_info) = self.excep_info.take() {
+      if let Err(error) = excep_info.release() {
+        first_error.get_or_insert(error);
+      }
+    }
+    if let Some(error) = first_error {
+      return Err(error);
+    }
+    Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&mut self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -2269,29 +2338,31 @@ impl DynComMethodHandle {
   }
 
   #[napi]
-  pub fn invoke_dispatch(
+  pub fn invoke_dispatch<'env>(
     &self,
-    env: Env,
+    env: &'env Env,
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
-  ) -> napi::Result<DynComDispatchInvokeResult> {
+  ) -> napi::Result<ClassInstance<'env, DynComDispatchInvokeResult>> {
     obj.ensure_com_apartment()?;
-    obj.ensure_tracked_com_idle_in(env)?;
-    let receiver_guard = ComInputGuard::pin(Some(env), &[obj])?;
+    obj.ensure_tracked_com_idle_in(*env)?;
+    let receiver_guard = ComInputGuard::pin(Some(*env), &[obj])?;
     let view = obj
       .winrt_as_object()
       .ok_or_else(|| napi::Error::from_reason("invokeDispatch() requires a COM object"))?;
-    receiver_guard.check(Some(env))?;
-    with_com_invocation_args_guarded(Some(env), &args, |args, check| {
+    receiver_guard.check(Some(*env))?;
+    let dispatch_result = with_com_invocation_args_guarded(Some(*env), &args, |args, check| {
       let result = unsafe {
         self.0.invoke_dispatch_guarded(view.as_raw(), args, || {
           receiver_guard.check_native()?;
           check()
         })
       }
-      .map_err(|error| com_error_in(env, error))?;
+      .map_err(|error| com_error_in(*env, error))?;
       let (hresult, result, excep_info, arg_err, finalization_error) = result.into_parts();
       Ok(DynComDispatchInvokeResult {
+        owner_thread: std::thread::current().id(),
+        released: false,
         hresult: hresult.0,
         result: result.map(|value| {
           DynWinRTValue::from_com_value(
@@ -2308,7 +2379,13 @@ impl DynComMethodHandle {
         arg_err,
         finalization_error: finalization_error.map(|error| error.message()),
       })
-    })
+    })?;
+    let mut instance = dispatch_result.into_instance(env)?;
+    if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
+      let _ = instance.dispose();
+      return Err(error);
+    }
+    Ok(instance)
   }
 }
 
@@ -5178,6 +5255,11 @@ pub fn initialize_com(env: Env, apartment_type: Option<f64>) -> napi::Result<()>
 #[napi]
 pub fn co_uninitialize(env: Env) -> napi::Result<()> {
   dynwinrt::com::co_uninitialize().map_err(|error| com_error_in(env, error))
+}
+
+#[napi]
+pub fn get_error_info(env: Env) -> napi::Result<Option<DynWinRTValue>> {
+  get_error_info_impl(Some(env))
 }
 
 native_class! {

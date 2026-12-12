@@ -9,17 +9,20 @@ import { fileURLToPath } from 'node:url'
 import {
   DynComAudioFormat,
   DynComClsCtx,
+  DynComDispatchInvokeResult,
   DynComDispatchParams,
   DynComError,
   DynComFormatEtc,
   DynComPropVariant,
   DynComSafeArray,
+  DynComSink,
   DynComStgMedium,
   DynComVariant,
   WinGuid,
+  getErrorInfo,
   initializeCom,
 } from '../dist/com.js'
-import { DynCom, DynComMethodSig, DynComUnsafe } from '../dist/com-unsafe.js'
+import { DynCom, DynComMethodSig } from '../dist/com-abi.js'
 import {
   DynComRawCleanup,
   DynComRawMemory,
@@ -27,7 +30,8 @@ import {
   DynComRawPointer,
   DynComRawStructLayout,
   DynComRawUnionLayout,
-} from '../dist/com-unsafe-raw.js'
+  DynComUnsafe,
+} from '../dist/com-unsafe.js'
 
 const REGDB_E_CLASSNOTREG = 0x80040154 | 0
 const E_NOINTERFACE = 0x80004002 | 0
@@ -386,14 +390,111 @@ test('COM resources expose dispose() and [Symbol.dispose]()', (t) => {
   assertDisposable(mem)
   t.true(mem.released)
 
+  let scopedMem: DynComRawMemory
+  {
+    using usingMem = DynComRawMemory.allocate(16, 8)
+    scopedMem = usingMem
+    t.false(usingMem.released)
+  }
+  t.true(scopedMem.released)
+
   const link = DynCom.coCreateInstance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W)
   try {
     const ownedPtr = DynComRawOwnedComPointer.addRef(link)
     assertDisposable(ownedPtr)
     t.true(ownedPtr.released)
+
+    let scopedOwned: DynComRawOwnedComPointer
+    {
+      using usingOwned = DynComRawOwnedComPointer.addRef(link)
+      scopedOwned = usingOwned
+      t.false(usingOwned.released)
+    }
+    t.true(scopedOwned.released)
   } finally {
     link.release()
   }
+
+  // DynComDispatchInvokeResult supports release(), dispose(), [Symbol.dispose](), and `using`.
+  const dispatchIid = WinGuid.parse('00020400-0000-0000-c000-000000000046')
+  const invokeSig = new DynComMethodSig()
+    .addIn(DynCom.i32Type())
+    .addIn(DynCom.pointerType())
+    .addIn(DynCom.u32Type())
+    .addIn(DynCom.u16Type())
+    .addIn(DynCom.dispatchParamsType())
+    .addOptionalOut(DynCom.variantType())
+    .addOptionalOut(DynCom.excepInfoType())
+    .addOptionalOut(DynCom.u32Type())
+    .captureDispatchInvokeHresult()
+  const dispatchIface = DynCom.registerIUnknownInterface(
+    'Windows.Win32.System.Com.IDispatch',
+    dispatchIid,
+  ).addMethodAt(6, 'Invoke', invokeSig)
+  const shellDispatch = DynCom.coCreateInstance(
+    '13709620-c279-11ce-a49e-444553540000',
+    dispatchIid,
+  )
+  const iidNull = WinGuid.parse('00000000-0000-0000-c000-000000000000')
+  const emptyParams = new DynComDispatchParams([])
+  try {
+    const invokeArgs = () => [
+      DynCom.i32(0x7fffffff),
+      DynCom.iidPointer(iidNull),
+      DynCom.u32(0),
+      DynCom.u16(2),
+      DynCom.dispatchParams(emptyParams),
+      DynCom.boolValue(true),
+      DynCom.boolValue(true),
+      DynCom.boolValue(true),
+    ]
+    const invokeResult = dispatchIface.method(6).invokeDispatch(shellDispatch, invokeArgs())
+    t.true(invokeResult instanceof DynComDispatchInvokeResult)
+    t.false(invokeResult.released)
+    t.true(invokeResult.hresult < 0)
+    assertDisposable(invokeResult)
+    t.true(invokeResult.released)
+    t.true(invokeResult.hresult < 0)
+    t.throws(() => invokeResult.takeResult(), { message: /released/ })
+    t.throws(() => invokeResult.takeExcepInfo(), { message: /released/ })
+    t.notThrows(() => invokeResult.release())
+    t.notThrows(() => invokeResult.dispose())
+
+    let scopedInvokeResult: DynComDispatchInvokeResult
+    {
+      using usingResult = dispatchIface.method(6).invokeDispatch(shellDispatch, invokeArgs())
+      scopedInvokeResult = usingResult
+      t.false(usingResult.released)
+    }
+    t.true(scopedInvokeResult.released)
+    t.throws(() => scopedInvokeResult.takeResult(), { message: /released/ })
+  } finally {
+    emptyParams.dispose()
+    shellDispatch.release()
+  }
+
+  // getErrorInfo is promoted to Tier 1 @microsoft/dynwinrt/com and round-trips thread error info.
+  DynCom.setErrorInfo(null)
+  t.is(getErrorInfo(), null)
+  const createErrorInfo = DynCom.createErrorInfo()
+  try {
+    const iidErrorInfo = WinGuid.parse('1cf2b120-547d-101b-8e65-08002b2bd119')
+    const errorInfo = createErrorInfo.cast(iidErrorInfo)
+    try {
+      DynCom.setErrorInfo(errorInfo)
+      const fetched = getErrorInfo()
+      t.truthy(fetched)
+      fetched?.release()
+      t.is(getErrorInfo(), null)
+    } finally {
+      errorInfo.release()
+    }
+  } finally {
+    createErrorInfo.release()
+  }
+
+  // DynComSink is promoted to Tier 1 @microsoft/dynwinrt/com.
+  t.is(typeof DynComSink, 'function')
 
   const variant = DynComVariant.i32(42)
   assertDisposable(variant)
