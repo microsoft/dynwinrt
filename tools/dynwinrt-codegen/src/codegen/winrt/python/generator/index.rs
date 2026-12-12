@@ -43,6 +43,7 @@ pub fn render_lazy_index_with_contract(
     runtime_contract: Option<(u32, u32, &[&str])>,
 ) -> String {
     let mut reserved = collect_reserved_index_names(exports);
+    let builtins_var = alloc_lazy_index_internal("_builtins", &mut reserved);
     let import_mod_var = alloc_lazy_index_internal("_import_module", &mut reserved);
     let typing_var = alloc_lazy_index_internal("_typing", &mut reserved);
     let exports_var = alloc_lazy_index_internal("_EXPORTS", &mut reserved);
@@ -51,6 +52,7 @@ pub fn render_lazy_index_with_contract(
         .map(|_| alloc_lazy_index_internal("_check_runtime_contract", &mut reserved));
 
     let mut out = String::from(HEADER);
+    out.push_str(&format!("import builtins as {builtins_var}\n"));
     out.push_str(&format!(
         "from importlib import import_module as {import_mod_var}\n"
     ));
@@ -65,13 +67,13 @@ pub fn render_lazy_index_with_contract(
             "def {fn_name}() -> None:\n\
              \x20   try:\n\
              \x20       import dynwinrt as _dynwinrt_pkg\n\
-             \x20   except ModuleNotFoundError as _exc:\n\
+             \x20   except {builtins_var}.ModuleNotFoundError as _exc:\n\
              \x20       if _exc.name != \"dynwinrt\":\n\
              \x20           raise\n\
              \x20       return\n\
-             \x20   _require = getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
-             \x20   if not callable(_require):\n\
-             \x20       raise RuntimeError(\n\
+             \x20   _require = {builtins_var}.getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
+             \x20   if not {builtins_var}.callable(_require):\n\
+             \x20       raise {builtins_var}.RuntimeError(\n\
              \x20           \"Incompatible dynwinrt runtime: missing runtime ABI contract support \"\n\
              \x20           \"(generated bindings require ABI >={min_abi},<{max_abi}). \"\n\
              \x20           \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"\n\
@@ -92,6 +94,12 @@ pub fn render_lazy_index_with_contract(
         out.push_str(&format!("    \"{name}\": (\"{module}\", \"{symbol}\"),\n"));
     }
     out.push_str("}\n\n");
+    out.push_str(&format!(
+        "def __dir__() -> list[str]:\n\
+         \x20   return {builtins_var}.sorted(\n\
+         \x20       {builtins_var}.set({builtins_var}.globals()) | {builtins_var}.set(__all__)\n\
+         \x20   )\n\n\n",
+    ));
     out.push_str(&format!("if {typing_var}.TYPE_CHECKING:\n"));
     if exports.is_empty() {
         out.push_str("    pass\n");
@@ -124,17 +132,31 @@ pub fn render_lazy_index_with_contract(
          \x20   def __getattr__(name: str) -> object:\n\
          \x20       try:\n\
          \x20           module_name, symbol_name = {exports_var}[name]\n\
-         \x20       except KeyError:\n\
-         \x20           raise AttributeError(\n\
+         \x20       except {builtins_var}.KeyError:\n\
+         \x20           raise {builtins_var}.AttributeError(\n\
          \x20               f\"module {{__name__!r}} has no attribute {{name!r}}\"\n\
          \x20           ) from None\n\
-         \x20       value = getattr({import_mod_var}(module_name, __name__), symbol_name)\n\
-         \x20       globals()[name] = value\n\
-         \x20       return value\n\
-         \n\
-         \n\
-         def __dir__() -> list[str]:\n\
-         \x20   return sorted(set(globals()) | set(__all__))\n",
+         \x20       parent_name, _, leaf_name = module_name.rpartition(\".\")\n\
+         \x20       if parent_name.strip(\".\"):\n\
+         \x20           parent_mod = {import_mod_var}(parent_name, __name__)\n\
+         \x20           if symbol_name in {builtins_var}.getattr(parent_mod, \"__all__\", ()):\n\
+         \x20               candidate = {builtins_var}.getattr(parent_mod, symbol_name)\n\
+         \x20               if not {builtins_var}.isinstance(candidate, {builtins_var}.type(parent_mod)):\n\
+         \x20                   {builtins_var}.globals()[name] = candidate\n\
+         \x20                   return candidate\n\
+         \x20       namespace = {builtins_var}.globals()\n\
+         \x20       preserve_leaf = not parent_name and leaf_name != name and leaf_name in {exports_var}\n\
+         \x20       had_leaf = preserve_leaf and leaf_name in namespace\n\
+         \x20       prev_leaf = namespace[leaf_name] if had_leaf else None\n\
+         \x20       target_mod = {import_mod_var}(module_name, __name__)\n\
+         \x20       value = {builtins_var}.getattr(target_mod, symbol_name)\n\
+         \x20       namespace[name] = value\n\
+         \x20       if preserve_leaf and namespace.get(leaf_name) is target_mod:\n\
+         \x20           if had_leaf:\n\
+         \x20               namespace[leaf_name] = prev_leaf\n\
+         \x20           else:\n\
+         \x20               del namespace[leaf_name]\n\
+         \x20       return value\n",
     ));
     out
 }

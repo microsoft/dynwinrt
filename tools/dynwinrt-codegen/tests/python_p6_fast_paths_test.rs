@@ -1276,3 +1276,311 @@ _ = _missing
         }
     }
 }
+
+#[test]
+fn pep562_init_qualifies_builtins_and_handles_root_first_and_namespace_first_same_named_submodules()
+{
+    let fixture = Fixture::new("pep562-builtins-order");
+    let winmd = fixture.0.join("BuiltinShadowFixture.winmd");
+
+    let mut file = writer::File::new("BuiltinShadowFixture");
+    let enum_base = file.TypeRef("System", "Enum");
+    for enum_name in [
+        "getattr",
+        "globals",
+        "sorted",
+        "set",
+        "AttributeError",
+        "KeyError",
+        "_builtins",
+        "second_enum",
+    ] {
+        file.TypeDef(
+            "Contoso.Shadow",
+            enum_name,
+            writer::TypeDefOrRef::TypeRef(enum_base),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        file.Field(
+            "value__",
+            &Type::I32,
+            FieldAttributes::Public | FieldAttributes::SpecialName | FieldAttributes::RTSpecialName,
+        );
+        let member = file.Field(
+            "Fast",
+            &Type::named("Contoso.Shadow", enum_name),
+            FieldAttributes::Public
+                | FieldAttributes::Static
+                | FieldAttributes::Literal
+                | FieldAttributes::HasDefault,
+        );
+        file.Constant(writer::HasConstant::Field(member), &Value::I32(1));
+    }
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    let python = common::resolve_python();
+    let mypy_python = common::resolve_mypy();
+    let pyright = common::resolve_pyright();
+
+    for no_pyi in [false, true] {
+        let project = fixture.0.join(if no_pyi {
+            "builtin_no_pyi"
+        } else {
+            "builtin_pyi"
+        });
+        let pkg_name = if no_pyi {
+            "builtin_no_pyi"
+        } else {
+            "builtin_pyi"
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        cmd.args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args(["--namespace", "Contoso.Shadow", "--lang", "py", "--output"])
+            .arg(&project);
+        if no_pyi {
+            cmd.arg("--no-pyi");
+        }
+        let output = cmd.output().expect("run codegen");
+        assert!(
+            output.status.success(),
+            "codegen failed (no_pyi={no_pyi}):\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let src_dir = project.join("src");
+        let pkg_dir = src_dir.join(pkg_name);
+
+        // 1. Fresh subprocess — ROOT-FIRST import order:
+        //    Importing `getattr` from root FIRST must not bind the facade module
+        //    onto `contoso.shadow`, and resolving builtin-named exports must not
+        //    break subsequent lazy lookups, dir(), or missing-attribute AttributeError.
+        let root_first_script = format!(
+            "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+            format!(
+                r#"
+import builtins as py_builtins
+from enum import IntEnum
+from {pkg_name} import getattr as a
+from {pkg_name}.contoso.shadow import getattr as b
+assert a is b, f"root-first mismatch: {{a!r}} vs {{b!r}}"
+assert issubclass(a, IntEnum) and a.Fast == 1
+
+# Resolve every builtin-colliding export on both namespace and root, then verify
+# a subsequent lazy lookup (`second_enum`), `dir(...)`, and missing attribute handling.
+from {pkg_name}.contoso.shadow import globals as ns_globals, sorted as ns_sorted, set as ns_set, AttributeError as ns_ae, KeyError as ns_ke, _builtins as ns_b
+for sym in (ns_globals, ns_sorted, ns_set, ns_ae, ns_ke, ns_b):
+    assert issubclass(sym, IntEnum) and sym.Fast == 1
+
+from {pkg_name}.contoso.shadow import second_enum as c
+assert issubclass(c, IntEnum) and c.Fast == 1
+
+from {pkg_name} import globals as r_globals, sorted as r_sorted, set as r_set, AttributeError as r_ae, KeyError as r_ke, _builtins as r_b, second_enum as r_c
+assert r_globals is ns_globals and r_sorted is ns_sorted and r_set is ns_set
+assert r_ae is ns_ae and r_ke is ns_ke and r_b is ns_b and r_c is c
+
+import {pkg_name} as root_mod
+import {pkg_name}.contoso.shadow as ns_mod
+assert "getattr" in dir(root_mod) and "second_enum" in dir(root_mod)
+assert "getattr" in dir(ns_mod) and "second_enum" in dir(ns_mod)
+for mod in (root_mod, ns_mod):
+    try:
+        py_builtins.getattr(mod, "DefinitelyMissingAfterBuiltins")
+        raise AssertionError("expected real AttributeError")
+    except py_builtins.AttributeError:
+        pass
+"#
+            )
+        );
+        run_python(&python, &root_first_script, Some(&src_dir));
+
+        // 2. Fresh subprocess — NAMESPACE-FIRST import order:
+        let ns_first_script = format!(
+            "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+            format!(
+                r#"
+import builtins as py_builtins
+from enum import IntEnum
+from {pkg_name}.contoso.shadow import getattr as a
+from {pkg_name} import getattr as b
+assert a is b, f"namespace-first mismatch: {{a!r}} vs {{b!r}}"
+assert issubclass(a, IntEnum) and a.Fast == 1
+
+from {pkg_name}.contoso.shadow import second_enum as c
+from {pkg_name} import second_enum as d
+assert c is d and issubclass(c, IntEnum) and c.Fast == 1
+
+from {pkg_name} import globals as r_globals, sorted as r_sorted, set as r_set, AttributeError as r_ae, KeyError as r_ke, _builtins as r_b
+from {pkg_name}.contoso.shadow import globals as ns_globals, sorted as ns_sorted, set as ns_set, AttributeError as ns_ae, KeyError as ns_ke, _builtins as ns_b
+assert r_globals is ns_globals and r_sorted is ns_sorted and r_set is ns_set
+assert r_ae is ns_ae and r_ke is ns_ke and r_b is ns_b
+for sym in (ns_globals, ns_sorted, ns_set, ns_ae, ns_ke, ns_b):
+    assert issubclass(sym, IntEnum) and sym.Fast == 1
+
+import {pkg_name} as root_mod
+import {pkg_name}.contoso.shadow as ns_mod
+assert "second_enum" in dir(ns_mod) and "second_enum" in dir(root_mod)
+try:
+    py_builtins.getattr(ns_mod, "StillMissing")
+    raise AssertionError("expected real AttributeError")
+except py_builtins.AttributeError:
+    pass
+"#
+            )
+        );
+        run_python(&python, &ns_first_script, Some(&src_dir));
+
+        // 3. Fresh subprocess — Star import on root and namespace:
+        let star_script = format!(
+            "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+            format!(
+                r#"
+from enum import IntEnum
+root_ns = {{}}
+exec("from {pkg_name} import *", root_ns)
+sub_ns = {{}}
+exec("from {pkg_name}.contoso.shadow import *", sub_ns)
+for name in ("getattr", "globals", "sorted", "set", "AttributeError", "KeyError", "_builtins", "second_enum"):
+    assert root_ns[name] is sub_ns[name], name
+    assert issubclass(root_ns[name], IntEnum) and root_ns[name].Fast == 1
+"#
+            )
+        );
+        run_python(&python, &star_script, Some(&src_dir));
+
+        // 4. Strict mypy & pyright checks in BOTH .pyi and --no-pyi modes (wheel-less!).
+        let pos_consumer = fixture.0.join(format!("builtin_pos_{no_pyi}.py"));
+        fs::write(
+            &pos_consumer,
+            format!(
+                r#"from {pkg_name}.contoso.shadow import getattr as ns_getattr, second_enum as ns_second
+from {pkg_name} import getattr as root_getattr, second_enum as root_second
+
+def check() -> None:
+    a: ns_getattr = ns_getattr.Fast
+    b: root_getattr = root_getattr.Fast
+    c: ns_second = ns_second.Fast
+    d: root_second = root_second.Fast
+    _ = (a, b, c, d)
+"#
+            ),
+        )
+        .unwrap();
+
+        let neg_consumer = fixture.0.join(format!("builtin_neg_{no_pyi}.py"));
+        fs::write(
+            &neg_consumer,
+            format!(
+                r#"import {pkg_name}.contoso.shadow as shadow_ns
+_missing = shadow_ns.NotARealBuiltinShadowExport
+_ = _missing
+"#
+            ),
+        )
+        .unwrap();
+
+        let staged_stubs = stage_runtime_stubs(&fixture);
+        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
+        if let Some(ref mypy_py) = mypy_python {
+            let pos = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(&pos_consumer)
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy builtin positive");
+            assert!(
+                pos.status.success(),
+                "mypy --strict positive failed for getattr/second_enum (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&pos.stdout),
+                String::from_utf8_lossy(&pos.stderr),
+            );
+
+            let init_check = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(pkg_dir.join("__init__.py"))
+                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy on builtin __init__.py");
+            assert!(
+                init_check.status.success(),
+                "mypy --strict failed on builtin __init__.py (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&init_check.stdout),
+                String::from_utf8_lossy(&init_check.stderr),
+            );
+
+            let neg = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(&neg_consumer)
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy builtin negative");
+            let neg_out = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&neg.stdout),
+                String::from_utf8_lossy(&neg.stderr)
+            );
+            assert!(
+                !neg.status.success() && neg_out.contains("NotARealBuiltinShadowExport"),
+                "mypy --strict must reject missing attribute on builtin shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
+            );
+        }
+
+        if let Some(ref pr) = pyright {
+            let pr_cfg = fixture.0.join(format!("pyright_builtin_{no_pyi}.json"));
+            fs::write(
+                &pr_cfg,
+                serde_json::json!({
+                    "typeCheckingMode": "strict",
+                    "extraPaths": [&src_dir, &staged_stubs],
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let pos = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(&pos_consumer)
+                .output()
+                .expect("run pyright builtin positive");
+            assert!(
+                pos.status.success(),
+                "pyright strict positive failed for getattr/second_enum (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&pos.stdout),
+                String::from_utf8_lossy(&pos.stderr),
+            );
+
+            let init_pr = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(pkg_dir.join("__init__.py"))
+                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
+                .output()
+                .expect("run pyright on builtin __init__.py");
+            assert!(
+                init_pr.status.success(),
+                "pyright strict failed on builtin __init__.py (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&init_pr.stdout),
+                String::from_utf8_lossy(&init_pr.stderr),
+            );
+
+            let neg = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(&neg_consumer)
+                .output()
+                .expect("run pyright builtin negative");
+            let neg_out = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&neg.stdout),
+                String::from_utf8_lossy(&neg.stderr)
+            );
+            assert!(
+                !neg.status.success() && neg_out.contains("NotARealBuiltinShadowExport"),
+                "pyright strict must reject missing attribute on builtin shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
+            );
+        }
+    }
+}
