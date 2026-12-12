@@ -207,6 +207,26 @@ fn build_js_support(
     }
 }
 
+pub const JS_IMPLEMENTED_POINTER_MODES: &[&str] = &[
+    "raw",
+    "unclassified",
+    "borrowed",
+    "coTaskMem",
+    "bstr",
+    "localAlloc",
+    "globalAlloc",
+    "safeArray",
+    "com",
+];
+
+pub const JS_IMPLEMENTED_HANDLE_MODES: &[&str] = &[
+    "borrowed",
+    "raw",
+    "closeHandle",
+    "destroyIcon",
+    "deleteObject",
+];
+
 fn js_allowed_output_modes(output: &UnsafeOutputPlan) -> Vec<String> {
     match &output.kind {
         UnsafeOutputKind::Pointer {
@@ -216,7 +236,9 @@ fn js_allowed_output_modes(output: &UnsafeOutputPlan) -> Vec<String> {
         } => {
             let mut modes = allowed_ownerships
                 .iter()
-                .map(|kind| kind.key().to_string())
+                .map(|kind| kind.key())
+                .filter(|mode| JS_IMPLEMENTED_POINTER_MODES.contains(mode))
+                .map(str::to_string)
                 .collect::<Vec<_>>();
             // JS v1 `UnsafePointerOutput.unclassified()` is accepted only on
             // general untyped parameter outputs where every ownership mode is open,
@@ -233,7 +255,9 @@ fn js_allowed_output_modes(output: &UnsafeOutputPlan) -> Vec<String> {
             allowed_cleanups, ..
         } => allowed_cleanups
             .iter()
-            .map(|kind| kind.key().to_string())
+            .map(|kind| kind.key())
+            .filter(|mode| JS_IMPLEMENTED_HANDLE_MODES.contains(mode))
+            .map(str::to_string)
             .collect(),
     }
 }
@@ -3329,7 +3353,6 @@ mod tests {
                 ..
             } if handle_name == "HDC"
                 && allowed_cleanups == &[
-                    super::super::UnsafeHandleCleanupKind::DeleteDC,
                     super::super::UnsafeHandleCleanupKind::Borrowed,
                     super::super::UnsafeHandleCleanupKind::Raw,
                 ]
@@ -3359,6 +3382,63 @@ mod tests {
                 .iter()
                 .all(|req| req.strategy != "UnsafeRawCall")
         }));
+        let get_dc_req = &output.support.methods[1].strategy_requirements[0];
+        assert_eq!(
+            get_dc_req.allowed_modes.as_deref(),
+            Some(&["borrowed".to_string(), "raw".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn js_v1_allowed_modes_never_advertise_unimplemented_handle_factories() {
+        let make_handle_out = |ns: &str, name: &str| RawComType {
+            native_type: RawNativeType::Named {
+                namespace: ns.into(),
+                name: name.into(),
+                kind: RawNamedKind::Struct,
+                iid: None,
+                layout: None,
+            },
+            underlying: Some(Box::new(raw(RawNativeType::Void, 1))),
+            pointer_depth: 1,
+            constness: RawConstness::Mutable,
+        };
+        let meta = interface(vec![
+            method(
+                "GetKey",
+                3,
+                vec![param(
+                    "key",
+                    make_handle_out("Windows.Win32.System.Registry", "HKEY"),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+            method(
+                "GetMenu",
+                4,
+                vec![param(
+                    "menu",
+                    make_handle_out("Windows.Win32.UI.WindowsAndMessaging", "HMENU"),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+        ]);
+        let output = generate_unsafe_interface_files_with_identity(&meta, identity()).unwrap();
+        let js = output.js.as_deref().unwrap();
+        assert!(!js.contains("regCloseKey"));
+        assert!(!js.contains("destroyMenu"));
+        for method in &output.support.methods {
+            let modes = method.strategy_requirements[0]
+                .allowed_modes
+                .as_ref()
+                .unwrap();
+            assert_eq!(modes, &vec!["borrowed".to_string(), "raw".to_string()]);
+            for mode in modes {
+                assert!(JS_IMPLEMENTED_HANDLE_MODES.contains(&mode.as_str()));
+            }
+        }
     }
 
     #[test]

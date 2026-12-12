@@ -222,6 +222,27 @@ hwndTarget.getHwnd(UnsafeRawCall.acknowledge());
     }
 
     let runtime_js = fs::read_to_string(tmp.path().join("com/unsafe/runtime.js")).unwrap();
+    let support_json = fs::read_to_string(tmp.path().join("com/unsafe/support.json")).unwrap();
+    let reader_js = fs::read_to_string(tmp.path().join(format!(
+        "com/unsafe/{}",
+        dynwinrt_codegen::codegen::com::canonical_module_file_path(
+            "Windows.Win32.Data.Xml.XmlLite",
+            "IXmlReaderUnsafe",
+            "js",
+        )
+        .unwrap()
+    )))
+    .unwrap();
+    let gdi_js = fs::read_to_string(tmp.path().join(format!(
+        "com/unsafe/{}",
+        dynwinrt_codegen::codegen::com::canonical_module_file_path(
+            "Windows.Win32.Graphics.Direct2D",
+            "ID2D1GdiInteropRenderTargetUnsafe",
+            "js",
+        )
+        .unwrap()
+    )))
+    .unwrap();
     let blob_js = fs::read_to_string(tmp.path().join(format!(
             "com/unsafe/{}",
             dynwinrt_codegen::codegen::com::canonical_module_file_path(
@@ -378,12 +399,83 @@ function loadCompanion(code) {{
 }}
 
 const fakeNativeObj = {{ cast() {{ return fakeNativeObj; }}, release() {{}} }};
+const {{ IXmlReaderUnsafe }} = loadCompanion({reader_js});
+const {{ ID2D1GdiInteropRenderTargetUnsafe }} = loadCompanion({gdi_js});
 const {{ ID2D1HwndRenderTargetUnsafe }} = loadCompanion({hwnd_js});
 const {{ ID3DBlobUnsafe }} = loadCompanion({blob_js});
 const {{ ICOMAdminCatalogUnsafe }} = loadCompanion({catalog_js});
 const {{ IExtractImageUnsafe }} = loadCompanion({extract_js});
 
+// --- Verify support.json allowedModes only advertise modes implemented in runtime.js ---
+const supportDoc = JSON.parse({support_json});
+const implementedPointerModes = new Set([
+  'raw', 'unclassified', 'borrowed', 'coTaskMem', 'bstr',
+  'localAlloc', 'globalAlloc', 'safeArray', 'com',
+]);
+const implementedHandleModes = new Set([
+  'borrowed', 'raw', 'closeHandle', 'destroyIcon', 'deleteObject',
+]);
+for (const iface of supportDoc.interfaces) {{
+  for (const method of iface.methods) {{
+    for (const req of method.strategyRequirements) {{
+      if (req.strategy === 'UnsafePointerOutput') {{
+        assert.ok(Array.isArray(req.allowedModes) && req.allowedModes.length > 0);
+        for (const mode of req.allowedModes) {{
+          assert.ok(implementedPointerModes.has(mode), `unimplemented pointer mode: ${{mode}}`);
+        }}
+      }} else if (req.strategy === 'UnsafeHandleOutput') {{
+        assert.ok(Array.isArray(req.allowedModes) && req.allowedModes.length > 0);
+        for (const mode of req.allowedModes) {{
+          assert.ok(implementedHandleModes.has(mode), `unimplemented handle mode: ${{mode}}`);
+        }}
+      }}
+    }}
+  }}
+}}
+
 // --- Pre-dispatch enforcement tests on real generated companions ---
+
+// Case 0a: IXmlReaderUnsafe.getValue() (PCWSTR*) has allowedModes == ['borrowed', 'raw'] and rejects allocator modes BEFORE dispatch.
+const xmlReader = IXmlReaderUnsafe.from(fakeNativeObj);
+const xmlGetValueSupport = IXmlReaderUnsafe.support.methods.find(m => m.name === 'GetValue');
+assert.deepEqual(xmlGetValueSupport.strategyRequirements[0].allowedModes, ['borrowed', 'raw']);
+const lenMem = FakeMemory.allocate(4, 4);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafePointerOutput.coTaskMem(),
+  rt.UnsafePointerOutput.localAlloc(),
+  rt.UnsafePointerOutput.globalAlloc(),
+  rt.UnsafePointerOutput.bstr(),
+  rt.UnsafePointerOutput.safeArray(),
+  rt.UnsafePointerOutput.comOwned('00000000-0000-0000-c000-000000000046'),
+  rt.UnsafePointerOutput.unclassified(),
+]) {{
+  assert.throws(() => xmlReader.getValue(disallowed, lenMem), TypeError);
+  assert.equal(invokeCount, 0, 'const PCWSTR* output must reject allocator modes before native dispatch');
+}}
+slotWriteBackValue = 0x1111n;
+assert.equal(xmlReader.getValue(rt.UnsafePointerOutput.borrowed(), lenMem).address, 0x1111n);
+assert.equal(xmlReader.getValue(rt.UnsafePointerOutput.rawResponsibility(), lenMem).address, 0x1111n);
+assert.equal(invokeCount, 2);
+lenMem.release();
+
+// Case 0b: ID2D1GdiInteropRenderTargetUnsafe.getDC() (HDC*) has allowedModes == ['borrowed', 'raw'] (no deleteDC) and rejects all destructors BEFORE dispatch.
+const gdiTarget = ID2D1GdiInteropRenderTargetUnsafe.from(fakeNativeObj);
+const getDcSupport = ID2D1GdiInteropRenderTargetUnsafe.support.methods.find(m => m.name === 'GetDC');
+assert.deepEqual(getDcSupport.strategyRequirements[0].allowedModes, ['borrowed', 'raw']);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafeHandleOutput.closeHandle(),
+  rt.UnsafeHandleOutput.deleteObject(),
+  rt.UnsafeHandleOutput.destroyIcon(),
+]) {{
+  assert.throws(() => gdiTarget.getDC(0, disallowed), TypeError);
+  assert.equal(invokeCount, 0, 'HDC* output must reject all destructors before native dispatch');
+}}
+slotWriteBackValue = 0x1212n;
+assert.equal(gdiTarget.getDC(0, rt.UnsafeHandleOutput.borrowed()).address, 0x1212n);
+assert.equal(gdiTarget.getDC(0, rt.UnsafeHandleOutput.rawResponsibility()).address, 0x1212n);
+assert.equal(invokeCount, 2);
 
 // Case 1: ID2D1HwndRenderTargetUnsafe.getHwnd() rejects CloseHandle / DestroyIcon / DeleteObject BEFORE dispatch.
 const hwndTarget = ID2D1HwndRenderTargetUnsafe.from(fakeNativeObj);
@@ -555,6 +647,9 @@ assert.equal(
 );
 "#,
         runtime_js = serde_json::to_string(&runtime_js).unwrap(),
+        support_json = serde_json::to_string(&support_json).unwrap(),
+        reader_js = serde_json::to_string(&reader_js).unwrap(),
+        gdi_js = serde_json::to_string(&gdi_js).unwrap(),
         blob_js = serde_json::to_string(&blob_js).unwrap(),
         hwnd_js = serde_json::to_string(&hwnd_js).unwrap(),
         catalog_js = serde_json::to_string(&catalog_js).unwrap(),

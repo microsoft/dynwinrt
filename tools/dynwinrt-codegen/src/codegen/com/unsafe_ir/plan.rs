@@ -10,7 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::com_metadata::{
-    ComInterfaceMeta, RawComMethod, RawComType, RawEvidence, RawNativeType, RawParamDirection,
+    ComInterfaceMeta, RawComMethod, RawComParam, RawComType, RawConstness, RawEvidence,
+    RawNativeType, RawParamDirection,
 };
 
 use super::super::capability::{
@@ -773,7 +774,7 @@ fn build_manual_method_plan(
                 param_reasons.sort();
                 param_reasons.dedup();
                 let is_safe_array = category == "SafeArray";
-                let allowed_ownerships = allowed_param_pointer_ownerships(category);
+                let allowed_ownerships = allowed_param_pointer_ownerships(category, param);
                 let output_index = outputs.len();
                 outputs.push(UnsafeOutputPlan {
                     source: UnsafeOutputSource::Param {
@@ -964,22 +965,46 @@ fn allowed_handle_cleanups(namespace: &str, name: &str) -> Vec<UnsafeHandleClean
             "Windows.Win32.Graphics.Gdi",
             "HBITMAP" | "HBRUSH" | "HFONT" | "HPEN" | "HRGN" | "HPALETTE" | "HGDIOBJ",
         ) => vec![DeleteObject, Borrowed, Raw],
-        ("Windows.Win32.Graphics.Gdi", "HDC") => vec![DeleteDC, Borrowed, Raw],
         ("Windows.Win32.UI.WindowsAndMessaging", "HICON") => vec![DestroyIcon, Borrowed, Raw],
         ("Windows.Win32.UI.WindowsAndMessaging", "HMENU") => vec![DestroyMenu, Borrowed, Raw],
         ("Windows.Win32.System.Registry", "HKEY") => vec![RegCloseKey, Borrowed, Raw],
         ("Windows.Win32.Foundation", "HANDLE") => vec![CloseHandle, Borrowed, Raw],
-        // Non-closable or unowned handles (HWND, HMONITOR, HMODULE, HINSTANCE,
-        // or any handle without a proven single destructor) fail closed.
+        // Non-closable, paired-release (e.g., HDC requiring ReleaseDC rather
+        // than DeleteDC), or unowned handles fail closed.
         _ => vec![Borrowed, Raw],
     }
 }
 
-fn allowed_param_pointer_ownerships(category: &str) -> Vec<UnsafePointerOwnershipKind> {
+fn is_const_string_pointer(typ: &RawComType) -> bool {
+    if typ.constness == RawConstness::Const {
+        return true;
+    }
+    if let RawNativeType::Named {
+        namespace, name, ..
+    } = &typ.native_type
+        && namespace == "Windows.Win32.Foundation"
+        && matches!(name.as_str(), "PCWSTR" | "LPCWSTR" | "PCSTR" | "LPCSTR")
+    {
+        return true;
+    }
+    typ.underlying
+        .as_deref()
+        .is_some_and(is_const_string_pointer)
+}
+
+fn is_const_string_pointer_param(param: &RawComParam) -> bool {
+    param.const_attribute || is_const_string_pointer(&param.typ)
+}
+
+fn allowed_param_pointer_ownerships(
+    category: &str,
+    param: &RawComParam,
+) -> Vec<UnsafePointerOwnershipKind> {
     use UnsafePointerOwnershipKind::*;
     match category {
         "SafeArray" => vec![SafeArray, Borrowed, Raw],
         "Bstr" => vec![Bstr, Borrowed, Raw],
+        "StringPointer" if is_const_string_pointer_param(param) => vec![Borrowed, Raw],
         "StringPointer" => vec![CoTaskMem, LocalAlloc, GlobalAlloc, Borrowed, Raw],
         _ => UnsafePointerOwnershipKind::ALL.to_vec(),
     }
@@ -1153,9 +1178,9 @@ mod tests {
     use super::*;
     use crate::codegen::com::capability::MetadataFileIdentity;
     use crate::com_metadata::{
-        InterfaceMeta, MethodMeta, RawComParam, RawConstness, RawLayoutKind, RawNamedKind,
-        RawNativeField, RawNativeLayout, RawNativeLayoutSet, RawPacking, RawSafeArrayEvidence,
-        RawSafeArrayOwnership, RawSafeArrayVartype, RawStringEncoding, RawStringPointerArray,
+        InterfaceMeta, MethodMeta, RawLayoutKind, RawNamedKind, RawNativeField, RawNativeLayout,
+        RawNativeLayoutSet, RawPacking, RawSafeArrayEvidence, RawSafeArrayOwnership,
+        RawSafeArrayVartype, RawStringEncoding, RawStringPointerArray,
     };
 
     fn raw(native_type: RawNativeType, pointer_depth: usize) -> RawComType {
@@ -1334,7 +1359,6 @@ mod tests {
             } if handle_namespace == "Windows.Win32.Graphics.Gdi"
                 && handle_name == "HDC"
                 && allowed_cleanups == &[
-                    UnsafeHandleCleanupKind::DeleteDC,
                     UnsafeHandleCleanupKind::Borrowed,
                     UnsafeHandleCleanupKind::Raw,
                 ]
@@ -1519,11 +1543,7 @@ mod tests {
                 "HGDIOBJ",
                 &[H::DeleteObject, H::Borrowed, H::Raw],
             ),
-            (
-                "Windows.Win32.Graphics.Gdi",
-                "HDC",
-                &[H::DeleteDC, H::Borrowed, H::Raw],
-            ),
+            ("Windows.Win32.Graphics.Gdi", "HDC", &[H::Borrowed, H::Raw]),
             (
                 "Windows.Win32.UI.WindowsAndMessaging",
                 "HICON",
@@ -1618,6 +1638,101 @@ mod tests {
                 assert_eq!(allowed_ownerships.as_slice(), &[P::Borrowed, P::Raw]);
             }
             other => panic!("expected Pointer direct return, got {other:?}"),
+        }
+
+        // Const string pointers (PCWSTR*, PCSTR*, const PWSTR*) fail closed to
+        // [Borrowed, Raw], while mutable PWSTR* keeps allocator-backed options.
+        let make_str_out = |name: &str, constness: RawConstness| RawComType {
+            native_type: RawNativeType::Named {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: name.into(),
+                kind: RawNamedKind::Struct,
+                iid: None,
+                layout: None,
+            },
+            underlying: Some(Box::new(raw(RawNativeType::Char16, 1))),
+            pointer_depth: 1,
+            constness,
+        };
+        let mut const_attr_pwstr = make_param(
+            "s",
+            make_str_out("PWSTR", RawConstness::Mutable),
+            RawParamDirection::Out,
+        );
+        const_attr_pwstr.const_attribute = true;
+        let str_meta = make_interface(vec![
+            make_method(
+                "OutPcwstr",
+                3,
+                vec![make_param(
+                    "s",
+                    make_str_out("PCWSTR", RawConstness::Mutable),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+            make_method(
+                "OutPcstr",
+                4,
+                vec![make_param(
+                    "s",
+                    make_str_out("PCSTR", RawConstness::Mutable),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+            make_method(
+                "OutConstPwstr",
+                5,
+                vec![make_param(
+                    "s",
+                    make_str_out("PWSTR", RawConstness::Const),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+            make_method(
+                "OutConstAttrPwstr",
+                6,
+                vec![const_attr_pwstr],
+                raw(RawNativeType::Void, 0),
+            ),
+            make_method(
+                "OutMutablePwstr",
+                7,
+                vec![make_param(
+                    "s",
+                    make_str_out("PWSTR", RawConstness::Mutable),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
+        ]);
+        let str_plan = plan_unsafe_interface_with_metadata(&str_meta, &make_identity()).unwrap();
+        for idx in [0, 1, 2, 3] {
+            let exec = str_plan.methods[idx].executable.as_ref().unwrap();
+            match &exec.outputs[0].kind {
+                UnsafeOutputKind::Pointer {
+                    allowed_ownerships, ..
+                } => assert_eq!(allowed_ownerships.as_slice(), &[P::Borrowed, P::Raw]),
+                other => panic!("expected Pointer output, got {other:?}"),
+            }
+        }
+        let mutable_exec = str_plan.methods[4].executable.as_ref().unwrap();
+        match &mutable_exec.outputs[0].kind {
+            UnsafeOutputKind::Pointer {
+                allowed_ownerships, ..
+            } => assert_eq!(
+                allowed_ownerships.as_slice(),
+                &[
+                    P::CoTaskMem,
+                    P::LocalAlloc,
+                    P::GlobalAlloc,
+                    P::Borrowed,
+                    P::Raw,
+                ]
+            ),
+            other => panic!("expected Pointer output, got {other:?}"),
         }
     }
 }

@@ -7357,19 +7357,21 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
             .unwrap_or_else(|e| panic!("plan {namespace}.{name}: {e}"))
     };
 
-    // Bug 1: PWSTR* / LPVOID* pointer-depth >= 2 outputs -> UnsafeOutputKind::Pointer
-    for (ns, iface_name, method_name, param_name) in [
+    // Bug 1: PWSTR* / PCWSTR* / LPVOID* pointer-depth >= 2 outputs -> UnsafeOutputKind::Pointer
+    for (ns, iface_name, method_name, param_name, expect_const_only) in [
         (
             "Windows.Win32.Data.Xml.XmlLite",
             "IXmlReader",
             "GetValue",
             "ppwszValue",
+            true,
         ),
         (
             "Windows.Win32.AI.MachineLearning.WinML",
             "IWinMLModel",
             "EnumerateMetadata",
             "pKey",
+            true,
         ),
     ] {
         let plan = plan_for(ns, iface_name);
@@ -7394,16 +7396,28 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
                 param.kind
             );
         };
-        assert!(
-            matches!(
-                exec.outputs[output_index].kind,
-                UnsafeOutputKind::Pointer { .. }
+        match &exec.outputs[output_index].kind {
+            UnsafeOutputKind::Pointer {
+                allowed_ownerships, ..
+            } => {
+                if expect_const_only {
+                    assert_eq!(
+                        allowed_ownerships.as_slice(),
+                        &[
+                            UnsafePointerOwnershipKind::Borrowed,
+                            UnsafePointerOwnershipKind::Raw,
+                        ],
+                        "{iface_name}::{method_name}({param_name}) const string pointer must fail closed to [Borrowed, Raw]"
+                    );
+                }
+            }
+            other => panic!(
+                "{iface_name}::{method_name}({param_name}) expected Pointer output, got {other:?}"
             ),
-            "{iface_name}::{method_name}({param_name}) expected Pointer output"
-        );
+        }
     }
 
-    // Bug 2: 1-field handle struct outputs (HDC*, HANDLE*) -> no nested_pointer_lifetime, no RawFallback
+    // Bug 2: 1-field handle struct outputs (HDC*, HANDLE*, HBITMAP*) -> no nested_pointer_lifetime, no RawFallback
     {
         let plan = plan_for(
             "Windows.Win32.Graphics.Direct2D",
@@ -7429,7 +7443,6 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
             UnsafeOutputKind::Handle { handle_name, allowed_cleanups, .. }
                 if handle_name == "HDC"
                     && allowed_cleanups == &[
-                        UnsafeHandleCleanupKind::DeleteDC,
                         UnsafeHandleCleanupKind::Borrowed,
                         UnsafeHandleCleanupKind::Raw,
                     ]
@@ -7677,6 +7690,47 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
             for req in &method.strategy_requirements {
                 if req.strategy == "UnsafeRawCall" {
                     raw_call_requirements += 1;
+                }
+                match req.strategy.as_str() {
+                    "UnsafePointerOutput" => {
+                        let modes = req.allowed_modes.as_deref().unwrap_or_else(|| {
+                            panic!(
+                                "{}.{}::{} missing allowedModes for UnsafePointerOutput",
+                                plan.namespace, plan.name, method.name
+                            )
+                        });
+                        assert!(!modes.is_empty());
+                        for mode in modes {
+                            assert!(
+                                com::unsafe_ir::javascript::JS_IMPLEMENTED_POINTER_MODES
+                                    .contains(&mode.as_str()),
+                                "{}.{}::{} advertised unimplemented JS pointer mode `{mode}`",
+                                plan.namespace,
+                                plan.name,
+                                method.name
+                            );
+                        }
+                    }
+                    "UnsafeHandleOutput" => {
+                        let modes = req.allowed_modes.as_deref().unwrap_or_else(|| {
+                            panic!(
+                                "{}.{}::{} missing allowedModes for UnsafeHandleOutput",
+                                plan.namespace, plan.name, method.name
+                            )
+                        });
+                        assert!(!modes.is_empty());
+                        for mode in modes {
+                            assert!(
+                                com::unsafe_ir::javascript::JS_IMPLEMENTED_HANDLE_MODES
+                                    .contains(&mode.as_str()),
+                                "{}.{}::{} advertised unimplemented JS handle mode `{mode}`",
+                                plan.namespace,
+                                plan.name,
+                                method.name
+                            );
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
