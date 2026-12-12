@@ -587,10 +587,10 @@ class WorkflowTests(unittest.TestCase):
                 self.assertNotIn(forbidden, commands)
         py_codegen_steps = JOBS["e2e-python-codegen"]["steps"]
         py_codegen = "\n".join(step.get("run", "") for step in py_codegen_steps)
-        self.assertIn("cargo test -p dynwinrt-codegen `", py_codegen)
-        self.assertIn("--test implementation_naming_test", py_codegen)
-        self.assertIn("--test python_overload_legacy_compat_test", py_codegen)
-        self.assertIn("--test python_released_implementation_test", py_codegen)
+        self.assertIn("cargo test -p dynwinrt-codegen --test winrt_py -- `", py_codegen)
+        self.assertIn("implementation_naming::", py_codegen)
+        self.assertIn("python_overload_legacy_compat::", py_codegen)
+        self.assertIn("python_released_implementation::", py_codegen)
         pyright_index = next(
             index for index, step in enumerate(py_codegen_steps)
             if step.get("name") == "Configure pyright for E2E type checks"
