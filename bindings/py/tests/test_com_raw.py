@@ -739,6 +739,34 @@ def test_tracked_dispatch_rollback_and_reentrant_leases_via_live_com_sink():
                         o2.release()
                         assert _iunknown_refcount(addr) == 1
 
+                        # (d) Cross-thread mutations on `DynComRawDispatchState` fail closed
+                        #     with RuntimeError while `_dispatch_entered` remains readable!
+                        cross_state = DynComRaw._create_dispatch_state()
+
+                        def foreign_state_user() -> None:
+                            with ComApartment(COINIT_APARTMENTTHREADED):
+                                assert not DynComRaw._dispatch_entered(cross_state)
+                                foreign_link = co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN)
+                                with (
+                                    DynComRawMemory.allocate(PTR_SIZE, PTR_SIZE) as fslot,
+                                    DynComRawOwnedComPointer.add_ref(foreign_link) as fowner,
+                                ):
+                                    with pytest.raises(RuntimeError, match="creating OS thread"):
+                                        DynComRaw._transfer_for_dispatch(cross_state, fowner, fslot, 0)
+                                    assert not fowner.is_released
+                                    with pytest.raises(RuntimeError, match="creating OS thread"):
+                                        DynComRaw._invoke_all_tracked(noop_method, DynComValue.null_value(), [], cross_state)
+                                    with pytest.raises(RuntimeError, match="creating OS thread"):
+                                        DynComRaw._rollback_transfer(cross_state, fowner, fslot, 0)
+                                foreign_link.release()
+
+                        _run_in_thread(foreign_state_user)
+                        # Creating thread can still invoke `cross_state` cleanly afterward!
+                        DynComRaw._invoke_all_tracked(noop_method, noop_sink.value, [], cross_state)
+                        assert DynComRaw._dispatch_entered(cross_state)
+                        assert calls[0] == 2
+                        assert _run_in_thread(lambda: DynComRaw._dispatch_entered(cross_state)) is True
+
             dest_slot.release()
             shell_link.release()
 

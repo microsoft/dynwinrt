@@ -835,11 +835,23 @@ pub(crate) const DISPATCH_STATE_ROLLED_BACK: u8 = 4;
 /// `dynwinrt.com.unsafe.__all__`.
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
 pub struct DynComRawDispatchState {
+    owner_thread: thread::ThreadId,
     state: Arc<AtomicU8>,
 }
 
 impl DynComRawDispatchState {
+    fn ensure_owner_thread(&self, operation: &str) -> PyResult<()> {
+        if thread::current().id() == self.owner_thread {
+            Ok(())
+        } else {
+            Err(PyRuntimeError::new_err(format!(
+                "{operation}: DynComRawDispatchState must be used on its creating OS thread"
+            )))
+        }
+    }
+
     fn ensure_ready(&self) -> PyResult<()> {
+        self.ensure_owner_thread("DynComRaw._transfer_for_dispatch()")?;
         if self.state.load(Ordering::Acquire) == DISPATCH_STATE_READY {
             Ok(())
         } else {
@@ -907,6 +919,7 @@ impl DynComRaw {
     #[staticmethod]
     fn _create_dispatch_state() -> DynComRawDispatchState {
         DynComRawDispatchState {
+            owner_thread: thread::current().id(),
             state: Arc::new(AtomicU8::new(DISPATCH_STATE_READY)),
         }
     }
@@ -933,6 +946,7 @@ impl DynComRaw {
         args: Option<&Bound<'_, PyAny>>,
         state: &DynComRawDispatchState,
     ) -> PyResult<Vec<DynComValue>> {
+        state.ensure_owner_thread("DynComRaw._invoke_all_tracked()")?;
         if state
             .state
             .compare_exchange(
@@ -960,6 +974,7 @@ impl DynComRaw {
         slot: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
+        state.ensure_owner_thread("DynComRaw._transfer_for_dispatch()")?;
         drain_foreign_com_drops(Some(py));
         owner
             .state
@@ -974,6 +989,7 @@ impl DynComRaw {
         slot: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
+        state.ensure_owner_thread("DynComRaw._rollback_transfer()")?;
         owner
             .state
             .rollback_transfer_from_memory(state, &slot.allocation, offset.0)
@@ -3627,6 +3643,91 @@ mod tests {
             });
         });
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn dispatch_state_rejects_cross_thread_mutations_while_allowing_entered_reads() {
+        Python::initialize();
+        let owner_state = DynComRaw::_create_dispatch_state();
+        assert!(!DynComRaw::_dispatch_entered(&owner_state));
+
+        let foreign = thread::spawn(move || {
+            Python::attach(|py| {
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("STA init") };
+                let mut obj = GilCheckingComObject::new();
+                let raw = obj.as_raw();
+                let foreign_owner = DynComRawOwnedComPointer {
+                    state: PyRawComReference::new(unsafe { IUnknown::from_raw(raw) }).unwrap(),
+                };
+                let foreign_slot = DynComRawMemory {
+                    allocation: dynwinrt::com::raw::RawAllocation::allocate(
+                        size_of::<usize>(),
+                        align_of::<usize>(),
+                    )
+                    .unwrap(),
+                };
+                let iface = DynComInterface::register_iunknown_for_test(
+                    "Tests.ICrossThreadState",
+                    GUID::from_u128(0x22223333_4444_5555_6666_777788889999),
+                );
+                let iface =
+                    iface.add_method_at_for_test(3, "Noop", &DynComMethodSig::new_for_test());
+                let method = iface.method_for_test(3);
+                let bad_recv = Py::new(py, DynComValue::null_value_internal()).unwrap();
+
+                // Safe atomic read succeeds on foreign thread.
+                assert!(!DynComRaw::_dispatch_entered(&owner_state));
+
+                // All mutating operations on `owner_state` MUST fail closed with RuntimeError.
+                let transfer_err = DynComRaw::_transfer_for_dispatch(
+                    py,
+                    &owner_state,
+                    &foreign_owner,
+                    &foreign_slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap_err();
+                assert!(transfer_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(!foreign_owner.is_released().unwrap());
+
+                let invoke_err = DynComRaw::_invoke_all_tracked(
+                    py,
+                    &method,
+                    bad_recv.bind(py),
+                    None,
+                    &owner_state,
+                )
+                .err()
+                .expect("expected RuntimeError on cross-thread _invoke_all_tracked");
+                assert!(invoke_err.is_instance_of::<PyRuntimeError>(py));
+
+                let rollback_err = DynComRaw::_rollback_transfer(
+                    &owner_state,
+                    &foreign_owner,
+                    &foreign_slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap_err();
+                assert!(rollback_err.is_instance_of::<PyRuntimeError>(py));
+
+                // `owner_state` must remain untouched in READY state.
+                assert_eq!(
+                    owner_state.state.load(Ordering::Acquire),
+                    DISPATCH_STATE_READY
+                );
+
+                foreign_owner.release(py).unwrap();
+                foreign_slot.release().unwrap();
+                unsafe { CoUninitialize() };
+                owner_state
+            })
+        })
+        .join()
+        .unwrap();
+
+        // Owner thread still sees READY and can safely read `_dispatch_entered`.
+        assert_eq!(foreign.state.load(Ordering::Acquire), DISPATCH_STATE_READY);
+        assert!(!DynComRaw::_dispatch_entered(&foreign));
     }
 
     #[test]
