@@ -46,7 +46,8 @@ use crate::com_value::{
     increment_tracked_handle,
 };
 use crate::runtime::{
-    SameThreadNative, detach_native, log_unsafe_native_owner_drop, total_managed_apartment_depth,
+    ApartmentCategory, SameThreadNative, detach_native, log_unsafe_native_owner_drop,
+    total_managed_apartment_depth,
 };
 
 // ======================================================================
@@ -937,10 +938,16 @@ impl DynComRawApartmentGuard {
 #[pymethods]
 impl DynComRawApartmentGuard {
     fn matches_current(&self) -> bool {
+        if self.owner.apartment == ApartmentCategory::Uninitialized {
+            return false;
+        }
         if self.owner != ComOwner::current() {
             return false;
         }
-        self.context_token == current_com_context_token()
+        matches!(
+            (self.context_token, current_com_context_token()),
+            (Some(expected), Some(current)) if expected == current
+        )
     }
 }
 
@@ -3368,6 +3375,21 @@ mod tests {
     #[test]
     fn apartment_guard_tracks_non_recycled_thread_and_apartment_transitions() {
         let guard_from_exited_thread = thread::spawn(|| {
+            // An uninitialized COM apartment guard never matches (including when both
+            // context tokens are None).
+            let uninitialized_guard = DynComRawApartmentGuard {
+                owner: ComOwner {
+                    thread: thread::current().id(),
+                    apartment: ApartmentCategory::Uninitialized,
+                    sta_epoch: 0,
+                },
+                context_token: None,
+            };
+            assert!(!uninitialized_guard.matches_current());
+            if ComOwner::current().apartment == ApartmentCategory::Uninitialized {
+                assert!(!DynComRawApartmentGuard::capture_current().matches_current());
+            }
+
             let mut apt =
                 dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
                     .unwrap()
@@ -3375,6 +3397,13 @@ mod tests {
             crate::runtime::record_shared_apartment_enter(true, false);
             let guard = DynComRawApartmentGuard::capture_current();
             assert!(guard.matches_current());
+
+            // Missing context token (`None`) never matches even in the same STA.
+            let missing_token_guard = DynComRawApartmentGuard {
+                owner: guard.owner,
+                context_token: None,
+            };
+            assert!(!missing_token_guard.matches_current());
 
             // Exiting STA and entering a fresh STA increments sta_epoch and invalidates the guard.
             apt.dispose().unwrap();
