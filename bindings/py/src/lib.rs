@@ -22,6 +22,8 @@ mod implementation;
 mod interop;
 mod object_value;
 mod runtime;
+mod tracking;
+mod utf16;
 mod values;
 #[cfg(feature = "test-hooks")]
 mod winui_test_hooks;
@@ -33,9 +35,54 @@ mod dynwinrt {
 
     #[pymodule_init]
     pub(super) fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        // Register Rust weakref tracking classes before defining ProjectedLifetimeScope.
+        m.add_class::<super::tracking::NativeWeakRegistry>()?;
+        m.add_class::<super::tracking::ApartmentRegistryView>()?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_apartment_registry,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_drain_apartment_owners_native,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_track_native,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_track_apartment_callback_copy,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_track_projected,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_cache_projected,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_projected_from_native,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::tracking::_dynwinrt_projected_from_native_exact,
+            m
+        )?)?;
+
         m.py().run(
             c"
-import asyncio as _asyncio
+_asyncio_mod = None
+
+def _get_asyncio():
+    global _asyncio_mod
+    mod = _asyncio_mod
+    if mod is None:
+        import asyncio as mod
+        _asyncio_mod = mod
+    return mod
+
 from collections.abc import (
     Coroutine as _Coroutine,
     Iterable as _Iterable,
@@ -51,12 +98,12 @@ from datetime import datetime as _datetime, timedelta as _timedelta, timezone as
 from contextvars import ContextVar as _ContextVar, copy_context as _copy_context
 from enum import IntEnum as _IntEnum
 from operator import index as _index
-from threading import current_thread as _thread_current_thread, local as _thread_local
+from threading import current_thread as _thread_current_thread
 from types import TracebackType as _TracebackType
 from typing import Any as _Any, Awaitable as _Awaitable, Callable as _Callable
 from typing import Protocol as _Protocol, TypeVar as _TypeVar
 from uuid import UUID as _UUID
-from weakref import WeakValueDictionary as _WeakValueDictionary, finalize as _weakref_finalize
+from weakref import finalize as _weakref_finalize
 
 _T = _TypeVar('_T', covariant=True)
 _P = _TypeVar('_P', covariant=True)
@@ -102,22 +149,9 @@ _active_projected_lifetime_scope = _ContextVar(
     'dynwinrt_active_projected_lifetime_scope',
     default=None,
 )
-_projected_wrapper_caches = _thread_local()
-_apartment_owned_values = _thread_local()
 
-def _dynwinrt_projected_wrapper_cache():
-    cache = getattr(_projected_wrapper_caches, 'cache', None)
-    if cache is None:
-        cache = _WeakValueDictionary()
-        _projected_wrapper_caches.cache = cache
-    return cache
-
-def _dynwinrt_apartment_registry():
-    registry = getattr(_apartment_owned_values, 'registry', None)
-    if registry is None:
-        registry = _WeakValueDictionary()
-        _apartment_owned_values.registry = registry
-    return registry
+def _dynwinrt_drain_apartment_owners():
+    return _dynwinrt_drain_apartment_owners_native()
 
 def _dynwinrt_release_owned_native(native):
     release_owner = getattr(native, '_release_apartment_owner', None)
@@ -132,24 +166,6 @@ def _dynwinrt_release_scoped_native(native):
         _dynwinrt_release_owned_native(native)
     else:
         release_owner()
-
-def _dynwinrt_drain_apartment_owners():
-    registry = getattr(_apartment_owned_values, 'registry', None)
-    if registry is None:
-        return False
-    drained_any = False
-    for _ in range(1024):
-        if not registry:
-            return drained_any
-        drained_any = True
-        for native in list(registry.values()):
-            check = getattr(native, '_check_apartment_release', None)
-            if check is not None:
-                check()
-        for key, native in reversed(list(registry.items())):
-            _dynwinrt_release_owned_native(native)
-            registry.pop(key, None)
-    raise RuntimeError('COM apartment cleanup did not settle; retry on the owner thread.')
 
 def _dynwinrt_projected_native_values(value):
     native_values = []
@@ -174,83 +190,19 @@ def _dynwinrt_projection_scope_token():
     scope = _active_projected_lifetime_scope.get()
     if scope is None or not scope._active or scope._disposed:
         return None
+    if isinstance(scope._native_refs, _NativeWeakRegistry):
+        return scope._native_refs._get_projection_token()
     token = getattr(scope, '_projection_cache_token', None)
     if token is None:
         token = _dynwinrt_next_scope_serial()
         scope._projection_cache_token = token
     return token
 
-def _dynwinrt_projected_cache_key(wrapper_type, native):
-    if not isinstance(native, DynWinRTValue):
-        return None
-    try:
-        identity = native.identity_raw()
-    except RuntimeError:
-        return None
-    return (
-        _dynwinrt_projection_scope_token(),
-        wrapper_type,
-        identity,
-    )
-
-def _dynwinrt_projected_wrapper_is_live(wrapper):
-    native_values = _dynwinrt_projected_native_values(wrapper)
-    if not native_values:
-        return False
-    for native in native_values:
-        is_null = getattr(native, 'is_null', None)
-        if callable(is_null) and is_null():
-            return False
-    return True
-
-def _dynwinrt_release_redundant_native(native, wrapper):
-    if not callable(getattr(native, 'release', None)):
-        return
-    for existing in _dynwinrt_projected_native_values(wrapper):
-        if existing is native:
-            return
-    native.release()
-
-def _dynwinrt_cache_projected(value):
-    wrapper_type = type(value)
-    cache = _dynwinrt_projected_wrapper_cache()
-    for native in _dynwinrt_projected_native_values(value):
-        key = _dynwinrt_projected_cache_key(wrapper_type, native)
-        if key is None:
-            continue
-        try:
-            cache[key] = value
-        except TypeError:
-            pass
-    return value
-
-def _dynwinrt_projected_from_native(
-    wrapper_type, native, initializer_name, *, release_redundant=True
-):
-    key = _dynwinrt_projected_cache_key(wrapper_type, native)
-    cache = _dynwinrt_projected_wrapper_cache() if key is not None else None
-    if key is not None:
-        cached = cache.get(key)
-        if cached is not None:
-            if _dynwinrt_projected_wrapper_is_live(cached):
-                # A direct interface constructor borrows its source.
-                if release_redundant:
-                    _dynwinrt_release_redundant_native(native, cached)
-                return cached
-            cache.pop(key, None)
-    wrapper = object.__new__(wrapper_type)
-    getattr(wrapper_type, initializer_name)(wrapper, native)
-    if key is not None:
-        try:
-            cache[key] = wrapper
-        except TypeError:
-            pass
-    return wrapper
-
 class ProjectedLifetimeScope:
     def __init__(self):
+        self._scope_id = _dynwinrt_next_scope_serial()
         self._registry = {}
-        self._native_refs = _WeakValueDictionary()
+        self._native_refs = _NativeWeakRegistry(self._scope_id)
         self._token = None
         self._owner_thread = None
         self._active = False
@@ -258,7 +210,6 @@ class ProjectedLifetimeScope:
         self._disposed = False
         self._retry_pending = False
         self._projection_cache_token = None
-        self._scope_id = _dynwinrt_next_scope_serial()
 
     @property
     def disposed(self):
@@ -285,6 +236,7 @@ class ProjectedLifetimeScope:
         self._owner_thread = _thread_current_thread()
         self._token = _active_projected_lifetime_scope.set(self)
         self._active = True
+        self._native_refs._set_entered()
         finalizer = _weakref_finalize(self, _dynwinrt_scope_exited)
         finalizer.atexit = False
         self._scope_finalizer = finalizer
@@ -337,6 +289,7 @@ class ProjectedLifetimeScope:
             _active_projected_lifetime_scope.reset(self._token)
             self._token = None
             self._active = False
+            self._native_refs._set_inactive()
             finalizer = self._scope_finalizer
             self._scope_finalizer = None
             if finalizer is not None and finalizer.detach() is not None:
@@ -348,10 +301,7 @@ class ProjectedLifetimeScope:
             self._retry_pending = True
             raise
 
-        for native in (
-            [native for native, _ in self._registry.values()]
-            + list(self._native_refs.values())
-        ):
+        for native, _ in self._registry.values():
             check = getattr(native, '_check_scope_release', None)
             if check is None:
                 check = getattr(native, '_check_apartment_release', None)
@@ -361,6 +311,11 @@ class ProjectedLifetimeScope:
                 except Exception:
                     self._retry_pending = True
                     raise
+        try:
+            self._native_refs._check_all_scope_release()
+        except Exception:
+            self._retry_pending = True
+            raise
 
         first_error = None
         for key, (native, _) in reversed(list(self._registry.items())):
@@ -370,13 +325,11 @@ class ProjectedLifetimeScope:
             except BaseException as error:
                 if first_error is None:
                     first_error = error
-        for key, native in reversed(list(self._native_refs.items())):
-            try:
-                _dynwinrt_release_scoped_native(native)
-                del self._native_refs[key]
-            except BaseException as error:
-                if first_error is None:
-                    first_error = error
+        try:
+            self._native_refs._drain_scope_release()
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
         if first_error is not None:
             self._retry_pending = True
             raise first_error
@@ -384,6 +337,7 @@ class ProjectedLifetimeScope:
         self._token = None
         self._active = False
         self._retry_pending = False
+        self._native_refs._set_disposed()
         self._disposed = True
 
 def _dynwinrt_append_exception_cause(error, cleanup_error):
@@ -418,25 +372,6 @@ def _dynwinrt_wrap_delegate_callback(callback):
         return callback_context.run(invoke_foreign_thread)
 
     return invoke
-
-def _dynwinrt_track_projected(value, type_name=None):
-    scope = _active_projected_lifetime_scope.get()
-    if scope is not None and scope._active and not scope._disposed:
-        scope.track(value, type_name)
-    return value
-
-def _dynwinrt_track_native(value):
-    if _managed_apartment_depth() > 0:
-        _dynwinrt_apartment_registry()[id(value)] = value
-    scope = _active_projected_lifetime_scope.get()
-    if scope is not None and scope._active and not scope._disposed:
-        scope.track_native(value)
-    return value
-
-def _dynwinrt_track_apartment_callback_copy(value):
-    if _managed_apartment_depth() > 0:
-        _dynwinrt_apartment_registry()[id(value)] = value
-    return value
 
 def project_as(value, wrapper_type):
     '''Borrow a projected value and expose it as a generated runtime class.
@@ -1179,7 +1114,7 @@ def _dynwinrt_replay_result(result_box):
     if kind == 'ok':
         return payload
     if kind == 'cancelled':
-        raise _asyncio.CancelledError()
+        raise _get_asyncio().CancelledError()
     if kind == 'os_error':
         cls, errno, strerror, filename, winerror, filename2 = payload
         if winerror is not None:
@@ -1197,6 +1132,7 @@ def _dynwinrt_replay_result(result_box):
     raise payload
 
 async def _dynwinrt_await_operation(driver, terminal_future, result_box, converter):
+    _asyncio = _get_asyncio()
     try:
         if result_box:
             return _dynwinrt_replay_result(result_box)

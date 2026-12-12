@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, VecDeque},
     marker::PhantomData,
     rc::Rc,
     sync::{
@@ -22,8 +23,8 @@ use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
 use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyMemoryView};
-use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, S_OK};
+use pyo3::types::{PyBytes, PyDict, PyList, PyMemoryView, PyString};
+use windows::Win32::Foundation::{CO_E_NOTINITIALIZED, E_POINTER, S_OK};
 use windows::Win32::System::Com::{
     APTTYPE, APTTYPE_MAINSTA, APTTYPE_MTA, APTTYPE_NA, APTTYPE_STA, APTTYPEQUALIFIER,
     APTTYPEQUALIFIER_NA_ON_IMPLICIT_MTA, APTTYPEQUALIFIER_NA_ON_MAINSTA,
@@ -39,6 +40,7 @@ use crate::errors::{
     non_object_receiver_error, released_input_error, released_native_container_error,
     released_receiver_error,
 };
+use crate::utf16::{hstring_to_py_str, py_str_to_hstring};
 
 /// Shared MetadataTable — created once, used everywhere.
 pub(crate) static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
@@ -135,7 +137,7 @@ fn wait_callbacks_idle_until(deadline: Option<Instant>, max_self_active: usize) 
     }
 }
 
-fn python_is_finalizing() -> bool {
+pub(crate) fn python_is_finalizing() -> bool {
     #[cfg(Py_3_13)]
     {
         unsafe { pyo3::ffi::Py_IsFinalizing() != 0 }
@@ -144,6 +146,14 @@ fn python_is_finalizing() -> bool {
     {
         false
     }
+}
+
+/// True once `atexit` shutdown has begun, `Py_IsFinalizing()` is set (3.13+),
+/// or `Py_IsInitialized() == 0`. Safe across CPython 3.11–3.15.
+pub(crate) fn interpreter_shutting_down() -> bool {
+    INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
+        || python_is_finalizing()
+        || unsafe { pyo3::ffi::Py_IsInitialized() == 0 }
 }
 
 pub(crate) fn python_callback_available() -> bool {
@@ -353,6 +363,8 @@ pub(crate) fn _dynwinrt_close_callback_gate(py: Python<'_>) {
     let remaining_ops = crate::async_runtime::drain_all_cancelled_until(py, deadline);
     crate::com_completion::drain_current_thread_completions_for_atexit(py);
     clear_deferred_terminal_notifications();
+    clear_activation_factory_cache_detached(Some(py));
+    crate::tracking::clear_current_thread_tracking_caches_for_atexit(py);
     if !callbacks_idle || remaining_ops > 0 {
         unsafe {
             OutputDebugStringA(
@@ -397,6 +409,7 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
     crate::async_runtime::deactivate_all_async_gates();
     crate::com_completion::shutdown_live_completions(py);
     clear_deferred_terminal_notifications();
+    clear_activation_factory_cache_detached(Some(py));
     runtime.call_method0("shutdown")?;
     Ok(())
 }
@@ -951,6 +964,206 @@ pub(crate) fn must_quarantine_owner(owner: Option<NativeOwner>, release_any_thre
         && ((!release_any_thread && owner != Some(NativeOwner::current())) || !python_gil_usable())
 }
 
+/// Explicit COM ownership state for managed Python handles.
+///
+/// Agile COM objects (`NativeOwnership::Agile`) avoid calling `CoGetApartmentType()`
+/// (`NativeOwner::current()`) at wrapper creation while still quarantining drops
+/// during Python finalization or when `!python_gil_usable()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeOwnership {
+    None,
+    Agile,
+    ThreadBound(NativeOwner),
+}
+
+impl NativeOwnership {
+    #[inline]
+    pub(crate) fn owns_com(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) fn thread_owner(self) -> Option<NativeOwner> {
+        match self {
+            Self::ThreadBound(owner) => Some(owner),
+            Self::None | Self::Agile => None,
+        }
+    }
+
+    #[inline]
+    fn from_option_and_agility(owner: Option<NativeOwner>, agile: bool) -> Self {
+        match owner {
+            None => Self::None,
+            Some(_) if agile => Self::Agile,
+            Some(owner) => Self::ThreadBound(owner),
+        }
+    }
+}
+
+pub(crate) fn must_quarantine_ownership(
+    ownership: NativeOwnership,
+    release_any_thread: bool,
+) -> bool {
+    match ownership {
+        NativeOwnership::None => false,
+        NativeOwnership::Agile => !release_any_thread || !python_gil_usable(),
+        NativeOwnership::ThreadBound(owner) => {
+            (!release_any_thread && owner != NativeOwner::current()) || !python_gil_usable()
+        }
+    }
+}
+
+// ======================================================================
+// Thread-local apartment-scoped activation factory cache
+// ======================================================================
+
+const ACTIVATION_FACTORY_CACHE_CAP: usize = 256;
+
+struct CachedFactoryEntry {
+    iid: GUID,
+    factory: Arc<IUnknown>,
+    is_agile: bool,
+    identity_raw: Option<usize>,
+}
+
+struct ApartmentFactoryCache {
+    owner: Option<NativeOwner>,
+    by_class: HashMap<String, Vec<CachedFactoryEntry>>,
+    insertion_order: VecDeque<(String, GUID)>,
+    total_entries: usize,
+}
+
+impl ApartmentFactoryCache {
+    fn new() -> Self {
+        Self {
+            owner: None,
+            by_class: HashMap::new(),
+            insertion_order: VecDeque::new(),
+            total_entries: 0,
+        }
+    }
+
+    fn take_all(&mut self) -> (Option<NativeOwner>, Vec<(Arc<IUnknown>, bool)>) {
+        let owner = self.owner.take();
+        let by_class = std::mem::take(&mut self.by_class);
+        self.insertion_order.clear();
+        self.total_entries = 0;
+        let mut taken = Vec::new();
+        for (_, entries) in by_class {
+            for entry in entries {
+                taken.push((entry.factory, entry.is_agile));
+            }
+        }
+        (owner, taken)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        class_name: String,
+        entry: CachedFactoryEntry,
+    ) -> Option<(Arc<IUnknown>, bool)> {
+        let iid = entry.iid;
+        if let Some(list) = self.by_class.get_mut(&class_name)
+            && let Some(existing) = list.iter_mut().find(|e| e.iid == iid)
+        {
+            let old = std::mem::replace(existing, entry);
+            return Some((old.factory, old.is_agile));
+        }
+
+        let mut evicted = None;
+        while self.total_entries >= ACTIVATION_FACTORY_CACHE_CAP {
+            let Some((old_class, old_iid)) = self.insertion_order.pop_front() else {
+                break;
+            };
+            let mut remove_bucket = false;
+            if let Some(list) = self.by_class.get_mut(&old_class) {
+                if let Some(pos) = list.iter().position(|e| e.iid == old_iid) {
+                    let removed = list.remove(pos);
+                    self.total_entries -= 1;
+                    evicted = Some((removed.factory, removed.is_agile));
+                }
+                remove_bucket = list.is_empty();
+            }
+            if remove_bucket {
+                self.by_class.remove(&old_class);
+            }
+            if evicted.is_some() {
+                break;
+            }
+        }
+
+        self.insertion_order.push_back((class_name.clone(), iid));
+        self.by_class.entry(class_name).or_default().push(entry);
+        self.total_entries += 1;
+        evicted
+    }
+}
+
+impl Drop for ApartmentFactoryCache {
+    fn drop(&mut self) {
+        if self.by_class.is_empty() {
+            return;
+        }
+        let (owner, entries) = self.take_all();
+        let shutting_down = PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
+            || INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
+            || python_is_finalizing();
+        for (factory, is_agile) in entries {
+            let quarantine = shutting_down || (!is_agile && owner != Some(NativeOwner::current()));
+            if quarantine {
+                std::mem::forget(factory);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static APARTMENT_FACTORY_CACHE: RefCell<ApartmentFactoryCache> =
+        RefCell::new(ApartmentFactoryCache::new());
+}
+
+fn dispose_factory_entries(
+    py: Option<Python<'_>>,
+    owner: Option<NativeOwner>,
+    entries: Vec<(Arc<IUnknown>, bool)>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let mut to_release = Vec::with_capacity(entries.len());
+    for (factory, is_agile) in entries {
+        if must_quarantine_owner(owner, is_agile) {
+            std::mem::forget(factory);
+            log_unsafe_native_owner_drop();
+        } else {
+            to_release.push(factory);
+        }
+    }
+    if !to_release.is_empty() {
+        if let Some(py) = py {
+            detach_native(py, to_release, drop);
+        } else {
+            drop(to_release);
+        }
+    }
+}
+
+pub(crate) fn clear_activation_factory_cache_detached(py: Option<Python<'_>>) {
+    let taken = APARTMENT_FACTORY_CACHE
+        .try_with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.by_class.is_empty() {
+                cache.owner = None;
+                return None;
+            }
+            Some(cache.take_all())
+        })
+        .unwrap_or(None);
+    if let Some((owner, entries)) = taken {
+        dispose_factory_entries(py, owner, entries);
+    }
+}
+
 fn managed_apartment_depth() -> usize {
     MANAGED_APARTMENT_DEPTH.with(Cell::get)
 }
@@ -984,6 +1197,14 @@ fn leave_managed_apartment_with_drain(
     }
     if total_managed_apartment_depth() == 1 {
         drain()?;
+        // Clear any remaining cached factories (including any populated during
+        // teardown hooks or test-only custom drains) deterministically BEFORE
+        // `RoUninitialize()`.
+        let cleared_detached =
+            Python::try_attach(|py| clear_activation_factory_cache_detached(Some(py))).is_some();
+        if !cleared_detached {
+            clear_activation_factory_cache_detached(None);
+        }
     }
     // Releasing an owner can run Python finalizers that successfully initialize again.
     MANAGED_APARTMENT_DEPTH.with(|state| {
@@ -996,6 +1217,9 @@ fn leave_managed_apartment_with_drain(
 
 fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
     let owner = NativeOwner::current();
+    // Deterministically clear cached activation factories before draining
+    // apartment owners and before CoUninitialize/RoUninitialize.
+    clear_activation_factory_cache_detached(Some(py));
     let drained_before = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
@@ -1006,6 +1230,7 @@ fn drain_winrt_apartment_owners(py: Python<'_>) -> PyResult<bool> {
         .getattr("_dynwinrt_drain_apartment_owners")?
         .call0()?
         .is_truthy()?;
+    clear_activation_factory_cache_detached(Some(py));
     let drained_after = crate::async_runtime::drain_pending_cancelled_for_owner(
         py,
         owner,
@@ -2269,6 +2494,8 @@ unsafe impl SameThreadNative for i32 {}
 unsafe impl SameThreadNative for u32 {}
 unsafe impl SameThreadNative for i64 {}
 unsafe impl SameThreadNative for u64 {}
+unsafe impl SameThreadNative for f32 {}
+unsafe impl SameThreadNative for f64 {}
 unsafe impl SameThreadNative for usize {}
 unsafe impl SameThreadNative for String {}
 unsafe impl SameThreadNative for Vec<u8> {}
@@ -2277,6 +2504,10 @@ unsafe impl SameThreadNative for GUID {}
 unsafe impl SameThreadNative for HSTRING {}
 unsafe impl SameThreadNative for IUnknown {}
 unsafe impl SameThreadNative for &IUnknown {}
+unsafe impl SameThreadNative for Arc<IUnknown> {}
+unsafe impl SameThreadNative for Vec<Arc<IUnknown>> {}
+unsafe impl SameThreadNative for PinnedArcReceiver {}
+unsafe impl SameThreadNative for Vec<PinnedArcReceiver> {}
 unsafe impl SameThreadNative for dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for &dynwinrt::WinRTValue {}
 unsafe impl SameThreadNative for Vec<dynwinrt::WinRTValue> {}
@@ -2313,6 +2544,10 @@ unsafe impl<T: SameThreadNative, E: Send> SameThreadNative for Result<T, E> {}
 unsafe impl<A: SameThreadNative, B: SameThreadNative> SameThreadNative for (A, B) {}
 unsafe impl<A: SameThreadNative, B: SameThreadNative, C: SameThreadNative> SameThreadNative
     for (A, B, C)
+{
+}
+unsafe impl<A: SameThreadNative, B: SameThreadNative, C: SameThreadNative, D: SameThreadNative>
+    SameThreadNative for (A, B, C, D)
 {
 }
 
@@ -2370,21 +2605,6 @@ impl PinnedReceiver {
             None
         }
     }
-
-    pub(crate) fn query(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
-        self.query_iunknown(iid).map(dynwinrt::WinRTValue::Object)
-    }
-
-    pub(crate) fn query_base(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
-        let base = match self {
-            Self::Object(object) => dynwinrt::query_base_interface(object, iid)?,
-            Self::Async(info) => {
-                let unknown: IUnknown = info.info.cast()?;
-                dynwinrt::query_base_interface(&unknown, iid)?
-            }
-        };
-        Ok(dynwinrt::WinRTValue::Object(base))
-    }
 }
 
 /// Non-owning weak COM reference to the parent `IMemoryBuffer` that created an
@@ -2404,13 +2624,116 @@ impl WeakParent {
     }
 }
 
-/// A native return value whose `IAgileObject` agility has already been probed
-/// inside the detached native call, avoiding a second GIL transition.
+/// Borrowed `Arc<WinRTValue>` receiver pinned across `detach_native` without
+/// performing an extra COM `IUnknown::AddRef`/`Release` round-trip.
+///
+/// Dropping `PinnedArcReceiver` inside `detach_native` guarantees that if a
+/// concurrent or reentrant `release()` took the owner's `Arc`, the final COM
+/// `Release` executes off-GIL on the caller's thread.
+pub(crate) struct PinnedArcReceiver(Arc<dynwinrt::WinRTValue>);
+
+#[inline]
+fn drop_pinned_receiver_off_gil(py: Python<'_>, receiver: PinnedArcReceiver) {
+    if receiver.0.contains_com_references() {
+        detach_native(py, receiver, drop);
+    } else {
+        drop(receiver);
+    }
+}
+
+#[inline]
+fn drop_pinned_receivers_off_gil(py: Python<'_>, receivers: Vec<PinnedArcReceiver>) {
+    if receivers.iter().any(|r| r.0.contains_com_references()) {
+        detach_native(py, receivers, drop);
+    } else {
+        drop(receivers);
+    }
+}
+
+impl PinnedArcReceiver {
+    fn with_method_receiver<R>(
+        &self,
+        method: &dynwinrt::MethodHandle,
+        f: impl FnOnce(&IUnknown) -> dynwinrt::Result<R>,
+    ) -> Option<dynwinrt::Result<R>> {
+        match &*self.0 {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => Some(f(object)),
+            dynwinrt::WinRTValue::Async(info) => {
+                let target_iid = method.interface_iid();
+                if target_iid == GUID::zeroed() {
+                    // Fail closed: an unbound MethodHandle (e.g. `_bind_slot`) has
+                    // no registered interface IID, and canonical `IUnknown` does not
+                    // establish the target WinRT interface vtable/slot.
+                    return None;
+                }
+                let mut raw = std::ptr::null_mut();
+                match unsafe { info.info.query(&target_iid, &mut raw) }.ok() {
+                    Ok(()) if !raw.is_null() => {
+                        let queried = unsafe { IUnknown::from_raw(raw) };
+                        Some(f(&queried))
+                    }
+                    Ok(()) => Some(Err(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(E_POINTER),
+                    ))),
+                    Err(err) => Some(Err(dynwinrt::Error::WindowsError(err))),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn query_iunknown(&self, iid: &GUID) -> dynwinrt::Result<IUnknown> {
+        let mut raw = std::ptr::null_mut();
+        match &*self.0 {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                unsafe { object.query(iid, &mut raw) }.ok()?;
+            }
+            dynwinrt::WinRTValue::Async(info) => {
+                unsafe { info.info.query(iid, &mut raw) }.ok()?;
+            }
+            _ => {
+                return Err(dynwinrt::Error::WindowsError(
+                    windows::core::Error::from_hresult(E_POINTER),
+                ));
+            }
+        }
+        if raw.is_null() {
+            return Err(dynwinrt::Error::WindowsError(
+                windows::core::Error::from_hresult(E_POINTER),
+            ));
+        }
+        Ok(unsafe { IUnknown::from_raw(raw) })
+    }
+
+    fn query_base(&self, iid: &GUID) -> dynwinrt::Result<dynwinrt::WinRTValue> {
+        let base = match &*self.0 {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                dynwinrt::query_base_interface(object, iid)?
+            }
+            dynwinrt::WinRTValue::Async(info) => {
+                let unknown: IUnknown = info.info.cast()?;
+                dynwinrt::query_base_interface(&unknown, iid)?
+            }
+            _ => {
+                return Err(dynwinrt::Error::WindowsError(
+                    windows::core::Error::from_hresult(E_POINTER),
+                ));
+            }
+        };
+        Ok(dynwinrt::WinRTValue::Object(base))
+    }
+}
+
+/// A native return value whose `IAgileObject` agility and canonical `IUnknown`
+/// identity have already been probed inside the detached native call, avoiding
+/// redundant GIL transitions and `QueryInterface` calls.
 pub(crate) struct DetachedValue {
     value: dynwinrt::WinRTValue,
     access_any_thread: bool,
     release_any_thread: bool,
     weak_parent: Option<WeakParent>,
+    identity_raw: Option<usize>,
+    known_iid: Option<GUID>,
 }
 
 impl DetachedValue {
@@ -2421,6 +2744,8 @@ impl DetachedValue {
             access_any_thread: true,
             release_any_thread: true,
             weak_parent: None,
+            identity_raw: None,
+            known_iid: None,
         }
     }
 
@@ -2438,7 +2763,19 @@ impl DetachedValue {
             access_any_thread,
             release_any_thread,
             weak_parent: None,
+            identity_raw: None,
+            known_iid: None,
         }
+    }
+
+    pub(crate) fn with_identity_and_iid(
+        mut self,
+        identity_raw: Option<usize>,
+        known_iid: Option<GUID>,
+    ) -> Self {
+        self.identity_raw = identity_raw;
+        self.known_iid = known_iid;
+        self
     }
 
     pub(crate) fn with_weak_parent(
@@ -2462,10 +2799,49 @@ impl DetachedValue {
         value: dynwinrt::WinRTValue,
         release_any_thread: bool,
     ) -> dynwinrt::Result<Self> {
-        let agile = release_any_thread
-            || !value.contains_com_references()
-            || native_value_is_agile_core(&value)?;
-        Ok(Self::with_known_agility(value, agile))
+        match &value {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                let agile =
+                    release_any_thread || object.cast::<windows::core::imp::IAgileObject>().is_ok();
+                let identity_raw = object
+                    .cast::<IUnknown>()
+                    .ok()
+                    .map(|unk| unk.as_raw() as usize)
+                    .filter(|&addr| addr != 0);
+                Ok(Self {
+                    value,
+                    access_any_thread: agile,
+                    release_any_thread: agile,
+                    weak_parent: None,
+                    identity_raw,
+                    known_iid: None,
+                })
+            }
+            dynwinrt::WinRTValue::Async(info) => {
+                let agile = release_any_thread
+                    || info.info.cast::<windows::core::imp::IAgileObject>().is_ok();
+                let identity_raw = info
+                    .info
+                    .cast::<IUnknown>()
+                    .ok()
+                    .map(|unk| unk.as_raw() as usize)
+                    .filter(|&addr| addr != 0);
+                Ok(Self {
+                    value,
+                    access_any_thread: agile,
+                    release_any_thread: agile,
+                    weak_parent: None,
+                    identity_raw,
+                    known_iid: None,
+                })
+            }
+            _ => {
+                let agile = release_any_thread
+                    || !value.contains_com_references()
+                    || native_value_is_agile_core(&value)?;
+                Ok(Self::with_known_agility(value, agile))
+            }
+        }
     }
 
     pub(crate) fn into_value(self) -> dynwinrt::WinRTValue {
@@ -2817,7 +3193,181 @@ fn attach_memory_buffer_parent(
     Ok(detached.with_weak_parent(weak_parent, parent_agile))
 }
 
+#[inline]
+fn invoke_handle_single_or_first(
+    method: &dynwinrt::MethodHandle,
+    raw: *mut std::ffi::c_void,
+    args: &[dynwinrt::WinRTValue],
+) -> dynwinrt::Result<Option<dynwinrt::WinRTValue>> {
+    if method.out_count() <= 1 {
+        method.invoke_single(raw, args)
+    } else {
+        Ok(method.invoke(raw, args)?.into_iter().next())
+    }
+}
+
+fn unbound_async_receiver_error(operation: &str) -> PyErr {
+    PyTypeError::new_err(format!(
+        "{operation}: cannot invoke an unbound MethodHandle directly on an Async value; \
+         cast() to the target interface or use a get_*_on_iid() fast path"
+    ))
+}
+
 impl DynWinRTMethodHandle {
+    fn pin_object_arc(
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+    ) -> PyResult<PinnedArcReceiver> {
+        let value_arc = obj.get().snapshot_live_arc()?;
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                Ok(PinnedArcReceiver(value_arc))
+            }
+            other => {
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(obj.py(), PinnedArcReceiver(value_arc));
+                Err(non_object_receiver_error(operation, kind))
+            }
+        }
+    }
+
+    fn pin_method_receiver(
+        &self,
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+    ) -> PyResult<PinnedArcReceiver> {
+        let value_arc = obj.get().snapshot_live_arc()?;
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                Ok(PinnedArcReceiver(value_arc))
+            }
+            dynwinrt::WinRTValue::Async(_) => {
+                if self.0.interface_iid() == GUID::zeroed() {
+                    drop_pinned_receiver_off_gil(obj.py(), PinnedArcReceiver(value_arc));
+                    return Err(unbound_async_receiver_error(operation));
+                }
+                Ok(PinnedArcReceiver(value_arc))
+            }
+            other => {
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(obj.py(), PinnedArcReceiver(value_arc));
+                Err(non_object_receiver_error(operation, kind))
+            }
+        }
+    }
+
+    fn pin_com_arc_with_context(
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+    ) -> PyResult<(
+        PinnedArcReceiver,
+        Option<crate::com_borrowed::RetainedComContextSlot>,
+    )> {
+        let receiver_cell = obj.get();
+        let current = receiver_cell.probe_access_owner();
+        let (value_arc, com_context) = {
+            let state = receiver_cell.lock_state()?;
+            receiver_cell.ensure_live_state(&state, current)?;
+            let value_arc = state
+                .value
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(released_receiver_error)?;
+            (value_arc, state.com_context.clone())
+        };
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
+                Ok((PinnedArcReceiver(value_arc), com_context))
+            }
+            dynwinrt::WinRTValue::Async(_) => Ok((PinnedArcReceiver(value_arc), com_context)),
+            other => {
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(obj.py(), PinnedArcReceiver(value_arc));
+                Err(non_object_receiver_error(operation, kind))
+            }
+        }
+    }
+
+    fn pin_input_arcs(
+        py: Python<'_>,
+        operation: &str,
+        args: &[Py<DynWinRTValue>],
+    ) -> PyResult<Vec<PinnedArcReceiver>> {
+        let mut pinned = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            match arg
+                .get()
+                .pin_input_arc(operation, InputSlot::Argument(index))
+            {
+                Ok(arc) => pinned.push(PinnedArcReceiver(arc)),
+                Err(err) => {
+                    drop_pinned_receivers_off_gil(py, pinned);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(pinned)
+    }
+
+    fn call_method_receiver<O: SameThreadNative>(
+        &self,
+        py: Python<'_>,
+        receiver: PinnedArcReceiver,
+        operation: &str,
+        call: impl FnOnce(&IUnknown) -> dynwinrt::Result<O> + Send,
+    ) -> PyResult<O> {
+        let method = &self.0;
+        let result = detach_native(py, receiver, move |receiver| {
+            receiver.with_method_receiver(method, call)
+        });
+        match result {
+            Some(result) => result.map_err(map_dynwinrt_error),
+            None => Err(unbound_async_receiver_error(operation)),
+        }
+    }
+
+    fn call_method_on_iid<O: SameThreadNative>(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+        operation: &str,
+        call: impl FnOnce(&IUnknown) -> dynwinrt::Result<O> + Send,
+    ) -> PyResult<O> {
+        let registered_iid = self.0.interface_iid();
+        if registered_iid != GUID::zeroed() && registered_iid != iid.0 {
+            return Err(PyRuntimeError::new_err(format!(
+                "{operation}: iid does not match the method handle's registered interface IID"
+            )));
+        }
+        let (receiver, com_context) = Self::pin_com_arc_with_context(obj, operation)?;
+        let target_iid = iid.0;
+        detach_native(
+            py,
+            (receiver, com_context),
+            move |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match &*receiver.0 {
+                        dynwinrt::WinRTValue::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?;
+                        }
+                        dynwinrt::WinRTValue::Async(_) => {
+                            ctx.ensure_tracked_idle_slot_off_gil()?;
+                        }
+                        _ => {}
+                    }
+                }
+                let queried = receiver.query_iunknown(&target_iid)?;
+                let output = call(&queried)?;
+                drop(queried);
+                drop(com_context);
+                drop(receiver);
+                Ok::<O, dynwinrt::Error>(output)
+            },
+        )
+        .map_err(map_dynwinrt_error)
+    }
+
     fn invoke_detached_with<O: SameThreadNative>(
         &self,
         py: Python<'_>,
@@ -2826,18 +3376,58 @@ impl DynWinRTMethodHandle {
         operation: &str,
         finish: impl FnOnce(&IUnknown, Vec<dynwinrt::WinRTValue>) -> dynwinrt::Result<O> + Send,
     ) -> PyResult<O> {
-        // Validate borrowed Python handles and pin native COM references before
-        // releasing the GIL. Temporary pins stay on this stack frame so they
-        // drop only after the GIL is restored.
-        let object = pin_object_receiver(obj, operation)?;
-        let wrt_args = native_arguments(py, operation, args)?;
-        let wrt_args_slice = wrt_args.as_slice();
+        let receiver = Self::pin_object_arc(obj, operation)?;
+        let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
         let method = &self.0;
-        detach_native(py, &object, move |object| {
-            let results = method.invoke(object.as_raw(), wrt_args_slice)?;
-            finish(object, results)
-        })
+        detach_native(
+            py,
+            (receiver, pinned_args),
+            move |(receiver, pinned_args)| {
+                let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                    unreachable!("pin_object_arc verified Object");
+                };
+                let owned_args: Vec<dynwinrt::WinRTValue> =
+                    pinned_args.iter().map(|a| (*a.0).clone()).collect();
+                let results = method.invoke(object.as_raw(), &owned_args)?;
+                let out = finish(object, results);
+                drop(owned_args);
+                drop(pinned_args);
+                drop(receiver);
+                out
+            },
+        )
         .map_err(map_dynwinrt_error)
+    }
+
+    fn finish_single_result(
+        result: Option<dynwinrt::WinRTValue>,
+        receiver: &IUnknown,
+        is_create_ref: bool,
+        receiver_has_owner: bool,
+        receiver_release_any_thread: bool,
+    ) -> dynwinrt::Result<DetachedValue> {
+        match result {
+            Some(value) => {
+                let detached = DetachedValue::resolve(value)?;
+                if is_create_ref {
+                    attach_memory_buffer_parent(
+                        detached,
+                        receiver,
+                        receiver_has_owner,
+                        receiver_release_any_thread,
+                    )
+                } else {
+                    Ok(detached)
+                }
+            }
+            None => Ok(DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
+        }
     }
 
     fn invoke_single(
@@ -2853,25 +3443,170 @@ impl DynWinRTMethodHandle {
         } else {
             (false, false)
         };
-        let value =
-            self.invoke_detached_with(py, obj, args, operation, move |receiver, results| {
-                match results.into_iter().next() {
+        let receiver = Self::pin_object_arc(obj, operation)?;
+        let method = &self.0;
+        let value = match args.as_slice() {
+            [] => detach_native(py, receiver, move |receiver| {
+                let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                    unreachable!("pin_object_arc verified Object");
+                };
+                let result = invoke_handle_single_or_first(method, object.as_raw(), &[])?;
+                Self::finish_single_result(
+                    result,
+                    object,
+                    is_create_ref,
+                    receiver_has_owner,
+                    receiver_release_any_thread,
+                )
+            }),
+            [a0] => {
+                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
+                    Ok(arc) => PinnedArcReceiver(arc),
+                    Err(err) => {
+                        drop_pinned_receiver_off_gil(py, receiver);
+                        return Err(err);
+                    }
+                };
+                detach_native(py, (receiver, arg0), move |(receiver, arg0)| {
+                    let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                        unreachable!("pin_object_arc verified Object");
+                    };
+                    let result = invoke_handle_single_or_first(
+                        method,
+                        object.as_raw(),
+                        std::slice::from_ref(&*arg0.0),
+                    )?;
+                    let out = Self::finish_single_result(
+                        result,
+                        object,
+                        is_create_ref,
+                        receiver_has_owner,
+                        receiver_release_any_thread,
+                    );
+                    drop(arg0);
+                    drop(receiver);
+                    out
+                })
+            }
+            [a0, a1] => {
+                let arg0 = match a0.get().pin_input_arc(operation, InputSlot::Argument(0)) {
+                    Ok(arc) => PinnedArcReceiver(arc),
+                    Err(err) => {
+                        drop_pinned_receiver_off_gil(py, receiver);
+                        return Err(err);
+                    }
+                };
+                let arg1 = match a1.get().pin_input_arc(operation, InputSlot::Argument(1)) {
+                    Ok(arc) => PinnedArcReceiver(arc),
+                    Err(err) => {
+                        drop_pinned_receivers_off_gil(py, vec![receiver, arg0]);
+                        return Err(err);
+                    }
+                };
+                detach_native(py, (receiver, arg0, arg1), move |(receiver, arg0, arg1)| {
+                    let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                        unreachable!("pin_object_arc verified Object");
+                    };
+                    let owned = [(*arg0.0).clone(), (*arg1.0).clone()];
+                    let result = invoke_handle_single_or_first(method, object.as_raw(), &owned)?;
+                    let out = Self::finish_single_result(
+                        result,
+                        object,
+                        is_create_ref,
+                        receiver_has_owner,
+                        receiver_release_any_thread,
+                    );
+                    drop(owned);
+                    drop(arg1);
+                    drop(arg0);
+                    drop(receiver);
+                    out
+                })
+            }
+            _ => {
+                let pinned_args = match Self::pin_input_arcs(py, operation, &args) {
+                    Ok(pinned) => pinned,
+                    Err(err) => {
+                        drop_pinned_receiver_off_gil(py, receiver);
+                        return Err(err);
+                    }
+                };
+                detach_native(
+                    py,
+                    (receiver, pinned_args),
+                    move |(receiver, pinned_args)| {
+                        let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                            unreachable!("pin_object_arc verified Object");
+                        };
+                        let owned_args: Vec<dynwinrt::WinRTValue> =
+                            pinned_args.iter().map(|a| (*a.0).clone()).collect();
+                        let result =
+                            invoke_handle_single_or_first(method, object.as_raw(), &owned_args)?;
+                        let out = Self::finish_single_result(
+                            result,
+                            object,
+                            is_create_ref,
+                            receiver_has_owner,
+                            receiver_release_any_thread,
+                        );
+                        drop(owned_args);
+                        drop(pinned_args);
+                        drop(receiver);
+                        out
+                    },
+                )
+            }
+        }
+        .map_err(map_dynwinrt_error)?;
+        tracked_detached_value(py, value)
+    }
+
+    fn invoke_typed_single_value(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        operation: &str,
+        no_result_error: &'static str,
+        arg: dynwinrt::WinRTValue,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, operation)?;
+        let method = &self.0;
+        let result = detach_native(py, (receiver, arg), move |(receiver, arg)| {
+            receiver.with_method_receiver(method, |object| {
+                let out = invoke_handle_single_or_first(
+                    method,
+                    object.as_raw(),
+                    std::slice::from_ref(&arg),
+                )?;
+                match out {
                     Some(value) => {
                         let detached = DetachedValue::resolve(value)?;
                         if is_create_ref {
-                            attach_memory_buffer_parent(
+                            Ok(Some(attach_memory_buffer_parent(
                                 detached,
-                                receiver,
+                                object,
                                 receiver_has_owner,
                                 receiver_release_any_thread,
-                            )
+                            )?))
                         } else {
-                            Ok(detached)
+                            Ok(Some(detached))
                         }
                     }
-                    None => Ok(DetachedValue::scalar(dynwinrt::WinRTValue::I32(0))),
+                    None => Ok(None),
                 }
-            })?;
+            })
+        });
+        let value = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error(operation)),
+        }
+        .ok_or_else(|| PyRuntimeError::new_err(no_result_error))?;
         tracked_detached_value(py, value)
     }
 
@@ -3108,33 +3843,82 @@ impl DynWinRTMethodHandle {
         Ok((py_value, Some(owner)))
     }
 
-    // --- Fast paths: skip Vec alloc for common getter patterns ---
+    // --- Fast paths: skip Vec alloc + direct UTF-16 for common getter/setter/invoke patterns ---
 
-    /// Getter → string (0 args, zero Vec allocation)
-    fn get_string(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<String> {
-        let receiver = pin_com_receiver(obj, "get_string()")?;
+    /// Getter → string (0 args, direct UTF-16 PyUnicode, zero Vec allocation)
+    fn get_string<'py>(
+        &self,
+        py: Python<'py>,
+        obj: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        let receiver = self.pin_method_receiver(obj, "get_string()")?;
         let method = &self.0;
-        Self::call_com_receiver(py, &receiver, "get_string()", move |object| {
-            method
-                .call_getter_hstring(object.as_raw())
-                .map(|hs| hs.to_string())
-        })
+        let hs = self.call_method_receiver(py, receiver, "get_string()", move |object| {
+            method.call_getter_hstring(object.as_raw())
+        })?;
+        hstring_to_py_str(py, &hs)
     }
 
     /// Getter → i32 (0 args, zero Vec allocation)
     fn get_i32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<i32> {
-        let receiver = pin_com_receiver(obj, "get_i32()")?;
+        let receiver = self.pin_method_receiver(obj, "get_i32()")?;
         let method = &self.0;
-        Self::call_com_receiver(py, &receiver, "get_i32()", move |object| {
+        self.call_method_receiver(py, receiver, "get_i32()", move |object| {
             method.call_getter_i32(object.as_raw())
+        })
+    }
+
+    /// Getter → u32 (0 args, zero Vec allocation)
+    fn get_u32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<u32> {
+        let receiver = self.pin_method_receiver(obj, "get_u32()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "get_u32()", move |object| {
+            method.call_getter_u32(object.as_raw())
+        })
+    }
+
+    /// Getter → i64 (0 args, zero Vec allocation)
+    fn get_i64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<i64> {
+        let receiver = self.pin_method_receiver(obj, "get_i64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "get_i64()", move |object| {
+            method.call_getter_i64(object.as_raw())
+        })
+    }
+
+    /// Getter → u64 (0 args, zero Vec allocation)
+    fn get_u64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<u64> {
+        let receiver = self.pin_method_receiver(obj, "get_u64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "get_u64()", move |object| {
+            method.call_getter_u64(object.as_raw())
+        })
+    }
+
+    /// Getter → f32 (0 args, zero Vec allocation)
+    fn get_f32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<f64> {
+        let receiver = self.pin_method_receiver(obj, "get_f32()")?;
+        let method = &self.0;
+        let value = self.call_method_receiver(py, receiver, "get_f32()", move |object| {
+            method.call_getter_f32(object.as_raw())
+        })?;
+        Ok(f64::from(value))
+    }
+
+    /// Getter → f64 (0 args, zero Vec allocation)
+    fn get_f64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<f64> {
+        let receiver = self.pin_method_receiver(obj, "get_f64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "get_f64()", move |object| {
+            method.call_getter_f64(object.as_raw())
         })
     }
 
     /// Getter → bool (0 args, zero Vec allocation)
     fn get_bool(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>) -> PyResult<bool> {
-        let receiver = pin_com_receiver(obj, "get_bool()")?;
+        let receiver = self.pin_method_receiver(obj, "get_bool()")?;
         let method = &self.0;
-        Self::call_com_receiver(py, &receiver, "get_bool()", move |object| {
+        self.call_method_receiver(py, receiver, "get_bool()", move |object| {
             method.call_getter_bool(object.as_raw())
         })
     }
@@ -3145,36 +3929,402 @@ impl DynWinRTMethodHandle {
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let receiver = pin_com_receiver(obj, "get_obj()")?;
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, "get_obj()")?;
         let method = &self.0;
-        let value = Self::call_com_receiver(py, &receiver, "get_obj()", move |object| {
-            DetachedValue::resolve(method.call_getter_object(object.as_raw())?)
+        let value = self.call_method_receiver(py, receiver, "get_obj()", move |object| {
+            let detached = DetachedValue::resolve(method.call_getter_object(object.as_raw())?)?;
+            if is_create_ref {
+                attach_memory_buffer_parent(
+                    detached,
+                    object,
+                    receiver_has_owner,
+                    receiver_release_any_thread,
+                )
+            } else {
+                Ok(detached)
+            }
         })?;
         tracked_detached_value(py, value)
     }
+
+    // --- Fused non-default interface getters: QI + call + deterministic Release in one detach ---
+
+    fn get_string_on_iid<'py>(
+        &self,
+        py: Python<'py>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<Bound<'py, PyString>> {
+        let method = &self.0;
+        let hs = self.call_method_on_iid(py, obj, iid, "get_string_on_iid()", move |queried| {
+            method.call_getter_hstring(queried.as_raw())
+        })?;
+        hstring_to_py_str(py, &hs)
+    }
+
+    fn get_i32_on_iid(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<i32> {
+        let method = &self.0;
+        self.call_method_on_iid(py, obj, iid, "get_i32_on_iid()", move |queried| {
+            method.call_getter_i32(queried.as_raw())
+        })
+    }
+
+    fn get_u32_on_iid(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<u32> {
+        let method = &self.0;
+        self.call_method_on_iid(py, obj, iid, "get_u32_on_iid()", move |queried| {
+            method.call_getter_u32(queried.as_raw())
+        })
+    }
+
+    fn get_bool_on_iid(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<bool> {
+        let method = &self.0;
+        self.call_method_on_iid(py, obj, iid, "get_bool_on_iid()", move |queried| {
+            method.call_getter_bool(queried.as_raw())
+        })
+    }
+
+    fn get_f64_on_iid(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<f64> {
+        let method = &self.0;
+        self.call_method_on_iid(py, obj, iid, "get_f64_on_iid()", move |queried| {
+            method.call_getter_f64(queried.as_raw())
+        })
+    }
+
+    fn get_obj_on_iid(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        iid: &WinGUID,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let method = &self.0;
+        let value = self.call_method_on_iid(py, obj, iid, "get_obj_on_iid()", move |queried| {
+            let detached = DetachedValue::resolve(method.call_getter_object(queried.as_raw())?)?;
+            if is_create_ref {
+                attach_memory_buffer_parent(
+                    detached,
+                    queried,
+                    receiver_has_owner,
+                    receiver_release_any_thread,
+                )
+            } else {
+                Ok(detached)
+            }
+        })?;
+        tracked_detached_value(py, value)
+    }
+
+    // --- Fast setters ---
+
+    fn set_hstring(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        value: &Bound<'_, PyString>,
+    ) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_hstring()")?;
+        let hs = match py_str_to_hstring(value) {
+            Ok(hs) => hs,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let method = &self.0;
+        let result = detach_native(py, (receiver, hs), move |(receiver, hs)| {
+            receiver.with_method_receiver(method, |object| {
+                method.call_setter_hstring(object.as_raw(), &hs)
+            })
+        });
+        match result {
+            Some(res) => res.map_err(map_dynwinrt_error),
+            None => Err(unbound_async_receiver_error("set_hstring()")),
+        }
+    }
+
+    fn set_bool(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        value: bool,
+    ) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_bool()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_bool()", move |object| {
+            method.call_setter_bool(object.as_raw(), value)
+        })
+    }
+
+    fn set_i32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: i32) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_i32()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_i32()", move |object| {
+            method.call_setter_i32(object.as_raw(), value)
+        })
+    }
+
+    fn set_u32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: u32) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_u32()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_u32()", move |object| {
+            method.call_setter_u32(object.as_raw(), value)
+        })
+    }
+
+    fn set_i64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: i64) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_i64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_i64()", move |object| {
+            method.call_setter_i64(object.as_raw(), value)
+        })
+    }
+
+    fn set_u64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: u64) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_u64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_u64()", move |object| {
+            method.call_setter_u64(object.as_raw(), value)
+        })
+    }
+
+    fn set_f32(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: f32) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_f32()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_f32()", move |object| {
+            method.call_setter_f32(object.as_raw(), value)
+        })
+    }
+
+    fn set_f64(&self, py: Python<'_>, obj: &Bound<'_, DynWinRTValue>, value: f64) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_f64()")?;
+        let method = &self.0;
+        self.call_method_receiver(py, receiver, "set_f64()", move |object| {
+            method.call_setter_f64(object.as_raw(), value)
+        })
+    }
+
+    fn set_obj(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        value: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<()> {
+        let receiver = self.pin_method_receiver(obj, "set_obj()")?;
+        let arg = match value
+            .get()
+            .pin_input_arc("set_obj()", InputSlot::Argument(0))
+        {
+            Ok(arc) => PinnedArcReceiver(arc),
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let method = &self.0;
+        let result = detach_native(py, (receiver, arg), move |(receiver, arg)| {
+            let out = receiver.with_method_receiver(method, |object| {
+                method.call_setter_object(object.as_raw(), &arg.0)
+            });
+            drop(arg);
+            drop(receiver);
+            out
+        });
+        match result {
+            Some(res) => res.map_err(map_dynwinrt_error),
+            None => Err(unbound_async_receiver_error("set_obj()")),
+        }
+    }
+
+    // --- Typed 1-in & 2-in direct invokes ---
 
     /// 1-arg invoke with hstring input → DynWinRTValue result
     fn invoke_hstring(
         &self,
         py: Python<'_>,
         obj: &Bound<'_, DynWinRTValue>,
-        arg: String,
+        arg: &Bound<'_, PyString>,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let receiver = pin_com_receiver(obj, "invoke_hstring()")?;
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, "invoke_hstring()")?;
+        let hs = match py_str_to_hstring(arg) {
+            Ok(hs) => hs,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
         let method = &self.0;
-        let value = Self::call_com_receiver(py, &receiver, "invoke_hstring()", move |object| {
-            let results = method.invoke(
-                object.as_raw(),
-                &[dynwinrt::WinRTValue::HString(HSTRING::from(arg))],
-            )?;
-            results
-                .into_iter()
-                .next()
-                .map(DetachedValue::resolve)
-                .transpose()
-        })?
+        let result = detach_native(py, (receiver, hs), move |(receiver, hs)| {
+            receiver.with_method_receiver(method, |object| {
+                let out = invoke_handle_single_or_first(
+                    method,
+                    object.as_raw(),
+                    &[dynwinrt::WinRTValue::HString(hs)],
+                )?;
+                match out {
+                    Some(value) => {
+                        let detached = DetachedValue::resolve(value)?;
+                        if is_create_ref {
+                            Ok(Some(attach_memory_buffer_parent(
+                                detached,
+                                object,
+                                receiver_has_owner,
+                                receiver_release_any_thread,
+                            )?))
+                        } else {
+                            Ok(Some(detached))
+                        }
+                    }
+                    None => Ok(None),
+                }
+            })
+        });
+        let value = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error("invoke_hstring()")),
+        }
         .ok_or_else(|| PyRuntimeError::new_err("invoke_hstring: no result"))?;
         tracked_detached_value(py, value)
+    }
+
+    /// 2-arg invoke with two hstring inputs → DynWinRTValue result
+    fn invoke_2_hstring(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg1: &Bound<'_, PyString>,
+        arg2: &Bound<'_, PyString>,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, "invoke_2_hstring()")?;
+        let hs1 = match py_str_to_hstring(arg1) {
+            Ok(hs) => hs,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let hs2 = match py_str_to_hstring(arg2) {
+            Ok(hs) => hs,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let method = &self.0;
+        let result = detach_native(py, (receiver, hs1, hs2), move |(receiver, hs1, hs2)| {
+            receiver.with_method_receiver(method, |object| {
+                let args = [
+                    dynwinrt::WinRTValue::HString(hs1),
+                    dynwinrt::WinRTValue::HString(hs2),
+                ];
+                let out = method.invoke_single(object.as_raw(), &args)?;
+                match out {
+                    Some(value) => {
+                        let detached = DetachedValue::resolve(value)?;
+                        if is_create_ref {
+                            Ok(Some(attach_memory_buffer_parent(
+                                detached,
+                                object,
+                                receiver_has_owner,
+                                receiver_release_any_thread,
+                            )?))
+                        } else {
+                            Ok(Some(detached))
+                        }
+                    }
+                    None => Ok(None),
+                }
+            })
+        });
+        let value = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error("invoke_2_hstring()")),
+        }
+        .ok_or_else(|| PyRuntimeError::new_err("invoke_2_hstring: no result"))?;
+        tracked_detached_value(py, value)
+    }
+
+    /// 1-arg invoke with hstring input → Python str directly (via UTF-16)
+    fn invoke_hstring_to_str<'py>(
+        &self,
+        py: Python<'py>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: &Bound<'_, PyString>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        let receiver = self.pin_method_receiver(obj, "invoke_hstring_to_str()")?;
+        let hs = match py_str_to_hstring(arg) {
+            Ok(hs) => hs,
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let method = &self.0;
+        let result = detach_native(py, (receiver, hs), move |(receiver, hs)| {
+            receiver.with_method_receiver(method, |object| {
+                method.invoke_single(object.as_raw(), &[dynwinrt::WinRTValue::HString(hs)])
+            })
+        });
+        let out = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error("invoke_hstring_to_str()")),
+        }
+        .ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
+        match out {
+            dynwinrt::WinRTValue::HString(res_hs) => hstring_to_py_str(py, &res_hs),
+            other => {
+                let kind = other.get_type_kind();
+                if other.contains_com_references() {
+                    detach_native(py, other, drop);
+                }
+                Err(PyRuntimeError::new_err(format!(
+                    "invoke_hstring_to_str: expected HString result, got {:?}",
+                    kind
+                )))
+            }
+        }
     }
 
     /// 1-arg invoke with i32 input → DynWinRTValue result
@@ -3184,18 +4334,169 @@ impl DynWinRTMethodHandle {
         obj: &Bound<'_, DynWinRTValue>,
         arg: i32,
     ) -> PyResult<Py<DynWinRTValue>> {
-        let receiver = pin_com_receiver(obj, "invoke_i32()")?;
+        self.invoke_typed_single_value(
+            py,
+            obj,
+            "invoke_i32()",
+            "invoke_i32: no result",
+            dynwinrt::WinRTValue::I32(arg),
+        )
+    }
+
+    /// 1-arg invoke with u32 input → DynWinRTValue result
+    fn invoke_u32(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: u32,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        self.invoke_typed_single_value(
+            py,
+            obj,
+            "invoke_u32()",
+            "invoke_u32: no result",
+            dynwinrt::WinRTValue::U32(arg),
+        )
+    }
+
+    /// 1-arg invoke with f64 input → DynWinRTValue result
+    fn invoke_f64(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: f64,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        self.invoke_typed_single_value(
+            py,
+            obj,
+            "invoke_f64()",
+            "invoke_f64: no result",
+            dynwinrt::WinRTValue::F64(arg),
+        )
+    }
+
+    /// 1-arg invoke with bool input → DynWinRTValue result
+    fn invoke_bool(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: bool,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        self.invoke_typed_single_value(
+            py,
+            obj,
+            "invoke_bool()",
+            "invoke_bool: no result",
+            dynwinrt::WinRTValue::Bool(arg),
+        )
+    }
+
+    /// 1-arg invoke with object/null DynWinRTValue input → DynWinRTValue result
+    fn invoke_obj(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let is_create_ref = self.0.is_memory_buffer_create_reference();
+        let (receiver_has_owner, receiver_release_any_thread) = if is_create_ref {
+            obj.get().owner_agility()?
+        } else {
+            (false, false)
+        };
+        let receiver = self.pin_method_receiver(obj, "invoke_obj()")?;
+        let native_arg = match arg
+            .get()
+            .pin_input_arc("invoke_obj()", InputSlot::Argument(0))
+        {
+            Ok(arc) => PinnedArcReceiver(arc),
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
         let method = &self.0;
-        let value = Self::call_com_receiver(py, &receiver, "invoke_i32()", move |object| {
-            let results = method.invoke(object.as_raw(), &[dynwinrt::WinRTValue::I32(arg)])?;
-            results
-                .into_iter()
-                .next()
-                .map(DetachedValue::resolve)
-                .transpose()
-        })?
-        .ok_or_else(|| PyRuntimeError::new_err("invoke_i32: no result"))?;
+        let result = detach_native(py, (receiver, native_arg), move |(receiver, native_arg)| {
+            let out = receiver.with_method_receiver(method, |object| {
+                let res = invoke_handle_single_or_first(
+                    method,
+                    object.as_raw(),
+                    std::slice::from_ref(&*native_arg.0),
+                )?;
+                match res {
+                    Some(value) => {
+                        let detached = DetachedValue::resolve(value)?;
+                        if is_create_ref {
+                            Ok(Some(attach_memory_buffer_parent(
+                                detached,
+                                object,
+                                receiver_has_owner,
+                                receiver_release_any_thread,
+                            )?))
+                        } else {
+                            Ok(Some(detached))
+                        }
+                    }
+                    None => Ok(None),
+                }
+            });
+            drop(native_arg);
+            drop(receiver);
+            out
+        });
+        let value = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error("invoke_obj()")),
+        }
+        .ok_or_else(|| PyRuntimeError::new_err("invoke_obj: no result"))?;
         tracked_detached_value(py, value)
+    }
+
+    /// 1-arg invoke with object/null DynWinRTValue input → bool directly
+    fn invoke_obj_to_bool(
+        &self,
+        py: Python<'_>,
+        obj: &Bound<'_, DynWinRTValue>,
+        arg: &Bound<'_, DynWinRTValue>,
+    ) -> PyResult<bool> {
+        let receiver = self.pin_method_receiver(obj, "invoke_obj_to_bool()")?;
+        let native_arg = match arg
+            .get()
+            .pin_input_arc("invoke_obj_to_bool()", InputSlot::Argument(0))
+        {
+            Ok(arc) => PinnedArcReceiver(arc),
+            Err(err) => {
+                drop_pinned_receiver_off_gil(py, receiver);
+                return Err(err);
+            }
+        };
+        let method = &self.0;
+        let result = detach_native(py, (receiver, native_arg), move |(receiver, native_arg)| {
+            let out = receiver.with_method_receiver(method, |object| {
+                method.invoke_single(object.as_raw(), std::slice::from_ref(&*native_arg.0))
+            });
+            drop(native_arg);
+            drop(receiver);
+            out
+        });
+        let out = match result {
+            Some(res) => res.map_err(map_dynwinrt_error)?,
+            None => return Err(unbound_async_receiver_error("invoke_obj_to_bool()")),
+        }
+        .ok_or_else(|| PyRuntimeError::new_err("invoke_obj_to_bool: no result"))?;
+        match out {
+            dynwinrt::WinRTValue::Bool(flag) => Ok(flag),
+            other => {
+                let kind = other.get_type_kind();
+                if other.contains_com_references() {
+                    detach_native(py, other, drop);
+                }
+                Err(PyRuntimeError::new_err(format!(
+                    "invoke_obj_to_bool: expected Bool result, got {:?}",
+                    kind
+                )))
+            }
+        }
     }
 }
 
@@ -3215,9 +4516,11 @@ struct DynWinRTValueState {
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTValue {
     state: Mutex<DynWinRTValueState>,
-    owner: Option<NativeOwner>,
+    ownership: NativeOwnership,
     access_any_thread: bool,
     release_any_thread: bool,
+    identity_raw: AtomicUsize,
+    known_iid: Option<GUID>,
     buffer_exports: OnceLock<Arc<AtomicUsize>>,
 }
 
@@ -3243,9 +4546,11 @@ impl Clone for DynWinRTValue {
                 composition_link: None,
                 com_context,
             }),
-            owner: self.owner,
+            ownership: self.ownership,
             access_any_thread: self.access_any_thread,
             release_any_thread: self.release_any_thread,
+            identity_raw: AtomicUsize::new(self.identity_raw.load(Ordering::Acquire)),
+            known_iid: self.known_iid,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -3411,7 +4716,7 @@ struct ExportedWinRtBuffer {
     lease: Option<WinRtBufferLease>,
     exports: Arc<AtomicUsize>,
     _owner_value: Py<DynWinRTValue>,
-    owner_thread: Option<NativeOwner>,
+    ownership: NativeOwnership,
     release_any_thread: bool,
     shape: pyo3::ffi::Py_ssize_t,
     stride: pyo3::ffi::Py_ssize_t,
@@ -3441,13 +4746,13 @@ unsafe fn export_winrt_buffer_to_py_buffer(
         }
     }
 
-    let (pinned, weak_parent, owner_thread, release_any_thread, mut reserve) = {
-        let (pinned, weak_parent, owner_thread, release_any_thread, exports) =
+    let (pinned, weak_parent, ownership, release_any_thread, mut reserve) = {
+        let (pinned, weak_parent, ownership, release_any_thread, exports) =
             owner.get().reserve_buffer_export()?;
         (
             pinned,
             weak_parent,
-            owner_thread,
+            ownership,
             release_any_thread,
             ExportReserveGuard(Some(exports)),
         )
@@ -3474,7 +4779,7 @@ unsafe fn export_winrt_buffer_to_py_buffer(
         lease: Some(lease),
         exports,
         _owner_value: owner.clone().unbind(),
-        owner_thread,
+        ownership,
         release_any_thread,
         shape: len,
         stride: 1,
@@ -3529,7 +4834,7 @@ unsafe fn release_exported_winrt_buffer(view: *mut pyo3::ffi::Py_buffer) {
     }
     let mut exported = unsafe { Box::from_raw(internal.cast::<ExportedWinRtBuffer>()) };
     if exported.lease.is_some() {
-        if must_quarantine_owner(exported.owner_thread, exported.release_any_thread)
+        if must_quarantine_ownership(exported.ownership, exported.release_any_thread)
             || !python_gil_usable()
             || INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
         {
@@ -3690,7 +4995,7 @@ impl Drop for DynWinRTValue {
                 .value
                 .as_ref()
                 .is_some_and(|value| value.contains_com_references())
-            && must_quarantine_owner(self.owner, safe_foreign)
+            && must_quarantine_ownership(self.ownership, safe_foreign)
         {
             std::mem::forget(state.value.take());
             std::mem::forget(state.async_state.take());
@@ -3701,11 +5006,9 @@ impl Drop for DynWinRTValue {
     }
 }
 
-static TRACK_NATIVE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static TRACK_APARTMENT_CALLBACK_COPY: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static REQUIRE_SYNC_DELEGATE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static VALIDATE_DELEGATE_OUTPUTS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static ACTIVE_PROJECTED_SCOPES: std::sync::atomic::AtomicUsize =
+pub(crate) static ACTIVE_PROJECTED_SCOPES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static NEXT_PROJECTED_SCOPE_SERIAL: AtomicU64 = AtomicU64::new(1);
 
@@ -3744,17 +5047,8 @@ pub(crate) fn init_native_tracking(module: &Bound<'_, PyModule>) -> PyResult<()>
     INTERPRETER_ATEXIT_FINALIZING.store(false, Ordering::Release);
     PYTHON_SHUTTING_DOWN.store(false, Ordering::Release);
     ACTIVE_PROJECTED_SCOPES.store(0, Ordering::Release);
+    crate::tracking::init_tracking_handles(module)?;
     let py = module.py();
-    TRACK_NATIVE.get_or_try_init(py, || {
-        Ok::<Py<PyAny>, PyErr>(module.getattr("_dynwinrt_track_native")?.unbind())
-    })?;
-    TRACK_APARTMENT_CALLBACK_COPY.get_or_try_init(py, || {
-        Ok::<Py<PyAny>, PyErr>(
-            module
-                .getattr("_dynwinrt_track_apartment_callback_copy")?
-                .unbind(),
-        )
-    })?;
     REQUIRE_SYNC_DELEGATE.get_or_try_init(py, || {
         Ok::<Py<PyAny>, PyErr>(
             module
@@ -3788,10 +5082,7 @@ pub(crate) fn track_native_owner(py: Python<'_>, owner: Py<PyAny>) -> PyResult<(
     {
         return Ok(());
     }
-    if let Some(track) = TRACK_NATIVE.get(py) {
-        track.call1(py, (owner,))?;
-    }
-    Ok(())
+    crate::tracking::track_native_owner_bound(py, owner.bind(py), false)
 }
 
 /// Keep native COM ownership on the creating thread until the active lifetime
@@ -3800,7 +5091,7 @@ pub(crate) fn tracked_detached_value(
     py: Python<'_>,
     detached: DetachedValue,
 ) -> PyResult<Py<DynWinRTValue>> {
-    tracked_detached_value_impl(py, detached, None)
+    tracked_detached_value_impl(py, detached, None, None)
 }
 
 pub(crate) fn tracked_detached_value_with_com_context(
@@ -3808,29 +5099,34 @@ pub(crate) fn tracked_detached_value_with_com_context(
     detached: DetachedValue,
     com_context: crate::com_borrowed::RetainedComContextSlot,
 ) -> PyResult<Py<DynWinRTValue>> {
-    tracked_detached_value_impl(py, detached, Some(com_context))
+    tracked_detached_value_impl(py, detached, Some(com_context), None)
 }
 
 fn tracked_detached_value_impl(
     py: Python<'_>,
     detached: DetachedValue,
     com_context: Option<crate::com_borrowed::RetainedComContextSlot>,
+    explicit_owner: Option<NativeOwner>,
 ) -> PyResult<Py<DynWinRTValue>> {
     let owns_native = detached.value.contains_com_references();
-    let output = Py::new(
+    let is_async = matches!(detached.value, dynwinrt::WinRTValue::Async(_));
+    let output = Bound::new(
         py,
-        DynWinRTValue::new_managed_with_policy_and_com_context(
+        DynWinRTValue::new_managed_full(
             detached.value,
             detached.access_any_thread,
             detached.release_any_thread,
             detached.weak_parent,
             com_context,
+            detached.identity_raw,
+            detached.known_iid,
+            explicit_owner,
         ),
     )?;
     if owns_native {
-        track_native_owner(py, output.clone_ref(py).into_any())?;
+        crate::tracking::track_fresh_dynwinrt_value(py, &output, is_async)?;
     }
-    Ok(output)
+    Ok(output.unbind())
 }
 
 fn resolve_detached_value(py: Python<'_>, value: dynwinrt::WinRTValue) -> PyResult<DetachedValue> {
@@ -3903,16 +5199,26 @@ pub(crate) fn callback_native_argument(
     value: dynwinrt::WinRTValue,
 ) -> PyResult<Py<DynWinRTValue>> {
     if value.contains_com_references() {
-        let is_agile =
-            detach_native(py, &value, native_value_is_agile_core).map_err(map_dynwinrt_error)?;
-        let output = Py::new(py, DynWinRTValue::new_managed(value, is_agile))?;
+        let detached =
+            detach_native(py, value, DetachedValue::resolve).map_err(map_dynwinrt_error)?;
+        let is_agile = detached.release_any_thread;
+        let output = Bound::new(
+            py,
+            DynWinRTValue::new_managed_full(
+                detached.value,
+                detached.access_any_thread,
+                detached.release_any_thread,
+                detached.weak_parent,
+                None,
+                detached.identity_raw,
+                detached.known_iid,
+                None,
+            ),
+        )?;
         if !is_agile && total_managed_apartment_depth() > 0 {
-            let track = TRACK_APARTMENT_CALLBACK_COPY.get(py).ok_or_else(|| {
-                PyRuntimeError::new_err("native callback lifetime tracker is missing")
-            })?;
-            track.call1(py, (output.clone_ref(py).into_any(),))?;
+            crate::tracking::track_apartment_native(py, output.as_any())?;
         }
-        return Ok(output);
+        return Ok(output.unbind());
     }
     Py::new(py, DynWinRTValue::new(value))
 }
@@ -3923,9 +5229,16 @@ fn tracked_detached_array(
     owns_com: bool,
     agile: bool,
 ) -> PyResult<Py<DynWinRTArray>> {
+    let ownership = if !owns_com {
+        NativeOwnership::None
+    } else if agile {
+        NativeOwnership::Agile
+    } else {
+        NativeOwnership::ThreadBound(NativeOwner::current())
+    };
     let output = Py::new(
         py,
-        DynWinRTArray::new(Some(array), current_native_owner_thread(owns_com), agile),
+        DynWinRTArray::new_with_ownership(Some(array), ownership, agile),
     )?;
     if owns_com {
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -3978,11 +5291,21 @@ impl DynWinRTValue {
     }
 
     fn probe_access_owner(&self) -> Option<NativeOwner> {
-        (!self.access_any_thread && self.owner.is_some()).then(NativeOwner::current)
+        match self.ownership {
+            NativeOwnership::ThreadBound(_) if !self.access_any_thread => {
+                Some(NativeOwner::current())
+            }
+            _ => None,
+        }
     }
 
     fn probe_release_owner(&self) -> Option<NativeOwner> {
-        (!self.release_any_thread && self.owner.is_some()).then(NativeOwner::current)
+        match self.ownership {
+            NativeOwnership::ThreadBound(_) if !self.release_any_thread => {
+                Some(NativeOwner::current())
+            }
+            _ => None,
+        }
     }
 
     fn ensure_live_state(
@@ -3992,7 +5315,7 @@ impl DynWinRTValue {
     ) -> PyResult<()> {
         match state.lifecycle {
             Lifecycle::Live => ensure_native_access_thread_for(
-                self.owner,
+                self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
                 current,
@@ -4010,7 +5333,7 @@ impl DynWinRTValue {
     ) -> PyResult<()> {
         match state.lifecycle {
             Lifecycle::Live => ensure_native_access_thread_for(
-                self.owner,
+                self.ownership.thread_owner(),
                 self.access_any_thread,
                 "DynWinRTValue",
                 current,
@@ -4089,9 +5412,11 @@ impl DynWinRTValue {
                 composition_link: None,
                 com_context: None,
             }),
-            owner: None,
+            ownership: NativeOwnership::None,
             access_any_thread: false,
             release_any_thread: false,
+            identity_raw: AtomicUsize::new(0),
+            known_iid: None,
             buffer_exports: OnceLock::new(),
         }
     }
@@ -4106,23 +5431,41 @@ impl DynWinRTValue {
         release_any_thread: bool,
         weak_parent: Option<WeakParent>,
     ) -> Self {
-        Self::new_managed_with_policy_and_com_context(
+        Self::new_managed_full(
             value,
             access_any_thread,
             release_any_thread,
             weak_parent,
             None,
+            None,
+            None,
+            None,
         )
     }
 
-    fn new_managed_with_policy_and_com_context(
+    #[allow(clippy::too_many_arguments)]
+    fn new_managed_full(
         value: dynwinrt::WinRTValue,
         access_any_thread: bool,
         release_any_thread: bool,
         weak_parent: Option<WeakParent>,
         com_context: Option<crate::com_borrowed::RetainedComContextSlot>,
+        identity_raw: Option<usize>,
+        known_iid: Option<GUID>,
+        explicit_owner: Option<NativeOwner>,
     ) -> Self {
-        let owner = current_native_owner_thread(value.contains_com_references());
+        let owns_com = value.contains_com_references();
+        let is_async = matches!(value, dynwinrt::WinRTValue::Async(_));
+        // Agile non-async COM objects skip `CoGetApartmentType()` completely.
+        // Async values retain their owning `NativeOwner` so `can_drop_on_foreign_thread()`
+        // quarantine checks remain exact if raw progress callbacks are later attached.
+        let ownership = if !owns_com {
+            NativeOwnership::None
+        } else if access_any_thread && release_any_thread && !is_async {
+            NativeOwnership::Agile
+        } else {
+            NativeOwnership::ThreadBound(explicit_owner.unwrap_or_else(NativeOwner::current))
+        };
         let shared = Self::async_state_for_with_agility(&value, access_any_thread);
         Self {
             state: Mutex::new(DynWinRTValueState {
@@ -4133,11 +5476,123 @@ impl DynWinRTValue {
                 composition_link: None,
                 com_context,
             }),
-            owner,
+            ownership,
             access_any_thread,
             release_any_thread,
+            identity_raw: AtomicUsize::new(identity_raw.unwrap_or(0)),
+            known_iid,
             buffer_exports: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn is_null_fast(&self) -> bool {
+        self.snapshot_value_arc_infallible()
+            .is_none_or(|value| value.is_null_object())
+    }
+
+    pub(crate) fn register_lifetime_scope_fast(&self, scope_id: u64) {
+        let shared = self.lock_state_infallible().async_state.clone();
+        if let Some(shared) = shared {
+            shared.register_scope_id(scope_id);
+        }
+    }
+
+    pub(crate) fn check_apartment_release_fast(&self, slf: &Bound<'_, Self>) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()?;
+        Self::check_async_release(slf, super::async_runtime::ReleaseTarget::Apartment)
+    }
+
+    pub(crate) fn check_scope_release_fast(&self, slf: &Bound<'_, Self>) -> PyResult<()> {
+        self.ensure_no_active_buffer_exports()?;
+        Self::check_async_release(slf, super::async_runtime::ReleaseTarget::Scope)
+    }
+
+    pub(crate) fn release_fast(&self) -> PyResult<()> {
+        self.release()
+    }
+
+    /// Pin an input argument's `Arc<WinRTValue>` under the state lock without
+    /// performing COM `AddRef` on-GIL.
+    pub(crate) fn pin_input_arc(
+        &self,
+        operation: &str,
+        slot: InputSlot,
+    ) -> PyResult<Arc<dynwinrt::WinRTValue>> {
+        let current = self.probe_access_owner();
+        let state = self.lock_state()?;
+        self.check_input_state(&state, operation, slot, current)?;
+        state
+            .value
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| released_input_error(operation, slot))
+    }
+
+    /// Return the canonical `IUnknown` identity address as `usize`.
+    ///
+    /// Hits the lock-only cached `identity_raw` fast path when available and
+    /// `com_context` is absent, avoiding `detach_native` and `QueryInterface`.
+    /// On a cache miss, pins `Arc<WinRTValue>` with zero on-GIL COM `AddRef`/`Release`.
+    pub(crate) fn fast_identity_raw(&self, slf: &Bound<'_, Self>) -> PyResult<usize> {
+        let py = slf.py();
+        let current = self.probe_access_owner();
+        let (value_arc, com_context) = {
+            let state = self.lock_state()?;
+            self.ensure_live_state(&state, current)?;
+            if state.com_context.is_none() {
+                let cached = self.identity_raw.load(Ordering::Acquire);
+                if cached != 0 {
+                    return Ok(cached);
+                }
+            }
+            let value_arc = state
+                .value
+                .as_ref()
+                .map(Arc::clone)
+                .ok_or_else(released_receiver_error)?;
+            (value_arc, state.com_context.clone())
+        };
+        let has_com_context = com_context.is_some();
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {}
+            dynwinrt::WinRTValue::Async(_) => {}
+            other => {
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(py, PinnedArcReceiver(value_arc));
+                return Err(non_object_receiver_error("identity_raw()", kind));
+            }
+        }
+        let addr = detach_native(
+            py,
+            (PinnedArcReceiver(value_arc), com_context),
+            |(receiver, com_context)| {
+                if let Some(ref ctx) = com_context {
+                    match &*receiver.0 {
+                        dynwinrt::WinRTValue::Object(object) => {
+                            ctx.ensure_tracked_idle_off_gil(object)?
+                        }
+                        dynwinrt::WinRTValue::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                        _ => {}
+                    }
+                }
+                let identity = match &*receiver.0 {
+                    dynwinrt::WinRTValue::Object(object) => object.cast::<IUnknown>(),
+                    dynwinrt::WinRTValue::Async(info) => info.info.cast::<IUnknown>(),
+                    _ => unreachable!("checked Object or Async above"),
+                }
+                .map_err(dynwinrt::Error::WindowsError)?;
+                let raw_addr = identity.as_raw() as usize;
+                drop(identity);
+                drop(com_context);
+                drop(receiver);
+                Ok::<usize, dynwinrt::Error>(raw_addr)
+            },
+        )
+        .map_err(map_dynwinrt_error)?;
+        if !has_com_context && addr != 0 {
+            self.identity_raw.store(addr, Ordering::Release);
+        }
+        Ok(addr)
     }
 
     fn active_buffer_exports(&self) -> usize {
@@ -4169,7 +5624,7 @@ impl DynWinRTValue {
     ) -> PyResult<(
         dynwinrt::WinRTValue,
         Option<WeakParent>,
-        Option<NativeOwner>,
+        NativeOwnership,
         bool,
         Arc<AtomicUsize>,
     )> {
@@ -4188,14 +5643,14 @@ impl DynWinRTValue {
         Ok((
             (*value_arc).clone(),
             weak_parent,
-            self.owner,
+            self.ownership,
             self.release_any_thread,
             exports,
         ))
     }
 
     fn owner_agility(&self) -> PyResult<(bool, bool)> {
-        Ok((self.owner.is_some(), self.release_any_thread))
+        Ok((self.ownership.owns_com(), self.release_any_thread))
     }
 
     fn set_composition_link(&self, link: ComposedValueLink) -> PyResult<()> {
@@ -4258,7 +5713,7 @@ impl DynWinRTValue {
 
     #[cfg(test)]
     pub(crate) fn has_owner_flag(&self) -> bool {
-        self.owner.is_some()
+        self.ownership.owns_com()
     }
 
     #[cfg(test)]
@@ -4545,13 +6000,157 @@ fn value_kind(value: &dynwinrt::WinRTValue) -> &'static str {
 #[pymethods]
 impl DynWinRTValue {
     #[staticmethod]
-    fn activation_factory(py: Python<'_>, name: String) -> PyResult<Py<DynWinRTValue>> {
-        let value = detach_native(py, (), move |_| {
-            let value = WINUI_MODULES.activation_factory(&HSTRING::from(name))?;
+    fn activation_factory(
+        py: Python<'_>,
+        name: &Bound<'_, PyString>,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let hs = py_str_to_hstring(name)?;
+        let value = detach_native(py, hs, move |hs| {
+            let value = WINUI_MODULES.activation_factory(&hs)?;
             DetachedValue::resolve(value)
         })
         .map_err(map_dynwinrt_error)?;
         tracked_detached_value(py, value)
+    }
+
+    /// Return a QI'd WinRT activation factory for `(class_name, iid)` from a
+    /// bounded thread-local, apartment-scoped cache.
+    ///
+    /// Returns a fresh owned/tracked `DynWinRTValue` whose `.release()` never
+    /// invalidates the cache entry. The thread-local cache is deterministically
+    /// cleared on apartment transitions, inside `leave_managed_apartment_with_drain()`
+    /// before `RoUninitialize()`/`CoUninitialize()`, and during `atexit`.
+    #[staticmethod]
+    fn _cached_activation_factory(
+        py: Python<'_>,
+        class_name: &Bound<'_, PyString>,
+        iid: &WinGUID,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        let class_str = class_name.to_str()?;
+        let target_iid = iid.0;
+        let current_owner = NativeOwner::current();
+
+        let (stale, hit) = APARTMENT_FACTORY_CACHE
+            .try_with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if cache.owner.is_some() && cache.owner != Some(current_owner) {
+                    let stale = cache.take_all();
+                    return (Some(stale), None);
+                }
+                if cache.owner == Some(current_owner)
+                    && let Some(list) = cache.by_class.get(class_str)
+                    && let Some(entry) = list.iter().find(|e| e.iid == target_iid)
+                {
+                    return (
+                        None,
+                        Some((
+                            Arc::clone(&entry.factory),
+                            entry.is_agile,
+                            entry.identity_raw,
+                        )),
+                    );
+                }
+                (None, None)
+            })
+            .unwrap_or((None, None));
+
+        if let Some((old_owner, entries)) = stale {
+            dispose_factory_entries(Some(py), old_owner, entries);
+        }
+
+        if let Some((factory_arc, is_agile, identity_raw)) = hit {
+            let cloned = detach_native(py, factory_arc, |arc| (*arc).clone());
+            let detached =
+                DetachedValue::with_known_agility(dynwinrt::WinRTValue::Object(cloned), is_agile)
+                    .with_identity_and_iid(identity_raw, Some(target_iid));
+            return tracked_detached_value_impl(py, detached, None, Some(current_owner));
+        }
+
+        let hs = py_str_to_hstring(class_name)?;
+        let (cached_arc, returned_factory, is_agile, identity_raw) =
+            detach_native(py, hs, move |hs| {
+                let raw_factory = WINUI_MODULES.activation_factory(&hs)?;
+                let base = raw_factory.as_object().ok_or_else(|| {
+                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+                })?;
+                let mut queried_raw = std::ptr::null_mut();
+                unsafe { base.query(&target_iid, &mut queried_raw) }.ok()?;
+                if queried_raw.is_null() {
+                    return Err(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(E_POINTER),
+                    ));
+                }
+                let queried = unsafe { IUnknown::from_raw(queried_raw) };
+                let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
+                let identity_raw = queried
+                    .cast::<IUnknown>()
+                    .ok()
+                    .map(|unk| unk.as_raw() as usize)
+                    .filter(|&addr| addr != 0);
+                // Acquire the returned caller reference inside the same detached
+                // block so no COM `AddRef` runs with the Python GIL held.
+                let returned_clone = queried.clone();
+                Ok::<(Arc<IUnknown>, IUnknown, bool, Option<usize>), dynwinrt::Error>((
+                    Arc::new(queried),
+                    returned_clone,
+                    is_agile,
+                    identity_raw,
+                ))
+            })
+            .map_err(map_dynwinrt_error)?;
+
+        // Probe `NativeOwner::current()` AFTER `activation_factory` so an
+        // initially uninitialized thread records its active implicit MTA.
+        let post_owner = NativeOwner::current();
+        if !PYTHON_SHUTTING_DOWN.load(Ordering::Acquire)
+            && !INTERPRETER_ATEXIT_FINALIZING.load(Ordering::Acquire)
+            && !python_is_finalizing()
+        {
+            let cached_entry = CachedFactoryEntry {
+                iid: target_iid,
+                factory: cached_arc,
+                is_agile,
+                identity_raw,
+            };
+            let class_owned = class_str.to_owned();
+            let mut unused_entry = Some(cached_entry);
+            let (stale_after, evicted) = APARTMENT_FACTORY_CACHE
+                .try_with(|cell| {
+                    let entry = unused_entry.take().expect("cached entry present");
+                    let mut cache = cell.borrow_mut();
+                    let stale_after = if cache.owner.is_some() && cache.owner != Some(post_owner) {
+                        Some(cache.take_all())
+                    } else {
+                        None
+                    };
+                    cache.owner = Some(post_owner);
+                    let evicted = cache.insert_bounded(class_owned, entry);
+                    (stale_after, evicted)
+                })
+                .unwrap_or((None, None));
+            if let Some(leftover) = unused_entry {
+                dispose_factory_entries(
+                    Some(py),
+                    Some(post_owner),
+                    vec![(leftover.factory, leftover.is_agile)],
+                );
+            }
+            if let Some((old_owner, entries)) = stale_after {
+                dispose_factory_entries(Some(py), old_owner, entries);
+            }
+            if let Some(evicted_entry) = evicted {
+                dispose_factory_entries(Some(py), Some(post_owner), vec![evicted_entry]);
+            }
+        } else {
+            dispose_factory_entries(Some(py), Some(post_owner), vec![(cached_arc, is_agile)]);
+        }
+
+        let detached = DetachedValue::with_known_agility(
+            dynwinrt::WinRTValue::Object(returned_factory),
+            is_agile,
+        )
+        .with_identity_and_iid(identity_raw, Some(target_iid));
+        tracked_detached_value_impl(py, detached, None, Some(post_owner))
     }
 
     /// Create an owned WinRT IBuffer by copying Python bytes, bytearray, or a 1D 1-byte buffer.
@@ -4708,8 +6307,10 @@ impl DynWinRTValue {
         DynWinRTValue::new(dynwinrt::WinRTValue::F64(value))
     }
     #[staticmethod]
-    fn from_hstring(value: String) -> DynWinRTValue {
-        DynWinRTValue::new(dynwinrt::WinRTValue::HString(HSTRING::from(value)))
+    fn from_hstring(value: &Bound<'_, PyString>) -> PyResult<DynWinRTValue> {
+        Ok(DynWinRTValue::new(dynwinrt::WinRTValue::HString(
+            py_str_to_hstring(value)?,
+        )))
     }
     #[staticmethod]
     fn from_guid(value: &WinGUID) -> DynWinRTValue {
@@ -4927,39 +6528,40 @@ impl DynWinRTValue {
 
     // -- Conversion methods --
 
-    fn to_string(&self) -> String {
+    fn to_string<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let Some(value) = self.snapshot_value_arc_infallible() else {
-            return "Unsupported type".to_string();
+            return Ok(PyString::new(py, "Unsupported type"));
         };
         match &*value {
-            dynwinrt::WinRTValue::HString(s) => s.to_string(),
-            dynwinrt::WinRTValue::I32(i) => i.to_string(),
-            dynwinrt::WinRTValue::I64(i) => i.to_string(),
-            dynwinrt::WinRTValue::U32(i) => i.to_string(),
-            dynwinrt::WinRTValue::U64(i) => i.to_string(),
-            dynwinrt::WinRTValue::F32(f) => f.to_string(),
-            dynwinrt::WinRTValue::F64(f) => f.to_string(),
-            dynwinrt::WinRTValue::Bool(b) => b.to_string(),
-            dynwinrt::WinRTValue::Object(o) => format!("Object({:?})", o),
+            dynwinrt::WinRTValue::HString(s) => hstring_to_py_str(py, s),
+            dynwinrt::WinRTValue::I32(i) => Ok(PyString::new(py, &i.to_string())),
+            dynwinrt::WinRTValue::I64(i) => Ok(PyString::new(py, &i.to_string())),
+            dynwinrt::WinRTValue::U32(i) => Ok(PyString::new(py, &i.to_string())),
+            dynwinrt::WinRTValue::U64(i) => Ok(PyString::new(py, &i.to_string())),
+            dynwinrt::WinRTValue::F32(f) => Ok(PyString::new(py, &f.to_string())),
+            dynwinrt::WinRTValue::F64(f) => Ok(PyString::new(py, &f.to_string())),
+            dynwinrt::WinRTValue::Bool(b) => Ok(PyString::new(py, &b.to_string())),
+            dynwinrt::WinRTValue::Object(o) => Ok(PyString::new(py, &format!("Object({:?})", o))),
             dynwinrt::WinRTValue::Enum { value, type_handle } => {
                 if let Some(name) = type_handle.enum_member_name(*value) {
-                    name
+                    Ok(PyString::new(py, &name))
                 } else if type_handle.underlying_kind() == dynwinrt::TypeKind::U32 {
-                    (*value as u32).to_string()
+                    Ok(PyString::new(py, &(*value as u32).to_string()))
                 } else {
-                    value.to_string()
+                    Ok(PyString::new(py, &value.to_string()))
                 }
             }
-            _ => "Unsupported type".to_string(),
+            _ => Ok(PyString::new(py, "Unsupported type")),
         }
     }
 
-    fn __repr__(&self) -> String {
-        format!("DynWinRTValue({})", self.to_string())
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let inner = self.to_string(py)?;
+        Ok(format!("DynWinRTValue({})", inner.to_string_lossy()))
     }
 
-    fn __str__(&self) -> String {
-        self.to_string()
+    fn __str__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        self.to_string(py)
     }
 
     fn to_number(&self) -> PyResult<i64> {
@@ -5078,7 +6680,9 @@ impl DynWinRTValue {
     ///
     /// Returns `None` for null values, non-COM values, pure `IUnknown` objects
     /// that do not implement `IInspectable`, empty names, or COM failures.
-    fn get_runtime_class_name(slf: &Bound<'_, Self>) -> PyResult<Option<String>> {
+    fn get_runtime_class_name<'py>(
+        slf: &Bound<'py, Self>,
+    ) -> PyResult<Option<Bound<'py, PyString>>> {
         let py = slf.py();
         let Some(receiver) = slf.get().try_pin_com_receiver()? else {
             return Ok(None);
@@ -5086,10 +6690,9 @@ impl DynWinRTValue {
         let name = detach_native(py, &receiver, move |receiver| {
             let inspectable = receiver.query_inspectable()?;
             let hstring = inspectable.GetRuntimeClassName().ok()?;
-            let text = hstring.to_string_lossy();
-            (!text.is_empty()).then_some(text)
+            (!hstring.is_empty()).then_some(hstring)
         });
-        Ok(name)
+        name.map(|hs| hstring_to_py_str(py, &hs)).transpose()
     }
 
     /// Explicitly unbox a WinRT `IPropertyValue` (delegating to `unbox_object`).
@@ -5128,9 +6731,11 @@ impl DynWinRTValue {
                     released_input_error("collection input", InputSlot::Argument(0))
                 })?
             };
-        let has_owner = receiver.owner.is_some();
+        let has_owner = receiver.ownership.owns_com();
         let access_any_thread = receiver.access_any_thread;
         let release_any_thread = receiver.release_any_thread;
+        let cached_identity = receiver.identity_raw.load(Ordering::Acquire);
+        let cached_iid = receiver.known_iid;
         let contains_null = match &*value_arc {
             dynwinrt::WinRTValue::Array(data) => {
                 data.contains_com_references()
@@ -5146,15 +6751,29 @@ impl DynWinRTValue {
                 )));
             }
         }
-        let native = (*value_arc).clone();
-        let detached = if !native.contains_com_references() {
-            DetachedValue::scalar(native)
-        } else if has_owner || access_any_thread || release_any_thread {
-            DetachedValue::with_thread_policy(native, access_any_thread, release_any_thread)
+        let detached = if !value_arc.contains_com_references() {
+            DetachedValue::scalar((*value_arc).clone())
         } else {
-            let agile = detach_native(py, &native, native_value_is_agile_core)
-                .map_err(map_dynwinrt_error)?;
-            DetachedValue::with_known_agility(native, agile)
+            detach_native(py, PinnedArcReceiver(value_arc), move |pinned| {
+                let native = (*pinned.0).clone();
+                drop(pinned);
+                if has_owner || access_any_thread || release_any_thread {
+                    Ok::<DetachedValue, dynwinrt::Error>(
+                        DetachedValue::with_thread_policy(
+                            native,
+                            access_any_thread,
+                            release_any_thread,
+                        )
+                        .with_identity_and_iid(
+                            (cached_identity != 0).then_some(cached_identity),
+                            cached_iid,
+                        ),
+                    )
+                } else {
+                    DetachedValue::resolve(native)
+                }
+            })
+            .map_err(map_dynwinrt_error)?
         };
         tracked_detached_value(py, detached)
     }
@@ -5201,7 +6820,7 @@ impl DynWinRTValue {
                 return Ok(());
             }
             ensure_native_owner_thread_for(
-                self.owner,
+                self.ownership.thread_owner(),
                 self.release_any_thread,
                 "DynWinRTValue",
                 current,
@@ -5328,7 +6947,7 @@ impl DynWinRTValue {
                 .async_state
                 .as_ref()
                 .is_none_or(|s| s.can_drop_on_foreign_thread());
-        let owner = slf.get().owner;
+        let ownership = slf.get().ownership;
         let link = state.composition_link.take();
         let (old_value, shared, weak_parent) = if should_disconnect {
             let shared = state.async_state.take();
@@ -5339,7 +6958,7 @@ impl DynWinRTValue {
             (None, None, None)
         };
         drop(state);
-        let quarantine = must_quarantine_owner(owner, safe_foreign);
+        let quarantine = must_quarantine_ownership(ownership, safe_foreign);
         if let Some(shared) = shared {
             if quarantine {
                 std::mem::forget(shared);
@@ -5370,46 +6989,7 @@ impl DynWinRTValue {
     }
 
     fn identity_raw(slf: &Bound<'_, Self>) -> PyResult<i64> {
-        let py = slf.py();
-        let receiver_cell = slf.get();
-        let current = receiver_cell.probe_access_owner();
-        let (value_arc, com_context) = {
-            let state = receiver_cell.lock_state()?;
-            receiver_cell.ensure_live_state(&state, current)?;
-            let value_arc = state
-                .value
-                .as_ref()
-                .map(Arc::clone)
-                .ok_or_else(released_receiver_error)?;
-            (value_arc, state.com_context.clone())
-        };
-        let receiver = match &*value_arc {
-            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
-                PinnedReceiver::Object(object.clone())
-            }
-            dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
-            other => {
-                return Err(non_object_receiver_error(
-                    "identity_raw()",
-                    value_kind(other),
-                ));
-            }
-        };
-        detach_native(py, (&receiver, com_context), |(receiver, com_context)| {
-            if let Some(ref ctx) = com_context {
-                match receiver {
-                    PinnedReceiver::Object(object) => ctx.ensure_tracked_idle_off_gil(object)?,
-                    PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
-                }
-            }
-            let identity = match receiver {
-                PinnedReceiver::Object(object) => object.cast::<IUnknown>(),
-                PinnedReceiver::Async(info) => info.info.cast::<IUnknown>(),
-            }
-            .map_err(dynwinrt::Error::WindowsError)?;
-            Ok::<i64, dynwinrt::Error>(identity.as_raw() as usize as i64)
-        })
-        .map_err(map_dynwinrt_error)
+        slf.get().fast_identity_raw(slf).map(|addr| addr as i64)
     }
 
     /// COM QueryInterface — cast to a different interface.
@@ -5431,37 +7011,87 @@ impl DynWinRTValue {
                 state.com_context.clone(),
             )
         };
-        let has_owner = receiver_cell.owner.is_some();
+        let has_owner = receiver_cell.ownership.owns_com();
         let access_any_thread = receiver_cell.access_any_thread;
         let release_any_thread = receiver_cell.release_any_thread;
-        let receiver = match &*value_arc {
-            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
-                PinnedReceiver::Object(object.clone())
-            }
-            dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
+        let cached_identity = receiver_cell.identity_raw.load(Ordering::Acquire);
+        let known_identity = (cached_identity != 0).then_some(cached_identity);
+        let target_iid = iid.0;
+
+        // Fast path: when this value was already verified to point to `target_iid`
+        // (from a prior `cast()` or `_cached_activation_factory()`), clone its
+        // `IUnknown` (+1 ref) off-GIL without a redundant `QueryInterface`.
+        if receiver_cell.known_iid == Some(target_iid)
+            && com_context.is_none()
+            && has_owner
+            && matches!(
+                &*value_arc,
+                dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null()
+            )
+        {
+            let cloned = detach_native(py, PinnedArcReceiver(value_arc), |receiver| {
+                let dynwinrt::WinRTValue::Object(object) = &*receiver.0 else {
+                    unreachable!("checked Object above");
+                };
+                object.clone()
+            });
+            let mut detached = DetachedValue::with_thread_policy(
+                dynwinrt::WinRTValue::Object(cloned),
+                access_any_thread,
+                release_any_thread,
+            )
+            .with_identity_and_iid(known_identity, Some(target_iid));
+            detached.weak_parent = weak_parent;
+            return tracked_detached_value(py, detached);
+        }
+
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {}
+            dynwinrt::WinRTValue::Async(_) => {}
             other => {
-                return Err(non_object_receiver_error("cast()", value_kind(other)));
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(py, PinnedArcReceiver(value_arc));
+                return Err(non_object_receiver_error("cast()", kind));
             }
-        };
-        let iid = iid.0;
+        }
         let (mut value, com_context) = detach_native(
             py,
-            (&receiver, com_context),
+            (PinnedArcReceiver(value_arc), com_context),
             move |(receiver, com_context)| {
                 if let Some(ref ctx) = com_context {
-                    match receiver {
-                        PinnedReceiver::Object(object) => {
+                    match &*receiver.0 {
+                        dynwinrt::WinRTValue::Object(object) => {
                             ctx.ensure_tracked_idle_off_gil(object)?
                         }
-                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                        dynwinrt::WinRTValue::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                        _ => {}
                     }
                 }
-                let casted = receiver.query(&iid)?;
-                let detached = if has_owner {
+                let casted = dynwinrt::WinRTValue::Object(receiver.query_iunknown(&target_iid)?);
+                let mut detached = if has_owner {
+                    let identity_raw = known_identity.or_else(|| {
+                        casted
+                            .as_object()
+                            .and_then(|obj| obj.cast::<IUnknown>().ok())
+                            .map(|unk| unk.as_raw() as usize)
+                            .filter(|&addr| addr != 0)
+                    });
                     DetachedValue::with_thread_policy(casted, access_any_thread, release_any_thread)
+                        .with_identity_and_iid(identity_raw, Some(target_iid))
                 } else {
                     DetachedValue::resolve_with_policy(casted, release_any_thread)?
+                        .with_identity_and_iid(known_identity, Some(target_iid))
                 };
+                if detached.identity_raw.is_none()
+                    && let dynwinrt::WinRTValue::Object(ref obj) = detached.value
+                {
+                    detached.identity_raw = obj
+                        .cast::<IUnknown>()
+                        .ok()
+                        .map(|unk| unk.as_raw() as usize)
+                        .filter(|&addr| addr != 0);
+                }
+                drop(receiver);
                 Ok::<
                     (
                         DetachedValue,
@@ -5472,6 +7102,12 @@ impl DynWinRTValue {
             },
         )
         .map_err(map_dynwinrt_error)?;
+        if com_context.is_none()
+            && cached_identity == 0
+            && let Some(addr) = value.identity_raw
+        {
+            receiver_cell.identity_raw.store(addr, Ordering::Release);
+        }
         value.weak_parent = weak_parent;
         match com_context {
             Some(ctx) => tracked_detached_value_with_com_context(py, value, ctx),
@@ -5500,37 +7136,41 @@ impl DynWinRTValue {
                 state.com_context.clone(),
             )
         };
-        let has_owner = receiver_cell.owner.is_some();
+        let has_owner = receiver_cell.ownership.owns_com();
         let access_any_thread = receiver_cell.access_any_thread;
         let release_any_thread = receiver_cell.release_any_thread;
-        let receiver = match &*value_arc {
-            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {
-                PinnedReceiver::Object(object.clone())
-            }
-            dynwinrt::WinRTValue::Async(info) => PinnedReceiver::Async(info.clone()),
+        match &*value_arc {
+            dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null() => {}
+            dynwinrt::WinRTValue::Async(_) => {}
             other => {
-                return Err(non_object_receiver_error("cast_base()", value_kind(other)));
+                let kind = value_kind(other);
+                drop_pinned_receiver_off_gil(py, PinnedArcReceiver(value_arc));
+                return Err(non_object_receiver_error("cast_base()", kind));
             }
-        };
+        }
         let iid = iid.0;
         let (mut value, com_context) = detach_native(
             py,
-            (&receiver, com_context),
+            (PinnedArcReceiver(value_arc), com_context),
             move |(receiver, com_context)| {
                 if let Some(ref ctx) = com_context {
-                    match receiver {
-                        PinnedReceiver::Object(object) => {
+                    match &*receiver.0 {
+                        dynwinrt::WinRTValue::Object(object) => {
                             ctx.ensure_tracked_idle_off_gil(object)?
                         }
-                        PinnedReceiver::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                        dynwinrt::WinRTValue::Async(_) => ctx.ensure_tracked_idle_slot_off_gil()?,
+                        _ => {}
                     }
                 }
                 let casted = receiver.query_base(&iid)?;
-                let detached = if has_owner {
+                // Do not copy outer `identity_raw` onto an aggregated inner base view.
+                let mut detached = if has_owner {
                     DetachedValue::with_thread_policy(casted, access_any_thread, release_any_thread)
                 } else {
                     DetachedValue::resolve_with_policy(casted, release_any_thread)?
                 };
+                detached.known_iid = Some(iid);
+                drop(receiver);
                 Ok::<
                     (
                         DetachedValue,
@@ -5717,7 +7357,7 @@ struct DynWinRTArrayState {
 #[pyclass(frozen, weakref)]
 pub struct DynWinRTArray {
     state: Mutex<DynWinRTArrayState>,
-    owner: Option<NativeOwner>,
+    ownership: NativeOwnership,
     release_any_thread: bool,
     buffer_exports: OnceLock<Arc<AtomicUsize>>,
 }
@@ -5739,7 +7379,7 @@ impl Drop for DynWinRTArray {
             .data
             .as_ref()
             .is_some_and(|data| data.contains_com_references())
-            && must_quarantine_owner(self.owner, self.release_any_thread)
+            && must_quarantine_ownership(self.ownership, self.release_any_thread)
         {
             std::mem::forget(state.data.take());
             log_unsafe_native_owner_drop();
@@ -5749,11 +7389,23 @@ impl Drop for DynWinRTArray {
 
 impl DynWinRTArray {
     fn new(data: Option<dynwinrt::ArrayData>, owner: Option<NativeOwner>, agile: bool) -> Self {
+        Self::new_with_ownership(
+            data,
+            NativeOwnership::from_option_and_agility(owner, agile),
+            agile,
+        )
+    }
+
+    fn new_with_ownership(
+        data: Option<dynwinrt::ArrayData>,
+        ownership: NativeOwnership,
+        agile: bool,
+    ) -> Self {
         Self {
             state: Mutex::new(DynWinRTArrayState {
                 data: data.map(Arc::new),
             }),
-            owner,
+            ownership,
             release_any_thread: agile,
             buffer_exports: OnceLock::new(),
         }
@@ -5766,14 +7418,19 @@ impl DynWinRTArray {
     }
 
     fn probe_owner(&self) -> Option<NativeOwner> {
-        (!self.release_any_thread && self.owner.is_some()).then(NativeOwner::current)
+        match self.ownership {
+            NativeOwnership::ThreadBound(_) if !self.release_any_thread => {
+                Some(NativeOwner::current())
+            }
+            _ => None,
+        }
     }
 
     fn snapshot_data(&self) -> PyResult<Arc<dynwinrt::ArrayData>> {
         let current = self.probe_owner();
         let state = self.lock_state()?;
         ensure_native_access_thread_for(
-            self.owner,
+            self.ownership.thread_owner(),
             self.release_any_thread,
             "DynWinRTArray",
             current,
@@ -5791,7 +7448,7 @@ impl DynWinRTArray {
         let current = self.probe_owner();
         let state = self.lock_state()?;
         ensure_native_access_thread_for(
-            self.owner,
+            self.ownership.thread_owner(),
             self.release_any_thread,
             "DynWinRTArray",
             current,
@@ -5827,7 +7484,7 @@ impl DynWinRTArray {
         Arc::clone(counter)
     }
 
-    fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
+    pub(crate) fn ensure_no_active_buffer_exports(&self) -> PyResult<()> {
         let count = self.active_buffer_exports();
         if count > 0 {
             return Err(PyBufferError::new_err(format!(
@@ -5835,6 +7492,10 @@ impl DynWinRTArray {
             )));
         }
         Ok(())
+    }
+
+    pub(crate) fn release_fast(&self) -> PyResult<()> {
+        self.release()
     }
 
     fn scalar_array(typ: dynwinrt::TypeHandle, values: &[dynwinrt::WinRTValue]) -> Self {
@@ -6053,14 +7714,17 @@ impl DynWinRTArray {
                 .collect())
         })
     }
-    fn to_string_list(&self) -> PyResult<Vec<String>> {
+    fn to_string_list<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
         self.with_data(|data| {
-            Ok((0..data.len())
-                .map(|i| match data.get(i) {
-                    dynwinrt::WinRTValue::HString(s) => s.to_string(),
-                    other => format!("{:?}", other),
-                })
-                .collect())
+            let mut items = Vec::with_capacity(data.len());
+            for i in 0..data.len() {
+                let s = match data.get(i) {
+                    dynwinrt::WinRTValue::HString(s) => hstring_to_py_str(py, &s)?,
+                    other => PyString::new(py, &format!("{:?}", other)),
+                };
+                items.push(s);
+            }
+            PyList::new(py, items)
         })
     }
 
@@ -6139,12 +7803,15 @@ impl DynWinRTArray {
         Ok(Self::new(Some(data), None, false))
     }
     #[staticmethod]
-    fn from_string_values(values: Vec<String>) -> DynWinRTArray {
-        let wvals: Vec<dynwinrt::WinRTValue> = values
-            .into_iter()
-            .map(|s| dynwinrt::WinRTValue::HString(HSTRING::from(&s)))
-            .collect();
-        Self::scalar_array(TABLE.make(dynwinrt::TypeKind::HString), &wvals)
+    fn from_string_values(values: Vec<Bound<'_, PyString>>) -> PyResult<DynWinRTArray> {
+        let mut wvals: Vec<dynwinrt::WinRTValue> = Vec::with_capacity(values.len());
+        for s in &values {
+            wvals.push(dynwinrt::WinRTValue::HString(py_str_to_hstring(s)?));
+        }
+        Ok(Self::scalar_array(
+            TABLE.make(dynwinrt::TypeKind::HString),
+            &wvals,
+        ))
     }
 
     #[staticmethod]
@@ -6264,7 +7931,7 @@ impl DynWinRTArray {
         let old = {
             let mut state = self.lock_state()?;
             ensure_native_owner_thread_for(
-                self.owner,
+                self.ownership.thread_owner(),
                 self.release_any_thread,
                 "DynWinRTArray",
                 current,
@@ -6490,6 +8157,10 @@ impl DynWinRTStruct {
         }
     }
 
+    pub(crate) fn release_fast(&self) -> PyResult<()> {
+        self.release()
+    }
+
     #[cfg(test)]
     fn is_agile_flag(&self) -> bool {
         self.state
@@ -6671,18 +8342,16 @@ impl DynWinRTStruct {
 
     // -- Non-blittable field access --
 
-    fn get_hstring(&self, index: i64) -> PyResult<String> {
+    fn get_hstring<'py>(&self, py: Python<'py>, index: i64) -> PyResult<Bound<'py, PyString>> {
         let index = checked_index(index)?;
-        self.with_data(|data| {
-            data.get_field_hstring(index)
-                .map(|value| value.to_string())
-                .map_err(map_dynwinrt_error)
-        })
+        let hs =
+            self.with_data(|data| data.get_field_hstring(index).map_err(map_dynwinrt_error))?;
+        hstring_to_py_str(py, &hs)
     }
 
-    fn set_hstring(&self, index: i64, value: String) -> PyResult<()> {
+    fn set_hstring(&self, index: i64, value: &Bound<'_, PyString>) -> PyResult<()> {
         let index = checked_index(index)?;
-        let hs = HSTRING::from(&value);
+        let hs = py_str_to_hstring(value)?;
         self.with_data_mut(|data| {
             data.set_field_hstring(index, hs)
                 .map_err(map_dynwinrt_error)
@@ -6949,7 +8618,7 @@ impl DynWinRTStruct {
 #[pyclass(frozen, weakref)]
 pub struct DynWinRtDelegate {
     value: Mutex<Option<Arc<dynwinrt::WinRTValue>>>,
-    owner: Option<NativeOwner>,
+    ownership: NativeOwnership,
 }
 
 impl Drop for DynWinRtDelegate {
@@ -6958,7 +8627,7 @@ impl Drop for DynWinRtDelegate {
             .value
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        if value.is_some() && must_quarantine_owner(self.owner, true) {
+        if value.is_some() && must_quarantine_ownership(self.ownership, true) {
             std::mem::forget(value.take());
             log_unsafe_native_owner_drop();
         }
@@ -7068,7 +8737,7 @@ impl DynWinRtDelegate {
             py,
             DynWinRtDelegate {
                 value: Mutex::new(Some(Arc::new(value))),
-                owner: current_native_owner_thread(true),
+                ownership: NativeOwnership::Agile,
             },
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -7130,7 +8799,7 @@ impl DynWinRtDelegate {
             py,
             DynWinRtDelegate {
                 value: Mutex::new(Some(Arc::new(dynwinrt::WinRTValue::Object(object)))),
-                owner: current_native_owner_thread(true),
+                ownership: NativeOwnership::Agile,
             },
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -7160,7 +8829,7 @@ impl DynWinRtDelegate {
     }
 
     fn release(&self) -> PyResult<()> {
-        ensure_native_owner_thread(self.owner, true, "DynWinRtDelegate")?;
+        ensure_native_owner_thread(self.ownership.thread_owner(), true, "DynWinRtDelegate")?;
         let old = self
             .value
             .lock()
@@ -7193,7 +8862,7 @@ struct ElementFactoryCallbacks {
 pub struct DynWinRtElementFactory {
     value: Mutex<Option<Arc<dynwinrt::WinRTValue>>>,
     callbacks: Arc<Mutex<ElementFactoryCallbacks>>,
-    owner_thread: Option<NativeOwner>,
+    ownership: NativeOwnership,
 }
 
 impl Drop for DynWinRtElementFactory {
@@ -7202,7 +8871,7 @@ impl Drop for DynWinRtElementFactory {
             .value
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        if value.is_some() && must_quarantine_owner(self.owner_thread, true) {
+        if value.is_some() && must_quarantine_ownership(self.ownership, true) {
             std::mem::forget(value.take());
             log_unsafe_native_owner_drop();
         }
@@ -7324,7 +8993,7 @@ impl DynWinRtElementFactory {
                     recycle_callback,
                 )))),
                 callbacks,
-                owner_thread: current_native_owner_thread(true),
+                ownership: NativeOwnership::Agile,
             },
         )?;
         track_native_owner(py, output.clone_ref(py).into_any())?;
@@ -7350,7 +9019,11 @@ impl DynWinRtElementFactory {
     }
 
     fn release(&self) -> PyResult<()> {
-        ensure_native_owner_thread(self.owner_thread, true, "DynWinRtElementFactory")?;
+        ensure_native_owner_thread(
+            self.ownership.thread_owner(),
+            true,
+            "DynWinRtElementFactory",
+        )?;
         self.clear_callbacks()?;
         let old = self
             .value
@@ -7362,7 +9035,11 @@ impl DynWinRtElementFactory {
     }
 
     fn _release_apartment_owner(&self) -> PyResult<()> {
-        ensure_native_owner_thread(self.owner_thread, true, "DynWinRtElementFactory")?;
+        ensure_native_owner_thread(
+            self.ownership.thread_owner(),
+            true,
+            "DynWinRtElementFactory",
+        )?;
         let old = self
             .value
             .lock()
@@ -8805,10 +10482,11 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 DynWinRTMethodHandle(interface.method(9).unwrap())
-                    .invoke_hstring(py, &receiver, "hello".into())
+                    .invoke_hstring(py, &receiver, &PyString::new(py, "hello"))
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "hello"
             );
             assert_eq!(
@@ -8824,7 +10502,7 @@ pub(crate) mod tests {
                 .invoke_all(py, &receiver, vec![])
                 .unwrap();
             assert_eq!(multi[0].borrow(py).to_number().unwrap(), 7);
-            assert_eq!(multi[1].borrow(py).to_string(), "pair");
+            assert_eq!(multi[1].borrow(py).to_string(py).unwrap(), "pair");
 
             let arg = Bound::new(
                 py,
@@ -8835,7 +10513,8 @@ pub(crate) mod tests {
                 DynWinRTValue::call_1(&receiver, 9, &DynWinRTType(table.hstring()), &arg)
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "via-call1"
             );
 
@@ -8947,7 +10626,11 @@ pub(crate) mod tests {
             vec_val.get().release().unwrap();
 
             let before = observed.lock().unwrap().len();
-            let map_key = Py::new(py, DynWinRTValue::from_hstring("k".into())).unwrap();
+            let map_key = Py::new(
+                py,
+                DynWinRTValue::from_hstring(&PyString::new(py, "k")).unwrap(),
+            )
+            .unwrap();
             let map_val = DynWinRTValue::create_map(
                 py,
                 vec![map_key],
@@ -9243,7 +10926,8 @@ pub(crate) mod tests {
                     .invoke(py, &receiver, vec![])
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "ok"
             );
             assert_eq!(
@@ -9251,7 +10935,8 @@ pub(crate) mod tests {
                     .invoke_detached(py, &receiver, vec![])
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "ok"
             );
             assert_eq!(
@@ -9288,10 +10973,11 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 DynWinRTMethodHandle(interface.method(10).unwrap())
-                    .invoke_hstring(py, &receiver, "hi".into())
+                    .invoke_hstring(py, &receiver, &PyString::new(py, "hi"))
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "hi"
             );
             assert_eq!(
@@ -9308,7 +10994,8 @@ pub(crate) mod tests {
                 DynWinRTValue::call_0(&receiver, 6, &DynWinRTType(table.hstring()))
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "ok"
             );
             let call1_arg = Bound::new(py, DynWinRTValue::from_i32(88)).unwrap();
@@ -9324,7 +11011,8 @@ pub(crate) mod tests {
                 DynWinRTValue::call(&receiver, 6, &DynWinRTType(table.hstring()), vec![], vec![])
                     .unwrap()
                     .borrow(py)
-                    .to_string(),
+                    .to_string(py)
+                    .unwrap(),
                 "ok"
             );
 
@@ -9995,7 +11683,7 @@ pub(crate) mod tests {
                 )
                 .unwrap(),
             ))),
-            owner: Some(NativeOwner::current()),
+            ownership: NativeOwnership::Agile,
         };
         let (element_factory, factory_interface) = Python::attach(|py| {
             let callback = py.eval(c"lambda args: None", None, None).unwrap().unbind();
@@ -10006,12 +11694,12 @@ pub(crate) mod tests {
                 callback,
             )
             .unwrap();
-            let (value, callbacks, owner_thread) = {
+            let (value, callbacks, ownership) = {
                 let factory = native.get();
                 (
                     factory.value.lock().unwrap().take(),
                     factory.callbacks.clone(),
-                    factory.owner_thread,
+                    factory.ownership,
                 )
             };
             drop(native);
@@ -10026,7 +11714,7 @@ pub(crate) mod tests {
                 DynWinRtElementFactory {
                     value: Mutex::new(value),
                     callbacks,
-                    owner_thread,
+                    ownership,
                 },
                 interface,
             )
@@ -10959,7 +12647,7 @@ state = {
                             )
                             .unwrap(),
                         ))),
-                        owner: None,
+                        ownership: NativeOwnership::None,
                     },
                 )
                 .unwrap();
@@ -11556,5 +13244,494 @@ state = {
         let st_type = TABLE.struct_type("Tests.OwnerlessStructProbe", &[TABLE.i32_type()]);
         let st = DynWinRTStruct::new(Some(st_type.default_value()), None, false);
         assert!(st.probe_owner().is_none());
+    }
+
+    #[test]
+    fn agile_ownership_skips_thread_owner_and_preserves_quarantine_semantics() {
+        Python::initialize();
+        Python::attach(|_py| {
+            let (probe, _counts) = QueryProbe::new();
+            let agile =
+                DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(probe.clone()), true);
+            assert_eq!(agile.ownership, NativeOwnership::Agile);
+            assert!(agile.ownership.owns_com());
+            assert!(agile.ownership.thread_owner().is_none());
+            assert!(agile.probe_access_owner().is_none());
+            assert!(agile.probe_release_owner().is_none());
+            assert!(!must_quarantine_ownership(NativeOwnership::Agile, true));
+            assert!(must_quarantine_ownership(NativeOwnership::Agile, false));
+            assert!(!must_quarantine_ownership(NativeOwnership::None, false));
+
+            let non_agile =
+                DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(probe.clone()), false);
+            assert!(matches!(
+                non_agile.ownership,
+                NativeOwnership::ThreadBound(_)
+            ));
+            assert!(non_agile.ownership.owns_com());
+            assert!(non_agile.ownership.thread_owner().is_some());
+            assert!(non_agile.probe_access_owner().is_some());
+            assert!(non_agile.probe_release_owner().is_some());
+
+            agile.release().unwrap();
+            non_agile.release().unwrap();
+        });
+    }
+
+    #[test]
+    fn activation_factory_cache_clears_on_apartment_leave_and_enforces_cap() {
+        Python::initialize();
+        thread::spawn(|| {
+            Python::attach(|py| {
+                // Verify bounded cap eviction (256 entries) in ApartmentFactoryCache directly.
+                let (probe, _counts) = QueryProbe::new();
+                let mut cache = ApartmentFactoryCache::new();
+                let dummy_owner = NativeOwner::current();
+                cache.owner = Some(dummy_owner);
+                for i in 0..(ACTIVATION_FACTORY_CACHE_CAP + 5) {
+                    let evicted = cache.insert_bounded(
+                        format!("Tests.Class{i}"),
+                        CachedFactoryEntry {
+                            iid: GUID::from_u128(i as u128 + 1),
+                            factory: Arc::new(probe.clone()),
+                            is_agile: true,
+                            identity_raw: Some(probe.as_raw() as usize),
+                        },
+                    );
+                    if i < ACTIVATION_FACTORY_CACHE_CAP {
+                        assert!(evicted.is_none());
+                    } else {
+                        assert!(evicted.is_some());
+                    }
+                }
+                assert_eq!(cache.total_entries, ACTIVATION_FACTORY_CACHE_CAP);
+                let _ = cache.take_all();
+                assert_eq!(cache.total_entries, 0);
+
+                // Live STA RoApartment cycle: cache populates on first call, hits on second,
+                // survives caller release(), and clears deterministically before RoUninitialize().
+                const IID_URI_FACTORY: GUID =
+                    GUID::from_u128(0x44a9796f_723e_4fdf_a218_033e75b0c084);
+                let mut apt = RoApartment::new(Some(RO_INIT_SINGLETHREADED.0)).unwrap();
+                apt.initialize().unwrap();
+                let name = PyString::new(py, "Windows.Foundation.Uri");
+                let iid = WinGUID(IID_URI_FACTORY);
+
+                let first = DynWinRTValue::_cached_activation_factory(py, &name, &iid).unwrap();
+                let cached_count = APARTMENT_FACTORY_CACHE.with(|c| c.borrow().total_entries);
+                assert_eq!(cached_count, 1);
+                let id1 = first.get().fast_identity_raw(first.bind(py)).unwrap();
+                assert_ne!(id1, 0);
+                first.get().release().unwrap();
+
+                let second = DynWinRTValue::_cached_activation_factory(py, &name, &iid).unwrap();
+                let id2 = second.get().fast_identity_raw(second.bind(py)).unwrap();
+                assert_eq!(id1, id2);
+                assert_eq!(second.get().known_iid, Some(IID_URI_FACTORY));
+                second.get().release().unwrap();
+
+                // Leave apartment via finish_with_drain -> cache must clear BEFORE RoUninitialize().
+                apt.finish_with_drain("test leave", || Ok(())).unwrap();
+                let after_leave = APARTMENT_FACTORY_CACHE.with(|c| c.borrow().total_entries);
+                assert_eq!(after_leave, 0);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn cached_identity_raw_and_same_iid_cast_skip_redundant_qi() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU32;
+
+        #[repr(C)]
+        struct CountingProbe {
+            vtable: *const windows::core::IUnknown_Vtbl,
+            refs: AtomicU32,
+            iunknown_qis: Arc<AtomicUsize>,
+            target_qis: Arc<AtomicUsize>,
+        }
+
+        const TARGET_IID: GUID = GUID::from_u128(0x71001122_3344_5566_7788_99aabbccddee);
+
+        impl CountingProbe {
+            const VTABLE: windows::core::IUnknown_Vtbl = windows::core::IUnknown_Vtbl {
+                QueryInterface: Self::qi,
+                AddRef: Self::add_ref,
+                Release: Self::release,
+            };
+
+            fn new() -> (IUnknown, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+                let iunknown_qis = Arc::new(AtomicUsize::new(0));
+                let target_qis = Arc::new(AtomicUsize::new(0));
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTABLE,
+                    refs: AtomicU32::new(1),
+                    iunknown_qis: Arc::clone(&iunknown_qis),
+                    target_qis: Arc::clone(&target_qis),
+                }));
+                (
+                    unsafe { IUnknown::from_raw(raw.cast()) },
+                    iunknown_qis,
+                    target_qis,
+                )
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> windows::core::HRESULT {
+                let obj = unsafe { &*this.cast::<Self>() };
+                let iid = unsafe { *iid };
+                if iid == IUnknown::IID {
+                    obj.iunknown_qis.fetch_add(1, Ordering::SeqCst);
+                    unsafe { Self::add_ref(this) };
+                    unsafe { *out = this };
+                    return S_OK;
+                }
+                if iid == TARGET_IID {
+                    obj.target_qis.fetch_add(1, Ordering::SeqCst);
+                    unsafe { Self::add_ref(this) };
+                    unsafe { *out = this };
+                    return S_OK;
+                }
+                if iid == windows::core::imp::IAgileObject::IID {
+                    unsafe { Self::add_ref(this) };
+                    unsafe { *out = this };
+                    return S_OK;
+                }
+                unsafe { *out = std::ptr::null_mut() };
+                windows::Win32::Foundation::E_NOINTERFACE
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                unsafe { &*this.cast::<Self>() }
+                    .refs
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = unsafe { &*this.cast::<Self>() }
+                    .refs
+                    .fetch_sub(1, Ordering::SeqCst)
+                    - 1;
+                if rem == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                rem
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let (obj, iunknown_qis, target_qis) = CountingProbe::new();
+            let detached = DetachedValue::resolve(dynwinrt::WinRTValue::Object(obj)).unwrap();
+            assert_eq!(iunknown_qis.load(Ordering::SeqCst), 1);
+            let py_val = tracked_detached_value(py, detached).unwrap();
+
+            // Repeated identity_raw() must hit the AtomicUsize cache with 0 extra QI(IUnknown).
+            let id1 = DynWinRTValue::identity_raw(py_val.bind(py)).unwrap();
+            let id2 = DynWinRTValue::identity_raw(py_val.bind(py)).unwrap();
+            assert_eq!(id1, id2);
+            assert_eq!(iunknown_qis.load(Ordering::SeqCst), 1);
+
+            // First cast(TARGET_IID) runs 1 QI(TARGET_IID) and propagates identity_raw without QI(IUnknown).
+            let casted1 = DynWinRTValue::cast(py_val.bind(py), &WinGUID(TARGET_IID)).unwrap();
+            assert_eq!(target_qis.load(Ordering::SeqCst), 1);
+            assert_eq!(iunknown_qis.load(Ordering::SeqCst), 1);
+            assert_eq!(DynWinRTValue::identity_raw(casted1.bind(py)).unwrap(), id1);
+            assert_eq!(iunknown_qis.load(Ordering::SeqCst), 1);
+
+            // Second cast(TARGET_IID) on `casted1` hits known_iid fast path: 0 extra QI!
+            let casted2 = DynWinRTValue::cast(casted1.bind(py), &WinGUID(TARGET_IID)).unwrap();
+            assert_eq!(target_qis.load(Ordering::SeqCst), 1);
+            assert_eq!(iunknown_qis.load(Ordering::SeqCst), 1);
+
+            casted2.get().release().unwrap();
+            casted1.get().release().unwrap();
+            py_val.get().release().unwrap();
+        });
+    }
+
+    #[test]
+    fn p5_paths_never_call_com_addref_release_or_qi_on_gil() {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicU32;
+
+        #[repr(C)]
+        struct GilCheckingComVtbl {
+            base: windows::core::IUnknown_Vtbl,
+            get_iids: unsafe extern "system" fn(
+                *mut c_void,
+                *mut u32,
+                *mut *mut GUID,
+            ) -> windows::core::HRESULT,
+            get_runtime_class_name:
+                unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> windows::core::HRESULT,
+            get_trust_level:
+                unsafe extern "system" fn(*mut c_void, *mut i32) -> windows::core::HRESULT,
+            set_obj: unsafe extern "system" fn(*mut c_void, *mut c_void) -> windows::core::HRESULT,
+            obj_to_bool: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut bool,
+            ) -> windows::core::HRESULT,
+            two_obj: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *mut bool,
+            ) -> windows::core::HRESULT,
+        }
+
+        #[repr(C)]
+        struct GilCheckingCom {
+            vtable: *const GilCheckingComVtbl,
+            refs: AtomicU32,
+            on_gil_calls: Arc<AtomicUsize>,
+        }
+
+        const TEST_IID: GUID = GUID::from_u128(0x88112233_4455_6677_8899_aabbccddeeff);
+
+        impl GilCheckingCom {
+            const VTABLE: GilCheckingComVtbl = GilCheckingComVtbl {
+                base: windows::core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::stub_iids,
+                get_runtime_class_name: Self::stub_name,
+                get_trust_level: Self::stub_trust,
+                set_obj: Self::set_obj,
+                obj_to_bool: Self::obj_to_bool,
+                two_obj: Self::two_obj,
+            };
+
+            fn new() -> (IUnknown, Arc<AtomicUsize>) {
+                let on_gil_calls = Arc::new(AtomicUsize::new(0));
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTABLE,
+                    refs: AtomicU32::new(1),
+                    on_gil_calls: Arc::clone(&on_gil_calls),
+                }));
+                (unsafe { IUnknown::from_raw(raw.cast()) }, on_gil_calls)
+            }
+
+            fn record_if_gil(this: *mut c_void) {
+                if unsafe { pyo3::ffi::PyGILState_Check() != 0 } {
+                    unsafe { &*this.cast::<Self>() }
+                        .on_gil_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                out: *mut *mut c_void,
+            ) -> windows::core::HRESULT {
+                Self::record_if_gil(this);
+                let iid = unsafe { *iid };
+                if iid == IUnknown::IID
+                    || iid == IInspectable::IID
+                    || iid == windows::core::imp::IAgileObject::IID
+                    || iid == TEST_IID
+                {
+                    unsafe { Self::add_ref(this) };
+                    unsafe { *out = this };
+                    return S_OK;
+                }
+                unsafe { *out = std::ptr::null_mut() };
+                windows::Win32::Foundation::E_NOINTERFACE
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                Self::record_if_gil(this);
+                unsafe { &*this.cast::<Self>() }
+                    .refs
+                    .fetch_add(1, Ordering::SeqCst)
+                    + 1
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                Self::record_if_gil(this);
+                let rem = unsafe { &*this.cast::<Self>() }
+                    .refs
+                    .fetch_sub(1, Ordering::SeqCst)
+                    - 1;
+                if rem == 0 {
+                    unsafe { drop(Box::from_raw(this.cast::<Self>())) };
+                }
+                rem
+            }
+
+            unsafe extern "system" fn stub_iids(
+                _: *mut c_void,
+                _: *mut u32,
+                _: *mut *mut GUID,
+            ) -> windows::core::HRESULT {
+                windows::Win32::Foundation::E_NOTIMPL
+            }
+
+            unsafe extern "system" fn stub_name(
+                _: *mut c_void,
+                _: *mut *mut c_void,
+            ) -> windows::core::HRESULT {
+                windows::Win32::Foundation::E_NOTIMPL
+            }
+
+            unsafe extern "system" fn stub_trust(
+                _: *mut c_void,
+                _: *mut i32,
+            ) -> windows::core::HRESULT {
+                windows::Win32::Foundation::E_NOTIMPL
+            }
+
+            unsafe extern "system" fn set_obj(
+                this: *mut c_void,
+                _arg: *mut c_void,
+            ) -> windows::core::HRESULT {
+                Self::record_if_gil(this);
+                S_OK
+            }
+
+            unsafe extern "system" fn obj_to_bool(
+                this: *mut c_void,
+                arg: *mut c_void,
+                out: *mut bool,
+            ) -> windows::core::HRESULT {
+                Self::record_if_gil(this);
+                unsafe { *out = !arg.is_null() };
+                S_OK
+            }
+
+            unsafe extern "system" fn two_obj(
+                this: *mut c_void,
+                a: *mut c_void,
+                b: *mut c_void,
+                out: *mut bool,
+            ) -> windows::core::HRESULT {
+                Self::record_if_gil(this);
+                unsafe { *out = !a.is_null() && !b.is_null() };
+                S_OK
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let table = dynwinrt::MetadataTable::new();
+            let iface = table
+                .register_interface("Tests.GilCheckingCom", TEST_IID)
+                .add_method(
+                    "SetObj",
+                    dynwinrt::MethodSignature::new(&table).add_in(table.object()),
+                )
+                .add_method(
+                    "ObjToBool",
+                    dynwinrt::MethodSignature::new(&table)
+                        .add_in(table.object())
+                        .add_out(table.bool_type()),
+                )
+                .add_method(
+                    "TwoObj",
+                    dynwinrt::MethodSignature::new(&table)
+                        .add_in(table.object())
+                        .add_in(table.object())
+                        .add_out(table.bool_type()),
+                );
+
+            let (raw_recv, recv_on_gil) = GilCheckingCom::new();
+            let (raw_arg, arg_on_gil) = GilCheckingCom::new();
+            // Construct uncached-identity DynWinRTValue so identity_raw() exercises cache miss.
+            let recv = Bound::new(
+                py,
+                DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(raw_recv), true),
+            )
+            .unwrap();
+            let arg = Bound::new(
+                py,
+                DynWinRTValue::new_managed(dynwinrt::WinRTValue::Object(raw_arg), true),
+            )
+            .unwrap();
+            let released = Py::new(py, DynWinRTValue::from_i32(0)).unwrap();
+            released.get().release().unwrap();
+
+            // 1. identity_raw() cache miss
+            assert_ne!(DynWinRTValue::identity_raw(&recv).unwrap(), 0);
+            // 2. cast() different-IID + same-IID fast path
+            let c1 = DynWinRTValue::cast(&recv, &WinGUID(TEST_IID)).unwrap();
+            let c2 = DynWinRTValue::cast(c1.bind(py), &WinGUID(TEST_IID)).unwrap();
+            // 3. set_obj, invoke_obj_to_bool
+            DynWinRTMethodHandle(iface.method(6).unwrap())
+                .set_obj(py, &recv, &arg)
+                .unwrap();
+            assert!(
+                DynWinRTMethodHandle(iface.method(7).unwrap())
+                    .invoke_obj_to_bool(py, &recv, &arg)
+                    .unwrap()
+            );
+            // 4. invoke() [a0], [a0, a1], and [a0, released] rollback
+            let m_two = DynWinRTMethodHandle(iface.method(8).unwrap());
+            assert!(
+                m_two
+                    .invoke(py, &recv, vec![arg.clone().unbind(), arg.clone().unbind()])
+                    .unwrap()
+                    .get()
+                    .to_bool()
+                    .unwrap()
+            );
+            assert!(
+                m_two
+                    .invoke(py, &recv, vec![arg.clone().unbind(), released])
+                    .is_err()
+            );
+
+            assert_eq!(
+                recv_on_gil.load(Ordering::SeqCst),
+                0,
+                "receiver COM AddRef/Release/QI ran with Python GIL held"
+            );
+            assert_eq!(
+                arg_on_gil.load(Ordering::SeqCst),
+                0,
+                "argument COM AddRef/Release/QI ran with Python GIL held"
+            );
+
+            // Release off-GIL before test teardown.
+            let c1_val = c1
+                .get()
+                .lock_state()
+                .unwrap()
+                .value
+                .take()
+                .map(PinnedArcReceiver);
+            let c2_val = c2
+                .get()
+                .lock_state()
+                .unwrap()
+                .value
+                .take()
+                .map(PinnedArcReceiver);
+            let r_val = recv
+                .get()
+                .lock_state()
+                .unwrap()
+                .value
+                .take()
+                .map(PinnedArcReceiver);
+            let a_val = arg
+                .get()
+                .lock_state()
+                .unwrap()
+                .value
+                .take()
+                .map(PinnedArcReceiver);
+            detach_native(py, (c1_val, c2_val), drop);
+            detach_native(py, (r_val, a_val), drop);
+        });
     }
 }

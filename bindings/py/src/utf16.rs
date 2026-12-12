@@ -1,0 +1,301 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Direct CPython `PyUnicode` ↔ WinRT `HSTRING` UTF-16 conversion helpers.
+//!
+//! Avoids intermediate UTF-8 Rust `String` heap allocations on the hot path
+//! across CPython 3.11–3.15 (including free-threaded `3.14t`/`3.15t`, where
+//! `PyUnicodeObject` payload buffers are immutable once created).
+
+use std::ffi::{c_char, c_int, c_void};
+use std::mem::{MaybeUninit, align_of, size_of};
+use std::ptr;
+
+use pyo3::exceptions::PyOverflowError;
+use pyo3::ffi;
+use pyo3::prelude::*;
+use pyo3::types::PyString;
+use windows::core::HSTRING;
+
+const STACK_WIDE_CAP: usize = 256;
+
+/// Convert a WinRT `HSTRING` (UTF-16LE) directly into a Python `str`.
+///
+/// - Empty strings return CPython's empty `str` singleton without allocation.
+/// - Pure-BMP strings (no UTF-16 surrogates `0xD800..=0xDFFF`) call
+///   `PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, ...)` directly; CPython
+///   scans and compacts ASCII / Latin-1 in C without any Rust UTF-8 allocation.
+/// - Strings containing surrogates (astral characters or unpaired surrogates)
+///   decode via `PyUnicode_DecodeUTF16` with explicit little-endian byte order
+///   (`byteorder = -1`, preserving any leading `U+FEFF`) and `"replace"`,
+///   matching `HSTRING::to_string()` (`String::from_utf16_lossy`) behavior.
+pub(crate) fn hstring_to_py_str<'py>(
+    py: Python<'py>,
+    hs: &HSTRING,
+) -> PyResult<Bound<'py, PyString>> {
+    wide_to_py_str(py, hs)
+}
+
+pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bound<'py, PyString>> {
+    if wide.is_empty() {
+        return Ok(PyString::new(py, ""));
+    }
+
+    let has_surrogate = wide.iter().any(|&u| (0xD800..=0xDFFF).contains(&u));
+    let raw = if !has_surrogate {
+        let len = isize::try_from(wide.len())
+            .map_err(|_| PyOverflowError::new_err("HSTRING length exceeds CPython Py_ssize_t"))?;
+        // Safety: `wide` is a valid slice of `len` non-surrogate BMP UTF-16 code
+        // units and Python is attached. `PyUnicode_FromKindAndData` copies and
+        // compacts the data into a new owned `PyUnicodeObject`.
+        unsafe {
+            ffi::PyUnicode_FromKindAndData(
+                ffi::PyUnicode_2BYTE_KIND as c_int,
+                wide.as_ptr().cast::<c_void>(),
+                len,
+            )
+        }
+    } else {
+        let byte_len = wide
+            .len()
+            .checked_mul(size_of::<u16>())
+            .and_then(|n| isize::try_from(n).ok())
+            .ok_or_else(|| {
+                PyOverflowError::new_err("HSTRING byte length exceeds CPython Py_ssize_t")
+            })?;
+        // Explicit little-endian (-1) preserves a leading U+FEFF rather than
+        // consuming it as a BOM; `"replace"` matches `HSTRING::to_string()`.
+        let mut byteorder: c_int = -1;
+        // Safety: `wide` is a valid buffer of `byte_len` bytes on little-endian
+        // Windows and Python is attached.
+        unsafe {
+            ffi::PyUnicode_DecodeUTF16(
+                wide.as_ptr().cast::<c_char>(),
+                byte_len,
+                c"replace".as_ptr(),
+                &mut byteorder,
+            )
+        }
+    };
+
+    if raw.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    // Safety: `raw` is a fresh non-null owned reference to a `PyUnicodeObject`.
+    let obj = unsafe { Bound::from_owned_ptr(py, raw) };
+    // Safety: both `PyUnicode_FromKindAndData` and `PyUnicode_DecodeUTF16`
+    // always produce a `str` (`PyUnicodeObject`).
+    Ok(unsafe { obj.cast_into_unchecked::<PyString>() })
+}
+
+/// Convert a Python `str` directly into a WinRT `HSTRING` (UTF-16LE).
+///
+/// Inspects CPython's PEP 393 representation:
+/// - `PyUnicode_1BYTE_KIND` (ASCII / Latin-1): widens into a stack `[u16; 256]`
+///   buffer (spilling to heap only for `len > 256`) + `HSTRING::from_wide`.
+/// - `PyUnicode_2BYTE_KIND` (BMP UTF-16): passes the immutable CPython buffer
+///   directly to `HSTRING::from_wide` with zero transcoding and zero Rust copy.
+/// - `PyUnicode_4BYTE_KIND` (astral UCS-4): encodes directly into UTF-16
+///   (stack buffer for `len <= 128`, heap spill otherwise) without UTF-8.
+pub(crate) fn py_str_to_hstring(s: &Bound<'_, PyString>) -> PyResult<HSTRING> {
+    let ptr = s.as_ptr();
+    // Safety: `s` is a valid attached `PyUnicodeObject`; `PyUnicode_KIND` is
+    // read-only on immutable CPython `str` objects (safe on 3.11–3.15t).
+    let kind = unsafe { ffi::PyUnicode_KIND(ptr) };
+
+    if kind == ffi::PyUnicode_1BYTE_KIND {
+        let len = unsafe { ffi::PyUnicode_GET_LENGTH(ptr) };
+        if len <= 0 {
+            return Ok(HSTRING::new());
+        }
+        let len = len as usize;
+        if u32::try_from(len).is_err() {
+            return Err(PyOverflowError::new_err(
+                "string length exceeds WinRT HSTRING u32 limit",
+            ));
+        }
+        let data = unsafe { ffi::PyUnicode_DATA(ptr) }.cast::<u8>();
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        if len <= STACK_WIDE_CAP {
+            let mut stack = [MaybeUninit::<u16>::uninit(); STACK_WIDE_CAP];
+            for (dst, &src) in stack[..len].iter_mut().zip(bytes) {
+                dst.write(u16::from(src));
+            }
+            let wide = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), len) };
+            return Ok(HSTRING::from_wide(wide));
+        }
+        let mut wide = Vec::<u16>::new();
+        wide.try_reserve_exact(len)
+            .map_err(|_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer"))?;
+        wide.extend(bytes.iter().map(|&b| u16::from(b)));
+        return Ok(HSTRING::from_wide(&wide));
+    }
+
+    if kind == ffi::PyUnicode_2BYTE_KIND {
+        let len = unsafe { ffi::PyUnicode_GET_LENGTH(ptr) };
+        if len <= 0 {
+            return Ok(HSTRING::new());
+        }
+        let len = len as usize;
+        if u32::try_from(len).is_err()
+            || len
+                .checked_mul(size_of::<u16>())
+                .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(PyOverflowError::new_err(
+                "string length exceeds WinRT HSTRING limit",
+            ));
+        }
+        let data = unsafe { ffi::PyUnicode_DATA(ptr) };
+        if (data as usize).is_multiple_of(align_of::<u16>()) {
+            let wide = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), len) };
+            return Ok(HSTRING::from_wide(wide));
+        }
+        let mut wide = Vec::<u16>::new();
+        wide.try_reserve_exact(len)
+            .map_err(|_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer"))?;
+        let raw_u16 = data.cast::<u16>();
+        for i in 0..len {
+            wide.push(unsafe { ptr::read_unaligned(raw_u16.add(i)) });
+        }
+        return Ok(HSTRING::from_wide(&wide));
+    }
+
+    if kind == ffi::PyUnicode_4BYTE_KIND {
+        let len = unsafe { ffi::PyUnicode_GET_LENGTH(ptr) };
+        if len <= 0 {
+            return Ok(HSTRING::new());
+        }
+        let len = len as usize;
+        let data = unsafe { ffi::PyUnicode_DATA(ptr) }.cast::<u32>();
+        // Each UCS-4 code point encodes to at most 2 UTF-16 code units.
+        if len <= STACK_WIDE_CAP / 2 {
+            let mut stack = [MaybeUninit::<u16>::uninit(); STACK_WIDE_CAP];
+            let mut out = 0usize;
+            for i in 0..len {
+                let cp = unsafe { ptr::read_unaligned(data.add(i)) };
+                if cp <= 0xFFFF {
+                    stack[out].write(cp as u16);
+                    out += 1;
+                } else {
+                    let adj = cp - 0x10000;
+                    stack[out].write((0xD800 | (adj >> 10)) as u16);
+                    stack[out + 1].write((0xDC00 | (adj & 0x3FF)) as u16);
+                    out += 2;
+                }
+            }
+            let wide = unsafe { std::slice::from_raw_parts(stack.as_ptr().cast::<u16>(), out) };
+            return Ok(HSTRING::from_wide(wide));
+        }
+        let max_wide = len
+            .checked_mul(2)
+            .ok_or_else(|| PyOverflowError::new_err("UTF-16 string length overflow"))?;
+        let mut wide = Vec::<u16>::new();
+        wide.try_reserve_exact(max_wide)
+            .map_err(|_| PyOverflowError::new_err("failed to allocate UTF-16 string buffer"))?;
+        for i in 0..len {
+            let cp = unsafe { ptr::read_unaligned(data.add(i)) };
+            if cp <= 0xFFFF {
+                wide.push(cp as u16);
+            } else {
+                let adj = cp - 0x10000;
+                wide.push((0xD800 | (adj >> 10)) as u16);
+                wide.push((0xDC00 | (adj & 0x3FF)) as u16);
+            }
+        }
+        if u32::try_from(wide.len()).is_err() {
+            return Err(PyOverflowError::new_err(
+                "UTF-16 string length exceeds WinRT HSTRING u32 limit",
+            ));
+        }
+        return Ok(HSTRING::from_wide(&wide));
+    }
+
+    // Fallback (e.g., hypothetical unready legacy string on CPython 3.11).
+    let text = s.to_str()?;
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if u32::try_from(wide.len()).is_err() {
+        return Err(PyOverflowError::new_err(
+            "UTF-16 string length exceeds WinRT HSTRING u32 limit",
+        ));
+    }
+    Ok(HSTRING::from_wide(&wide))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_roundtrip_covers_all_python_unicode_kinds_and_edge_cases() {
+        Python::initialize();
+        Python::attach(|py| {
+            let cases = [
+                "",
+                "a",
+                "https://example.com:8080/path?q=1#frag",
+                "caf\u{00e9} na\u{00ef}ve \u{00ff}", // Latin-1 (1BYTE_KIND)
+                "a\0b\0\0c",                         // embedded NULs (1BYTE_KIND)
+                "你好世界\0テスト\u{2603}",          // BMP CJK + NUL + symbol (2BYTE_KIND)
+                "\u{feff}leading BOM BMP",           // leading U+FEFF (2BYTE_KIND)
+                "hello 😀🚀🎉\0world",               // astral emoji + NUL (4BYTE_KIND)
+                "\u{feff}😀 leading BOM astral",     // leading U+FEFF + astral (4BYTE_KIND)
+            ];
+            for case in cases {
+                let py_in = PyString::new(py, case);
+                let hs = py_str_to_hstring(&py_in).expect("py_str_to_hstring");
+                assert_eq!(&*hs, case.encode_utf16().collect::<Vec<u16>>().as_slice());
+                let py_out = hstring_to_py_str(py, &hs).expect("hstring_to_py_str");
+                assert_eq!(py_out.to_str().unwrap(), case);
+            }
+
+            // Long strings (> 512 chars) across 1BYTE, 2BYTE, and 4BYTE kinds.
+            let long_ascii = "x".repeat(600);
+            let long_latin1 = "\u{00e9}".repeat(600);
+            let long_bmp = "中".repeat(600);
+            let long_astral = "😀".repeat(600);
+            for long in [&long_ascii, &long_latin1, &long_bmp, &long_astral] {
+                let py_in = PyString::new(py, long);
+                let hs = py_str_to_hstring(&py_in).expect("long py_str_to_hstring");
+                assert_eq!(&*hs, long.encode_utf16().collect::<Vec<u16>>().as_slice());
+                let py_out = hstring_to_py_str(py, &hs).expect("long hstring_to_py_str");
+                assert_eq!(py_out.to_str().unwrap(), long.as_str());
+            }
+
+            // Boundary lengths around the 256-code-unit stack scratch threshold
+            // (255/256/257 for 1BYTE & 2BYTE; 127/128/129 for 4BYTE astral).
+            for len in [127usize, 128, 129, 255, 256, 257] {
+                for ch in ['a', '\u{00e9}', '中', '😀'] {
+                    let s: String = std::iter::repeat_n(ch, len).collect();
+                    let py_in = PyString::new(py, &s);
+                    let hs = py_str_to_hstring(&py_in).expect("boundary py_str_to_hstring");
+                    assert_eq!(&*hs, s.encode_utf16().collect::<Vec<u16>>().as_slice());
+                    let py_out = hstring_to_py_str(py, &hs).expect("boundary hstring_to_py_str");
+                    assert_eq!(py_out.to_str().unwrap(), s.as_str());
+                }
+            }
+
+            // Unpaired surrogates in HSTRING decode with U+FFFD replacement,
+            // matching HSTRING::to_string() (String::from_utf16_lossy).
+            let raw_unpaired =
+                HSTRING::from_wide(&[0x0061, 0xD800, 0x0062, 0xDC00, 0xD83D, 0xDE00]);
+            let py_out = hstring_to_py_str(py, &raw_unpaired).expect("unpaired surrogate");
+            assert_eq!(py_out.to_str().unwrap(), raw_unpaired.to_string());
+            assert_eq!(py_out.to_str().unwrap(), "a\u{fffd}b\u{fffd}😀");
+
+            // Python str containing a lone surrogate (2BYTE_KIND) encodes verbatim
+            // into HSTRING WTF-16 and decodes lossily to U+FFFD.
+            let py_lone = py
+                .eval(c"'\\ud800'", None, None)
+                .unwrap()
+                .cast_into::<PyString>()
+                .unwrap();
+            let hs_lone = py_str_to_hstring(&py_lone).expect("lone surrogate input");
+            assert_eq!(&*hs_lone, &[0xD800u16]);
+            assert_eq!(
+                hstring_to_py_str(py, &hs_lone).unwrap().to_str().unwrap(),
+                "\u{fffd}"
+            );
+        });
+    }
+}
