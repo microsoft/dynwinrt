@@ -5,13 +5,13 @@
 
 pub mod capability;
 mod completion;
-mod generated_unsafe;
 mod ir;
 mod javascript;
 mod model;
 mod project;
 mod python;
 mod typedef_inventory;
+pub mod unsafe_ir;
 
 use crate::com_metadata::{ComCoclassMeta, ComInterfaceMeta};
 
@@ -20,15 +20,15 @@ pub use completion::{
     generate_py_audio_completion_files, generate_py_audio_completion_files_with_session,
     validate_audio_completion,
 };
-pub use generated_unsafe::{
-    Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeGeneratedOutput, UnsafeInterfaceSupport,
-    generate_unsafe_interface_files, generate_unsafe_interface_files_with_metadata,
-    measure_stage2_coverage, render_unsafe_package_files, validate_unsafe_supports,
-    windows_relative_path_key,
-};
 pub use javascript::layout::{canonical_module_file_path, canonical_module_path};
 pub use javascript::render::ComGeneratedOutput;
 pub use python::{PyComGeneratedOutput, canonical_py_module_file_path, canonical_py_module_path};
+pub use unsafe_ir::{
+    Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeGeneratedOutput, UnsafeInterfaceSupport,
+    generate_unsafe_interface_files, generate_unsafe_interface_files_with_metadata,
+    measure_stage2_coverage, plan_unsafe_interface, plan_unsafe_interface_with_metadata,
+    render_unsafe_package_files, validate_unsafe_supports, windows_relative_path_key,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafeCleanupAvailability {

@@ -2650,7 +2650,7 @@ Windows.Win32.Media.PictureAcquisition,IPhotoAcquireProgressCB,00f2ce1e-935e-424
 Windows.Win32.Media.PictureAcquisition,IPhotoAcquireSettings,00f2b868-dd67-487c-9553-049240767e91,true,standard_derived,
 Windows.Win32.Media.PictureAcquisition,IPhotoAcquireSource,00f2c703-8613-4282-a53b-6ec59c5883ac,false,,missing_allocator
 Windows.Win32.Media.PictureAcquisition,IPhotoProgressActionCB,00f242d0-b206-4e7d-b4c1-4755bcbb9c9f,true,standard_derived,
-Windows.Win32.Media.PictureAcquisition,IPhotoProgressDialog,00f246f9-0750-4f08-9381-2cd8e906a4ae,false,,nested_pointer_lifetime
+Windows.Win32.Media.PictureAcquisition,IPhotoProgressDialog,00f246f9-0750-4f08-9381-2cd8e906a4ae,false,,safe_projection_incomplete
 Windows.Win32.Media.PictureAcquisition,IUserInputString,00f243a1-205b-45ba-ae26-abbc53aa7a6f,false,,missing_handle_ownership
 Windows.Win32.Media.Speech,IEnumSpObjectTokens,06b64f9e-7fda-11d2-b4f2-00c04f797396,true,standard_derived,
 Windows.Win32.Media.Speech,ISpAudio,c05c768f-fae8-4ec2-8e07-338321c12452,false,,external_pointee_storage
@@ -4561,8 +4561,8 @@ Windows.Win32.System.Diagnostics.Debug.ActiveScript,IActiveScriptWinRTErrorDebug
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IApplicationDebugger,51973c2a-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IApplicationDebuggerUI,51973c2b-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IBindEventHandler,63cdbcb0-c1b1-11d0-9336-00a0c90dcaa9,true,standard_derived,
-Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication11032,bdb3b5de-89f2-4e11-84a5-97445f941c7d,false,,nested_pointer_lifetime
-Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication11064,2039d958-4eeb-496a-87bb-2e5201eadeef,false,,nested_pointer_lifetime
+Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication11032,bdb3b5de-89f2-4e11-84a5-97445f941c7d,false,,safe_projection_incomplete
+Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication11064,2039d958-4eeb-496a-87bb-2e5201eadeef,false,,safe_projection_incomplete
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication32,51973c32-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplication64,4dedc754-04c7-4f10-9e60-16a390fe6e62,true,standard_derived,
 Windows.Win32.System.Diagnostics.Debug.ActiveScript,IDebugApplicationNode,51973c34-cb0c-11d0-b5c9-00a0244a0e7a,true,standard_derived,
@@ -5118,8 +5118,8 @@ Windows.Win32.System.Ole,IOleInPlaceActiveObject,00000117-0000-0000-c000-0000000
 Windows.Win32.System.Ole,IOleInPlaceFrame,00000116-0000-0000-c000-000000000046,true,exact_registry_dependent,
 Windows.Win32.System.Ole,IOleInPlaceObject,00000113-0000-0000-c000-000000000046,true,exact_registry_dependent,
 Windows.Win32.System.Ole,IOleInPlaceObjectWindowless,1c2056cc-5ef4-101b-8bc8-00aa003e3b29,true,exact_registry_dependent,
-Windows.Win32.System.Ole,IOleInPlaceSite,00000119-0000-0000-c000-000000000046,false,,nested_pointer_lifetime
-Windows.Win32.System.Ole,IOleInPlaceSiteEx,9c2cad80-3424-11cf-b670-00aa004cd6d8,false,,nested_pointer_lifetime
+Windows.Win32.System.Ole,IOleInPlaceSite,00000119-0000-0000-c000-000000000046,false,,safe_projection_incomplete
+Windows.Win32.System.Ole,IOleInPlaceSiteEx,9c2cad80-3424-11cf-b670-00aa004cd6d8,false,,safe_projection_incomplete
 Windows.Win32.System.Ole,IOleInPlaceSiteWindowless,922eada0-3424-11cf-b670-00aa004cd6d8,false,,missing_handle_ownership
 Windows.Win32.System.Ole,IOleInPlaceUIWindow,00000115-0000-0000-c000-000000000046,true,exact_registry_dependent,
 Windows.Win32.System.Ole,IOleItemContainer,0000011c-0000-0000-c000-000000000046,true,standard_derived,
