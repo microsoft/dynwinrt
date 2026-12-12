@@ -1104,14 +1104,14 @@ impl ElementPlan {
             if item.is_null_object() {
                 return Ok(ValidatedInput::Object(None));
             }
-            let Some(WinRTValue::Object(object)) =
-                crate::native_call::coerce_input_object(&self.typ, item)?
-            else {
+            let coerced = crate::native_call::coerce_input_object(&self.typ, item)?;
+            let effective = coerced.as_ref().unwrap_or(item);
+            let WinRTValue::Object(object) = effective else {
                 return Err(Error::InvalidCollectionValue(
                     "an object implementing the declared interface",
                 ));
             };
-            return Ok(ValidatedInput::Object(Some(object)));
+            return Ok(ValidatedInput::Object(Some(object.as_unknown().clone())));
         }
         if self.spec.is_hstring() {
             let WinRTValue::HString(value) = item else {

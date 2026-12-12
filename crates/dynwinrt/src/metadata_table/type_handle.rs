@@ -365,6 +365,12 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw output pointer into a `WinRTValue`.
+    ///
+    /// For COM object types, always returns a fail-closed `WinRTValue::Object`
+    /// with unknown provenance (`known_iid == GUID::zeroed()`,
+    /// `is_inspectable == false`) so caller-authored method signatures and
+    /// external callers never fabricate verified provenance without `QueryInterface`.
     pub fn from_out(&self, ptr: *mut std::ffi::c_void) -> crate::result::Result<WinRTValue> {
         unsafe {
             match self.kind {
@@ -391,7 +397,7 @@ impl TypeHandle {
                     if ptr.is_null() {
                         Ok(WinRTValue::Null)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -411,7 +417,7 @@ impl TypeHandle {
                         let iid = self.iid().unwrap();
                         make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -440,6 +446,12 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw `AbiValue` output into a `WinRTValue`.
+    ///
+    /// For COM object types, always returns a fail-closed `WinRTValue::Object`
+    /// with unknown provenance (`known_iid == GUID::zeroed()`,
+    /// `is_inspectable == false`) so caller-authored method signatures and
+    /// external callers never fabricate verified provenance without `QueryInterface`.
     pub fn from_out_value(&self, out: &AbiValue) -> crate::result::Result<WinRTValue> {
         use crate::result::Error;
         match (self.kind, out) {
@@ -478,7 +490,7 @@ impl TypeHandle {
                 if p.is_null() {
                     Ok(WinRTValue::Null)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 
@@ -500,7 +512,7 @@ impl TypeHandle {
                     let iid = self.iid().unwrap();
                     make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 

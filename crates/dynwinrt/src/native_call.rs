@@ -1374,14 +1374,24 @@ fn expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
     }
 }
 
-fn query_object_for_iid(
+enum ResolvedInputObject {
+    Null,
+    /// Provenance already matches the target IID; borrow the caller's pointer
+    /// directly with zero `QueryInterface`, `AddRef`, `Release`, or replacement.
+    Borrowed(*mut std::ffi::c_void),
+    /// `QueryInterface` returned a fresh `+1` pointer for the target IID.
+    Owned(windows_core::IUnknown),
+}
+
+#[inline]
+fn resolve_input_object_for_iid(
     iid: &GUID,
     expected_sig: impl FnOnce() -> String,
     value: &WinRTValue,
-) -> windows_core::Result<Option<windows_core::IUnknown>> {
+) -> windows_core::Result<ResolvedInputObject> {
     // Null objects are always allowed (`WinRTValue::Null` projects as a null pointer).
     if value.is_null_object() {
-        return Ok(None);
+        return Ok(ResolvedInputObject::Null);
     }
     // Raw pointers never satisfy a WinRT object parameter. Otherwise arbitrary
     // pointer bits could reach a typed COM slot without QueryInterface validation.
@@ -1399,9 +1409,12 @@ fn query_object_for_iid(
 
     let mut queried = std::ptr::null_mut();
     let hr = match value {
-        WinRTValue::Object(object) if !object.as_raw().is_null() => unsafe {
-            object.query(iid, &mut queried)
-        },
+        WinRTValue::Object(object) if !object.as_raw().is_null() => {
+            if object.matches_iid(iid) {
+                return Ok(ResolvedInputObject::Borrowed(object.as_raw()));
+            }
+            unsafe { object.query(iid, &mut queried) }
+        }
         WinRTValue::Async(async_info) if !async_info.info.as_raw().is_null() => unsafe {
             async_info.info.query(iid, &mut queried)
         },
@@ -1427,15 +1440,25 @@ fn query_object_for_iid(
             0x80004002u32 as i32,
         )));
     }
-    Ok(Some(unsafe { windows_core::IUnknown::from_raw(queried) }))
+    Ok(ResolvedInputObject::Owned(unsafe {
+        windows_core::IUnknown::from_raw(queried)
+    }))
 }
 
+#[inline]
 fn coerce_input_object_with_iid(
     iid: &GUID,
     expected_sig: impl FnOnce() -> String,
     value: &WinRTValue,
 ) -> windows_core::Result<Option<WinRTValue>> {
-    query_object_for_iid(iid, expected_sig, value).map(|obj| obj.map(WinRTValue::Object))
+    match resolve_input_object_for_iid(iid, expected_sig, value)? {
+        ResolvedInputObject::Null | ResolvedInputObject::Borrowed(_) => Ok(None),
+        ResolvedInputObject::Owned(queried) => Ok(Some(unsafe {
+            // Safety: `resolve_input_object_for_iid` obtained `queried` via a
+            // successful `QueryInterface(iid)`.
+            WinRTValue::object_from_verified_abi(queried, *iid, *iid == IInspectable::IID)
+        })),
+    }
 }
 
 pub(crate) fn coerce_input_object(
@@ -1967,7 +1990,7 @@ fn call_raw_getter_object(
     if out.is_null() {
         Ok(WinRTValue::Null)
     } else {
-        Ok(WinRTValue::Object(unsafe {
+        Ok(WinRTValue::object(unsafe {
             windows_core::IUnknown::from_raw(out)
         }))
     }
@@ -1982,11 +2005,19 @@ fn call_raw_setter_object(
     value: &WinRTValue,
     com_error_info: bool,
 ) -> windows_core::Result<()> {
-    let queried = query_object_for_iid(iid, expected_sig, value)?;
-    let raw = queried
-        .as_ref()
-        .map_or(std::ptr::null_mut(), windows_core::Interface::as_raw);
-    check_native_hresult(call::call_winrt_method_1(index, obj, raw), com_error_info)
+    match resolve_input_object_for_iid(iid, expected_sig, value)? {
+        ResolvedInputObject::Null => check_native_hresult(
+            call::call_winrt_method_1(index, obj, std::ptr::null_mut::<std::ffi::c_void>()),
+            com_error_info,
+        ),
+        ResolvedInputObject::Borrowed(raw) => {
+            check_native_hresult(call::call_winrt_method_1(index, obj, raw), com_error_info)
+        }
+        ResolvedInputObject::Owned(queried) => check_native_hresult(
+            call::call_winrt_method_1(index, obj, queried.as_raw()),
+            com_error_info,
+        ),
+    }
 }
 
 fn call_direct_receive_array<F>(
@@ -2741,6 +2772,7 @@ impl Method {
     }
 
     fn finalize_direct_value_0out(
+        &self,
         typ: &ParameterType,
         raw_ret: AbiValue,
     ) -> windows_core::Result<DirectResult> {
@@ -2752,6 +2784,7 @@ impl Method {
     }
 
     fn finalize_direct_value_1out(
+        &self,
         typ: &ParameterType,
         cleanup: OutputCleanup,
         raw_ret: AbiValue,
@@ -2815,7 +2848,7 @@ impl Method {
                 MethodReturn::Value { typ, .. } => {
                     mark_dispatched()?;
                     let raw = call::call_0in_value(self.info.index, obj, typ.abi_type());
-                    Self::finalize_direct_value_0out(typ, raw)
+                    self.finalize_direct_value_0out(typ, raw)
                 }
                 MethodReturn::CapturedHResult(_) => unreachable!(),
             },
@@ -2843,7 +2876,7 @@ impl Method {
                             out.out_ptr(),
                             typ.abi_type(),
                         );
-                        Self::finalize_direct_value_1out(typ, *cleanup, raw, param, out)
+                        self.finalize_direct_value_1out(typ, *cleanup, raw, param, out)
                     }
                     MethodReturn::CapturedHResult(_) => unreachable!(),
                 }
@@ -2869,7 +2902,7 @@ impl Method {
                         args.get_value(0),
                         typ.abi_type(),
                     );
-                    Self::finalize_direct_value_0out(typ, raw)
+                    self.finalize_direct_value_0out(typ, raw)
                 }
                 MethodReturn::CapturedHResult(_) => unreachable!(),
             },
@@ -2908,7 +2941,7 @@ impl Method {
                             out.out_ptr(),
                             typ.abi_type(),
                         );
-                        Self::finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
+                        self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
                     MethodReturn::CapturedHResult(_) => unreachable!(),
                 }
@@ -2936,7 +2969,7 @@ impl Method {
                         args.get_value(1),
                         typ.abi_type(),
                     );
-                    Self::finalize_direct_value_0out(typ, raw)
+                    self.finalize_direct_value_0out(typ, raw)
                 }
                 MethodReturn::CapturedHResult(_) => unreachable!(),
             },
@@ -2978,7 +3011,7 @@ impl Method {
                             out.out_ptr(),
                             typ.abi_type(),
                         );
-                        Self::finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
+                        self.finalize_direct_value_1out(typ, *cleanup, raw, out_param, out)
                     }
                     MethodReturn::CapturedHResult(_) => unreachable!(),
                 }
@@ -3565,6 +3598,7 @@ fn default_value_for_kind(table: &Arc<MetadataTable>, kind: TypeKind) -> WinRTVa
     }
 }
 
+#[inline]
 fn from_out_for_kind(
     table: &Arc<MetadataTable>,
     kind: TypeKind,
@@ -3578,7 +3612,7 @@ fn from_out_for_kind(
             if raw_ptr.is_null() {
                 Ok(WinRTValue::Null)
             } else {
-                Ok(WinRTValue::Object(unsafe {
+                Ok(WinRTValue::object(unsafe {
                     windows_core::IUnknown::from_raw(raw_ptr)
                 }))
             }
@@ -4616,7 +4650,7 @@ mod tests {
 
         let table = MetadataTable::new();
         let expected_type = table.interface(IStringable::IID);
-        let value = WinRTValue::Object(default_interface.cast()?);
+        let value = WinRTValue::object(default_interface.cast()?);
         let coerced = coerce_input_object(&expected_type, &value)?
             .expect("interface parameters must be coerced");
         assert_eq!(
@@ -4890,7 +4924,7 @@ mod tests {
         let array_type = table.array(&element_type);
         let value = WinRTValue::Array(crate::array::ArrayData::from_values(
             element_type,
-            &[WinRTValue::Object(default_interface.cast()?)],
+            &[WinRTValue::object(default_interface.cast()?)],
         ));
         let coerced = coerce_input_array(&array_type, &value)?
             .expect("object array elements must be coerced");
@@ -5132,7 +5166,7 @@ mod tests {
         assert_eq!(h_u64.call_getter_u64(raw).unwrap(), u64::MAX);
 
         // Object setter coerces to expected interface IID, handles Null, and rejects RawPtr/scalars.
-        let uri_val = WinRTValue::Object(uri_default.cast()?);
+        let uri_val = WinRTValue::object(uri_default.cast()?);
         h_set_str.call_setter_object(raw, &uri_val).unwrap();
         assert_eq!(target.obj_ptr.get(), uri_stringable.as_raw());
         h_set_obj.call_setter_object(raw, &uri_val).unwrap();
@@ -5990,6 +6024,557 @@ mod tests {
             ],
         )?;
         assert!(matches!(res, Some(WinRTValue::I32(15))));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_known_iid_and_is_inspectable_elide_qi_and_fail_closed() -> windows_core::Result<()>
+    {
+        use std::ffi::c_void;
+        use std::sync::atomic::AtomicUsize;
+        use windows_core::{HRESULT, IUnknown};
+
+        const IID_CUSTOM_COM: GUID = GUID::from_u128(0x11112222_3333_4444_5555_666677778888);
+        const IID_CUSTOM_WINRT: GUID = GUID::from_u128(0x22223333_4444_5555_6666_777788889999);
+        const IID_OTHER_IFACE: GUID = GUID::from_u128(0x33334444_5555_6666_7777_88889999aaaa);
+        const IID_CUSTOM_DELEGATE: GUID = GUID::from_u128(0x44445555_6666_7777_8888_9999aaaabbbb);
+        const PIID_TYPED_EVENT_HANDLER: GUID =
+            GUID::from_u128(0x9de1c534_6ae1_11e0_84e1_18a905bcc53f);
+
+        #[repr(C)]
+        struct CountingComVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            slot3_get_iids:
+                unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut GUID) -> HRESULT,
+            slot4_get_name: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            slot5_get_trust: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+            slot6_accept_obj_ret_bool:
+                unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
+            slot7_get_self_obj: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+            slot8_set_obj: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct CountingComObj {
+            vtbl: *const CountingComVtbl,
+            refs: AtomicU32,
+            implements_inspectable: bool,
+            supported_iid: GUID,
+            qi_calls: Arc<AtomicUsize>,
+            last_received_arg: Arc<AtomicUsize>,
+        }
+
+        unsafe extern "system" fn c_qi(
+            this: *mut c_void,
+            iid: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<CountingComObj>() };
+            obj.qi_calls.fetch_add(1, Ordering::SeqCst);
+            let requested = unsafe { *iid };
+            let ok = requested == IUnknown::IID
+                || requested == obj.supported_iid
+                || (obj.implements_inspectable && requested == IInspectable::IID);
+            if ok {
+                obj.refs.fetch_add(1, Ordering::SeqCst);
+                unsafe { *out = this };
+                HRESULT(0)
+            } else {
+                unsafe { *out = std::ptr::null_mut() };
+                HRESULT(0x80004002u32 as i32) // E_NOINTERFACE
+            }
+        }
+
+        unsafe extern "system" fn c_add_ref(this: *mut c_void) -> u32 {
+            unsafe { &*this.cast::<CountingComObj>() }
+                .refs
+                .fetch_add(1, Ordering::SeqCst)
+                + 1
+        }
+
+        unsafe extern "system" fn c_release(this: *mut c_void) -> u32 {
+            let obj = unsafe { &*this.cast::<CountingComObj>() };
+            let prev = obj.refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(unsafe { Box::from_raw(this.cast::<CountingComObj>()) });
+                0
+            } else {
+                prev - 1
+            }
+        }
+
+        unsafe extern "system" fn c_stub_iids(
+            _: *mut c_void,
+            _: *mut u32,
+            _: *mut *mut GUID,
+        ) -> HRESULT {
+            HRESULT(0x80004001u32 as i32)
+        }
+        unsafe extern "system" fn c_stub_name(_: *mut c_void, _: *mut *mut c_void) -> HRESULT {
+            HRESULT(0x80004001u32 as i32)
+        }
+        unsafe extern "system" fn c_stub_trust(_: *mut c_void, _: *mut i32) -> HRESULT {
+            HRESULT(0x80004001u32 as i32)
+        }
+        unsafe extern "system" fn c_accept_obj(
+            this: *mut c_void,
+            arg: *mut c_void,
+            out: *mut bool,
+        ) -> HRESULT {
+            let obj = unsafe { &*this.cast::<CountingComObj>() };
+            obj.last_received_arg.store(arg as usize, Ordering::SeqCst);
+            unsafe { *out = !arg.is_null() };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn c_get_self(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+            let obj = unsafe { &*this.cast::<CountingComObj>() };
+            obj.refs.fetch_add(1, Ordering::SeqCst);
+            unsafe { *out = this };
+            HRESULT(0)
+        }
+        unsafe extern "system" fn c_set_obj(this: *mut c_void, arg: *mut c_void) -> HRESULT {
+            let obj = unsafe { &*this.cast::<CountingComObj>() };
+            obj.last_received_arg.store(arg as usize, Ordering::SeqCst);
+            HRESULT(0)
+        }
+
+        static VTBL: CountingComVtbl = CountingComVtbl {
+            qi: c_qi,
+            add_ref: c_add_ref,
+            release: c_release,
+            slot3_get_iids: c_stub_iids,
+            slot4_get_name: c_stub_name,
+            slot5_get_trust: c_stub_trust,
+            slot6_accept_obj_ret_bool: c_accept_obj,
+            slot7_get_self_obj: c_get_self,
+            slot8_set_obj: c_set_obj,
+        };
+
+        let make_mock = |supported_iid: GUID, implements_inspectable: bool| {
+            let qi_calls = Arc::new(AtomicUsize::new(0));
+            let last_arg = Arc::new(AtomicUsize::new(0));
+            let raw = Box::into_raw(Box::new(CountingComObj {
+                vtbl: &VTBL,
+                refs: AtomicU32::new(1),
+                implements_inspectable,
+                supported_iid,
+                qi_calls: Arc::clone(&qi_calls),
+                last_received_arg: Arc::clone(&last_arg),
+            }));
+            let unk = unsafe { IUnknown::from_raw(raw.cast()) };
+            (unk, qi_calls, last_arg)
+        };
+
+        let table = MetadataTable::new();
+        let winrt_rc = table.runtime_class(
+            "Tests.MockWinRtClass".to_string(),
+            &table.interface(IID_CUSTOM_WINRT),
+        );
+        let winrt_iface = table.interface(IID_CUSTOM_WINRT);
+        let object_ty = table.object();
+        let delegate_ty = table.delegate(IID_CUSTOM_DELEGATE);
+        let ivector_str = table.parameterized(
+            &table.generic(crate::metadata_table::IVECTOR, 1),
+            &[table.hstring()],
+        );
+        let typed_event_handler = table.parameterized(
+            &table.generic(PIID_TYPED_EVENT_HANDLER, 2),
+            &[table.object(), table.object()],
+        );
+
+        // Build WinRT host interface with methods at slots 6, 7, 8.
+        let equals_like = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            6,
+            crate::MethodSignature::new(&table)
+                .add_in(winrt_rc.clone())
+                .add_out(table.bool_type()),
+        );
+        let inspectable_in = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            6,
+            crate::MethodSignature::new(&table)
+                .add_in(object_ty.clone())
+                .add_out(table.bool_type()),
+        );
+        let get_object_out = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(object_ty.clone()),
+        );
+        let get_activation_factory_out = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table)
+                .add_out(table.interface(windows::Win32::System::WinRT::IActivationFactory::IID)),
+        );
+        let get_winrt_rc = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(winrt_rc.clone()),
+        );
+        let get_winrt_iface = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(winrt_iface.clone()),
+        );
+        let get_delegate = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(delegate_ty.clone()),
+        );
+        let get_ivector = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(ivector_str.clone()),
+        );
+        let get_typed_event_handler = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            7,
+            crate::MethodSignature::new(&table).add_out(typed_event_handler.clone()),
+        );
+        let set_winrt_iface = crate::MethodHandle::from_signature(
+            Arc::clone(&table),
+            8,
+            crate::MethodSignature::new(&table).add_in(winrt_iface.clone()),
+        );
+
+        let (host, _, host_last_arg) = make_mock(IID_CUSTOM_WINRT, true);
+
+        // 0. ComObject::from_verified_abi forces is_inspectable=false when known_iid is zeroed.
+        let (zero_unk, _, _) = make_mock(IID_CUSTOM_WINRT, true);
+        let zero_val =
+            unsafe { WinRTValue::object_from_verified_abi(zero_unk, GUID::zeroed(), true) };
+        let WinRTValue::Object(zero_obj) = &zero_val else {
+            panic!("expected Object");
+        };
+        assert_eq!(zero_obj.known_iid(), GUID::zeroed());
+        assert!(!zero_obj.is_inspectable());
+
+        // 1. Matching known_iid triggers 0 QueryInterface calls in coerce_input_object,
+        //    invoke_single (Uri::Equals shape), and call_setter_object.
+        let (arg_winrt, arg_winrt_qis, _) = make_mock(IID_CUSTOM_WINRT, true);
+        let expected_raw = arg_winrt.as_raw() as usize;
+        let verified_winrt =
+            unsafe { WinRTValue::object_from_verified_abi(arg_winrt, IID_CUSTOM_WINRT, false) };
+        assert!(coerce_input_object(&winrt_rc, &verified_winrt)?.is_none());
+        assert_eq!(arg_winrt_qis.load(Ordering::SeqCst), 0);
+
+        let eq_res = equals_like
+            .invoke_single(host.as_raw(), std::slice::from_ref(&verified_winrt))
+            .unwrap();
+        assert!(matches!(eq_res, Some(WinRTValue::Bool(true))));
+        assert_eq!(host_last_arg.load(Ordering::SeqCst), expected_raw);
+        assert_eq!(arg_winrt_qis.load(Ordering::SeqCst), 0);
+
+        set_winrt_iface
+            .call_setter_object(host.as_raw(), &verified_winrt)
+            .unwrap();
+        assert_eq!(arg_winrt_qis.load(Ordering::SeqCst), 0);
+
+        // 2. Unknown (GUID::zeroed()) and mismatched known_iid trigger exactly 1 QI call.
+        let (unknown_unk, unknown_qis, _) = make_mock(IID_CUSTOM_WINRT, true);
+        let unknown_val = WinRTValue::object(unknown_unk);
+        assert!(coerce_input_object(&winrt_iface, &unknown_val)?.is_some());
+        assert_eq!(unknown_qis.load(Ordering::SeqCst), 1);
+
+        let (mismatched_unk, mismatched_qis, _) = make_mock(IID_CUSTOM_WINRT, true);
+        let mismatched_val =
+            unsafe { WinRTValue::object_from_verified_abi(mismatched_unk, IID_OTHER_IFACE, false) };
+        assert!(coerce_input_object(&winrt_iface, &mismatched_val)?.is_some());
+        assert_eq!(mismatched_qis.load(Ordering::SeqCst), 1);
+
+        // 3. IUnknown-only object (known_iid = IID_CUSTOM_COM, is_inspectable = false)
+        //    passed to IInspectable MUST run 1 QI(IInspectable) and fail closed with E_NOINTERFACE.
+        let (com_only_unk, com_only_qis, _) = make_mock(IID_CUSTOM_COM, false);
+        let com_only_val =
+            unsafe { WinRTValue::object_from_verified_abi(com_only_unk, IID_CUSTOM_COM, false) };
+        let err = inspectable_in
+            .invoke_single(host.as_raw(), std::slice::from_ref(&com_only_val))
+            .expect_err("IUnknown-only object must not bypass IInspectable QI");
+        assert_eq!(com_only_qis.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            err,
+            crate::Error::WindowsError(e) if e.code() == HRESULT(0x80004002u32 as i32)
+        ));
+
+        // Passing the same IUnknown-only object to a matching IID_CUSTOM_COM parameter triggers 0 QIs!
+        assert!(coerce_input_object(&table.interface(IID_CUSTOM_COM), &com_only_val)?.is_none());
+        assert_eq!(com_only_qis.load(Ordering::SeqCst), 1);
+
+        // 4. Caller-authored FFI method outputs ALWAYS stay fail-closed unverified
+        //    (known_iid == GUID::zeroed(), is_inspectable == false) across Object,
+        //    Interface, RuntimeClass, Delegate, Parameterized, Classic COM, and public
+        //    TypeHandle::from_out / from_out_value!
+        //    Passing an ABI-compatible mismatched pointer returned by a caller-authored
+        //    signature into another method MUST execute QueryInterface and fail closed
+        //    with E_NOINTERFACE.
+        let (mismatched_rc_prod, mismatched_rc_qis, _) = make_mock(IID_OTHER_IFACE, false);
+        let produced_rc = get_winrt_rc
+            .call_getter_object(mismatched_rc_prod.as_raw())
+            .unwrap();
+        let WinRTValue::Object(rc_obj) = &produced_rc else {
+            panic!("expected Object from call_getter_object");
+        };
+        assert_eq!(rc_obj.known_iid(), GUID::zeroed());
+        assert!(!rc_obj.is_inspectable());
+        // Even though `get_winrt_rc` declared `winrt_rc` (`IID_CUSTOM_WINRT`),
+        // `mismatched_rc_prod` only supports `IID_OTHER_IFACE` -> MUST run QI and fail closed!
+        let err = equals_like
+            .invoke_single(host.as_raw(), std::slice::from_ref(&produced_rc))
+            .expect_err("caller-authored method output must not bypass QI on mismatched pointer");
+        assert_eq!(mismatched_rc_qis.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            err,
+            crate::Error::WindowsError(e) if e.code() == HRESULT(0x80004002u32 as i32)
+        ));
+
+        for (label, handle) in [
+            ("Object", &get_object_out),
+            ("IActivationFactory", &get_activation_factory_out),
+            ("Interface", &get_winrt_iface),
+            ("Delegate", &get_delegate),
+            ("IVector<HSTRING>", &get_ivector),
+            ("TypedEventHandler", &get_typed_event_handler),
+        ] {
+            let (prod, prod_qis, _) = make_mock(IID_OTHER_IFACE, false);
+            let out = handle.invoke_single(prod.as_raw(), &[]).unwrap().unwrap();
+            let WinRTValue::Object(obj) = &out else {
+                panic!("expected Object from {label}");
+            };
+            assert_eq!(
+                obj.known_iid(),
+                GUID::zeroed(),
+                "{label} output must stay fail-closed"
+            );
+            assert!(
+                !obj.is_inspectable(),
+                "{label} output must not mark is_inspectable"
+            );
+            assert!(
+                inspectable_in
+                    .invoke_single(host.as_raw(), std::slice::from_ref(&out))
+                    .is_err(),
+                "{label} non-IInspectable output must fail closed on IInspectable"
+            );
+            assert_eq!(prod_qis.load(Ordering::SeqCst), 1);
+        }
+
+        // Classic COM output (`lower_completed_method`) also returns fail-closed unverified provenance.
+        let com_getter = lower_completed_method(
+            &table,
+            7,
+            vec![(
+                ParamKind::Out,
+                ParameterType::winrt(table.interface(IID_CUSTOM_COM)),
+                OutputCleanup::ComRelease,
+            )],
+            MethodReturn::HResult,
+            None,
+        );
+        let (com_prod, com_prod_qis, _) = make_mock(IID_OTHER_IFACE, false);
+        let com_out = com_getter
+            .call_dynamic_single(com_prod.as_raw(), &[])?
+            .expect("Classic COM output");
+        let WinRTValue::Object(com_out_obj) = &com_out else {
+            panic!("expected Object from Classic COM getter");
+        };
+        assert_eq!(com_out_obj.known_iid(), GUID::zeroed());
+        assert!(!com_out_obj.is_inspectable());
+        assert!(coerce_input_object(&table.interface(IID_CUSTOM_COM), &com_out).is_err());
+        assert_eq!(com_prod_qis.load(Ordering::SeqCst), 1);
+
+        // Safe public TypeHandle::from_out / from_out_value MUST fail closed with unknown provenance.
+        for ty in [&object_ty, &winrt_iface, &winrt_rc, &ivector_str] {
+            let (raw_a, _, _) = make_mock(IID_CUSTOM_WINRT, false);
+            let out_a = ty.from_out(raw_a.into_raw()).unwrap();
+            let WinRTValue::Object(obj_a) = out_a else {
+                panic!("expected Object from TypeHandle::from_out");
+            };
+            assert_eq!(obj_a.known_iid(), GUID::zeroed());
+            assert!(!obj_a.is_inspectable());
+
+            let (raw_b, _, _) = make_mock(IID_CUSTOM_WINRT, false);
+            let out_b = ty
+                .from_out_value(&AbiValue::Pointer(raw_b.into_raw()))
+                .unwrap();
+            let WinRTValue::Object(obj_b) = out_b else {
+                panic!("expected Object from TypeHandle::from_out_value");
+            };
+            assert_eq!(obj_b.known_iid(), GUID::zeroed());
+            assert!(!obj_b.is_inspectable());
+        }
+
+        // 5. Genuine provenance source #1: live QueryInterface (ComObject::query_interface / WinRTValue::cast).
+        //    Elides QI on matching IID (0 QIs), marks is_inspectable ONLY when iid == IInspectable::IID,
+        //    and NEVER inherits is_inspectable onto non-IInspectable IIDs.
+        let iact_iid = windows::Win32::System::WinRT::IActivationFactory::IID;
+        let (no_promote_unk, _, _) = make_mock(iact_iid, false);
+        let no_promote =
+            unsafe { crate::ComObject::from_verified_abi(no_promote_unk, iact_iid, false) };
+        assert_eq!(no_promote.known_iid(), iact_iid);
+        assert!(!no_promote.is_inspectable());
+
+        let (qi_src, qi_src_qis, _) = make_mock(IID_CUSTOM_WINRT, true);
+        let qi_custom = WinRTValue::query_interface(&qi_src, &IID_CUSTOM_WINRT).unwrap();
+        assert_eq!(qi_src_qis.load(Ordering::SeqCst), 1);
+        let WinRTValue::Object(qi_custom_obj) = &qi_custom else {
+            panic!("expected Object");
+        };
+        assert_eq!(qi_custom_obj.known_iid(), IID_CUSTOM_WINRT);
+        assert!(!qi_custom_obj.is_inspectable());
+        // Passing qi_custom to matching IID_CUSTOM_WINRT triggers 0 additional QIs!
+        assert!(matches!(
+            equals_like
+                .invoke_single(host.as_raw(), std::slice::from_ref(&qi_custom))
+                .unwrap(),
+            Some(WinRTValue::Bool(true))
+        ));
+        assert_eq!(qi_src_qis.load(Ordering::SeqCst), 1);
+        // Passing qi_custom (is_inspectable=false) to IInspectable triggers 1 QI!
+        assert!(matches!(
+            inspectable_in
+                .invoke_single(host.as_raw(), std::slice::from_ref(&qi_custom))
+                .unwrap(),
+            Some(WinRTValue::Bool(true))
+        ));
+        assert_eq!(qi_src_qis.load(Ordering::SeqCst), 2);
+
+        let casted_inspectable = qi_custom.cast(&IInspectable::IID).unwrap();
+        assert_eq!(qi_src_qis.load(Ordering::SeqCst), 3);
+        let WinRTValue::Object(casted_insp_obj) = &casted_inspectable else {
+            panic!("expected Object");
+        };
+        assert_eq!(casted_insp_obj.known_iid(), IInspectable::IID);
+        assert!(casted_insp_obj.is_inspectable());
+        // Passing casted_inspectable to IInspectable triggers 0 additional QIs!
+        let _ = inspectable_in
+            .invoke_single(host.as_raw(), std::slice::from_ref(&casted_inspectable))
+            .unwrap();
+        assert_eq!(qi_src_qis.load(Ordering::SeqCst), 3);
+
+        // Casting FROM an is_inspectable=true object to an arbitrary IID does NOT inherit is_inspectable!
+        let casted_back = casted_inspectable.cast(&IID_CUSTOM_WINRT).unwrap();
+        let WinRTValue::Object(casted_back_obj) = &casted_back else {
+            panic!("expected Object");
+        };
+        assert_eq!(casted_back_obj.known_iid(), IID_CUSTOM_WINRT);
+        assert!(!casted_back_obj.is_inspectable());
+
+        // ComObject::query_interface(&obj, &IActivationFactory::IID) sets is_inspectable = false.
+        let (qi_act_src, _, _) = make_mock(iact_iid, true);
+        let qi_act = crate::ComObject::query_interface(&qi_act_src, &iact_iid).unwrap();
+        assert_eq!(qi_act.known_iid(), iact_iid);
+        assert!(!qi_act.is_inspectable());
+
+        // 6. Genuine provenance source #2: Windows OS activation APIs (`ro_get_activation_factory_2`).
+        let os_factory = crate::ro_get_activation_factory_2(h!("Windows.Foundation.Uri")).unwrap();
+        let WinRTValue::Object(os_factory_obj) = &os_factory else {
+            panic!("expected Object from ro_get_activation_factory_2");
+        };
+        assert_eq!(os_factory_obj.known_iid(), iact_iid);
+        assert!(os_factory_obj.is_inspectable());
+        assert!(coerce_input_object(&table.interface(iact_iid), &os_factory)?.is_none());
+        assert!(coerce_input_object(&object_ty, &os_factory)?.is_none());
+
+        // 7. Genuine provenance source #3: statically-typed windows-rs objects (`box_property_value`, `copy_to_ibuffer`).
+        let boxed_pv = crate::box_property_value(&crate::PropertyValueData::Int32(42)).unwrap();
+        let WinRTValue::Object(boxed_pv_obj) = &boxed_pv else {
+            panic!("expected Object from box_property_value");
+        };
+        assert_eq!(boxed_pv_obj.known_iid(), IInspectable::IID);
+        assert!(boxed_pv_obj.is_inspectable());
+        assert!(coerce_input_object(&object_ty, &boxed_pv)?.is_none());
+
+        let ibuf = crate::copy_to_ibuffer(&[1, 2, 3]).unwrap();
+        let WinRTValue::Object(ibuf_obj) = &ibuf else {
+            panic!("expected Object from copy_to_ibuffer");
+        };
+        assert_eq!(
+            ibuf_obj.known_iid(),
+            <windows::Storage::Streams::IBuffer as Interface>::IID
+        );
+        assert!(ibuf_obj.is_inspectable());
+        assert!(coerce_input_object(&object_ty, &ibuf)?.is_none());
+
+        // 8. Genuine provenance source #4: our Rust COM collection implementations
+        //    (`create_vector_value_from_values`, `create_map_value_from_values`) carry
+        //    verified `(iids.iterable, is_inspectable = true)` for their offset-0 vtable,
+        //    eliding QI on IIterable<T> and IInspectable while still running QI to adjust
+        //    to offset-1 IVector<T> / IMap<K, V>.
+        let vec_iids = table.vector_iids(&table.hstring());
+        let dyn_vec = crate::vector::create_vector_value_from_values(
+            &[WinRTValue::HString(windows_core::HSTRING::from("item"))],
+            &table.hstring(),
+            vec_iids.clone(),
+        )
+        .unwrap();
+        let WinRTValue::Object(dyn_vec_obj) = &dyn_vec else {
+            panic!("expected Object from create_vector_value_from_values");
+        };
+        assert_eq!(dyn_vec_obj.known_iid(), vec_iids.iterable);
+        assert!(dyn_vec_obj.is_inspectable());
+        assert!(coerce_input_object(&table.interface(vec_iids.iterable), &dyn_vec)?.is_none());
+        assert!(coerce_input_object(&object_ty, &dyn_vec)?.is_none());
+        // Coercing to IVector<HSTRING> MUST run QI to adjust from offset 0 to offset 1!
+        let as_ivector = coerce_input_object(&ivector_str, &dyn_vec)?
+            .expect("IVector<T> requires offset adjustment QI from IIterable<T>");
+        assert_ne!(
+            as_ivector.as_object().unwrap().as_raw(),
+            dyn_vec_obj.as_raw()
+        );
+
+        let map_iids = table.map_iids(&table.hstring(), &table.i32_type());
+        let dyn_map = crate::map::create_map_value_from_values(
+            &[(
+                WinRTValue::HString(windows_core::HSTRING::from("k")),
+                WinRTValue::I32(1),
+            )],
+            &table.hstring(),
+            &table.i32_type(),
+            map_iids.clone(),
+        )
+        .unwrap();
+        let WinRTValue::Object(dyn_map_obj) = &dyn_map else {
+            panic!("expected Object from create_map_value_from_values");
+        };
+        assert_eq!(dyn_map_obj.known_iid(), map_iids.iterable);
+        assert!(dyn_map_obj.is_inspectable());
+        assert!(coerce_input_object(&table.interface(map_iids.iterable), &dyn_map)?.is_none());
+        assert!(coerce_input_object(&object_ty, &dyn_map)?.is_none());
+        let as_imap = coerce_input_object(&table.interface(map_iids.map), &dyn_map)?
+            .expect("IMap<K, V> requires offset adjustment QI from IIterable<KVP>");
+        assert_ne!(as_imap.as_object().unwrap().as_raw(), dyn_map_obj.as_raw());
+
+        // 9. Dynamic delegates stay fail-closed unverified (GUID::zeroed(), !is_inspectable()).
+        let del_static = crate::delegate::try_create_delegate_value(
+            IID_CUSTOM_DELEGATE,
+            vec![],
+            Box::new(|_| HRESULT(0)),
+        )
+        .unwrap();
+        let WinRTValue::Object(del_static_obj) = &del_static else {
+            panic!("expected Object from try_create_delegate_value");
+        };
+        assert_eq!(del_static_obj.known_iid(), GUID::zeroed());
+        assert!(!del_static_obj.is_inspectable());
+
+        let del_sig = crate::delegate::try_create_delegate_value_with_signature(
+            IID_CUSTOM_DELEGATE,
+            crate::MethodSignature::new(&table),
+            crate::delegate::DelegateThreadingPolicy::Agile,
+            Box::new(|_| Ok(Vec::new())),
+        )
+        .unwrap();
+        let WinRTValue::Object(del_sig_obj) = &del_sig else {
+            panic!("expected Object from try_create_delegate_value_with_signature");
+        };
+        assert_eq!(del_sig_obj.known_iid(), GUID::zeroed());
+        assert!(!del_sig_obj.is_inspectable());
+
         Ok(())
     }
 }

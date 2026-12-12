@@ -286,10 +286,10 @@ impl DynWinRTMethodHandle {
     let result = match args.as_slice() {
       [] => invoke_single_or_first(&self.0, raw, &[]),
       [arg0] => {
-        // Clone into a stack-local owner so synchronous JS reentrancy calling
-        // `arg.release()` cannot free the argument's HSTRING/IUnknown mid-call.
-        let single_arg = arg0.clone_checked_winrt_value()?;
-        invoke_single_or_first(&self.0, raw, std::slice::from_ref(&single_arg))
+        // Borrow under `ActiveBorrowGuard` (zero COM AddRef/Release) while
+        // pinning physical lifetime across any synchronous JS reentrant `arg.release()`.
+        let borrowed_arg = arg0.borrow_checked_winrt_value()?;
+        invoke_single_or_first(&self.0, raw, std::slice::from_ref(&*borrowed_arg))
       }
       [arg0, arg1] => {
         let owned_args = [
@@ -664,10 +664,10 @@ impl DynWinRTMethodHandle {
   pub fn set_obj(&self, env: Env, obj: &DynWinRTValue, value: &DynWinRTValue) -> napi::Result<()> {
     let receiver = borrow_object_receiver(env, &self.0, obj, "set_obj: not an Object")?;
     let _leases = com_value::collect_invocation_leases(&[value])?;
-    let owned_arg = value.clone_checked_winrt_value()?;
+    let borrowed_arg = value.borrow_checked_winrt_value()?;
     self
       .0
-      .call_setter_object(receiver.as_raw(), &owned_arg)
+      .call_setter_object(receiver.as_raw(), &borrowed_arg)
       .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
 
@@ -805,14 +805,14 @@ impl DynWinRTMethodHandle {
     arg: &DynWinRTValue,
   ) -> napi::Result<DynWinRTValue> {
     let _leases = com_value::collect_invocation_leases(&[arg])?;
-    let owned_arg = arg.clone_checked_winrt_value()?;
+    let borrowed_arg = arg.borrow_checked_winrt_value()?;
     invoke_single_value(
       env,
       &self.0,
       obj,
       "invoke_obj: not an Object",
       "invoke_obj: no result",
-      std::slice::from_ref(&owned_arg),
+      std::slice::from_ref(&*borrowed_arg),
     )
   }
 
@@ -826,10 +826,10 @@ impl DynWinRTMethodHandle {
   ) -> napi::Result<bool> {
     let receiver = borrow_object_receiver(env, &self.0, obj, "invoke_obj_to_bool: not an Object")?;
     let _leases = com_value::collect_invocation_leases(&[arg])?;
-    let owned_arg = arg.clone_checked_winrt_value()?;
+    let borrowed_arg = arg.borrow_checked_winrt_value()?;
     let result = self
       .0
-      .invoke_single(receiver.as_raw(), std::slice::from_ref(&owned_arg))
+      .invoke_single(receiver.as_raw(), std::slice::from_ref(&*borrowed_arg))
       .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))?
       .ok_or_else(|| napi::Error::from_reason("invoke_obj_to_bool: no result"))?;
     match result {
@@ -993,7 +993,7 @@ mod tests {
       release_calls: AtomicUsize::new(0),
       qi_calls: AtomicUsize::new(0),
     }));
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
       IUnknown::from_raw(raw.cast())
     }));
     let table = dynwinrt::MetadataTable::new();
@@ -1315,7 +1315,7 @@ mod tests {
       add_ref_calls: AtomicUsize::new(0),
       destroyed: Arc::clone(&released_flag),
     }));
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
       IUnknown::from_raw(raw.cast())
     }));
     let table = dynwinrt::MetadataTable::new();
@@ -1451,7 +1451,7 @@ mod tests {
     // 1. Reentrant `value.release()` inside AddRef during `clone_checked_winrt_value`.
     {
       let (raw, destroyed) = make_obj(true, false);
-      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
         IUnknown::from_raw(raw.cast())
       }));
       unsafe { &*raw }.owner_value.set(&value);
@@ -1468,7 +1468,7 @@ mod tests {
     // 2. Reentrant `value.release()` inside AddRef during `get_runtime_class_name` (`checked_as_object`).
     {
       let (raw, destroyed) = make_obj(true, false);
-      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
         IUnknown::from_raw(raw.cast())
       }));
       unsafe { &*raw }.owner_value.set(&value);
@@ -1510,7 +1510,7 @@ mod tests {
     // 4a. Reentrant `value.release()` inside AddRef during `admit_com_input` inside `to_com_value`.
     {
       let (raw, destroyed) = make_obj(true, false);
-      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
         IUnknown::from_raw(raw.cast())
       }));
       unsafe { &*raw }.owner_value.set(&value);
@@ -1526,7 +1526,7 @@ mod tests {
     // 4b. Reentrant `value.release()` inside AddRef during `to_com_value`'s direct WinRt clone.
     {
       let (raw, destroyed) = make_obj(true, false);
-      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unsafe {
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unsafe {
         IUnknown::from_raw(raw.cast())
       }));
       value.set_input_bindings(None);
@@ -1541,5 +1541,91 @@ mod tests {
       drop(com_val);
       assert_eq!(destroyed.load(Ordering::SeqCst), 1);
     }
+  }
+
+  #[test]
+  fn cast_native_and_borrowed_arg_elide_qi_and_preserve_independent_ownership() {
+    let raw = Box::into_raw(Box::new(CountingObject {
+      vtbl: &COUNTING_VTBL,
+      refs: AtomicU32::new(1),
+      add_ref_calls: AtomicUsize::new(0),
+      release_calls: AtomicUsize::new(0),
+      qi_calls: AtomicUsize::new(0),
+    }));
+    // Acquire verified provenance through real QueryInterface (1 QI, 1 AddRef).
+    let root = unsafe { IUnknown::from_raw(raw.cast()) };
+    let queried = dynwinrt::WinRTValue::query_interface(&root, &TARGET_IID).unwrap();
+    drop(root);
+    let value = DynWinRTValue::new(queried);
+    let base_qi = unsafe { &*raw }.qi_calls.load(Ordering::Relaxed);
+    let base_addref = unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed);
+    let base_release = unsafe { &*raw }.release_calls.load(Ordering::Relaxed);
+    assert_eq!(base_qi, 1);
+
+    // 1. Borrowing as an argument does 0 AddRef / 0 Release and retains verified provenance.
+    {
+      let borrowed = value.borrow_checked_winrt_value().unwrap();
+      assert_eq!(
+        unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed),
+        base_addref
+      );
+      assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), base_qi);
+      match &*borrowed {
+        dynwinrt::WinRTValue::Object(obj) => {
+          assert_eq!(obj.known_iid(), TARGET_IID);
+          assert!(!obj.is_inspectable());
+        }
+        other => panic!("expected Object, got {other:?}"),
+      }
+    }
+    assert_eq!(
+      unsafe { &*raw }.release_calls.load(Ordering::Relaxed),
+      base_release
+    );
+
+    // 2. cast_native(TARGET_IID) skips QI (0 additional QI calls) and gives an independent +1 COM ref.
+    let casted = value
+      .cast_native(&WinGUID(TARGET_IID))
+      .unwrap()
+      .expect("matching known_iid cast succeeds");
+    assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), base_qi);
+    assert_eq!(
+      unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed),
+      base_addref + 1
+    );
+    match &*casted.checked_winrt_value().unwrap() {
+      dynwinrt::WinRTValue::Object(obj) => {
+        assert_eq!(obj.known_iid(), TARGET_IID);
+        assert!(!obj.is_inspectable());
+      }
+      other => panic!("expected Object, got {other:?}"),
+    }
+
+    // Releasing the cast result must NOT invalidate the source.
+    casted.release().unwrap();
+    assert!(!value.is_released());
+    assert_eq!(
+      unsafe { &*raw }.release_calls.load(Ordering::Relaxed),
+      base_release + 1
+    );
+
+    // 3. cast_native(IUnknown::IID) differs from known_iid -> runs 1 QI and sets is_inspectable=false.
+    let as_unk = value
+      .cast_native(&WinGUID(IUnknown::IID))
+      .unwrap()
+      .expect("QI to IUnknown succeeds");
+    assert_eq!(
+      unsafe { &*raw }.qi_calls.load(Ordering::Relaxed),
+      base_qi + 1
+    );
+    match &*as_unk.checked_winrt_value().unwrap() {
+      dynwinrt::WinRTValue::Object(obj) => {
+        assert_eq!(obj.known_iid(), IUnknown::IID);
+        assert!(!obj.is_inspectable());
+      }
+      other => panic!("expected Object, got {other:?}"),
+    }
+    as_unk.release().unwrap();
+    value.release().unwrap();
   }
 }

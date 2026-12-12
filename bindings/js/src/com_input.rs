@@ -361,7 +361,7 @@ impl InputBindings {
           value
             .get_field_object(index)
             .map_err(StoredError::from_dynwinrt)?
-            .map_or(dynwinrt::WinRTValue::Null, dynwinrt::WinRTValue::Object)
+            .map_or(dynwinrt::WinRTValue::Null, dynwinrt::WinRTValue::object)
         } else if matches!(field.kind(), dynwinrt::TypeKind::Struct(_)) {
           dynwinrt::WinRTValue::Struct(
             value

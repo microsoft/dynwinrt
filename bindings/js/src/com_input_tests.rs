@@ -17,7 +17,7 @@ use std::{
 use windows::core::{IUnknown_Vtbl, HRESULT};
 
 fn media(fixture: &CopyFixture) -> DynWinRTValue {
-  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(
+  let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::object(
     fixture.object("media").unwrap(),
   ));
   value.bind_current_com_apartment().unwrap();
@@ -278,7 +278,7 @@ fn unbound_test_object() -> (DynWinRTValue, Arc<Counts>) {
     counts: counts.clone(),
   });
   let unknown = unsafe { IUnknown::from_raw(Box::into_raw(object).cast()) };
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unknown));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unknown));
   (value, counts)
 }
 

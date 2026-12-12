@@ -517,7 +517,7 @@ fn create_com_object_core(
   }
   .map_err(|error| com_error_in(env, error))?;
 
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
   if let Err(error) = value.bind_current_com_apartment_in(env) {
     control.disconnect();
     return Err(error);
@@ -588,7 +588,7 @@ impl DynComSink {
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?
       .clone();
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
     value.bind_current_com_apartment_in(env)?;
     value.set_com_sink_control(Some(self.control.clone()));
     Ok(value)
@@ -751,7 +751,7 @@ fn apartment_bound_com_object_opt(
   env: Option<Env>,
   value: IUnknown,
 ) -> napi::Result<DynWinRTValue> {
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -1375,7 +1375,7 @@ fn borrow_com_pointer_bits(
   }
   let borrowed = unsafe { windows::core::IUnknown::from_raw_borrowed(&ptr) }
     .ok_or_else(|| napi::Error::from_reason("borrowComPointer(): pointer must be non-null"))?;
-  dynwinrt::WinRTValue::Object(borrowed.clone())
+  dynwinrt::WinRTValue::object(borrowed.clone())
     .cast(&iid.0)
     .map(DynWinRTValue::new)
     .map_err(|error| com_error_opt(env, error))
@@ -8104,14 +8104,14 @@ mod tests {
 
     let borrowed = borrow_com_pointer_bits(None, object.as_raw(), &iid).unwrap();
     drop(borrowed);
-    assert!(dynwinrt::WinRTValue::Object(object.clone())
+    assert!(dynwinrt::WinRTValue::object(object.clone())
       .cast(&iid.0)
       .is_ok());
 
     let transferred = std::mem::ManuallyDrop::new(object.clone());
     let adopted = adopt_owned_com_pointer_bits(None, transferred.as_raw(), &iid).unwrap();
     drop(adopted);
-    assert!(dynwinrt::WinRTValue::Object(object.clone())
+    assert!(dynwinrt::WinRTValue::object(object.clone())
       .cast(&iid.0)
       .is_ok());
 
@@ -8120,7 +8120,7 @@ mod tests {
       0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
     ));
     assert!(adopt_owned_com_pointer_bits(None, transferred.as_raw(), &unsupported).is_err());
-    assert!(dynwinrt::WinRTValue::Object(object.clone())
+    assert!(dynwinrt::WinRTValue::object(object.clone())
       .cast(&iid.0)
       .is_ok());
   }

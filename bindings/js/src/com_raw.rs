@@ -639,7 +639,7 @@ fn query_owned_com_value(
 }
 
 fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Result<DynWinRTValue> {
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(value));
+  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -2702,7 +2702,7 @@ mod tests {
 
   fn raw_tracked_managed(object: &mut RawTrackedComObject) -> DynWinRTValue {
     let unknown = unsafe { IUnknown::from_raw((object as *mut RawTrackedComObject).cast()) };
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unknown));
+    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unknown));
     value.bind_current_com_apartment().unwrap();
     object.addrefs.store(0, AtomicOrdering::Relaxed);
     object.releases.store(0, AtomicOrdering::Relaxed);

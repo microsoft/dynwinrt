@@ -412,7 +412,7 @@ fn bench_input_type(c: &mut Criterion) {
     let create_i32 = pv_api.statics_type.method_by_name("CreateInt32").unwrap();
     assert_eq!(create_i32.vtable_index(), 10);
     assert_eq!(
-        dynwinrt::unbox_property_value(&WinRTValue::Object(
+        dynwinrt::unbox_property_value(&WinRTValue::object(
             PropertyValue::CreateInt32(42).unwrap().cast().unwrap()
         ))
         .unwrap(),
@@ -433,7 +433,7 @@ fn bench_input_type(c: &mut Criterion) {
     let create_f64 = pv_api.statics_type.method_by_name("CreateDouble").unwrap();
     assert_eq!(create_f64.vtable_index(), 15);
     assert_eq!(
-        dynwinrt::unbox_property_value(&WinRTValue::Object(
+        dynwinrt::unbox_property_value(&WinRTValue::object(
             PropertyValue::CreateDouble(3.14).unwrap().cast().unwrap()
         ))
         .unwrap(),
@@ -454,7 +454,7 @@ fn bench_input_type(c: &mut Criterion) {
     let create_bool = pv_api.statics_type.method_by_name("CreateBoolean").unwrap();
     assert_eq!(create_bool.vtable_index(), 17);
     assert_eq!(
-        dynwinrt::unbox_property_value(&WinRTValue::Object(
+        dynwinrt::unbox_property_value(&WinRTValue::object(
             PropertyValue::CreateBoolean(true).unwrap().cast().unwrap()
         ))
         .unwrap(),
@@ -483,7 +483,7 @@ fn bench_input_type(c: &mut Criterion) {
     let create_str = pv_api.statics_type.method_by_name("CreateString").unwrap();
     assert_eq!(create_str.vtable_index(), 18);
     assert_eq!(
-        dynwinrt::unbox_property_value(&WinRTValue::Object(
+        dynwinrt::unbox_property_value(&WinRTValue::object(
             PropertyValue::CreateString(&HSTRING::from("hello world"))
                 .unwrap()
                 .cast()
@@ -515,7 +515,7 @@ fn bench_input_type(c: &mut Criterion) {
     assert_eq!(create_obj.vtable_index(), 19);
     let dummy_obj = PropertyValue::CreateInt32(0).unwrap();
     assert_eq!(
-        dynwinrt::unbox_property_value(&WinRTValue::Object(
+        dynwinrt::unbox_property_value(&WinRTValue::object(
             PropertyValue::CreateInspectable(&dummy_obj)
                 .unwrap()
                 .cast()
@@ -526,7 +526,7 @@ fn bench_input_type(c: &mut Criterion) {
     );
     assert_property_value(
         create_obj
-            .invoke(pv_raw, &[WinRTValue::Object(dummy_obj.cast().unwrap())])
+            .invoke(pv_raw, &[WinRTValue::object(dummy_obj.cast().unwrap())])
             .unwrap(),
         PropertyValueData::Int32(0),
     );
@@ -534,7 +534,11 @@ fn bench_input_type(c: &mut Criterion) {
         b.iter(|| black_box(PropertyValue::CreateInspectable(&dummy_obj).unwrap()));
     });
     g.bench_function("object/dynamic", |b| {
-        let obj = WinRTValue::Object(dummy_obj.cast().unwrap());
+        let obj = WinRTValue::query_interface(
+            &dummy_obj.cast().unwrap(),
+            &windows::core::IInspectable::IID,
+        )
+        .unwrap();
         b.iter(|| black_box(create_obj.invoke(pv_raw, &[obj.clone()]).unwrap()));
     });
 

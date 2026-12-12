@@ -45,6 +45,7 @@ struct UriApi {
 }
 
 fn setup_uri(table: &Arc<MetadataTable>) -> UriApi {
+    let uri_iid = GUID::try_from("9e365e57-48b2-4160-956f-c7385120bbfc").unwrap();
     let factory_iid = GUID::try_from("44a9796f-723e-4fdf-a218-033e75b0c084").unwrap();
     let factory_type = table
         .register_interface("IUriRuntimeClassFactory", factory_iid)
@@ -52,17 +53,16 @@ fn setup_uri(table: &Arc<MetadataTable>) -> UriApi {
             "CreateUri",
             MethodSignature::new(table)
                 .add_in(table.hstring())
-                .add_out(table.object()),
+                .add_out(table.interface(uri_iid)),
         ) // 6
         .add_method(
             "CreateWithRelativeUri",
             MethodSignature::new(table)
                 .add_in(table.hstring())
                 .add_in(table.hstring())
-                .add_out(table.object()),
+                .add_out(table.interface(uri_iid)),
         ); // 7
 
-    let uri_iid = GUID::try_from("9e365e57-48b2-4160-956f-c7385120bbfc").unwrap();
     let hstring_out = || MethodSignature::new(table).add_out(table.hstring());
     // Exact WinMD vtable order for Windows.Foundation.IUriRuntimeClass (slots 6..=22).
     let uri_type = table
@@ -94,14 +94,14 @@ fn setup_uri(table: &Arc<MetadataTable>) -> UriApi {
         .add_method(
             "Equals",
             MethodSignature::new(table)
-                .add_in(table.object())
+                .add_in(table.interface(uri_iid))
                 .add_out(table.bool_type()),
         ) // 21
         .add_method(
             "CombineUri",
             MethodSignature::new(table)
                 .add_in(table.hstring())
-                .add_out(table.object()),
+                .add_out(table.interface(uri_iid)),
         ); // 22
 
     UriApi {
@@ -395,7 +395,11 @@ fn bench_property_value(c: &mut Criterion) {
     );
 
     let dummy_obj = PropertyValue::CreateInt32(7).unwrap();
-    let obj_arg = WinRTValue::Object(dummy_obj.cast().unwrap());
+    let obj_arg = WinRTValue::query_interface(
+        &dummy_obj.cast().unwrap(),
+        &windows::core::IInspectable::IID,
+    )
+    .unwrap();
     let obj_out = create_inspectable
         .invoke(pv_raw, &[obj_arg.clone()])
         .unwrap();

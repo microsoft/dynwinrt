@@ -1049,6 +1049,22 @@ pub fn create_map_from_values(
     ))
 }
 
+/// Create a checked `IMap<K, V>` COM object and wrap it with verified provenance
+/// for its offset-0 `IIterable<IKeyValuePair<K, V>>` (`IInspectable`-rooted) vtable.
+pub fn create_map_value_from_values(
+    entries: &[(crate::WinRTValue, crate::WinRTValue)],
+    key_type: &crate::TypeHandle,
+    value_type: &crate::TypeHandle,
+    iids: MapIids,
+) -> crate::Result<crate::WinRTValue> {
+    let iterable_iid = iids.iterable;
+    let map = create_map_from_values(entries, key_type, value_type, iids)?;
+    // Safety: `SingleThreadedMap` is a Rust `#[repr(C)]` struct whose offset-0
+    // vtable is `ITERABLE_VTBL` (inheriting `IInspectableVtbl`) and `create_map_from_values`
+    // validated `iids == key_type.table().map_iids(key_type, value_type)`.
+    Ok(unsafe { crate::WinRTValue::object_from_verified_abi(map, iterable_iid, true) })
+}
+
 fn new_map(
     entries: MapEntries,
     key_spec: ElementSpec,

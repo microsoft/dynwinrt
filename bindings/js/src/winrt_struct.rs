@@ -371,7 +371,7 @@ impl DynWinRTStruct {
       .map_err(|error| napi::Error::from_reason(error.message()))?
     {
       Some(object) => {
-        let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+        let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
         if let Some(inputs) = &self.1[index] {
           value.set_input_bindings(Some(inputs.copy_bookkeeping()));
         }

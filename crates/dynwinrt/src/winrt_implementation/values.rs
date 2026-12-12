@@ -189,7 +189,7 @@ impl ValuePlan {
                             .from_out(owned.into_raw())
                             .map_err(|cause| invalid_argument(cause.message()))?
                     } else {
-                        WinRTValue::Object(owned)
+                        WinRTValue::object(owned)
                     }
                 }
             }

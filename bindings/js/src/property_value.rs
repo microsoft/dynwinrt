@@ -315,13 +315,13 @@ fn extract_unboxed_iunknown(
   object: IUnknown,
   depth: usize,
 ) -> Result<UnboxedNode, UnboxExtractError> {
-  let winrt = WinRTValue::Object(object);
+  let winrt = WinRTValue::object(object);
   match dynwinrt::unbox_property_value(&winrt)
     .map_err(|error| UnboxExtractError::Message(error.message()))?
   {
     PropertyValueUnboxResult::Null => Ok(UnboxedNode::Null),
     PropertyValueUnboxResult::NotPropertyValue => match winrt {
-      WinRTValue::Object(object) => Ok(UnboxedNode::Object(object)),
+      WinRTValue::Object(object) => Ok(UnboxedNode::Object(object.into_unknown())),
       _ => Ok(UnboxedNode::Null),
     },
     PropertyValueUnboxResult::Unsupported(pt) => Err(UnboxExtractError::Unsupported(pt)),
@@ -370,7 +370,7 @@ fn materialize_unboxed_node<'env>(
   match node {
     UnboxedNode::Null => null_unknown(env),
     UnboxedNode::Object(object) => {
-      let wrapped = to_unknown(env, DynWinRTValue::new(WinRTValue::Object(object)))?;
+      let wrapped = to_unknown(env, DynWinRTValue::new(WinRTValue::object(object)))?;
       created_wrappers.push(wrapped.raw());
       Ok(wrapped)
     }

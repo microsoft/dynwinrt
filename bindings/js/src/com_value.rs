@@ -1321,7 +1321,7 @@ impl DynWinRTValue {
       };
       let object = match source {
         Source::Object => match unsafe { &(&*self.state.as_ptr()).winrt } {
-          dynwinrt::WinRTValue::Object(object) => object.clone(),
+          dynwinrt::WinRTValue::Object(object) => object.as_unknown().clone(),
           _ => unreachable!("validated Object variant"),
         },
         Source::ComOutputRaw(pointer) => unsafe { IUnknown::from_raw_borrowed(&pointer) }
@@ -1814,7 +1814,7 @@ mod tests {
       let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
       let binding = ComApartmentBinding::for_object(&unknown);
       assert!(binding.identity_error.is_some());
-      let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(unknown));
+      let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(unknown));
       value.set_com_binding(Some(binding));
       value
     };
