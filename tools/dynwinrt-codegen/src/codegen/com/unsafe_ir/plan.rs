@@ -104,6 +104,19 @@ impl UnsafePointerOwnershipKind {
         Self::SafeArray,
         Self::Com,
     ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Borrowed => "borrowed",
+            Self::CoTaskMem => "coTaskMem",
+            Self::Bstr => "bstr",
+            Self::LocalAlloc => "localAlloc",
+            Self::GlobalAlloc => "globalAlloc",
+            Self::SafeArray => "safeArray",
+            Self::Com => "com",
+        }
+    }
 }
 
 /// Cleanup contracts supported for manual handle outputs, covering all 6 Win32 cleanups.
@@ -130,6 +143,19 @@ impl UnsafeHandleCleanupKind {
         Self::DeleteDC,
         Self::DestroyMenu,
     ];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Borrowed => "borrowed",
+            Self::Raw => "raw",
+            Self::CloseHandle => "closeHandle",
+            Self::DestroyIcon => "destroyIcon",
+            Self::DeleteObject => "deleteObject",
+            Self::RegCloseKey => "regCloseKey",
+            Self::DeleteDC => "deleteDC",
+            Self::DestroyMenu => "destroyMenu",
+        }
+    }
 }
 
 /// Closed language-neutral ABI type for an executable unsafe parameter or return value.
@@ -685,6 +711,7 @@ fn build_manual_method_plan(
                 param_reasons.sort();
                 param_reasons.dedup();
                 let (handle_namespace, handle_name) = named_identity(&param.typ);
+                let allowed_cleanups = allowed_handle_cleanups(&handle_namespace, &handle_name);
                 let output_index = outputs.len();
                 outputs.push(UnsafeOutputPlan {
                     source: UnsafeOutputSource::Param {
@@ -696,7 +723,7 @@ fn build_manual_method_plan(
                     kind: UnsafeOutputKind::Handle {
                         handle_namespace,
                         handle_name,
-                        allowed_cleanups: UnsafeHandleCleanupKind::ALL.to_vec(),
+                        allowed_cleanups,
                     },
                     reasons: param_reasons.clone(),
                 });
@@ -746,6 +773,7 @@ fn build_manual_method_plan(
                 param_reasons.sort();
                 param_reasons.dedup();
                 let is_safe_array = category == "SafeArray";
+                let allowed_ownerships = allowed_param_pointer_ownerships(category);
                 let output_index = outputs.len();
                 outputs.push(UnsafeOutputPlan {
                     source: UnsafeOutputSource::Param {
@@ -755,7 +783,7 @@ fn build_manual_method_plan(
                         nullable: param.optional,
                     },
                     kind: UnsafeOutputKind::Pointer {
-                        allowed_ownerships: UnsafePointerOwnershipKind::ALL.to_vec(),
+                        allowed_ownerships,
                         is_safe_array,
                         pointee_layouts: None,
                     },
@@ -868,13 +896,14 @@ fn build_manual_method_plan(
         let ret_effective_depth = effective_pointer_depth(&method.return_type);
         if ret_category == "Handle" && method.return_type.pointer_depth == 0 {
             let (handle_namespace, handle_name) = named_identity(&method.return_type);
+            let allowed_cleanups = allowed_handle_cleanups(&handle_namespace, &handle_name);
             let output_index = outputs.len();
             outputs.push(UnsafeOutputPlan {
                 source: UnsafeOutputSource::DirectReturn,
                 kind: UnsafeOutputKind::Handle {
                     handle_namespace,
                     handle_name,
-                    allowed_cleanups: UnsafeHandleCleanupKind::ALL.to_vec(),
+                    allowed_cleanups,
                 },
                 reasons: ret_reasons.clone(),
             });
@@ -889,12 +918,13 @@ fn build_manual_method_plan(
             )
         {
             let is_safe_array = ret_category == "SafeArray";
+            let allowed_ownerships = allowed_direct_return_pointer_ownerships(ret_category);
             let pointee_layouts = Some(convert_layouts(type_pointee_layouts(&method.return_type)));
             let output_index = outputs.len();
             outputs.push(UnsafeOutputPlan {
                 source: UnsafeOutputSource::DirectReturn,
                 kind: UnsafeOutputKind::Pointer {
-                    allowed_ownerships: UnsafePointerOwnershipKind::ALL.to_vec(),
+                    allowed_ownerships,
                     is_safe_array,
                     pointee_layouts,
                 },
@@ -925,6 +955,45 @@ fn build_manual_method_plan(
         exact_interface_output_call: None,
         raw_fallback_reasons,
     })
+}
+
+fn allowed_handle_cleanups(namespace: &str, name: &str) -> Vec<UnsafeHandleCleanupKind> {
+    use UnsafeHandleCleanupKind::*;
+    match (namespace, name) {
+        (
+            "Windows.Win32.Graphics.Gdi",
+            "HBITMAP" | "HBRUSH" | "HFONT" | "HPEN" | "HRGN" | "HPALETTE" | "HGDIOBJ",
+        ) => vec![DeleteObject, Borrowed, Raw],
+        ("Windows.Win32.Graphics.Gdi", "HDC") => vec![DeleteDC, Borrowed, Raw],
+        ("Windows.Win32.UI.WindowsAndMessaging", "HICON") => vec![DestroyIcon, Borrowed, Raw],
+        ("Windows.Win32.UI.WindowsAndMessaging", "HMENU") => vec![DestroyMenu, Borrowed, Raw],
+        ("Windows.Win32.System.Registry", "HKEY") => vec![RegCloseKey, Borrowed, Raw],
+        ("Windows.Win32.Foundation", "HANDLE") => vec![CloseHandle, Borrowed, Raw],
+        // Non-closable or unowned handles (HWND, HMONITOR, HMODULE, HINSTANCE,
+        // or any handle without a proven single destructor) fail closed.
+        _ => vec![Borrowed, Raw],
+    }
+}
+
+fn allowed_param_pointer_ownerships(category: &str) -> Vec<UnsafePointerOwnershipKind> {
+    use UnsafePointerOwnershipKind::*;
+    match category {
+        "SafeArray" => vec![SafeArray, Borrowed, Raw],
+        "Bstr" => vec![Bstr, Borrowed, Raw],
+        "StringPointer" => vec![CoTaskMem, LocalAlloc, GlobalAlloc, Borrowed, Raw],
+        _ => UnsafePointerOwnershipKind::ALL.to_vec(),
+    }
+}
+
+fn allowed_direct_return_pointer_ownerships(category: &str) -> Vec<UnsafePointerOwnershipKind> {
+    use UnsafePointerOwnershipKind::*;
+    match category {
+        "SafeArray" => vec![SafeArray, Borrowed, Raw],
+        "Bstr" => vec![Bstr, Borrowed, Raw],
+        // Direct-return getters (e.g., ID3DBlob::GetBufferPointer) typically
+        // return interior/borrowed pointers and do not prove a standard allocator.
+        _ => vec![Borrowed, Raw],
+    }
 }
 
 fn is_pointee_reason(reason: &str) -> bool {
@@ -1264,7 +1333,11 @@ mod tests {
                 allowed_cleanups,
             } if handle_namespace == "Windows.Win32.Graphics.Gdi"
                 && handle_name == "HDC"
-                && allowed_cleanups.as_slice() == UnsafeHandleCleanupKind::ALL
+                && allowed_cleanups == &[
+                    UnsafeHandleCleanupKind::DeleteDC,
+                    UnsafeHandleCleanupKind::Borrowed,
+                    UnsafeHandleCleanupKind::Raw,
+                ]
         ));
 
         let use_opaque = &plan.methods[1];
@@ -1390,7 +1463,11 @@ mod tests {
                 is_safe_array: true,
                 allowed_ownerships,
                 ..
-            } if allowed_ownerships.contains(&UnsafePointerOwnershipKind::SafeArray)
+            } if allowed_ownerships == &[
+                UnsafePointerOwnershipKind::SafeArray,
+                UnsafePointerOwnershipKind::Borrowed,
+                UnsafePointerOwnershipKind::Raw,
+            ]
         ));
 
         let in_exec = plan.methods[1].executable.as_ref().unwrap();
@@ -1423,5 +1500,124 @@ mod tests {
             &exec.params[0].kind,
             UnsafeParamKind::RawFallback { reasons } if reasons == &vec!["unknown_string_encoding".to_string()]
         ));
+    }
+
+    #[test]
+    fn allowed_cleanups_and_ownerships_fail_closed_by_exact_resource_identity() {
+        use UnsafeHandleCleanupKind as H;
+        use UnsafePointerOwnershipKind as P;
+
+        // Handle cleanup matrix across every Win32 handle family.
+        let handle_cases: &[(&str, &str, &[H])] = &[
+            (
+                "Windows.Win32.Graphics.Gdi",
+                "HBITMAP",
+                &[H::DeleteObject, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.Graphics.Gdi",
+                "HGDIOBJ",
+                &[H::DeleteObject, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.Graphics.Gdi",
+                "HDC",
+                &[H::DeleteDC, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.UI.WindowsAndMessaging",
+                "HICON",
+                &[H::DestroyIcon, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.UI.WindowsAndMessaging",
+                "HMENU",
+                &[H::DestroyMenu, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.System.Registry",
+                "HKEY",
+                &[H::RegCloseKey, H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.Foundation",
+                "HANDLE",
+                &[H::CloseHandle, H::Borrowed, H::Raw],
+            ),
+            ("Windows.Win32.Foundation", "HWND", &[H::Borrowed, H::Raw]),
+            (
+                "Windows.Win32.UI.WindowsAndMessaging",
+                "HMONITOR",
+                &[H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.Foundation",
+                "HMODULE",
+                &[H::Borrowed, H::Raw],
+            ),
+            (
+                "Windows.Win32.Foundation",
+                "HINSTANCE",
+                &[H::Borrowed, H::Raw],
+            ),
+        ];
+        for (ns, name, expected) in handle_cases {
+            let handle_ty = RawComType {
+                native_type: RawNativeType::Named {
+                    namespace: (*ns).into(),
+                    name: (*name).into(),
+                    kind: RawNamedKind::Struct,
+                    iid: None,
+                    layout: None,
+                },
+                underlying: Some(Box::new(raw(RawNativeType::Void, 1))),
+                pointer_depth: 1,
+                constness: RawConstness::Mutable,
+            };
+            let direct_ty = RawComType {
+                pointer_depth: 0,
+                ..handle_ty.clone()
+            };
+            let meta = make_interface(vec![
+                make_method(
+                    "OutHandle",
+                    3,
+                    vec![make_param("h", handle_ty, RawParamDirection::Out)],
+                    raw(RawNativeType::Void, 0),
+                ),
+                make_method("RetHandle", 4, Vec::new(), direct_ty),
+            ]);
+            let plan = plan_unsafe_interface_with_metadata(&meta, &make_identity()).unwrap();
+            for method_idx in [0, 1] {
+                let exec = plan.methods[method_idx].executable.as_ref().unwrap();
+                match &exec.outputs[0].kind {
+                    UnsafeOutputKind::Handle {
+                        allowed_cleanups, ..
+                    } => assert_eq!(allowed_cleanups.as_slice(), *expected, "{ns}.{name}"),
+                    other => panic!("expected Handle output for {ns}.{name}, got {other:?}"),
+                }
+            }
+        }
+
+        // Direct-return void* fails closed to [Borrowed, Raw].
+        let meta = make_interface(vec![make_method(
+            "GetData",
+            3,
+            Vec::new(),
+            raw(RawNativeType::Void, 1),
+        )]);
+        let plan = plan_unsafe_interface_with_metadata(&meta, &make_identity()).unwrap();
+        let exec = plan.methods[0].executable.as_ref().unwrap();
+        match &exec.outputs[0].kind {
+            UnsafeOutputKind::Pointer {
+                allowed_ownerships,
+                is_safe_array,
+                ..
+            } => {
+                assert!(!is_safe_array);
+                assert_eq!(allowed_ownerships.as_slice(), &[P::Borrowed, P::Raw]);
+            }
+            other => panic!("expected Pointer direct return, got {other:?}"),
+        }
     }
 }

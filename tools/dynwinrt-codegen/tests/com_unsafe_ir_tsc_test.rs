@@ -34,7 +34,8 @@ fn upgraded_unsafe_companions_pass_strict_tsc_positive_and_negative_checks() {
              Windows.Win32.Graphics.Direct2D.ID2D1GdiInteropRenderTarget,\
              Windows.Win32.Graphics.Direct3D.ID3DBlob,\
              Windows.Win32.Graphics.Direct2D.ID2D1HwndRenderTarget,\
-             Windows.Win32.System.ComponentServices.ICOMAdminCatalog",
+             Windows.Win32.System.ComponentServices.ICOMAdminCatalog,\
+             Windows.Win32.UI.Shell.IExtractImage",
             "--output",
             tmp.path().to_str().unwrap(),
         ])
@@ -196,6 +197,15 @@ hwndTarget.getHwnd(UnsafeRawCall.acknowledge());
             )
             .unwrap()
         ),
+        format!(
+            "com/unsafe/{}",
+            dynwinrt_codegen::codegen::com::canonical_module_file_path(
+                "Windows.Win32.UI.Shell",
+                "IExtractImageUnsafe",
+                "js",
+            )
+            .unwrap()
+        ),
     ];
     for rel in &js_files {
         let path = tmp.path().join(rel);
@@ -212,16 +222,60 @@ hwndTarget.getHwnd(UnsafeRawCall.acknowledge());
     }
 
     let runtime_js = fs::read_to_string(tmp.path().join("com/unsafe/runtime.js")).unwrap();
+    let blob_js = fs::read_to_string(tmp.path().join(format!(
+            "com/unsafe/{}",
+            dynwinrt_codegen::codegen::com::canonical_module_file_path(
+                "Windows.Win32.Graphics.Direct3D",
+                "ID3DBlobUnsafe",
+                "js",
+            )
+            .unwrap()
+        )))
+    .unwrap();
+    let hwnd_js = fs::read_to_string(tmp.path().join(format!(
+            "com/unsafe/{}",
+            dynwinrt_codegen::codegen::com::canonical_module_file_path(
+                "Windows.Win32.Graphics.Direct2D",
+                "ID2D1HwndRenderTargetUnsafe",
+                "js",
+            )
+            .unwrap()
+        )))
+    .unwrap();
+    let catalog_js = fs::read_to_string(tmp.path().join(format!(
+            "com/unsafe/{}",
+            dynwinrt_codegen::codegen::com::canonical_module_file_path(
+                "Windows.Win32.System.ComponentServices",
+                "ICOMAdminCatalogUnsafe",
+                "js",
+            )
+            .unwrap()
+        )))
+    .unwrap();
+    let extract_js = fs::read_to_string(tmp.path().join(format!(
+            "com/unsafe/{}",
+            dynwinrt_codegen::codegen::com::canonical_module_file_path(
+                "Windows.Win32.UI.Shell",
+                "IExtractImageUnsafe",
+                "js",
+            )
+            .unwrap()
+        )))
+    .unwrap();
     let probe = format!(
         r#"
 const assert = require('node:assert/strict');
-const vm = require('node:vm');
 
 let safeArrayDestroyed = 0;
+let deleteObjectCount = 0;
 let comReleased = 0;
 let borrowThrows = false;
 let slotsAllocated = 0;
 let slotsReleased = 0;
+let invokeCount = 0;
+let nextDirectReturn = 0x5555n;
+let slotWriteBackValue = 0x7777n;
+const memoryByAddr = new Map();
 
 class FakePointer {{
   constructor(address) {{ this.address = BigInt(address); }}
@@ -237,6 +291,7 @@ class FakeMemory {{
     this.released = false;
     this._addr = 0x1000n + BigInt(slotsAllocated++) * 0x100n;
     this._stored = FakePointer.null();
+    memoryByAddr.set(this._addr, this);
   }}
   static allocate(size, alignment) {{ return new FakeMemory(size, alignment); }}
   pointer() {{ return new FakePointer(this._addr); }}
@@ -249,9 +304,28 @@ class FakeOwnedCom {{
   static assumeTransferred(ptr) {{ return new FakeOwnedCom(ptr); }}
   release() {{ comReleased++; }}
 }}
+function FakeSig() {{
+  return new Proxy({{}}, {{ get() {{ return () => FakeSig(); }} }});
+}}
+function makeFakeInterface() {{
+  return {{
+    addMethodAt() {{ return this; }},
+    method(slot) {{ return {{ slot }}; }},
+  }};
+}}
 const fakeRawModule = {{
-  DynCom: {{}},
+  WinGuid: {{ parse(s) {{ return {{ guid: s }}; }} }},
+  DynComMethodSig: FakeSig,
+  DynComRawStructLayout: {{ fromDescriptor(d) {{ return {{ byValueType() {{ return d; }} }}; }} }},
+  DynComRawUnionLayout: {{ fromDescriptor(d) {{ return {{ byValueType() {{ return d; }} }}; }} }},
+  DynCom: new Proxy({{
+    bindComObject() {{}},
+    asPointerBigint(v) {{ return BigInt(v); }},
+    bstr(s) {{ return {{ bstr: s }}; }},
+  }}, {{ get(target, prop) {{ return target[prop] ?? ((...args) => ({{ [prop]: args }})); }} }}),
   DynComUnsafe: {{
+    registerIUnknownInterface() {{ return makeFakeInterface(); }},
+    registerIInspectableInterface() {{ return makeFakeInterface(); }},
     borrowComPointer(addr, iid) {{
       if (borrowThrows) throw new Error('E_NOINTERFACE');
       return {{ addr, iid, released: false, release() {{ this.released = true; }} }};
@@ -260,6 +334,21 @@ const fakeRawModule = {{
   DynComRaw: {{
     pointerSize() {{ return 8; }},
     __validateGuid(g) {{ return g; }},
+    __createDispatchState() {{ return {{ entered: false }}; }},
+    __dispatchEntered(d) {{ return d.entered; }},
+    __invokeAllTracked(_method, _obj, args, dispatch) {{
+      dispatch.entered = true;
+      invokeCount++;
+      for (const arg of args) {{
+        if (arg && typeof arg === 'object' && typeof arg.ptr === 'bigint') {{
+          const mem = memoryByAddr.get(arg.ptr);
+          if (mem && !mem.released) {{
+            mem.writePointer(0, new FakePointer(slotWriteBackValue));
+          }}
+        }}
+      }}
+      return [nextDirectReturn];
+    }},
   }},
   DynComRawCleanup: {{
     safeArrayDestroy() {{ safeArrayDestroyed++; }},
@@ -269,7 +358,7 @@ const fakeRawModule = {{
     globalFree() {{}},
     closeHandle() {{}},
     destroyIcon() {{}},
-    deleteObject() {{}},
+    deleteObject() {{ deleteObjectCount++; }},
   }},
   DynComRawMemory: FakeMemory,
   DynComRawOwnedComPointer: FakeOwnedCom,
@@ -277,11 +366,125 @@ const fakeRawModule = {{
 }};
 
 const rt = {{}};
-vm.runInNewContext({runtime_js}, {{
-  exports: rt,
-  require: () => fakeRawModule,
-  process: {{ arch: 'x64' }},
-}});
+new Function('exports', 'require', {runtime_js})(rt, () => fakeRawModule);
+
+function loadCompanion(code) {{
+  const mod = {{}};
+  new Function('exports', 'require', code)(
+    mod,
+    (spec) => spec.endsWith('runtime.js') ? rt : fakeRawModule,
+  );
+  return mod;
+}}
+
+const fakeNativeObj = {{ cast() {{ return fakeNativeObj; }}, release() {{}} }};
+const {{ ID2D1HwndRenderTargetUnsafe }} = loadCompanion({hwnd_js});
+const {{ ID3DBlobUnsafe }} = loadCompanion({blob_js});
+const {{ ICOMAdminCatalogUnsafe }} = loadCompanion({catalog_js});
+const {{ IExtractImageUnsafe }} = loadCompanion({extract_js});
+
+// --- Pre-dispatch enforcement tests on real generated companions ---
+
+// Case 1: ID2D1HwndRenderTargetUnsafe.getHwnd() rejects CloseHandle / DestroyIcon / DeleteObject BEFORE dispatch.
+const hwndTarget = ID2D1HwndRenderTargetUnsafe.from(fakeNativeObj);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafeHandleOutput.closeHandle(),
+  rt.UnsafeHandleOutput.destroyIcon(),
+  rt.UnsafeHandleOutput.deleteObject(),
+]) {{
+  assert.throws(() => hwndTarget.getHwnd(disallowed), TypeError);
+  assert.equal(invokeCount, 0, 'disallowed handle cleanup must reject before native dispatch');
+}}
+nextDirectReturn = 0x1010n;
+assert.equal(hwndTarget.getHwnd(rt.UnsafeHandleOutput.borrowed()).address, 0x1010n);
+assert.equal(hwndTarget.getHwnd(rt.UnsafeHandleOutput.rawResponsibility()).address, 0x1010n);
+assert.equal(invokeCount, 2);
+
+// Case 2: ID3DBlobUnsafe.getBufferPointer() rejects CoTaskMem / Bstr / Local / Global / SafeArray / Com / Unclassified BEFORE dispatch.
+const blob = ID3DBlobUnsafe.from(fakeNativeObj);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafePointerOutput.coTaskMem(),
+  rt.UnsafePointerOutput.bstr(),
+  rt.UnsafePointerOutput.localAlloc(),
+  rt.UnsafePointerOutput.globalAlloc(),
+  rt.UnsafePointerOutput.safeArray(),
+  rt.UnsafePointerOutput.comOwned('00000000-0000-0000-c000-000000000046'),
+  rt.UnsafePointerOutput.unclassified(),
+]) {{
+  assert.throws(() => blob.getBufferPointer(disallowed), TypeError);
+  assert.equal(invokeCount, 0, 'disallowed direct-return ownership must reject before native dispatch');
+}}
+nextDirectReturn = 0x2020n;
+assert.equal(blob.getBufferPointer(rt.UnsafePointerOutput.borrowed()).address, 0x2020n);
+assert.equal(blob.getBufferPointer(rt.UnsafePointerOutput.rawResponsibility()).address, 0x2020n);
+assert.equal(invokeCount, 2);
+
+// Case 3: ICOMAdminCatalogUnsafe.getMultipleComponentsInfo() (VT_VARIANT SAFEARRAY**) rejects CoTaskMem / Bstr / Local / Global / Com / Unclassified BEFORE dispatch.
+const catalog = ICOMAdminCatalogUnsafe.from(fakeNativeObj);
+const inputSa = FakeMemory.allocate(16, 8);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafePointerOutput.coTaskMem(),
+  rt.UnsafePointerOutput.bstr(),
+  rt.UnsafePointerOutput.localAlloc(),
+  rt.UnsafePointerOutput.globalAlloc(),
+  rt.UnsafePointerOutput.comOwned('00000000-0000-0000-c000-000000000046'),
+  rt.UnsafePointerOutput.unclassified(),
+]) {{
+  assert.throws(
+    () => catalog.getMultipleComponentsInfo(
+      'app',
+      inputSa,
+      disallowed,
+      rt.UnsafePointerOutput.safeArray(),
+      rt.UnsafePointerOutput.safeArray(),
+      rt.UnsafePointerOutput.safeArray(),
+    ),
+    TypeError,
+  );
+  assert.equal(invokeCount, 0, 'disallowed SAFEARRAY** ownership must reject before native dispatch');
+}}
+slotWriteBackValue = 0x3030n;
+const [sa0, sa1, sa2, sa3] = catalog.getMultipleComponentsInfo(
+  'app',
+  inputSa,
+  rt.UnsafePointerOutput.safeArray(),
+  rt.UnsafePointerOutput.borrowed(),
+  rt.UnsafePointerOutput.rawResponsibility(),
+  rt.UnsafePointerOutput.safeArray(),
+);
+assert.equal(invokeCount, 1);
+assert.equal(sa1.address, 0x3030n);
+assert.equal(sa2.address, 0x3030n);
+sa0.release();
+sa3.release();
+assert.equal(safeArrayDestroyed, 2);
+inputSa.release();
+
+// Case 4: IExtractImageUnsafe.extract() (Out HBITMAP*) rejects CloseHandle / DestroyIcon BEFORE dispatch, accepts DeleteObject / Borrowed / Raw.
+const extractImage = IExtractImageUnsafe.from(fakeNativeObj);
+invokeCount = 0;
+for (const disallowed of [
+  rt.UnsafeHandleOutput.closeHandle(),
+  rt.UnsafeHandleOutput.destroyIcon(),
+]) {{
+  assert.throws(() => extractImage.extract(disallowed), TypeError);
+  assert.equal(invokeCount, 0, 'disallowed HBITMAP cleanup must reject before native dispatch');
+}}
+slotWriteBackValue = 0x4040n;
+const bmpOwned = extractImage.extract(rt.UnsafeHandleOutput.deleteObject());
+assert.equal(bmpOwned.pointer.address, 0x4040n);
+bmpOwned.release();
+assert.equal(deleteObjectCount, 1);
+assert.equal(extractImage.extract(rt.UnsafeHandleOutput.borrowed()).address, 0x4040n);
+assert.equal(extractImage.extract(rt.UnsafeHandleOutput.rawResponsibility()).address, 0x4040n);
+assert.equal(invokeCount, 3);
+
+// --- Low-level DirectReturn & SafeArray runtime helper checks ---
+const slotsBeforeLowLevel = slotsAllocated;
+const releasedBeforeLowLevel = slotsReleased;
 
 // 1. DirectReturn rejects mismatched strategy class and caller-supplied slot.
 const explicitSlot = FakeMemory.allocate(8, 8);
@@ -320,7 +523,7 @@ rt.__activateStrategies([saOut]);
 const ownedSa = rt.__finishDirectOutput(saOut, new FakePointer(0x88n));
 assert.equal(ownedSa.pointer.address, 0x88n);
 ownedSa.release();
-assert.equal(safeArrayDestroyed, 1);
+assert.equal(safeArrayDestroyed, 3);
 
 // 3. DirectReturn COM output releases transferred +1 even when borrowComPointer throws.
 borrowThrows = true;
@@ -341,13 +544,21 @@ const saParam = rt.__prepareStrategy(rt.UnsafePointerOutput.safeArray(saSlot), '
 rt.__activateStrategies([saParam]);
 saSlot.writePointer(0, new FakePointer(0x123n));
 rt.__failStrategy(saParam);
-assert.equal(safeArrayDestroyed, 2);
+assert.equal(safeArrayDestroyed, 4);
 saSlot.release();
 
-// Every dispatched or explicit slot (excluding the 2 rejected-at-prepare probes) is released.
-assert.equal(slotsReleased, slotsAllocated - 2, 'all dispatched temporary output slots must be released');
+// Every dispatched or explicit slot in the low-level probe (excluding the 2 rejected-at-prepare probes) is released.
+assert.equal(
+  slotsReleased - releasedBeforeLowLevel,
+  slotsAllocated - slotsBeforeLowLevel - 2,
+  'all dispatched temporary output slots must be released',
+);
 "#,
         runtime_js = serde_json::to_string(&runtime_js).unwrap(),
+        blob_js = serde_json::to_string(&blob_js).unwrap(),
+        hwnd_js = serde_json::to_string(&hwnd_js).unwrap(),
+        catalog_js = serde_json::to_string(&catalog_js).unwrap(),
+        extract_js = serde_json::to_string(&extract_js).unwrap(),
     );
     let mut child = Command::new("node")
         .arg("-")

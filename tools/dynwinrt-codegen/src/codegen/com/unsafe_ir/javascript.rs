@@ -14,8 +14,9 @@ use super::super::capability::{
 use super::super::javascript::naming::{camel_case, escape_js_binding_name};
 use super::plan::{
     UnsafeAbiType, UnsafeExactInterfaceOutputCallPlan, UnsafeExecutableMethodPlan,
-    UnsafeInterfacePlan, UnsafeMethodPlan, UnsafeMethodStatus, UnsafeOutputKind,
-    UnsafeParamDirection, UnsafeParamKind, UnsafeReturnKind, plan_unsafe_interface_with_metadata,
+    UnsafeInterfacePlan, UnsafeMethodPlan, UnsafeMethodStatus, UnsafeOutputKind, UnsafeOutputPlan,
+    UnsafeOutputSource, UnsafeParamDirection, UnsafeParamKind, UnsafePointerOwnershipKind,
+    UnsafeReturnKind, plan_unsafe_interface_with_metadata,
 };
 use super::{
     Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeExactInterfaceOutput,
@@ -206,6 +207,37 @@ fn build_js_support(
     }
 }
 
+fn js_allowed_output_modes(output: &UnsafeOutputPlan) -> Vec<String> {
+    match &output.kind {
+        UnsafeOutputKind::Pointer {
+            allowed_ownerships,
+            is_safe_array,
+            ..
+        } => {
+            let mut modes = allowed_ownerships
+                .iter()
+                .map(|kind| kind.key().to_string())
+                .collect::<Vec<_>>();
+            // JS v1 `UnsafePointerOutput.unclassified()` is accepted only on
+            // general untyped parameter outputs where every ownership mode is open,
+            // never on SAFEARRAY**, string pointers, BSTR, or direct returns.
+            if matches!(output.source, UnsafeOutputSource::Param { .. })
+                && !is_safe_array
+                && allowed_ownerships.len() == UnsafePointerOwnershipKind::ALL.len()
+            {
+                modes.push("unclassified".into());
+            }
+            modes
+        }
+        UnsafeOutputKind::Handle {
+            allowed_cleanups, ..
+        } => allowed_cleanups
+            .iter()
+            .map(|kind| kind.key().to_string())
+            .collect(),
+    }
+}
+
 fn strategy_requirements_from_executable(
     exec: &UnsafeExecutableMethodPlan,
 ) -> Vec<UnsafeStrategyRequirement> {
@@ -225,6 +257,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(pointee.direction.key().into()),
                     nullable: Some(pointee.nullable),
                     pointee_layouts: Some(pointee.layouts.clone()),
+                    allowed_modes: None,
                 });
             }
             UnsafeParamKind::Buffer(buffer) => {
@@ -237,6 +270,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(buffer.direction.key().into()),
                     nullable: Some(buffer.nullable),
                     pointee_layouts: None,
+                    allowed_modes: None,
                 });
             }
             UnsafeParamKind::Output { output_index } => {
@@ -254,6 +288,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    allowed_modes: Some(js_allowed_output_modes(output)),
                 });
             }
             UnsafeParamKind::Replacement(replacement) => {
@@ -266,6 +301,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(UnsafeParamDirection::InOut.key().into()),
                     nullable: Some(replacement.nullable),
                     pointee_layouts: None,
+                    allowed_modes: None,
                 });
             }
             UnsafeParamKind::RawFallback { reasons } => {
@@ -278,6 +314,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    allowed_modes: None,
                 });
             }
         }
@@ -299,6 +336,7 @@ fn strategy_requirements_from_executable(
             direction: Some("return".into()),
             nullable: None,
             pointee_layouts,
+            allowed_modes: Some(js_allowed_output_modes(output)),
         });
     }
     if !exec.raw_fallback_reasons.is_empty() {
@@ -311,6 +349,7 @@ fn strategy_requirements_from_executable(
             direction: None,
             nullable: None,
             pointee_layouts: None,
+            allowed_modes: None,
         });
     }
     requirements
@@ -452,7 +491,7 @@ fn render_unsafe_class(
     dts.push_str("export interface UnsafeMethodLifecycle { readonly cleanup: UnsafeCleanupAvailability; readonly requires_external_pointer_or_callback: boolean; readonly requires_external_acquisition: boolean; readonly requires_current_apartment: boolean; }\n");
     dts.push_str("export interface UnsafeMethodTargetSupport { readonly classification: UnsafeMethodStatus; readonly first_blocker_reason: string | null; readonly blocker_reasons: readonly string[]; readonly manual_contract_reasons: readonly string[]; readonly lifecycle: UnsafeMethodLifecycle; }\n");
     dts.push_str("export interface UnsafeNativeLayoutRequirement { readonly size: number; readonly alignment: number; }\n");
-    dts.push_str("export interface UnsafeStrategyRequirement { readonly source?: 'parameter' | 'return'; readonly parameterIndex: number | null; readonly parameterName: string | null; readonly strategy: 'UnsafePointee' | 'UnsafePointerOutput' | 'UnsafeHandleOutput' | 'UnsafeInterfaceReplacement' | 'UnsafeCountedBuffer' | 'UnsafeRawCall'; readonly reasons: readonly string[]; readonly direction: 'in' | 'out' | 'inout' | 'return' | null; readonly nullable: boolean | null; readonly pointeeLayouts: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeNativeLayoutRequirement | null>> | null; }\n");
+    dts.push_str("export interface UnsafeStrategyRequirement { readonly source?: 'parameter' | 'return'; readonly parameterIndex: number | null; readonly parameterName: string | null; readonly strategy: 'UnsafePointee' | 'UnsafePointerOutput' | 'UnsafeHandleOutput' | 'UnsafeInterfaceReplacement' | 'UnsafeCountedBuffer' | 'UnsafeRawCall'; readonly reasons: readonly string[]; readonly direction: 'in' | 'out' | 'inout' | 'return' | null; readonly nullable: boolean | null; readonly pointeeLayouts: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeNativeLayoutRequirement | null>> | null; readonly allowedModes?: readonly string[]; }\n");
     dts.push_str("export interface UnsafeExactInterfaceOutput { readonly entryId: string; readonly familyId: string; readonly contractKind: string; readonly parameterIndex: number; readonly parameterName: string; readonly interfaceIid: string; readonly argumentOptional: boolean; readonly nullableOnSuccess: boolean; readonly reason: string; readonly citation: string; }\n");
     dts.push_str("export interface UnsafeExactInterfaceOutputCall { readonly entryId: string; readonly familyId: string; readonly contractKind: string; readonly sourceFingerprint: string; readonly flagsParamIndex: number; readonly contextParamIndex: number; readonly synchronousOutputParamIndex: number | null; readonly semisynchronousOutputParamIndex: number | null; readonly synchronousFlags: number; readonly semisynchronousFlagValue: number; readonly flagsOptionName: string; readonly synchronousOutputOptionName: string | null; readonly semisynchronousOutputOptionName: string | null; readonly reason: string; readonly citation: string; }\n");
     dts.push_str("export interface UnsafeMethodSupport { readonly name: string; readonly projectedName: string; readonly declaringIid: string; readonly absoluteSlot: number; readonly signatureFingerprint: string; readonly status: UnsafeMethodStatus; readonly reasons: readonly string[]; readonly strategyRequirements: readonly UnsafeStrategyRequirement[]; readonly exactInterfaceOutputs: readonly UnsafeExactInterfaceOutput[]; readonly exactInterfaceOutputCall: UnsafeExactInterfaceOutputCall | null; readonly targets: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeMethodTargetSupport>>; }\n");
@@ -904,7 +943,9 @@ fn render_manual_method(
                 let generic = format!("T{}", generic_types.len());
                 generic_types.push(generic.clone());
                 dts_args.push(format!("{name}: {strategy}<{generic}>"));
-                let contract = serialize_non_pointee_contract(param.direction, param.optional)?;
+                let allowed_modes = js_allowed_output_modes(output);
+                let contract =
+                    serialize_output_contract(param.direction, param.optional, &allowed_modes)?;
                 preparation.push_str(&format!(
                     "            _manualRecord{index} = __prepareStrategy({name}, '{strategy}', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
                     param.name
@@ -971,8 +1012,10 @@ fn render_manual_method(
         direct_return_generic = Some(generic.clone());
         public_args.push("returnOutput".into());
         dts_args.push(format!("returnOutput: {strategy}<{generic}>"));
+        let allowed_modes = js_allowed_output_modes(output);
+        let contract = serialize_direct_output_contract(&allowed_modes)?;
         preparation.push_str(&format!(
-            "            _returnRecord = __prepareDirectOutput(returnOutput, '{strategy}', 'returnOutput');\n            _prepared.push(_returnRecord);\n"
+            "            _returnRecord = __prepareDirectOutput(returnOutput, '{strategy}', 'returnOutput', {contract});\n            _prepared.push(_returnRecord);\n"
         ));
         record_names.push("_returnRecord".into());
     }
@@ -1142,6 +1185,27 @@ fn serialize_non_pointee_contract(
         "direction": direction.key(),
         "nullable": nullable,
         "pointeeLayouts": serde_json::Value::Null,
+    }))
+    .map_err(|error| error.to_string())
+}
+
+fn serialize_output_contract(
+    direction: UnsafeParamDirection,
+    nullable: bool,
+    allowed_modes: &[String],
+) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!({
+        "direction": direction.key(),
+        "nullable": nullable,
+        "pointeeLayouts": serde_json::Value::Null,
+        "allowedModes": allowed_modes,
+    }))
+    .map_err(|error| error.to_string())
+}
+
+fn serialize_direct_output_contract(allowed_modes: &[String]) -> Result<String, String> {
+    serde_json::to_string(&serde_json::json!({
+        "allowedModes": allowed_modes,
     }))
     .map_err(|error| error.to_string())
 }
@@ -1709,8 +1773,8 @@ class UnsafeOwnedPointer {
 const pointerCleanups = Object.freeze({
   coTaskMem: pointer => DynComRawCleanup.coTaskMemFree(pointer),
   bstr: pointer => DynComRawCleanup.sysFreeString(pointer),
-  local: pointer => DynComRawCleanup.localFree(pointer),
-  global: pointer => DynComRawCleanup.globalFree(pointer),
+  localAlloc: pointer => DynComRawCleanup.localFree(pointer),
+  globalAlloc: pointer => DynComRawCleanup.globalFree(pointer),
   safeArray: pointer => DynComRawCleanup.safeArrayDestroy(pointer),
   closeHandle: pointer => DynComRawCleanup.closeHandle(pointer),
   destroyIcon: pointer => DynComRawCleanup.destroyIcon(pointer),
@@ -1739,8 +1803,8 @@ class UnsafePointerOutput {
   static comOwned(iid, slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'com', iid, slot, nullable); }
   static coTaskMem(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'coTaskMem', null, slot, nullable); }
   static bstr(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'bstr', null, slot, nullable); }
-  static localAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'local', null, slot, nullable); }
-  static globalAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'global', null, slot, nullable); }
+  static localAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'localAlloc', null, slot, nullable); }
+  static globalAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'globalAlloc', null, slot, nullable); }
   static safeArray(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'safeArray', null, slot, nullable); }
   static rawResponsibility(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'raw', null, slot, nullable); }
   takeFailurePointer() {
@@ -1840,6 +1904,18 @@ function outputStateForExpected(strategy, expected, name) {
   throw new TypeError(`Unsupported unsafe output strategy ${expected}`);
 }
 
+function assertAllowedOutputMode(state, contract, name) {
+  if (!contract || contract.allowedModes === undefined) return;
+  if (!Array.isArray(contract.allowedModes) || contract.allowedModes.length === 0) {
+    throw new TypeError(`${name} has an invalid generated output contract`);
+  }
+  if (!contract.allowedModes.includes(state.mode)) {
+    throw new TypeError(
+      `${name} does not allow output mode '${state.mode}'; allowed modes: ${contract.allowedModes.join(', ')}`
+    );
+  }
+}
+
 function ensureFresh(state, name) {
   if (state.phase !== 'fresh') throw new Error(`${name} is ${state.phase}; expected fresh`);
 }
@@ -1890,6 +1966,7 @@ function __prepareStrategy(strategy, expected, name, contract) {
     record = { strategy, kind: expected, argument: pointer.toValue(), spans, state: null };
   } else if (expected === 'UnsafePointerOutput' || expected === 'UnsafeHandleOutput') {
     const state = outputStateForExpected(strategy, expected, name);
+    assertAllowedOutputMode(state, contract, name);
     ensureFresh(state, name);
     const span = outputSpan(state, name);
     record = { strategy, kind: expected, argument: state.slot.pointer().toValue(), spans: [span], state };
@@ -1904,8 +1981,9 @@ function __prepareStrategy(strategy, expected, name, contract) {
   return opaquePreparation(record);
 }
 
-function __prepareDirectOutput(strategy, expected, name) {
+function __prepareDirectOutput(strategy, expected, name, contract) {
   const state = outputStateForExpected(strategy, expected, name);
+  assertAllowedOutputMode(state, contract, name);
   ensureFresh(state, name);
   if (!state.ownsSlot) {
     throw new TypeError(`${name} direct return does not accept a caller-supplied output slot`);
@@ -2470,7 +2548,7 @@ export declare class UnsafeInterfaceReplacement {
 mod tests {
     use super::*;
     use crate::codegen::com::capability::MetadataFileIdentity;
-    use crate::codegen::com::unsafe_ir::{UnsafeOutputSource, windows_relative_path_key};
+    use crate::codegen::com::unsafe_ir::windows_relative_path_key;
     use crate::com_metadata::{
         ComInterfaceMeta, InterfaceMeta, MethodMeta, RawComMethod, RawComParam, RawComType,
         RawConstness, RawLayoutKind, RawNamedKind, RawNativeField, RawNativeLayout,
@@ -3249,7 +3327,12 @@ mod tests {
                 handle_name,
                 allowed_cleanups,
                 ..
-            } if handle_name == "HDC" && allowed_cleanups.len() == 8
+            } if handle_name == "HDC"
+                && allowed_cleanups == &[
+                    super::super::UnsafeHandleCleanupKind::DeleteDC,
+                    super::super::UnsafeHandleCleanupKind::Borrowed,
+                    super::super::UnsafeHandleCleanupKind::Raw,
+                ]
         ));
 
         let get_sa_exec = plan.methods[2].executable.as_ref().unwrap();
@@ -3259,7 +3342,11 @@ mod tests {
                 is_safe_array: true,
                 allowed_ownerships,
                 ..
-            } if allowed_ownerships.contains(&super::super::UnsafePointerOwnershipKind::SafeArray)
+            } if allowed_ownerships == &[
+                super::super::UnsafePointerOwnershipKind::SafeArray,
+                super::super::UnsafePointerOwnershipKind::Borrowed,
+                super::super::UnsafePointerOwnershipKind::Raw,
+            ]
         ));
 
         let output = render_unsafe_interface_plan(&plan).unwrap();

@@ -7335,7 +7335,8 @@ fn canonical_pod_dedup_across_interfaces_and_incremental_orders() {
 #[test]
 fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk() {
     use com::unsafe_ir::{
-        UnsafeOutputKind, UnsafeOutputSource, UnsafeParamKind, UnsafePointerOwnershipKind,
+        UnsafeHandleCleanupKind, UnsafeOutputKind, UnsafeOutputSource, UnsafeParamKind,
+        UnsafePointerOwnershipKind,
     };
 
     if !win32_available() {
@@ -7426,11 +7427,35 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
         assert!(exec.outputs.iter().any(|out| matches!(
             &out.kind,
             UnsafeOutputKind::Handle { handle_name, allowed_cleanups, .. }
-                if handle_name == "HDC" && allowed_cleanups.len() == 8
+                if handle_name == "HDC"
+                    && allowed_cleanups == &[
+                        UnsafeHandleCleanupKind::DeleteDC,
+                        UnsafeHandleCleanupKind::Borrowed,
+                        UnsafeHandleCleanupKind::Raw,
+                    ]
+        )));
+
+        let extract_plan = plan_for("Windows.Win32.UI.Shell", "IExtractImage");
+        let extract = extract_plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "Extract")
+            .expect("IExtractImage::Extract");
+        assert!(!extract.has_raw_fallback(), "Extract had RawFallback");
+        let exec = extract.executable.as_ref().expect("Extract executable");
+        assert!(exec.outputs.iter().any(|out| matches!(
+            &out.kind,
+            UnsafeOutputKind::Handle { handle_name, allowed_cleanups, .. }
+                if handle_name == "HBITMAP"
+                    && allowed_cleanups == &[
+                        UnsafeHandleCleanupKind::DeleteObject,
+                        UnsafeHandleCleanupKind::Borrowed,
+                        UnsafeHandleCleanupKind::Raw,
+                    ]
         )));
     }
 
-    // Category 3: Out SAFEARRAY** (VT_VARIANT) -> UnsafeOutputKind::Pointer with SafeArray ownership
+    // Category 3: Out SAFEARRAY** (VT_VARIANT) -> UnsafeOutputKind::Pointer restricted to [SafeArray, Borrowed, Raw]
     {
         let plan = plan_for("Windows.Win32.System.ComponentServices", "ICOMAdminCatalog");
         let method = plan
@@ -7453,14 +7478,18 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
                         is_safe_array: true,
                         allowed_ownerships,
                         ..
-                    } if allowed_ownerships.contains(&UnsafePointerOwnershipKind::SafeArray)
+                    } if allowed_ownerships == &[
+                        UnsafePointerOwnershipKind::SafeArray,
+                        UnsafePointerOwnershipKind::Borrowed,
+                        UnsafePointerOwnershipKind::Raw,
+                    ]
                 )
             })
             .collect();
         assert_eq!(sa_outputs.len(), 4, "expected 4 SAFEARRAY** outputs");
     }
 
-    // Category 4: Direct-return pointer and handle outputs -> UnsafeOutputSource::DirectReturn
+    // Category 4: Direct-return pointer and handle outputs -> fail-closed allowed modes
     {
         let blob_plan = plan_for("Windows.Win32.Graphics.Direct3D", "ID3DBlob");
         let get_ptr = blob_plan
@@ -7481,8 +7510,15 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
             UnsafeOutputSource::DirectReturn
         );
         assert!(matches!(
-            exec.outputs[out_idx].kind,
-            UnsafeOutputKind::Pointer { .. }
+            &exec.outputs[out_idx].kind,
+            UnsafeOutputKind::Pointer {
+                is_safe_array: false,
+                allowed_ownerships,
+                ..
+            } if allowed_ownerships == &[
+                UnsafePointerOwnershipKind::Borrowed,
+                UnsafePointerOwnershipKind::Raw,
+            ]
         ));
 
         let hwnd_plan = plan_for("Windows.Win32.Graphics.Direct2D", "ID2D1HwndRenderTarget");
@@ -7502,7 +7538,15 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
         );
         assert!(matches!(
             &exec.outputs[out_idx].kind,
-            UnsafeOutputKind::Handle { handle_name, .. } if handle_name == "HWND"
+            UnsafeOutputKind::Handle {
+                handle_name,
+                allowed_cleanups,
+                ..
+            } if handle_name == "HWND"
+                && allowed_cleanups == &[
+                    UnsafeHandleCleanupKind::Borrowed,
+                    UnsafeHandleCleanupKind::Raw,
+                ]
         ));
     }
 

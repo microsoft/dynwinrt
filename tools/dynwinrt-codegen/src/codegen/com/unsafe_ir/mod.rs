@@ -227,6 +227,8 @@ pub struct UnsafeStrategyRequirement {
     pub direction: Option<String>,
     pub nullable: Option<bool>,
     pub pointee_layouts: Option<BTreeMap<String, Option<UnsafeNativeLayout>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_modes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
