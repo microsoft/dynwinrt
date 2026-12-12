@@ -55,6 +55,6 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
         return _dynwinrt_wrap_values('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry', _results[0].as_array().to_values())[:_results[1].to_number()]
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IIterator_IWwwFormUrlDecoderEntry': _get_IIterator_IWwwFormUrlDecoderEntry,
     })

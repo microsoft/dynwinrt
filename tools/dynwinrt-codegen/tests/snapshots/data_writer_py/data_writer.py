@@ -307,7 +307,7 @@ class IClosable(_InterfaceBase):
 DataWriterLike = DataWriter
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IDataWriter': _get_IDataWriter,
         '_IDataWriterFactory': _get_IDataWriterFactory,
         '_IClosable': _get_IClosable,

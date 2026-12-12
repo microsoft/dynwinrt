@@ -15,7 +15,10 @@ use dynwinrt_codegen::codegen::python::{self, PythonProjectionContext};
 use dynwinrt_codegen::codegen::python_stub;
 use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta, MethodMeta};
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
-use windows_metadata::{FieldAttributes, Type, TypeAttributes, Value, writer};
+use windows_metadata::{
+    FieldAttributes, MethodAttributes, MethodCallAttributes, MethodImplAttributes, ParamAttributes,
+    Signature, Type, TypeAttributes, Value, writer,
+};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -97,10 +100,13 @@ if "dynwinrt" not in sys.modules:
             return staticmethod(lambda *a, **kw: _FakeTypeHandle()).__get__(None, cls)
     class _FakeType(metaclass=_FakeTypeMeta):
         pass
+    class _FakeMethodSig:
+        def add_in(self, *a, **kw): return self
+        def add_out(self, *a, **kw): return self
     _stub = types.ModuleType("dynwinrt")
     _stub._require_runtime_contract = lambda *a, **kw: None
     _stub.DynWinRTType = _FakeType
-    _stub.DynWinRTMethodSig = object
+    _stub.DynWinRTMethodSig = _FakeMethodSig
     _stub.DynWinRTValue = object
     _stub.DynWinRTArray = object
     _stub.DynWinRTStruct = object
@@ -267,11 +273,13 @@ def _make_slot_getter(slots, getter):
             slots[slot] = h
         return h
     return _m
-def _make_lazy_getattr(ns, mod_name, attrs=None, regs=None):
+def _make_lazy_getattr(mod_name, attrs=None, regs=None):
     def __getattr__(name):
         if regs is not None and name in regs:
             val = regs[name]()
-            ns[name] = val
+            mod = sys.modules.get(mod_name)
+            if mod is not None:
+                mod.__dict__[name] = val
             return val
         raise AttributeError(name)
     return __getattr__
@@ -1618,4 +1626,180 @@ _ = _missing
             );
         }
     }
+}
+
+#[test]
+fn runtime_class_named_globals_imports_cleanly_and_resolves_lazy_attributes() {
+    let fixture = Fixture::new("class-named-globals");
+    let winmd = fixture.0.join("GlobalsClassFixture.winmd");
+
+    let mut file = writer::File::new("GlobalsClassFixture");
+    let guid_attr = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+    let mut guid_sig_types = vec![Type::U32, Type::U16, Type::U16];
+    guid_sig_types.extend(std::iter::repeat_n(Type::U8, 8));
+    let guid_ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: guid_sig_types,
+        },
+        writer::MemberRefParent::TypeRef(guid_attr),
+    );
+    let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+    let default_ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![],
+        },
+        writer::MemberRefParent::TypeRef(default_attr),
+    );
+
+    let add_guid =
+        |file: &mut writer::File, def: writer::TypeDef, d1: u32, d2: u16, d3: u16, d4: [u8; 8]| {
+            let mut args = vec![Value::U32(d1), Value::U16(d2), Value::U16(d3)];
+            args.extend(d4.map(Value::U8));
+            file.Attribute(
+                writer::HasAttribute::TypeDef(def),
+                writer::AttributeType::MemberRef(guid_ctor),
+                &args
+                    .into_iter()
+                    .map(|v| (String::new(), v))
+                    .collect::<Vec<_>>(),
+            );
+        };
+
+    let iglobals = file.TypeDef(
+        "Contoso.Shadow",
+        "IGlobals",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    add_guid(
+        &mut file,
+        iglobals,
+        0x1111_2222,
+        0x3333,
+        0x4444,
+        [0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc],
+    );
+    file.MethodDef(
+        "GetTag",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::String,
+            types: vec![],
+        },
+        MethodAttributes::Public
+            | MethodAttributes::Abstract
+            | MethodAttributes::Virtual
+            | MethodAttributes::NewSlot,
+        MethodImplAttributes::default(),
+    );
+
+    let iextra = file.TypeDef(
+        "Contoso.Shadow",
+        "IExtra",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    add_guid(
+        &mut file,
+        iextra,
+        0x2222_3333,
+        0x4444,
+        0x5555,
+        [0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd],
+    );
+    file.MethodDef(
+        "Ping",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![Type::I32],
+        },
+        MethodAttributes::Public
+            | MethodAttributes::Abstract
+            | MethodAttributes::Virtual
+            | MethodAttributes::NewSlot,
+        MethodImplAttributes::default(),
+    );
+    file.Param("value", 1, ParamAttributes::In);
+
+    let object = file.TypeRef("System", "Object");
+    let cls = file.TypeDef(
+        "Contoso.Shadow",
+        "globals",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let default_impl = file.InterfaceImpl(cls, &Type::named("Contoso.Shadow", "IGlobals"));
+    file.Attribute(
+        writer::HasAttribute::InterfaceImpl(default_impl),
+        writer::AttributeType::MemberRef(default_ctor),
+        &[],
+    );
+    file.InterfaceImpl(cls, &Type::named("Contoso.Shadow", "IExtra"));
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    let project = fixture.0.join("globals_cls_pkg");
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(&winmd)
+        .args(["--namespace", "Contoso.Shadow", "--lang", "py", "--output"])
+        .arg(&project)
+        .output()
+        .expect("run codegen");
+    assert!(
+        output.status.success(),
+        "codegen failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let src_dir = project.join("src");
+    let impl_py =
+        fs::read_to_string(src_dir.join("globals_cls_pkg/contoso__shadow__globals.py")).unwrap();
+    assert!(
+        impl_py.contains("_dynwinrt_make_lazy_getattr(__name__,")
+            && !impl_py.contains("_dynwinrt_make_lazy_getattr(globals(),"),
+        "emit_module_lazy_getattr must not call bare globals():\n{impl_py}"
+    );
+
+    let runtime_script = format!(
+        "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+        r#"
+import builtins as py_builtins
+from globals_cls_pkg import globals as root_g, IExtra as root_extra
+from globals_cls_pkg.contoso.shadow import globals as ns_g, IExtra as ns_extra
+import globals_cls_pkg.contoso__shadow__globals as impl_mod
+
+assert root_g is ns_g is impl_mod.globals
+assert root_extra is ns_extra
+
+# Lazy attrs & regs resolve cleanly and cache on impl_mod.__dict__ without calling class globals.
+assert impl_mod.IExtra is root_extra
+assert "IExtra" in impl_mod.__dict__
+reg_g = impl_mod._IGlobals
+reg_e = impl_mod._IExtra
+assert reg_g is not None and reg_e is not None
+assert impl_mod.__dict__["_IGlobals"] is reg_g
+assert impl_mod.__dict__["_IExtra"] is reg_e
+
+try:
+    _ = impl_mod.DefinitelyMissingOnGlobalsModule
+    raise AssertionError("expected AttributeError")
+except py_builtins.AttributeError:
+    pass
+"#
+    );
+    run_python(&common::resolve_python(), &runtime_script, Some(&src_dir));
 }

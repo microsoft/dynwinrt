@@ -53,6 +53,6 @@ class IWwwFormUrlDecoderEntry(_ImplementableInterfaceBase):
         return (_s_IWwwFormUrlDecoderEntry[7] or _m_IWwwFormUrlDecoderEntry(7)).get_string(self._obj)
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IWwwFormUrlDecoderEntry': _get_IWwwFormUrlDecoderEntry,
     })

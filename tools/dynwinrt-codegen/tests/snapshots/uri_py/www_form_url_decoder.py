@@ -172,7 +172,7 @@ class IIterable_IWwwFormUrlDecoderEntry(_WinRTIterableMixin, _InterfaceBase):
 WwwFormUrlDecoderLike = WwwFormUrlDecoder
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IWwwFormUrlDecoderRuntimeClass': _get_IWwwFormUrlDecoderRuntimeClass,
         '_IWwwFormUrlDecoderRuntimeClassFactory': _get_IWwwFormUrlDecoderRuntimeClassFactory,
         '_IVectorView_IWwwFormUrlDecoderEntry': _get_IVectorView_IWwwFormUrlDecoderEntry,

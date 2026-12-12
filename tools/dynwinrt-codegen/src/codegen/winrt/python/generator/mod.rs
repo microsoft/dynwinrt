@@ -95,9 +95,7 @@ fn emit_module_lazy_getattr(
     }
     let make_getattr = context.support_symbol_reference(PythonSupportSymbol::MakeLazyGetattr);
     out.push_str("\nif not TYPE_CHECKING:\n");
-    out.push_str(&format!(
-        "    __getattr__ = {make_getattr}(globals(), __name__"
-    ));
+    out.push_str(&format!("    __getattr__ = {make_getattr}(__name__"));
     if !lazy_attrs.is_empty() {
         out.push_str(", attrs={\n");
         for (attr, module, symbol) in lazy_attrs {
@@ -542,19 +540,27 @@ def _dynwinrt_make_shared_slot_getter(slots, module, name):
     return _m
 
 
-def _dynwinrt_make_lazy_getattr(ns, mod_name, attrs=None, regs=None):
+import sys as _dynwinrt_sys
+
+
+def _dynwinrt_make_lazy_getattr(mod_name, attrs=None, regs=None):
     def __getattr__(name: str):
         if attrs is not None:
             target = attrs.get(name)
             if target is not None:
                 value = _dynwinrt_symbol(target[0], target[1])
-                ns[name] = value
+                mod = _dynwinrt_sys.modules.get(mod_name)
+                if mod is not None:
+                    mod.__dict__[name] = value
                 return value
         if regs is not None:
             getter = regs.get(name)
             if getter is not None:
                 value = getter()
-                ns[name] = value
+                mod = _dynwinrt_sys.modules.get(mod_name)
+                ns = mod.__dict__ if mod is not None else getattr(getter, '__globals__', None)
+                if ns is not None:
+                    ns[name] = value
                 return value
         raise AttributeError(f'module {mod_name!r} has no attribute {name!r}')
 

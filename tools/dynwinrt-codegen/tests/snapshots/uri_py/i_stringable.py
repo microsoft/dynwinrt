@@ -45,6 +45,6 @@ class IStringable(_ImplementableInterfaceBase):
         return (_s_IStringable[6] or _m_IStringable(6)).get_string(self._obj)
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IStringable': _get_IStringable,
     })

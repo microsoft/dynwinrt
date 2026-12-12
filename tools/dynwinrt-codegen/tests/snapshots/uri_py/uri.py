@@ -289,7 +289,7 @@ class IStringable(_InterfaceBase):
 UriLike = Uri
 
 if not TYPE_CHECKING:
-    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
         '_IUriRuntimeClass': _get_IUriRuntimeClass,
         '_IUriRuntimeClassFactory': _get_IUriRuntimeClassFactory,
         '_IUriEscapeStatics': _get_IUriEscapeStatics,
