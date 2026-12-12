@@ -12,8 +12,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dynwinrt_codegen::codegen::python::{self, PythonProjectionContext};
+use dynwinrt_codegen::codegen::python_stub;
 use dynwinrt_codegen::meta::{ClassMeta, InterfaceMeta, MethodMeta};
 use dynwinrt_codegen::types::{TypeIdentity, TypeIdentityKind, TypeMeta};
+use windows_metadata::{FieldAttributes, Type, TypeAttributes, Value, writer};
 
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -37,6 +39,36 @@ impl Drop for Fixture {
     }
 }
 
+fn dynwinrt_wheel_installed(python: &Path) -> bool {
+    Command::new(python)
+        .args(["-B", "-c", "import dynwinrt"])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn stage_runtime_stubs(fixture: &Fixture) -> PathBuf {
+    let stub_root = fixture.0.join("_dynwinrt_stubs");
+    let pkg_dir = stub_root.join("dynwinrt");
+    fs::create_dir_all(&pkg_dir).unwrap();
+    let py_dir = common::python_binding_stubs_dir();
+    let py_pkg = py_dir.join("python").join("dynwinrt");
+    for entry in fs::read_dir(&py_pkg).unwrap() {
+        let entry = entry.unwrap();
+        let src = entry.path();
+        if !src.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == "py.typed" || name_str.ends_with(".py") || name_str.ends_with(".pyi") {
+            fs::copy(&src, pkg_dir.join(&name)).unwrap();
+        }
+    }
+    fs::copy(py_dir.join("dynwinrt.pyi"), pkg_dir.join("__init__.pyi")).unwrap();
+    fs::copy(py_dir.join("dynwinrt.pyi"), pkg_dir.join("dynwinrt.pyi")).unwrap();
+    stub_root
+}
+
 fn run_python(python: &Path, script: &str, pythonpath: Option<&Path>) {
     let mut cmd = Command::new(python);
     cmd.arg("-B").arg("-c").arg(script);
@@ -52,6 +84,52 @@ fn run_python(python: &Path, script: &str, pythonpath: Option<&Path>) {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+const FAKE_DYNWINRT_BOOTSTRAP: &str = r#"
+import sys, types
+if "dynwinrt" not in sys.modules:
+    class _FakeTypeHandle:
+        def iid(self): return "00000000-0000-0000-0000-000000000000"
+        def add_method(self, *a, **kw): return self
+        def method(self, slot): return object()
+    class _FakeTypeMeta(type):
+        def __getattr__(cls, name):
+            return staticmethod(lambda *a, **kw: _FakeTypeHandle()).__get__(None, cls)
+    class _FakeType(metaclass=_FakeTypeMeta):
+        pass
+    _stub = types.ModuleType("dynwinrt")
+    _stub._require_runtime_contract = lambda *a, **kw: None
+    _stub.DynWinRTType = _FakeType
+    _stub.DynWinRTMethodSig = object
+    _stub.DynWinRTValue = object
+    _stub.DynWinRTArray = object
+    _stub.DynWinRTStruct = object
+    _stub.DynWinRtDelegate = object
+    _stub.DynWinRTOverrideInterface = object
+    _stub.WinGUID = types.SimpleNamespace(parse=lambda s: s)
+    _stub.DynWinRTInterfacePlan = object
+    _stub.DynWinRTImplementationMethod = object
+    _stub.DynWinRTImplementation = object
+    _stub.DynWinRTImplementationDescriptor = object
+    _stub.DynWinRTImplementationHandle = object
+    _inner = types.ModuleType("dynwinrt.dynwinrt")
+    for _n in [
+        "_dynwinrt_array", "_dynwinrt_bind_overload", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
+        "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
+        "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+        "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+        "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
+    ]:
+        setattr(_inner, _n, lambda *a, **kw: None)
+    _inner._WinRTIterableMixin = type("_WinRTIterableMixin", (), {})
+    _inner._WinRTSequenceMixin = type("_WinRTSequenceMixin", (), {})
+    _inner._WinRTMappingMixin = type("_WinRTMappingMixin", (), {})
+    _inner._WinRTMutableSequenceMixin = type("_WinRTMutableSequenceMixin", (), {})
+    _inner._WinRTMutableMappingMixin = type("_WinRTMutableMappingMixin", (), {})
+    _stub.dynwinrt = _inner
+    sys.modules["dynwinrt"] = _stub
+    sys.modules["dynwinrt.dynwinrt"] = _inner
+"#;
 
 #[test]
 fn lazy_registration_and_slot_cache_avoid_ifoo_ifoom_collisions() {
@@ -425,11 +503,12 @@ fn pep562_lazy_namespace_init_skips_siblings_supports_star_import_and_passes_str
             );
         }
 
-        // 1. Runtime check: importing Uri MUST NOT import sibling WwwFormUrlDecoder,
-        //    `from ... import *` works via __all__ + __getattr__, __dir__() lists exports,
-        //    and missing attributes raise AttributeError.
-        let lazy_script = r#"
-import sys
+        // 1. Runtime check (wheel-independent): importing Uri MUST NOT import sibling
+        //    WwwFormUrlDecoder, `from ... import *` works via __all__ + __getattr__,
+        //    __dir__() lists exports, and missing attributes raise AttributeError.
+        let lazy_script = format!(
+            "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+            r#"
 from uri_lazy_pkg.windows.foundation import Uri
 assert "uri_lazy_pkg.windows.foundation.www_form_url_decoder" not in sys.modules
 assert "uri_lazy_pkg.windows__foundation__www_form_url_decoder" not in sys.modules
@@ -448,11 +527,15 @@ exec("from uri_lazy_pkg.windows.foundation import *", ns)
 assert ns["Uri"] is Uri
 assert "WwwFormUrlDecoder" in ns
 assert ns["WwwFormUrlDecoder"].__name__ == "WwwFormUrlDecoder"
-"#;
-        run_python(&python, lazy_script, Some(&src_dir));
+"#
+        );
+        run_python(&python, &lazy_script, Some(&src_dir));
 
         // 2. Live WinRT execution + exact-IID ProjectedLifetimeScope identity (a is b).
-        let live_script = r#"
+        //    Runs when the dynwinrt wheel is installed; CI without the wheel exercises
+        //    the same live assertion in tests/e2e/runners/py_runner.py.
+        if dynwinrt_wheel_installed(&python) {
+            let live_script = r#"
 import dynwinrt as dw
 from uri_lazy_pkg.windows.foundation import Uri, WwwFormUrlDecoder
 
@@ -488,7 +571,10 @@ with dw.RoApartment(), dw.projected_lifetime_scope():
 assert u1._obj.is_released(), "exact-IID wrapper native must be released on scope exit"
 assert qp._obj.is_released() and qp._collection_obj.is_released()
 "#;
-        run_python(&python, live_script, Some(&src_dir));
+            run_python(&python, live_script, Some(&src_dir));
+        } else {
+            eprintln!("Skipping live WinRT Uri check: dynwinrt wheel not installed");
+        }
 
         // 3. Positive + Negative strict mypy & pyright checks in BOTH .pyi and --no-pyi modes!
         let pos_consumer = fixture.0.join("pos_consumer.py");
@@ -527,7 +613,8 @@ _ = (DefinitelyNotExported, _bad_root, _bad_ns)
         )
         .unwrap();
 
-        let mypy_path = common::python_fixture_mypy_path(&project, true);
+        let staged_stubs = stage_runtime_stubs(&fixture);
+        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
         if let Some(ref mypy_py) = mypy_python {
             let pos = Command::new(mypy_py)
                 .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
@@ -577,8 +664,7 @@ _ = (DefinitelyNotExported, _bad_root, _bad_ns)
         }
 
         if let Some(ref pr) = pyright {
-            let mut extra_paths = vec![src_dir.clone(), common::python_binding_stubs_dir()];
-            extra_paths.sort();
+            let extra_paths = vec![src_dir.clone(), staged_stubs.clone()];
             fs::write(
                 fixture.0.join("pyrightconfig.json"),
                 serde_json::json!({
@@ -749,4 +835,444 @@ fn sealed_returns_use_from_native_exact_while_unsealed_and_object_keep_dynamic_p
         ),
         "Object return must stay on dynamic object projection:\n{py}"
     );
+}
+
+#[test]
+fn incremental_pre_p6_dependent_can_use_dynwinrt_interface_reg_alongside_p6_interface_and_class() {
+    let stringable_iid = "96369f54-8eb6-48f0-abce-c1b211e627c3";
+    let widget_iid = "11111111-2222-3333-4444-555555555555";
+    let istringable = InterfaceMeta {
+        name: "IStringable".into(),
+        namespace: "Contoso".into(),
+        iid: stringable_iid.into(),
+        methods: vec![MethodMeta {
+            name: "ToString".into(),
+            raw_name: "ToString".into(),
+            vtable_index: 6,
+            return_type: Some(TypeMeta::String),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let widget = ClassMeta {
+        name: "Widget".into(),
+        namespace: "Contoso".into(),
+        full_name: "Contoso.Widget".into(),
+        is_sealed: true,
+        default_interface: Some(InterfaceMeta {
+            name: "IWidget".into(),
+            namespace: "Contoso".into(),
+            iid: widget_iid.into(),
+            methods: vec![MethodMeta {
+                name: "get_Id".into(),
+                raw_name: "get_Id".into(),
+                vtable_index: 6,
+                return_type: Some(TypeMeta::I32),
+                is_property_getter: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        required_interfaces: vec![istringable.clone()],
+        ..Default::default()
+    };
+
+    let identities = [
+        istringable.type_identity(),
+        TypeIdentity::named(TypeIdentityKind::Class, "Contoso", "Widget"),
+    ];
+    let ctx = PythonProjectionContext::packaged(identities).unwrap();
+    let shared_iids = HashSet::from([stringable_iid.to_string()]);
+
+    let iface_py = python::generate_interface(&ctx, &istringable);
+    let iface_pyi = python_stub::generate_interface_stub(&ctx, &istringable);
+    let class_py = python::generate_class(&ctx, &widget, &shared_iids);
+    let runtime_py = python::generate_runtime_support_module();
+
+    // Neither internal attribute leaks into public .pyi declarations.
+    assert!(
+        !iface_pyi.contains("_dynwinrt_interface_reg")
+            && !iface_pyi.contains("_dynwinrt_interface_method"),
+        "private interface attributes must stay out of .pyi:\n{iface_pyi}"
+    );
+    assert!(
+        iface_py.contains("_dynwinrt_interface_reg = _dynwinrt_lazy_reg(_get_IStringable)")
+            && iface_py.contains("_dynwinrt_interface_method = staticmethod(_m_IStringable)"),
+        "standalone interface must expose lazy _dynwinrt_interface_reg descriptor and _dynwinrt_interface_method:\n{iface_py}"
+    );
+
+    let fixture = Fixture::new("incremental-reg-compat");
+    let pkg = fixture.0.join("incpkg");
+    fs::create_dir_all(&pkg).unwrap();
+    fs::write(pkg.join("__init__.py"), "").unwrap();
+    fs::write(pkg.join("_runtime.py"), &runtime_py).unwrap();
+    fs::write(pkg.join("contoso__i_stringable.py"), &iface_py).unwrap();
+    fs::write(pkg.join("contoso__widget.py"), &class_py).unwrap();
+    // Simulate a retained pre-P6 dependent module that imports IStringable and
+    // reads `IStringable._dynwinrt_interface_reg.method(6).invoke(...)`.
+    fs::write(
+        pkg.join("contoso__legacy_uri.py"),
+        r#"from .contoso__i_stringable import IID_IStringable, IStringable
+from ._runtime import _dynwinrt_invoke_iid
+
+_IStringable = IStringable._dynwinrt_interface_reg
+
+class LegacyUri:
+    def __init__(self, obj):
+        self._obj = obj
+    def to_string(self) -> str:
+        return _dynwinrt_invoke_iid(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()
+"#,
+    )
+    .unwrap();
+
+    let script = format!(
+        r#"
+import sys, types
+sys.path.insert(0, r"{root}")
+
+reg_calls = []
+method_calls = []
+
+class FakeVal:
+    def __init__(self, text="ok"):
+        self.text = text
+    def cast(self, iid):
+        return FakeVal(f"cast:{{iid}}")
+    def release(self):
+        pass
+    def to_string(self):
+        return self.text
+
+class FakeHandle:
+    def __init__(self, iface_name, slot):
+        self.iface_name = iface_name
+        self.slot = slot
+    def invoke(self, obj, args):
+        return FakeVal(f"legacy:{{self.iface_name}}:{{self.slot}}")
+    def get_string_on_iid(self, obj, iid):
+        return f"p6:{{self.iface_name}}:{{self.slot}}:{{iid}}"
+
+class FakeReg:
+    def __init__(self, name):
+        self.name = name
+    def add_method(self, name, sig):
+        return self
+    def method(self, slot):
+        method_calls.append((self.name, slot))
+        return FakeHandle(self.name, slot)
+
+class FakeType:
+    @staticmethod
+    def register_interface(name, iid):
+        reg_calls.append(name)
+        return FakeReg(name)
+    @staticmethod
+    def hstring(): return "str"
+    @staticmethod
+    def i32_type(): return "i32"
+    @staticmethod
+    def object(): return "obj"
+
+class FakeSig:
+    def add_out(self, t): return self
+    def add_in(self, t): return self
+
+stub = types.ModuleType("dynwinrt")
+stub._require_runtime_contract = lambda *a, **kw: None
+stub.DynWinRTType = FakeType
+stub.DynWinRTMethodSig = FakeSig
+stub.DynWinRTValue = FakeVal
+stub.DynWinRTArray = object
+stub.DynWinRTStruct = object
+stub.DynWinRtDelegate = object
+stub.DynWinRTOverrideInterface = object
+stub.WinGUID = types.SimpleNamespace(parse=lambda s: s)
+stub.DynWinRTInterfacePlan = object
+stub.DynWinRTImplementationMethod = object
+stub.DynWinRTImplementation = object
+stub.DynWinRTImplementationDescriptor = object
+stub.DynWinRTImplementationHandle = object
+
+inner = types.ModuleType("dynwinrt.dynwinrt")
+for n in [
+    "_dynwinrt_array", "_dynwinrt_bind_overload", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
+    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
+    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
+]:
+    setattr(inner, n, lambda *a, **kw: None)
+stub.dynwinrt = inner
+sys.modules["dynwinrt"] = stub
+sys.modules["dynwinrt.dynwinrt"] = inner
+
+# 1. Importing P6 standalone interface + P6 class performs 0 eager registrations.
+import incpkg.contoso__i_stringable as istring_mod
+import incpkg.contoso__widget as widget_mod
+assert reg_calls == [], f"import must stay lazy: {{reg_calls}}"
+
+# 2. Pre-P6 dependent reads `IStringable._dynwinrt_interface_reg` and calls `.method(6)`.
+import incpkg.contoso__legacy_uri as legacy_mod
+assert reg_calls == ["IStringable"], f"pre-P6 access lazily registers IStringable: {{reg_calls}}"
+assert isinstance(istring_mod.IStringable._dynwinrt_interface_reg, FakeReg)
+legacy = legacy_mod.LegacyUri(FakeVal())
+assert legacy.to_string() == "legacy:IStringable:6"
+assert widget_mod._IStringable is istring_mod.IStringable._dynwinrt_interface_reg
+
+# 3. P6 class uses `_dynwinrt_interface_method` and caches slot 6 without re-registering.
+w = object.__new__(widget_mod.Widget)
+w._obj = FakeVal()
+assert w.to_string() == "p6:IStringable:6:96369f54-8eb6-48f0-abce-c1b211e627c3"
+assert w.to_string() == "p6:IStringable:6:96369f54-8eb6-48f0-abce-c1b211e627c3"
+assert reg_calls == ["IStringable"], f"IStringable must be registered only once: {{reg_calls}}"
+# Legacy called method(6) once; P6 bound & cached slot 6 once.
+assert method_calls == [("IStringable", 6), ("IStringable", 6)], method_calls
+"#,
+        root = fixture.0.display(),
+    );
+    run_python(&common::resolve_python(), &script, None);
+}
+
+#[test]
+fn pep562_init_internal_names_never_shadow_public_winrt_symbols_like_typing() {
+    let fixture = Fixture::new("pep562-shadow");
+    let winmd = fixture.0.join("ShadowFixture.winmd");
+
+    let mut file = writer::File::new("ShadowFixture");
+    let enum_base = file.TypeRef("System", "Enum");
+    for enum_name in ["_typing", "_EXPORTS", "_import_module"] {
+        file.TypeDef(
+            "Contoso.Shadow",
+            enum_name,
+            writer::TypeDefOrRef::TypeRef(enum_base),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        file.Field(
+            "value__",
+            &Type::I32,
+            FieldAttributes::Public | FieldAttributes::SpecialName | FieldAttributes::RTSpecialName,
+        );
+        let member = file.Field(
+            "Fast",
+            &Type::named("Contoso.Shadow", enum_name),
+            FieldAttributes::Public
+                | FieldAttributes::Static
+                | FieldAttributes::Literal
+                | FieldAttributes::HasDefault,
+        );
+        file.Constant(writer::HasConstant::Field(member), &Value::I32(1));
+    }
+    fs::write(&winmd, file.into_stream()).unwrap();
+
+    let python = common::resolve_python();
+    let mypy_python = common::resolve_mypy();
+    let pyright = common::resolve_pyright();
+
+    for no_pyi in [false, true] {
+        let project = fixture.0.join(if no_pyi {
+            "shadow_no_pyi"
+        } else {
+            "shadow_pyi"
+        });
+        let pkg_name = if no_pyi {
+            "shadow_no_pyi"
+        } else {
+            "shadow_pyi"
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        cmd.args(["generate", "--winmd"])
+            .arg(&winmd)
+            .args(["--namespace", "Contoso.Shadow", "--lang", "py", "--output"])
+            .arg(&project);
+        if no_pyi {
+            cmd.arg("--no-pyi");
+        }
+        let output = cmd.output().expect("run codegen");
+        assert!(
+            output.status.success(),
+            "codegen failed (no_pyi={no_pyi}):\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let src_dir = project.join("src");
+        let pkg_dir = src_dir.join(pkg_name);
+
+        // Internal globals in both root and namespace __init__.py must be disambiguated
+        // away from the exported WinRT symbols `_typing`, `_EXPORTS`, and `_import_module`.
+        for rel in ["__init__.py", "contoso/shadow/__init__.py"] {
+            let init_src = fs::read_to_string(pkg_dir.join(rel)).unwrap();
+            assert!(
+                !init_src.contains("import typing as _typing\n")
+                    && !init_src
+                        .contains("from importlib import import_module as _import_module\n")
+                    && !init_src.contains("\n_EXPORTS: dict[str, tuple[str, str]] = {"),
+                "internal PEP 562 globals shadowed public WinRT symbols in {rel} (no_pyi={no_pyi}):\n{init_src}"
+            );
+        }
+
+        // Runtime verification (zero dynwinrt wheel required!):
+        // `from pkg.contoso.shadow import _typing` returns the WinRT enum, NOT Python's typing module!
+        let runtime_script = format!(
+            "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
+            format!(
+                r#"
+from enum import IntEnum
+import typing as stdlib_typing
+from {pkg_name}.contoso.shadow import _typing, _EXPORTS, _import_module
+assert _typing is not stdlib_typing, "WinRT enum _typing was shadowed by stdlib typing!"
+assert issubclass(_typing, IntEnum) and _typing.Fast == 1
+assert issubclass(_EXPORTS, IntEnum) and _EXPORTS.Fast == 1
+assert issubclass(_import_module, IntEnum) and _import_module.Fast == 1
+
+from {pkg_name} import _typing as root_typing, _EXPORTS as root_exports, _import_module as root_import
+assert root_typing is _typing
+assert root_exports is _EXPORTS
+assert root_import is _import_module
+
+ns = {{}}
+exec("from {pkg_name}.contoso.shadow import *", ns)
+assert ns["_typing"] is _typing
+assert ns["_EXPORTS"] is _EXPORTS
+assert ns["_import_module"] is _import_module
+"#
+            )
+        );
+        run_python(&python, &runtime_script, Some(&src_dir));
+
+        // Strict mypy & pyright verification in BOTH .pyi and --no-pyi modes!
+        let pos_consumer = fixture.0.join(format!("shadow_pos_{no_pyi}.py"));
+        fs::write(
+            &pos_consumer,
+            format!(
+                r#"from {pkg_name}.contoso.shadow import _typing, _EXPORTS, _import_module  # pyright: ignore[reportPrivateUsage]
+from {pkg_name} import _typing as root_typing  # pyright: ignore[reportPrivateUsage]
+
+def check() -> None:
+    a: _typing = _typing.Fast
+    b: _typing = root_typing.Fast
+    c: _EXPORTS = _EXPORTS.Fast
+    d: _import_module = _import_module.Fast
+    _ = (a, b, c, d)
+"#
+            ),
+        )
+        .unwrap();
+
+        let neg_consumer = fixture.0.join(format!("shadow_neg_{no_pyi}.py"));
+        fs::write(
+            &neg_consumer,
+            format!(
+                r#"import {pkg_name}.contoso.shadow as shadow_ns
+_missing = shadow_ns.NotARealShadowExport
+_ = _missing
+"#
+            ),
+        )
+        .unwrap();
+
+        let staged_stubs = stage_runtime_stubs(&fixture);
+        let mypy_path = std::env::join_paths([&src_dir, &staged_stubs]).unwrap();
+        if let Some(ref mypy_py) = mypy_python {
+            let pos = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(&pos_consumer)
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy shadow positive");
+            assert!(
+                pos.status.success(),
+                "mypy --strict positive failed for _typing enum (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&pos.stdout),
+                String::from_utf8_lossy(&pos.stderr),
+            );
+
+            let init_check = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(pkg_dir.join("__init__.py"))
+                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy on shadow __init__.py");
+            assert!(
+                init_check.status.success(),
+                "mypy --strict failed on shadow __init__.py (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&init_check.stdout),
+                String::from_utf8_lossy(&init_check.stderr),
+            );
+
+            let neg = Command::new(mypy_py)
+                .args(["-m", "mypy", "--strict", "--follow-imports=silent"])
+                .arg(&neg_consumer)
+                .env("MYPYPATH", &mypy_path)
+                .output()
+                .expect("run mypy shadow negative");
+            let neg_out = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&neg.stdout),
+                String::from_utf8_lossy(&neg.stderr)
+            );
+            assert!(
+                !neg.status.success() && neg_out.contains("NotARealShadowExport"),
+                "mypy --strict must reject missing attribute on shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
+            );
+        }
+
+        if let Some(ref pr) = pyright {
+            let pr_cfg = fixture.0.join(format!("pyright_shadow_{no_pyi}.json"));
+            fs::write(
+                &pr_cfg,
+                serde_json::json!({
+                    "typeCheckingMode": "strict",
+                    "extraPaths": [&src_dir, &staged_stubs],
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let pos = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(&pos_consumer)
+                .output()
+                .expect("run pyright shadow positive");
+            assert!(
+                pos.status.success(),
+                "pyright strict positive failed for _typing enum (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&pos.stdout),
+                String::from_utf8_lossy(&pos.stderr),
+            );
+
+            let init_pr = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(pkg_dir.join("__init__.py"))
+                .arg(pkg_dir.join("contoso/shadow/__init__.py"))
+                .output()
+                .expect("run pyright on shadow __init__.py");
+            assert!(
+                init_pr.status.success(),
+                "pyright strict failed on shadow __init__.py (no_pyi={no_pyi}):\n{}\n{}",
+                String::from_utf8_lossy(&init_pr.stdout),
+                String::from_utf8_lossy(&init_pr.stderr),
+            );
+
+            let neg = Command::new(pr)
+                .arg("--project")
+                .arg(&pr_cfg)
+                .arg(&neg_consumer)
+                .output()
+                .expect("run pyright shadow negative");
+            let neg_out = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&neg.stdout),
+                String::from_utf8_lossy(&neg.stderr)
+            );
+            assert!(
+                !neg.status.success() && neg_out.contains("NotARealShadowExport"),
+                "pyright strict must reject missing attribute on shadow namespace (no_pyi={no_pyi}):\n{neg_out}"
+            );
+        }
+    }
 }

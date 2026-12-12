@@ -9,21 +9,90 @@ use super::super::native_types::foundation_type;
 use super::structs::py_struct_export_names;
 use super::*;
 
-fn render_lazy_index(exports: &BTreeMap<String, (String, String)>) -> String {
+fn collect_reserved_index_names(exports: &BTreeMap<String, (String, String)>) -> HashSet<String> {
+    let mut reserved: HashSet<String> = exports.keys().cloned().collect();
+    for (module, _) in exports.values() {
+        if let Some(first_segment) = module
+            .strip_prefix('.')
+            .and_then(|rest| rest.split('.').next())
+            .filter(|seg| !seg.is_empty())
+        {
+            reserved.insert(first_segment.to_string());
+        }
+    }
+    reserved
+}
+
+fn alloc_lazy_index_internal(preferred: &str, reserved: &mut HashSet<String>) -> String {
+    if reserved.insert(preferred.to_string()) {
+        return preferred.to_string();
+    }
+    let base = preferred.trim_start_matches('_');
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("_dwrt_{base}_{suffix}");
+        if reserved.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+pub fn render_lazy_index_with_contract(
+    exports: &BTreeMap<String, (String, String)>,
+    runtime_contract: Option<(u32, u32, &[&str])>,
+) -> String {
+    let mut reserved = collect_reserved_index_names(exports);
+    let import_mod_var = alloc_lazy_index_internal("_import_module", &mut reserved);
+    let typing_var = alloc_lazy_index_internal("_typing", &mut reserved);
+    let exports_var = alloc_lazy_index_internal("_EXPORTS", &mut reserved);
+    let contract_fn = runtime_contract
+        .as_ref()
+        .map(|_| alloc_lazy_index_internal("_check_runtime_contract", &mut reserved));
+
     let mut out = String::from(HEADER);
-    out.push_str("from importlib import import_module as _import_module\n");
-    out.push_str("import typing as _typing\n\n");
+    out.push_str(&format!(
+        "from importlib import import_module as {import_mod_var}\n"
+    ));
+    out.push_str(&format!("import typing as {typing_var}\n\n"));
+    if let (Some((min_abi, max_abi, caps)), Some(fn_name)) = (runtime_contract, contract_fn) {
+        let required_caps = caps
+            .iter()
+            .map(|cap| format!("\"{cap}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!(
+            "def {fn_name}() -> None:\n\
+             \x20   try:\n\
+             \x20       import dynwinrt as _dynwinrt_pkg\n\
+             \x20   except ModuleNotFoundError as _exc:\n\
+             \x20       if _exc.name != \"dynwinrt\":\n\
+             \x20           raise\n\
+             \x20       return\n\
+             \x20   _require = getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
+             \x20   if not callable(_require):\n\
+             \x20       raise RuntimeError(\n\
+             \x20           \"Incompatible dynwinrt runtime: missing runtime ABI contract support \"\n\
+             \x20           \"(generated bindings require ABI >={min_abi},<{max_abi}). \"\n\
+             \x20           \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"\n\
+             \x20       )\n\
+             \x20   _require({min_abi}, {max_abi}, ({required_caps},))\n\
+             \n\
+             \n\
+             {fn_name}()\n\n",
+        ));
+    }
     out.push_str("__all__ = [\n");
     for name in exports.keys() {
         out.push_str(&format!("    \"{name}\",\n"));
     }
     out.push_str("]\n\n");
-    out.push_str("_EXPORTS: dict[str, tuple[str, str]] = {\n");
+    out.push_str(&format!("{exports_var}: dict[str, tuple[str, str]] = {{\n"));
     for (name, (module, symbol)) in exports {
         out.push_str(&format!("    \"{name}\": (\"{module}\", \"{symbol}\"),\n"));
     }
     out.push_str("}\n\n");
-    out.push_str("if _typing.TYPE_CHECKING:\n");
+    out.push_str(&format!("if {typing_var}.TYPE_CHECKING:\n"));
     if exports.is_empty() {
         out.push_str("    pass\n");
     } else {
@@ -40,27 +109,38 @@ fn render_lazy_index(exports: &BTreeMap<String, (String, String)>) -> String {
                 .map(|(symbol, exported)| format!("{symbol} as {exported}"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push_str(&format!("    from {module} import {clauses}\n"));
+            let private_ignore = if items.iter().any(|(symbol, _)| symbol.starts_with('_')) {
+                "  # pyright: ignore[reportPrivateUsage]"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "    from {module} import {clauses}{private_ignore}\n"
+            ));
         }
     }
-    out.push_str(
+    out.push_str(&format!(
         "else:\n\
          \x20   def __getattr__(name: str) -> object:\n\
          \x20       try:\n\
-         \x20           module_name, symbol_name = _EXPORTS[name]\n\
+         \x20           module_name, symbol_name = {exports_var}[name]\n\
          \x20       except KeyError:\n\
          \x20           raise AttributeError(\n\
-         \x20               f\"module {__name__!r} has no attribute {name!r}\"\n\
+         \x20               f\"module {{__name__!r}} has no attribute {{name!r}}\"\n\
          \x20           ) from None\n\
-         \x20       value = getattr(_import_module(module_name, __name__), symbol_name)\n\
+         \x20       value = getattr({import_mod_var}(module_name, __name__), symbol_name)\n\
          \x20       globals()[name] = value\n\
          \x20       return value\n\
          \n\
          \n\
          def __dir__() -> list[str]:\n\
          \x20   return sorted(set(globals()) | set(__all__))\n",
-    );
+    ));
     out
+}
+
+fn render_lazy_index(exports: &BTreeMap<String, (String, String)>) -> String {
+    render_lazy_index_with_contract(exports, None)
 }
 
 /// Generate a PEP 562 lazy Python `__init__.py` that re-exports all generated types.

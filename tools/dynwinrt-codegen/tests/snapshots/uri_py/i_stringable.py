@@ -2,8 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
-    _ImplementableInterfaceBase, _dynwinrt_bind_method, _implementation_scalar,
-    _implementation_sync,
+    _ImplementableInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg,
+    _implementation_scalar, _implementation_sync,
 )
 from typing import Protocol
 
@@ -39,7 +39,7 @@ class IStringable(_ImplementableInterfaceBase):
     _dynwinrt_interface_type = True
     _dynwinrt_full_name = 'Windows.Foundation.IStringable'
     _dynwinrt_interface_iid = IID_IStringable
-    _dynwinrt_interface_reg = staticmethod(_get_IStringable)
+    _dynwinrt_interface_reg = _dynwinrt_lazy_reg(_get_IStringable)
     _dynwinrt_interface_method = staticmethod(_m_IStringable)
     _dynwinrt_impl_plan = [None]
     _dynwinrt_impl_spec = (

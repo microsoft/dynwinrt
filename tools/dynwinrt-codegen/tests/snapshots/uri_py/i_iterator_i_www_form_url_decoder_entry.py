@@ -2,8 +2,9 @@
 from __future__ import annotations
 from ._runtime import (
     Sequence, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTArray,
-    _UnsupportedInterfaceBase, _dynwinrt_bind_method, _dynwinrt_collection_item, _property,
-    _dynwinrt_array, _dynwinrt_symbol, _dynwinrt_wrap_values,
+    _UnsupportedInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg,
+    _dynwinrt_collection_item, _property, _dynwinrt_array, _dynwinrt_symbol,
+    _dynwinrt_wrap_values,
 )
 from dynwinrt.dynwinrt import _WinRTIteratorMixin
 
@@ -41,7 +42,7 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
     _dynwinrt_interface_type = True
     _dynwinrt_full_name = 'Windows.Foundation.Collections.IIterator_IWwwFormUrlDecoderEntry'
     _dynwinrt_interface_iid = IID_IIterator_IWwwFormUrlDecoderEntry
-    _dynwinrt_interface_reg = staticmethod(_get_IIterator_IWwwFormUrlDecoderEntry)
+    _dynwinrt_interface_reg = _dynwinrt_lazy_reg(_get_IIterator_IWwwFormUrlDecoderEntry)
     _dynwinrt_interface_method = staticmethod(_m_IIterator_IWwwFormUrlDecoderEntry)
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IIterator_IWwwFormUrlDecoderEntry cannot be implemented: generic interface implementations are not supported"
 

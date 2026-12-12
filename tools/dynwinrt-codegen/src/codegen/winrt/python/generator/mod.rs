@@ -174,6 +174,7 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::ActivateInstance),
         context.support_symbol_import(PythonSupportSymbol::CachedFactory),
         context.support_symbol_import(PythonSupportSymbol::BindMethod),
+        context.support_symbol_import(PythonSupportSymbol::LazyReg),
         context.support_symbol_import(PythonSupportSymbol::ExactWrap),
         context.support_symbol_import(PythonSupportSymbol::CtorError),
         context.support_symbol_import(PythonSupportSymbol::BoxReference),
@@ -777,6 +778,16 @@ def _dynwinrt_bind_method(method):
         _FULL_METHOD_HANDLE_TYPE = mt
         return method
     return _DynWinRTMethodHandleFallback(method)
+
+
+class _dynwinrt_lazy_reg:
+    __slots__ = ('_getter',)
+
+    def __init__(self, getter):
+        self._getter = getter
+
+    def __get__(self, instance, owner=None):
+        return self._getter()
 
 
 _IID_IActivationFactory = WinGUID.parse('00000035-0000-0000-c000-000000000046')
@@ -1642,6 +1653,7 @@ pub(crate) use class::generate_class_with_plan;
 pub use index::{
     append_to_index, generate_facade_index_lines, generate_index, generate_public_index,
     generate_public_struct_index, generate_struct_facade_index_lines, generate_struct_index,
+    render_lazy_index_with_contract,
 };
 pub use structs::generate_struct;
 pub use types::{generate_enum, generate_interface};

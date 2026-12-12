@@ -286,7 +286,8 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         body.push_str("    _dynwinrt_interface_iid = None\n");
     }
     body.push_str(&format!(
-        "    _dynwinrt_interface_reg = staticmethod({})\n",
+        "    _dynwinrt_interface_reg = {}({})\n",
+        context.support_symbol_reference(PythonSupportSymbol::LazyReg),
         py_interface_get_fn(&registration_symbol)
     ));
     body.push_str(&format!(

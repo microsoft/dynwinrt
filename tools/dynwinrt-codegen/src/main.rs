@@ -7362,89 +7362,22 @@ fn merge_python_lazy_root_indexes_with_capabilities(
         "\"{}\"",
         package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY
     ));
-    let mut out = String::from(GENERATED_PYTHON_HEADER);
-    out.push_str("from importlib import import_module as _import_module\n");
-    out.push_str("import typing as _typing\n\n");
-    let required_caps = package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
+    let required_caps: Vec<&str> = package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
         .copied()
         .chain(
             (require_composable_overrides || retain_composable)
                 .then_some(package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY),
         )
-        .map(|cap| format!("\"{cap}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    out.push_str(&format!(
-        "def _check_runtime_contract() -> None:\n\
-         \x20   try:\n\
-         \x20       import dynwinrt as _dynwinrt_pkg\n\
-         \x20   except ModuleNotFoundError as _exc:\n\
-         \x20       if _exc.name != \"dynwinrt\":\n\
-         \x20           raise\n\
-         \x20       return\n\
-         \x20   _require = getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
-         \x20   if not callable(_require):\n\
-         \x20       raise RuntimeError(\n\
-         \x20           \"Incompatible dynwinrt runtime: missing runtime ABI contract support \"\n\
-         \x20           \"(generated bindings require ABI >={min_abi},<{max_abi}). \"\n\
-         \x20           \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"\n\
-         \x20       )\n\
-         \x20   _require({min_abi}, {max_abi}, ({required_caps},))\n\
-         \n\
-         \n\
-         _check_runtime_contract()\n\n",
-        min_abi = package::PYTHON_RUNTIME_ABI_VERSION,
-        max_abi = package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
-    ));
-    out.push_str("__all__ = [\n");
-    for name in exports.keys() {
-        out.push_str(&format!("    \"{name}\",\n"));
-    }
-    out.push_str("]\n\n");
-    out.push_str("_EXPORTS: dict[str, tuple[str, str]] = {\n");
-    for (name, (module, symbol)) in &exports {
-        out.push_str(&format!("    \"{name}\": (\"{module}\", \"{symbol}\"),\n"));
-    }
-    out.push_str("}\n\n");
-    out.push_str("if _typing.TYPE_CHECKING:\n");
-    if exports.is_empty() {
-        out.push_str("    pass\n");
-    } else {
-        let mut by_module = BTreeMap::<&str, Vec<(&str, &str)>>::new();
-        for (exported, (module, symbol)) in &exports {
-            by_module
-                .entry(module.as_str())
-                .or_default()
-                .push((symbol.as_str(), exported.as_str()));
-        }
-        for (module, items) in by_module {
-            let clauses = items
-                .iter()
-                .map(|(symbol, exported)| format!("{symbol} as {exported}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            out.push_str(&format!("    from {module} import {clauses}\n"));
-        }
-    }
-    out.push_str(
-        "else:\n\
-         \x20   def __getattr__(name: str) -> object:\n\
-         \x20       try:\n\
-         \x20           module_name, symbol_name = _EXPORTS[name]\n\
-         \x20       except KeyError:\n\
-         \x20           raise AttributeError(\n\
-         \x20               f\"module {__name__!r} has no attribute {name!r}\"\n\
-         \x20           ) from None\n\
-         \x20       value = getattr(_import_module(module_name, __name__), symbol_name)\n\
-         \x20       globals()[name] = value\n\
-         \x20       return value\n\
-         \n\
-         \n\
-         def __dir__() -> list[str]:\n\
-         \x20   return sorted(set(globals()) | set(__all__))\n",
-    );
-    out
+        .collect();
+    python::render_lazy_index_with_contract(
+        &exports,
+        Some((
+            package::PYTHON_RUNTIME_ABI_VERSION,
+            package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
+            &required_caps,
+        )),
+    )
 }
 
 fn collect_python_root_exports(

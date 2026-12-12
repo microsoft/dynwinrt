@@ -260,7 +260,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             if seen_lazy_regs.insert(reg_var.clone()) {
                 lazy_reg_entries.push((
                     reg_var.clone(),
-                    format!("lambda: {runtime_sym}._dynwinrt_interface_reg()"),
+                    format!("lambda: {runtime_sym}._dynwinrt_interface_reg"),
                 ));
             }
             body.push_str(&format!("{cache_var} = None\n"));

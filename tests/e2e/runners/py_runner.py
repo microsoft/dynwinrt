@@ -4486,6 +4486,25 @@ async def run_check(
             ):
                 cr['error'] = 'generated projection helper matrix failed'
                 return cr
+            # Verify sealed exact-IID wrapping preserves ProjectedLifetimeScope wrapper
+            # identity (a is b) and releases redundant native handles for both plain
+            # sealed classes (Uri) and sealed collection classes (WwwFormUrlDecoder).
+            dup_uri_native = uri._obj.cast(type(uri)._dynwinrt_default_iid)
+            uri_exact_again = type(uri)._from_native_exact(dup_uri_native)
+            if uri_exact_again is not uri or not dup_uri_native.is_released():
+                cr['error'] = (
+                    'Uri._from_native_exact did not preserve wrapper identity or '
+                    'release redundant native handle'
+                )
+                return cr
+            dup_query_native = query._obj.cast(type(query)._dynwinrt_default_iid)
+            query_exact_again = type(query)._from_native_exact(dup_query_native)
+            if query_exact_again is not query or not dup_query_native.is_released():
+                cr['error'] = (
+                    'WwwFormUrlDecoder._from_native_exact did not preserve wrapper '
+                    'identity or release redundant native handle'
+                )
+                return cr
             counters['projection'] = 1
 
             enum_helper = runtime_module._dynwinrt_enum
