@@ -10,7 +10,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
+use std::sync::{
+    Arc, LazyLock, Mutex, RwLock, Weak,
+    atomic::{AtomicU8, Ordering},
+};
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
@@ -46,6 +49,12 @@ use crate::com_input::{
     StrictUsizeArg, parse_bool_strict, parse_f32_strict, parse_f64_strict, parse_guid,
     parse_handle, parse_i8, parse_i16, parse_i32, parse_i64, parse_isize, parse_u8, parse_u16,
     parse_u32, parse_u64, parse_usize,
+};
+use crate::com_raw::{
+    DISPATCH_STATE_ENTERED, DISPATCH_STATE_IN_FLIGHT, DynComRaw, DynComRawCleanup,
+    DynComRawDispatchState, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer,
+    DynComRawStructLayout, DynComRawUnionLayout, adopt_owned_com_pointer, borrow_com_pointer,
+    drain_com_apartment_raw_com_ptrs, has_pending_apartment_raw_com_ptrs,
 };
 use crate::com_resources::{
     DynComAllocation, DynComOwnedHandle, adopt_owned_handle, drain_com_apartment_allocations,
@@ -251,6 +260,9 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
         if drain_com_apartment_automation(py)? {
             drained_any = true;
         }
+        if drain_com_apartment_raw_com_ptrs(py)? {
+            drained_any = true;
+        }
         if drain_com_apartment_values(py)? {
             drained_any = true;
         }
@@ -262,6 +274,7 @@ pub(crate) fn drain_all_com_apartment_state(py: Python<'_>) -> PyResult<bool> {
             || has_pending_apartment_capsules()
             || has_pending_apartment_allocations()
             || has_pending_apartment_automation()
+            || has_pending_apartment_raw_com_ptrs()
             || has_pending_apartment_values()
         {
             continue;
@@ -855,6 +868,47 @@ impl DynComType {
                 "{context}: void_type() cannot be used as a parameter type"
             ))
         })
+    }
+
+    pub(crate) fn from_raw_native_struct(
+        layout: Arc<dynwinrt::com::NativeStructLayout>,
+    ) -> PyResult<Self> {
+        let typ = dynwinrt::com::Type::raw_native_struct(layout).map_err(map_com_error)?;
+        Ok(Self::new(typ, "raw_native_struct", true))
+    }
+
+    pub(crate) fn from_raw_native_struct_pointer(
+        layout: Arc<dynwinrt::com::NativeStructLayout>,
+        nullable: bool,
+    ) -> Self {
+        Self::new(
+            dynwinrt::com::Type::raw_native_struct_pointer(layout, nullable),
+            "raw_native_struct_pointer",
+            false,
+        )
+    }
+
+    pub(crate) fn from_raw_native_union(
+        layout: Arc<dynwinrt::com::NativeUnionLayout>,
+    ) -> PyResult<Self> {
+        let typ = dynwinrt::com::Type::raw_native_union(layout).map_err(map_com_error)?;
+        Ok(Self::new(typ, "raw_native_union", true))
+    }
+
+    pub(crate) fn from_raw_native_union_pointer(
+        layout: Arc<dynwinrt::com::NativeUnionLayout>,
+        nullable: bool,
+    ) -> Self {
+        Self::new(
+            dynwinrt::com::Type::raw_native_union_pointer(layout, nullable),
+            "raw_native_union_pointer",
+            false,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn data_pointer_for_test() -> Self {
+        Self::new(dynwinrt::com::Type::pointer(), "data_pointer", true)
     }
 }
 
@@ -1928,6 +1982,72 @@ impl DynComInterface {
     pub(crate) fn inner(&self) -> &dynwinrt::com::Interface {
         &self.inner
     }
+
+    #[cfg(test)]
+    pub(crate) fn register_iunknown_for_test(name: &str, iid: windows::core::GUID) -> Self {
+        Self {
+            inner: dynwinrt::com::register_interface(
+                &TABLE,
+                name,
+                iid,
+                dynwinrt::com::InterfaceBase::IUnknown,
+            ),
+            method_meta: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_method_at_for_test(
+        &self,
+        slot: usize,
+        name: &str,
+        sig: &DynComMethodSig,
+    ) -> Self {
+        let meta = sig.contract_meta();
+        let mut meta_map = self
+            .method_meta
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let inner = self
+            .inner
+            .clone()
+            .add_method_at(slot, name, sig.to_native_signature())
+            .expect("add_method_at_for_test");
+        meta_map.insert(slot, meta);
+        drop(meta_map);
+        Self {
+            inner,
+            method_meta: Arc::clone(&self.method_meta),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn method_for_test(&self, slot: usize) -> DynComMethodHandle {
+        let meta_map = self
+            .method_meta
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let handle = self.inner.method(slot).expect("method_for_test");
+        let meta = meta_map.get(&slot).cloned().unwrap_or_default();
+        drop(meta_map);
+        DynComMethodHandle {
+            inner: handle,
+            output_contracts: meta.output_contracts,
+            input_requires_exclusive: meta.input_requires_exclusive,
+            fast_contract: meta.fast_contract,
+        }
+    }
+}
+
+#[cfg(test)]
+impl DynComMethodSig {
+    pub(crate) fn new_for_test() -> Self {
+        Self::new()
+    }
+
+    pub(crate) fn add_in_for_test(&self, typ: &DynComType) -> Self {
+        self.add_in(typ).expect("add_in_for_test")
+    }
 }
 
 #[pymethods]
@@ -2234,12 +2354,39 @@ impl DynComMethodHandle {
         Ok((raw_obj, cleanup))
     }
 
+    pub(crate) fn invoke_all_tracked_impl(
+        &self,
+        py: Python<'_>,
+        receiver: &Bound<'_, DynComValue>,
+        args: Option<&Bound<'_, PyAny>>,
+        dispatch_state: Arc<AtomicU8>,
+    ) -> PyResult<Vec<DynComValue>> {
+        self.invoke_common_inner(
+            py,
+            receiver,
+            args,
+            "DynComRaw._invoke_all_tracked()",
+            Some(dispatch_state),
+        )
+    }
+
     fn invoke_common(
         &self,
         py: Python<'_>,
         receiver: &Bound<'_, DynComValue>,
         args: Option<&Bound<'_, PyAny>>,
         operation: &str,
+    ) -> PyResult<Vec<DynComValue>> {
+        self.invoke_common_inner(py, receiver, args, operation, None)
+    }
+
+    fn invoke_common_inner(
+        &self,
+        py: Python<'_>,
+        receiver: &Bound<'_, DynComValue>,
+        args: Option<&Bound<'_, PyAny>>,
+        operation: &str,
+        dispatch_state: Option<Arc<AtomicU8>>,
     ) -> PyResult<Vec<DynComValue>> {
         let (raw_obj, cleanup) = self.prepare_invoke_cleanup(py, receiver, args, operation)?;
         let _flush = self
@@ -2249,8 +2396,13 @@ impl DynComMethodHandle {
         let method = &self.inner;
         let (raw_results, cleanup) = detach_native(
             py,
-            (method, RawComPtr(raw_obj), cleanup),
-            move |(method, raw_obj, mut cleanup)| {
+            (
+                method,
+                RawComPtr(raw_obj),
+                cleanup,
+                NativeSend(dispatch_state),
+            ),
+            move |(method, raw_obj, mut cleanup, NativeSend(dispatch_state))| {
                 // Keep `native_args` alive until after `DetachedComError::capture_off_gil`
                 // so releasing COM arguments on error cannot clobber TLS `IErrorInfo`.
                 let mut native_args: Vec<dynwinrt::com::Value> = Vec::new();
@@ -2293,7 +2445,20 @@ impl DynComMethodHandle {
                                 &context,
                                 borrowed_view,
                                 native_args.as_slice(),
-                                || dynwinrt_to_windows_result(receiver_slot.verify_owner_native()),
+                                || {
+                                    dynwinrt_to_windows_result(
+                                        receiver_slot.verify_owner_native(),
+                                    )?;
+                                    if let Some(ref state) = dispatch_state {
+                                        let _ = state.compare_exchange(
+                                            DISPATCH_STATE_IN_FLIGHT,
+                                            DISPATCH_STATE_ENTERED,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
+                                    }
+                                    Ok(())
+                                },
                             )
                         }?;
                         let owner = ComOwner::current();
@@ -2394,7 +2559,16 @@ impl DynComMethodHandle {
                                 || {
                                     dynwinrt_to_windows_result(
                                         receiver_slot.ensure_tracked_idle_off_gil(borrowed_view),
-                                    )
+                                    )?;
+                                    if let Some(ref state) = dispatch_state {
+                                        let _ = state.compare_exchange(
+                                            DISPATCH_STATE_IN_FLIGHT,
+                                            DISPATCH_STATE_ENTERED,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
+                                    }
+                                    Ok(())
                                 },
                             )
                         }?;
@@ -4406,6 +4580,14 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_class::<DynComValue>()?;
     m.add_class::<DynComBorrowedCopyPlan>()?;
     m.add_class::<DynComAsync>()?;
+    m.add_class::<DynComRaw>()?;
+    m.add_class::<DynComRawDispatchState>()?;
+    m.add_class::<DynComRawCleanup>()?;
+    m.add_class::<DynComRawMemory>()?;
+    m.add_class::<DynComRawPointer>()?;
+    m.add_class::<DynComRawOwnedComPointer>()?;
+    m.add_class::<DynComRawStructLayout>()?;
+    m.add_class::<DynComRawUnionLayout>()?;
 
     // Functions
     m.add_function(wrap_pyfunction!(initialize_com, &m)?)?;
@@ -4417,6 +4599,8 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_function(wrap_pyfunction!(get_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(set_error_info, &m)?)?;
     m.add_function(wrap_pyfunction!(adopt_owned_handle, &m)?)?;
+    m.add_function(wrap_pyfunction!(adopt_owned_com_pointer, &m)?)?;
+    m.add_function(wrap_pyfunction!(borrow_com_pointer, &m)?)?;
     m.add_function(wrap_pyfunction!(malloc_alloc, &m)?)?;
     m.add_function(wrap_pyfunction!(malloc_get_size, &m)?)?;
     m.add_function(wrap_pyfunction!(malloc_realloc, &m)?)?;
