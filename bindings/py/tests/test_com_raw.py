@@ -537,11 +537,6 @@ def test_adopt_and_borrow_com_pointer_top_level_helpers():
             with pytest.raises(TypeError):
                 borrow_com_pointer(bad, IID_IUNKNOWN)  # type: ignore[arg-type]
 
-        # Non-null without initialized COM apartment fails closed with CO_E_NOTINITIALIZED.
-        with pytest.raises(OSError) as exc_info:
-            borrow_com_pointer(0x1000, IID_IUNKNOWN)
-        assert exc_info.value.winerror == CO_E_NOTINITIALIZED
-
         with ComApartment(COINIT_APARTMENTTHREADED):
             shell_link = co_create_instance(CLSID_SHELL_LINK, IID_IUNKNOWN)
             with DynComRawOwnedComPointer.add_ref(shell_link) as probe:
@@ -579,6 +574,56 @@ def test_adopt_and_borrow_com_pointer_top_level_helpers():
             shell_link.release()
 
     _run_in_thread(worker)
+
+
+def test_com_pointer_adoption_requires_initialized_apartment_in_fresh_process():
+    """Verify non-null adoption/borrowing fails closed with CO_E_NOTINITIALIZED
+    before dereferencing any raw address in a process with no implicit MTA."""
+    script = r"""
+import ctypes
+from dynwinrt.com.unsafe import (
+    DynComRawOwnedComPointer,
+    DynComRawPointer,
+    adopt_owned_com_pointer,
+    borrow_com_pointer,
+)
+
+IID_IUNKNOWN = "00000000-0000-0000-C000-000000000046"
+CO_E_NOTINITIALIZED = -2147221008  # 0x800401F0
+
+get_apartment = ctypes.WinDLL("combase").CoGetApartmentType
+get_apartment.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+get_apartment.restype = ctypes.c_long
+apt, qual = ctypes.c_int(), ctypes.c_int()
+assert get_apartment(ctypes.byref(apt), ctypes.byref(qual)) == CO_E_NOTINITIALIZED
+
+for fn in (borrow_com_pointer, adopt_owned_com_pointer):
+    try:
+        fn(0x1000, IID_IUNKNOWN)
+    except OSError as exc:
+        assert exc.winerror == CO_E_NOTINITIALIZED, exc
+    else:
+        raise AssertionError(f"{fn.__name__} unexpectedly succeeded without COM apartment")
+
+ptr = DynComRawPointer.from_address(0x1000)
+try:
+    DynComRawOwnedComPointer.assume_transferred(ptr, IID_IUNKNOWN)
+except OSError as exc:
+    assert exc.winerror == CO_E_NOTINITIALIZED, exc
+else:
+    raise AssertionError("assume_transferred unexpectedly succeeded without COM apartment")
+assert ptr.address == 0x1000
+print("uninitialized-com-raw-clean-exit", flush=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    assert "uninitialized-com-raw-clean-exit" in result.stdout
 
 
 # ======================================================================
@@ -1459,39 +1504,44 @@ def test_concurrent_pointer_cleanup_and_assume_transferred_race_once():
 
     # Race 8 threads calling assume_transferred on the SAME external pointer
     # inside MTA apartments: strictly ONE adopts the +1 reference!
-    with ComApartment(COINIT_MULTITHREADED):
-        malloc = co_get_malloc()
-        probe = DynComRawOwnedComPointer.add_ref(malloc)
-        addr = probe.address
-        _iunknown_addref(addr)
-        shared_ptr = DynComRawPointer.from_address(addr)
+    def run_mta_race() -> None:
+        with ComApartment(COINIT_MULTITHREADED):
+            malloc = co_get_malloc()
+            probe = DynComRawOwnedComPointer.add_ref(malloc)
+            addr = probe.address
+            _iunknown_addref(addr)
+            shared_ptr = DynComRawPointer.from_address(addr)
 
-        barrier2 = threading.Barrier(8)
-        winners: list[int] = []
-        losers: list[Exception] = []
+            barrier2 = threading.Barrier(8)
+            winners: list[int] = []
+            losers: list[Exception] = []
 
-        def race_assume(idx: int) -> None:
-            with ComApartment(COINIT_MULTITHREADED):
-                barrier2.wait()
-                try:
-                    with DynComRawOwnedComPointer.assume_transferred(shared_ptr, IID_IUNKNOWN) as owned:
-                        assert owned.address == addr
-                    with lock:
-                        winners.append(idx)
-                except Exception as exc:  # noqa: BLE001
-                    with lock:
-                        losers.append(exc)
+            def race_assume(idx: int) -> None:
+                with ComApartment(COINIT_MULTITHREADED):
+                    barrier2.wait()
+                    try:
+                        with DynComRawOwnedComPointer.assume_transferred(
+                            shared_ptr, IID_IUNKNOWN
+                        ) as owned:
+                            assert owned.address == addr
+                        with lock:
+                            winners.append(idx)
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            losers.append(exc)
 
-        threads2 = [threading.Thread(target=race_assume, args=(i,)) for i in range(8)]
-        for t in threads2:
-            t.start()
-        for t in threads2:
-            t.join(timeout=15)
-        assert len(winners) == 1
-        assert len(losers) == 7
-        assert all(isinstance(e, RuntimeError) for e in losers)
-        probe.release()
-        malloc.release()
+            threads2 = [threading.Thread(target=race_assume, args=(i,)) for i in range(8)]
+            for t in threads2:
+                t.start()
+            for t in threads2:
+                t.join(timeout=15)
+            assert len(winners) == 1
+            assert len(losers) == 7
+            assert all(isinstance(e, RuntimeError) for e in losers)
+            probe.release()
+            malloc.release()
+
+    _run_in_thread(run_mta_race)
 
 
 def test_concurrent_bytearray_memoryview_mutation_during_write_bytes():
