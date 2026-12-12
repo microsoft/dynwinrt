@@ -1856,7 +1856,11 @@ pub fn render_unsafe_package_files(
         .copied()
         .filter(|support| short_name_counts[support.unsafe_class.as_str()] == 1)
         .collect::<Vec<_>>();
-    let runtime_value_names = ["UnsafeOwnedPointer", "UnsafeInterfaceReplacementResult"];
+    let runtime_value_names = [
+        "UnsafeOwnedPointer",
+        "UnsafeOwnedHandle",
+        "UnsafeInterfaceReplacementResult",
+    ];
     let runtime_type_names = [
         "ComProjectionConstructor",
         "PointerOwnershipMode",
@@ -1973,10 +1977,12 @@ const _AggregateError = AggregateError;
 
 const tokens = _freeze({
   owned: Symbol('UnsafeOwnedPointer'),
+  ownedHandle: Symbol('UnsafeOwnedHandle'),
   replacementResult: Symbol('UnsafeInterfaceReplacementResult'),
 });
 
 const ownedState = new WeakMap();
+const ownedHandleState = new WeakMap();
 const replacementResultState = new WeakMap();
 const preparationState = new WeakMap();
 const preparedRecords = new WeakSet();
@@ -2175,6 +2181,38 @@ class UnsafeOwnedPointer {
   }
 }
 
+class UnsafeOwnedHandle {
+  constructor(token, pointer, cleanupName, cleanup) {
+    if (token !== tokens.ownedHandle) throw new TypeError('UnsafeOwnedHandle cannot be constructed directly');
+    const unregisterToken = {};
+    const state = { pointer, cleanupName, cleanup, released: false, finalized: false, unregisterToken };
+    ownedHandleState.set(this, state);
+    ownedFinalizer.register(this, state, unregisterToken);
+    return _freeze(this);
+  }
+  get pointer() {
+    const state = stateFor(this, UnsafeOwnedHandle, ownedHandleState, 'owned handle');
+    if (state.released) throw new Error('Unsafe owned handle has been released');
+    return state.pointer;
+  }
+  get value() {
+    return this.pointer.address;
+  }
+  get cleanup() {
+    return stateFor(this, UnsafeOwnedHandle, ownedHandleState, 'owned handle').cleanupName;
+  }
+  get released() {
+    return stateFor(this, UnsafeOwnedHandle, ownedHandleState, 'owned handle').released;
+  }
+  release() {
+    const state = stateFor(this, UnsafeOwnedHandle, ownedHandleState, 'owned handle');
+    releaseOwnedState(state, state.unregisterToken);
+  }
+  dispose() {
+    this.release();
+  }
+}
+
 class UnsafeInterfaceReplacementResult {
   constructor(token, previous, current) {
     if (token !== tokens.replacementResult) throw new TypeError('UnsafeInterfaceReplacementResult cannot be constructed directly');
@@ -2205,6 +2243,9 @@ const pointerCleanups = _freeze({
   localAlloc: pointer => DynComRawCleanup.localFree(pointer),
   globalAlloc: pointer => DynComRawCleanup.globalFree(pointer),
   safeArray: pointer => DynComRawCleanup.safeArrayDestroy(pointer),
+});
+
+const handleCleanups = _freeze({
   closeHandle: pointer => DynComRawCleanup.closeHandle(pointer),
   destroyIcon: pointer => DynComRawCleanup.destroyIcon(pointer),
   deleteObject: pointer => DynComRawCleanup.deleteObject(pointer),
@@ -2306,6 +2347,7 @@ function preparePointerOutputInternal(options, name, contract, directReturn) {
       spans: [],
       state: {
         parameterName: name,
+        isHandle: false,
         mode,
         iid: exactIid,
         projection,
@@ -2332,6 +2374,7 @@ function preparePointerOutputInternal(options, name, contract, directReturn) {
     spans: [span],
     state: {
       parameterName: name,
+      isHandle: false,
       mode,
       iid: exactIid,
       projection,
@@ -2361,6 +2404,7 @@ function prepareHandleOutputInternal(options, name, contract, directReturn) {
       spans: [],
       state: {
         parameterName: name,
+        isHandle: true,
         mode,
         iid: null,
         projection: null,
@@ -2387,6 +2431,7 @@ function prepareHandleOutputInternal(options, name, contract, directReturn) {
     spans: [span],
     state: {
       parameterName: name,
+      isHandle: true,
       mode,
       iid: null,
       projection: null,
@@ -2730,11 +2775,28 @@ function takeOutputPointer(state) {
 
 function cleanupOutputPointer(state, pointer) {
   if (pointer.isNull) return;
+  if (state.isHandle) {
+    if (handleCleanups[state.mode]) handleCleanups[state.mode](pointer);
+    return;
+  }
   if (state.mode === 'com') {
     DynComRawOwnedComPointer.assumeTransferred(pointer).release();
   } else if (pointerCleanups[state.mode]) {
     pointerCleanups[state.mode](pointer);
   }
+}
+
+function wrapOwnedOutput(state, pointer) {
+  if (state.isHandle) {
+    if (handleCleanups[state.mode]) {
+      return new UnsafeOwnedHandle(tokens.ownedHandle, pointer, state.mode, handleCleanups[state.mode]);
+    }
+    return pointer;
+  }
+  if (pointerCleanups[state.mode]) {
+    return new UnsafeOwnedPointer(tokens.owned, pointer, state.mode, pointerCleanups[state.mode]);
+  }
+  return pointer;
 }
 
 function finishOutput(state) {
@@ -2746,7 +2808,7 @@ function finishOutput(state) {
     state.phase = 'finished';
     return null;
   }
-  if (state.mode === 'com') {
+  if (!state.isHandle && state.mode === 'com') {
     const managed = DynComUnsafe.borrowComPointer(pointer.address, state.iid);
     let result = managed;
     try {
@@ -2770,10 +2832,7 @@ function finishOutput(state) {
   }
   const extracted = takeOutputPointer(state);
   state.phase = 'finished';
-  if (pointerCleanups[state.mode]) {
-    return new UnsafeOwnedPointer(tokens.owned, extracted, state.mode, pointerCleanups[state.mode]);
-  }
-  return extracted;
+  return wrapOwnedOutput(state, extracted);
 }
 
 function __finishDirectOutput(record, pointer) {
@@ -2791,7 +2850,7 @@ function __finishDirectOutput(record, pointer) {
     state.phase = 'finished';
     return null;
   }
-  if (state.mode === 'com') {
+  if (!state.isHandle && state.mode === 'com') {
     let managed;
     try {
       managed = DynComUnsafe.borrowComPointer(pointer.address, state.iid);
@@ -2829,10 +2888,7 @@ function __finishDirectOutput(record, pointer) {
     }
   }
   state.phase = 'finished';
-  if (pointerCleanups[state.mode]) {
-    return new UnsafeOwnedPointer(tokens.owned, pointer, state.mode, pointerCleanups[state.mode]);
-  }
-  return pointer;
+  return wrapOwnedOutput(state, pointer);
 }
 
 function finishReplacement(state) {
@@ -2878,14 +2934,18 @@ function __finishStrategy(record) {
 }
 
 function makeFailureOutput(parameter, mode, pointer) {
-  let taken = false;
+  let claimed = false;
+  const address = pointer.address;
   return _freeze({
     parameter,
     mode,
-    pointer,
-    takeFailurePointer() {
-      if (taken) throw new Error('No raw failure pointer is available');
-      taken = true;
+    address,
+    get claimed() {
+      return claimed;
+    },
+    take() {
+      if (claimed) throw new Error('Unsafe failure output pointer has already been claimed');
+      claimed = true;
       return pointer;
     },
   });
@@ -2969,6 +3029,10 @@ function __releaseExtracted(entry) {
     value.release();
     return null;
   }
+  if (_getPrototypeOf(value) === UnsafeOwnedHandle.prototype && ownedHandleState.has(value)) {
+    value.release();
+    return null;
+  }
   if (_getPrototypeOf(value) === UnsafeInterfaceReplacementResult.prototype && replacementResultState.has(value)) {
     value.release();
     return null;
@@ -2999,7 +3063,7 @@ function __attachUnsafeOutputs(error, outputs) {
 }
 
 if (typeof Symbol.dispose === 'symbol') {
-  for (const constructor of [UnsafeOwnedPointer, UnsafeInterfaceReplacementResult]) {
+  for (const constructor of [UnsafeOwnedPointer, UnsafeOwnedHandle, UnsafeInterfaceReplacementResult]) {
     _defineProperty(constructor.prototype, Symbol.dispose, {
       __proto__: null,
       value: constructor.prototype.dispose,
@@ -3009,12 +3073,13 @@ if (typeof Symbol.dispose === 'symbol') {
   }
 }
 
-for (const constructor of [UnsafeOwnedPointer, UnsafeInterfaceReplacementResult]) {
+for (const constructor of [UnsafeOwnedPointer, UnsafeOwnedHandle, UnsafeInterfaceReplacementResult]) {
   _freeze(constructor.prototype);
   _freeze(constructor);
 }
 
 exports.UnsafeOwnedPointer = UnsafeOwnedPointer;
+exports.UnsafeOwnedHandle = UnsafeOwnedHandle;
 exports.UnsafeInterfaceReplacementResult = UnsafeInterfaceReplacementResult;
 _defineProperties(exports, {
   __proto__: null,
@@ -3041,13 +3106,17 @@ _defineProperties(exports, {
 /*__TEST_EXPORTS__*/
 "#
     .replace("__DYNWINRT_UNSAFE_RUNTIME_IMPORT__", &raw_runtime_import);
-    let test_exports =
-        if std::env::var("DYNWINRT_CODEGEN_TEST_STRATEGY_RUNTIME").as_deref() == Ok("1") {
-            r#"_defineProperties(exports, {
+    let test_exports = if std::env::var("DYNWINRT_CODEGEN_TEST_STRATEGY_RUNTIME").as_deref()
+        == Ok("1")
+    {
+        r#"_defineProperties(exports, {
   __proto__: null,
   __testRunOwnedFinalizer: {
     __proto__: null,
     value(value) {
+      if (value && _getPrototypeOf(value) === UnsafeOwnedHandle.prototype && ownedHandleState.has(value)) {
+        return finalizeOwnedState(ownedHandleState.get(value));
+      }
       const state = stateFor(value, UnsafeOwnedPointer, ownedState, 'owned pointer');
       return finalizeOwnedState(state);
     },
@@ -3059,10 +3128,17 @@ _defineProperties(exports, {
       return new UnsafeOwnedPointer(tokens.owned, DynComRawPointer.null(), ownership, cleanup);
     },
   },
+  __testCreateOwnedHandle: {
+    __proto__: null,
+    value(cleanup, cleanupName = 'closeHandle') {
+      if (typeof cleanup !== 'function') throw new TypeError('cleanup must be a function');
+      return new UnsafeOwnedHandle(tokens.ownedHandle, DynComRawPointer.null(), cleanupName, cleanup);
+    },
+  },
 });"#
-        } else {
-            ""
-        };
+    } else {
+        ""
+    };
     js = js.replace("/*__TEST_EXPORTS__*/", test_exports);
     let dts = r#"// Generated by dynwinrt-codegen — do not edit
 import type {
@@ -3107,9 +3183,7 @@ export type HandleCleanupMode =
 
 export type OwnedHandleCleanupMode = Exclude<HandleCleanupMode, 'borrowed' | 'raw'>;
 
-export type OwnedPointerOwnershipMode =
-  | Exclude<PointerOwnershipMode, 'raw' | 'borrowed'>
-  | OwnedHandleCleanupMode;
+export type OwnedPointerOwnershipMode = Exclude<PointerOwnershipMode, 'raw' | 'borrowed'>;
 
 export interface UnsafeOutputSlotOptions {
   readonly slot?: DynComRawMemory | null;
@@ -3169,35 +3243,38 @@ type _NullableOf<O> = 'nullable' extends keyof O
     : never
   : never;
 
+type _ComAsResult<A> = [A] extends [never]
+  ? DynWinRtValue
+  : A extends ComProjectionConstructor<infer T>
+    ? T
+    : DynWinRtValue;
+
+type _PointerOwnershipResult<Mode, O> = Mode extends 'com'
+  ? 'as' extends keyof O
+    ? _ComAsResult<O['as']>
+    : DynWinRtValue
+  : Mode extends 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'safeArray'
+    ? UnsafeOwnedPointer
+    : Mode extends 'raw' | 'borrowed'
+      ? DynComRawPointer
+      : never;
+
 export type PointerOutputResult<
   O extends PointerOutputOption | DirectPointerOutputOption,
 > = O extends unknown
-  ?
-      | (O extends { readonly ownership: 'com'; readonly as: ComProjectionConstructor<infer T> }
-          ? T
-          : O extends { readonly ownership: 'com' }
-            ? DynWinRtValue
-            : O extends {
-                  readonly ownership:
-                    | 'coTaskMem'
-                    | 'bstr'
-                    | 'localAlloc'
-                    | 'globalAlloc'
-                    | 'safeArray';
-                }
-              ? UnsafeOwnedPointer
-              : DynComRawPointer)
-      | _NullableOf<O>
+  ? _PointerOwnershipResult<O['ownership'], O> | _NullableOf<O>
   : never;
+
+type _HandleCleanupResult<Mode> = Mode extends OwnedHandleCleanupMode
+  ? UnsafeOwnedHandle
+  : Mode extends 'raw' | 'borrowed'
+    ? DynComRawPointer
+    : never;
 
 export type HandleOutputResult<
   O extends HandleOutputOption | DirectHandleOutputOption,
 > = O extends unknown
-  ?
-      | (O extends { readonly cleanup: OwnedHandleCleanupMode }
-          ? UnsafeOwnedPointer
-          : DynComRawPointer)
-      | _NullableOf<O>
+  ? _HandleCleanupResult<O['cleanup']> | _NullableOf<O>
   : never;
 
 export type InterfaceReplacementMode = 'consumesOld' | 'preservesOld' | 'unchanged';
@@ -3226,6 +3303,16 @@ export declare class UnsafeOwnedPointer extends _ComDisposableBase {
   dispose(): void;
 }
 
+export declare class UnsafeOwnedHandle extends _ComDisposableBase {
+  private constructor();
+  readonly pointer: DynComRawPointer;
+  readonly value: bigint;
+  readonly cleanup: OwnedHandleCleanupMode;
+  readonly released: boolean;
+  release(): void;
+  dispose(): void;
+}
+
 export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase {
   private constructor();
   readonly previous: DynComRawOwnedComPointer | null;
@@ -3237,8 +3324,9 @@ export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase
 export interface UnsafeFailureOutput {
   readonly parameter: string;
   readonly mode: 'raw' | 'borrowed';
-  readonly pointer: DynComRawPointer;
-  takeFailurePointer(): DynComRawPointer;
+  readonly address: bigint;
+  readonly claimed: boolean;
+  take(): DynComRawPointer;
 }
 
 export interface DynComUnsafeError extends DynComError {
@@ -4395,7 +4483,7 @@ mod tests {
         assert!(cjs.contains("require('./contoso/a/IFooUnsafe.js').IFooUnsafe"));
         assert!(esm.contains("export { IFooUnsafe } from './contoso/a/IFooUnsafe.js'"));
         assert!(dts.contains(
-            "export { UnsafeOwnedPointer, UnsafeInterfaceReplacementResult } from './runtime.js';"
+            "export { UnsafeOwnedPointer, UnsafeOwnedHandle, UnsafeInterfaceReplacementResult } from './runtime.js';"
         ));
         assert!(dts.contains("export type { ComProjectionConstructor, PointerOwnershipMode"));
         assert!(dts.contains("export { IFooUnsafe } from './contoso/a/IFooUnsafe.js';"));
@@ -4533,11 +4621,29 @@ mod tests {
         assert!(dts.contains("export type HandleOutputOption<"));
         assert!(dts.contains("export type PointerOutputResult<"));
         assert!(dts.contains("export type HandleOutputResult<"));
-        assert!(dts.contains("takeFailurePointer(): DynComRawPointer"));
+        assert!(dts.contains("readonly address: bigint;"));
+        assert!(dts.contains("readonly claimed: boolean;"));
+        assert!(dts.contains("take(): DynComRawPointer;"));
+        assert!(!dts.contains("takeFailurePointer("));
         assert!(dts.contains("export declare class UnsafeOwnedPointer extends _ComDisposableBase"));
+        assert!(dts.contains("export declare class UnsafeOwnedHandle extends _ComDisposableBase"));
         assert!(dts.contains(
             "export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase"
         ));
+        let owned_handle_block = dts
+            .split("export declare class UnsafeOwnedHandle")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("UnsafeOwnedHandle class declaration");
+        assert!(owned_handle_block.contains("readonly value: bigint;"));
+        assert!(owned_handle_block.contains("readonly cleanup: OwnedHandleCleanupMode;"));
+        assert!(!owned_handle_block.contains("view("));
+        let failure_output_block = dts
+            .split("export interface UnsafeFailureOutput")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("UnsafeFailureOutput interface declaration");
+        assert!(!failure_output_block.contains("pointer:"));
         for legacy in [
             "UnsafePointee",
             "UnsafeCountedBuffer",
@@ -4574,6 +4680,7 @@ mod tests {
         assert!(!index.contains("UnsafeCountedBuffer"));
         assert!(!index.contains("UnsafeRawCall"));
         assert!(index.contains("exports.UnsafeOwnedPointer"));
+        assert!(index.contains("exports.UnsafeOwnedHandle"));
         assert!(index.contains("exports.UnsafeInterfaceReplacementResult"));
     }
 

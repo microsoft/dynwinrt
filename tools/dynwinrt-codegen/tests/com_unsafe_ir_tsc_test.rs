@@ -81,11 +81,14 @@ fn upgraded_unsafe_companions_pass_strict_tsc_positive_and_negative_checks() {
   ISdoMachine2Unsafe,
   IStillImageWUnsafe,
   UnsafeOwnedPointer,
+  UnsafeOwnedHandle,
   UnsafeInterfaceReplacementResult,
 } from './com/unsafe/index.js';
 import type {
   ComProjectionConstructor,
   DynComUnsafeError,
+  PointerOutputResult,
+  HandleOutputResult,
 } from './com/unsafe/index.js';
 import type {
   DynComRawMemory,
@@ -101,12 +104,18 @@ declare const ptr: DynComRawPointer;
 declare const comOwner: DynComRawOwnedComPointer;
 declare const guid: WinGuid;
 declare const dynamicNullable: boolean;
+declare const branchFlag: boolean;
 
 interface FakeSafeFactory {
   readonly isFakeFactory: true;
   release(): void;
 }
+interface FakeSafeSecondary {
+  readonly isFakeSecondary: true;
+  release(): void;
+}
 declare const FakeSafeFactoryClass: ComProjectionConstructor<FakeSafeFactory>;
+declare const FakeSafeSecondaryClass: ComProjectionConstructor<FakeSafeSecondary>;
 
 // 1. Direct In pointee + single general pointer output (non-null by default, nullable when requested)
 const ctx = IWinMLEvaluationContextUnsafe.from(native);
@@ -204,9 +213,16 @@ gdi.getDC(0, { cleanup: 'deleteObject' });
 gdi.getDC(0, { ownership: 'borrowed' });
 
 const extractImg = IExtractImageUnsafe.from(native);
-const bmpOwned: UnsafeOwnedPointer = extractImg.extract({ cleanup: 'deleteObject' });
+const bmpOwned: UnsafeOwnedHandle = extractImg.extract({ cleanup: 'deleteObject' });
+const bmpVal: bigint = bmpOwned.value;
+const bmpCleanup: 'closeHandle' | 'destroyIcon' | 'deleteObject' | 'regCloseKey' | 'deleteDC' | 'destroyMenu' = bmpOwned.cleanup;
 const bmpRaw: DynComRawPointer = extractImg.extract({ cleanup: 'raw' });
-void [bmpOwned, bmpRaw];
+void [bmpOwned, bmpVal, bmpCleanup, bmpRaw];
+// @ts-expect-error UnsafeOwnedHandle must NOT expose .view() memory dereferencing
+bmpOwned.view(16, 4);
+// @ts-expect-error owned handle output returns UnsafeOwnedHandle, not UnsafeOwnedPointer
+const wrongHandleAsPointer: UnsafeOwnedPointer = extractImg.extract({ cleanup: 'deleteObject' });
+void wrongHandleAsPointer;
 // @ts-expect-error HBITMAP* rejects closeHandle
 extractImg.extract({ cleanup: 'closeHandle' });
 // @ts-expect-error HBITMAP* rejects destroyIcon
@@ -220,7 +236,7 @@ const watermarks = propSheet.getWatermarks(native, mem, {
     lphPalette: { cleanup: 'raw', nullable: true },
   },
 });
-const wm: UnsafeOwnedPointer = watermarks.lphWatermark;
+const wm: UnsafeOwnedHandle = watermarks.lphWatermark;
 const hdr: DynComRawPointer = watermarks.lphHeader;
 const pal: DynComRawPointer | null = watermarks.lphPalette;
 void [wm, hdr, pal];
@@ -304,12 +320,86 @@ sti.getSTILaunchInformation(ptr, mem, mem);
 // @ts-expect-error required CountedBuffer rejects null
 sti.getSTILaunchInformation(null, mem, mem);
 
-// 11. Failure error shape & disposal methods
+// 11. Widened discriminator union variable tests (must distribute over ownership/cleanup/as!)
+declare const widenedPtrMode: 'raw' | 'coTaskMem';
+const widenedPtrOpts: { readonly ownership: 'raw' | 'coTaskMem' } = { ownership: widenedPtrMode };
+const widenedPtrRes: DynComRawPointer | UnsafeOwnedPointer = ctx.getValueByName(mem, widenedPtrOpts);
+void widenedPtrRes;
+// @ts-expect-error widened { ownership: 'raw' | 'coTaskMem' } cannot be assigned to DynComRawPointer alone
+const widenedPtrNarrowRaw: DynComRawPointer = ctx.getValueByName(mem, widenedPtrOpts);
+// @ts-expect-error widened { ownership: 'raw' | 'coTaskMem' } cannot be assigned to UnsafeOwnedPointer alone
+const widenedPtrNarrowOwned: UnsafeOwnedPointer = ctx.getValueByName(mem, widenedPtrOpts);
+void [widenedPtrNarrowRaw, widenedPtrNarrowOwned];
+
+declare const widenedHandleMode: 'raw' | 'deleteObject';
+const widenedHandleOpts: { readonly cleanup: 'raw' | 'deleteObject' } = { cleanup: widenedHandleMode };
+const widenedHandleRes: DynComRawPointer | UnsafeOwnedHandle = extractImg.extract(widenedHandleOpts);
+void widenedHandleRes;
+// @ts-expect-error widened { cleanup: 'raw' | 'deleteObject' } cannot be assigned to DynComRawPointer alone
+const widenedHandleNarrowRaw: DynComRawPointer = extractImg.extract(widenedHandleOpts);
+// @ts-expect-error widened { cleanup: 'raw' | 'deleteObject' } cannot be assigned to UnsafeOwnedHandle alone
+const widenedHandleNarrowOwned: UnsafeOwnedHandle = extractImg.extract(widenedHandleOpts);
+void [widenedHandleNarrowRaw, widenedHandleNarrowOwned];
+
+const widenedComSpread = {
+  ownership: 'com' as const,
+  ...(branchFlag ? { as: FakeSafeFactoryClass } : { iid: guid }),
+};
+const widenedComSpreadRes: FakeSafeFactory | DynWinRtValue = ctx.getValueByName(mem, widenedComSpread);
+void widenedComSpreadRes;
+// @ts-expect-error widened COM spread cannot be assigned to DynWinRtValue alone
+const widenedComSpreadOnlyRaw: DynWinRtValue = ctx.getValueByName(mem, widenedComSpread);
+// @ts-expect-error widened COM spread cannot be assigned to FakeSafeFactory alone
+const widenedComSpreadOnlyProjected: FakeSafeFactory = ctx.getValueByName(mem, widenedComSpread);
+void [widenedComSpreadOnlyRaw, widenedComSpreadOnlyProjected];
+
+const widenedComAsUnion: { readonly ownership: 'com'; readonly as: ComProjectionConstructor<FakeSafeFactory> | ComProjectionConstructor<FakeSafeSecondary> } = {
+  ownership: 'com',
+  as: branchFlag ? FakeSafeFactoryClass : FakeSafeSecondaryClass,
+};
+const widenedComAsUnionRes: FakeSafeFactory | FakeSafeSecondary = ctx.getValueByName(mem, widenedComAsUnion);
+void widenedComAsUnionRes;
+// @ts-expect-error union of constructors cannot narrow to FakeSafeFactory alone
+const widenedComAsNarrow: FakeSafeFactory = ctx.getValueByName(mem, widenedComAsUnion);
+void widenedComAsNarrow;
+
+// Direct type-level utility checks for widened union options
+type WidenedPtrUtil = PointerOutputResult<{ readonly ownership: 'raw' | 'coTaskMem' }>;
+type WidenedHandleUtil = HandleOutputResult<{ readonly cleanup: 'raw' | 'closeHandle' }>;
+declare const utilPtr: WidenedPtrUtil;
+declare const utilHandle: WidenedHandleUtil;
+const checkUtilPtr: DynComRawPointer | UnsafeOwnedPointer = utilPtr;
+const checkUtilHandle: DynComRawPointer | UnsafeOwnedHandle = utilHandle;
+// @ts-expect-error WidenedPtrUtil includes UnsafeOwnedPointer
+const checkUtilPtrNarrow: DynComRawPointer = utilPtr;
+// @ts-expect-error WidenedHandleUtil includes UnsafeOwnedHandle
+const checkUtilHandleNarrow: DynComRawPointer = utilHandle;
+void [checkUtilPtr, checkUtilHandle, checkUtilPtrNarrow, checkUtilHandleNarrow];
+
+// Multi-output with widened discriminator variable
+const widenedMultiRes = fontFace.tryGetFontTable(0, mem, mem, {
+  outputs: {
+    tableData: widenedPtrOpts,
+    tableContext: { ownership: 'raw' },
+  },
+});
+const widenedMultiTd: DynComRawPointer | UnsafeOwnedPointer = widenedMultiRes.tableData;
+// @ts-expect-error widened multi-output field cannot narrow to DynComRawPointer alone
+const widenedMultiTdNarrow: DynComRawPointer = widenedMultiRes.tableData;
+void [widenedMultiTd, widenedMultiTdNarrow];
+
+// 12. Failure error shape (one-shot take(), address, claimed, NO .pointer!) & disposal methods
 declare const unsafeErr: DynComUnsafeError;
-const firstFailPtr: DynComRawPointer | undefined = unsafeErr.unsafeOutputs?.[0]?.takeFailurePointer();
-void firstFailPtr;
+const firstFail = unsafeErr.unsafeOutputs?.[0];
+const firstFailAddr: bigint | undefined = firstFail?.address;
+const firstFailClaimed: boolean | undefined = firstFail?.claimed;
+const firstFailPtr: DynComRawPointer | undefined = firstFail?.take();
+// @ts-expect-error UnsafeFailureOutput must NOT expose .pointer directly (prevents bypassing one-shot take())
+const bypassedPtr = firstFail?.pointer;
+void [firstFailAddr, firstFailClaimed, firstFailPtr, bypassedPtr];
 ctx.dispose();
 ownedCtxVal.dispose();
+bmpOwned.dispose();
 repRes.dispose();
 "#,
     )
@@ -774,16 +864,22 @@ assert.equal(projected._obj.addr, 0x4545n);
 assert.throws(() => dxgi.getParent(riidMem, {{ ownership: 'com', as: class FakeUnregistered {{}} }}), TypeError);
 riidMem.release();
 
-// 6. IExtractImageUnsafe.extract() (HBITMAP*)
+// 6. IExtractImageUnsafe.extract() (HBITMAP*) -> returns UnsafeOwnedHandle (NO .view()!)
 const extractImage = IExtractImageUnsafe.from(fakeNativeObj);
 invokeCount = 0;
 assert.throws(() => extractImage.extract({{ cleanup: 'closeHandle' }}), TypeError);
 assert.equal(invokeCount, 0);
 slotWriteBackValue = 0x4040n;
 const bmpOwned = extractImage.extract({{ cleanup: 'deleteObject' }});
-assert.equal(bmpOwned.ownership, 'deleteObject');
+assert.ok(bmpOwned instanceof rt.UnsafeOwnedHandle);
+assert.equal(bmpOwned instanceof rt.UnsafeOwnedPointer, false);
+assert.equal('view' in bmpOwned, false, 'UnsafeOwnedHandle must not expose .view()');
+assert.equal(bmpOwned.cleanup, 'deleteObject');
+assert.equal(bmpOwned.value, 0x4040n);
 assert.equal(bmpOwned.pointer.address, 0x4040n);
 bmpOwned[Symbol.dispose]();
+assert.equal(bmpOwned.released, true);
+assert.throws(() => bmpOwned.value, /released/);
 assert.equal(deleteObjectCount, 1);
 
 // 7. IStillImageWUnsafe.getSTILaunchInformation() CountConst = 128 -> minByteSize = 256 bytes, align = 2
@@ -812,7 +908,7 @@ assert.equal(propBagOwner.released, false, 'consumesOld owner must be rolled bac
 invokePreDispatchThrows = false;
 frameSlot.release();
 
-// 9. Failure dirty output with one-shot takeFailurePointer()
+// 9. Failure dirty output with one-shot take(), address, claimed, and NO .pointer exposure
 invokeThrows = true;
 slotWriteBackValue = 0x9999n;
 let failureErr;
@@ -826,16 +922,21 @@ assert.ok(failureErr);
 assert.equal(failureErr.unsafeOutputs.length, 1);
 assert.equal(failureErr.unsafeOutputs[0].parameter, 'hdc');
 assert.equal(failureErr.unsafeOutputs[0].mode, 'raw');
-const taken = failureErr.unsafeOutputs[0].takeFailurePointer();
+assert.equal(failureErr.unsafeOutputs[0].address, 0x9999n);
+assert.equal(failureErr.unsafeOutputs[0].claimed, false);
+assert.equal('pointer' in failureErr.unsafeOutputs[0], false, 'UnsafeFailureOutput must not expose .pointer');
+const taken = failureErr.unsafeOutputs[0].take();
 assert.equal(taken.address, 0x9999n);
-assert.throws(() => failureErr.unsafeOutputs[0].takeFailurePointer(), /No raw failure pointer/);
+assert.equal(failureErr.unsafeOutputs[0].claimed, true);
+assert.equal(failureErr.unsafeOutputs[0].address, 0x9999n);
+assert.throws(() => failureErr.unsafeOutputs[0].take(), /already been claimed/);
 
 // 10. Symbol.dispose on *Unsafe companion class
 const beforeDispose = nativeReleases;
 xmlReader[Symbol.dispose]();
 assert.equal(nativeReleases, beforeDispose + 1);
 
-// 11. Multi-output 3-slot extraction failure attaches ALL 3 raw outputs with one-shot takeFailurePointer()
+// 11. Multi-output 3-slot extraction failure attaches ALL 3 raw outputs with one-shot take()
 for (let failAt = 0; failAt < 3; failAt++) {{
   const slots = [0, 1, 2].map(() => FakeMemory.allocate(8, 8));
   const d = fakeRawModule.DynComRaw.__createTransferDispatch();
@@ -862,9 +963,12 @@ for (let failAt = 0; failAt < 3; failAt++) {{
   assert.ok(finishErr);
   assert.equal(finishErr.unsafeOutputs.length, 3, `failAt=${{failAt}} must report all 3 raw outputs`);
   for (const out of finishErr.unsafeOutputs) {{
-    const p = out.takeFailurePointer();
-    assert.equal(p.address, out.pointer.address);
-    assert.throws(() => out.takeFailurePointer(), /No raw failure pointer/);
+    assert.equal('pointer' in out, false);
+    assert.equal(out.claimed, false);
+    const p = out.take();
+    assert.equal(out.claimed, true);
+    assert.equal(p.address, out.address);
+    assert.throws(() => out.take(), /already been claimed/);
   }}
   for (const slot of slots) slot.release();
 }}

@@ -26,7 +26,7 @@ pub use plan::{
     UnsafeReturnKind, plan_unsafe_interface, plan_unsafe_interface_with_metadata,
 };
 
-pub const UNSAFE_SUPPORT_SCHEMA_VERSION: u32 = 13;
+pub const UNSAFE_SUPPORT_SCHEMA_VERSION: u32 = 14;
 
 #[derive(Debug, Clone)]
 pub struct UnsafeGeneratedOutput {

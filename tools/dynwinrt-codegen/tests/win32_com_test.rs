@@ -7801,3 +7801,100 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
         "support.json and package files must be deterministic"
     );
 }
+
+#[test]
+fn incremental_unsafe_regeneration_rejects_schema_13_v1_directory_fail_closed() {
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let output_dir = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-unsafe-schema13-gate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+
+    // 1. Seed a valid Manifest v7 directory containing one unsafe root.
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.AI.MachineLearning.WinML"),
+        "IWinMLEvaluationContext",
+        &output_dir,
+    );
+
+    // 2. Downgrade `com/unsafe/support.json` to schemaVersion 13 and replace
+    //    the companion + runtime with sentinel v1 contents to simulate an
+    //    existing W8-4 schema-13 directory using Manifest v7.
+    let unsafe_dir = output_dir.join("com").join("unsafe");
+    let support_path = unsafe_dir.join("support.json");
+    let mut support_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&support_path).unwrap()).unwrap();
+    assert_eq!(support_doc["schemaVersion"], 14);
+    support_doc["schemaVersion"] = serde_json::json!(13);
+    if let Some(interfaces) = support_doc["interfaces"].as_array_mut() {
+        for iface in interfaces {
+            iface["schemaVersion"] = serde_json::json!(13);
+        }
+    }
+    let v1_support = serde_json::to_string_pretty(&support_doc).unwrap();
+    fs::write(&support_path, &v1_support).unwrap();
+
+    let runtime_path = unsafe_dir.join("runtime.js");
+    let v1_runtime_sentinel = "// legacy schema-13 v1 runtime (__prepareStrategy)\n";
+    fs::write(&runtime_path, v1_runtime_sentinel).unwrap();
+
+    let companion_path = unsafe_dir
+        .join("windows/win32/ai/machine-learning/win-ml/IWinMLEvaluationContextUnsafe.js");
+    let v1_companion_sentinel = "// legacy schema-13 v1 companion calling __prepareStrategy\n";
+    fs::write(&companion_path, v1_companion_sentinel).unwrap();
+
+    // 3. Incrementally generating a second unsafe root into the schema-13
+    //    directory must fail closed without overwriting v1 files.
+    let incremental = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--winmd",
+            &win32_winmd(),
+            "--namespace",
+            "Windows.Win32.Graphics.Direct3D",
+            "--class-name",
+            "ID3DBlob",
+            "--output",
+            output_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn incremental dynwinrt-codegen");
+    assert!(
+        !incremental.status.success(),
+        "incremental regeneration into schema-13 directory must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&incremental.stderr);
+    assert!(
+        stderr.contains("Unsupported generated unsafe support schema 13 (expected 14)"),
+        "expected schema-13 mismatch diagnostic, got:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("delete and regenerate"),
+        "expected clean regeneration guidance, got:\n{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&runtime_path).unwrap(),
+        v1_runtime_sentinel,
+        "failed incremental run must not overwrite existing unsafe/runtime.js"
+    );
+    assert_eq!(
+        fs::read_to_string(&companion_path).unwrap(),
+        v1_companion_sentinel,
+        "failed incremental run must not modify retained v1 companions"
+    );
+    assert!(
+        !unsafe_dir
+            .join("windows/win32/graphics/direct-3d/ID3DBlobUnsafe.js")
+            .exists(),
+        "failed incremental run must not publish partial new companion files"
+    );
+
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+}
