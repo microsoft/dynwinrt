@@ -25,7 +25,7 @@ End-to-end `--release` (`opt-level = 3`, `lto = true`, `codegen-units = 1`) comp
 
 ### 1. Core Rust (`crates/dynwinrt` — `core_micro`)
 
-`crates/dynwinrt/benches/core_micro.rs` was introduced in P0 (`#307`). For an apples-to-apples Core Rust comparison on this host, the initial P0 `core_micro.rs` (`10b79277`, prior to P4b's `WinRTValue::query_interface` helper) was compiled and executed against a temporary detached `origin/main` (`38885356`) worktree under the identical `--release` LTO profile. All values are Criterion point estimates.
+`crates/dynwinrt/benches/core_micro.rs` was introduced in P0 (`#307`). Because `origin/main` (`38885356`) predates P0, the `38885356` column was measured by overlaying P0's initial `core_micro.rs` (`10b79277`) and its `[[bench]]` entry onto a temporary detached `38885356` worktree under the identical `--release` LTO profile. By contrast, `7064a869` runs the current `core_micro.rs`, which includes P4b's (`#320`) updates to use typed `IUriRuntimeClass` interface signatures (`table.interface(uri_iid)` at lines 56, 63, 97, and 104) and a QI-verified `IInspectable` argument (`WinRTValue::query_interface` at line 398) for `property_value/create_inspectable`. Consequently, rows marked `¹` compare the pre-P4b unverified path against the P4b QI-verified end-to-end path rather than identical harness inputs. All values are Criterion point estimates.
 
 | Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
 |-----------|--------------------:|-----------------------:|--------:|
@@ -39,11 +39,13 @@ End-to-end `--release` (`opt-level = 3`, `lto = true`, `codegen-units = 1`) comp
 | `value_type_data/basic_geoposition_24b_alloc_set3_drop` | 340.45 ns | 40.05 ns | **8.50x** |
 | `property_value/create_string` | 1,295.30 ns | 348.72 ns | **3.71x** |
 | `property_value/create_int32` | 314.38 ns | 326.83 ns | 0.96x |
-| `property_value/create_inspectable` | 184.93 ns | 135.24 ns | **1.37x** |
-| `uri_methods/create_uri` | 1,717.00 ns | 703.59 ns | **2.44x** |
-| `uri_methods/equals` | 479.09 ns | 417.72 ns | **1.15x** |
+| `property_value/create_inspectable`¹ | 184.93 ns | 135.24 ns | **1.37x** |
+| `uri_methods/create_uri`¹ | 1,717.00 ns | 703.59 ns | **2.44x** |
+| `uri_methods/equals`¹ | 479.09 ns | 417.72 ns | **1.15x** |
 | `geopoint/create` | 1,658.70 ns | 600.41 ns | **2.76x** |
 | `win32_call_plan/get_current_process_id` | 197.16 ns | 27.61 ns | **7.14x** |
+
+> ¹ Harness evolved in P4b (`#320`): `38885356` used P0 `core_micro.rs` (`10b79277`) with untyped `table.object()` URI signatures (`CreateUri`, `CreateWithRelativeUri`, `Equals`, `CombineUri`) and unverified `WinRTValue::Object` input for `property_value/create_inspectable`, whereas `7064a869` registers `table.interface(uri_iid)` and passes `WinRTValue::query_interface(..., &IInspectable::IID)`. These rows compare the end-to-end pre-P4b unverified path against the P4b QI-verified path rather than identical harness inputs.
 
 ---
 
@@ -78,9 +80,9 @@ End-to-end `--release` (`opt-level = 3`, `lto = true`, `codegen-units = 1`) comp
 | `cold_require_runtime` (ESM run) | 25.51 ms | 29.88 ms | 0.85x |
 | `cold_load_uri_esm` | 49.48 ms | 49.60 ms | 1.00x |
 
-#### Flat Win32 JS (10,000 iters, 500 warmup)
+#### Flat Win32 JS (standalone script, 10,000 iters, 500 warmup)
 
-Measured against generated `Windows.Win32.System.Threading.Apis` / `Windows.Win32.System.SystemInformation.Apis` and direct `DynWin32Function.bind` (`kernel32.dll!GetCurrentProcessId`):
+Measured with a standalone Node.js `--release` timing script (not emitted by `benchmarks/js/bench_generated.mjs`) against generated `Windows.Win32.System.Threading.Apis` / `Windows.Win32.System.SystemInformation.Apis` and direct `DynWin32Function.bind` (`kernel32.dll!GetCurrentProcessId`), verifying exact `process.pid` / non-zero tick values before timing:
 
 | Benchmark | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
 |-----------|--------------------:|-----------------------:|--------:|
@@ -129,13 +131,13 @@ Measured with 10,000 timed iterations, 500 warmup, and 5 cold subprocess runs pe
 |---------------|--------------------:|-----------------------:|--------:|-------|
 | `cold_import_dynwinrt` | 241.11 ms | 145.79 ms | **1.65x** | `asyncio` loaded eagerly: `True` → `False` |
 | `cold_import_uri` | 261.20 ms | 156.57 ms | **1.67x** | `from bench_pkg.windows.foundation import Uri` |
-| `cold_import_xaml_FrameworkElement` | 320.94 ms | 188.11 ms | **1.71x** | `from xaml_pkg.windows.ui.xaml import FrameworkElement` (run 1 uncached `.pyc`: 514.07 ms → 306.77 ms, 1.68x) |
+| `cold_import_xaml_FrameworkElement` | 320.94 ms | 188.11 ms | **1.71x** | Standalone script (not in `bench_generated.py`): `from xaml_pkg.windows.ui.xaml import FrameworkElement` on `--namespace Windows.UI.Xaml --lang py`, median of 5 fresh subprocesses (run 1 uncached `.pyc`: 514.07 ms → 306.77 ms, 1.68x) |
 
 ---
 
-### 4. Generated Python Classic COM (`bindings/py` + `dynwinrt-codegen --lang py`)
+### 4. Generated Python Classic COM (`bindings/py` + `dynwinrt-codegen --lang py`, standalone script)
 
-Measured inside `ComApartment(COINIT_APARTMENTTHREADED)` with 10,000 timed iterations and 500 warmup iterations against live stock-Windows COM objects (`CreateStreamOnHGlobal`, `CLSID_ShellLink`, `PSCreateMemoryPropertyStore`, `TaskbarList`, `CoGetMalloc`).
+Measured with a standalone Python `--release` timing script (not emitted by `benchmarks/py/bench_generated.py`) inside `ComApartment(COINIT_APARTMENTTHREADED)` with 10,000 timed iterations after 500 warmup iterations against live stock-Windows COM objects (`CreateStreamOnHGlobal`, `CLSID_ShellLink`, `PSCreateMemoryPropertyStore`, `TaskbarList`, `CoGetMalloc`), asserting exact return values before each timing loop.
 
 | Interface & Method | `main` (`38885356`) | Perf Wave (`7064a869`) | Speedup |
 |--------------------|--------------------:|-----------------------:|--------:|
@@ -169,7 +171,9 @@ Measured with 3 timed runs and 1 warmup run per target using `--release` `dynwin
 | `com_istream_js` | 197.46 ms | 197.31 ms | 1.00x | 11 → 11 | 17,574 B → 17,555 B |
 | `com_census` | 6,182.68 ms | 1,816.40 ms | **3.40x** | — | — |
 
-#### `windows_ui_xaml_js` Bundle Size Breakdown
+#### `windows_ui_xaml_js` Bundle Size Breakdown (standalone extension sum)
+
+`bench_codegen.ps1` reports total files and total bytes; the `.js` vs `.d.ts` split below was computed directly across the generated `--namespace Windows.UI.Xaml --lang js` output directory.
 
 | File Category | Files | `main` (`38885356`) | Perf Wave (`7064a869`) | Change |
 |---------------|------:|--------------------:|-----------------------:|-------:|
@@ -179,6 +183,8 @@ Measured with 3 timed runs and 1 warmup run per target using `--release` `dynwin
 | Other (manifests/indexes) | 4 | 1,581,396 B (1.51 MiB) | 1,581,396 B (1.51 MiB) | 0.0% |
 
 ### Reproducing the Perf Wave Benchmarks
+
+The commands below directly reproduce the **Perf Wave (`7064a869`)** numbers emitted by the four checked-in benchmark harnesses (Core Rust `core_micro`, Generated JS WinRT CJS/ESM + `cold_require_runtime`/`cold_load_uri_*`, Generated Python WinRT + `cold_import_dynwinrt`/`cold_import_uri`, and Codegen CLI wall-clock/total-size targets):
 
 ```powershell
 # 1. Build --release binaries (LTO + codegen-units=1)
@@ -190,7 +196,7 @@ Push-Location bindings\py; maturin build --release; Pop-Location
 # 2. Core Rust microbenchmarks
 cargo bench -p dynwinrt --bench core_micro
 
-# 3. Generated JS benchmarks (CJS + ESM)
+# 3. Generated JS WinRT benchmarks (CJS + ESM)
 node benchmarks\js\bench_generated.mjs --module-format cjs --iterations 10000 --warmup 500 --startup-runs 5
 node benchmarks\js\bench_generated.mjs --module-format esm --iterations 10000 --warmup 500 --startup-runs 5
 
@@ -200,6 +206,15 @@ python benchmarks\py\bench_generated.py --iterations 10000 --warmup 500 --startu
 # 5. Codegen CLI benchmarks (requires Windows.Win32.winmd for Classic COM targets)
 .\benchmarks\codegen\bench_codegen.ps1 -Runs 3 -Warmup 1
 ```
+
+**Notes on reproducing the historical `origin/main` (`38885356`) baseline and standalone measurements:**
+
+- **Historical `38885356` baseline:** `origin/main` (`38885356`) predates the P0 (`#307`) benchmark harnesses. Reproducing its baseline requires checking out `38885356` in a separate worktree, building its `--release` `dynwinrt-codegen`, JS addon, and Python wheel, overlaying P0's `crates/dynwinrt/benches/core_micro.rs` (`10b79277`) plus its `[[bench]]` stanza in `crates/dynwinrt/Cargo.toml` for `cargo bench -p dynwinrt --bench core_micro`, and pointing the checked-in `benchmarks/` scripts (`--codegen`, `--runtime`, `-Codegen`, and an isolated Python venv) at `38885356`'s built artifacts.
+- **Standalone script measurements (not emitted by the four commands above):**
+  - **Flat Win32 JS (`getCurrentProcessId`, `getTickCount64`, `plan.invoke`/`plan.invokeU32`):** standalone Node.js script generating `Windows.Win32.System.Threading.Apis` and `Windows.Win32.System.SystemInformation.Apis` from `Windows.Win32.winmd` and timing 10,000 iterations after 500 warmup iterations against each revision's `--release` JS addon.
+  - **Generated Python Classic COM (11-method table across `IStream`, `IShellLinkW`, `IPropertyStore`, `ITaskbarList3`, `IMalloc`):** standalone Python script generating those interfaces from `Windows.Win32.winmd` (`--lang py`) and timing 10,000 iterations after 500 warmup iterations inside `ComApartment(COINIT_APARTMENTTHREADED)` against each revision's `--release` wheel.
+  - **Cold `Windows.UI.Xaml.FrameworkElement` Python import (`cold_import_xaml_FrameworkElement`):** standalone Python script generating `--namespace Windows.UI.Xaml --lang py` and taking the median across 5 fresh Python 3.13 subprocesses executing `from xaml_pkg.windows.ui.xaml import FrameworkElement`.
+  - **`windows_ui_xaml_js` `.js` vs `.d.ts` byte breakdown:** file-extension byte sums computed over the `--namespace Windows.UI.Xaml --lang js` generated output directory.
 
 ---
 
