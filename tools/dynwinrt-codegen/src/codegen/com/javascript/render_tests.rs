@@ -1733,28 +1733,15 @@ fn default_runtime_import_uses_com_subpath() {
     crate::codegen::project::set_import_name("@microsoft/dynwinrt");
     assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
     assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
-    assert_eq!(
-        com_raw_runtime_import_name(),
-        "@microsoft/dynwinrt/com/unsafe/raw"
-    );
     crate::codegen::project::set_import_name("@microsoft/dynwinrt/com");
     assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
     assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
-    assert_eq!(
-        com_raw_runtime_import_name(),
-        "@microsoft/dynwinrt/com/unsafe/raw"
-    );
     crate::codegen::project::set_import_name("@microsoft/dynwinrt/com/abi");
     assert_eq!(com_runtime_import_name(), "@microsoft/dynwinrt/com/abi");
     assert_eq!(com_public_import_name(), "@microsoft/dynwinrt/com");
-    assert_eq!(
-        com_raw_runtime_import_name(),
-        "@microsoft/dynwinrt/com/unsafe/raw"
-    );
     crate::codegen::project::set_import_name("../dist/com.js");
     assert_eq!(com_runtime_import_name(), "../dist/com-abi.js");
     assert_eq!(com_public_import_name(), "../dist/com.js");
-    assert_eq!(com_raw_runtime_import_name(), "../dist/com-unsafe-raw.js");
     assert_eq!(
         com_runtime_import_name_for_module("Windows.Win32.System.Com"),
         "../../../../../dist/com-abi.js"
@@ -1763,18 +1750,12 @@ fn default_runtime_import_uses_com_subpath() {
         com_public_import_name_for_module("Windows.Win32.System.Com"),
         "../../../../../dist/com.js"
     );
-    assert_eq!(
-        com_raw_runtime_import_name_for_depth(5),
-        "../../../../../../dist/com-unsafe-raw.js"
-    );
     crate::codegen::project::set_import_name("../dist/com-abi.js");
     assert_eq!(com_runtime_import_name(), "../dist/com-abi.js");
     assert_eq!(com_public_import_name(), "../dist/com.js");
-    assert_eq!(com_raw_runtime_import_name(), "../dist/com-unsafe-raw.js");
     crate::codegen::project::set_import_name("./mycom.js");
     assert_eq!(com_runtime_import_name(), "./mycom.js");
     assert_eq!(com_public_import_name(), "./mycom.js");
-    assert_eq!(com_raw_runtime_import_name(), "./mycom.js");
     assert_eq!(
         com_runtime_import_name_for_module("Windows.Win32.System.Com"),
         "../../../../mycom.js"

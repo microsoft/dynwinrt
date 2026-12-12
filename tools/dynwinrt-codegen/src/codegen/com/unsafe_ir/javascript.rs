@@ -1407,7 +1407,7 @@ fn render_manual_method(
     );
     js.push_str(&preparation);
     js.push_str(&format!(
-        "            const _method = _interface.method({});\n            const _nativeArgs = [{}];\n            __validateStrategySpans(_prepared);\n            __activateStrategies(_prepared, _dispatch);\n            _out = DynComRaw.__invokeAllTrackedTransfer(_method, this._obj, _nativeArgs, _dispatch);\n            __markDispatchEntered(_prepared, _dispatch);\n        }} catch (_error) {{\n            __markDispatchEntered(_prepared, _dispatch);\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {{\n                try {{ const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); }} catch (_cleanup) {{ _cleanupErrors.push(_cleanup); }}\n            }}\n            const _primary = __attachUnsafeOutputs(_error, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Native call and unsafe output cleanup both failed', {{ __proto__: null, cause: _primary }});\n            throw _primary;\n        }}\n",
+        "            const _method = _interface.method({});\n            const _nativeArgs = [{}];\n            __validateStrategySpans(_prepared);\n            __activateStrategies(_prepared, _dispatch);\n            _out = DynComRaw.__invokeAllTrackedTransfer(_method, this._obj, _nativeArgs, _dispatch);\n            __markDispatchEntered(_prepared, _dispatch);\n        }} catch (_error) {{\n            __markDispatchEntered(_prepared, _dispatch);\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {{\n                try {{ const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch, _unsafeOutputs); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); }} catch (_cleanup) {{ _cleanupErrors.push(_cleanup); }}\n            }}\n            const _primary = __attachUnsafeOutputs(_error, _unsafeOutputs);\n            if (_cleanupErrors.length) throw __attachUnsafeOutputs(new AggregateError([_primary, ..._cleanupErrors], 'Native call and unsafe output cleanup both failed', {{ __proto__: null, cause: _primary }}), _unsafeOutputs);\n            throw _primary;\n        }}\n",
         method.absolute_slot,
         native_args.join(", ")
     ));
@@ -1490,7 +1490,7 @@ fn render_manual_method(
         }
     }
     js.push_str(
-        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { __proto__: null, cause: _primary });\n            throw _primary;\n        }\n",
+        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch, _unsafeOutputs); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw __attachUnsafeOutputs(new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { __proto__: null, cause: _primary }), _unsafeOutputs);\n            throw _primary;\n        }\n",
     );
     js.push_str("    }\n");
     let dts_return = match result_entries.as_slice() {
@@ -1974,6 +1974,8 @@ const _hasOwn = Object.prototype.hasOwnProperty;
 const _ownKeys = Reflect.ownKeys;
 const _isArray = Array.isArray;
 const _AggregateError = AggregateError;
+const _Set = Set;
+const _WeakRef = WeakRef;
 
 const tokens = _freeze({
   owned: Symbol('UnsafeOwnedPointer'),
@@ -1982,6 +1984,7 @@ const tokens = _freeze({
 });
 
 const ownedState = new WeakMap();
+const ownedViewAnchors = new WeakMap();
 const ownedHandleState = new WeakMap();
 const replacementResultState = new WeakMap();
 const preparationState = new WeakMap();
@@ -2126,10 +2129,28 @@ function preparePointeeValue(value, contract, name) {
   };
 }
 
+function releaseOwnedViews(state) {
+  const views = state.views;
+  if (!views || views.size === 0) return;
+  for (const ref of views) {
+    const live = ref.deref();
+    if (!live) {
+      views.delete(ref);
+      continue;
+    }
+    if (!live.released) {
+      live.release();
+    }
+    ownedViewAnchors.delete(live);
+    views.delete(ref);
+  }
+}
+
 function finalizeOwnedState(state) {
   if (state.released || state.finalized) return state.released;
   state.finalized = true;
   try {
+    releaseOwnedViews(state);
     state.cleanup(state.pointer);
     state.released = true;
   } catch {
@@ -2144,6 +2165,7 @@ const ownedFinalizer = new FinalizationRegistry(finalizeOwnedState);
 function releaseOwnedState(state, unregisterToken = null) {
   if (state.released) return;
   if (state.finalized) throw new Error('Unsafe owned pointer finalizer has already run');
+  releaseOwnedViews(state);
   state.cleanup(state.pointer);
   state.released = true;
   if (unregisterToken) ownedFinalizer.unregister(unregisterToken);
@@ -2153,7 +2175,15 @@ class UnsafeOwnedPointer {
   constructor(token, pointer, ownership, cleanup) {
     if (token !== tokens.owned) throw new TypeError('UnsafeOwnedPointer cannot be constructed directly');
     const unregisterToken = {};
-    const state = { pointer, ownership, cleanup, released: false, finalized: false, unregisterToken };
+    const state = {
+      pointer,
+      ownership,
+      cleanup,
+      released: false,
+      finalized: false,
+      unregisterToken,
+      views: new _Set(),
+    };
     ownedState.set(this, state);
     ownedFinalizer.register(this, state, unregisterToken);
     return _freeze(this);
@@ -2170,7 +2200,16 @@ class UnsafeOwnedPointer {
     return stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer').released;
   }
   view(size, alignment) {
-    return DynComRawMemory.fromUnsafePointer(this.pointer, size, alignment);
+    const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
+    if (state.released) throw new Error('Unsafe owned pointer has been released');
+    const memory = DynComRawMemory.fromUnsafePointer(state.pointer, size, alignment);
+    for (const ref of state.views) {
+      const live = ref.deref();
+      if (!live || live.released) state.views.delete(ref);
+    }
+    ownedViewAnchors.set(memory, this);
+    state.views.add(new _WeakRef(memory));
+    return memory;
   }
   release() {
     const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
@@ -2811,22 +2850,35 @@ function finishOutput(state) {
   if (!state.isHandle && state.mode === 'com') {
     const managed = DynComUnsafe.borrowComPointer(pointer.address, state.iid);
     let result = managed;
+    let slotTaken = false;
+    let managedReleased = false;
     try {
+      const extracted = takeOutputPointer(state);
+      slotTaken = true;
+      DynComRawOwnedComPointer.assumeTransferred(extracted).release();
       if (state.projection !== null) {
         result = projectAs(managed, state.projection);
-      }
-      const extracted = takeOutputPointer(state);
-      DynComRawOwnedComPointer.assumeTransferred(extracted).release();
-      state.phase = 'finished';
-      if (state.projection !== null) {
         managed.release();
+        managedReleased = true;
       }
+      state.phase = 'finished';
       return result;
     } catch (error) {
+      if (slotTaken) state.phase = 'failed';
+      const cleanupErrors = [];
       if (result !== managed) {
-        try { result.release(); } catch {}
+        try { result.release(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       }
-      try { managed.release(); } catch {}
+      if (!managedReleased) {
+        try { managed.release(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      }
+      if (cleanupErrors.length) {
+        throw new _AggregateError(
+          [error, ...cleanupErrors],
+          'COM output projection and cleanup both failed',
+          { __proto__: null, cause: error },
+        );
+      }
       throw error;
     }
   }
@@ -2868,22 +2920,32 @@ function __finishDirectOutput(record, pointer) {
       throw error;
     }
     let result = managed;
+    let managedReleased = false;
     try {
+      DynComRawOwnedComPointer.assumeTransferred(pointer).release();
       if (state.projection !== null) {
         result = projectAs(managed, state.projection);
-      }
-      DynComRawOwnedComPointer.assumeTransferred(pointer).release();
-      state.phase = 'finished';
-      if (state.projection !== null) {
         managed.release();
+        managedReleased = true;
       }
+      state.phase = 'finished';
       return result;
     } catch (error) {
       state.phase = 'failed';
+      const cleanupErrors = [];
       if (result !== managed) {
-        try { result.release(); } catch {}
+        try { result.release(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
       }
-      try { managed.release(); } catch {}
+      if (!managedReleased) {
+        try { managed.release(); } catch (cleanupError) { cleanupErrors.push(cleanupError); }
+      }
+      if (cleanupErrors.length) {
+        throw new _AggregateError(
+          [error, ...cleanupErrors],
+          'Direct COM return projection and cleanup both failed',
+          { __proto__: null, cause: error },
+        );
+      }
       throw error;
     }
   }
@@ -2897,7 +2959,7 @@ function finishReplacement(state) {
   if (state.mode === 'unchanged' && pointer.address !== state.oldAddress) {
     throw new Error('Interface replacement changed an unchanged-contract slot');
   }
-  if (!pointer.isNull && pointer.address !== state.oldAddress) {
+  if (!pointer.isNull && (state.mode === 'consumesOld' || pointer.address !== state.oldAddress)) {
     const verified = DynComUnsafe.borrowComPointer(pointer.address, state.iid);
     verified.release();
   }
@@ -2951,7 +3013,7 @@ function makeFailureOutput(parameter, mode, pointer) {
   });
 }
 
-function failOutput(state) {
+function failOutput(state, unsafeOutputs) {
   if (state.phase === 'fresh') {
     if (state.ownsSlot && state.slot && !state.slot.released) state.slot.release();
     state.phase = 'failed';
@@ -2971,11 +3033,26 @@ function failOutput(state) {
     state.phase = 'failed';
     return makeFailureOutput(state.parameterName, state.mode, pointer);
   }
+  const address = pointer.address;
   try {
     cleanupOutputPointer(state, pointer);
     state.phase = 'failed';
   } catch (error) {
     state.phase = 'cleanup-failed';
+    if (address !== 0n) {
+      let recoveryPointer = pointer;
+      try {
+        void recoveryPointer.address;
+      } catch {
+        recoveryPointer = DynComRawPointer.fromAddress(address);
+      }
+      const recovery = makeFailureOutput(state.parameterName, state.mode, recoveryPointer);
+      if (_isArray(unsafeOutputs)) {
+        unsafeOutputs.push(recovery);
+      } else {
+        __attachUnsafeOutputs(error, [recovery]);
+      }
+    }
     throw error;
   }
   return null;
@@ -3013,10 +3090,10 @@ function failReplacement(state, dispatch) {
   return null;
 }
 
-function __failStrategy(record, dispatch) {
+function __failStrategy(record, dispatch, unsafeOutputs) {
   const prepared = preparedFor(record);
   if (prepared.kind === 'DirectOutput') return failDirectOutput(prepared.state);
-  if (prepared.kind === 'PointerOutput' || prepared.kind === 'HandleOutput') return failOutput(prepared.state);
+  if (prepared.kind === 'PointerOutput' || prepared.kind === 'HandleOutput') return failOutput(prepared.state, unsafeOutputs);
   if (prepared.kind === 'Replacement') return failReplacement(prepared.state, dispatch);
   return null;
 }
@@ -3323,7 +3400,7 @@ export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase
 
 export interface UnsafeFailureOutput {
   readonly parameter: string;
-  readonly mode: 'raw' | 'borrowed';
+  readonly mode: AnyPointerOwnershipMode | HandleCleanupMode;
   readonly address: bigint;
   readonly claimed: boolean;
   take(): DynComRawPointer;
@@ -3660,7 +3737,7 @@ mod tests {
         assert!(js.contains("getURL()"));
         assert!(js.contains("allocate(options)"));
         assert!(js.contains("__preparePointerOutput(options, \"value\""));
-        assert!(js.contains("__failStrategy(_prepared[_index], _dispatch)"));
+        assert!(js.contains("__failStrategy(_prepared[_index], _dispatch, _unsafeOutputs)"));
         assert!(js.contains("__finishStrategy(_manualRecord0)"));
         assert!(js.contains("dispose() { this.release(); }"));
         assert!(js.contains("Symbol.dispose"));

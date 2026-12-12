@@ -2873,17 +2873,17 @@ unsafe extern "system" fn wic_encoder_create_new_frame(
   }
   let mode = WIC_REPLACEMENT_MODE.load(Ordering::SeqCst);
   match mode {
-    // 0: consumesOld replace (S_OK) — releases caller's transferred +1 and writes new +1 IPropertyBag2.
+    // 0: consumesOld replace (S_OK) — allocates new +1 IPropertyBag2, releases caller's transferred +1, and writes replacement.
     0 => {
-      drop(unsafe { IUnknown::from_raw(old_ptr) });
       let replacement = allocate_prop_bag2_raw(true);
+      drop(unsafe { IUnknown::from_raw(old_ptr) });
       unsafe { *pp_encoder_options = replacement };
       HRESULT(0)
     }
     // 1: consumesOld fail after releasing old and writing dirty replacement +1 (E_FAIL).
     1 => {
-      drop(unsafe { IUnknown::from_raw(old_ptr) });
       let replacement = allocate_prop_bag2_raw(true);
+      drop(unsafe { IUnknown::from_raw(old_ptr) });
       unsafe { *pp_encoder_options = replacement };
       HRESULT(0x80004005u32 as i32)
     }

@@ -554,8 +554,13 @@ const assert = require('node:assert/strict');
 
 let safeArrayDestroyed = 0;
 let deleteObjectCount = 0;
+let deleteObjectThrows = false;
+let viewReleaseThrows = false;
+let coTaskMemFreed = 0;
 let comReleased = 0;
+let borrowedComReleased = 0;
 let borrowThrows = false;
+let projectAsThrows = false;
 let slotsAllocated = 0;
 let slotsReleased = 0;
 let invokeCount = 0;
@@ -563,6 +568,7 @@ let invokeThrows = false;
 let invokePreDispatchThrows = false;
 let nextDirectReturn = 0x5555n;
 let slotWriteBackValue = 0x7777n;
+const viewEvents = [];
 const memoryByAddr = new Map();
 
 class FakePointer {{
@@ -573,19 +579,40 @@ class FakePointer {{
   static fromAddress(addr) {{ return new FakePointer(addr); }}
 }}
 class FakeMemory {{
-  constructor(size, alignment) {{
+  constructor(size, alignment, track = true) {{
     this.size = BigInt(size);
     this.alignment = BigInt(alignment);
     this.released = false;
     this._addr = 0x1000n + BigInt(slotsAllocated++) * 0x1000n;
     this._stored = FakePointer.null();
-    memoryByAddr.set(this._addr, this);
+    if (track) memoryByAddr.set(this._addr, this);
   }}
-  static allocate(size, alignment) {{ return new FakeMemory(size, alignment); }}
-  pointer() {{ return new FakePointer(this._addr); }}
+  static allocate(size, alignment) {{ return new FakeMemory(size, alignment, true); }}
+  static fromUnsafePointer(ptr, size, alignment) {{
+    const m = new FakeMemory(size, alignment, false);
+    m._viewOf = ptr.address;
+    return m;
+  }}
+  pointer() {{
+    if (this.released) throw new Error('Raw memory has been released');
+    return new FakePointer(this._addr);
+  }}
+  readBytes() {{
+    if (this.released) throw new Error('Raw memory has been released');
+    return Buffer.alloc(4);
+  }}
   readPointer() {{ return this._stored; }}
   writePointer(_off, p) {{ this._stored = p; }}
-  release() {{ if (!this.released) {{ this.released = true; slotsReleased++; }} }}
+  release() {{
+    if (this._viewOf !== undefined && viewReleaseThrows) {{
+      throw new Error('view-release-boom');
+    }}
+    if (!this.released) {{
+      this.released = true;
+      slotsReleased++;
+      if (this._viewOf !== undefined) viewEvents.push(`release-view:${{this._viewOf.toString(16)}}`);
+    }}
+  }}
 }}
 class FakeOwnedCom {{
   constructor(ptr) {{ this.ptr = ptr; this.address = ptr.address; this.released = false; }}
@@ -625,6 +652,7 @@ const fakeRawModule = {{
   }},
   projectAs(val, cls) {{
     if (!registeredProjections.has(cls)) throw new TypeError('Unregistered projection');
+    if (projectAsThrows) throw new Error('projectAs-boom');
     return new cls(val);
   }},
   DynComUnsafe: {{
@@ -632,7 +660,7 @@ const fakeRawModule = {{
     registerIInspectableInterface() {{ return makeFakeInterface(); }},
     borrowComPointer(addr, iid) {{
       if (borrowThrows) throw new Error('E_NOINTERFACE');
-      return {{ addr, iid, released: false, release() {{ this.released = true; }} }};
+      return {{ addr, iid, released: false, release() {{ if (!this.released) {{ this.released = true; borrowedComReleased++; }} }} }};
     }},
   }},
   DynComRaw: {{
@@ -682,13 +710,13 @@ const fakeRawModule = {{
   }},
   DynComRawCleanup: {{
     safeArrayDestroy() {{ safeArrayDestroyed++; }},
-    coTaskMemFree() {{}},
+    coTaskMemFree(ptr) {{ coTaskMemFreed++; viewEvents.push(`free:${{ptr.address.toString(16)}}`); }},
     sysFreeString() {{}},
     localFree() {{}},
     globalFree() {{}},
     closeHandle() {{}},
     destroyIcon() {{}},
-    deleteObject() {{ deleteObjectCount++; }},
+    deleteObject() {{ if (deleteObjectThrows) throw new Error('DeleteObject-boom'); deleteObjectCount++; }},
     regCloseKey() {{}},
     deleteDC() {{}},
     destroyMenu() {{}},
@@ -972,6 +1000,182 @@ for (let failAt = 0; failAt < 3; failAt++) {{
   }}
   for (const slot of slots) slot.release();
 }}
+
+// 12. Direct-return COM output where projectAs throws must release BOTH borrowed and transferred +1 refs (zero leak!)
+{{
+  const comBefore = comReleased;
+  const borrowedBefore = borrowedComReleased;
+  const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+  const directRec = rt.__prepareDirectPointerOutput(
+    {{ ownership: 'com', as: FakeProjectedClass }},
+    'directCom',
+    {{ allowedModes: ['com', 'borrowed', 'raw'] }},
+  );
+  rt.__activateStrategies([directRec], d);
+  projectAsThrows = true;
+  try {{
+    assert.throws(
+      () => rt.__finishDirectOutput(directRec, new FakePointer(0x7070n)),
+      /projectAs-boom/,
+    );
+  }} finally {{
+    projectAsThrows = false;
+  }}
+  assert.equal(comReleased, comBefore + 1, 'callee-transferred +1 must be released when projectAs throws on direct return');
+  assert.equal(borrowedComReleased, borrowedBefore + 1, 'borrowed +1 must be released when projectAs throws on direct return');
+}}
+
+// 13. Slot-based COM output (IDXGIObjectUnsafe.getParent) where projectAs throws must release BOTH borrowed and transferred +1 refs
+{{
+  const comBefore = comReleased;
+  const borrowedBefore = borrowedComReleased;
+  const riidMem2 = FakeMemory.allocate(16, 4);
+  slotWriteBackValue = 0x7171n;
+  projectAsThrows = true;
+  try {{
+    assert.throws(
+      () => dxgi.getParent(riidMem2, {{ ownership: 'com', as: FakeProjectedClass }}),
+      /projectAs-boom/,
+    );
+  }} finally {{
+    projectAsThrows = false;
+    riidMem2.release();
+  }}
+  assert.equal(comReleased, comBefore + 1, 'callee-transferred +1 must be released when projectAs throws on slot output');
+  assert.equal(borrowedComReleased, borrowedBefore + 1, 'borrowed +1 must be released when projectAs throws on slot output');
+}}
+
+// 14. cleanup-failed dirty pointer recovery: failOutput attaches one-shot take() recovery entry on AggregateError and direct failStrategy
+{{
+  invokeThrows = true;
+  deleteObjectThrows = true;
+  slotWriteBackValue = 0x8888n;
+  let aggErr;
+  try {{
+    extractImage.extract({{ cleanup: 'deleteObject' }});
+  }} catch (err) {{
+    aggErr = err;
+  }} finally {{
+    invokeThrows = false;
+    deleteObjectThrows = false;
+  }}
+  assert.ok(aggErr instanceof AggregateError);
+  assert.equal(aggErr.unsafeOutputs.length, 1);
+  assert.equal(aggErr.unsafeOutputs[0].parameter, 'phBmpThumbnail');
+  assert.equal(aggErr.unsafeOutputs[0].mode, 'deleteObject');
+  assert.equal(aggErr.unsafeOutputs[0].address, 0x8888n);
+  assert.equal(aggErr.unsafeOutputs[0].claimed, false);
+  assert.equal('pointer' in aggErr.unsafeOutputs[0], false);
+  const recovered = aggErr.unsafeOutputs[0].take();
+  assert.equal(recovered.address, 0x8888n);
+  assert.equal(aggErr.unsafeOutputs[0].claimed, true);
+  // Sharing exact recovery entry with cause ensures one-shot claim cannot be bypassed via aggErr.cause.unsafeOutputs[0]
+  assert.equal(aggErr.cause.unsafeOutputs[0].claimed, true);
+  assert.throws(() => aggErr.cause.unsafeOutputs[0].take(), /already been claimed/);
+
+  // Direct __failStrategy call without an external unsafeOutputs array also attaches unsafeOutputs to the thrown cleanup error
+  const failSlot = FakeMemory.allocate(8, 8);
+  const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+  const rec = rt.__prepareHandleOutput({{ cleanup: 'deleteObject', slot: failSlot }}, 'directCleanupFail', {{ allowedModes: ['deleteObject', 'raw'] }});
+  rt.__activateStrategies([rec], d);
+  d.phase = 'entered';
+  d.entered = true;
+  rt.__markDispatchEntered([rec], d);
+  failSlot.writePointer(0, new FakePointer(0x8989n));
+  deleteObjectThrows = true;
+  let directCleanupErr;
+  try {{
+    rt.__failStrategy(rec, d);
+  }} catch (err) {{
+    directCleanupErr = err;
+  }} finally {{
+    deleteObjectThrows = false;
+    failSlot.release();
+  }}
+  assert.ok(directCleanupErr);
+  assert.equal(directCleanupErr.unsafeOutputs.length, 1);
+  assert.equal(directCleanupErr.unsafeOutputs[0].address, 0x8989n);
+  assert.equal(directCleanupErr.unsafeOutputs[0].take().address, 0x8989n);
+}}
+
+// 15. UnsafeOwnedPointer.view() invalidation on release() + GC anchor survival while view is live
+(async () => {{
+  // 15a. Multiple views invalidated BEFORE native cleanup; already-released view skipped; throwing view.release() aborts native free
+  {{
+    const slot = FakeMemory.allocate(8, 8);
+    const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+    const rec = rt.__preparePointerOutput({{ ownership: 'coTaskMem', slot }}, 'ownedBuf', {{ allowedModes: ['coTaskMem'] }});
+    rt.__activateStrategies([rec], d);
+    d.phase = 'entered';
+    d.entered = true;
+    rt.__markDispatchEntered([rec], d);
+    slot.writePointer(0, new FakePointer(0xaaaa1n));
+    const owned = rt.__finishStrategy(rec);
+    slot.release();
+
+    const v1 = owned.view(16, 4);
+    const v2 = owned.view(32, 8);
+    const v3 = owned.view(8, 4);
+    v3.release(); // already released early
+    viewEvents.length = 0;
+
+    // If a live view fails to release, native cleanup must NOT run (fail closed)
+    viewReleaseThrows = true;
+    try {{
+      assert.throws(() => owned.release(), /view-release-boom/);
+    }} finally {{
+      viewReleaseThrows = false;
+    }}
+    assert.equal(owned.released, false);
+    assert.equal(viewEvents.length, 0);
+
+    // Normal release invalidates remaining live views BEFORE freeing native allocation
+    owned.release();
+    assert.equal(owned.released, true);
+    assert.equal(v1.released, true);
+    assert.equal(v2.released, true);
+    assert.throws(() => v1.readBytes(0, 4), /released/);
+    assert.throws(() => v2.readBytes(0, 4), /released/);
+    assert.deepEqual(viewEvents, ['release-view:aaaa1', 'release-view:aaaa1', 'free:aaaa1']);
+  }}
+
+  // 15b. GC anchor: retaining ONLY the returned view keeps UnsafeOwnedPointer alive so finalizer cannot UAF native memory
+  if (typeof global.gc === 'function') {{
+    const freedBefore = coTaskMemFreed;
+    let heldView = (() => {{
+      const slot = FakeMemory.allocate(8, 8);
+      const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+      const rec = rt.__preparePointerOutput({{ ownership: 'coTaskMem', slot }}, 'gcOwnedBuf', {{ allowedModes: ['coTaskMem'] }});
+      rt.__activateStrategies([rec], d);
+      d.phase = 'entered';
+      d.entered = true;
+      rt.__markDispatchEntered([rec], d);
+      slot.writePointer(0, new FakePointer(0xbbbb2n));
+      const tempOwned = rt.__finishStrategy(rec);
+      slot.release();
+      return tempOwned.view(64, 8);
+    }})();
+
+    for (let i = 0; i < 4; i++) {{
+      global.gc();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }}
+    assert.equal(coTaskMemFreed, freedBefore, 'finalizer must NOT free native memory while a view is still reachable');
+    assert.equal(heldView.released, false);
+    assert.equal(heldView.readBytes(0, 4).length, 4);
+
+    // Dropping the last view lets GC collect both the view and its anchored UnsafeOwnedPointer
+    heldView = null;
+    for (let i = 0; i < 10 && coTaskMemFreed === freedBefore; i++) {{
+      global.gc();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }}
+    assert.equal(coTaskMemFreed, freedBefore + 1, 'finalizer must run once both UnsafeOwnedPointer and its views become unreachable');
+  }}
+}})().catch((err) => {{
+  console.error(err);
+  process.exitCode = 1;
+}});
 "#,
         runtime_js = serde_json::to_string(&runtime_js).unwrap(),
         support_json = serde_json::to_string(&support_json).unwrap(),
@@ -987,6 +1191,7 @@ for (let failAt = 0; failAt < 3; failAt++) {{
         encoder_js = serde_json::to_string(&encoder_js).unwrap(),
     );
     let mut child = Command::new("node")
+        .arg("--expose-gc")
         .arg("-")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

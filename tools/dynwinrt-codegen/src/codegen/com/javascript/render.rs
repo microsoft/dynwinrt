@@ -3520,29 +3520,6 @@ fn com_public_import_name_for_module(namespace: &str) -> String {
     )
 }
 
-pub(crate) fn com_raw_runtime_import_name() -> String {
-    let import_name = crate::codegen::project::get_import_name();
-    match import_name.as_str() {
-        "@microsoft/dynwinrt" => format!("{import_name}/com/unsafe/raw"),
-        "@microsoft/dynwinrt/com" => format!("{import_name}/unsafe/raw"),
-        "@microsoft/dynwinrt/com/abi" => "@microsoft/dynwinrt/com/unsafe/raw".into(),
-        "@microsoft/dynwinrt/com/unsafe" => format!("{import_name}/raw"),
-        "@microsoft/dynwinrt/com/unsafe/raw" => import_name,
-        _ => replace_exact_module_basename(&import_name, "com.js", "com-unsafe-raw.js")
-            .or_else(|| {
-                replace_exact_module_basename(&import_name, "com-abi.js", "com-unsafe-raw.js")
-            })
-            .or_else(|| {
-                replace_exact_module_basename(&import_name, "com-unsafe.js", "com-unsafe-raw.js")
-            })
-            .unwrap_or(import_name),
-    }
-}
-
-pub(crate) fn com_raw_runtime_import_name_for_depth(parent_depth: usize) -> String {
-    rebase_runtime_import(com_raw_runtime_import_name(), parent_depth)
-}
-
 fn replace_exact_module_basename(value: &str, from: &str, to: &str) -> Option<String> {
     let (prefix, basename) = value
         .rfind(|character| character == '/' || character == '\\')
