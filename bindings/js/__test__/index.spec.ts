@@ -28,8 +28,16 @@ import {
   unboxObject,
 } from '../dist/winrt.js'
 import * as winrtRuntime from '../dist/winrt.js'
-import { DynComAudioFormat, DynComFormatEtc, DynComStgMedium } from '../dist/com.js'
+import {
+  DynComAudioFormat,
+  DynComDispatchInvokeResult,
+  DynComFormatEtc,
+  DynComSink,
+  DynComStgMedium,
+  getErrorInfo,
+} from '../dist/com.js'
 import * as comRuntime from '../dist/com.js'
+import * as comAbiRuntime from '../dist/com-abi.js'
 import {
   DynCom,
   DynComDispatchParams,
@@ -55,6 +63,7 @@ const requireFromTest = createRequire(import.meta.url)
 const nativeRuntime = requireFromTest('../dist/index.js') as Record<string, unknown>
 const winrtCjsRuntime = requireFromTest('../dist/winrt.js') as Record<string, unknown>
 const comCjsRuntime = requireFromTest('../dist/com.js') as Record<string, unknown>
+const comAbiCjsRuntime = requireFromTest('../dist/com-abi.js') as Record<string, unknown>
 const unsafeComRuntime = requireFromTest('../dist/com-unsafe.js') as Record<string, unknown>
 const rawComRuntime = requireFromTest('../dist/com-unsafe-raw.js') as Record<string, unknown>
 const win32CjsRuntime = requireFromTest('../dist/win32.js') as Record<string, unknown>
@@ -68,6 +77,9 @@ const moduleKeys = (value: object) =>
 test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
   t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'DynCom'))
   t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'DynComAsync'))
+  t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'DynComSink'))
+  t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'DynComDispatchInvokeResult'))
+  t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'getErrorInfo'))
   t.false(Object.prototype.hasOwnProperty.call(comRuntime, 'DynComAsync'))
   t.false(Object.prototype.hasOwnProperty.call(comRuntime, '__activateAudioInterfaceAsync'))
   t.false(Object.prototype.hasOwnProperty.call(comRuntime, 'DynCom'))
@@ -79,8 +91,17 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
   t.false(Object.prototype.hasOwnProperty.call(comRuntime, 'WinGUID'))
   t.false(Object.prototype.hasOwnProperty.call(winrtRuntime, 'DynComRawMemory'))
   t.false(Object.prototype.hasOwnProperty.call(comRuntime, 'DynComRawMemory'))
-  t.false(Object.prototype.hasOwnProperty.call(unsafeComRuntime, 'DynComRawMemory'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiRuntime, 'DynComUnsafe'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiRuntime, 'DynComUnsafeInterface'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiRuntime, 'DynComRawMemory'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiRuntime, 'DynComRawPointer'))
   t.is(typeof comRuntime.initializeCom, 'function')
+  t.is(typeof getErrorInfo, 'function')
+  t.is(typeof DynComSink, 'function')
+  t.is(typeof DynComDispatchInvokeResult, 'function')
+  t.is(typeof comAbiRuntime.DynCom, 'function')
+  t.is(typeof comAbiRuntime.__registerComProjection, 'function')
+  t.is(typeof unsafeComRuntime.DynComRawMemory, 'function')
   t.truthy(DynCom)
   t.truthy(DynComUnsafe)
   t.truthy(DynComRawMemory)
@@ -89,10 +110,15 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
     "const assert = require('node:assert/strict');" +
     "const winrt = require('@microsoft/dynwinrt');" +
     "const com = require('@microsoft/dynwinrt/com');" +
+    "const comAbi = require('@microsoft/dynwinrt/com/abi');" +
     "const unsafeCom = require('@microsoft/dynwinrt/com/unsafe');" +
     "const rawCom = require('@microsoft/dynwinrt/com/unsafe/raw');" +
     "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynCom'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'getErrorInfo'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynComSink'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynComDispatchInvokeResult'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComUnsafe'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynCom'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComMethodSig'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComInterface'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComType'), false);" +
@@ -100,16 +126,26 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'WinGUID'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynComRawMemory'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComRawMemory'), false);" +
-    "assert.equal(Object.prototype.hasOwnProperty.call(unsafeCom, 'DynComRawMemory'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComUnsafe'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComUnsafeInterface'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComRawMemory'), false);" +
     "assert.equal(typeof winrt.DynWinRtType, 'function');" +
     "assert.equal(typeof com.DynComVariant, 'function');" +
+    "assert.equal(typeof com.DynComSink, 'function');" +
+    "assert.equal(typeof com.DynComDispatchInvokeResult, 'function');" +
+    "assert.equal(typeof com.getErrorInfo, 'function');" +
     "assert.equal(typeof com.initializeCom, 'function');" +
+    "assert.equal(typeof comAbi.DynCom, 'function');" +
+    "assert.equal(typeof comAbi.DynComMethodSig, 'function');" +
+    "assert.equal(typeof comAbi.__registerComProjection, 'function');" +
     "assert.equal(typeof unsafeCom.DynComUnsafe, 'function');" +
+    "assert.equal(typeof unsafeCom.DynComRawMemory, 'function');" +
     "assert.equal(typeof rawCom.DynComRawMemory, 'function');" +
     "assert.equal(typeof rawCom.DynComRawOwnedComPointer, 'function');" +
     "assert.equal(typeof rawCom.DynComRawCleanup, 'function');" +
     "assert.equal(typeof rawCom.DynComRawStructLayout, 'function');" +
     "assert.equal(typeof rawCom.DynComRawUnionLayout, 'function');" +
+    "assert.equal(rawCom, unsafeCom);" +
     "console.log('runtime-entrypoints-ok')"
   const cjs = spawnSync(process.execPath, ['--eval', assertion], {
     cwd: resolve(process.cwd()),
@@ -123,9 +159,15 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
     "import assert from 'node:assert/strict';" +
     "import * as winrt from '@microsoft/dynwinrt';" +
     "import * as com from '@microsoft/dynwinrt/com';" +
+    "import { DynComSink, DynComDispatchInvokeResult, getErrorInfo } from '@microsoft/dynwinrt/com';" +
+    "import * as comAbi from '@microsoft/dynwinrt/com/abi';" +
+    "import { DynCom as AbiDynCom, __registerComProjection } from '@microsoft/dynwinrt/com/abi';" +
     "import * as unsafeCom from '@microsoft/dynwinrt/com/unsafe';" +
+    "import { DynComRawMemory as UnsafeRawMemory, DynComUnsafe } from '@microsoft/dynwinrt/com/unsafe';" +
     "import * as rawCom from '@microsoft/dynwinrt/com/unsafe/raw';" +
+    "import { DynComRawMemory as AliasRawMemory } from '@microsoft/dynwinrt/com/unsafe/raw';" +
     "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynCom'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'getErrorInfo'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComUnsafe'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComMethodSig'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComInterface'), false);" +
@@ -134,11 +176,20 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'WinGUID'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(winrt, 'DynComRawMemory'), false);" +
     "assert.equal(Object.prototype.hasOwnProperty.call(com, 'DynComRawMemory'), false);" +
-    "assert.equal(Object.prototype.hasOwnProperty.call(unsafeCom, 'DynComRawMemory'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComUnsafe'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComUnsafeInterface'), false);" +
+    "assert.equal(Object.prototype.hasOwnProperty.call(comAbi, 'DynComRawMemory'), false);" +
     "assert.equal(typeof winrt.DynWinRtType, 'function');" +
     "assert.equal(typeof com.DynComVariant, 'function');" +
+    "assert.equal(typeof DynComSink, 'function');" +
+    "assert.equal(typeof DynComDispatchInvokeResult, 'function');" +
+    "assert.equal(typeof getErrorInfo, 'function');" +
     "assert.equal(typeof com.initializeCom, 'function');" +
-    "assert.equal(typeof unsafeCom.DynComUnsafe, 'function');" +
+    "assert.equal(typeof AbiDynCom, 'function');" +
+    "assert.equal(typeof __registerComProjection, 'function');" +
+    "assert.equal(typeof DynComUnsafe, 'function');" +
+    "assert.equal(UnsafeRawMemory, AliasRawMemory);" +
+    "assert.equal(typeof unsafeCom.DynComRawMemory, 'function');" +
     "assert.equal(typeof rawCom.DynComRawMemory, 'function');" +
     "assert.equal(typeof rawCom.DynComRawOwnedComPointer, 'function');" +
     "assert.equal(typeof rawCom.DynComRawCleanup, 'function');" +
@@ -200,6 +251,7 @@ test('package facades exactly partition native exports', (t) => {
     'initializeCom',
     'coUninitialize',
     'enterComApartment',
+    'getErrorInfo',
   ])
   const expectedWinrt = [
     ...nativeKeys.filter(
@@ -229,6 +281,7 @@ test('package facades exactly partition native exports', (t) => {
   ].sort()
   const safeComNames = new Set([
     'DynComApartment',
+    'DynComDispatchInvokeResult',
     'DynComDispatchParams',
     'DynComAllocation',
     'DynComAudioFormat',
@@ -240,6 +293,7 @@ test('package facades exactly partition native exports', (t) => {
     'DynComOwnedHandle',
     'DynComPropVariant',
     'DynComSafeArray',
+    'DynComSink',
     'DynComStatStg',
     'DynComStgMedium',
     'DynComVariant',
@@ -247,23 +301,19 @@ test('package facades exactly partition native exports', (t) => {
     'WinGuid',
     'coUninitialize',
     'enterComApartment',
+    'getErrorInfo',
     'initializeCom',
   ])
-  const unsafeComNames = new Set([
+  const abiComNames = new Set([
     ...safeComNames,
-    'DynComBorrowedCopyPlan',
     'DynCom',
-    'DynComDispatchInvokeResult',
+    'DynComBorrowedCopyPlan',
     'DynComInterface',
     'DynComMethodHandle',
     'DynComMethodSig',
-    'DynComSink',
     'DynComType',
-    'DynComUnsafe',
-    'DynComUnsafeInterface',
   ])
-  const rawComNames = new Set([
-    ...unsafeComNames,
+  const rawComOnlyNames = [
     'DynComRaw',
     'DynComRawCleanup',
     'DynComRawMemory',
@@ -271,15 +321,42 @@ test('package facades exactly partition native exports', (t) => {
     'DynComRawPointer',
     'DynComRawStructLayout',
     'DynComRawUnionLayout',
+  ]
+  const unsafeComNames = new Set([
+    ...abiComNames,
+    'DynComUnsafe',
+    'DynComUnsafeInterface',
+    ...rawComOnlyNames,
   ])
 
-  t.deepEqual(moduleKeys(winrtCjsRuntime), expectedWinrt)
+  const winrtKeys = moduleKeys(winrtCjsRuntime)
+  const comKeys = moduleKeys(comCjsRuntime)
+  const comAbiKeys = moduleKeys(comAbiCjsRuntime)
+  const unsafeComKeys = moduleKeys(unsafeComRuntime)
+  const rawComKeys = moduleKeys(rawComRuntime)
+
+  t.deepEqual(winrtKeys, expectedWinrt)
+  t.false(winrtKeys.some((name) => name.startsWith('DynCom') || comTopLevelFunctions.has(name)))
   t.deepEqual(
-    moduleKeys(comCjsRuntime),
+    comKeys,
     [...nativeKeys.filter((name) => safeComNames.has(name)), 'DynComClsCtx', 'projectAs'].sort(),
   )
   t.deepEqual(
-    moduleKeys(unsafeComRuntime),
+    comAbiKeys,
+    [
+      ...nativeKeys.filter((name) => abiComNames.has(name)),
+      'DynComClsCtx',
+      'projectAs',
+      '__registerComProjection',
+      '__comProjectionIid',
+      '__activateAudioInterfaceAsync',
+    ].sort(),
+  )
+  t.false(
+    comAbiKeys.some((name) => name.startsWith('DynComUnsafe') || name.startsWith('DynComRaw')),
+  )
+  t.deepEqual(
+    unsafeComKeys,
     [
       ...nativeKeys.filter((name) => unsafeComNames.has(name)),
       'DynComClsCtx',
@@ -289,18 +366,15 @@ test('package facades exactly partition native exports', (t) => {
       '__activateAudioInterfaceAsync',
     ].sort(),
   )
-  t.deepEqual(
-    moduleKeys(rawComRuntime),
-    [
-      ...nativeKeys.filter((name) => rawComNames.has(name)),
-      'DynComClsCtx',
-      'projectAs',
-      '__registerComProjection',
-      '__comProjectionIid',
-      '__activateAudioInterfaceAsync',
-    ].sort(),
-  )
-  for (const facade of [winrtCjsRuntime, comCjsRuntime, unsafeComRuntime, rawComRuntime]) {
+  t.deepEqual(rawComKeys, unsafeComKeys)
+  t.is(rawComRuntime, unsafeComRuntime)
+  for (const facade of [
+    winrtCjsRuntime,
+    comCjsRuntime,
+    comAbiCjsRuntime,
+    unsafeComRuntime,
+    rawComRuntime,
+  ]) {
     for (const name of win32NativeNames) {
       t.false(Object.prototype.hasOwnProperty.call(facade, name))
     }
@@ -315,20 +389,30 @@ test('package facades exactly partition native exports', (t) => {
   }
 
   t.is(winrtCjsRuntime.WinGuid, comCjsRuntime.WinGuid)
-  t.is(comCjsRuntime.initializeCom, unsafeComRuntime.initializeCom)
-  t.is(comCjsRuntime.projectAs, unsafeComRuntime.projectAs)
+  t.is(comCjsRuntime.initializeCom, comAbiCjsRuntime.initializeCom)
+  t.is(comCjsRuntime.projectAs, comAbiCjsRuntime.projectAs)
+  t.is(comCjsRuntime.getErrorInfo, comAbiCjsRuntime.getErrorInfo)
+  t.is(comCjsRuntime.DynComSink, comAbiCjsRuntime.DynComSink)
+  t.is(comCjsRuntime.DynComDispatchInvokeResult, comAbiCjsRuntime.DynComDispatchInvokeResult)
   t.false(Object.prototype.hasOwnProperty.call(winrtCjsRuntime, 'projectAs'))
   t.false(Object.prototype.hasOwnProperty.call(comCjsRuntime, '__registerComProjection'))
   t.false(Object.prototype.hasOwnProperty.call(comCjsRuntime, 'DynWinRTValue'))
   t.false(Object.prototype.hasOwnProperty.call(comCjsRuntime, 'WinGUID'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiCjsRuntime, 'DynWinRTValue'))
+  t.false(Object.prototype.hasOwnProperty.call(comAbiCjsRuntime, 'WinGUID'))
   t.false(Object.prototype.hasOwnProperty.call(unsafeComRuntime, 'DynWinRTValue'))
   t.false(Object.prototype.hasOwnProperty.call(unsafeComRuntime, 'WinGUID'))
-  for (const name of moduleKeys(comCjsRuntime)) {
-    t.true(moduleKeys(unsafeComRuntime).includes(name), `${name} must remain available from /com/unsafe`)
+  for (const name of comKeys) {
+    t.true(comAbiKeys.includes(name), `${name} must remain available from /com/abi`)
   }
-  for (const name of moduleKeys(unsafeComRuntime)) {
-    t.true(moduleKeys(rawComRuntime).includes(name), `${name} must remain available from /com/unsafe/raw`)
+  for (const name of comAbiKeys) {
+    t.true(unsafeComKeys.includes(name), `${name} must remain available from /com/unsafe`)
   }
+  for (const name of unsafeComKeys) {
+    t.true(rawComKeys.includes(name), `${name} must remain available from /com/unsafe/raw`)
+  }
+  t.true(comKeys.length < comAbiKeys.length)
+  t.true(comAbiKeys.length < unsafeComKeys.length)
 })
 
 test('flat Win32 is isolated and raw addresses require the unsafe entrypoint', (t) => {
@@ -863,25 +947,32 @@ test('raw COM pointer bridge preserves explicit ownership states', (t) => {
   t.true(cleanupMethods.every((method) => typeof method === 'function'))
 })
 
-test('raw COM declarations do not leak into existing declaration facades', (t) => {
-  for (const name of ['winrt.d.ts', 'com.d.ts', 'com-unsafe.d.ts']) {
+test('raw COM declarations do not leak into safe or ABI declaration facades', (t) => {
+  for (const name of ['winrt.d.ts', 'com.d.ts', 'com-abi.d.ts']) {
     const declaration = readFileSync(
       fileURLToPath(new URL(`../dist/${name}`, import.meta.url)),
       'utf8',
     )
     t.notRegex(declaration, /DynComRaw(?:Memory|Pointer)?/)
+    t.notRegex(declaration, /DynComUnsafe/)
   }
+  const unsafeDeclaration = readFileSync(
+    fileURLToPath(new URL('../dist/com-unsafe.d.ts', import.meta.url)),
+    'utf8',
+  )
+  t.regex(unsafeDeclaration, /DynComRawMemory/)
+  t.regex(unsafeDeclaration, /DynComRawPointer/)
+  t.regex(unsafeDeclaration, /DynComRawStructLayout/)
+  t.regex(unsafeDeclaration, /DynComRawUnionLayout/)
+  t.regex(unsafeDeclaration, /DynComRawOwnedComPointer/)
+  t.regex(unsafeDeclaration, /DynComRawCleanup/)
+  t.is((unsafeDeclaration.match(/private constructor\(\)/g) ?? []).length, 7)
+
   const rawDeclaration = readFileSync(
     fileURLToPath(new URL('../dist/com-unsafe-raw.d.ts', import.meta.url)),
     'utf8',
   )
-  t.regex(rawDeclaration, /DynComRawMemory/)
-  t.regex(rawDeclaration, /DynComRawPointer/)
-  t.regex(rawDeclaration, /DynComRawStructLayout/)
-  t.regex(rawDeclaration, /DynComRawUnionLayout/)
-  t.regex(rawDeclaration, /DynComRawOwnedComPointer/)
-  t.regex(rawDeclaration, /DynComRawCleanup/)
-  t.is((rawDeclaration.match(/private constructor\(\)/g) ?? []).length, 7)
+  t.regex(rawDeclaration, /export \* from '\.\/com-unsafe\.js'/)
 })
 
 test('COM allocation declaration is opaque and non-constructible', (t) => {

@@ -12538,16 +12538,18 @@ mod tests {
         let output = test_directory("unsafe-schema-mismatch").join("com");
         let unsafe_dir = output.join("unsafe");
         fs::create_dir_all(&unsafe_dir).unwrap();
+        let previous_schema = com::UNSAFE_SUPPORT_SCHEMA_VERSION - 1;
         fs::write(
             unsafe_dir.join("support.json"),
-            "{\"schemaVersion\":11,\"interfaces\":[]}\n",
+            format!("{{\"schemaVersion\":{previous_schema},\"interfaces\":[]}}\n"),
         )
         .unwrap();
 
         let error = prepare_generated_unsafe_package(&output, &[]).unwrap_err();
         assert!(
-            error.contains("Unsupported generated unsafe support schema 11")
-                && error.contains("expected 12"),
+            error.contains(&format!(
+                "Unsupported generated unsafe support schema {previous_schema}"
+            )) && error.contains(&format!("expected {}", com::UNSAFE_SUPPORT_SCHEMA_VERSION)),
             "{error}"
         );
 

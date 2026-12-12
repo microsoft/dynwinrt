@@ -1301,20 +1301,21 @@ fn emit_dispatch_invoke_method_js(
         method.vtable_index,
         args.join(", ")
     ));
-    out.push_str("        const _resultValue = _call.takeResult();\n");
-    out.push_str("        const _excepInfoValue = _call.takeExcepInfo();\n");
-    out.push_str("        if (_call.hresult < 0) {\n");
-    out.push_str("            const _excepInfo = _excepInfoValue == null ? undefined : DynCom.takeExcepInfo(_excepInfoValue);\n");
-    out.push_str("            const _hresult = `0x${(_call.hresult >>> 0).toString(16).padStart(8, '0').toUpperCase()}`;\n");
-    out.push_str("            const _description = _excepInfo?.description;\n");
-    out.push_str("            const _error = new Error(`IDispatch::Invoke failed with HRESULT ${_hresult}${_description ? `: ${_description}` : ''}`);\n");
-    out.push_str("            _error.hresult = _call.hresult;\n");
-    out.push_str("            if (_excepInfo !== undefined) _error.excepInfo = _excepInfo;\n");
-    out.push_str("            if (_call.argErr != null) _error.argErr = _call.argErr;\n");
-    out.push_str("            if (_call.finalizationError != null) _error.cause = new Error(`EXCEPINFO deferred fill failed: ${_call.finalizationError}`);\n");
-    out.push_str("            throw _error;\n");
-    out.push_str("        }\n");
-    out.push_str("        const _result = {};\n");
+    out.push_str("        try {\n");
+    out.push_str("            if (_call.hresult < 0) {\n");
+    out.push_str("                const _excepInfoValue = _call.takeExcepInfo();\n");
+    out.push_str("                const _excepInfo = _excepInfoValue == null ? undefined : DynCom.takeExcepInfo(_excepInfoValue);\n");
+    out.push_str("                const _hresult = `0x${(_call.hresult >>> 0).toString(16).padStart(8, '0').toUpperCase()}`;\n");
+    out.push_str("                const _description = _excepInfo?.description;\n");
+    out.push_str("                const _error = new Error(`IDispatch::Invoke failed with HRESULT ${_hresult}${_description ? `: ${_description}` : ''}`);\n");
+    out.push_str("                _error.hresult = _call.hresult;\n");
+    out.push_str("                if (_excepInfo !== undefined) _error.excepInfo = _excepInfo;\n");
+    out.push_str("                if (_call.argErr != null) _error.argErr = _call.argErr;\n");
+    out.push_str("                if (_call.finalizationError != null) _error.cause = new Error(`EXCEPINFO deferred fill failed: ${_call.finalizationError}`);\n");
+    out.push_str("                throw _error;\n");
+    out.push_str("            }\n");
+    out.push_str("            const _resultValue = _call.takeResult();\n");
+    out.push_str("            const _result = {};\n");
     let result_index = method
         .results
         .iter()
@@ -1327,9 +1328,12 @@ fn emit_dispatch_invoke_method_js(
         self_identity,
     );
     out.push_str(&format!(
-        "        if (_resultValue != null) _result.result = {conversion};\n"
+        "            if (_resultValue != null) _result.result = {conversion};\n"
     ));
-    out.push_str("        return _result;\n");
+    out.push_str("            return _result;\n");
+    out.push_str("        } finally {\n");
+    out.push_str("            _call.dispose();\n");
+    out.push_str("        }\n");
     out.push_str("    }\n");
 }
 
@@ -3472,11 +3476,11 @@ fn type_needs_bridge_import(typ: &ComType) -> bool {
 fn com_runtime_import_name() -> String {
     let import_name = crate::codegen::project::get_import_name();
     if import_name == "@microsoft/dynwinrt" {
-        format!("{import_name}/com/unsafe")
+        format!("{import_name}/com/abi")
     } else if import_name == "@microsoft/dynwinrt/com" {
-        format!("{import_name}/unsafe")
+        format!("{import_name}/abi")
     } else if let Some(import_name) =
-        replace_exact_module_basename(&import_name, "com.js", "com-unsafe.js")
+        replace_exact_module_basename(&import_name, "com.js", "com-abi.js")
     {
         import_name
     } else {
@@ -3495,10 +3499,13 @@ fn com_public_import_name() -> String {
     let import_name = crate::codegen::project::get_import_name();
     if import_name == "@microsoft/dynwinrt" {
         format!("{import_name}/com")
-    } else if import_name == "@microsoft/dynwinrt/com/unsafe" {
+    } else if import_name == "@microsoft/dynwinrt/com/abi"
+        || import_name == "@microsoft/dynwinrt/com/unsafe"
+    {
         "@microsoft/dynwinrt/com".into()
     } else if let Some(import_name) =
-        replace_exact_module_basename(&import_name, "com-unsafe.js", "com.js")
+        replace_exact_module_basename(&import_name, "com-abi.js", "com.js")
+            .or_else(|| replace_exact_module_basename(&import_name, "com-unsafe.js", "com.js"))
     {
         import_name
     } else {
@@ -3518,9 +3525,13 @@ pub(crate) fn com_raw_runtime_import_name() -> String {
     match import_name.as_str() {
         "@microsoft/dynwinrt" => format!("{import_name}/com/unsafe/raw"),
         "@microsoft/dynwinrt/com" => format!("{import_name}/unsafe/raw"),
+        "@microsoft/dynwinrt/com/abi" => "@microsoft/dynwinrt/com/unsafe/raw".into(),
         "@microsoft/dynwinrt/com/unsafe" => format!("{import_name}/raw"),
         "@microsoft/dynwinrt/com/unsafe/raw" => import_name,
         _ => replace_exact_module_basename(&import_name, "com.js", "com-unsafe-raw.js")
+            .or_else(|| {
+                replace_exact_module_basename(&import_name, "com-abi.js", "com-unsafe-raw.js")
+            })
             .or_else(|| {
                 replace_exact_module_basename(&import_name, "com-unsafe.js", "com-unsafe-raw.js")
             })

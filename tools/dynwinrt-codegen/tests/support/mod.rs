@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_WINDOWS_WINMD: &str =
@@ -138,50 +139,44 @@ pub fn resolve_tsc() -> Option<PathBuf> {
 }
 
 pub fn resolve_tsc_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
-    let (tsc, explicitly_configured) = match std::env::var_os("DYNWINRT_TSC") {
-        Some(configured) => (PathBuf::from(configured), true),
-        None => (
-            repo_root()
-                .join("bindings")
-                .join("js")
-                .join("node_modules")
-                .join("typescript")
-                .join("bin")
-                .join("tsc"),
-            false,
-        ),
-    };
-    if !tsc.is_file() {
-        assert!(
-            !explicitly_configured,
-            "Configured DYNWINRT_TSC does not exist: {}",
-            tsc.display()
-        );
-        assert!(
-            !required,
-            "{reason} requires a TypeScript compiler, but it is missing at {}",
-            tsc.display()
-        );
-        eprintln!(
-            "Skipping: TypeScript compiler is missing at {}",
-            tsc.display()
-        );
-        return None;
-    }
-    match tsc_command(&tsc).arg("--version").output() {
-        Ok(output) if output.status.success() => Some(tsc),
-        result => {
-            assert!(
-                !explicitly_configured,
-                "Configured DYNWINRT_TSC could not run {}: {result:?}",
-                tsc.display()
-            );
+    static TSC_PROBE: OnceLock<Result<PathBuf, (bool, String)>> = OnceLock::new();
+    let probe = TSC_PROBE.get_or_init(|| {
+        let (tsc, explicitly_configured) = match std::env::var_os("DYNWINRT_TSC") {
+            Some(configured) => (PathBuf::from(configured), true),
+            None => (
+                repo_root()
+                    .join("bindings")
+                    .join("js")
+                    .join("node_modules")
+                    .join("typescript")
+                    .join("bin")
+                    .join("tsc"),
+                false,
+            ),
+        };
+        if !tsc.is_file() {
+            return Err((
+                explicitly_configured,
+                format!("TypeScript compiler is missing at {}", tsc.display()),
+            ));
+        }
+        match tsc_command(&tsc).arg("--version").output() {
+            Ok(output) if output.status.success() => Ok(tsc),
+            result => Err((
+                explicitly_configured,
+                format!("could not run {}: {result:?}", tsc.display()),
+            )),
+        }
+    });
+    match probe {
+        Ok(tsc) => Some(tsc.clone()),
+        Err((explicitly_configured, detail)) => {
+            assert!(!explicitly_configured, "Configured DYNWINRT_TSC: {detail}");
             assert!(
                 !required,
-                "{reason} requires a runnable TypeScript compiler at {}, but execution failed: {result:?}",
-                tsc.display()
+                "{reason} requires a TypeScript compiler: {detail}"
             );
-            eprintln!("Skipping: could not run {}", tsc.display());
+            eprintln!("Skipping: {detail}");
             None
         }
     }
@@ -968,4 +963,62 @@ export declare class DynComNativeStructArray {
 "#,
     )
     .expect("write COM runtime declarations");
+}
+
+pub fn write_com_unsafe_raw_runtime_stub(output: &Path) {
+    write_node_globals_stub(output);
+    let package = output
+        .join("node_modules")
+        .join("@microsoft")
+        .join("dynwinrt");
+    fs::create_dir_all(&package).expect("create COM unsafe raw runtime stub");
+    fs::write(
+        package.join("package.json"),
+        r#"{
+  "name": "@microsoft/dynwinrt",
+  "version": "0.0.0",
+  "exports": {
+    "./com/unsafe/raw": {
+      "types": "./com-unsafe-raw.d.ts"
+    }
+  }
+}"#,
+    )
+    .expect("write COM unsafe raw package stub");
+    fs::write(
+        package.join("com-unsafe-raw.d.ts"),
+        r#"export declare class WinGuid {
+  private constructor();
+  private readonly __winGuidBrand: never;
+  static parse(guid: string): WinGuid;
+}
+export declare class DynWinRtValue {
+  private constructor();
+  private readonly __dynWinRtValueBrand: never;
+  release(): void;
+}
+export declare class DynComRawPointer {
+  private constructor();
+  private readonly __dynComRawPointerBrand: never;
+  readonly address: bigint;
+  readonly isNull: boolean;
+}
+export declare class DynComRawMemory {
+  private constructor();
+  private readonly __dynComRawMemoryBrand: never;
+  readonly size: bigint;
+  readonly alignment: bigint;
+  readonly released: boolean;
+  release(): void;
+}
+export declare class DynComRawOwnedComPointer {
+  private constructor();
+  private readonly __dynComRawOwnedComPointerBrand: never;
+  readonly address: bigint;
+  readonly released: boolean;
+  release(): void;
+}
+"#,
+    )
+    .expect("write COM unsafe raw runtime declarations");
 }
