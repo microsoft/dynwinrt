@@ -20,14 +20,11 @@ use std::thread::{self, ThreadId};
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE, HLOCAL, LocalFree};
-use windows::Win32::Graphics::Gdi::{HDC, HGDIOBJ};
+use windows::Win32::Foundation::{E_FAIL, HLOCAL, LocalFree};
 use windows::Win32::System::Com::{CoTaskMemAlloc, CoTaskMemFree, IMalloc};
 use windows::Win32::System::Memory::{
     GMEM_FIXED, GMEM_ZEROINIT, GlobalAlloc, LMEM_FIXED, LMEM_ZEROINIT, LocalAlloc,
 };
-use windows::Win32::System::Registry::{HKEY, RegCloseKey};
-use windows::Win32::UI::WindowsAndMessaging::{HICON, HMENU};
 use windows::core::{HRESULT, IUnknown, Interface as _, PCWSTR};
 
 use crate::com_input::{StrictUsizeArg, parse_handle, parse_usize, snapshot_bytes_like};
@@ -41,77 +38,48 @@ use crate::runtime::{
 };
 
 // ======================================================================
-// Resource-specific Win32 owned handle cleanup
+// Resource-specific Win32 owned handle cleanup (delegated to core)
 // ======================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PyOwnedHandleCleanup {
-    DeleteObject,
-    CloseHandle,
-    RegCloseKey,
-    DestroyIcon,
-    DestroyMenu,
-    DeleteDC,
-}
+pub(crate) struct PyOwnedHandleCleanup(pub(crate) dynwinrt::com::OwnedHandleCleanup);
 
 impl From<dynwinrt::com::OwnedHandleCleanup> for PyOwnedHandleCleanup {
     fn from(value: dynwinrt::com::OwnedHandleCleanup) -> Self {
-        match value {
-            dynwinrt::com::OwnedHandleCleanup::DeleteObject => Self::DeleteObject,
-        }
+        Self(value)
     }
 }
 
+#[allow(non_upper_case_globals)]
 impl PyOwnedHandleCleanup {
+    #[cfg(test)]
+    pub(crate) const CloseHandle: Self = Self(dynwinrt::com::OwnedHandleCleanup::CloseHandle);
+    #[cfg(test)]
+    pub(crate) const DestroyMenu: Self = Self(dynwinrt::com::OwnedHandleCleanup::DestroyMenu);
+
     pub(crate) fn parse(name: &str) -> PyResult<Self> {
-        match name {
-            "DeleteObject" => Ok(Self::DeleteObject),
-            "CloseHandle" => Ok(Self::CloseHandle),
-            "RegCloseKey" => Ok(Self::RegCloseKey),
-            "DestroyIcon" => Ok(Self::DestroyIcon),
-            "DestroyMenu" => Ok(Self::DestroyMenu),
-            "DeleteDC" => Ok(Self::DeleteDC),
-            other => Err(PyValueError::new_err(format!(
-                "Unknown Win32 owned handle cleanup contract `{other}`; expected one of \
-                 'DeleteObject', 'CloseHandle', 'RegCloseKey', 'DestroyIcon', 'DestroyMenu', 'DeleteDC'"
-            ))),
-        }
+        dynwinrt::com::OwnedHandleCleanup::parse(name)
+            .map(Self)
+            .ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "Unknown Win32 owned handle cleanup contract `{name}`; expected one of \
+                     'DeleteObject', 'CloseHandle', 'RegCloseKey', 'DestroyIcon', 'DestroyMenu', 'DeleteDC'"
+                ))
+            })
     }
 
     pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::DeleteObject => "DeleteObject",
-            Self::CloseHandle => "CloseHandle",
-            Self::RegCloseKey => "RegCloseKey",
-            Self::DestroyIcon => "DestroyIcon",
-            Self::DestroyMenu => "DestroyMenu",
-            Self::DeleteDC => "DeleteDC",
-        }
+        self.0.as_str()
     }
 
     pub(crate) const fn default_thread_affine(self) -> bool {
-        matches!(self, Self::DestroyMenu)
+        self.0.default_thread_affine()
     }
 
     /// Resolve any lazily-loaded system helper BEFORE adopting ownership so
     /// missing DLL/export failures fail closed prior to transferring ownership.
     pub(crate) fn resolve_helper(self) -> PyResult<()> {
-        match self {
-            Self::DeleteObject => {
-                dynwinrt::system_helpers::GdiObjectDeleter::resolve().map_err(map_windows_error)?;
-            }
-            Self::DestroyIcon => {
-                dynwinrt::system_helpers::resolve_destroy_icon().map_err(map_windows_error)?;
-            }
-            Self::DestroyMenu => {
-                dynwinrt::system_helpers::resolve_destroy_menu().map_err(map_windows_error)?;
-            }
-            Self::DeleteDC => {
-                dynwinrt::system_helpers::resolve_delete_dc().map_err(map_windows_error)?;
-            }
-            Self::CloseHandle | Self::RegCloseKey => {}
-        }
-        Ok(())
+        self.0.resolve_helper().map_err(map_windows_error)
     }
 
     pub(crate) fn cleanup_address(self, address: usize) -> Result<(), windows::core::Error> {
@@ -123,61 +91,7 @@ impl PyOwnedHandleCleanup {
             ));
         }
 
-        let ptr = std::ptr::with_exposed_provenance_mut::<c_void>(address);
-        match self {
-            Self::DeleteObject => {
-                let deleter = dynwinrt::system_helpers::GdiObjectDeleter::resolve()?;
-                let ok = unsafe { deleter.delete(HGDIOBJ(ptr)) }.as_bool();
-                if ok {
-                    Ok(())
-                } else {
-                    Err(windows::core::Error::new(
-                        E_FAIL,
-                        "DeleteObject failed for an owned GDI handle",
-                    ))
-                }
-            }
-            Self::CloseHandle => unsafe { CloseHandle(HANDLE(ptr)) }.map_err(|err| {
-                if err.code().0 == 0 {
-                    windows::core::Error::new(E_FAIL, "CloseHandle failed for an owned HANDLE")
-                } else {
-                    err
-                }
-            }),
-            Self::RegCloseKey => {
-                let err = unsafe { RegCloseKey(HKEY(ptr)) };
-                if err.is_ok() {
-                    Ok(())
-                } else {
-                    Err(windows::core::Error::from_hresult(err.to_hresult()))
-                }
-            }
-            Self::DestroyIcon => unsafe { dynwinrt::system_helpers::destroy_icon(HICON(ptr)) }
-                .map_err(|err| {
-                    if err.code().0 == 0 {
-                        windows::core::Error::new(E_FAIL, "DestroyIcon failed for an owned HICON")
-                    } else {
-                        err
-                    }
-                }),
-            Self::DestroyMenu => unsafe { dynwinrt::system_helpers::destroy_menu(HMENU(ptr)) }
-                .map_err(|err| {
-                    if err.code().0 == 0 {
-                        windows::core::Error::new(E_FAIL, "DestroyMenu failed for an owned HMENU")
-                    } else {
-                        err
-                    }
-                }),
-            Self::DeleteDC => {
-                unsafe { dynwinrt::system_helpers::delete_dc(HDC(ptr)) }.map_err(|err| {
-                    if err.code().0 == 0 {
-                        windows::core::Error::new(E_FAIL, "DeleteDC failed for an owned HDC")
-                    } else {
-                        err
-                    }
-                })
-            }
-        }
+        unsafe { self.0.cleanup_address(address) }
     }
 }
 

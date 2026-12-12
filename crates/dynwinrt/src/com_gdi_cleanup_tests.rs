@@ -171,7 +171,7 @@ fn gdi_cleanup_admission_is_lazy_retryable_and_precedes_every_dispatch_path() {
             })
             .unwrap();
         assert_eq!(pointer, call.output.get());
-        unsafe { OutputCleanup::DeleteObject.cleanup(pointer) };
+        unsafe { OutputCleanup::OwnedHandle(OwnedHandleCleanup::DeleteObject).cleanup(pointer) };
         call.assert_cleaned_once(before);
     }
 }

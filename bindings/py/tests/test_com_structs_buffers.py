@@ -318,6 +318,10 @@ def test_native_struct_fields_initializers_clone_and_lifecycle():
     with pytest.raises(RuntimeError):
         pod.to_bytes()
 
+    # Shared core 1 MiB descriptor DoS cap rejects oversized JSON before parsing
+    with pytest.raises(ValueError, match="limit"):
+        DynComNativeStruct(" " * (1024 * 1024 + 1))
+
 
 def test_ishell_link_get_path_populates_win32_find_dataw(tmp_path: Path):
     target_file = tmp_path / "dynwinrt_w7_2_target.txt"
@@ -586,7 +590,26 @@ def test_owned_handle_win32_resources_and_failure_retention():
         assert h_reg.cleanup_kind == "RegCloseKey"
     assert h_reg.is_released
 
-    # 5. Thread-affine HMENU / DestroyMenu rejects cross-thread access & release
+    # 5. HICON / DestroyIcon
+    user32.CreateIcon.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_ubyte,
+        ctypes.c_ubyte,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    user32.CreateIcon.restype = ctypes.c_void_p
+    and_mask = (ctypes.c_ubyte * 32)(*([0xFF] * 32))
+    xor_mask = (ctypes.c_ubyte * 32)(*([0x00] * 32))
+    hicon = user32.CreateIcon(None, 16, 16, 1, 1, and_mask, xor_mask)
+    assert hicon
+    with adopt_owned_handle(hicon, "DestroyIcon") as h_icon:
+        assert h_icon.cleanup_kind == "DestroyIcon"
+    assert h_icon.is_released
+
+    # 6. Thread-affine HMENU / DestroyMenu rejects cross-thread access & release
     user32.CreatePopupMenu.argtypes = []
     user32.CreatePopupMenu.restype = ctypes.c_void_p
     hmenu = user32.CreatePopupMenu()

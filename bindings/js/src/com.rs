@@ -1620,88 +1620,15 @@ fn iid_pointer(value: &WinGUID) -> DynWinRTValue {
 pub(super) fn native_struct_layout(
   descriptor: &str,
 ) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeStructLayout>> {
-  let root: serde_json::Value = serde_json::from_str(descriptor).map_err(|error| {
-    napi::Error::from_reason(format!("Invalid native struct descriptor: {error}"))
-  })?;
-  let name = root
-    .get("name")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Native struct descriptor is missing `name`"))?;
-  #[cfg(target_arch = "x86")]
-  let architecture = "x86";
-  #[cfg(target_arch = "x86_64")]
-  let architecture = "x64";
-  #[cfg(target_arch = "aarch64")]
-  let architecture = "arm64";
-  #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-  return Err(napi::Error::from_reason(
-    "Classic COM native structs support only x86, x64, and ARM64",
-  ));
-  let layout = root.get(architecture).ok_or_else(|| {
-    napi::Error::from_reason(format!(
-      "Native struct descriptor is missing `{architecture}`"
-    ))
-  })?;
-  let parsed = parse_native_struct_variant(name, layout)?;
-  let mut parsed = std::sync::Arc::try_unwrap(parsed)
-    .map_err(|_| napi::Error::from_reason("Native struct layout is unexpectedly shared"))?;
-  let initializers = root
-    .get("initializers")
-    .map(|value| {
-      value
-        .as_array()
-        .ok_or_else(|| napi::Error::from_reason("Native struct `initializers` must be an array"))
-    })
-    .transpose()?;
-  for initializer in initializers.into_iter().flatten() {
-    let kind = initializer
-      .get("kind")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| napi::Error::from_reason("Native struct initializer is missing `kind`"))?;
-    let field = initializer
-      .get("field")
-      .and_then(serde_json::Value::as_str)
-      .ok_or_else(|| napi::Error::from_reason("Native struct initializer is missing `field`"))?;
-    parsed = match kind {
-      "sizeOfLayout" => parsed
-        .with_size_field_initializer(field)
-        .map_err(|error| napi::Error::from_reason(error.message()))?,
-      _ => {
-        return Err(napi::Error::from_reason(format!(
-          "Unsupported native struct initializer `{kind}`"
-        )));
-      }
-    };
-  }
-  Ok(std::sync::Arc::new(parsed))
+  dynwinrt::com::raw::parse_native_struct_descriptor(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.into_message()))
 }
 
 pub(super) fn native_union_layout(
   descriptor: &str,
 ) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeUnionLayout>> {
-  let root: serde_json::Value = serde_json::from_str(descriptor).map_err(|error| {
-    napi::Error::from_reason(format!("Invalid native union descriptor: {error}"))
-  })?;
-  let name = root
-    .get("name")
-    .and_then(serde_json::Value::as_str)
-    .ok_or_else(|| napi::Error::from_reason("Native union descriptor is missing `name`"))?;
-  #[cfg(target_arch = "x86")]
-  let architecture = "x86";
-  #[cfg(target_arch = "x86_64")]
-  let architecture = "x64";
-  #[cfg(target_arch = "aarch64")]
-  let architecture = "arm64";
-  #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-  return Err(napi::Error::from_reason(
-    "Classic COM native unions support only x86, x64, and ARM64",
-  ));
-  let layout = root.get(architecture).ok_or_else(|| {
-    napi::Error::from_reason(format!(
-      "Native union descriptor is missing `{architecture}`"
-    ))
-  })?;
-  parse_native_union_variant(name, layout)
+  dynwinrt::com::raw::parse_native_union_descriptor(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.into_message()))
 }
 
 fn semantic_native_union_layout(
@@ -1717,288 +1644,6 @@ fn semantic_native_union_layout(
       Ok(layout)
     }
   })
-}
-
-fn parse_native_union_variant(
-  name: &str,
-  layout: &serde_json::Value,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeUnionLayout>> {
-  parse_native_union_variant_with_stack(name, layout, &mut Vec::new())
-}
-
-fn parse_native_union_variant_with_stack(
-  name: &str,
-  layout: &serde_json::Value,
-  stack: &mut Vec<String>,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeUnionLayout>> {
-  enter_native_aggregate(name, stack)?;
-  let result = parse_native_union_variant_body(name, layout, stack);
-  stack.pop();
-  result
-}
-
-fn parse_native_union_variant_body(
-  name: &str,
-  layout: &serde_json::Value,
-  stack: &mut Vec<String>,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeUnionLayout>> {
-  let size = json_usize(layout, "size")?;
-  let alignment = json_usize(layout, "alignment")?;
-  let fields = layout
-    .get("fields")
-    .and_then(serde_json::Value::as_array)
-    .ok_or_else(|| napi::Error::from_reason("Native union descriptor is missing `fields`"))?
-    .iter()
-    .map(|field| {
-      let field_name = field
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Native union field is missing `name`"))?;
-      let count = u32::try_from(json_usize(field, "count")?)
-        .map_err(|_| napi::Error::from_reason("Native union field count exceeds u32"))?;
-      let typ = field
-        .get("type")
-        .ok_or_else(|| napi::Error::from_reason("Native union field is missing `type`"))?;
-      let kind = typ
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Native union field type is missing `kind`"))?;
-      let typ = match kind {
-        "i8" => dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::I8),
-        "u8" => dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::U8),
-        "i16" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::I16)
-        }
-        "u16" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::U16)
-        }
-        "i32" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::I32)
-        }
-        "u32" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::U32)
-        }
-        "i64" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::I64)
-        }
-        "u64" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::U64)
-        }
-        "f32" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::F32)
-        }
-        "f64" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::F64)
-        }
-        "isize" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::ISize)
-        }
-        "usize" => {
-          dynwinrt::com::NativeUnionFieldType::Scalar(dynwinrt::com::NativeStructScalar::USize)
-        }
-        "guid" => dynwinrt::com::NativeUnionFieldType::Guid,
-        "pointer" => dynwinrt::com::NativeUnionFieldType::Pointer,
-        "struct" => {
-          let nested_name = typ
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| napi::Error::from_reason("Nested native struct is missing `name`"))?;
-          let nested_layout = typ
-            .get("layout")
-            .ok_or_else(|| napi::Error::from_reason("Nested native struct is missing `layout`"))?;
-          dynwinrt::com::NativeUnionFieldType::Struct(parse_native_struct_variant_with_stack(
-            nested_name,
-            nested_layout,
-            stack,
-          )?)
-        }
-        "union" => {
-          let nested_name = typ
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| napi::Error::from_reason("Nested native union is missing `name`"))?;
-          let nested_layout = typ
-            .get("layout")
-            .ok_or_else(|| napi::Error::from_reason("Nested native union is missing `layout`"))?;
-          dynwinrt::com::NativeUnionFieldType::Union(parse_native_union_variant_with_stack(
-            nested_name,
-            nested_layout,
-            stack,
-          )?)
-        }
-        _ => {
-          return Err(napi::Error::from_reason(format!(
-            "Unsupported native union field kind `{kind}`"
-          )));
-        }
-      };
-      dynwinrt::com::NativeUnionField::new(field_name, count, typ)
-        .map_err(|error| napi::Error::from_reason(error.message()))
-    })
-    .collect::<napi::Result<Vec<_>>>()?;
-  let complete = layout
-    .get("complete")
-    .and_then(serde_json::Value::as_bool)
-    .unwrap_or(false);
-  let parsed = dynwinrt::com::NativeUnionLayout::new(name, size, alignment, fields)
-    .map_err(|error| napi::Error::from_reason(error.message()))?;
-  let parsed = if complete {
-    parsed
-      .with_complete_raw_by_value()
-      .map_err(|error| napi::Error::from_reason(error.message()))?
-  } else {
-    parsed
-  };
-  Ok(std::sync::Arc::new(parsed))
-}
-
-fn parse_native_struct_variant(
-  name: &str,
-  layout: &serde_json::Value,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeStructLayout>> {
-  parse_native_struct_variant_with_stack(name, layout, &mut Vec::new())
-}
-
-fn parse_native_struct_variant_with_stack(
-  name: &str,
-  layout: &serde_json::Value,
-  stack: &mut Vec<String>,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeStructLayout>> {
-  enter_native_aggregate(name, stack)?;
-  let result = parse_native_struct_variant_body(name, layout, stack);
-  stack.pop();
-  result
-}
-
-fn parse_native_struct_variant_body(
-  name: &str,
-  layout: &serde_json::Value,
-  stack: &mut Vec<String>,
-) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeStructLayout>> {
-  let size = json_usize(layout, "size")?;
-  let alignment = json_usize(layout, "alignment")?;
-  let fields = layout
-    .get("fields")
-    .and_then(serde_json::Value::as_array)
-    .ok_or_else(|| napi::Error::from_reason("Native struct descriptor is missing `fields`"))?
-    .iter()
-    .map(|field| {
-      let field_name = field
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Native struct field is missing `name`"))?;
-      let offset = json_usize(field, "offset")?;
-      let count = u32::try_from(json_usize(field, "count")?)
-        .map_err(|_| napi::Error::from_reason("Native struct field count exceeds u32"))?;
-      let typ = field
-        .get("type")
-        .ok_or_else(|| napi::Error::from_reason("Native struct field is missing `type`"))?;
-      let kind = typ
-        .get("kind")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| napi::Error::from_reason("Native struct field type is missing `kind`"))?;
-      let typ = match kind {
-        "i8" => dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::I8),
-        "u8" => dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U8),
-        "i16" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::I16)
-        }
-        "u16" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U16)
-        }
-        "i32" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::I32)
-        }
-        "u32" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U32)
-        }
-        "i64" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::I64)
-        }
-        "u64" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U64)
-        }
-        "f32" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::F32)
-        }
-        "f64" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::F64)
-        }
-        "isize" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::ISize)
-        }
-        "usize" => {
-          dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::USize)
-        }
-        "guid" => dynwinrt::com::NativeStructFieldType::Guid,
-        "pointer" => dynwinrt::com::NativeStructFieldType::Pointer,
-        "struct" => {
-          let nested_name = typ
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| napi::Error::from_reason("Nested native struct is missing `name`"))?;
-          let nested_layout = typ
-            .get("layout")
-            .ok_or_else(|| napi::Error::from_reason("Nested native struct is missing `layout`"))?;
-          dynwinrt::com::NativeStructFieldType::Struct(parse_native_struct_variant_with_stack(
-            nested_name,
-            nested_layout,
-            stack,
-          )?)
-        }
-        "union" => {
-          let nested_name = typ
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| napi::Error::from_reason("Nested native union is missing `name`"))?;
-          let nested_layout = typ
-            .get("layout")
-            .ok_or_else(|| napi::Error::from_reason("Nested native union is missing `layout`"))?;
-          dynwinrt::com::NativeStructFieldType::Union(parse_native_union_variant_with_stack(
-            nested_name,
-            nested_layout,
-            stack,
-          )?)
-        }
-        _ => {
-          return Err(napi::Error::from_reason(format!(
-            "Unsupported native struct field kind `{kind}`"
-          )));
-        }
-      };
-      dynwinrt::com::NativeStructField::new(field_name, offset, count, typ)
-        .map_err(|error| napi::Error::from_reason(error.message()))
-    })
-    .collect::<napi::Result<Vec<_>>>()?;
-  dynwinrt::com::NativeStructLayout::new(name, size, alignment, fields)
-    .map(std::sync::Arc::new)
-    .map_err(|error| napi::Error::from_reason(error.message()))
-}
-
-fn enter_native_aggregate(name: &str, stack: &mut Vec<String>) -> napi::Result<()> {
-  const MAX_NATIVE_AGGREGATE_DEPTH: usize = 64;
-  if stack.len() >= MAX_NATIVE_AGGREGATE_DEPTH {
-    return Err(napi::Error::from_reason(format!(
-      "Native aggregate `{name}` exceeds the maximum nesting depth of {MAX_NATIVE_AGGREGATE_DEPTH}",
-    )));
-  }
-  if stack.iter().any(|active| active == name) {
-    return Err(napi::Error::from_reason(format!(
-      "Native aggregate descriptor contains a recursive cycle through `{name}`",
-    )));
-  }
-  stack.push(name.to_string());
-  Ok(())
-}
-
-fn json_usize(value: &serde_json::Value, name: &str) -> napi::Result<usize> {
-  value
-    .get(name)
-    .and_then(serde_json::Value::as_u64)
-    .and_then(|value| usize::try_from(value).ok())
-    .ok_or_else(|| {
-      napi::Error::from_reason(format!("Native struct descriptor has invalid `{name}`"))
-    })
 }
 
 fn com_error(error: dynwinrt::Error) -> napi::Error {
@@ -3732,6 +3377,7 @@ native_class! {
   pub struct DynComOwnedHandle {
     address: Option<usize>,
     cleanup: dynwinrt::com::OwnedHandleCleanup,
+    owner_thread: Option<std::thread::ThreadId>,
   }
 }
 
@@ -3745,7 +3391,21 @@ impl DynComOwnedHandle {
     Self {
       address: Some(address),
       cleanup,
+      owner_thread: cleanup
+        .default_thread_affine()
+        .then(|| std::thread::current().id()),
     }
+  }
+
+  fn check_owner_thread(&self, op: &str) -> napi::Result<()> {
+    if let Some(owner) = self.owner_thread {
+      if owner != std::thread::current().id() {
+        return Err(napi::Error::from_reason(format!(
+          "{op} must run on the OS thread that owns this thread-affine DynComOwnedHandle"
+        )));
+      }
+    }
+    Ok(())
   }
 
   pub(super) fn cleanup_address(
@@ -3753,26 +3413,15 @@ impl DynComOwnedHandle {
     cleanup: dynwinrt::com::OwnedHandleCleanup,
   ) -> napi::Result<()> {
     #[cfg(test)]
-    let force_failure = FORCE_NEXT_DELETE_OBJECT_FAILURE.with(|fail| fail.replace(false));
-    #[cfg(not(test))]
-    let force_failure = false;
-    let succeeded = match cleanup {
-      dynwinrt::com::OwnedHandleCleanup::DeleteObject if force_failure => false,
-      dynwinrt::com::OwnedHandleCleanup::DeleteObject => unsafe {
-        dynwinrt::system_helpers::GdiObjectDeleter::prepared()
-          .delete(windows::Win32::Graphics::Gdi::HGDIOBJ(
-            std::ptr::with_exposed_provenance_mut(address),
-          ))
-          .as_bool()
-      },
-    };
-    if succeeded {
-      Ok(())
-    } else {
-      Err(napi::Error::from_reason(
+    if matches!(cleanup, dynwinrt::com::OwnedHandleCleanup::DeleteObject)
+      && FORCE_NEXT_DELETE_OBJECT_FAILURE.with(|fail| fail.replace(false))
+    {
+      return Err(napi::Error::from_reason(
         "DeleteObject failed for an owned GDI handle",
-      ))
+      ));
     }
+    unsafe { cleanup.cleanup_address(address) }
+      .map_err(|error| napi::Error::from_reason(error.message()))
   }
 
   #[cfg(test)]
@@ -3784,6 +3433,15 @@ impl DynComOwnedHandle {
 impl Drop for DynComOwnedHandle {
   fn drop(&mut self) {
     if let Some(address) = self.address.take() {
+      if let Some(owner) = self.owner_thread {
+        if owner != std::thread::current().id() {
+          dynwinrt::diagnostics::stderr_ln!(
+            "dynwinrt/com: thread-affine DynComOwnedHandle ({}) was dropped on a different OS thread; native cleanup was skipped",
+            self.cleanup.as_str()
+          );
+          return;
+        }
+      }
       let _ = Self::cleanup_address(address, self.cleanup);
     }
   }
@@ -3793,6 +3451,7 @@ impl Drop for DynComOwnedHandle {
 impl DynComOwnedHandle {
   #[napi(getter)]
   pub fn value(&self) -> napi::Result<BigInt> {
+    self.check_owner_thread("DynComOwnedHandle.value")?;
     self
       .address
       .map(|address| BigInt::from(address as u64))
@@ -3806,6 +3465,7 @@ impl DynComOwnedHandle {
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
+    self.check_owner_thread("DynComOwnedHandle.release()")?;
     let Some(address) = self.address.take() else {
       return Ok(());
     };
@@ -8259,6 +7919,71 @@ mod tests {
     .contains("CoTaskMemOutput"));
     let _ = value.replace_winrt(dynwinrt::WinRTValue::Null).unwrap();
     value.clear_pointer_provenance();
+  }
+
+  #[test]
+  fn owned_handle_delegates_all_six_cleanups_with_thread_affinity_and_retry() {
+    use dynwinrt::com::OwnedHandleCleanup;
+
+    // 1. CloseHandle
+    let event =
+      unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }.unwrap();
+    let mut handle = DynComOwnedHandle::new(event.0 as usize, OwnedHandleCleanup::CloseHandle);
+    handle.release().unwrap();
+    assert!(handle.is_released());
+
+    // 2. DeleteDC
+    let dc = unsafe { windows::Win32::Graphics::Gdi::CreateCompatibleDC(None) };
+    assert!(!dc.is_invalid());
+    let mut dc_handle = DynComOwnedHandle::new(dc.0 as usize, OwnedHandleCleanup::DeleteDC);
+    dc_handle.release().unwrap();
+    assert!(dc_handle.is_released());
+
+    // 3. DestroyIcon
+    let and_mask = [0xffu8; 32];
+    let xor_mask = [0u8; 32];
+    let icon = unsafe {
+      windows::Win32::UI::WindowsAndMessaging::CreateIcon(
+        None,
+        16,
+        16,
+        1,
+        1,
+        and_mask.as_ptr(),
+        xor_mask.as_ptr(),
+      )
+    }
+    .unwrap();
+    let mut icon_handle = DynComOwnedHandle::new(icon.0 as usize, OwnedHandleCleanup::DestroyIcon);
+    icon_handle.release().unwrap();
+    assert!(icon_handle.is_released());
+
+    // 4. DestroyMenu (thread-affine)
+    let menu = unsafe { windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() }.unwrap();
+    let menu_handle = DynComOwnedHandle::new(menu.0 as usize, OwnedHandleCleanup::DestroyMenu);
+    let mut returned_handle = std::thread::spawn(move || {
+      let mut h = menu_handle;
+      assert!(h.value().is_err());
+      assert!(h.release().is_err());
+      assert!(!h.is_released());
+      h
+    })
+    .join()
+    .unwrap();
+    returned_handle.release().unwrap();
+    assert!(returned_handle.is_released());
+
+    // 5. RegCloseKey: invalid handle fails AND retains address for retry
+    let mut bad_reg = DynComOwnedHandle::new(0x1234_567b, OwnedHandleCleanup::RegCloseKey);
+    assert!(bad_reg.release().is_err());
+    assert!(!bad_reg.is_released());
+    assert_eq!(bad_reg.value().unwrap().get_u64().1, 0x1234_567b);
+
+    // 6. DeleteObject: invalid handle fails AND retains address for retry
+    let mut bad_gdi = DynComOwnedHandle::new(0x0BAD_F00D, OwnedHandleCleanup::DeleteObject);
+    assert!(bad_gdi.release().is_err());
+    assert!(!bad_gdi.is_released());
+    assert_eq!(bad_gdi.value().unwrap().get_u64().1, 0x0BAD_F00D);
   }
 
   #[test]
