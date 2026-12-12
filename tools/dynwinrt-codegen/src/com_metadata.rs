@@ -620,20 +620,20 @@ type RowKey = (usize, usize);
 
 #[derive(Default)]
 struct ComParseCaches {
-    interfaces: HashMap<RowKey, Option<ComInterfaceMeta>>,
-    interface_methods: HashMap<(usize, usize, usize), (Vec<MethodMeta>, Vec<RawComMethod>)>,
-    base_chains: HashMap<RowKey, Option<BaseChain>>,
-    raw_named_types: HashMap<RowKey, RawComType>,
-    com_named_types: HashMap<RowKey, TypeMeta>,
-    com_enums: HashMap<RowKey, Option<ComEnumMeta>>,
-    iids: HashMap<RowKey, String>,
+    interfaces: RwLock<HashMap<RowKey, Option<ComInterfaceMeta>>>,
+    interface_methods: RwLock<HashMap<(usize, usize, usize), (Vec<MethodMeta>, Vec<RawComMethod>)>>,
+    base_chains: RwLock<HashMap<RowKey, Option<BaseChain>>>,
+    raw_named_types: RwLock<HashMap<RowKey, RawComType>>,
+    com_named_types: RwLock<HashMap<RowKey, TypeMeta>>,
+    com_enums: RwLock<HashMap<RowKey, Option<ComEnumMeta>>>,
+    iids: RwLock<HashMap<RowKey, String>>,
 }
 
 #[derive(Clone, Copy)]
 struct ComParseContext<'a> {
     index: &'a reader::Index,
     by_namespace: Option<&'a OnceLock<HashMap<String, Vec<RowKey>>>>,
-    caches: Option<&'a RwLock<ComParseCaches>>,
+    caches: Option<&'a ComParseCaches>,
     cache_parsed_interfaces: bool,
 }
 
@@ -647,7 +647,7 @@ impl<'a> ComParseContext<'a> {
         }
     }
 
-    fn with_caches(index: &'a reader::Index, caches: &'a RwLock<ComParseCaches>) -> Self {
+    fn with_caches(index: &'a reader::Index, caches: &'a ComParseCaches) -> Self {
         Self {
             index,
             by_namespace: None,
@@ -689,11 +689,16 @@ pub struct ComMetadataSession {
     raw_files: Mutex<Option<Vec<(String, Vec<u8>)>>>,
     files: OnceLock<Vec<ComSessionFile>>,
     by_namespace: OnceLock<HashMap<String, Vec<RowKey>>>,
-    caches: RwLock<ComParseCaches>,
+    caches: ComParseCaches,
     runtime_class_default_iids: OnceLock<HashMap<String, Option<(String, String, String)>>>,
     sdk_winmd_index: OnceLock<Option<reader::Index>>,
     sdk_runtime_class_default_iids: OnceLock<HashMap<String, Option<(String, String, String)>>>,
 }
+
+const _: fn() = || {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<ComMetadataSession>();
+};
 
 impl ComMetadataSession {
     pub fn open(winmd_paths: &str) -> Option<Self> {
@@ -740,7 +745,7 @@ impl ComMetadataSession {
             raw_files: Mutex::new(Some(raw_files)),
             files: OnceLock::new(),
             by_namespace: OnceLock::new(),
-            caches: RwLock::new(ComParseCaches::default()),
+            caches: ComParseCaches::default(),
             runtime_class_default_iids: OnceLock::new(),
             sdk_winmd_index: OnceLock::new(),
             sdk_runtime_class_default_iids: OnceLock::new(),
@@ -768,7 +773,7 @@ impl ComMetadataSession {
                 raw_files: Mutex::new(None),
                 files,
                 by_namespace: OnceLock::new(),
-                caches: RwLock::new(ComParseCaches::default()),
+                caches: ComParseCaches::default(),
                 runtime_class_default_iids: OnceLock::new(),
                 sdk_winmd_index: OnceLock::new(),
                 sdk_runtime_class_default_iids: OnceLock::new(),
@@ -844,7 +849,7 @@ pub fn parse_com_interface(
     name: &str,
 ) -> Option<ComInterfaceMeta> {
     let index = crate::meta::load_index(winmd_paths)?;
-    let caches = RwLock::new(ComParseCaches::default());
+    let caches = ComParseCaches::default();
     parse_com_interface_from_ctx(
         ComParseContext::with_caches(&index, &caches),
         namespace,
@@ -925,7 +930,7 @@ pub fn parse_com_interface_with_com_session(
 
 pub fn parse_all_com_interfaces(winmd_paths: &str) -> Option<Vec<ComInterfaceMeta>> {
     let index = crate::meta::load_index(winmd_paths)?;
-    let caches = RwLock::new(ComParseCaches::default());
+    let caches = ComParseCaches::default();
     Some(parse_all_com_interfaces_from_ctx(
         ComParseContext::with_caches(&index, &caches),
     ))
@@ -938,19 +943,45 @@ pub fn parse_all_com_interfaces_with_com_session(
 }
 
 fn parse_all_com_interfaces_from_ctx(ctx: ComParseContext<'_>) -> Vec<ComInterfaceMeta> {
+    parse_all_com_interfaces_from_ctx_with_workers(ctx, crate::parallel::worker_count(usize::MAX))
+}
+
+fn parse_all_com_interfaces_from_ctx_with_workers(
+    ctx: ComParseContext<'_>,
+    max_workers: usize,
+) -> Vec<ComInterfaceMeta> {
     // Base interface methods are still memoized lazily on first derived-interface
     // visit (`store_on_miss = true`), while leaf interfaces skip caching/deep-cloning.
     let bulk_ctx = ComParseContext {
         cache_parsed_interfaces: false,
         ..ctx
     };
-    bulk_ctx
+    let mut candidates: Vec<(String, String)> = bulk_ctx
         .index
         .all()
-        .filter_map(|definition| {
-            parse_com_interface_from_ctx(bulk_ctx, definition.namespace(), definition.name())
+        .filter(|definition| {
+            definition
+                .flags()
+                .contains(windows_metadata::TypeAttributes::Interface)
+                && definition.generic_params().next().is_none()
         })
-        .collect()
+        .map(|definition| {
+            (
+                definition.namespace().to_string(),
+                definition.name().to_string(),
+            )
+        })
+        .collect();
+    candidates.sort();
+    crate::parallel::map_indexed_with_init_and_workers(
+        &candidates,
+        max_workers,
+        || {},
+        |(namespace, name)| parse_com_interface_from_ctx(bulk_ctx, namespace, name),
+    )
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 pub fn parse_com_coclass(
@@ -961,7 +992,7 @@ pub fn parse_com_coclass(
     let Some(index) = crate::meta::load_index(winmd_paths) else {
         return Ok(None);
     };
-    let caches = RwLock::new(ComParseCaches::default());
+    let caches = ComParseCaches::default();
     parse_com_coclass_from_ctx(
         ComParseContext::with_caches(&index, &caches),
         namespace,
@@ -1067,9 +1098,9 @@ fn extract_iid_cached(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String
     let key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
-            .read()
-            .expect("ComParseCaches read lock poisoned")
             .iids
+            .read()
+            .expect("ComParseCaches.iids read lock poisoned")
             .get(&key)
             .cloned()
     {
@@ -1078,9 +1109,9 @@ fn extract_iid_cached(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String
     let iid = crate::meta::extract_iid(def);
     if let Some(caches) = ctx.caches {
         caches
-            .write()
-            .expect("ComParseCaches write lock poisoned")
             .iids
+            .write()
+            .expect("ComParseCaches.iids write lock poisoned")
             .insert(key, iid.clone());
     }
     iid
@@ -1093,9 +1124,9 @@ fn parse_com_enum_def_cached(
     let key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
-            .read()
-            .expect("ComParseCaches read lock poisoned")
             .com_enums
+            .read()
+            .expect("ComParseCaches.com_enums read lock poisoned")
             .get(&key)
             .cloned()
     {
@@ -1104,9 +1135,9 @@ fn parse_com_enum_def_cached(
     let parsed = parse_com_enum_def(def);
     if let Some(caches) = ctx.caches {
         caches
-            .write()
-            .expect("ComParseCaches write lock poisoned")
             .com_enums
+            .write()
+            .expect("ComParseCaches.com_enums write lock poisoned")
             .insert(key, parsed.clone());
     }
     parsed
@@ -1121,9 +1152,9 @@ fn resolve_com_base_chain_cached(
     let key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
-            .read()
-            .expect("ComParseCaches read lock poisoned")
             .base_chains
+            .read()
+            .expect("ComParseCaches.base_chains read lock poisoned")
             .get(&key)
             .cloned()
     {
@@ -1157,9 +1188,9 @@ fn resolve_com_base_chain_cached(
     });
     if let Some(caches) = ctx.caches {
         caches
-            .write()
-            .expect("ComParseCaches write lock poisoned")
             .base_chains
+            .write()
+            .expect("ComParseCaches.base_chains write lock poisoned")
             .insert(key, resolved.clone());
     }
     resolved
@@ -1174,9 +1205,9 @@ fn parse_methods_cached(
     let key = (def.to_row().file, def.to_row().pos, base_offset);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
-            .read()
-            .expect("ComParseCaches read lock poisoned")
             .interface_methods
+            .read()
+            .expect("ComParseCaches.interface_methods read lock poisoned")
             .get(&key)
             .cloned()
     {
@@ -1185,9 +1216,9 @@ fn parse_methods_cached(
     let parsed = parse_methods(ctx, def, base_offset);
     if store_on_miss && let Some(caches) = ctx.caches {
         caches
-            .write()
-            .expect("ComParseCaches write lock poisoned")
             .interface_methods
+            .write()
+            .expect("ComParseCaches.interface_methods write lock poisoned")
             .insert(key, parsed.clone());
     }
     parsed
@@ -1211,9 +1242,9 @@ fn parse_com_interface_from_ctx(
     let row_key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
-            .read()
-            .expect("ComParseCaches read lock poisoned")
             .interfaces
+            .read()
+            .expect("ComParseCaches.interfaces read lock poisoned")
             .get(&row_key)
             .cloned()
     {
@@ -1225,9 +1256,9 @@ fn parse_com_interface_from_ctx(
         && let Some(caches) = ctx.caches
     {
         caches
-            .write()
-            .expect("ComParseCaches write lock poisoned")
             .interfaces
+            .write()
+            .expect("ComParseCaches.interfaces write lock poisoned")
             .insert(row_key, parsed.clone());
     }
     parsed
@@ -4556,9 +4587,9 @@ fn map_raw_com_type_inner(
             if let Some(key) = cache_key
                 && let Some(caches) = ctx.caches
                 && let Some(cached) = caches
-                    .read()
-                    .expect("ComParseCaches read lock poisoned")
                     .raw_named_types
+                    .read()
+                    .expect("ComParseCaches.raw_named_types read lock poisoned")
                     .get(&key)
                     .cloned()
             {
@@ -4631,9 +4662,9 @@ fn map_raw_com_type_inner(
                 && let Some(caches) = ctx.caches
             {
                 caches
-                    .write()
-                    .expect("ComParseCaches write lock poisoned")
                     .raw_named_types
+                    .write()
+                    .expect("ComParseCaches.raw_named_types write lock poisoned")
                     .insert(key, resolved.clone());
             }
             resolved
@@ -4837,9 +4868,9 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                     let key = (def.to_row().file, def.to_row().pos);
                     if let Some(caches) = ctx.caches
                         && let Some(cached) = caches
-                            .read()
-                            .expect("ComParseCaches read lock poisoned")
                             .com_named_types
+                            .read()
+                            .expect("ComParseCaches.com_named_types read lock poisoned")
                             .get(&key)
                             .cloned()
                     {
@@ -4868,9 +4899,9 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                     };
                     if let Some(caches) = ctx.caches {
                         caches
-                            .write()
-                            .expect("ComParseCaches write lock poisoned")
                             .com_named_types
+                            .write()
+                            .expect("ComParseCaches.com_named_types write lock poisoned")
                             .insert(key, resolved.clone());
                     }
                     return resolved;
@@ -7347,8 +7378,8 @@ mod tests {
         assert_eq!(cached_derived.interface.iid, uncached_derived.interface.iid);
         assert_eq!(cached_derived.base_chain, uncached_derived.base_chain);
         assert_eq!(cached_derived.raw_methods, uncached_derived.raw_methods);
-        assert!(session.caches.read().unwrap().interface_methods.len() >= 2);
-        assert!(!session.caches.read().unwrap().raw_named_types.is_empty());
+        assert!(session.caches.interface_methods.read().unwrap().len() >= 2);
+        assert!(!session.caches.raw_named_types.read().unwrap().is_empty());
 
         let cached_coclass = parse_com_coclass_with_com_session(&session, "Tests.Cache", "Widget")
             .unwrap()
@@ -7589,6 +7620,18 @@ mod tests {
         assert!(parse_com_interface_with_com_session(&session, "Tests.Mixed", "IParent").is_none());
 
         // Base interface methods should be lazily cached after parsing derived COM interface.
-        assert!(!session.caches.read().unwrap().interface_methods.is_empty());
+        assert!(!session.caches.interface_methods.read().unwrap().is_empty());
+
+        // Single-threaded vs multi-threaded bulk parse must produce identical ordered output.
+        let serial = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 1);
+        let parallel = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 4);
+        assert_eq!(serial.len(), parallel.len());
+        for (left, right) in serial.iter().zip(parallel.iter()) {
+            assert_eq!(left.interface.namespace, right.interface.namespace);
+            assert_eq!(left.interface.name, right.interface.name);
+            assert_eq!(left.interface.iid, right.interface.iid);
+            assert_eq!(left.base_chain, right.base_chain);
+            assert_eq!(left.raw_methods, right.raw_methods);
+        }
     }
 }

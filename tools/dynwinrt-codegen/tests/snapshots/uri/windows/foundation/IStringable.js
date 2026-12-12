@@ -37,15 +37,15 @@ class IStringable {
     static _fromNativeBorrowed(obj) { return IStringable.from(obj); }
 
     static implementation(handlers) {
-        const __impl = (__get_impl());
-        const h6 = __impl.handler(handlers, "toString", "Windows.Foundation.IStringable");
+        const __impl = (__get_impl()), __n = "Windows.Foundation.IStringable";
+        const h6 = __impl.handler(handlers, "toString", __n);
         const plan = __getImplementationPlan();
         return __impl.descriptor(plan, (vtableIndex, args) => {
             switch (vtableIndex) {
                 case 6: {
-                    if (args.length !== 0) throw new TypeError('implementation argument count mismatch');
-                    const result = __impl.sync(h6(), "Windows.Foundation.IStringable.toString");
-                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', "Windows.Foundation.IStringable.toString.result"))(result))];
+                    __impl.argc(args, 0);
+                    const result = __impl.sync(h6(), `${__n}.toString`);
+                    return [DynWinRtValue.hstring(((v) => __impl.check(v, typeof v === 'string', `${__n}.toString.result`))(result))];
                 }
                 default: throw new RangeError('unknown implementation vtable slot');
             }
@@ -65,4 +65,5 @@ class IStringable {
     }
 }
 exports.IID_IStringable = IID_IStringable;
+exports._mIStringable = _mIStringable;
 exports.IStringable = IStringable;

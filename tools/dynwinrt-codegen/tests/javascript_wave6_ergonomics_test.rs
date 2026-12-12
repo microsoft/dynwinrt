@@ -811,6 +811,8 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
             composable: None,
             runtime_class_registration: None,
             writable_props: None,
+            shared_mixins: vec![],
+            mixin_delegated_members: Default::default(),
         }],
         enums: vec![],
         ifaces: vec![],

@@ -223,6 +223,14 @@ function withTemporaryCast(obj, iid, fn) {\n\
   try { return fn(target); }\n\
   finally { target.release(); }\n\
 }\n\
+function installInterfaceMixin(proto, ...sources) {\n\
+  for (const source of sources) {\n\
+    for (const key of Reflect.ownKeys(source)) {\n\
+      if (key === 'constructor' || Object.prototype.hasOwnProperty.call(proto, key)) continue;\n\
+      Object.defineProperty(proto, key, Object.getOwnPropertyDescriptor(source, key));\n\
+    }\n\
+  }\n\
+}\n\
 let _fullMethodHandleProto = null;\n\
 function _hasFullMethodHandleApi(method) {\n\
   return typeof method.getString === 'function'\n\
@@ -752,14 +760,42 @@ function removeEventToken(token, removeFn, errorMessage, target, eventName) {\n\
     if (typeof entry === 'function') { entry(); return; }\n\
     if (entry && typeof entry.unsub === 'function') {\n\
       if ((entry.target !== undefined && entry.target !== target) || (entry.eventName !== undefined && entry.eventName !== eventName)) {\n\
-        throw new TypeError(errorMessage);\n\
+        throw new TypeError(errorMessage || `off${eventName} expects the unsubscribe function returned by on${eventName}/once${eventName} or a raw DynWinRtValue registration token`);\n\
       }\n\
       entry.unsub();\n\
       return;\n\
     }\n\
-    throw new TypeError(errorMessage);\n\
+    throw new TypeError(errorMessage || `off${eventName} expects the unsubscribe function returned by on${eventName}/once${eventName} or a raw DynWinRtValue registration token`);\n\
   }\n\
   removeFn(token);\n\
+}\n\
+function subscribeEvent(addFn, removeFn, receiver, eventName, handler) {\n\
+  let token;\n\
+  try { token = addFn(handler); } finally { handler.release(); }\n\
+  return createEventUnsubscribe(removeFn, token, receiver, eventName);\n\
+}\n\
+function subscribeEventCast(receiver, iid, getMethod, addSlot, remSlot, eventName, handler) {\n\
+  const addFn = h => withTemporaryCast(receiver._obj, iid, t => getMethod(addSlot).invoke(t, [h]));\n\
+  const remFn = remSlot == null ? tok => receiver['off' + eventName](tok) : tok => withTemporaryCast(receiver._obj, iid, t => getMethod(remSlot).invoke(t, [tok]));\n\
+  return subscribeEvent(addFn, remFn, receiver, eventName, handler);\n\
+}\n\
+function makeLegacyEventHandler(DynWinRtValue, DynWinRtDelegate, callback, label, getIid, getParamTypes, wrappedCb, createFallback, guard) {\n\
+  if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n\
+    assertSyncCallback(callback, label);\n\
+    if (guard) guard();\n\
+    const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), wrappedCb);\n\
+    try { return owner.toValue(); } finally { owner.release(); }\n\
+  }\n\
+  return createFallback(callback);\n\
+}\n\
+function subscribeLegacyEvent(addFn, removeFn, receiver, eventName, DynWinRtValue, DynWinRtDelegate, callback, label, getIid, getParamTypes, wrappedCb, createFallback, guard) {\n\
+  return subscribeEvent(addFn, removeFn, receiver, eventName, makeLegacyEventHandler(DynWinRtValue, DynWinRtDelegate, callback, label, getIid, getParamTypes, wrappedCb, createFallback, guard));\n\
+}\n\
+function subscribeLegacyEventCast(receiver, iid, getMethod, addSlot, remSlot, eventName, DynWinRtValue, DynWinRtDelegate, callback, label, getIid, getParamTypes, wrappedCb, createFallback, guard) {\n\
+  return subscribeEventCast(receiver, iid, getMethod, addSlot, remSlot, eventName, makeLegacyEventHandler(DynWinRtValue, DynWinRtDelegate, callback, label, getIid, getParamTypes, wrappedCb, createFallback, guard));\n\
+}\n\
+function removeEventTokenCast(receiver, iid, getMethod, remSlot, token, errorMessage, eventName) {\n\
+  removeEventToken(token, tok => withTemporaryCast(receiver._obj, iid, t => getMethod(remSlot).invoke(t, [tok])), errorMessage, receiver, eventName);\n\
 }\n\
 function createWinRtMapIterMeta(DynWinRtType, DynWinRtMethodSig, WinGuid, keyAbi, valAbi) {\n\
   const kvpType = DynWinRtType.parameterized(WinGuid.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [keyAbi, valAbi]);\n\
@@ -1508,6 +1544,9 @@ function implementationSync(value, label) {\n\
   }\n\
   return value;\n\
 }\n\
+function implementationArgc(args, expected) {\n\
+  if (args.length !== expected) throw new TypeError('implementation argument count mismatch');\n\
+}\n\
 function implementationHandler(handlers, name, label) {\n\
   if (handlers === null || (typeof handlers !== 'object' && typeof handlers !== 'function')) throw new TypeError(`${label}: expected a handler object`);\n\
   let owner = handlers;\n\
@@ -1803,6 +1842,7 @@ exports.castProjectedValue = castProjectedValue;\n\
 exports.castProjectedValueOwned = castProjectedValueOwned;\n\
 exports.castProjectedValueBorrowed = castProjectedValueBorrowed;\n\
 exports.withTemporaryCast = withTemporaryCast;\n\
+exports.installInterfaceMixin = installInterfaceMixin;\n\
 exports.bindMethodHandle = bindMethodHandle;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
 exports.boxOwnedObject = boxOwnedObject;\n\
@@ -1811,6 +1851,15 @@ exports.createProgressAsync = createProgressAsync;\n\
 exports.createEventUnsubscribe = createEventUnsubscribe;\n\
 exports.createOnceEvent = createOnceEvent;\n\
 exports.removeEventToken = removeEventToken;\n\
+exports.ev = Object.freeze({\n\
+  sub: subscribeEvent,\n\
+  subCast: subscribeEventCast,\n\
+  subLegacy: subscribeLegacyEvent,\n\
+  subLegacyCast: subscribeLegacyEventCast,\n\
+  once: createOnceEvent,\n\
+  off: removeEventToken,\n\
+  offCast: removeEventTokenCast,\n\
+});\n\
 exports.createWinRtMapIterMeta = createWinRtMapIterMeta;\n\
 exports.iterateWinRtMap = iterateWinRtMap;\n\
 exports.projectOwnedDelegate = projectOwnedDelegate;\n\
@@ -1837,6 +1886,7 @@ exports.impl = Object.freeze({\n\
   array: implementationArray,\n\
   ref: implementationReference,\n\
   sync: implementationSync,\n\
+  argc: implementationArgc,\n\
   handler: implementationHandler,\n\
   callable: implementationCallable,\n\
   reqArrays: requireDelegateArrays,\n\
@@ -1852,12 +1902,22 @@ exports.impl = Object.freeze({\n\
 macro_rules! lifetime_esm_exports {
     () => {
         "\
+const ev = /*#__PURE__*/ Object.freeze({\n\
+  sub: subscribeEvent,\n\
+  subCast: subscribeEventCast,\n\
+  subLegacy: subscribeLegacyEvent,\n\
+  subLegacyCast: subscribeLegacyEventCast,\n\
+  once: createOnceEvent,\n\
+  off: removeEventToken,\n\
+  offCast: removeEventTokenCast,\n\
+});\n\
 const impl = /*#__PURE__*/ Object.freeze({\n\
   check: implementationCheck,\n\
   field: implementationField,\n\
   array: implementationArray,\n\
   ref: implementationReference,\n\
   sync: implementationSync,\n\
+  argc: implementationArgc,\n\
   handler: implementationHandler,\n\
   callable: implementationCallable,\n\
   reqArrays: requireDelegateArrays,\n\
@@ -1876,6 +1936,7 @@ export {\n\
   castProjectedValueOwned,\n\
   castProjectedValueBorrowed,\n\
   withTemporaryCast,\n\
+  installInterfaceMixin,\n\
   bindMethodHandle,\n\
   withOwnedInputs,\n\
   boxOwnedObject,\n\
@@ -1884,6 +1945,7 @@ export {\n\
   createEventUnsubscribe,\n\
   createOnceEvent,\n\
   removeEventToken,\n\
+  ev,\n\
   createWinRtMapIterMeta,\n\
   iterateWinRtMap,\n\
   projectOwnedDelegate,\n\

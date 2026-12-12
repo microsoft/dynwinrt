@@ -66,6 +66,41 @@ pub(crate) fn build_method_sig(
 // Type expression: recursive expansion (TypeScript)
 // ======================================================================
 
+pub(crate) fn enum_type_export_name(enum_name: &str) -> String {
+    format!("_enumType_{enum_name}")
+}
+
+pub(crate) fn interface_mixin_export_name(iface_name: &str) -> String {
+    format!("_castProto_{iface_name}")
+}
+
+pub(crate) fn format_enum_type_expr(
+    type_obj: &str,
+    full_name: &str,
+    members: &[crate::types::EnumMember],
+    underlying: &TypeMeta,
+) -> String {
+    let backing = match underlying {
+        TypeMeta::I32 => String::new(),
+        TypeMeta::U32 => format!(", {type_obj}.u32()"),
+        _ => panic!("WinRT enum backing type must be I32 or U32"),
+    };
+    if members.is_empty() && backing.is_empty() {
+        format!("{type_obj}.enumType('{full_name}')")
+    } else {
+        let names: Vec<String> = members.iter().map(|m| format!("'{}'", m.name)).collect();
+        let values: Vec<String> = members
+            .iter()
+            .map(|m| m.numeric_value(underlying).to_string())
+            .collect();
+        format!(
+            "{type_obj}.enumType('{full_name}', [{}], [{}]{backing})",
+            names.join(", "),
+            values.join(", "),
+        )
+    }
+}
+
 fn ts_interface_iid(context: &JavaScriptProjectionContext, typ: &TypeMeta) -> Option<String> {
     match typ {
         TypeMeta::Interface { iid, .. } if !iid.is_empty() => {
@@ -197,31 +232,15 @@ pub(crate) fn ts_dynwinrt_type(context: &JavaScriptProjectionContext, typ: &Type
             underlying,
             ..
         } => {
-            let full_name = format!(
-                "{}.{}",
-                namespace,
-                context.metadata_type_name(namespace, name)
-            );
-            let backing = match underlying.as_ref() {
-                TypeMeta::I32 => "",
-                TypeMeta::U32 => ", DynWinRtType.u32()",
-                _ => panic!("WinRT enum backing type must be I32 or U32"),
-            };
-            if members.is_empty() && backing.is_empty() {
-                format!("DynWinRtType.enumType('{}')", full_name)
+            if context.can_reuse_shared_enum_type(namespace, name, underlying) {
+                format!("{}(DynWinRtType)", ref_marker(&enum_type_export_name(name)))
             } else {
-                let names: Vec<String> = members.iter().map(|m| format!("'{}'", m.name)).collect();
-                let values: Vec<String> = members
-                    .iter()
-                    .map(|m| m.numeric_value(underlying).to_string())
-                    .collect();
-                format!(
-                    "DynWinRtType.enumType('{}', [{}], [{}]{})",
-                    full_name,
-                    names.join(", "),
-                    values.join(", "),
-                    backing
-                )
+                let full_name = format!(
+                    "{}.{}",
+                    namespace,
+                    context.metadata_type_name(namespace, name)
+                );
+                format_enum_type_expr("DynWinRtType", &full_name, members, underlying)
             }
         }
 
@@ -1492,6 +1511,17 @@ pub(crate) fn interface_method_call(iface_var: &str, vtable_index: usize) -> Str
     format!("{}({})", interface_method_accessor(iface_var), vtable_index)
 }
 
+fn short_reg_stem(base: &str) -> String {
+    if base.len() <= 24 {
+        return base.to_string();
+    }
+    let hash = base.as_bytes().iter().fold(0x811c9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x01000193)
+    });
+    let prefix: String = base.chars().take(12).collect();
+    format!("{prefix}_{hash:08x}")
+}
+
 /// Generate a lazy interface registration + dense per-slot method-handle cache.
 /// `var_name` controls the JS base variable name (e.g. `"_IFoo"` produces
 /// pairwise-disjoint `_c_IFoo`, `_s_IFoo`, and `_mIFoo(slot)`).
@@ -1499,10 +1529,12 @@ pub(crate) fn generate_interface_registration(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     var_name: &str,
-) -> String {
+    exported: bool,
+) -> super::ir::ProjectedRegistration {
     let base = var_name.strip_prefix('_').unwrap_or(var_name);
-    let cache_name = format!("_c_{base}");
-    let slots_name = format!("_s_{base}");
+    let stem = short_reg_stem(base);
+    let cache_name = format!("_c_{stem}");
+    let slots_name = format!("_s_{stem}");
     let method_name = interface_method_accessor(var_name);
     let bind_method = ref_marker("bindMethodHandle");
     let mut registration = String::new();
@@ -1522,12 +1554,27 @@ pub(crate) fn generate_interface_registration(
         registration.truncate(registration.len() - 1);
     }
 
+    let decl_prefix = if exported { "export const" } else { "const" };
     let mut out = String::new();
     out.push_str(&format!("let {cache_name}, {slots_name};\n"));
     out.push_str(&format!(
-        "const {method_name} = (s) => ({slots_name} ??= [])[s] ??= {bind_method}(({cache_name} ??= {registration}).method(s), DynWinRtValue);\n"
+        "{decl_prefix} {method_name} = (s) => ({slots_name} ??= [])[s] ??= {bind_method}(({cache_name} ??= {registration}).method(s), DynWinRtValue);\n"
     ));
-    out
+    super::ir::ProjectedRegistration {
+        accessor_name: method_name,
+        shared_from_module: None,
+        exported,
+        inline_code: out,
+    }
+}
+
+pub(crate) fn shared_interface_registration(iface_name: &str) -> super::ir::ProjectedRegistration {
+    super::ir::ProjectedRegistration {
+        accessor_name: interface_method_accessor(iface_name),
+        shared_from_module: Some(iface_name.to_string()),
+        exported: false,
+        inline_code: String::new(),
+    }
 }
 
 #[cfg(test)]
