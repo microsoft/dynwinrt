@@ -897,6 +897,8 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
             composable: None,
             runtime_class_registration: None,
             writable_props: None,
+            shared_mixins: vec![],
+            mixin_delegated_members: Default::default(),
         }],
         enums: vec![],
         ifaces: vec![],

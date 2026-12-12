@@ -89,9 +89,9 @@ fn class_keeps_interface_names_without_changing_existing_overloads() {
         let projected = project_reader(&class, imported);
         let members = &projected.classes[0].members;
         for (alias, canonical, slot, interface, expected_cast_iid) in [
-            ("readShort", "read", 6, "_IReader", None),
-            ("writeShort", "write", 6, "_IExtra", Some("IID_IExtra")),
-            ("fetch2", "fetch", 7, "_IExtra", Some("IID_IExtra")),
+            ("readShort", "read", 6, "_mIReader", None),
+            ("writeShort", "write", 6, "_mIExtra", Some("IID_IExtra")),
+            ("fetch2", "fetch", 7, "_mIExtra", Some("IID_IExtra")),
         ] {
             let find = |name: &str| {
                 members
@@ -101,7 +101,7 @@ fn class_keeps_interface_names_without_changing_existing_overloads() {
                             if method.name == name
                                 && method
                                     .invoke_expr
-                                    .starts_with(&format!("{interface}.method({slot})")) =>
+                                    .starts_with(&format!("{interface}({slot})")) =>
                         {
                             Some(method)
                         }
@@ -179,7 +179,7 @@ fn compatibility_alias_does_not_replace_an_existing_public_member() {
         })
         .collect::<Vec<_>>();
     assert_eq!(methods.len(), 1);
-    assert!(methods[0].invoke_expr.starts_with("_IExtra.method(8)"));
+    assert!(methods[0].invoke_expr.starts_with("_mIExtra(8)"));
 
     let mut class = reader();
     class

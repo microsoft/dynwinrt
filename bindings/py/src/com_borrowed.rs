@@ -158,7 +158,49 @@ impl OwnedContextSlot {
         })
     }
 
-    fn verify_owner_native(&self) -> dynwinrt::Result<()> {
+    /// Increment the shared `Rc` refcount when the caller has ALREADY verified
+    /// `verified_owner == ComOwner::current()` on this OS thread, avoiding a
+    /// redundant `CoGetApartmentType()` query when `self.owner == verified_owner`.
+    pub(crate) fn clone_verified_on_owner_thread(
+        &self,
+        verified_owner: ComOwner,
+        action: &str,
+    ) -> PyResult<Self> {
+        if self.owner != verified_owner {
+            self.owner.verify_current(action)?;
+        }
+        if !self.slot_raw.is_null() {
+            unsafe { Rc::increment_strong_count(self.slot_raw) };
+        }
+        Ok(Self {
+            owner: self.owner,
+            slot_raw: self.slot_raw,
+            identity_error: self.identity_error.clone(),
+        })
+    }
+
+    /// Release a cloned context slot while its owning `ComInvocationPin` is
+    /// still held on the same OS thread (`strong_count > 1`), avoiding a
+    /// redundant `CoGetApartmentType()` query when decrementing cannot drop
+    /// `Identity`. Falls back to full `Drop` validation if sole owner or wrong thread.
+    pub(crate) fn release_while_pinned(mut self) {
+        let ptr = std::mem::replace(&mut self.slot_raw, std::ptr::null());
+        if ptr.is_null() {
+            return;
+        }
+        if self.owner.thread == std::thread::current().id() {
+            let slot = unsafe { Rc::from_raw(ptr) };
+            if Rc::strong_count(&slot) > 1 {
+                drop(slot);
+                return;
+            }
+            self.slot_raw = Rc::into_raw(slot);
+        } else {
+            self.slot_raw = ptr;
+        }
+    }
+
+    pub(crate) fn verify_owner_native(&self) -> dynwinrt::Result<()> {
         if self.owner != ComOwner::current() {
             return Err(borrowed_invalid_argument(
                 "Borrowed-copy context used from a different COM apartment or thread",
@@ -185,6 +227,23 @@ impl OwnedContextSlot {
         Ok(())
     }
 
+    /// Retain `identity` in `self.slot_raw` without dropping any existing
+    /// entry if `self.slot_raw` is currently empty on this owning OS thread,
+    /// otherwise forget `identity` so its canonical `IUnknown` is never
+    /// released in a mismatched/torn-down COM apartment.
+    fn quarantine_identity_on_owner_mismatch(&self, identity: Identity) {
+        if !self.slot_raw.is_null()
+            && self.owner.thread == std::thread::current().id()
+            && let Ok(mut slot) = unsafe { &*self.slot_raw }.try_borrow_mut()
+            && slot.is_none()
+        {
+            *slot = Some(identity);
+            return;
+        }
+        std::mem::forget(identity);
+        log_unsafe_native_owner_drop();
+    }
+
     /// Retrieve or lazily establish the core `Identity` inside this shared slot.
     /// MUST be called off-GIL on `self.owner.thread`.
     pub(crate) fn get_or_create_identity_off_gil(
@@ -197,6 +256,12 @@ impl OwnedContextSlot {
             return Ok(existing);
         }
         let created = Identity::for_object(object)?;
+        // `Identity::for_object` invokes canonical QI(IUnknown) + temporary Release,
+        // which may synchronously reenter and tear down/mutate an external apartment.
+        if let Err(err) = self.verify_owner_native() {
+            self.quarantine_identity_on_owner_mismatch(created);
+            return Err(err);
+        }
         *unsafe { &*self.slot_raw }.borrow_mut() = Some(created.clone());
         Ok(created)
     }
@@ -231,6 +296,18 @@ impl OwnedContextSlot {
     /// MUST be called off-GIL on `self.owner.thread`.
     pub(crate) fn ensure_tracked_idle_off_gil(&self, object: &IUnknown) -> dynwinrt::Result<()> {
         self.verify_owner_native()?;
+        self.ensure_tracked_idle_off_gil_verified(object)
+    }
+
+    /// Like `ensure_tracked_idle_off_gil`, strictly for callers that
+    /// synchronously verified `self.owner == ComOwner::current()` on this OS
+    /// thread immediately before entering `detach_native`, with ZERO
+    /// intervening Python callbacks (`__len__`, `__getitem__`, `__index__`,
+    /// etc.) or COM calls that could mutate the thread's COM apartment.
+    pub(crate) fn ensure_tracked_idle_off_gil_verified(
+        &self,
+        object: &IUnknown,
+    ) -> dynwinrt::Result<()> {
         if !self.slot_raw.is_null()
             && let Some(existing) = unsafe { &*self.slot_raw }.borrow().clone()
         {
@@ -238,7 +315,16 @@ impl OwnedContextSlot {
         }
         if dynwinrt::com::borrowed::has_live_contexts()? {
             self.ensure_identity_off_gil()?;
-            if let Some(found) = Identity::lookup(object)? {
+            let found = Identity::lookup(object)?;
+            // `Identity::lookup` invokes canonical QI(IUnknown) + temporary Release,
+            // which may synchronously reenter and tear down/mutate an external apartment.
+            if let Err(err) = self.verify_owner_native() {
+                if let Some(found) = found {
+                    self.quarantine_identity_on_owner_mismatch(found);
+                }
+                return Err(err);
+            }
+            if let Some(found) = found {
                 *unsafe { &*self.slot_raw }.borrow_mut() = Some(found.clone());
                 return found.ensure_idle();
             }

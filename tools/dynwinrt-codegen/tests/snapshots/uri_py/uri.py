@@ -2,7 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue, _RuntimeClassBase,
-    _InterfaceBase, _dynwinrt_ctor_error, _dynwinrt_invoke_iid, _property,
+    _InterfaceBase, _dynwinrt_cached_factory, _dynwinrt_make_slot_getter,
+    _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap, _dynwinrt_ctor_error, _property,
     _dynwinrt_bind_overload, _dynwinrt_symbol,
 )
 
@@ -16,44 +17,94 @@ IID_IUriRuntimeClassWithAbsoluteCanonicalUri = WinGUID.parse('758d9661-221c-480f
 IID_IStringable = WinGUID.parse('96369f54-8eb6-48f0-abce-c1b211e627c3')
 IID_ARG_Windows_Foundation_Uri = WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')
 
-_IUriRuntimeClass = DynWinRTType.register_interface(
-    "IUriRuntimeClass", IID_IUriRuntimeClass) \
-    .add_method("get_AbsoluteUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_DisplayUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Domain", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Extension", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Fragment", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Host", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Password", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Path", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Query", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_QueryParsed", DynWinRTMethodSig().add_out(DynWinRTType.runtime_class('Windows.Foundation.WwwFormUrlDecoder', DynWinRTType.interface(WinGUID.parse('d45a0451-f225-4542-9296-0e1df5d254df'))))) \
-    .add_method("get_RawUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_SchemeName", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_UserName", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_Port", DynWinRTMethodSig().add_out(DynWinRTType.i32_type())) \
-    .add_method("get_Suspicious", DynWinRTMethodSig().add_out(DynWinRTType.bool_type())) \
-    .add_method("Equals", DynWinRTMethodSig().add_in(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))).add_out(DynWinRTType.bool_type())) \
-    .add_method("CombineUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
+_c_IUriRuntimeClass = None
+_s_IUriRuntimeClass = [None] * 23
 
-_IUriRuntimeClassFactory = DynWinRTType.register_interface(
-    "IUriRuntimeClassFactory", IID_IUriRuntimeClassFactory) \
-    .add_method("CreateUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc'))))) \
-    .add_method("CreateWithRelativeUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
+def _get_IUriRuntimeClass():
+    global _c_IUriRuntimeClass
+    if _c_IUriRuntimeClass is None:
+        _c_IUriRuntimeClass = (
+            DynWinRTType.register_interface("IUriRuntimeClass", IID_IUriRuntimeClass)
+            .add_method("get_AbsoluteUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_DisplayUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Domain", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Extension", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Fragment", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Host", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Password", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Path", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Query", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_QueryParsed", DynWinRTMethodSig().add_out(DynWinRTType.runtime_class('Windows.Foundation.WwwFormUrlDecoder', DynWinRTType.interface(WinGUID.parse('d45a0451-f225-4542-9296-0e1df5d254df')))))
+            .add_method("get_RawUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_SchemeName", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_UserName", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_Port", DynWinRTMethodSig().add_out(DynWinRTType.i32_type()))
+            .add_method("get_Suspicious", DynWinRTMethodSig().add_out(DynWinRTType.bool_type()))
+            .add_method("Equals", DynWinRTMethodSig().add_in(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))).add_out(DynWinRTType.bool_type()))
+            .add_method("CombineUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
+        )
+    return _c_IUriRuntimeClass
 
-_IUriEscapeStatics = DynWinRTType.register_interface(
-    "IUriEscapeStatics", IID_IUriEscapeStatics) \
-    .add_method("UnescapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring())) \
-    .add_method("EscapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
+_m_IUriRuntimeClass = _dynwinrt_make_slot_getter(_s_IUriRuntimeClass, _get_IUriRuntimeClass)
 
-_IUriRuntimeClassWithAbsoluteCanonicalUri = DynWinRTType.register_interface(
-    "IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri) \
-    .add_method("get_AbsoluteCanonicalUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())) \
-    .add_method("get_DisplayIri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+_c_IUriRuntimeClassFactory = None
+_s_IUriRuntimeClassFactory = [None] * 8
 
-_IStringable = DynWinRTType.register_interface(
-    "IStringable", IID_IStringable) \
-    .add_method("ToString", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+def _get_IUriRuntimeClassFactory():
+    global _c_IUriRuntimeClassFactory
+    if _c_IUriRuntimeClassFactory is None:
+        _c_IUriRuntimeClassFactory = (
+            DynWinRTType.register_interface("IUriRuntimeClassFactory", IID_IUriRuntimeClassFactory)
+            .add_method("CreateUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
+            .add_method("CreateWithRelativeUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
+        )
+    return _c_IUriRuntimeClassFactory
+
+_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory)
+
+_c_IUriEscapeStatics = None
+_s_IUriEscapeStatics = [None] * 8
+
+def _get_IUriEscapeStatics():
+    global _c_IUriEscapeStatics
+    if _c_IUriEscapeStatics is None:
+        _c_IUriEscapeStatics = (
+            DynWinRTType.register_interface("IUriEscapeStatics", IID_IUriEscapeStatics)
+            .add_method("UnescapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
+            .add_method("EscapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
+        )
+    return _c_IUriEscapeStatics
+
+_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics)
+
+_c_IUriRuntimeClassWithAbsoluteCanonicalUri = None
+_s_IUriRuntimeClassWithAbsoluteCanonicalUri = [None] * 8
+
+def _get_IUriRuntimeClassWithAbsoluteCanonicalUri():
+    global _c_IUriRuntimeClassWithAbsoluteCanonicalUri
+    if _c_IUriRuntimeClassWithAbsoluteCanonicalUri is None:
+        _c_IUriRuntimeClassWithAbsoluteCanonicalUri = (
+            DynWinRTType.register_interface("IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
+            .add_method("get_AbsoluteCanonicalUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+            .add_method("get_DisplayIri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+        )
+    return _c_IUriRuntimeClassWithAbsoluteCanonicalUri
+
+_m_IUriRuntimeClassWithAbsoluteCanonicalUri = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassWithAbsoluteCanonicalUri, _get_IUriRuntimeClassWithAbsoluteCanonicalUri)
+
+_c_IStringable = None
+_s_IStringable = [None] * 7
+
+def _get_IStringable():
+    global _c_IStringable
+    if _c_IStringable is None:
+        _c_IStringable = (
+            DynWinRTType.register_interface("IStringable", IID_IStringable)
+            .add_method("ToString", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
+        )
+    return _c_IStringable
+
+_m_IStringable = _dynwinrt_make_slot_getter(_s_IStringable, _get_IStringable)
 
 
 class Uri(_RuntimeClassBase):
@@ -90,108 +141,124 @@ class Uri(_RuntimeClassBase):
 
     @staticmethod
     def _get_f_IUriRuntimeClassFactory():
-        return DynWinRTValue.activation_factory('Windows.Foundation.Uri').cast(IID_IUriRuntimeClassFactory)
+        return _dynwinrt_cached_factory('Windows.Foundation.Uri', IID_IUriRuntimeClassFactory)
 
     @staticmethod
     def _get_s_IUriEscapeStatics():
-        return DynWinRTValue.activation_factory('Windows.Foundation.Uri').cast(IID_IUriEscapeStatics)
+        return _dynwinrt_cached_factory('Windows.Foundation.Uri', IID_IUriEscapeStatics)
 
 
     @staticmethod
     def create_uri(uri: str) -> 'Uri':
-        return Uri._from_native(_IUriRuntimeClassFactory.method(6).invoke(Uri._get_f_IUriRuntimeClassFactory(), [DynWinRTValue.from_hstring(uri)]))
+        _factory = Uri._get_f_IUriRuntimeClassFactory()
+        try:
+            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[6] or _m_IUriRuntimeClassFactory(6)).invoke_hstring(_factory, uri), full_name='Windows.Foundation.Uri')
+        finally:
+            _factory.release()
 
     @staticmethod
     def create_with_relative_uri(base_uri: str, relative_uri: str) -> 'Uri':
-        return Uri._from_native(_IUriRuntimeClassFactory.method(7).invoke(Uri._get_f_IUriRuntimeClassFactory(), [DynWinRTValue.from_hstring(base_uri), DynWinRTValue.from_hstring(relative_uri)]))
+        _factory = Uri._get_f_IUriRuntimeClassFactory()
+        try:
+            return _dynwinrt_exact_wrap(Uri, (_s_IUriRuntimeClassFactory[7] or _m_IUriRuntimeClassFactory(7)).invoke_2_hstring(_factory, base_uri, relative_uri), full_name='Windows.Foundation.Uri')
+        finally:
+            _factory.release()
 
     @staticmethod
     def unescape_component(to_unescape: str) -> str:
-        return _IUriEscapeStatics.method(6).invoke(Uri._get_s_IUriEscapeStatics(), [DynWinRTValue.from_hstring(to_unescape)]).to_string()
+        _factory = Uri._get_s_IUriEscapeStatics()
+        try:
+            return (_s_IUriEscapeStatics[6] or _m_IUriEscapeStatics(6)).invoke_hstring_to_str(_factory, to_unescape)
+        finally:
+            _factory.release()
 
     @staticmethod
     def escape_component(to_escape: str) -> str:
-        return _IUriEscapeStatics.method(7).invoke(Uri._get_s_IUriEscapeStatics(), [DynWinRTValue.from_hstring(to_escape)]).to_string()
+        _factory = Uri._get_s_IUriEscapeStatics()
+        try:
+            return (_s_IUriEscapeStatics[7] or _m_IUriEscapeStatics(7)).invoke_hstring_to_str(_factory, to_escape)
+        finally:
+            _factory.release()
 
     @_property
     def absolute_uri(self) -> str:
-        return _IUriRuntimeClass.method(6).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[6] or _m_IUriRuntimeClass(6)).get_string(self._obj)
 
     @_property
     def display_uri(self) -> str:
-        return _IUriRuntimeClass.method(7).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[7] or _m_IUriRuntimeClass(7)).get_string(self._obj)
 
     @_property
     def domain(self) -> str:
-        return _IUriRuntimeClass.method(8).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[8] or _m_IUriRuntimeClass(8)).get_string(self._obj)
 
     @_property
     def extension(self) -> str:
-        return _IUriRuntimeClass.method(9).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[9] or _m_IUriRuntimeClass(9)).get_string(self._obj)
 
     @_property
     def fragment(self) -> str:
-        return _IUriRuntimeClass.method(10).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[10] or _m_IUriRuntimeClass(10)).get_string(self._obj)
 
     @_property
     def host(self) -> str:
-        return _IUriRuntimeClass.method(11).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[11] or _m_IUriRuntimeClass(11)).get_string(self._obj)
 
     @_property
     def password(self) -> str:
-        return _IUriRuntimeClass.method(12).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[12] or _m_IUriRuntimeClass(12)).get_string(self._obj)
 
     @_property
     def path(self) -> str:
-        return _IUriRuntimeClass.method(13).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[13] or _m_IUriRuntimeClass(13)).get_string(self._obj)
 
     @_property
     def query(self) -> str:
-        return _IUriRuntimeClass.method(14).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[14] or _m_IUriRuntimeClass(14)).get_string(self._obj)
 
     @_property
     def query_parsed(self) -> WwwFormUrlDecoder | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')._from_native(value))(_IUriRuntimeClass.method(15).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__www_form_url_decoder', 'WwwFormUrlDecoder')._from_native(value))((_s_IUriRuntimeClass[15] or _m_IUriRuntimeClass(15)).get_obj(self._obj))
 
     @_property
     def raw_uri(self) -> str:
-        return _IUriRuntimeClass.method(16).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[16] or _m_IUriRuntimeClass(16)).get_string(self._obj)
 
     @_property
     def scheme_name(self) -> str:
-        return _IUriRuntimeClass.method(17).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[17] or _m_IUriRuntimeClass(17)).get_string(self._obj)
 
     @_property
     def user_name(self) -> str:
-        return _IUriRuntimeClass.method(18).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClass[18] or _m_IUriRuntimeClass(18)).get_string(self._obj)
 
     @_property
     def port(self) -> int:
-        return _IUriRuntimeClass.method(19).invoke(self._obj, []).to_number()
+        return (_s_IUriRuntimeClass[19] or _m_IUriRuntimeClass(19)).get_i32(self._obj)
 
     @_property
     def suspicious(self) -> bool:
-        return _IUriRuntimeClass.method(20).invoke(self._obj, []).to_bool()
+        return (_s_IUriRuntimeClass[20] or _m_IUriRuntimeClass(20)).get_bool(self._obj)
 
     def equals(self, p_uri: 'UriLike') -> bool:
-        return _IUriRuntimeClass.method(21).invoke(self._obj, [getattr(p_uri, '_obj', p_uri)]).to_bool()
+        return (_s_IUriRuntimeClass[21] or _m_IUriRuntimeClass(21)).invoke_obj_to_bool(self._obj, getattr(p_uri, '_obj', p_uri))
 
     def combine_uri(self, relative_uri: str) -> Uri | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__uri', 'Uri')._from_native(value))(_IUriRuntimeClass.method(22).invoke(self._obj, [DynWinRTValue.from_hstring(relative_uri)]))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__foundation__uri', 'Uri')._from_native(value))((_s_IUriRuntimeClass[22] or _m_IUriRuntimeClass(22)).invoke_hstring(self._obj, relative_uri))
 
     @_property
     def absolute_canonical_uri(self) -> str:
-        return _dynwinrt_invoke_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6), []).to_string()
+        return (_s_IUriRuntimeClassWithAbsoluteCanonicalUri[6] or _m_IUriRuntimeClassWithAbsoluteCanonicalUri(6)).get_string_on_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
 
     @_property
     def display_iri(self) -> str:
-        return _dynwinrt_invoke_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri, _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7), []).to_string()
+        return (_s_IUriRuntimeClassWithAbsoluteCanonicalUri[7] or _m_IUriRuntimeClassWithAbsoluteCanonicalUri(7)).get_string_on_iid(self._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
 
     def to_string(self) -> str:
-        return _dynwinrt_invoke_iid(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()
+        return (_s_IStringable[6] or _m_IStringable(6)).get_string_on_iid(self._obj, IID_IStringable)
 
     def __str__(self) -> str:
-        return _dynwinrt_invoke_iid(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()
+        return (_s_IStringable[6] or _m_IStringable(6)).get_string_on_iid(self._obj, IID_IStringable)
 
     def __repr__(self) -> str:
         return f'{type(self).__name__}({self.__str__()!r})'
@@ -204,11 +271,11 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri(_InterfaceBase):
 
     @_property
     def absolute_canonical_uri(self) -> str:
-        return _IUriRuntimeClassWithAbsoluteCanonicalUri.method(6).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClassWithAbsoluteCanonicalUri[6] or _m_IUriRuntimeClassWithAbsoluteCanonicalUri(6)).get_string(self._obj)
 
     @_property
     def display_iri(self) -> str:
-        return _IUriRuntimeClassWithAbsoluteCanonicalUri.method(7).invoke(self._obj, []).to_string()
+        return (_s_IUriRuntimeClassWithAbsoluteCanonicalUri[7] or _m_IUriRuntimeClassWithAbsoluteCanonicalUri(7)).get_string(self._obj)
 
 
 class IStringable(_InterfaceBase):
@@ -217,6 +284,15 @@ class IStringable(_InterfaceBase):
     _dynwinrt_interface_iid = IID_IStringable
 
     def to_string(self) -> str:
-        return _IStringable.method(6).invoke(self._obj, []).to_string()
+        return (_s_IStringable[6] or _m_IStringable(6)).get_string(self._obj)
 
 UriLike = Uri
+
+if not TYPE_CHECKING:
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
+        '_IUriRuntimeClass': _get_IUriRuntimeClass,
+        '_IUriRuntimeClassFactory': _get_IUriRuntimeClassFactory,
+        '_IUriEscapeStatics': _get_IUriEscapeStatics,
+        '_IUriRuntimeClassWithAbsoluteCanonicalUri': _get_IUriRuntimeClassWithAbsoluteCanonicalUri,
+        '_IStringable': _get_IStringable,
+    })

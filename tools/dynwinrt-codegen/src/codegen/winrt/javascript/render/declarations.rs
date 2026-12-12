@@ -480,6 +480,7 @@ fn is_class_level_member(member: &ProjectedMember) -> bool {
         ProjectedMember::Method(method) => method.is_static,
         ProjectedMember::Event(event) => event.is_static,
         ProjectedMember::Symbol(_)
+        | ProjectedMember::FromNative { .. }
         | ProjectedMember::AsCast
         | ProjectedMember::Close { .. }
         | ProjectedMember::WithByteView(_) => false,
@@ -1375,6 +1376,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
                 ));
             }
         },
+        ProjectedMember::FromNative { .. } => {}
         ProjectedMember::AsCast => {
             out.push_str("    /** Cast this object to another WinRT interface. */\n");
             out.push_str("    as<T>(InterfaceClass: { from(obj: DynWinRtValue): T }): T;\n");

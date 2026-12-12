@@ -108,6 +108,7 @@ struct ForeignComDropInner {
 pub(crate) struct ForeignComDropQueue {
     inner: Mutex<ForeignComDropInner>,
     ready: Condvar,
+    pending_non_empty: AtomicBool,
 }
 
 impl ForeignComDropQueue {
@@ -119,6 +120,7 @@ impl ForeignComDropQueue {
                 pending: Vec::new(),
             }),
             ready: Condvar::new(),
+            pending_non_empty: AtomicBool::new(false),
         }
     }
 }
@@ -202,6 +204,7 @@ pub(crate) fn enqueue_foreign_payload(
                 payload,
                 tracked,
             });
+            queue.pending_non_empty.store(true, Ordering::Release);
             queue.ready.notify_all();
             return;
         }
@@ -269,6 +272,12 @@ fn enqueue_foreign_drop_impl(
 
 /// Drain COM objects dropped on foreign threads back onto this owning OS thread.
 pub(crate) fn drain_foreign_com_drops(py: Option<Python<'_>>) -> usize {
+    let has_pending = THREAD_COM_DROPS
+        .try_with(|queue| queue.0.pending_non_empty.load(Ordering::Acquire))
+        .unwrap_or(false);
+    if !has_pending {
+        return 0;
+    }
     let Some(queue) = current_thread_foreign_drops() else {
         return 0;
     };
@@ -277,7 +286,9 @@ pub(crate) fn drain_foreign_com_drops(py: Option<Python<'_>>) -> usize {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut guard.pending)
+        let drained = std::mem::take(&mut guard.pending);
+        queue.pending_non_empty.store(false, Ordering::Release);
+        drained
     };
     let count = entries.len();
     if count == 0 {
@@ -949,7 +960,7 @@ impl Drop for ComValueInner {
                         enqueue_foreign_com_drop_with_slots(
                             &self.foreign_drops,
                             owner,
-                            unk.into_raw(),
+                            unk.into_unknown().into_raw(),
                             context_slots,
                             was_tracked,
                         );
@@ -962,7 +973,7 @@ impl Drop for ComValueInner {
                             let mut raw_ptrs = Vec::new();
                             for item in com_values {
                                 if let dynwinrt::WinRTValue::Object(unk) = item {
-                                    raw_ptrs.push(unk.into_raw());
+                                    raw_ptrs.push(unk.into_unknown().into_raw());
                                 }
                             }
                             if raw_ptrs.is_empty() {
@@ -1248,15 +1259,16 @@ impl ComValueInner {
                 )));
             }
         };
-        let slot = state
-            .context_slots
-            .first()
-            .ok_or_else(|| {
-                PyRuntimeError::new_err(format!(
-                    "{operation} requires an apartment-bound COM identity context"
-                ))
-            })?
-            .clone_on_owner_thread(operation)?;
+        let slot = state.context_slots.first().ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "{operation} requires an apartment-bound COM identity context"
+            ))
+        })?;
+        let slot = if let Some(verified_owner) = self.owner {
+            slot.clone_verified_on_owner_thread(verified_owner, operation)?
+        } else {
+            slot.clone_on_owner_thread(operation)?
+        };
         let pin = self.acquire_shared_lease(ExternalLease::None)?;
         drop(state);
         Ok((raw_ptr, pin, slot))
@@ -2104,7 +2116,8 @@ impl DynComValue {
         Self::new_apartment_bound_with_slots(value, kind, Vec::new())
     }
 
-    pub(crate) fn from_com_object(object: IUnknown) -> PyResult<Self> {
+    pub(crate) fn from_com_object(object: impl Into<dynwinrt::ComObject>) -> PyResult<Self> {
+        let object: dynwinrt::ComObject = object.into();
         let owner = match ComOwner::require_initialized() {
             Ok(owner) => owner,
             Err(err) => {
@@ -2124,11 +2137,11 @@ impl DynComValue {
     }
 
     pub(crate) fn from_com_object_with_slot(
-        object: IUnknown,
+        object: impl Into<dynwinrt::ComObject>,
         slot: OwnedContextSlot,
     ) -> PyResult<Self> {
         Self::new_apartment_bound_with_slots(
-            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object)),
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Object(object.into())),
             ComValueKind::ComObject,
             vec![slot],
         )
@@ -2443,7 +2456,7 @@ impl DynComValue {
                         })?;
                     slot.ensure_tracked_idle_off_gil(borrowed)?;
                     let detached =
-                        DetachedValue::resolve(dynwinrt::WinRTValue::Object(borrowed.clone()))?;
+                        DetachedValue::resolve(dynwinrt::WinRTValue::object(borrowed.clone()))?;
                     Ok::<NativeSend<(DetachedValue, OwnedContextSlot)>, dynwinrt::Error>(
                         NativeSend((detached, slot)),
                     )
@@ -2476,22 +2489,10 @@ impl DynComValue {
                             ))
                         })?;
                     slot.ensure_tracked_idle_off_gil(object)?;
-                    let mut raw = std::ptr::null_mut();
-                    let hr = unsafe { object.query(&target_iid, &mut raw) };
-                    if hr.is_err() {
-                        return Err(dynwinrt::Error::WindowsError(
-                            dynwinrt::com::com_error_from_hresult(hr),
-                        ));
-                    }
-                    if raw.is_null() {
-                        return Err(dynwinrt::Error::WindowsError(
-                            dynwinrt::com::com_error_from_hresult(E_NOINTERFACE),
-                        ));
-                    }
-                    Ok::<NativeSend<(IUnknown, OwnedContextSlot)>, dynwinrt::Error>(NativeSend((
-                        unsafe { IUnknown::from_raw(raw) },
-                        slot,
-                    )))
+                    let queried = dynwinrt::com::query_interface(object, &target_iid)?;
+                    Ok::<NativeSend<(dynwinrt::ComObject, OwnedContextSlot)>, dynwinrt::Error>(
+                        NativeSend((queried, slot)),
+                    )
                 })();
                 drop(pin);
                 res

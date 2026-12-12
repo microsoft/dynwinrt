@@ -81,6 +81,7 @@ mod native_class_ref;
 mod native_class_test_hooks;
 mod property_value;
 pub use property_value::{to_winrt_object, to_winrt_object_with_ownership, unbox_object};
+mod utf16;
 mod winrt_types;
 pub(crate) use winrt_types::TABLE;
 pub use winrt_types::{DynWinRTType, WinGUID};

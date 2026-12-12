@@ -39,11 +39,11 @@ use arena::*;
 /// All direct arena access goes through `arena.rs` methods.
 pub struct MetadataTable {
     // --- Type arenas (primary data) ---
-    structs: RwLock<Vec<StructEntry>>,
+    structs: StructArena,
     runtime_classes: RwLock<Vec<RuntimeClassData>>,
-    parameterized_types: RwLock<Vec<ParameterizedData>>,
-    inner_types: RwLock<Vec<TypeKind>>,
-    inner_type_pairs: RwLock<Vec<(TypeKind, TypeKind)>>,
+    parameterized_types: RwLock<ParameterizedArena>,
+    inner_types: RwLock<Vec<InnerTypeEntry>>,
+    inner_type_pairs: RwLock<Vec<InnerTypePairEntry>>,
     enum_entries: RwLock<Vec<EnumData>>,
 
     // --- Methods arena ---
@@ -60,7 +60,7 @@ pub struct MetadataTable {
 
     // --- Indexes (no data duplication, only pointers) ---
     /// IID → method table for O(1) interface method lookup.
-    interface_methods: RwLock<HashMap<GUID, InterfaceMethodTable>>,
+    interface_methods: RwLock<InterfaceMethodMap>,
     /// Name → TypeKind for dedup of all named types (struct, enum, runtime_class).
     type_names: RwLock<HashMap<String, TypeKind>>,
 }
@@ -74,14 +74,14 @@ impl std::fmt::Debug for MetadataTable {
 impl MetadataTable {
     pub fn new() -> Arc<Self> {
         Arc::new(MetadataTable {
-            structs: RwLock::new(Vec::new()),
+            structs: StructArena::new(),
             runtime_classes: RwLock::new(Vec::new()),
-            parameterized_types: RwLock::new(Vec::new()),
+            parameterized_types: RwLock::new(ParameterizedArena::default()),
             inner_types: RwLock::new(Vec::new()),
             inner_type_pairs: RwLock::new(Vec::new()),
             enum_entries: RwLock::new(Vec::new()),
             methods: AppendOnlyBoxArena::new(),
-            interface_methods: RwLock::new(HashMap::new()),
+            interface_methods: RwLock::new(InterfaceMethodMap::default()),
             type_names: RwLock::new(HashMap::new()),
         })
     }
@@ -234,13 +234,13 @@ impl MetadataTable {
 
     pub fn async_operation(self: &Arc<Self>, result_type: &TypeHandle) -> TypeHandle {
         self.assert_owns_type(result_type, "async operation result type");
-        let idx = self.push_inner_type(result_type.kind);
+        let idx = self.push_async_inner_type(result_type.kind);
         self.make(TypeKind::IAsyncOperation(idx))
     }
 
     pub fn async_action_with_progress(self: &Arc<Self>, progress_type: &TypeHandle) -> TypeHandle {
         self.assert_owns_type(progress_type, "async action progress type");
-        let idx = self.push_inner_type(progress_type.kind);
+        let idx = self.push_async_inner_type(progress_type.kind);
         self.make(TypeKind::IAsyncActionWithProgress(idx))
     }
 
@@ -354,20 +354,31 @@ impl MetadataTable {
         self.push_method(iid, name, sig)
     }
 
-    /// Get a MethodHandle by vtable index. O(1) lookup by IID.
+    /// Get a MethodHandle by vtable index. O(1) lookup by IID with zero allocation.
+    #[inline]
     pub(crate) fn method_by_vtable_index(
         self: &Arc<Self>,
         iid: &GUID,
         vtable_index: usize,
     ) -> Option<MethodHandle> {
-        let arena_index = self.get_method_arena_index_by_vtable(iid, vtable_index)?;
-        Some(MethodHandle::new(Arc::clone(self), *iid, arena_index))
+        let (arena_index, prepared) = self.get_method_by_vtable(iid, vtable_index)?;
+        Some(MethodHandle::new(
+            Arc::clone(self),
+            *iid,
+            arena_index,
+            prepared,
+        ))
     }
 
-    /// Get a MethodHandle by method name. O(1) IID lookup + linear name scan.
+    /// Get a MethodHandle by method name. O(1) IID lookup + linear name scan, zero allocation.
     pub(crate) fn method_by_name(self: &Arc<Self>, iid: &GUID, name: &str) -> Option<MethodHandle> {
-        let arena_index = self.get_method_arena_index_by_name(iid, name)?;
-        Some(MethodHandle::new(Arc::clone(self), *iid, arena_index))
+        let (arena_index, prepared) = self.get_method_by_name(iid, name)?;
+        Some(MethodHandle::new(
+            Arc::clone(self),
+            *iid,
+            arena_index,
+            prepared,
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -1083,7 +1094,7 @@ mod tests {
         );
 
         // .as() pattern: cast to specific interface, then call methods
-        let uri_obj = WinRTValue::Object(uri.cast::<IUnknown>().unwrap());
+        let uri_obj = WinRTValue::object(uri.cast::<IUnknown>().unwrap());
 
         // .as(IUri) → QI to default interface, then invoke
         let uri_as_iuri = uri_obj.cast(&uri_iid).unwrap();

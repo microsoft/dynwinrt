@@ -3298,3 +3298,325 @@ def check_phase3_errors(
         );
     }
 }
+
+#[test]
+fn real_win32_python_com_emits_slot_caches_and_fast_paths_fail_closed() {
+    let Some(winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-slot-cache-fast-paths");
+    let out_dir = tmp.path().join("generated");
+
+    let targets = [
+        ("Windows.Win32.System.Com", "IStream"),
+        ("Windows.Win32.UI.Shell", "IShellLinkW"),
+        ("Windows.Win32.UI.Shell", "TaskbarList"),
+        ("Windows.Win32.System.Com", "IPersistFile"),
+        ("Windows.Win32.System.Com", "IMalloc"),
+        ("Windows.Win32.Media.Audio", "IAudioClient"),
+    ];
+    for (ns, name) in targets {
+        let output = Command::new(codegen_bin())
+            .args([
+                "generate",
+                "--winmd",
+                winmd.to_str().unwrap(),
+                "--namespace",
+                ns,
+                "--class-name",
+                name,
+                "--lang",
+                "py",
+                "--output",
+                out_dir.to_str().unwrap(),
+            ])
+            .output()
+            .expect("invoke dynwinrt-codegen");
+        assert!(
+            output.status.success(),
+            "Failed generating {ns}.{name}:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let com_dir = out_dir.join("com");
+    let istream = fs::read_to_string(com_dir.join("windows/win32/system/com/i_stream.py")).unwrap();
+    assert_eq!(
+        istream.matches(".method(").count(),
+        1,
+        "IStream must only call .method(slot) inside _m_IStream:\n{istream}"
+    );
+    assert!(istream.contains("_s_IStream: list[DynComMethodHandle | None] = [None] * 14"));
+    assert!(istream.contains("(_s_IStream[9] or _m_IStream(9)).invoke_void_hr(self._obj)"));
+    assert!(
+        istream.contains(
+            "(_s_IStream[8] or _m_IStream(8)).invoke_u32_void(self._obj, grf_commit_flags)"
+        )
+    );
+    assert!(
+        istream
+            .contains("(_s_IStream[6] or _m_IStream(6)).invoke_u64_void(self._obj, lib_new_size)")
+    );
+    assert!(istream.contains(
+        "return (_s_IStream[5] or _m_IStream(5)).invoke_scalar2(self._obj, dlib_move, origin)"
+    ));
+    assert!(istream.contains(
+        "(_s_IStream[10] or _m_IStream(10)).invoke_scalar3(self._obj, lib_offset, cb, lock_type)"
+    ));
+    assert!(!istream.contains("com.unsafe"));
+
+    let shell_link =
+        fs::read_to_string(com_dir.join("windows/win32/ui/shell/i_shell_link_w.py")).unwrap();
+    assert_eq!(shell_link.matches(".method(").count(), 1);
+    assert!(
+        shell_link.contains("return (_s_IShellLinkW[12] or _m_IShellLinkW(12)).get_u16(self._obj)")
+    );
+    assert!(shell_link.contains(
+        "(_s_IShellLinkW[13] or _m_IShellLinkW(13)).invoke_u16_void(self._obj, w_hotkey)"
+    ));
+    assert!(shell_link.contains(
+        "return coerce_enum(SHOW_WINDOW_CMD, (_s_IShellLinkW[14] or _m_IShellLinkW(14)).get_i32(self._obj))"
+    ));
+    assert!(shell_link.contains(
+        "(_s_IShellLinkW[15] or _m_IShellLinkW(15)).invoke_i32_void(self._obj, i_show_cmd)"
+    ));
+
+    let persist =
+        fs::read_to_string(com_dir.join("windows/win32/system/com/i_persist_file.py")).unwrap();
+    assert_eq!(persist.matches(".method(").count(), 1);
+    assert!(persist.contains(
+        "return (_s_IPersistFile[4] or _m_IPersistFile(4)).invoke_semantic_hr(self._obj)"
+    ));
+
+    let malloc = fs::read_to_string(com_dir.join("windows/win32/system/com/i_malloc.py")).unwrap();
+    assert_eq!(malloc.matches(".method(").count(), 1);
+    assert!(malloc.contains("(_s_IMalloc[8] or _m_IMalloc(8)).invoke_void(self._obj)"));
+    assert!(malloc.contains(
+        "(_s_IMalloc[6] or _m_IMalloc(6)).invoke(self._obj, [DynComValue.from_data_pointer(None)])"
+    ));
+
+    let taskbar3 =
+        fs::read_to_string(com_dir.join("windows/win32/ui/shell/i_taskbar_list3.py")).unwrap();
+    assert_eq!(taskbar3.matches(".method(").count(), 1);
+    assert!(
+        taskbar3.contains("(_s_ITaskbarList3[3] or _m_ITaskbarList3(3)).invoke_void_hr(self._obj)")
+    );
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[4] or _m_ITaskbarList3(4)).invoke_handle_void(self._obj, hwnd)"
+    ));
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[10] or _m_ITaskbarList3(10)).invoke_scalar2(self._obj, hwnd, tbp_flags)"
+    ));
+    assert!(taskbar3.contains(
+        "(_s_ITaskbarList3[9] or _m_ITaskbarList3(9)).invoke_scalar3(self._obj, hwnd, ull_completed, ull_total)"
+    ));
+    assert!(taskbar3.contains(
+        "create_com_implementation('ITaskbarList3', 'ea1afb91-9e28-4b86-90e9-9e9f8a5eefaf', _c_ITaskbarList3,"
+    ));
+
+    let audio_client =
+        fs::read_to_string(com_dir.join("windows/win32/media/audio/i_audio_client.py")).unwrap();
+    assert_eq!(audio_client.matches(".method(").count(), 1);
+    assert!(
+        audio_client
+            .contains("return (_s_IAudioClient[4] or _m_IAudioClient(4)).get_u32(self._obj)")
+    );
+    assert!(
+        audio_client
+            .contains("return (_s_IAudioClient[5] or _m_IAudioClient(5)).get_i64(self._obj)")
+    );
+    assert!(
+        audio_client
+            .contains("(_s_IAudioClient[10] or _m_IAudioClient(10)).invoke_void_hr(self._obj)")
+    );
+    // Context-effect methods (slots 3 and 14) MUST remain on general .invoke().
+    assert!(audio_client.contains("(_s_IAudioClient[3] or _m_IAudioClient(3)).invoke(self._obj,"));
+    assert!(
+        audio_client
+            .contains("_out = (_s_IAudioClient[14] or _m_IAudioClient(14)).invoke(self._obj,")
+    );
+    assert!(!audio_client.contains("com.unsafe"));
+}
+
+#[test]
+fn incremental_upgrade_succeeds_for_disjoint_roots_and_fails_closed_for_partial_overlapping_roots()
+{
+    let Some(winmd) = resolve_win32_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("py-com-incremental-upgrade");
+
+    // 1. Disjoint-root incremental upgrade: existing pre-P8 root (`IMalloc`) +
+    //    newly generated unrelated P8 root (`IStream`) in the same output dir
+    //    succeeds cleanly because `_com_runtime.py` & `_com_runtime.pyi` are
+    //    byte-identical across pre-P8 and P8.
+    let disjoint_out = tmp.path().join("disjoint");
+    let gen_malloc = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IMalloc",
+            "--lang",
+            "py",
+            "--output",
+            disjoint_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate initial IMalloc");
+    assert!(
+        gen_malloc.status.success(),
+        "initial IMalloc failed:\n{}",
+        String::from_utf8_lossy(&gen_malloc.stderr)
+    );
+    let malloc_py_path = disjoint_out.join("com/windows/win32/system/com/i_malloc.py");
+    let pre_p8_malloc = "# Generated by dynwinrt-codegen — do not edit\n# pre-p8 IMalloc marker\n";
+    fs::write(&malloc_py_path, pre_p8_malloc).unwrap();
+    let runtime_before = fs::read(disjoint_out.join("com/_com_runtime.py")).unwrap();
+    let runtime_pyi_before = fs::read(disjoint_out.join("com/_com_runtime.pyi")).unwrap();
+
+    let gen_stream = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.System.Com",
+            "--class-name",
+            "IStream",
+            "--lang",
+            "py",
+            "--output",
+            disjoint_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("incrementally generate disjoint IStream");
+    assert!(
+        gen_stream.status.success(),
+        "disjoint incremental upgrade failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&gen_stream.stdout),
+        String::from_utf8_lossy(&gen_stream.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&malloc_py_path).unwrap(),
+        pre_p8_malloc,
+        "retained disjoint root module must remain untouched"
+    );
+    assert_eq!(
+        fs::read(disjoint_out.join("com/_com_runtime.py")).unwrap(),
+        runtime_before
+    );
+    assert_eq!(
+        fs::read(disjoint_out.join("com/_com_runtime.pyi")).unwrap(),
+        runtime_pyi_before
+    );
+    let stream_py =
+        fs::read_to_string(disjoint_out.join("com/windows/win32/system/com/i_stream.py")).unwrap();
+    assert!(stream_py.contains("_s_IStream: list[DynComMethodHandle | None] = [None] * 14"));
+    let disjoint_manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(disjoint_out.join("com/.dynwinrt-com-py-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(disjoint_manifest["roots"]["Windows.Win32.System.Com.IMalloc"].is_array());
+    assert!(disjoint_manifest["roots"]["Windows.Win32.System.Com.IStream"].is_array());
+
+    // 2. Overlapping-root partial regeneration: `FileOpenDialog` and `IFileOpenDialog`
+    //    both own `windows/win32/ui/shell/i_file_open_dialog.py`. Regenerating ONLY
+    //    `IFileOpenDialog` when the shared module holds pre-P8 bytes must fail closed
+    //    and roll back cleanly; regenerating both owning roots together succeeds.
+    let overlap_out = tmp.path().join("overlap");
+    let gen_both = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--class-name",
+            "Windows.Win32.UI.Shell.FileOpenDialog,Windows.Win32.UI.Shell.IFileOpenDialog",
+            "--lang",
+            "py",
+            "--output",
+            overlap_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("generate FileOpenDialog + IFileOpenDialog");
+    assert!(
+        gen_both.status.success(),
+        "initial FileOpenDialog + IFileOpenDialog failed:\n{}",
+        String::from_utf8_lossy(&gen_both.stderr)
+    );
+    let shared_iface_path = overlap_out.join("com/windows/win32/ui/shell/i_file_open_dialog.py");
+    let manifest_path = overlap_out.join("com/.dynwinrt-com-py-manifest.json");
+    let pre_p8_shared =
+        "# Generated by dynwinrt-codegen — do not edit\n# pre-p8 IFileOpenDialog bytes\n";
+    fs::write(&shared_iface_path, pre_p8_shared).unwrap();
+    let manifest_before = fs::read(&manifest_path).unwrap();
+
+    // 2a. Partial regeneration of only `IFileOpenDialog` fails closed with clean rollback.
+    let partial = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--namespace",
+            "Windows.Win32.UI.Shell",
+            "--class-name",
+            "IFileOpenDialog",
+            "--lang",
+            "py",
+            "--output",
+            overlap_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("partial overlapping regeneration");
+    assert!(
+        !partial.status.success(),
+        "partial regeneration of overlapping root with differing shared bytes must fail closed"
+    );
+    let partial_err = String::from_utf8_lossy(&partial.stderr);
+    assert!(
+        partial_err.contains("Cannot overwrite shared Python COM path")
+            && partial_err.contains("i_file_open_dialog.py")
+            && partial_err.contains("Windows.Win32.UI.Shell.FileOpenDialog"),
+        "expected shared-path ownership diagnostic naming FileOpenDialog:\n{partial_err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&shared_iface_path).unwrap(),
+        pre_p8_shared,
+        "failed partial regeneration must roll back and preserve prior bytes"
+    );
+    assert_eq!(
+        fs::read(&manifest_path).unwrap(),
+        manifest_before,
+        "failed partial regeneration must leave manifest untouched"
+    );
+
+    // 2b. Joint regeneration of all overlapping owning roots succeeds cleanly.
+    let joint = Command::new(codegen_bin())
+        .args([
+            "generate",
+            "--winmd",
+            winmd.to_str().unwrap(),
+            "--class-name",
+            "Windows.Win32.UI.Shell.FileOpenDialog,Windows.Win32.UI.Shell.IFileOpenDialog",
+            "--lang",
+            "py",
+            "--output",
+            overlap_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("joint overlapping regeneration");
+    assert!(
+        joint.status.success(),
+        "joint overlapping regeneration failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&joint.stdout),
+        String::from_utf8_lossy(&joint.stderr)
+    );
+    let upgraded_shared = fs::read_to_string(&shared_iface_path).unwrap();
+    assert!(
+        upgraded_shared.contains("_s_IFileOpenDialog: list[DynComMethodHandle | None] = [None] *"),
+        "joint regeneration must upgrade shared interface module to P8 slot caching:\n{upgraded_shared}"
+    );
+}

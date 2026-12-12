@@ -170,17 +170,17 @@ print('escaped-raw-shutdown', flush=True)
         r#"
 from dynwinrt import DynWinRTValue, RoApartment, projected_lifetime_scope
 from PY_PACKAGE.windows__foundation__property_value import (
-    IID_IPropertyValueStatics, _IPropertyValueStatics,
+    IID_IPropertyValueStatics, _m_IPropertyValueStatics,
 )
 with RoApartment(), projected_lifetime_scope():
     scalar = DynWinRTValue.from_u32(8080)
     factory = DynWinRTValue.activation_factory(
         'Windows.Foundation.PropertyValue'
     ).cast(IID_IPropertyValueStatics)
-    raw = _IPropertyValueStatics.method(11).invoke(
+    raw = _m_IPropertyValueStatics(11).invoke(
         factory, [DynWinRTValue.from_u32(8080)]
     )
-    outputs = _IPropertyValueStatics.method(11).invoke_all(
+    outputs = _m_IPropertyValueStatics(11).invoke_all(
         factory, [DynWinRTValue.from_u32(8080)]
     )
     assert len(outputs) == 1

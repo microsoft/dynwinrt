@@ -1219,7 +1219,9 @@ impl ArrayData {
                         if self.element_type.is_async() {
                             self.element_type.from_out(obj.into_raw())?
                         } else {
-                            WinRTValue::Object(obj)
+                            // Fail closed: `ArrayData::element_type` is publicly mutable,
+                            // so raw elements must never derive trusted provenance from it.
+                            WinRTValue::object(obj)
                         }
                     }
                 }
@@ -2038,7 +2040,7 @@ mod tests {
         let _ = idata_writer;
 
         let ibuffer = writer.DetachBuffer()?;
-        let ibuffer_value = WinRTValue::Object(ibuffer.cast()?);
+        let ibuffer_value = WinRTValue::object(ibuffer.cast()?);
         assert_eq!(crate::copy_from_ibuffer(&ibuffer_value)?, payload);
         Ok(())
     }
@@ -2287,6 +2289,42 @@ mod tests {
         // 4. DirectReceiveArray on E_FAIL with bogus huge length frees without reading memory.
         let m_recv_err = MethodSignature::new(&table).add_out(bool_arr_ty).build(9);
         assert!(m_recv_err.call_dynamic(raw_target, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mutating_array_element_type_cannot_forge_com_provenance() -> crate::result::Result<()> {
+        let table = MetadataTable::new();
+        let forged_iid = windows_core::GUID::from_u128(0xdeadbeef_1234_5678_9abc_def012345678);
+        let uri = windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com"))?;
+        let raw_unk: IUnknown = uri.cast()?;
+
+        let slot_size = std::mem::size_of::<*mut c_void>();
+        let ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(slot_size) };
+        assert!(!ptr.is_null());
+        unsafe {
+            ptr.cast::<*mut c_void>().write(raw_unk.into_raw());
+        }
+
+        let mut arr = ArrayData::from_cotaskmem(table.interface(IUnknown::IID), ptr, 1);
+
+        // Even after mutating `pub element_type` to Object or an arbitrary interface IID,
+        // `ArrayData::get` must fail closed with unknown provenance (GUID::zeroed(), false).
+        arr.element_type = table.object();
+        let from_object = arr.get(0);
+        let WinRTValue::Object(obj_after_object) = from_object else {
+            panic!("expected WinRTValue::Object");
+        };
+        assert_eq!(obj_after_object.known_iid(), windows_core::GUID::zeroed());
+        assert!(!obj_after_object.is_inspectable());
+
+        arr.element_type = table.interface(forged_iid);
+        let from_iface = arr.get(0);
+        let WinRTValue::Object(obj_after_iface) = from_iface else {
+            panic!("expected WinRTValue::Object");
+        };
+        assert_eq!(obj_after_iface.known_iid(), windows_core::GUID::zeroed());
+        assert!(!obj_after_iface.is_inspectable());
         Ok(())
     }
 }

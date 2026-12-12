@@ -158,7 +158,7 @@ fn observable_vector_projects_python_mutable_sequence_and_typed_events() {
          _dynwinrt_symbol('{arguments_module}', 'IVectorChangedEventArgs')._from_native(value))(__p1__))"
     )), "{py}");
     assert!(py.contains("_dynwinrt_delegate(callback,"));
-    assert!(py.contains("_IObservableVector_Object.method(6).invoke(self._observable_obj"));
+    assert!(py.contains("(_s_IObservableVector_Object[6] or _m_IObservableVector_Object(6)).invoke_obj(self._observable_obj"));
 
     let pyi = common::generate_interface_stub(&interface, &known_types, &delegate_types);
     assert!(

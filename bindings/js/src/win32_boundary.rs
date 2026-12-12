@@ -330,6 +330,42 @@ pub fn win32_invoke(
 }
 
 #[napi]
+pub fn win32_invoke_u32(
+  env: Env,
+  value: &DynWin32Function,
+  #[napi(ts_arg_type = "DynWin32Value[]")] args: Unknown,
+) -> napi::Result<u32> {
+  value.invoke_u32(env, super::specification::arguments(&args)?)
+}
+
+#[napi]
+pub fn win32_invoke_i32(
+  env: Env,
+  value: &DynWin32Function,
+  #[napi(ts_arg_type = "DynWin32Value[]")] args: Unknown,
+) -> napi::Result<i32> {
+  value.invoke_i32(env, super::specification::arguments(&args)?)
+}
+
+#[napi]
+pub fn win32_invoke_bool32(
+  env: Env,
+  value: &DynWin32Function,
+  #[napi(ts_arg_type = "DynWin32Value[]")] args: Unknown,
+) -> napi::Result<bool> {
+  value.invoke_bool32(env, super::specification::arguments(&args)?)
+}
+
+#[napi]
+pub fn win32_invoke_void(
+  env: Env,
+  value: &DynWin32Function,
+  #[napi(ts_arg_type = "DynWin32Value[]")] args: Unknown,
+) -> napi::Result<()> {
+  value.invoke_void(env, super::specification::arguments(&args)?)
+}
+
+#[napi]
 pub fn win32_invoke_with_subsystem(
   env: Env,
   value: &DynWin32Function,

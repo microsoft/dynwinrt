@@ -86,36 +86,271 @@ pub(crate) struct KeyValuePairVtbl {
 }
 
 // ======================================================================
-// Parallel contiguous key/value storage
+// Parallel contiguous key/value storage with O(1) hash index (> 16 keys)
 // ======================================================================
+
+const HASH_INDEX_THRESHOLD: usize = 16;
+const EMPTY_BUCKET: u32 = u32::MAX;
+
+/// Compact open-addressed index mapping scalar/`HSTRING` key hashes to entry indices
+/// in `MapEntries::keys`/`values`, preserving exact insertion/iteration order without
+/// duplicating key allocations.
+struct MapKeyIndex {
+    hash_state: std::collections::hash_map::RandomState,
+    buckets: Vec<u32>,
+}
+
+impl MapKeyIndex {
+    fn bucket_count_for(entry_count: usize) -> std::result::Result<usize, HRESULT> {
+        // Keep load factor <= 70% with power-of-two capacity >= 32.
+        let needed = entry_count
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(6))
+            .map(|v| v / 7)
+            .ok_or(crate::com_helpers::E_OUTOFMEMORY)?;
+        let cap = needed
+            .max(32)
+            .checked_next_power_of_two()
+            .ok_or(crate::com_helpers::E_OUTOFMEMORY)?;
+        Ok(cap)
+    }
+
+    unsafe fn build_for_capacity(
+        keys: &ElementStorage,
+        target_entries: usize,
+    ) -> std::result::Result<Self, HRESULT> {
+        let cap = Self::bucket_count_for(target_entries)?;
+        let mut buckets = vec_with_capacity(cap)?;
+        buckets.resize(cap, EMPTY_BUCKET);
+        let mut index = Self {
+            hash_state: std::collections::hash_map::RandomState::new(),
+            buckets,
+        };
+        for i in 0..keys.len() {
+            index.insert_index(keys, i);
+        }
+        Ok(index)
+    }
+
+    fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
+        let mut buckets = vec_with_capacity(self.buckets.len())?;
+        buckets.extend_from_slice(&self.buckets);
+        Ok(Self {
+            hash_state: self.hash_state.clone(),
+            buckets,
+        })
+    }
+
+    unsafe fn ensure_capacity_for(
+        &mut self,
+        target_entries: usize,
+        keys: &ElementStorage,
+    ) -> std::result::Result<(), HRESULT> {
+        if target_entries.saturating_mul(10) <= self.buckets.len().saturating_mul(7) {
+            return Ok(());
+        }
+        let new_cap = Self::bucket_count_for(target_entries)?;
+        let mut new_buckets = vec_with_capacity(new_cap)?;
+        new_buckets.resize(new_cap, EMPTY_BUCKET);
+        self.buckets = new_buckets;
+        for i in 0..keys.len() {
+            self.insert_index(keys, i);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    unsafe fn find(&self, keys: &ElementStorage, needle: BorrowedItem) -> Option<usize> {
+        let hash = keys.hash_map_key(needle, &self.hash_state)?;
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = self.buckets[slot];
+            if entry == EMPTY_BUCKET {
+                return None;
+            }
+            let entry_idx = entry as usize;
+            if keys.key_equals_at(entry_idx, needle) {
+                return Some(entry_idx);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    unsafe fn insert_index(&mut self, keys: &ElementStorage, index: usize) {
+        let Some(hash) = keys.hash_map_key_at(index, &self.hash_state) else {
+            // NaN keys never match any lookup and do not occupy a hash slot.
+            return;
+        };
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.buckets[slot] != EMPTY_BUCKET {
+            slot = (slot + 1) & mask;
+        }
+        self.buckets[slot] = index as u32;
+    }
+
+    unsafe fn rebuild_in_place(&mut self, keys: &ElementStorage) {
+        self.buckets.fill(EMPTY_BUCKET);
+        for i in 0..keys.len() {
+            self.insert_index(keys, i);
+        }
+    }
+
+    unsafe fn remove_tail_index(
+        &mut self,
+        keys: &ElementStorage,
+        removed_hash: Option<u64>,
+        removed_index: u32,
+    ) {
+        let Some(hash) = removed_hash else {
+            return;
+        };
+        let mask = self.buckets.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        while self.buckets[slot] != EMPTY_BUCKET {
+            if self.buckets[slot] == removed_index {
+                // Backward-shift deletion preserves linear-probe chains with zero tombstones.
+                let mut hole = slot;
+                let mut next = (hole + 1) & mask;
+                while self.buckets[next] != EMPTY_BUCKET {
+                    let candidate = self.buckets[next];
+                    let candidate_hash = keys
+                        .hash_map_key_at(candidate as usize, &self.hash_state)
+                        .expect("indexed entry must be hashable");
+                    let ideal = (candidate_hash as usize) & mask;
+                    let dist_next = next.wrapping_sub(ideal) & mask;
+                    let dist_hole = hole.wrapping_sub(ideal) & mask;
+                    if dist_hole < dist_next {
+                        self.buckets[hole] = candidate;
+                        hole = next;
+                    }
+                    next = (next + 1) & mask;
+                }
+                self.buckets[hole] = EMPTY_BUCKET;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
 
 struct MapEntries {
     keys: ElementStorage,
     values: ElementStorage,
+    key_index: Option<MapKeyIndex>,
 }
 
 impl MapEntries {
+    fn new(keys: ElementStorage, values: ElementStorage) -> Self {
+        Self {
+            keys,
+            values,
+            key_index: None,
+        }
+    }
+
     #[inline]
     fn len(&self) -> usize {
         debug_assert_eq!(self.keys.len(), self.values.len());
         self.keys.len()
     }
 
-    /// Clone keys and values while holding `me.entries` mutex. If cloning values
-    /// fails after cloning keys succeeded, returns `Some(cloned_keys)` so the
-    /// caller can drop it after releasing the mutex.
-    fn try_clone_locked(&self) -> std::result::Result<Self, (HRESULT, Option<ElementStorage>)> {
-        let keys = self.keys.try_clone().map_err(|hr| (hr, None))?;
-        match self.values.try_clone() {
-            Ok(values) => Ok(Self { keys, values }),
-            Err(hr) => Err((hr, Some(keys))),
+    #[inline]
+    unsafe fn find_key(&self, needle: BorrowedItem) -> Option<usize> {
+        if let Some(index) = &self.key_index {
+            index.find(&self.keys, needle)
+        } else {
+            self.keys.find_map_key(needle)
         }
     }
 
+    unsafe fn reserve_for_insert(&mut self) -> std::result::Result<(), HRESULT> {
+        let next_len = self
+            .keys
+            .len()
+            .checked_add(1)
+            .filter(|&len| len < u32::MAX as usize)
+            .ok_or(crate::com_helpers::E_OUTOFMEMORY)?;
+        self.keys.reserve_one()?;
+        self.values.reserve_one()?;
+        if let Some(index) = &mut self.key_index {
+            index.ensure_capacity_for(next_len, &self.keys)?;
+        } else if next_len > HASH_INDEX_THRESHOLD && self.keys.supports_map_hash_index() {
+            self.key_index = Some(MapKeyIndex::build_for_capacity(&self.keys, next_len)?);
+        }
+        Ok(())
+    }
+
+    unsafe fn push_staged_reserved(
+        &mut self,
+        staged_key: StagedElement,
+        staged_value: StagedElement,
+    ) {
+        let new_index = self.keys.len();
+        self.keys.push_staged_reserved(staged_key);
+        self.values.push_staged_reserved(staged_value);
+        if let Some(index) = &mut self.key_index {
+            index.insert_index(&self.keys, new_index);
+        }
+    }
+
+    unsafe fn remove_with_slots(
+        &mut self,
+        index: usize,
+        key_slot: RemovalSlot,
+        value_slot: RemovalSlot,
+    ) -> (OwnedElement, OwnedElement) {
+        let is_tail = index + 1 == self.keys.len();
+        let tail_hash = if is_tail {
+            self.key_index
+                .as_ref()
+                .and_then(|idx| self.keys.hash_map_key_at(index, &idx.hash_state))
+        } else {
+            None
+        };
+        let removed_key = self.keys.remove_with_slot(index, key_slot);
+        let removed_value = self.values.remove_with_slot(index, value_slot);
+        if self.keys.len() <= HASH_INDEX_THRESHOLD {
+            self.key_index = None;
+        } else if let Some(key_index) = &mut self.key_index {
+            if is_tail {
+                key_index.remove_tail_index(&self.keys, tail_hash, index as u32);
+            } else {
+                key_index.rebuild_in_place(&self.keys);
+            }
+        }
+        (removed_key, removed_value)
+    }
+
+    /// Clone hash index, keys, and values while holding `me.entries` mutex.
+    /// Clones the pure-Rust `key_index` first so any COM-bearing `ElementStorage`
+    /// is never dropped while the mutex is held (returning `Some(cloned_keys)` on
+    /// value-clone failure so the caller drops it after releasing the mutex).
+    fn try_clone_locked(&self) -> std::result::Result<Self, (HRESULT, Option<ElementStorage>)> {
+        let key_index = match &self.key_index {
+            Some(index) => Some(index.try_clone().map_err(|hr| (hr, None))?),
+            None => None,
+        };
+        let keys = self.keys.try_clone().map_err(|hr| (hr, None))?;
+        let values = match self.values.try_clone() {
+            Ok(values) => values,
+            Err(hr) => return Err((hr, Some(keys))),
+        };
+        Ok(Self {
+            keys,
+            values,
+            key_index,
+        })
+    }
+
     fn take_all(&mut self) -> Self {
+        self.key_index = None;
         Self {
             keys: self.keys.take_all(),
             values: self.values.take_all(),
+            key_index: None,
         }
     }
 
@@ -278,7 +513,7 @@ impl SingleThreadedMap {
         }
         let me = Self::from_map_ptr(this);
         let entries = lock_or!(me.entries, E_FAIL);
-        match entries.keys.find_map_key(key) {
+        match entries.find_key(key) {
             Some(i) => match entries.values.write_out(i, result.cast::<u8>()) {
                 Ok(()) => S_OK,
                 Err(hr) => hr,
@@ -314,7 +549,7 @@ impl SingleThreadedMap {
         }
         let me = Self::from_map_ptr(this);
         let entries = lock_or!(me.entries, E_FAIL);
-        *result = entries.keys.find_map_key(key).is_some();
+        *result = entries.find_key(key).is_some();
         S_OK
     }
 
@@ -395,20 +630,17 @@ impl SingleThreadedMap {
         };
         let (hr, unused_key, unused_value, displaced) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
-            match entries.keys.find_map_key(key) {
+            match entries.find_key(key) {
                 Some(i) => {
                     let old_value = entries.values.replace_staged_infallible(i, staged_value);
                     *replaced = true;
                     (S_OK, Some(staged_key), None, Some(old_value))
                 }
                 None => {
-                    if let Err(hr) = entries.keys.reserve_one() {
-                        (hr, Some(staged_key), Some(staged_value), None)
-                    } else if let Err(hr) = entries.values.reserve_one() {
+                    if let Err(hr) = entries.reserve_for_insert() {
                         (hr, Some(staged_key), Some(staged_value), None)
                     } else {
-                        entries.keys.push_staged_reserved(staged_key);
-                        entries.values.push_staged_reserved(staged_value);
+                        entries.push_staged_reserved(staged_key, staged_value);
                         *replaced = false;
                         (S_OK, None, None, None)
                     }
@@ -438,11 +670,10 @@ impl SingleThreadedMap {
         };
         let (hr, removed) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
-            match entries.keys.find_map_key(key) {
+            match entries.find_key(key) {
                 Some(i) => {
-                    let removed_key = entries.keys.remove_with_slot(i, key_slot);
-                    let removed_value = entries.values.remove_with_slot(i, value_slot);
-                    (S_OK, Some((removed_key, removed_value)))
+                    let pair = entries.remove_with_slots(i, key_slot, value_slot);
+                    (S_OK, Some(pair))
                 }
                 None => (E_BOUNDS, None),
             }
@@ -570,7 +801,7 @@ impl SingleThreadedMapView {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
-        match me.entries.keys.find_map_key(key) {
+        match me.entries.find_key(key) {
             Some(i) => match me.entries.values.write_out(i, result.cast::<u8>()) {
                 Ok(()) => S_OK,
                 Err(hr) => hr,
@@ -605,7 +836,7 @@ impl SingleThreadedMapView {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
-        *result = me.entries.keys.find_map_key(key).is_some();
+        *result = me.entries.find_key(key).is_some();
         S_OK
     }
 
@@ -721,10 +952,10 @@ pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> I
         values.push(value);
     }
     let spec = ElementSpec::raw_object();
-    let entries = MapEntries {
-        keys: ElementStorage::from_objects(keys),
-        values: ElementStorage::from_objects(values),
-    };
+    let entries = MapEntries::new(
+        ElementStorage::from_objects(keys),
+        ElementStorage::from_objects(values),
+    );
     new_map(entries, spec.clone(), spec, iids, None)
 }
 
@@ -760,34 +991,78 @@ pub fn create_map_from_values(
     }
     let vtables = MapVtables::for_plans(&key_plan, &value_plan)?;
 
-    let mut keys = ElementStorage::with_capacity(key_plan.spec().clone(), entries.len())
+    let keys = ElementStorage::with_capacity(key_plan.spec().clone(), entries.len())
         .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-    let mut values = ElementStorage::with_capacity(value_plan.spec().clone(), entries.len())
+    let values = ElementStorage::with_capacity(value_plan.spec().clone(), entries.len())
         .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    let mut map_entries = MapEntries::new(keys, values);
     for (key, value) in entries {
         let key_input = key_plan.validate_input(key)?;
         let value_input = value_plan.validate_input(value)?;
-        if let Some(index) = unsafe { keys.find_map_key(key_input.as_borrowed()) } {
-            let _displaced = values
+        if let Some(index) = unsafe { map_entries.find_key(key_input.as_borrowed()) } {
+            let _displaced = map_entries
+                .values
                 .replace_from_validated(index, value_input)
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
         } else {
-            keys.push_validated(key_input)
+            let new_index = map_entries.keys.len();
+            if map_entries.key_index.is_some() {
+                unsafe {
+                    map_entries
+                        .key_index
+                        .as_mut()
+                        .unwrap()
+                        .ensure_capacity_for(new_index + 1, &map_entries.keys)
+                }
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-            values
+            } else if new_index + 1 > HASH_INDEX_THRESHOLD
+                && map_entries.keys.supports_map_hash_index()
+            {
+                let target = entries.len().max(new_index + 1);
+                map_entries.key_index = Some(
+                    unsafe { MapKeyIndex::build_for_capacity(&map_entries.keys, target) }.map_err(
+                        |hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)),
+                    )?,
+                );
+            }
+            map_entries
+                .keys
+                .push_validated(key_input)
+                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+            map_entries
+                .values
                 .push_validated(value_input)
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+            if let Some(index) = &mut map_entries.key_index {
+                unsafe { index.insert_index(&map_entries.keys, new_index) };
+            }
         }
     }
     crate::apartment::ensure_winrt_apartment()?;
 
     Ok(new_map(
-        MapEntries { keys, values },
+        map_entries,
         key_plan.spec().clone(),
         value_plan.spec().clone(),
         iids,
         vtables,
     ))
+}
+
+/// Create a checked `IMap<K, V>` COM object and wrap it with verified provenance
+/// for its offset-0 `IIterable<IKeyValuePair<K, V>>` (`IInspectable`-rooted) vtable.
+pub fn create_map_value_from_values(
+    entries: &[(crate::WinRTValue, crate::WinRTValue)],
+    key_type: &crate::TypeHandle,
+    value_type: &crate::TypeHandle,
+    iids: MapIids,
+) -> crate::Result<crate::WinRTValue> {
+    let iterable_iid = iids.iterable;
+    let map = create_map_from_values(entries, key_type, value_type, iids)?;
+    // Safety: `SingleThreadedMap` is a Rust `#[repr(C)]` struct whose offset-0
+    // vtable is `ITERABLE_VTBL` (inheriting `IInspectableVtbl`) and `create_map_from_values`
+    // validated `iids == key_type.table().map_iids(key_type, value_type)`.
+    Ok(unsafe { crate::WinRTValue::object_from_verified_abi(map, iterable_iid, true) })
 }
 
 fn new_map(
@@ -925,5 +1200,146 @@ mod tests {
         assert_eq!(key, "mykey");
         let _ = unsafe { IUnknown::from_raw(val_ptr) };
         let _ = unsafe { IUnknown::from_raw(kvp_ptr) };
+    }
+
+    #[test]
+    fn single_threaded_map_hash_index_large_hstring_and_scalar_preserve_order() {
+        use windows_collections::{IMap, IMapView};
+        use windows_core::HSTRING;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+
+        // 1. IMap<HSTRING, i32> with 80 entries (> 64): exercise threshold crossing,
+        //    rehashing, lookup, replacement, GetView snapshot, tail/middle/head removal,
+        //    re-insertion, exact iteration order, and down-transition <= 16.
+        let iids = table.map_iids(&table.hstring(), &table.i32_type());
+        let raw_map =
+            create_map_from_values(&[], &table.hstring(), &table.i32_type(), iids.clone()).unwrap();
+        let map_obj = unsafe { &*(raw_map.as_raw() as *const SingleThreadedMap) };
+        let map: IMap<HSTRING, i32> = raw_map.cast().unwrap();
+
+        let mut expected: Vec<(String, i32)> = Vec::new();
+        for i in 0..80 {
+            let k = if i == 0 {
+                String::new()
+            } else {
+                format!("key-{i:03}")
+            };
+            let v = i * 10;
+            let replaced = map.Insert(&HSTRING::from(&k), v).unwrap();
+            assert!(!replaced);
+            expected.push((k, v));
+            let has_index = map_obj.entries.lock().unwrap().key_index.is_some();
+            assert_eq!(has_index, (i + 1) as usize > HASH_INDEX_THRESHOLD);
+        }
+        assert_eq!(map.Size().unwrap(), 80);
+
+        for (k, v) in &expected {
+            assert!(map.HasKey(&HSTRING::from(k)).unwrap());
+            assert_eq!(map.Lookup(&HSTRING::from(k)).unwrap(), *v);
+        }
+        assert!(!map.HasKey(&HSTRING::from("missing-key")).unwrap());
+        assert!(map.Lookup(&HSTRING::from("missing-key")).is_err());
+
+        // Replace an existing entry in the middle: value updates, position MUST NOT move.
+        assert!(map.Insert(&HSTRING::from("key-040"), 9999).unwrap());
+        expected[40].1 = 9999;
+        assert_eq!(map.Lookup(&HSTRING::from("key-040")).unwrap(), 9999);
+
+        // Snapshot via GetView inherits the hash index and stays isolated from later mutations.
+        let view: IMapView<HSTRING, i32> = map.GetView().unwrap();
+        assert_eq!(view.Size().unwrap(), 80);
+        assert_eq!(view.Lookup(&HSTRING::from("key-040")).unwrap(), 9999);
+        assert_eq!(view.Lookup(&HSTRING::from("")).unwrap(), 0);
+        assert_eq!(view.Lookup(&HSTRING::from("key-079")).unwrap(), 790);
+
+        // Remove tail (exercises O(1) backward-shift deletion), middle, and head entries.
+        map.Remove(&HSTRING::from("key-079")).unwrap();
+        expected.pop();
+        map.Remove(&HSTRING::from("key-025")).unwrap();
+        expected.remove(25);
+        map.Remove(&HSTRING::from("")).unwrap();
+        expected.remove(0);
+
+        // Re-inserting a removed key appends at the end.
+        assert!(!map.Insert(&HSTRING::from("key-025"), 2525).unwrap());
+        expected.push(("key-025".into(), 2525));
+
+        assert_eq!(map.Size().unwrap(), expected.len() as u32);
+        for (k, v) in &expected {
+            assert_eq!(map.Lookup(&HSTRING::from(k)).unwrap(), *v);
+        }
+        assert!(!map.HasKey(&HSTRING::from("key-079")).unwrap());
+        assert!(!map.HasKey(&HSTRING::from("")).unwrap());
+
+        // Exact iteration order must match insertion order.
+        let iterated: Vec<(String, i32)> = map
+            .clone()
+            .into_iter()
+            .map(|pair| (pair.Key().unwrap().to_string(), pair.Value().unwrap()))
+            .collect();
+        assert_eq!(iterated, expected);
+
+        // Snapshot view still has all original 80 entries intact.
+        assert_eq!(view.Size().unwrap(), 80);
+        assert!(view.HasKey(&HSTRING::from("key-079")).unwrap());
+        assert!(view.HasKey(&HSTRING::from("")).unwrap());
+
+        // Removing down to <= 16 drops the hash index cleanly while preserving lookups.
+        while expected.len() > HASH_INDEX_THRESHOLD {
+            let (k, _) = expected.pop().unwrap();
+            map.Remove(&HSTRING::from(&k)).unwrap();
+        }
+        assert!(map_obj.entries.lock().unwrap().key_index.is_none());
+        for (k, v) in &expected {
+            assert_eq!(map.Lookup(&HSTRING::from(k)).unwrap(), *v);
+        }
+        map.Clear().unwrap();
+        assert_eq!(map.Size().unwrap(), 0);
+        assert!(map_obj.entries.lock().unwrap().key_index.is_none());
+
+        // 2. Constructor with > 64 scalar i32 keys including duplicates (last value wins at first pos).
+        let int_iids = table.map_iids(&table.i32_type(), &table.i32_type());
+        let mut pairs: Vec<(crate::WinRTValue, crate::WinRTValue)> = (0..70)
+            .map(|i| (crate::WinRTValue::I32(i * 3), crate::WinRTValue::I32(i)))
+            .collect();
+        pairs.push((crate::WinRTValue::I32(30), crate::WinRTValue::I32(777)));
+        let int_raw =
+            create_map_from_values(&pairs, &table.i32_type(), &table.i32_type(), int_iids).unwrap();
+        let int_map: IMap<i32, i32> = int_raw.cast().unwrap();
+        assert_eq!(int_map.Size().unwrap(), 70);
+        assert_eq!(int_map.Lookup(30).unwrap(), 777);
+        let int_iter: Vec<(i32, i32)> = int_map
+            .into_iter()
+            .map(|p| (p.Key().unwrap(), p.Value().unwrap()))
+            .collect();
+        assert_eq!(int_iter[10], (30, 777));
+        assert_eq!(int_iter[69], (207, 69));
+
+        // 3. Constructor with > 64 f64 keys: -0.0 == +0.0 coalescing and NaN != NaN!
+        let f64_iids = table.map_iids(&table.f64_type(), &table.i32_type());
+        let mut fpairs: Vec<(crate::WinRTValue, crate::WinRTValue)> = (1..=65)
+            .map(|i| {
+                (
+                    crate::WinRTValue::F64(f64::from(i)),
+                    crate::WinRTValue::I32(i),
+                )
+            })
+            .collect();
+        fpairs.push((crate::WinRTValue::F64(0.0), crate::WinRTValue::I32(100)));
+        fpairs.push((crate::WinRTValue::F64(-0.0), crate::WinRTValue::I32(200)));
+        fpairs.push((
+            crate::WinRTValue::F64(f64::NAN),
+            crate::WinRTValue::I32(300),
+        ));
+        let f64_raw =
+            create_map_from_values(&fpairs, &table.f64_type(), &table.i32_type(), f64_iids)
+                .unwrap();
+        let f64_map: IMap<f64, i32> = f64_raw.cast().unwrap();
+        assert_eq!(f64_map.Size().unwrap(), 67);
+        assert_eq!(f64_map.Lookup(0.0).unwrap(), 200);
+        assert_eq!(f64_map.Lookup(-0.0).unwrap(), 200);
+        assert!(!f64_map.HasKey(f64::NAN).unwrap());
     }
 }

@@ -591,7 +591,7 @@ impl Reader<'_> {
     }
 
     fn unbox_object(&self, py: Python<'_>, object: IUnknown, depth: usize) -> PyResult<Py<PyAny>> {
-        let value = WinRTValue::Object(object);
+        let value = WinRTValue::object(object);
         let (result, agile) = detach_native(py, &value, |value| {
             let result = dynwinrt::unbox_property_value(value)?;
             let agile = match &result {
@@ -1507,7 +1507,9 @@ impl Boxer<'_> {
                 Boxed::Existing(object) => {
                     let pinned = live(&object, "to_winrt_object()", InputSlot::Element(index))?;
                     match &pinned {
-                        WinRTValue::Object(obj) => (!obj.as_raw().is_null()).then(|| obj.clone()),
+                        WinRTValue::Object(obj) => {
+                            (!obj.as_raw().is_null()).then(|| obj.as_unknown().clone())
+                        }
                         WinRTValue::Async(info) => {
                             detach_native(py, info, |info| info.info.cast::<IUnknown>().ok())
                         }

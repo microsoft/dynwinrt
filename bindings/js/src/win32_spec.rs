@@ -362,6 +362,9 @@ pub(super) fn arguments<'a>(value: &'a Unknown) -> napi::Result<Vec<&'a DynWin32
   }
   let mut count = 0;
   napi::check_status!(unsafe { sys::napi_get_array_length(env, raw, &mut count) })?;
+  if count == 0 {
+    return Ok(Vec::new());
+  }
   if count > 1024 {
     return Err(napi::Error::from_reason(
       "Win32 argument count exceeds the 1024 limit",

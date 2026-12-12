@@ -7,6 +7,8 @@ pub mod com_metadata;
 mod contract_registry;
 mod documented_nulls;
 pub mod meta;
+#[doc(hidden)]
+pub mod parallel;
 #[cfg(test)]
 mod test_metadata;
 pub mod types;

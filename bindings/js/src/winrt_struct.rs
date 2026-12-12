@@ -1,11 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use crate::{com_input, js_numbers::*, DynWinRTType, DynWinRTValue, WinGUID};
+use crate::{com_input, js_numbers::*, utf16::JsHString, DynWinRTType, DynWinRTValue, WinGUID};
 use napi::bindgen_prelude::{BigInt, Either};
 use napi_derive::napi;
 use std::mem;
-use windows::core::HSTRING;
 
 native_class! {
   pub struct DynWinRTStruct(
@@ -285,26 +284,30 @@ impl DynWinRTStruct {
 
   // -- Non-blittable field access --
 
-  #[napi]
-  pub fn get_hstring(&self, index: f64) -> napi::Result<String> {
+  #[napi(ts_return_type = "string")]
+  pub fn get_hstring(&self, index: f64) -> napi::Result<JsHString> {
     let index = self.checked_field_index(index, "getHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
     self
       .data()?
       .get_field_hstring(index)
-      .map(|value| value.to_string())
+      .map(JsHString)
       .map_err(|error| napi::Error::from_reason(error.message()))
   }
 
   #[napi]
-  pub fn set_hstring(&mut self, index: f64, value: String) -> napi::Result<()> {
+  pub fn set_hstring(
+    &mut self,
+    index: f64,
+    #[napi(ts_arg_type = "string")] value: JsHString,
+  ) -> napi::Result<()> {
     let index = self.checked_field_index(index, "setHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
     self
       .data_mut()?
-      .set_field_hstring(index, HSTRING::from(value))
+      .set_field_hstring(index, value.0)
       .map_err(|error| napi::Error::from_reason(error.message()))
   }
 
@@ -368,7 +371,7 @@ impl DynWinRTStruct {
       .map_err(|error| napi::Error::from_reason(error.message()))?
     {
       Some(object) => {
-        let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+        let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
         if let Some(inputs) = &self.1[index] {
           value.set_input_bindings(Some(inputs.copy_bookkeeping()));
         }
@@ -380,15 +383,15 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn set_object(&mut self, index: f64, value: &DynWinRTValue) -> napi::Result<()> {
-    let native = value.checked_winrt_value()?;
+    let is_null = value.checked_winrt_value()?.is_null_object();
     let index = self.checked_field_index(index, "setObject", "WinRT object", |kind| {
       kind.is_com_pointer()
     })?;
     let inputs = com_input::InputBindings::inherit(&[value]);
-    let object = if native.is_null_object() {
+    let object = if is_null {
       None
     } else {
-      Some(native.as_object().ok_or_else(|| {
+      Some(value.checked_as_object()?.ok_or_else(|| {
         napi::Error::from_reason("setObject requires a WinRT object or null value")
       })?)
     };
@@ -404,8 +407,8 @@ impl DynWinRTStruct {
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
-    let mut value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
-    if value.input_bindings().is_some() {
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
+    if value.has_input_bindings() {
       value.set_input_bindings(Some(com_input::InputBindings::fields(&self.1)));
     }
     Ok(value)

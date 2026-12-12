@@ -1377,7 +1377,7 @@ impl Drop for Tracked {
 fn tracked_value(dropped: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> WinRTValue {
     let source: windows::Foundation::IClosable = Tracked(dropped.clone()).into();
     // This owns the real IClosable view; collection preparation must QI to IStringable.
-    WinRTValue::Object(unsafe { IUnknown::from_raw(source.into_raw()) })
+    WinRTValue::object(unsafe { IUnknown::from_raw(source.into_raw()) })
 }
 
 #[test]
@@ -1411,7 +1411,7 @@ fn nonstruct_collection_comparison_preserves_content_and_identity() {
     let other: IStringable = Tracked(dropped.clone()).into();
     assert_eq!(first.ToString().unwrap(), other.ToString().unwrap());
     let typ = table.interface(IStringable::IID);
-    let value = WinRTValue::Object(first.cast().unwrap());
+    let value = WinRTValue::object(first.cast().unwrap());
     let object =
         create_vector_from_values(std::slice::from_ref(&value), &typ, table.vector_iids(&typ))
             .unwrap();

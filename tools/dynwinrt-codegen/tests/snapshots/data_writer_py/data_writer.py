@@ -3,11 +3,12 @@ from __future__ import annotations
 from ._runtime import (
     Sequence, TYPE_CHECKING, UUID, WinGUID, datetime, timedelta, DynWinRTType,
     DynWinRTMethodSig, DynWinRTValue, DynWinRTArray, DynWinRTStruct, _RuntimeClassBase,
-    _InterfaceBase, _dynwinrt_activation_factory, _dynwinrt_ctor_error, _property,
-    _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_can_cast, _dynwinrt_datetime_to_ticks,
-    _dynwinrt_enum, _dynwinrt_guid, _dynwinrt_legacy_call, _dynwinrt_ticks_to_datetime,
-    _dynwinrt_ticks_to_timedelta, _dynwinrt_timedelta_to_ticks, _dynwinrt_symbol,
-    _dynwinrt_track_projected,
+    _InterfaceBase, _dynwinrt_activate_instance, _dynwinrt_cached_factory,
+    _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap,
+    _dynwinrt_ctor_error, _property, _dynwinrt_array, _dynwinrt_bind_overload,
+    _dynwinrt_can_cast, _dynwinrt_datetime_to_ticks, _dynwinrt_enum, _dynwinrt_guid,
+    _dynwinrt_legacy_call, _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta,
+    _dynwinrt_timedelta_to_ticks, _dynwinrt_symbol, _dynwinrt_track_projected,
 )
 from dynwinrt import WinRTCoroutine
 from dynwinrt.dynwinrt import _DynWinRTAsync
@@ -24,43 +25,73 @@ IID_IClosable = WinGUID.parse('30d5a829-7fa4-4026-83bb-d75bae4ea99e')
 IID_ARG_Windows_Storage_Streams_IBuffer = WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')
 IID_ARG_Windows_Storage_Streams_IOutputStream = WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da')
 
-_IDataWriter = DynWinRTType.register_interface(
-    "IDataWriter", IID_IDataWriter) \
-    .add_method("get_UnstoredBufferLength", DynWinRTMethodSig().add_out(DynWinRTType.u32_type())) \
-    .add_method("get_UnicodeEncoding", DynWinRTMethodSig().add_out(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2]))) \
-    .add_method("put_UnicodeEncoding", DynWinRTMethodSig().add_in(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2]))) \
-    .add_method("get_ByteOrder", DynWinRTMethodSig().add_out(DynWinRTType.enum_type('Windows.Storage.Streams.ByteOrder', ['LittleEndian', 'BigEndian'], [0, 1]))) \
-    .add_method("put_ByteOrder", DynWinRTMethodSig().add_in(DynWinRTType.enum_type('Windows.Storage.Streams.ByteOrder', ['LittleEndian', 'BigEndian'], [0, 1]))) \
-    .add_method("WriteByte", DynWinRTMethodSig().add_in(DynWinRTType.u8_type())) \
-    .add_method("WriteBytes", DynWinRTMethodSig().add_in(DynWinRTType.array_type(DynWinRTType.u8_type()))) \
-    .add_method("WriteBuffer", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')))) \
-    .add_method("WriteBufferRange", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))).add_in(DynWinRTType.u32_type()).add_in(DynWinRTType.u32_type())) \
-    .add_method("WriteBoolean", DynWinRTMethodSig().add_in(DynWinRTType.bool_type())) \
-    .add_method("WriteGuid", DynWinRTMethodSig().add_in(DynWinRTType.guid_type())) \
-    .add_method("WriteInt16", DynWinRTMethodSig().add_in(DynWinRTType.i16_type())) \
-    .add_method("WriteInt32", DynWinRTMethodSig().add_in(DynWinRTType.i32_type())) \
-    .add_method("WriteInt64", DynWinRTMethodSig().add_in(DynWinRTType.i64_type())) \
-    .add_method("WriteUInt16", DynWinRTMethodSig().add_in(DynWinRTType.u16_type())) \
-    .add_method("WriteUInt32", DynWinRTMethodSig().add_in(DynWinRTType.u32_type())) \
-    .add_method("WriteUInt64", DynWinRTMethodSig().add_in(DynWinRTType.u64_type())) \
-    .add_method("WriteSingle", DynWinRTMethodSig().add_in(DynWinRTType.f32_type())) \
-    .add_method("WriteDouble", DynWinRTMethodSig().add_in(DynWinRTType.f64_type())) \
-    .add_method("WriteDateTime", DynWinRTMethodSig().add_in(DynWinRTType.struct_type('Windows.Foundation.DateTime', [DynWinRTType.i64_type()]))) \
-    .add_method("WriteTimeSpan", DynWinRTMethodSig().add_in(DynWinRTType.struct_type('Windows.Foundation.TimeSpan', [DynWinRTType.i64_type()]))) \
-    .add_method("WriteString", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type())) \
-    .add_method("MeasureString", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type())) \
-    .add_method("StoreAsync", DynWinRTMethodSig().add_out(DynWinRTType.i_async_operation(DynWinRTType.u32_type()))) \
-    .add_method("FlushAsync", DynWinRTMethodSig().add_out(DynWinRTType.i_async_operation(DynWinRTType.bool_type()))) \
-    .add_method("DetachBuffer", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')))) \
-    .add_method("DetachStream", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))))
+_c_IDataWriter = None
+_s_IDataWriter = [None] * 33
 
-_IDataWriterFactory = DynWinRTType.register_interface(
-    "IDataWriterFactory", IID_IDataWriterFactory) \
-    .add_method("CreateDataWriter", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))).add_out(DynWinRTType.runtime_class('Windows.Storage.Streams.DataWriter', DynWinRTType.interface(WinGUID.parse('64b89265-d341-4922-b38a-dd4af8808c4e')))))
+def _get_IDataWriter():
+    global _c_IDataWriter
+    if _c_IDataWriter is None:
+        _c_IDataWriter = (
+            DynWinRTType.register_interface("IDataWriter", IID_IDataWriter)
+            .add_method("get_UnstoredBufferLength", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+            .add_method("get_UnicodeEncoding", DynWinRTMethodSig().add_out(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2])))
+            .add_method("put_UnicodeEncoding", DynWinRTMethodSig().add_in(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2])))
+            .add_method("get_ByteOrder", DynWinRTMethodSig().add_out(DynWinRTType.enum_type('Windows.Storage.Streams.ByteOrder', ['LittleEndian', 'BigEndian'], [0, 1])))
+            .add_method("put_ByteOrder", DynWinRTMethodSig().add_in(DynWinRTType.enum_type('Windows.Storage.Streams.ByteOrder', ['LittleEndian', 'BigEndian'], [0, 1])))
+            .add_method("WriteByte", DynWinRTMethodSig().add_in(DynWinRTType.u8_type()))
+            .add_method("WriteBytes", DynWinRTMethodSig().add_in(DynWinRTType.array_type(DynWinRTType.u8_type())))
+            .add_method("WriteBuffer", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))))
+            .add_method("WriteBufferRange", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))).add_in(DynWinRTType.u32_type()).add_in(DynWinRTType.u32_type()))
+            .add_method("WriteBoolean", DynWinRTMethodSig().add_in(DynWinRTType.bool_type()))
+            .add_method("WriteGuid", DynWinRTMethodSig().add_in(DynWinRTType.guid_type()))
+            .add_method("WriteInt16", DynWinRTMethodSig().add_in(DynWinRTType.i16_type()))
+            .add_method("WriteInt32", DynWinRTMethodSig().add_in(DynWinRTType.i32_type()))
+            .add_method("WriteInt64", DynWinRTMethodSig().add_in(DynWinRTType.i64_type()))
+            .add_method("WriteUInt16", DynWinRTMethodSig().add_in(DynWinRTType.u16_type()))
+            .add_method("WriteUInt32", DynWinRTMethodSig().add_in(DynWinRTType.u32_type()))
+            .add_method("WriteUInt64", DynWinRTMethodSig().add_in(DynWinRTType.u64_type()))
+            .add_method("WriteSingle", DynWinRTMethodSig().add_in(DynWinRTType.f32_type()))
+            .add_method("WriteDouble", DynWinRTMethodSig().add_in(DynWinRTType.f64_type()))
+            .add_method("WriteDateTime", DynWinRTMethodSig().add_in(DynWinRTType.struct_type('Windows.Foundation.DateTime', [DynWinRTType.i64_type()])))
+            .add_method("WriteTimeSpan", DynWinRTMethodSig().add_in(DynWinRTType.struct_type('Windows.Foundation.TimeSpan', [DynWinRTType.i64_type()])))
+            .add_method("WriteString", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type()))
+            .add_method("MeasureString", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type()))
+            .add_method("StoreAsync", DynWinRTMethodSig().add_out(DynWinRTType.i_async_operation(DynWinRTType.u32_type())))
+            .add_method("FlushAsync", DynWinRTMethodSig().add_out(DynWinRTType.i_async_operation(DynWinRTType.bool_type())))
+            .add_method("DetachBuffer", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))))
+            .add_method("DetachStream", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))))
+        )
+    return _c_IDataWriter
 
-_IClosable = DynWinRTType.register_interface(
-    "IClosable", IID_IClosable) \
-    .add_method("Close", DynWinRTMethodSig())
+_m_IDataWriter = _dynwinrt_make_slot_getter(_s_IDataWriter, _get_IDataWriter)
+
+_c_IDataWriterFactory = None
+_s_IDataWriterFactory = [None] * 7
+
+def _get_IDataWriterFactory():
+    global _c_IDataWriterFactory
+    if _c_IDataWriterFactory is None:
+        _c_IDataWriterFactory = (
+            DynWinRTType.register_interface("IDataWriterFactory", IID_IDataWriterFactory)
+            .add_method("CreateDataWriter", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))).add_out(DynWinRTType.runtime_class('Windows.Storage.Streams.DataWriter', DynWinRTType.interface(WinGUID.parse('64b89265-d341-4922-b38a-dd4af8808c4e')))))
+        )
+    return _c_IDataWriterFactory
+
+_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory)
+
+_c_IClosable = None
+_s_IClosable = [None] * 7
+
+def _get_IClosable():
+    global _c_IClosable
+    if _c_IClosable is None:
+        _c_IClosable = (
+            DynWinRTType.register_interface("IClosable", IID_IClosable)
+            .add_method("Close", DynWinRTMethodSig())
+        )
+    return _c_IClosable
+
+_m_IClosable = _dynwinrt_make_slot_getter(_s_IClosable, _get_IClosable)
 
 
 def unpack_date_time(v: DynWinRTValue) -> datetime:
@@ -131,40 +162,44 @@ class DataWriter(_RuntimeClassBase):
 
     @staticmethod
     def _get_f_IDataWriterFactory():
-        return DynWinRTValue.activation_factory('Windows.Storage.Streams.DataWriter').cast(IID_IDataWriterFactory)
+        return _dynwinrt_cached_factory('Windows.Storage.Streams.DataWriter', IID_IDataWriterFactory)
 
     @staticmethod
     def create_default() -> 'DataWriter':
-        return DataWriter._from_native(_dynwinrt_activation_factory().method(6).invoke(DynWinRTValue.activation_factory('Windows.Storage.Streams.DataWriter'), []))
+        return DataWriter._from_native(_dynwinrt_activate_instance('Windows.Storage.Streams.DataWriter'))
 
 
     @staticmethod
     def create_data_writer(output_stream: 'IOutputStream') -> 'DataWriter':
-        return DataWriter._from_native(_IDataWriterFactory.method(6).invoke(DataWriter._get_f_IDataWriterFactory(), [getattr(output_stream, '_obj', output_stream)]))
+        _factory = DataWriter._get_f_IDataWriterFactory()
+        try:
+            return _dynwinrt_exact_wrap(DataWriter, (_s_IDataWriterFactory[6] or _m_IDataWriterFactory(6)).invoke_obj(_factory, getattr(output_stream, '_obj', output_stream)), closable=True, full_name='Windows.Storage.Streams.DataWriter')
+        finally:
+            _factory.release()
 
     @_property
     def unstored_buffer_length(self) -> int:
-        return _IDataWriter.method(6).invoke(self._obj, []).to_u32()
+        return (_s_IDataWriter[6] or _m_IDataWriter(6)).get_u32(self._obj)
 
     @_property
     def unicode_encoding(self) -> 'UnicodeEncoding':
-        return _dynwinrt_enum('windows__storage__streams__unicode_encoding', 'UnicodeEncoding', _IDataWriter.method(7).invoke(self._obj, []).to_number())
+        return _dynwinrt_enum('windows__storage__streams__unicode_encoding', 'UnicodeEncoding', (_s_IDataWriter[7] or _m_IDataWriter(7)).get_i32(self._obj))
 
     @_property
     def byte_order(self) -> 'ByteOrder':
-        return _dynwinrt_enum('windows__storage__streams__byte_order', 'ByteOrder', _IDataWriter.method(9).invoke(self._obj, []).to_number())
+        return _dynwinrt_enum('windows__storage__streams__byte_order', 'ByteOrder', (_s_IDataWriter[9] or _m_IDataWriter(9)).get_i32(self._obj))
 
     def write_byte(self, value: int) -> None:
-        _IDataWriter.method(11).invoke(self._obj, [DynWinRTValue.from_u8(value)])
+        (_s_IDataWriter[11] or _m_IDataWriter(11)).invoke(self._obj, [DynWinRTValue.from_u8(value)])
 
     def write_bytes(self, value: DynWinRTArray | bytes | bytearray | memoryview | Sequence[int]) -> None:
-        _IDataWriter.method(12).invoke(self._obj, [_dynwinrt_array(value, lambda item: DynWinRTValue.from_u8(item), DynWinRTType.u8_type(), True)])
+        (_s_IDataWriter[12] or _m_IDataWriter(12)).invoke(self._obj, [_dynwinrt_array(value, lambda item: DynWinRTValue.from_u8(item), DynWinRTType.u8_type(), True)])
 
     def _write_buffer_13(self, buffer: 'IBuffer') -> None:
-        _IDataWriter.method(13).invoke(self._obj, [getattr(buffer, '_obj', buffer)])
+        (_s_IDataWriter[13] or _m_IDataWriter(13)).set_obj(self._obj, getattr(buffer, '_obj', buffer))
 
     def _write_buffer_14(self, buffer: 'IBuffer', start: int, count: int) -> None:
-        _IDataWriter.method(14).invoke(self._obj, [getattr(buffer, '_obj', buffer), DynWinRTValue.from_u32(start), DynWinRTValue.from_u32(count)])
+        (_s_IDataWriter[14] or _m_IDataWriter(14)).invoke(self._obj, [getattr(buffer, '_obj', buffer), DynWinRTValue.from_u32(start), DynWinRTValue.from_u32(count)])
 
     def write_buffer(self, *args, **kwargs):
         _bound = _dynwinrt_bind_overload(('buffer',), args, kwargs)
@@ -182,66 +217,66 @@ class DataWriter(_RuntimeClassBase):
         return _dynwinrt_legacy_call(self._write_buffer_13, ('buffer',), args, kwargs, 'write_buffer')
 
     def write_boolean(self, value: bool) -> None:
-        _IDataWriter.method(15).invoke(self._obj, [DynWinRTValue.from_bool(value)])
+        (_s_IDataWriter[15] or _m_IDataWriter(15)).set_bool(self._obj, value)
 
     def write_guid(self, value: UUID) -> None:
-        _IDataWriter.method(16).invoke(self._obj, [DynWinRTValue.from_guid(_dynwinrt_guid(value))])
+        (_s_IDataWriter[16] or _m_IDataWriter(16)).invoke(self._obj, [DynWinRTValue.from_guid(_dynwinrt_guid(value))])
 
     def write_int16(self, value: int) -> None:
-        _IDataWriter.method(17).invoke(self._obj, [DynWinRTValue.from_i16(value)])
+        (_s_IDataWriter[17] or _m_IDataWriter(17)).invoke(self._obj, [DynWinRTValue.from_i16(value)])
 
     def write_int32(self, value: int) -> None:
-        _IDataWriter.method(18).invoke(self._obj, [DynWinRTValue.from_i32(value)])
+        (_s_IDataWriter[18] or _m_IDataWriter(18)).set_i32(self._obj, value)
 
     def write_int64(self, value: int) -> None:
-        _IDataWriter.method(19).invoke(self._obj, [DynWinRTValue.from_i64(value)])
+        (_s_IDataWriter[19] or _m_IDataWriter(19)).set_i64(self._obj, value)
 
     def write_uint16(self, value: int) -> None:
-        _IDataWriter.method(20).invoke(self._obj, [DynWinRTValue.from_u16(value)])
+        (_s_IDataWriter[20] or _m_IDataWriter(20)).invoke(self._obj, [DynWinRTValue.from_u16(value)])
 
     def write_uint32(self, value: int) -> None:
-        _IDataWriter.method(21).invoke(self._obj, [DynWinRTValue.from_u32(value)])
+        (_s_IDataWriter[21] or _m_IDataWriter(21)).set_u32(self._obj, value)
 
     def write_uint64(self, value: int) -> None:
-        _IDataWriter.method(22).invoke(self._obj, [DynWinRTValue.from_u64(value)])
+        (_s_IDataWriter[22] or _m_IDataWriter(22)).set_u64(self._obj, value)
 
     def write_single(self, value: float) -> None:
-        _IDataWriter.method(23).invoke(self._obj, [DynWinRTValue.from_f32(value)])
+        (_s_IDataWriter[23] or _m_IDataWriter(23)).set_f32(self._obj, value)
 
     def write_double(self, value: float) -> None:
-        _IDataWriter.method(24).invoke(self._obj, [DynWinRTValue.from_f64(value)])
+        (_s_IDataWriter[24] or _m_IDataWriter(24)).set_f64(self._obj, value)
 
     def write_date_time(self, value: datetime) -> None:
-        _IDataWriter.method(25).invoke(self._obj, [_pack_date_time(value).to_value()])
+        (_s_IDataWriter[25] or _m_IDataWriter(25)).invoke(self._obj, [_pack_date_time(value).to_value()])
 
     def write_time_span(self, value: timedelta) -> None:
-        _IDataWriter.method(26).invoke(self._obj, [_pack_time_span(value).to_value()])
+        (_s_IDataWriter[26] or _m_IDataWriter(26)).invoke(self._obj, [_pack_time_span(value).to_value()])
 
     def write_string(self, value: str) -> int:
-        return _IDataWriter.method(27).invoke(self._obj, [DynWinRTValue.from_hstring(value)]).to_u32()
+        return (_s_IDataWriter[27] or _m_IDataWriter(27)).invoke_hstring(self._obj, value).to_u32()
 
     def measure_string(self, value: str) -> int:
-        return _IDataWriter.method(28).invoke(self._obj, [DynWinRTValue.from_hstring(value)]).to_u32()
+        return (_s_IDataWriter[28] or _m_IDataWriter(28)).invoke_hstring(self._obj, value).to_u32()
 
     def store_async(self) -> WinRTCoroutine[int]:
-        return _dynwinrt_track_projected(_DynWinRTAsync(_IDataWriter.method(29).invoke(self._obj, []), lambda value: value.to_u32()), 'WinRTAsync')
+        return _dynwinrt_track_projected(_DynWinRTAsync((_s_IDataWriter[29] or _m_IDataWriter(29)).invoke(self._obj, []), lambda value: value.to_u32()), 'WinRTAsync')
 
     def flush_async(self) -> WinRTCoroutine[bool]:
-        return _dynwinrt_track_projected(_DynWinRTAsync(_IDataWriter.method(30).invoke(self._obj, []), lambda value: value.to_bool()), 'WinRTAsync')
+        return _dynwinrt_track_projected(_DynWinRTAsync((_s_IDataWriter[30] or _m_IDataWriter(30)).invoke(self._obj, []), lambda value: value.to_bool()), 'WinRTAsync')
 
     def detach_buffer(self) -> IBuffer | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_buffer', 'IBuffer')._from_native(value))(_IDataWriter.method(31).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_buffer', 'IBuffer')._from_native(value))((_s_IDataWriter[31] or _m_IDataWriter(31)).get_obj(self._obj))
 
     def detach_stream(self) -> IOutputStream | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')._from_native(value))(_IDataWriter.method(32).invoke(self._obj, []))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__storage__streams__i_output_stream', 'IOutputStream')._from_native(value))((_s_IDataWriter[32] or _m_IDataWriter(32)).get_obj(self._obj))
 
     @unicode_encoding.setter
     def unicode_encoding(self, value: 'UnicodeEncoding'):
-        _IDataWriter.method(8).invoke(self._obj, [DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2]), int(value))])
+        (_s_IDataWriter[8] or _m_IDataWriter(8)).set_i32(self._obj, int(value))
 
     @byte_order.setter
     def byte_order(self, value: 'ByteOrder'):
-        _IDataWriter.method(10).invoke(self._obj, [DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Storage.Streams.ByteOrder', ['LittleEndian', 'BigEndian'], [0, 1]), int(value))])
+        (_s_IDataWriter[10] or _m_IDataWriter(10)).set_i32(self._obj, int(value))
 
     write_buffer_range = _write_buffer_14
 
@@ -267,6 +302,13 @@ class IClosable(_InterfaceBase):
     _dynwinrt_interface_iid = IID_IClosable
 
     def close(self) -> None:
-        _IClosable.method(6).invoke(self._obj, [])
+        (_s_IClosable[6] or _m_IClosable(6)).invoke(self._obj, [])
 
 DataWriterLike = DataWriter
+
+if not TYPE_CHECKING:
+    __getattr__ = _dynwinrt_make_lazy_getattr(__name__, regs={
+        '_IDataWriter': _get_IDataWriter,
+        '_IDataWriterFactory': _get_IDataWriterFactory,
+        '_IClosable': _get_IClosable,
+    })

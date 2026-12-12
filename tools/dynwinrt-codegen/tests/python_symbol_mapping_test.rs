@@ -531,12 +531,12 @@ fn python_named_class_closed_generic_collision_uses_allocated_declaration() {
             );
         }
         assert!(
-            source.contains("activation_factory('Classes.IBucket_String')"),
+            source.contains("_dynwinrt_activate_instance('Classes.IBucket_String')"),
             "the allocated Python declaration must not change the native activation name:\n{source}",
         );
         assert!(
             !source.contains(&format!(
-                "activation_factory('Classes.{named_declaration}')"
+                "_dynwinrt_activate_instance('Classes.{named_declaration}')"
             )),
             "{source}",
         );
@@ -1292,48 +1292,70 @@ fn registration_bindings(source: &str, expected: &[&str]) -> BTreeMap<String, St
     let lines = source.lines().collect::<Vec<_>>();
     let mut registrations = BTreeMap::new();
     for (index, line) in lines.iter().enumerate() {
-        let Some(symbol) = line.strip_suffix(" = DynWinRTType.register_interface(") else {
+        let Some(rest) = line.strip_prefix("def _get_") else {
             continue;
         };
-        assert!(!symbol.starts_with(char::is_whitespace), "{line}");
-        let arguments = lines[index + 1].trim();
+        let Some(base) = rest.strip_suffix("():") else {
+            continue;
+        };
+        let Some(reg_line) = lines
+            .iter()
+            .skip(index + 1)
+            .take(8)
+            .find(|candidate| candidate.contains("DynWinRTType.register_interface("))
+        else {
+            continue;
+        };
+        let arguments = reg_line
+            .split_once("DynWinRTType.register_interface(")
+            .unwrap()
+            .1
+            .trim();
         let quote = arguments.chars().next().unwrap();
         assert!(matches!(quote, '\'' | '"'), "{arguments}");
         let name = arguments[1..].split(quote).next().unwrap();
+        let symbol = format!("_get_{base}");
         assert!(
             registrations
-                .insert(name.to_string(), symbol.to_string())
+                .insert(name.to_string(), symbol.clone())
                 .is_none(),
             "duplicate registration for {name}:\n{source}"
         );
-        let assignments = lines
-            .iter()
-            .filter(|line| {
-                line.starts_with(&format!("{symbol} = "))
-                    || line.starts_with(&format!("def {symbol}("))
-                    || line.starts_with(&format!("class {symbol}:"))
-                    || line.starts_with(&format!("class {symbol}("))
-            })
-            .count();
-        let imports = lines
-            .iter()
-            .filter_map(|line| {
-                line.trim()
-                    .strip_prefix("from ")?
-                    .split_once(" import ")
-                    .map(|(_, names)| names)
-            })
-            .flat_map(|names| names.split('#').next().unwrap().split(','))
-            .filter(|name| name.split_whitespace().last() == Some(symbol))
-            .count();
-        assert_eq!(
-            assignments + imports,
-            1,
-            "native registration {symbol} must not share its binding with any helper or type:\n{source}"
-        );
+        for helper in [
+            format!("_c_{base}"),
+            format!("_s_{base}"),
+            format!("_get_{base}"),
+            format!("_m_{base}"),
+        ] {
+            let assignments = lines
+                .iter()
+                .filter(|line| {
+                    line.starts_with(&format!("{helper} = "))
+                        || line.starts_with(&format!("def {helper}("))
+                        || line.starts_with(&format!("class {helper}:"))
+                        || line.starts_with(&format!("class {helper}("))
+                })
+                .count();
+            let imports = lines
+                .iter()
+                .filter_map(|line| {
+                    line.trim()
+                        .strip_prefix("from ")?
+                        .split_once(" import ")
+                        .map(|(_, names)| names)
+                })
+                .flat_map(|names| names.split('#').next().unwrap().split(','))
+                .filter(|name| name.split_whitespace().last() == Some(helper.as_str()))
+                .count();
+            assert_eq!(
+                assignments + imports,
+                1,
+                "native registration helper {helper} must not share its binding with any helper or type:\n{source}"
+            );
+        }
         assert!(
-            source.contains(&format!("{symbol}.method(")),
-            "generated calls must reference their allocated registration {symbol}:\n{source}"
+            source.contains(&format!("_m_{base}(")),
+            "generated calls must reference their allocated slot accessor _m_{base}:\n{source}"
         );
     }
     assert_eq!(
@@ -1498,7 +1520,7 @@ assert unpack_alpha(pack_alpha(CanonicalAlpha(17)).to_value()) == CanonicalAlpha
 owner = importlib.import_module("pyviews.{owner_module}")
 registrations = {registrations}
 for symbol in registrations.values():
-    assert isinstance(getattr(owner, symbol), dw.DynWinRTType)
+    assert isinstance(getattr(owner, symbol)(), dw.DynWinRTType)
 class Handler:
     def __init__(self): self.calls = []
     def echo_alpha(self, value):
@@ -1514,7 +1536,7 @@ with dw.RoApartment(1), Projection.implement(handler) as implementation:
 {beta_runtime}
 assert handler.calls == {expected_calls}
 for symbol in registrations.values():
-    assert isinstance(getattr(owner, symbol), dw.DynWinRTType)
+    assert isinstance(getattr(owner, symbol)(), dw.DynWinRTType)
 "#,
                     registrations = serde_json::to_string(&registrations).unwrap(),
                     expected_calls = if initial_collision {
@@ -1623,13 +1645,13 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                 let required_module = context.implementation_module_for_interface(&required);
                 let required_symbol = context.reference_name(&required.type_identity());
                 if shared_required {
-                    assert_eq!(
-                        imported_symbol(
-                            &source,
-                            &required_module,
-                            &context.projected_name_for_interface(&required)
-                        ),
-                        required_symbol,
+                    assert!(
+                        source.contains(&format!(
+                            "_dynwinrt_make_shared_slot_getter(_s_{}, '{required_module}', '{}')",
+                            context.projected_name_for_interface(&required),
+                            context.projected_name_for_interface(&required)
+                        )),
+                        "shared required interface should reuse standalone module lazily:\n{source}"
                     );
                     assert!(
                         !source.contains(&format!("\nclass {required_symbol}")),
@@ -1669,8 +1691,11 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                 for interface in wrapper.all_interfaces() {
                     if shared_required && interface.iid == required.iid {
                         assert!(
-                            source
-                                .contains(&format!("= {required_symbol}._dynwinrt_interface_reg")),
+                            source.contains(&format!(
+                                "_dynwinrt_make_shared_slot_getter(_s_{}, '{required_module}', '{}')",
+                                context.projected_name_for_interface(&required),
+                                context.projected_name_for_interface(&required)
+                            )),
                             "{source}"
                         );
                     } else {
@@ -1684,7 +1709,7 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                     }
                 }
                 assert!(
-                    source.contains("activation_factory('Audit.Wrapper')"),
+                    source.contains("_dynwinrt_cached_factory('Audit.Wrapper'"),
                     "{source}"
                 );
                 let wrapper_module = context.implementation_module(&class_identity(&wrapper));
@@ -1773,7 +1798,7 @@ assert struct.calcsize("P") == 8
 owner = importlib.import_module("pyviews.{wrapper_module}")
 registrations = {registrations}
 for symbol in registrations.values():
-    assert isinstance(getattr(owner, symbol), dw.DynWinRTType)
+    assert isinstance(getattr(owner, symbol)(), dw.DynWinRTType)
 class DefaultHandler:
     def __init__(self): self.calls = []
     def echo_alpha(self, value):
@@ -1802,7 +1827,7 @@ with dw.RoApartment(1), DefaultProjection.implement(default, interfaces=[(Requir
 assert default.calls == {expected_calls}
 assert required.calls == {expected_calls}
 for symbol in registrations.values():
-    assert isinstance(getattr(owner, symbol), dw.DynWinRTType)
+    assert isinstance(getattr(owner, symbol)(), dw.DynWinRTType)
 "#,
                         default_module = implementation_modules[0],
                         required_module = implementation_modules[1],
@@ -1878,10 +1903,7 @@ fn python_native_registration_activation_factory_reserves_only_when_emitted() {
             imported_symbol(&source, &kind_module, "_IActivationFactory"),
             "_IActivationFactory"
         );
-        assert!(
-            source.contains("_dynwinrt_activation_factory()"),
-            "{source}"
-        );
+        assert!(source.contains("_dynwinrt_activate_instance("), "{source}");
         let owner_module = context.implementation_module(&class_identity(&owner));
         module(&package, &owner_module, source, stub);
         module(
@@ -1913,7 +1935,7 @@ import dynwinrt as dw
 from pyviews.{kind_module} import _IActivationFactory as Kind
 owner = importlib.import_module("pyviews.{owner_module}")
 for symbol in {registrations}.values():
-    assert isinstance(getattr(owner, symbol), dw.DynWinRTType)
+    assert isinstance(getattr(owner, symbol)(), dw.DynWinRTType)
 assert Kind.Unknown.value == 0
 "#,
                 registrations = serde_json::to_string(&registrations).unwrap()
@@ -3070,10 +3092,19 @@ fn python_companion_aliases_cover_inherited_identities_and_required_views() {
                 "{stub}"
             );
             let view = "Views_WidgetLike_interface";
-            for text in [&source, &stub] {
+            for (is_stub, text) in [(false, &source), (true, &stub)] {
                 assert!(text.contains(view), "{text}");
                 if shared {
-                    assert_eq!(imported_symbol(text, &required_module, "WidgetLike"), view);
+                    if is_stub {
+                        assert_eq!(imported_symbol(text, &required_module, "WidgetLike"), view);
+                    } else {
+                        assert!(
+                            text.contains(&format!(
+                                "_dynwinrt_make_shared_slot_getter(_s_WidgetLike, '{required_module}', 'WidgetLike')"
+                            )),
+                            "{text}"
+                        );
+                    }
                 } else {
                     assert!(
                         text.contains(&format!("class {view}:"))
@@ -3230,7 +3261,7 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
                     assert!(source.contains(&format!("DynWinRTType.struct_type('Audit.{leaf}'")));
                 } else {
                     assert!(
-                        source.contains("._dynwinrt_interface_reg"),
+                        source.contains("_dynwinrt_make_shared_slot_getter("),
                         "packaged class should reuse shared default interface registration:\n{source}"
                     );
                 }

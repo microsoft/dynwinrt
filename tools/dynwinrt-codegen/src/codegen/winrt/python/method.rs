@@ -18,7 +18,7 @@ use super::naming::{PythonProjectionContext, PythonSupportSymbol, to_snake_case}
 use super::nullability::AnnotationSurface;
 use super::shared::py_deprecated_decorator;
 use super::signature::{
-    LegacyPreservationPredicate, py_convert_return, py_has_permissive_guard,
+    LegacyPreservationPredicate, SlotAccessor, py_convert_return, py_has_permissive_guard,
     py_interface_cast_guard, py_type_guard, py_wrap_arg, py_wrap_async,
     py_wrap_collection_input_for_receiver, type_needs_object_temps,
 };
@@ -353,57 +353,296 @@ fn emit_with_temps_if_needed(
     }
 }
 
-fn method_call_expr(
-    iface_var: &str,
+fn is_com_object_type(typ: &TypeMeta) -> bool {
+    matches!(
+        typ,
+        TypeMeta::Object
+            | TypeMeta::Interface { .. }
+            | TypeMeta::RuntimeClass { .. }
+            | TypeMeta::Delegate { .. }
+            | TypeMeta::Parameterized { .. }
+    )
+}
+
+fn fast_getter_methods(typ: &TypeMeta) -> Option<(&'static str, Option<&'static str>)> {
+    match typ.underlying_type() {
+        TypeMeta::String => Some(("get_string", Some("get_string_on_iid"))),
+        TypeMeta::Bool => Some(("get_bool", Some("get_bool_on_iid"))),
+        TypeMeta::I32 => Some(("get_i32", Some("get_i32_on_iid"))),
+        TypeMeta::U32 => Some(("get_u32", Some("get_u32_on_iid"))),
+        TypeMeta::I64 => Some(("get_i64", None)),
+        TypeMeta::U64 => Some(("get_u64", None)),
+        TypeMeta::F32 => Some(("get_f32", None)),
+        TypeMeta::F64 => Some(("get_f64", Some("get_f64_on_iid"))),
+        inner if is_com_object_type(inner) => Some(("get_obj", Some("get_obj_on_iid"))),
+        _ => None,
+    }
+}
+
+fn fast_scalar_setter_method(typ: &TypeMeta) -> Option<&'static str> {
+    match typ.underlying_type() {
+        TypeMeta::String => Some("set_hstring"),
+        TypeMeta::Bool => Some("set_bool"),
+        TypeMeta::I32 => Some("set_i32"),
+        TypeMeta::U32 => Some("set_u32"),
+        TypeMeta::I64 => Some("set_i64"),
+        TypeMeta::U64 => Some("set_u64"),
+        TypeMeta::F32 => Some("set_f32"),
+        TypeMeta::F64 => Some("set_f64"),
+        _ => None,
+    }
+}
+
+fn wrap_fast_getter_direct_result(
+    call_expr: String,
+    return_type: &TypeMeta,
+    context: &PythonProjectionContext,
+) -> String {
+    if matches!(return_type, TypeMeta::Enum { .. }) && context.is_known_type(return_type) {
+        format!(
+            "_dynwinrt_enum('{}', '{}', {call_expr})",
+            context.implementation_module_for_type(return_type),
+            context.projected_name_for_type(return_type),
+        )
+    } else {
+        call_expr
+    }
+}
+
+struct BuiltCall {
+    expr: String,
+    /// True when `expr` already evaluates to the final Python return value
+    /// (e.g., `get_string`, `get_i32`, `invoke_hstring_to_str`, `invoke_obj_to_bool`,
+    /// or `_dynwinrt_enum(..., get_i32(...))`) and must NOT be passed through
+    /// `convert_method_output`.
+    direct_return: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_method_call(
+    method_accessor: &SlotAccessor,
     method: &MethodMeta,
     obj_expr: &str,
     args_expr: &str,
     cast_iid_expr: Option<&str>,
     context: &PythonProjectionContext,
-) -> String {
+    allow_direct_return: bool,
+) -> BuiltCall {
+    let slot_call = method_accessor.call(method.vtable_index);
     let multi = py_method_abi_output_count(method) > 1;
-    if let Some(iid_expr) = cast_iid_expr {
+    let has_only_in_params = method
+        .params
+        .iter()
+        .all(|p| p.direction == crate::meta::ParamDirection::In);
+
+    if has_only_in_params {
+        if let Some(return_type) = method.return_type.as_ref() {
+            match method.params.as_slice() {
+                [] => {
+                    if let Some((getter, on_iid)) = fast_getter_methods(return_type) {
+                        if let Some(iid_expr) = cast_iid_expr {
+                            if let Some(on_iid_name) = on_iid {
+                                let raw =
+                                    format!("{slot_call}.{on_iid_name}({obj_expr}, {iid_expr})");
+                                if getter != "get_obj" && allow_direct_return {
+                                    return BuiltCall {
+                                        expr: wrap_fast_getter_direct_result(
+                                            raw,
+                                            return_type,
+                                            context,
+                                        ),
+                                        direct_return: true,
+                                    };
+                                }
+                                if getter == "get_obj" {
+                                    return BuiltCall {
+                                        expr: raw,
+                                        direct_return: false,
+                                    };
+                                }
+                            }
+                        } else {
+                            let raw = format!("{slot_call}.{getter}({obj_expr})");
+                            if getter != "get_obj" && allow_direct_return {
+                                return BuiltCall {
+                                    expr: wrap_fast_getter_direct_result(raw, return_type, context),
+                                    direct_return: true,
+                                };
+                            }
+                            if getter == "get_obj" {
+                                return BuiltCall {
+                                    expr: raw,
+                                    direct_return: false,
+                                };
+                            }
+                        }
+                    }
+                }
+                [p0] if cast_iid_expr.is_none() => {
+                    let p0_name = to_snake_case(&p0.name);
+                    let has_collection_role = method
+                        .collection_inputs
+                        .iter()
+                        .any(|(parameter, _)| *parameter == 0);
+                    if !has_collection_role {
+                        match p0.typ.underlying_type() {
+                            TypeMeta::String => {
+                                if allow_direct_return && matches!(return_type, TypeMeta::String) {
+                                    return BuiltCall {
+                                        expr: format!(
+                                            "{slot_call}.invoke_hstring_to_str({obj_expr}, {p0_name})"
+                                        ),
+                                        direct_return: true,
+                                    };
+                                }
+                                return BuiltCall {
+                                    expr: format!(
+                                        "{slot_call}.invoke_hstring({obj_expr}, {p0_name})"
+                                    ),
+                                    direct_return: false,
+                                };
+                            }
+                            TypeMeta::I32 => {
+                                let arg = if matches!(p0.typ, TypeMeta::Enum { .. }) {
+                                    format!("int({p0_name})")
+                                } else {
+                                    p0_name
+                                };
+                                return BuiltCall {
+                                    expr: format!("{slot_call}.invoke_i32({obj_expr}, {arg})"),
+                                    direct_return: false,
+                                };
+                            }
+                            TypeMeta::U32 => {
+                                let arg = if matches!(p0.typ, TypeMeta::Enum { .. }) {
+                                    format!("int({p0_name})")
+                                } else {
+                                    p0_name
+                                };
+                                return BuiltCall {
+                                    expr: format!("{slot_call}.invoke_u32({obj_expr}, {arg})"),
+                                    direct_return: false,
+                                };
+                            }
+                            TypeMeta::F64 => {
+                                return BuiltCall {
+                                    expr: format!("{slot_call}.invoke_f64({obj_expr}, {p0_name})"),
+                                    direct_return: false,
+                                };
+                            }
+                            TypeMeta::Bool => {
+                                return BuiltCall {
+                                    expr: format!("{slot_call}.invoke_bool({obj_expr}, {p0_name})"),
+                                    direct_return: false,
+                                };
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_com_object_type(&p0.typ) {
+                        if allow_direct_return && matches!(return_type, TypeMeta::Bool) {
+                            return BuiltCall {
+                                expr: format!(
+                                    "{slot_call}.invoke_obj_to_bool({obj_expr}, {args_expr})"
+                                ),
+                                direct_return: true,
+                            };
+                        }
+                        return BuiltCall {
+                            expr: format!("{slot_call}.invoke_obj({obj_expr}, {args_expr})"),
+                            direct_return: false,
+                        };
+                    }
+                }
+                [p0, p1]
+                    if cast_iid_expr.is_none()
+                        && matches!(p0.typ.underlying_type(), TypeMeta::String)
+                        && matches!(p1.typ.underlying_type(), TypeMeta::String)
+                        && method.collection_inputs.is_empty() =>
+                {
+                    let p0_name = to_snake_case(&p0.name);
+                    let p1_name = to_snake_case(&p1.name);
+                    return BuiltCall {
+                        expr: format!(
+                            "{slot_call}.invoke_2_hstring({obj_expr}, {p0_name}, {p1_name})"
+                        ),
+                        direct_return: false,
+                    };
+                }
+                _ => {}
+            }
+        } else if cast_iid_expr.is_none()
+            && let [p0] = method.params.as_slice()
+        {
+            let p0_name = to_snake_case(&p0.name);
+            let has_collection_role = method
+                .collection_inputs
+                .iter()
+                .any(|(parameter, _)| *parameter == 0);
+            if !has_collection_role && let Some(setter) = fast_scalar_setter_method(&p0.typ) {
+                let arg = if matches!(p0.typ, TypeMeta::Enum { .. }) {
+                    format!("int({p0_name})")
+                } else {
+                    p0_name
+                };
+                return BuiltCall {
+                    expr: format!("{slot_call}.{setter}({obj_expr}, {arg})"),
+                    direct_return: false,
+                };
+            }
+            if is_com_object_type(&p0.typ) {
+                return BuiltCall {
+                    expr: format!("{slot_call}.set_obj({obj_expr}, {args_expr})"),
+                    direct_return: false,
+                };
+            }
+        }
+    }
+
+    let expr = if let Some(iid_expr) = cast_iid_expr {
         let invoke_iid = context.support_symbol_reference(PythonSupportSymbol::InvokeIid);
         if multi {
             format!(
-                "{invoke_iid}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{args_expr}], invoke_all=True)",
-                method.vtable_index
+                "{invoke_iid}({obj_expr}, {iid_expr}, {slot_call}, [{args_expr}], invoke_all=True)"
             )
         } else {
-            format!(
-                "{invoke_iid}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{args_expr}])",
-                method.vtable_index
-            )
+            format!("{invoke_iid}({obj_expr}, {iid_expr}, {slot_call}, [{args_expr}])")
         }
     } else {
         let invoke = if multi { "invoke_all" } else { "invoke" };
-        format!(
-            "{}.method({}).{}({}, [{}])",
-            iface_var, method.vtable_index, invoke, obj_expr, args_expr
-        )
+        format!("{slot_call}.{invoke}({obj_expr}, [{args_expr}])")
+    };
+    BuiltCall {
+        expr,
+        direct_return: false,
     }
 }
 
 fn emit_method_result_with_indent(
     out: &mut String,
     indent: &str,
-    call_expr: &str,
+    call: &BuiltCall,
     method: &MethodMeta,
     context: &PythonProjectionContext,
 ) {
     let outputs = py_method_outputs(method);
     if outputs.is_empty() {
-        out.push_str(&format!("{indent}{call_expr}\n"));
+        out.push_str(&format!("{indent}{}\n", call.expr));
+        return;
+    }
+
+    if call.direct_return {
+        out.push_str(&format!("{indent}return {}\n", call.expr));
         return;
     }
 
     if py_method_abi_output_count(method) == 1 {
-        let converted = convert_method_output(call_expr, outputs[0].1, context);
+        let converted = convert_method_output(&call.expr, outputs[0].1, context);
         out.push_str(&format!("{indent}return {converted}\n"));
         return;
     }
 
-    out.push_str(&format!("{indent}_results = {call_expr}\n"));
+    out.push_str(&format!("{indent}_results = {}\n", call.expr));
     let converted = outputs
         .iter()
         .map(|(index, typ)| {
@@ -438,6 +677,63 @@ fn emit_method_result_with_indent(
         out.push_str(&format!("{indent}return {}\n", converted[0]));
     } else {
         out.push_str(&format!("{indent}return ({})\n", converted.join(", ")));
+    }
+}
+
+fn is_exact_sealed_factory(
+    class: &ClassMeta,
+    method: &MethodMeta,
+    context: &PythonProjectionContext,
+) -> bool {
+    if !class.is_sealed
+        || class.is_composable()
+        || !super::has_native_projector(class)
+        || super::collections::stock_json_class_contract(class).is_some()
+    {
+        return false;
+    }
+    let class_id = crate::types::TypeIdentity::named(
+        crate::types::TypeIdentityKind::Class,
+        class.namespace.clone(),
+        class.name.clone(),
+    );
+    if context.is_unsealed_class_identity(&class_id) {
+        return false;
+    }
+    let Some(default_iface) = class.default_interface.as_ref() else {
+        return false;
+    };
+    if default_iface.iid.is_empty() {
+        return false;
+    }
+    let effective_return = match method.return_type.as_ref() {
+        Some(TypeMeta::AsyncOperation(inner))
+        | Some(TypeMeta::AsyncOperationWithProgress(inner, _)) => Some(inner.as_ref()),
+        other => other,
+    };
+    matches!(
+        effective_return,
+        Some(TypeMeta::RuntimeClass {
+            namespace,
+            name,
+            default_interface: Some(di),
+        }) if namespace == &class.namespace
+            && name == &class.name
+            && matches!(
+                di.as_ref(),
+                TypeMeta::Interface { iid, .. } if iid.eq_ignore_ascii_case(&default_iface.iid)
+            )
+    )
+}
+
+fn pick_factory_local(in_params: &[&crate::meta::ParamMeta]) -> &'static str {
+    if in_params
+        .iter()
+        .any(|p| to_snake_case(&p.name) == "_factory")
+    {
+        "_dynwinrt_factory"
+    } else {
+        "_factory"
     }
 }
 
@@ -518,42 +814,87 @@ fn generate_factory_method_invoke_named(
     let args_expr =
         py_build_method_args_expr(method, context, None, CollectionInputContract::General);
     let iface_symbol = context.reference_name(&iface.type_identity());
-    let call_expr = method_call_expr(
-        &context.registration_symbol(iface),
+    let factory_var = pick_factory_local(&in_params);
+    let factory_call = format!("{}._get_f_{iface_symbol}()", context.class_name(class));
+    let method_accessor = SlotAccessor::for_local(iface, &context.registration_symbol(iface));
+    let call = build_method_call(
+        &method_accessor,
         method,
-        &format!("{}._get_f_{iface_symbol}()", context.class_name(class)),
+        factory_var,
         &args_expr,
         None,
         context,
+        false,
     );
+    let exact_sealed = is_exact_sealed_factory(class, method, context);
+    let collection_uses_separate_obj =
+        super::collections::class_interface(class).is_some_and(|collection_iface| {
+            !class
+                .default_interface
+                .as_ref()
+                .is_some_and(|default_iface| {
+                    default_iface.type_identity() == collection_iface.type_identity()
+                })
+        });
+    let is_closable = class
+        .required_interfaces
+        .iter()
+        .any(|ri| ri.iid == "30d5a829-7fa4-4026-83bb-d75bae4ea99e");
+    let from_method = if exact_sealed {
+        "_from_native_exact"
+    } else {
+        "_from_native"
+    };
     let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
     emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
+        out.push_str(&format!("{indent}{factory_var} = {factory_call}\n"));
+        out.push_str(&format!("{indent}try:\n"));
+        let inner_indent = format!("{indent}    ");
         let result_expr = if py_method_abi_output_count(method) > 1 {
-            out.push_str(&format!("{indent}_results = {call_expr}\n"));
+            out.push_str(&format!("{inner_indent}_results = {}\n", call.expr));
             format!("_results[{}]", py_method_abi_output_count(method) - 1)
         } else {
-            call_expr.clone()
+            call.expr.clone()
         };
         let result_expr =
             if let Some(async_type) = method.return_type.as_ref().filter(|typ| typ.is_async()) {
                 let result_converter = match async_type {
                     TypeMeta::AsyncOperation(_) | TypeMeta::AsyncOperationWithProgress(_, _) => {
                         Some(format!(
-                            "lambda value: {}._from_native(value)",
+                            "lambda value: {}.{from_method}(value)",
                             context.class_name(class)
                         ))
                     }
                     _ => None,
                 };
                 py_wrap_async(&result_expr, async_type, result_converter, context)
+            } else if exact_sealed && !collection_uses_separate_obj {
+                let exact_wrap = context.support_symbol_reference(PythonSupportSymbol::ExactWrap);
+                if is_closable {
+                    format!(
+                        "{exact_wrap}({}, {}, closable=True, full_name='{}')",
+                        context.class_name(class),
+                        result_expr,
+                        class.full_name,
+                    )
+                } else {
+                    format!(
+                        "{exact_wrap}({}, {}, full_name='{}')",
+                        context.class_name(class),
+                        result_expr,
+                        class.full_name,
+                    )
+                }
             } else {
                 format!(
-                    "{}._from_native({})",
+                    "{}.{from_method}({})",
                     context.class_name(class),
                     result_expr
                 )
             };
-        out.push_str(&format!("{indent}return {result_expr}\n"));
+        out.push_str(&format!("{inner_indent}return {result_expr}\n"));
+        out.push_str(&format!("{indent}finally:\n"));
+        out.push_str(&format!("{inner_indent}{factory_var}.release()\n"));
     });
     out
 }
@@ -595,6 +936,8 @@ fn generate_static_method_invoke_named(
         cls = context.class_name(class),
         iface = iface_symbol
     );
+    let method_accessor = SlotAccessor::for_local(iface, &context.registration_symbol(iface));
+    let factory_var = pick_factory_local(&in_params);
 
     // Static property getter
     if method.is_property_getter && in_params.is_empty() {
@@ -609,15 +952,20 @@ fn generate_static_method_invoke_named(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        let call_expr = method_call_expr(
-            &context.registration_symbol(iface),
+        let call = build_method_call(
+            &method_accessor,
             method,
-            &statics_call,
+            factory_var,
             "",
             None,
             context,
+            true,
         );
-        emit_method_result_with_indent(&mut out, "        ", &call_expr, method, context);
+        out.push_str(&format!("        {factory_var} = {statics_call}\n"));
+        out.push_str("        try:\n");
+        emit_method_result_with_indent(&mut out, "            ", &call, method, context);
+        out.push_str("        finally:\n");
+        out.push_str(&format!("            {factory_var}.release()\n"));
     } else {
         out.push_str("    @staticmethod\n");
         out.push_str(&format_method_deprecation(context, method, deprecation));
@@ -637,24 +985,30 @@ fn generate_static_method_invoke_named(
         }
         let args_expr =
             py_build_method_args_expr(method, context, None, CollectionInputContract::General);
-        let call_expr = method_call_expr(
-            &context.registration_symbol(iface),
+        let call = build_method_call(
+            &method_accessor,
             method,
-            &statics_call,
+            factory_var,
             &args_expr,
             None,
             context,
+            true,
         );
         let needs_temps = method_needs_object_temps(method, CollectionInputContract::General);
         emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
-            emit_method_result_with_indent(out, indent, &call_expr, method, context);
+            out.push_str(&format!("{indent}{factory_var} = {statics_call}\n"));
+            out.push_str(&format!("{indent}try:\n"));
+            let inner_indent = format!("{indent}    ");
+            emit_method_result_with_indent(out, &inner_indent, &call, method, context);
+            out.push_str(&format!("{indent}finally:\n"));
+            out.push_str(&format!("{inner_indent}{factory_var}.release()\n"));
         });
     }
     out
 }
 
 pub(crate) struct InstanceOverload<'a> {
-    pub(crate) iface_var: String,
+    pub(crate) method_accessor: SlotAccessor,
     pub(crate) obj_expr: String,
     pub(crate) cast_iid_expr: Option<String>,
     pub(crate) method: &'a MethodMeta,
@@ -669,7 +1023,7 @@ pub(crate) fn generate_instance_accessor(
     context: &PythonProjectionContext,
 ) -> String {
     generate_method_body(
-        &overload.iface_var,
+        &overload.method_accessor,
         &overload.obj_expr,
         overload.cast_iid_expr.as_deref(),
         overload.method,
@@ -725,7 +1079,7 @@ pub(crate) fn generate_instance_method_group_with_alias_mode<'a>(
     for (overload, attribute, define) in &overloads {
         if *define {
             out.push_str(&generate_method_body_with_deprecation(
-                &overload.iface_var,
+                &overload.method_accessor,
                 &overload.obj_expr,
                 overload.cast_iid_expr.as_deref(),
                 overload.method,
@@ -960,7 +1314,7 @@ pub(crate) fn generate_static_method_group_with_alias_mode<'a>(
 }
 
 pub(crate) fn generate_method_body(
-    iface_var: &str,
+    method_accessor: &SlotAccessor,
     obj_expr: &str,
     cast_iid_expr: Option<&str>,
     method: &MethodMeta,
@@ -971,7 +1325,7 @@ pub(crate) fn generate_method_body(
     input_contract: CollectionInputContract,
 ) -> String {
     generate_method_body_with_deprecation(
-        iface_var,
+        method_accessor,
         obj_expr,
         cast_iid_expr,
         method,
@@ -986,7 +1340,7 @@ pub(crate) fn generate_method_body(
 
 #[allow(clippy::too_many_arguments)]
 fn generate_method_body_with_deprecation(
-    iface_var: &str,
+    method_accessor: &SlotAccessor,
     obj_expr: &str,
     cast_iid_expr: Option<&str>,
     method: &MethodMeta,
@@ -999,6 +1353,7 @@ fn generate_method_body_with_deprecation(
 ) -> String {
     let in_params = get_in_params(method);
     let return_type = method.return_type.as_ref();
+    let slot_call = method_accessor.call(method.vtable_index);
 
     let mut out = String::new();
     let dep = format_method_deprecation(context, method, deprecation);
@@ -1035,15 +1390,11 @@ fn generate_method_body_with_deprecation(
         let handler_arg = py_event_handler_arg("callback", delegate_typ, context);
         let invoke_expr = if let Some(iid_expr) = cast_iid_expr {
             format!(
-                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{handler_arg}])",
+                "{}({obj_expr}, {iid_expr}, {slot_call}, [{handler_arg}])",
                 context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
-                method.vtable_index,
             )
         } else {
-            format!(
-                "{iface_var}.method({}).invoke({obj_expr}, [{handler_arg}])",
-                method.vtable_index,
-            )
+            format!("{slot_call}.invoke_obj({obj_expr}, {handler_arg})")
         };
         out.push_str(&format!("        return {invoke_expr}\n"));
 
@@ -1087,15 +1438,11 @@ fn generate_method_body_with_deprecation(
         }
         let invoke_expr = if let Some(iid_expr) = cast_iid_expr {
             format!(
-                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [token])",
+                "{}({obj_expr}, {iid_expr}, {slot_call}, [token])",
                 context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
-                method.vtable_index,
             )
         } else {
-            format!(
-                "{iface_var}.method({}).invoke({obj_expr}, [token])",
-                method.vtable_index,
-            )
+            format!("{slot_call}.invoke({obj_expr}, [token])")
         };
         out.push_str(&format!("        {invoke_expr}\n"));
         return out;
@@ -1112,8 +1459,16 @@ fn generate_method_body_with_deprecation(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        let call_expr = method_call_expr(iface_var, method, obj_expr, "", cast_iid_expr, context);
-        emit_method_result_with_indent(&mut out, "        ", &call_expr, method, context);
+        let call = build_method_call(
+            method_accessor,
+            method,
+            obj_expr,
+            "",
+            cast_iid_expr,
+            context,
+            true,
+        );
+        emit_method_result_with_indent(&mut out, "        ", &call, method, context);
     } else if method.is_property_setter {
         let prop_name = to_snake_case(method.name.strip_prefix("put_").unwrap_or(&method.name));
         let param_type = in_params
@@ -1143,21 +1498,40 @@ fn generate_method_body_with_deprecation(
         if context.emit_runtime_xml_docs() {
             out.push_str(&method_pydoc(method, &in_params));
         }
-        let arg = in_params
-            .first()
-            .map(|p| py_wrap_method_arg("value", &p.typ, context))
-            .unwrap_or_else(|| "value".to_string());
         let call_expr = if let Some(iid_expr) = cast_iid_expr {
+            let arg = in_params
+                .first()
+                .map(|p| py_wrap_method_arg("value", &p.typ, context))
+                .unwrap_or_else(|| "value".to_string());
             format!(
-                "{}({obj_expr}, {iid_expr}, {iface_var}.method({}), [{arg}])",
+                "{}({obj_expr}, {iid_expr}, {slot_call}, [{arg}])",
                 context.support_symbol_reference(PythonSupportSymbol::InvokeIid),
-                method.vtable_index,
             )
+        } else if let Some(p0) = in_params.first()
+            && method.params.len() == 1
+            && method.params[0].direction == crate::meta::ParamDirection::In
+            && method.return_type.is_none()
+        {
+            if let Some(setter) = fast_scalar_setter_method(&p0.typ) {
+                let arg = if matches!(p0.typ, TypeMeta::Enum { .. }) {
+                    "int(value)"
+                } else {
+                    "value"
+                };
+                format!("{slot_call}.{setter}({obj_expr}, {arg})")
+            } else if is_com_object_type(&p0.typ) {
+                let arg = py_wrap_method_arg("value", &p0.typ, context);
+                format!("{slot_call}.set_obj({obj_expr}, {arg})")
+            } else {
+                let arg = py_wrap_method_arg("value", &p0.typ, context);
+                format!("{slot_call}.invoke({obj_expr}, [{arg}])")
+            }
         } else {
-            format!(
-                "{iface_var}.method({}).invoke({obj_expr}, [{arg}])",
-                method.vtable_index,
-            )
+            let arg = in_params
+                .first()
+                .map(|p| py_wrap_method_arg("value", &p.typ, context))
+                .unwrap_or_else(|| "value".to_string());
+            format!("{slot_call}.invoke({obj_expr}, [{arg}])")
         };
         let needs_temps = method_needs_object_temps(method, input_contract);
         emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
@@ -1185,17 +1559,18 @@ fn generate_method_body_with_deprecation(
         }
 
         let args_expr = py_build_method_args_expr(method, context, Some(obj_expr), input_contract);
-        let call_expr = method_call_expr(
-            iface_var,
+        let call = build_method_call(
+            method_accessor,
             method,
             obj_expr,
             &args_expr,
             cast_iid_expr,
             context,
+            true,
         );
         let needs_temps = method_needs_object_temps(method, input_contract);
         emit_with_temps_if_needed(&mut out, needs_temps, context, |out, indent| {
-            emit_method_result_with_indent(out, indent, &call_expr, method, context);
+            emit_method_result_with_indent(out, indent, &call, method, context);
         });
     }
 
@@ -1259,7 +1634,7 @@ mod tests {
         generate_instance_method_group(
             group,
             |candidate| InstanceOverload {
-                iface_var: format!("_{}", candidate.interface.name),
+                method_accessor: SlotAccessor::Callable(format!("_m_{}", candidate.interface.name)),
                 obj_expr: "self._obj".into(),
                 cast_iid_expr: None,
                 method: candidate.method,
@@ -1366,7 +1741,7 @@ mod tests {
         let code = generate_instance_method_group(
             &group,
             |candidate| InstanceOverload {
-                iface_var: "_IChooser".into(),
+                method_accessor: SlotAccessor::Callable("_m_IChooser".into()),
                 obj_expr: "self._obj".into(),
                 cast_iid_expr: None,
                 method: candidate.method,
@@ -1491,7 +1866,7 @@ mod tests {
         };
 
         let code = generate_method_body(
-            "_IReader",
+            &SlotAccessor::Callable("_m_IReader".into()),
             "self._obj",
             None,
             &method,
@@ -1528,7 +1903,7 @@ mod tests {
         };
 
         let code = generate_method_body(
-            "_IOutputStream",
+            &SlotAccessor::Callable("_m_IOutputStream".into()),
             "self._obj",
             None,
             &method,
@@ -1695,7 +2070,7 @@ print(Runner().run(DynWinRtDelegate()))
         };
         let siblings = vec![add.clone(), remove];
         let code = generate_method_body(
-            "_IWidget",
+            &SlotAccessor::Callable("_m_IWidget".into()),
             "self._obj",
             None,
             &add,
@@ -1707,9 +2082,11 @@ print(Runner().run(DynWinRtDelegate()))
         );
 
         assert!(code.contains("def on_changed(self, callback:"));
-        assert!(code.contains(
-            "return _IWidget.method(6).invoke(self._obj, [_dynwinrt_delegate(callback, "
-        ));
+        assert!(
+            code.contains(
+                "return _m_IWidget(6).invoke_obj(self._obj, _dynwinrt_delegate(callback, "
+            )
+        );
         assert!(code.contains("def subscribe_changed(self, callback:"));
         assert!(code.contains(
             "return _dynwinrt_subscribe_event(self.on_changed, self.off_changed, callback)"
@@ -1755,7 +2132,7 @@ print(Runner().run(DynWinRtDelegate()))
             .with_kind(TypeIdentityKind::Delegate);
         let context = PythonProjectionContext::standalone([delegate_identity]).unwrap();
         let code = generate_method_body(
-            "_IButton",
+            &SlotAccessor::Callable("_m_IButton".into()),
             "self._obj",
             None,
             &add,

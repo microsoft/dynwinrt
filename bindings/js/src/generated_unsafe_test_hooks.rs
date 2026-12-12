@@ -825,14 +825,8 @@ pub fn create_generated_iwbem_services_fake() -> napi::Result<DynWinRTValue> {
 pub fn probe_generated_iwbem_services_unimplemented_slots(
   value: &DynWinRTValue,
 ) -> napi::Result<()> {
-  let raw = match value.winrt() {
-    dynwinrt::WinRTValue::Object(object) => object.as_raw(),
-    _ => {
-      return Err(napi::Error::from_reason(
-        "IWbemServices probe requires a managed COM object",
-      ));
-    }
-  };
+  let raw_guard = value.borrow_object_raw("IWbemServices probe requires a managed COM object")?;
+  let raw = raw_guard.as_raw();
   let vtable = unsafe { *(raw.cast::<*const IWbemServices_Vtbl>()) };
   let mut object_sink = std::ptr::null_mut();
   let query_object_sink =

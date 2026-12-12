@@ -8,6 +8,54 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+const BUILTIN_DOCS: &[(&str, &str)] = &[
+    (
+        "Microsoft.Graphics.Imaging",
+        include_str!("../api-docs/Microsoft.Graphics.Imaging.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI",
+        include_str!("../api-docs/Microsoft.Windows.AI.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.Contentmoderation",
+        include_str!("../api-docs/Microsoft.Windows.AI.Contentmoderation.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.ContentSafety",
+        include_str!("../api-docs/Microsoft.Windows.AI.ContentSafety.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.Foundation",
+        include_str!("../api-docs/Microsoft.Windows.AI.Foundation.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.Generative",
+        include_str!("../api-docs/Microsoft.Windows.AI.Generative.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.Imaging",
+        include_str!("../api-docs/Microsoft.Windows.AI.Imaging.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.MachineLearning",
+        include_str!("../api-docs/Microsoft.Windows.AI.MachineLearning.xml"),
+    ),
+    (
+        "Microsoft.Windows.AI.Text",
+        include_str!("../api-docs/Microsoft.Windows.AI.Text.xml"),
+    ),
+    (
+        "Microsoft.Windows.Vision",
+        include_str!("../api-docs/Microsoft.Windows.Vision.xml"),
+    ),
+    (
+        "Microsoft.Windows.Workloads",
+        include_str!("../api-docs/Microsoft.Windows.Workloads.xml"),
+    ),
+];
 
 /// Doc text extracted for a single member of a WinMD XML doc file.
 #[derive(Debug, Clone, Default)]
@@ -26,9 +74,8 @@ enum MethodPrefixEntry {
     Ambiguous,
 }
 
-/// In-memory store of all XML docs parsed from sibling `*.xml` files.
 #[derive(Debug, Default)]
-pub struct DocTable {
+struct ParsedDocMap {
     /// All entries, keyed by the full member name verbatim from XML
     /// (e.g. `T:NS.Class`, `M:NS.Class.Method(sig)`).
     members: HashMap<String, MemberDoc>,
@@ -38,83 +85,27 @@ pub struct DocTable {
     method_by_base: HashMap<String, MethodPrefixEntry>,
 }
 
-impl DocTable {
-    /// Scan each winmd path for a sibling `.xml` file and parse all members.
-    /// Missing or unparseable files are silently skipped.
-    pub fn load_from_winmd_paths(winmd_paths: &[String]) -> Self {
-        let mut table = DocTable::default();
-        for wp in winmd_paths {
-            let wp_path = Path::new(wp);
-            let xml_path = wp_path.with_extension("xml");
-            if !xml_path.exists() {
-                continue;
+impl ParsedDocMap {
+    fn parse_member_doc(m: roxmltree::Node<'_, '_>) -> MemberDoc {
+        let mut md = MemberDoc::default();
+        for child in m.children().filter(|n| n.is_element()) {
+            match child.tag_name().name() {
+                "summary" => md.summary = Some(normalize(child)),
+                "remarks" => md.remarks = Some(normalize(child)),
+                "returns" => md.returns = Some(normalize(child)),
+                "deprecated" => md.deprecated = Some(normalize(child)),
+                "param" => {
+                    if let Some(pname) = child.attribute("name") {
+                        md.param_docs.insert(pname.to_string(), normalize(child));
+                    }
+                }
+                _ => {}
             }
-            let text = match fs::read_to_string(&xml_path) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            table.ingest_xml(&text);
         }
-        table
+        md
     }
 
-    /// Load built-in API docs shipped with the codegen binary.
-    /// Uses "insert if absent" semantics so sibling .xml docs take priority.
-    pub fn load_builtin_docs(&mut self) {
-        static BUILTIN_DOCS: &[(&str, &str)] = &[
-            (
-                "Microsoft.Graphics.Imaging",
-                include_str!("../api-docs/Microsoft.Graphics.Imaging.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI",
-                include_str!("../api-docs/Microsoft.Windows.AI.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.Contentmoderation",
-                include_str!("../api-docs/Microsoft.Windows.AI.Contentmoderation.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.ContentSafety",
-                include_str!("../api-docs/Microsoft.Windows.AI.ContentSafety.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.Foundation",
-                include_str!("../api-docs/Microsoft.Windows.AI.Foundation.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.Generative",
-                include_str!("../api-docs/Microsoft.Windows.AI.Generative.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.Imaging",
-                include_str!("../api-docs/Microsoft.Windows.AI.Imaging.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.MachineLearning",
-                include_str!("../api-docs/Microsoft.Windows.AI.MachineLearning.xml"),
-            ),
-            (
-                "Microsoft.Windows.AI.Text",
-                include_str!("../api-docs/Microsoft.Windows.AI.Text.xml"),
-            ),
-            (
-                "Microsoft.Windows.Vision",
-                include_str!("../api-docs/Microsoft.Windows.Vision.xml"),
-            ),
-            (
-                "Microsoft.Windows.Workloads",
-                include_str!("../api-docs/Microsoft.Windows.Workloads.xml"),
-            ),
-        ];
-        for (_ns, xml_text) in BUILTIN_DOCS {
-            self.ingest_xml_if_absent(xml_text);
-        }
-    }
-
-    /// Parse XML doc content and merge into the table, but only insert entries
-    /// that do not already exist. This allows sibling .xml to take priority.
-    pub fn ingest_xml_if_absent(&mut self, xml_text: &str) {
+    fn ingest_xml(&mut self, xml_text: &str) {
         let doc = match roxmltree::Document::parse(xml_text) {
             Ok(d) => d,
             Err(_) => return,
@@ -128,60 +119,7 @@ impl DocTable {
                     Some(n) => n.to_string(),
                     None => continue,
                 };
-                if self.members.contains_key(&name) {
-                    continue; // sibling .xml already has this entry
-                }
-                let mut md = MemberDoc::default();
-                for child in m.children().filter(|n| n.is_element()) {
-                    match child.tag_name().name() {
-                        "summary" => md.summary = Some(normalize(child)),
-                        "remarks" => md.remarks = Some(normalize(child)),
-                        "returns" => md.returns = Some(normalize(child)),
-                        "deprecated" => md.deprecated = Some(normalize(child)),
-                        "param" => {
-                            if let Some(pname) = child.attribute("name") {
-                                md.param_docs.insert(pname.to_string(), normalize(child));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                self.record_method_prefix(&name);
-                self.members.insert(name, md);
-            }
-        }
-    }
-
-    /// Parse XML doc content and merge into the table. Public for tests.
-    pub fn ingest_xml(&mut self, xml_text: &str) {
-        let doc = match roxmltree::Document::parse(xml_text) {
-            Ok(d) => d,
-            Err(_) => return,
-        };
-        for members_node in doc.descendants().filter(|n| n.has_tag_name("members")) {
-            for m in members_node
-                .children()
-                .filter(|n| n.is_element() && n.has_tag_name("member"))
-            {
-                let name = match m.attribute("name") {
-                    Some(n) => n.to_string(),
-                    None => continue,
-                };
-                let mut md = MemberDoc::default();
-                for child in m.children().filter(|n| n.is_element()) {
-                    match child.tag_name().name() {
-                        "summary" => md.summary = Some(normalize(child)),
-                        "remarks" => md.remarks = Some(normalize(child)),
-                        "returns" => md.returns = Some(normalize(child)),
-                        "deprecated" => md.deprecated = Some(normalize(child)),
-                        "param" => {
-                            if let Some(pname) = child.attribute("name") {
-                                md.param_docs.insert(pname.to_string(), normalize(child));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                let md = Self::parse_member_doc(m);
                 self.record_method_prefix(&name);
                 self.members.insert(name, md);
             }
@@ -213,48 +151,226 @@ impl DocTable {
             Some(MethodPrefixEntry::Ambiguous) => {}
         }
     }
+}
 
-    pub fn lookup_type(&self, full_name: &str) -> Option<&MemberDoc> {
-        self.members.get(&format!("T:{}", full_name))
+fn builtin_slot_index(namespace: &str) -> Option<usize> {
+    if !namespace
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.eq_ignore_ascii_case(&b'M'))
+    {
+        return None;
+    }
+    BUILTIN_DOCS
+        .iter()
+        .position(|(doc_ns, _)| doc_ns.eq_ignore_ascii_case(namespace))
+}
+
+fn namespace_for_type_name(full_name: &str) -> Option<&str> {
+    full_name.rsplit_once('.').map(|(ns, _)| ns)
+}
+
+fn namespace_for_member_name(full_name: &str) -> Option<&str> {
+    full_name
+        .rsplit_once('.')
+        .and_then(|(owner, _)| owner.rsplit_once('.'))
+        .map(|(ns, _)| ns)
+}
+
+fn namespace_for_xml_member_key(xml_key: &str) -> Option<&str> {
+    let (kind, rest) = xml_key.split_once(':')?;
+    let body = rest.split_once('(').map_or(rest, |(head, _)| head);
+    match kind {
+        "N" => Some(body),
+        "T" => namespace_for_type_name(body),
+        _ => namespace_for_member_name(body),
+    }
+}
+
+/// In-memory store of all XML docs parsed from sibling `*.xml` files and
+/// lazily-parsed built-in embedded API docs.
+#[derive(Debug, Default)]
+pub struct DocTable {
+    /// Explicit / sibling `.xml` entries (always take priority over built-ins).
+    explicit: ParsedDocMap,
+    /// Per-namespace lazily parsed embedded XML docs enabled by `load_builtin_docs()`.
+    builtins: Option<Box<[OnceLock<ParsedDocMap>; BUILTIN_DOCS.len()]>>,
+}
+
+impl DocTable {
+    /// Scan each winmd path for a sibling `.xml` file and parse all members.
+    /// Missing or unparseable files are silently skipped.
+    pub fn load_from_winmd_paths(winmd_paths: &[String]) -> Self {
+        let mut table = DocTable::default();
+        for wp in winmd_paths {
+            let wp_path = Path::new(wp);
+            let xml_path = wp_path.with_extension("xml");
+            if !xml_path.exists() {
+                continue;
+            }
+            let text = match fs::read_to_string(&xml_path) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            table.ingest_xml(&text);
+        }
+        table
     }
 
-    pub fn lookup_method(&self, full_name: &str, sig_key: &str) -> Option<&MemberDoc> {
-        // sig_key is `()` or `(T1,T2)`; XML uses `()` omitted sometimes.
-        if sig_key == "()" {
-            self.members
-                .get(&format!("M:{}", full_name))
-                .or_else(|| self.members.get(&format!("M:{}()", full_name)))
-        } else {
-            self.members.get(&format!("M:{}{}", full_name, sig_key))
-        }
-        // Fallback: prefix match for methods whose signatures differ due to
-        // generic/parameterized type encoding (e.g. IVectorView`1 vs IVectorView{T}).
-        // Only used when exact match fails and there is exactly one candidate.
-        .or_else(|| {
-            let base = format!("M:{}", full_name);
-            if let Some(MethodPrefixEntry::Unique(key)) = self.method_by_base.get(&base) {
-                self.members.get(key)
-            } else {
-                // Also try without signature at all
-                self.members.get(&base)
+    /// Enable built-in API docs shipped with the codegen binary.
+    /// Embedded XML files are parsed lazily per namespace on first lookup and
+    /// preserve "insert if absent" semantics so sibling `.xml` docs take priority.
+    pub fn load_builtin_docs(&mut self) {
+        self.builtins
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+    }
+
+    fn builtin_for_namespace(&self, namespace: &str) -> Option<&ParsedDocMap> {
+        let builtins = self.builtins.as_deref()?;
+        let index = builtin_slot_index(namespace)?;
+        Some(builtins[index].get_or_init(|| {
+            let mut parsed = ParsedDocMap::default();
+            parsed.ingest_xml(BUILTIN_DOCS[index].1);
+            parsed
+        }))
+    }
+
+    fn has_docs_for_namespace(&self, namespace: &str) -> bool {
+        !self.explicit.members.is_empty()
+            || (self.builtins.is_some() && builtin_slot_index(namespace).is_some())
+    }
+
+    /// Parse XML doc content and merge into the table, but only insert entries
+    /// that do not already exist. This allows sibling .xml to take priority.
+    pub fn ingest_xml_if_absent(&mut self, xml_text: &str) {
+        let doc = match roxmltree::Document::parse(xml_text) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        for members_node in doc.descendants().filter(|n| n.has_tag_name("members")) {
+            for m in members_node
+                .children()
+                .filter(|n| n.is_element() && n.has_tag_name("member"))
+            {
+                let name = match m.attribute("name") {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                if self.explicit.members.contains_key(&name) {
+                    continue; // sibling .xml already has this entry
+                }
+                if self.builtins.is_some()
+                    && namespace_for_xml_member_key(&name)
+                        .and_then(|ns| self.builtin_for_namespace(ns))
+                        .is_some_and(|builtin| builtin.members.contains_key(&name))
+                {
+                    continue;
+                }
+                let md = ParsedDocMap::parse_member_doc(m);
+                self.explicit.record_method_prefix(&name);
+                self.explicit.members.insert(name, md);
             }
+        }
+    }
+
+    /// Parse XML doc content and merge into the table. Public for tests.
+    pub fn ingest_xml(&mut self, xml_text: &str) {
+        self.explicit.ingest_xml(xml_text);
+    }
+
+    pub fn lookup_type(&self, full_name: &str) -> Option<&MemberDoc> {
+        let key = format!("T:{}", full_name);
+        self.explicit.members.get(&key).or_else(|| {
+            let ns = namespace_for_type_name(full_name)?;
+            self.builtin_for_namespace(ns)?.members.get(&key)
         })
     }
 
+    pub fn lookup_method(&self, full_name: &str, sig_key: &str) -> Option<&MemberDoc> {
+        let builtin =
+            namespace_for_member_name(full_name).and_then(|ns| self.builtin_for_namespace(ns));
+        // sig_key is `()` or `(T1,T2)`; XML uses `()` omitted sometimes.
+        if sig_key == "()" {
+            let base = format!("M:{}", full_name);
+            if let Some(doc) = self
+                .explicit
+                .members
+                .get(&base)
+                .or_else(|| builtin.and_then(|b| b.members.get(&base)))
+            {
+                return Some(doc);
+            }
+            let empty_sig = format!("M:{}()", full_name);
+            if let Some(doc) = self
+                .explicit
+                .members
+                .get(&empty_sig)
+                .or_else(|| builtin.and_then(|b| b.members.get(&empty_sig)))
+            {
+                return Some(doc);
+            }
+        } else {
+            let exact = format!("M:{}{}", full_name, sig_key);
+            if let Some(doc) = self
+                .explicit
+                .members
+                .get(&exact)
+                .or_else(|| builtin.and_then(|b| b.members.get(&exact)))
+            {
+                return Some(doc);
+            }
+        }
+        // Fallback: prefix match for methods whose signatures differ due to
+        // generic/parameterized type encoding (e.g. IVectorView`1 vs IVectorView{T}).
+        // Only used when exact match fails and there is exactly one candidate
+        // across explicit and built-in docs combined.
+        let base = format!("M:{}", full_name);
+        let explicit_entry = self.explicit.method_by_base.get(&base);
+        let builtin_entry = builtin.and_then(|b| b.method_by_base.get(&base));
+        match (explicit_entry, builtin_entry) {
+            (Some(MethodPrefixEntry::Unique(key)), None) => self.explicit.members.get(key),
+            (None, Some(MethodPrefixEntry::Unique(key))) => {
+                builtin.and_then(|b| b.members.get(key))
+            }
+            (Some(MethodPrefixEntry::Unique(k1)), Some(MethodPrefixEntry::Unique(k2)))
+                if k1 == k2 =>
+            {
+                self.explicit.members.get(k1)
+            }
+            _ => self
+                .explicit
+                .members
+                .get(&base)
+                .or_else(|| builtin.and_then(|b| b.members.get(&base))),
+        }
+    }
+
     pub fn lookup_property(&self, full_name: &str) -> Option<&MemberDoc> {
-        self.members.get(&format!("P:{}", full_name))
+        let key = format!("P:{}", full_name);
+        self.explicit.members.get(&key).or_else(|| {
+            let ns = namespace_for_member_name(full_name)?;
+            self.builtin_for_namespace(ns)?.members.get(&key)
+        })
     }
 
     pub fn lookup_field(&self, full_name: &str) -> Option<&MemberDoc> {
-        self.members.get(&format!("F:{}", full_name))
+        let key = format!("F:{}", full_name);
+        self.explicit.members.get(&key).or_else(|| {
+            let ns = namespace_for_member_name(full_name)?;
+            self.builtin_for_namespace(ns)?.members.get(&key)
+        })
     }
 
     pub fn lookup_event(&self, full_name: &str) -> Option<&MemberDoc> {
-        self.members.get(&format!("E:{}", full_name))
+        let key = format!("E:{}", full_name);
+        self.explicit.members.get(&key).or_else(|| {
+            let ns = namespace_for_member_name(full_name)?;
+            self.builtin_for_namespace(ns)?.members.get(&key)
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
+        self.explicit.members.is_empty() && self.builtins.is_none()
     }
 
     /// Populate `doc`, `deprecated`, `returns_doc`, and `param_docs` on all
@@ -269,21 +385,27 @@ impl DocTable {
         owner_ns: &str,
         owner_name: &str,
     ) {
-        if self.is_empty() {
+        let has_owner_docs = self.has_docs_for_namespace(owner_ns);
+        let has_iface_docs = self.has_docs_for_namespace(&iface.namespace);
+        if !has_owner_docs && !has_iface_docs {
             return;
         }
         // Interface-level type doc still uses the interface's own name if present.
-        let iface_full = format!("{}.{}", iface.namespace, iface.name);
-        if let Some(doc) = self.lookup_type(&iface_full) {
-            iface.doc = doc.summary.clone();
-            if doc.deprecated.is_some() {
-                iface.deprecated = doc.deprecated.clone();
+        if has_iface_docs {
+            let iface_full = format!("{}.{}", iface.namespace, iface.name);
+            if let Some(doc) = self.lookup_type(&iface_full) {
+                iface.doc = doc.summary.clone();
+                if doc.deprecated.is_some() {
+                    iface.deprecated = doc.deprecated.clone();
+                }
             }
         }
         for m in iface.methods.iter_mut() {
             // Prefer the class-scoped key; fall back to interface-scoped.
-            self.apply_to_method(owner_ns, owner_name, m);
-            if m.doc.is_none() {
+            if has_owner_docs {
+                self.apply_to_method(owner_ns, owner_name, m);
+            }
+            if m.doc.is_none() && has_iface_docs {
                 self.apply_to_method(&iface.namespace, &iface.name, m);
             }
         }
@@ -293,11 +415,13 @@ impl DocTable {
         if self.is_empty() {
             return;
         }
-        let full = format!("{}.{}", class.namespace, class.name);
-        if let Some(doc) = self.lookup_type(&full) {
-            class.doc = doc.summary.clone();
-            if doc.deprecated.is_some() {
-                class.deprecated = doc.deprecated.clone();
+        if self.has_docs_for_namespace(&class.namespace) {
+            let full = format!("{}.{}", class.namespace, class.name);
+            if let Some(doc) = self.lookup_type(&full) {
+                class.doc = doc.summary.clone();
+                if doc.deprecated.is_some() {
+                    class.deprecated = doc.deprecated.clone();
+                }
             }
         }
         if let Some(ref mut di) = class.default_interface {
@@ -318,19 +442,25 @@ impl DocTable {
         if self.is_empty() {
             return;
         }
-        let full = format!("{}.{}", iface.namespace, iface.name);
-        if let Some(doc) = self.lookup_type(&full) {
-            iface.doc = doc.summary.clone();
-            if doc.deprecated.is_some() {
-                iface.deprecated = doc.deprecated.clone();
+        let has_iface_docs = self.has_docs_for_namespace(&iface.namespace);
+        if has_iface_docs {
+            let full = format!("{}.{}", iface.namespace, iface.name);
+            if let Some(doc) = self.lookup_type(&full) {
+                iface.doc = doc.summary.clone();
+                if doc.deprecated.is_some() {
+                    iface.deprecated = doc.deprecated.clone();
+                }
             }
-        }
-        // Try methods with interface name first
-        for m in iface.methods.iter_mut() {
-            self.apply_to_method(&iface.namespace, &iface.name, m);
+            // Try methods with interface name first
+            for m in iface.methods.iter_mut() {
+                self.apply_to_method(&iface.namespace, &iface.name, m);
+            }
         }
         for req in iface.required_interfaces.iter_mut() {
             self.apply_to_interface(req);
+        }
+        if !has_iface_docs {
+            return;
         }
         // Fallback: try class name derived from interface name (IFoo2 -> Foo)
         // WinRT XML docs key methods by the runtime class name, not the interface.
@@ -418,6 +548,9 @@ impl DocTable {
             ..
         } = e
         {
+            if !self.has_docs_for_namespace(namespace) {
+                return;
+            }
             let full = format!("{}.{}", namespace, name);
             if let Some(tdoc) = self.lookup_type(&full) {
                 *doc = tdoc.summary.clone();
@@ -707,5 +840,170 @@ mod tests {
                 .and_then(|d| d.summary.as_deref()),
             Some("Unsignatured fallback.")
         );
+    }
+
+    #[test]
+    fn load_builtin_docs_parses_only_queried_namespaces() {
+        let mut table = DocTable::default();
+        table.load_builtin_docs();
+        assert!(!table.is_empty());
+
+        let parsed_count = |t: &DocTable| -> usize {
+            t.builtins
+                .as_deref()
+                .map(|slots| slots.iter().filter(|slot| slot.get().is_some()).count())
+                .unwrap_or(0)
+        };
+
+        // Enabling built-ins must not eagerly parse any XML files.
+        assert_eq!(parsed_count(&table), 0);
+
+        // Querying unrelated namespaces (Windows.*, Windows.Win32.*) must parse zero files.
+        assert!(table.lookup_type("Windows.Foundation.Uri").is_none());
+        assert!(
+            table
+                .lookup_type("Windows.Win32.System.Com.IStream")
+                .is_none()
+        );
+        let mut uri = crate::meta::ClassMeta {
+            namespace: "Windows.Foundation".into(),
+            name: "Uri".into(),
+            full_name: "Windows.Foundation.Uri".into(),
+            ..Default::default()
+        };
+        table.apply_to_class(&mut uri);
+        assert!(uri.doc.is_none());
+        assert_eq!(parsed_count(&table), 0);
+
+        // Querying a matching namespace parses ONLY that single XML slot (case-insensitively).
+        let moderation_doc = table
+            .lookup_type("Microsoft.Windows.AI.ContentModeration.ContentFilterOptions")
+            .or_else(|| {
+                // Confirm at least one member in the ContentModeration slot resolves
+                let idx = builtin_slot_index("Microsoft.Windows.AI.ContentModeration").unwrap();
+                let _ = table.builtin_for_namespace("Microsoft.Windows.AI.ContentModeration");
+                table.builtins.as_deref().unwrap()[idx]
+                    .get()
+                    .unwrap()
+                    .members
+                    .values()
+                    .next()
+            });
+        assert!(moderation_doc.is_some());
+        assert_eq!(parsed_count(&table), 1);
+    }
+
+    #[test]
+    fn lazy_builtin_docs_match_eager_ingestion_for_all_embedded_members() {
+        let mut eager = DocTable::default();
+        for (_, xml_text) in BUILTIN_DOCS {
+            eager.ingest_xml_if_absent(xml_text);
+        }
+        let mut lazy = DocTable::default();
+        lazy.load_builtin_docs();
+
+        for (key, expected) in &eager.explicit.members {
+            let Some((kind, rest)) = key.split_once(':') else {
+                continue;
+            };
+            let actual = match kind {
+                "N" => continue,
+                "T" => lazy.lookup_type(rest),
+                "P" => lazy.lookup_property(rest),
+                "F" => lazy.lookup_field(rest),
+                "E" => lazy.lookup_event(rest),
+                "M" => match rest.split_once('(') {
+                    Some((base, tail)) => lazy.lookup_method(base, &format!("({tail}")),
+                    None => lazy.lookup_method(rest, "()"),
+                },
+                _ => continue,
+            };
+            let actual = actual.unwrap_or_else(|| panic!("missing lazy doc for {key}"));
+            assert_eq!(
+                actual.summary, expected.summary,
+                "summary mismatch for {key}"
+            );
+            assert_eq!(
+                actual.returns, expected.returns,
+                "returns mismatch for {key}"
+            );
+            assert_eq!(
+                actual.deprecated, expected.deprecated,
+                "deprecated mismatch for {key}"
+            );
+            assert_eq!(
+                actual.param_docs, expected.param_docs,
+                "param_docs mismatch for {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_docs_override_lazy_builtins_and_merge_method_prefix_ambiguity() {
+        let mut eager = DocTable::default();
+        let sibling_xml = r#"<doc><members>
+            <member name="T:Microsoft.Windows.AI.Text.TextSummarizer"><summary>Sibling summary.</summary></member>
+            <member name="M:Microsoft.Windows.AI.Text.TextSummarizer.CustomUnique(System.Int32)"><summary>Sibling overload.</summary></member>
+        </members></doc>"#;
+        eager.ingest_xml(sibling_xml);
+        for (_, xml_text) in BUILTIN_DOCS {
+            eager.ingest_xml_if_absent(xml_text);
+        }
+
+        let mut lazy = DocTable::default();
+        lazy.ingest_xml(sibling_xml);
+        lazy.load_builtin_docs();
+
+        assert_eq!(
+            lazy.lookup_type("Microsoft.Windows.AI.Text.TextSummarizer")
+                .and_then(|d| d.summary.as_deref()),
+            Some("Sibling summary.")
+        );
+        assert_eq!(
+            lazy.lookup_type("Microsoft.Windows.AI.Text.TextSummarizer")
+                .and_then(|d| d.summary.as_deref()),
+            eager
+                .lookup_type("Microsoft.Windows.AI.Text.TextSummarizer")
+                .and_then(|d| d.summary.as_deref())
+        );
+
+        // Pick a real single-overload method from Microsoft.Windows.AI.Text and add a
+        // conflicting explicit overload to verify prefix fallback becomes ambiguous in both.
+        let sample_key =
+            eager
+                .explicit
+                .method_by_base
+                .iter()
+                .find_map(|(base, entry)| match entry {
+                    MethodPrefixEntry::Unique(full)
+                        if base.starts_with("M:Microsoft.Windows.AI.Text.")
+                            && !base.ends_with(".CustomUnique") =>
+                    {
+                        Some((base.strip_prefix("M:").unwrap().to_string(), full.clone()))
+                    }
+                    _ => None,
+                });
+        if let Some((method_full, _)) = sample_key {
+            let conflict_xml = format!(
+                r#"<doc><members><member name="M:{method_full}(Contoso.Other)"><summary>Extra overload.</summary></member></members></doc>"#
+            );
+            let mut eager2 = DocTable::default();
+            eager2.ingest_xml(&conflict_xml);
+            for (_, xml_text) in BUILTIN_DOCS {
+                eager2.ingest_xml_if_absent(xml_text);
+            }
+            let mut lazy2 = DocTable::default();
+            lazy2.ingest_xml(&conflict_xml);
+            lazy2.load_builtin_docs();
+
+            assert_eq!(
+                lazy2
+                    .lookup_method(&method_full, "(Unmatched.Sig)")
+                    .and_then(|d| d.summary.as_deref()),
+                eager2
+                    .lookup_method(&method_full, "(Unmatched.Sig)")
+                    .and_then(|d| d.summary.as_deref()),
+            );
+        }
     }
 }
