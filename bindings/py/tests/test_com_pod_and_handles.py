@@ -6,7 +6,10 @@ sub-views, sub-view release isolation, and 35 NewType branded Win32 handle expor
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -325,12 +328,7 @@ def test_free_threaded_concurrent_subview_mutations() -> None:
             assert arr[idx]["origin"]["y"] == -(idx * 1000 + 49)
 
 
-def test_newtype_handles_and_generic_owned_handle_typecheck_with_mypy_and_pyright(
-    tmp_path: Path,
-) -> None:
-    pos = tmp_path / "handles_positive.py"
-    pos.write_text(
-        """from __future__ import annotations
+_HANDLE_POSITIVE_SOURCE = """from __future__ import annotations
 from typing import assert_type
 from dynwinrt.com import (
     DynComOwnedHandle,
@@ -368,9 +366,35 @@ def check(
     take_mod(hmod)
     take_mod(hinst)
     _ = hicon
-""",
-        encoding="utf-8",
-    )
+"""
+
+
+def _resolve_pyright_command() -> list[str] | None:
+    env_pyright = os.environ.get("DYNWINRT_PYRIGHT", "").strip()
+    if env_pyright:
+        return [env_pyright]
+    for candidate_name in ("pyright.exe", "pyright"):
+        sibling = Path(sys.executable).with_name(candidate_name)
+        if sibling.is_file():
+            return [str(sibling)]
+    which_pyright = shutil.which("pyright")
+    if which_pyright:
+        return [which_pyright]
+    if importlib.util.find_spec("pyright") is not None:
+        return [sys.executable, "-m", "pyright"]
+    return None
+
+
+def test_newtype_handles_and_generic_owned_handle_typecheck_with_mypy(
+    tmp_path: Path,
+) -> None:
+    if importlib.util.find_spec("mypy") is None:
+        if os.environ.get("DYNWINRT_REQUIRE_MYPY") == "1":
+            pytest.fail("DYNWINRT_REQUIRE_MYPY=1 is set, but mypy is not installed")
+        pytest.skip("mypy is not installed in this Python environment")
+
+    pos = tmp_path / "handles_positive.py"
+    pos.write_text(_HANDLE_POSITIVE_SOURCE, encoding="utf-8")
 
     neg_mypy = tmp_path / "handles_negative_mypy.py"
     neg_mypy.write_text(
@@ -408,6 +432,19 @@ def check(hicon: HICON, hbmp: HBITMAP, owned_bmp: DynComOwnedHandle[HBITMAP]) ->
     )
     assert mypy_res.returncode == 0, f"mypy failed:\n{mypy_res.stdout}\n{mypy_res.stderr}"
 
+
+def test_newtype_handles_and_generic_owned_handle_typecheck_with_pyright(
+    tmp_path: Path,
+) -> None:
+    pyright_cmd = _resolve_pyright_command()
+    if pyright_cmd is None:
+        if os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") == "1":
+            pytest.fail("DYNWINRT_REQUIRE_PYRIGHT=1 is set, but pyright is not installed")
+        pytest.skip("pyright is not installed in this Python environment")
+
+    pos = tmp_path / "handles_positive.py"
+    pos.write_text(_HANDLE_POSITIVE_SOURCE, encoding="utf-8")
+
     neg_pyright = tmp_path / "handles_negative_pyright.py"
     neg_pyright.write_text(
         """from __future__ import annotations
@@ -425,25 +462,23 @@ def check(hicon: HICON, hbmp: HBITMAP, owned_bmp: DynComOwnedHandle[HBITMAP]) ->
         encoding="utf-8",
     )
 
-    pyright_exe = Path(sys.executable).with_name("pyright.exe")
-    if pyright_exe.is_file():
-        cfg = tmp_path / "pyrightconfig.json"
-        cfg.write_text(
-            json.dumps(
-                {
-                    "extraPaths": [str(Path(dynwinrt.__file__).resolve().parent.parent)],
-                    "typeCheckingMode": "strict",
-                    "reportUnnecessaryTypeIgnoreComment": True,
-                }
-            ),
-            encoding="utf-8",
-        )
-        pyright_res = subprocess.run(
-            [str(pyright_exe), "-p", str(cfg), str(pos), str(neg_pyright)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert pyright_res.returncode == 0, (
-            f"pyright failed:\n{pyright_res.stdout}\n{pyright_res.stderr}"
-        )
+    cfg = tmp_path / "pyrightconfig.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "extraPaths": [str(Path(dynwinrt.__file__).resolve().parent.parent)],
+                "typeCheckingMode": "strict",
+                "reportUnnecessaryTypeIgnoreComment": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pyright_res = subprocess.run(
+        [*pyright_cmd, "-p", str(cfg), str(pos), str(neg_pyright)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pyright_res.returncode == 0, (
+        f"pyright failed:\n{pyright_res.stdout}\n{pyright_res.stderr}"
+    )

@@ -1388,17 +1388,17 @@ fn param_type_mapping() {
     let js = out.js.as_str();
 
     // HWND inputs accept Electron's pointer-width Buffer through the centralized
-    // runtime conversion, while the HWND value alias remains numeric.
+    // runtime conversion and branded HwndInput declaration.
     assert!(
-        dts.contains("export type HWND = bigint | number;"),
-        "HWND value aliases should remain numeric in .d.ts, got:\n{}",
+        dts.contains("export type { HICON, HIMAGELIST, HWND } from '@microsoft/dynwinrt/com';"),
+        "Branded handle types should be re-exported from @microsoft/dynwinrt/com in .d.ts, got:\n{}",
         dts
     );
     assert!(
-        dts.contains("hwnd: HWND | Buffer | Uint8Array")
+        dts.contains("hwnd: HwndInput")
             && js.contains("DynCom.pointer(DynCom.handleValue(hwnd))")
             && !js.contains("function _handleArg("),
-        "HWND inputs must use centralized DynCom.handleValue in .js, got:\n{}",
+        "HWND inputs must use HwndInput in .d.ts and centralized DynCom.handleValue in .js, got:\n{}",
         js
     );
 
@@ -1505,7 +1505,7 @@ fn nullable_native_pod_pointer_preserves_null_projection() {
     assert!(
         output
             .dts
-            .contains("setThumbnailClip(hwnd: HWND | Buffer | Uint8Array, prcClip: RECT | null)")
+            .contains("setThumbnailClip(hwnd: HwndInput, prcClip: RECT | null)")
     );
     assert!(
         output
@@ -2248,7 +2248,7 @@ fn thumbnail_provider_returns_a_delete_object_owned_handle() {
     assert!(
         output
             .dts
-            .contains("getThumbnail(cx: number): [DynComOwnedHandle, WTS_ALPHATYPE]")
+            .contains("getThumbnail(cx: number): [DynComOwnedHandle<'HBITMAP'>, WTS_ALPHATYPE]")
     );
 }
 
@@ -4085,9 +4085,9 @@ fn generalized_dynamic_iid_unlocks_non_positional_real_interfaces() {
         ) && output.js.contains(
             ".addNullableIn(DynCom.nativeStructPointerType(_nativeLayout_RECT, true)).addIn(DynCom.pointerType()).addOut(DynCom.ownedComPointerType()).addOut(DynCom.nativeStructType(_nativeLayout_POINT))"
         ) && output.js.contains(
-            "invokeAll(this._obj, [updateRect === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_RECT, updateRect), DynCom.iidPointer(_iid)])"
+            "invokeAll(this._obj, [updateRect === null ? DynCom.nullNativeStructPointer() : DynCom.nativeStruct(_nativeLayout_RECT, _unwrapNativeStruct(updateRect)), DynCom.iidPointer(_iid)])"
         ) && output.js.contains(
-            "return [DynCom.adoptComPointer(_r[0], _iid), DynCom.nativeStructBytes(_nativeLayout_POINT, _r[1])];"
+            "return [DynCom.adoptComPointer(_r[0], _iid), POINT._fromNative(DynCom.nativeStructBytes(_nativeLayout_POINT, _r[1]))];"
         ),
         "BeginDraw must preserve the non-terminal dynamic output and following POINT result:\n{}",
         output.js
@@ -4790,7 +4790,10 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
         .map(|(_, content)| content.as_str())
         .expect("canonical POINTL.d.ts must be emitted");
     assert!(
-        pointl_dts.contains("export type POINTL = DynComNativeStruct &")
+        pointl_dts.contains("export declare class POINTL")
+            && pointl_dts.contains(
+                "private readonly __dynComNativeStructLayout: 'Windows.Win32.Foundation.POINTL';"
+            )
             && drop_output
                 .dts
                 .contains("export { createPOINTL, type POINTL }")
@@ -4821,7 +4824,8 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
         .expect("canonical BIND_OPTS.d.ts must be emitted");
     assert!(
         bind_opts_dts
-            .contains("export declare function createBIND_OPTS(bytes?: Buffer): BIND_OPTS;")
+            .contains("export declare function createBIND_OPTS(initOrBytes?: Buffer | Uint8Array | BIND_OPTSInit): BIND_OPTS;")
+            && bind_opts_dts.contains("readonly cbStruct: number;")
             && bind_output
                 .dts
                 .contains("export { createBIND_OPTS, type BIND_OPTS }")
@@ -7323,7 +7327,7 @@ fn canonical_pod_dedup_across_interfaces_and_incremental_orders() {
     assert_eq!(
         pointl_lines,
         vec![
-            "export { createPOINTL, createPOINTLArray } from './windows/win32/foundation/POINTL.js';"
+            "export { POINTL, POINTLArray, createPOINTL, createPOINTLArray } from './windows/win32/foundation/POINTL.js';"
         ],
         "createPOINTL must be exported once from canonical POINTL module:\n{com_index_dts}"
     );
