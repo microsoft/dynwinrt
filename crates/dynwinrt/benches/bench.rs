@@ -534,11 +534,11 @@ fn bench_input_type(c: &mut Criterion) {
         b.iter(|| black_box(PropertyValue::CreateInspectable(&dummy_obj).unwrap()));
     });
     g.bench_function("object/dynamic", |b| {
-        let obj = WinRTValue::object_with_iid(
-            dummy_obj.clone().into(),
-            windows::core::IInspectable::IID,
-            true,
-        );
+        let obj = WinRTValue::query_interface(
+            &dummy_obj.cast().unwrap(),
+            &windows::core::IInspectable::IID,
+        )
+        .unwrap();
         b.iter(|| black_box(create_obj.invoke(pv_raw, &[obj.clone()]).unwrap()));
     });
 

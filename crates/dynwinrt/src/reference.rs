@@ -625,7 +625,7 @@ pub fn box_ireference(value: WinRTValue, value_type: TypeHandle) -> Result<WinRT
         let casted = boxed?.cast(&iid)?;
         return match casted {
             WinRTValue::Object(obj) => {
-                Ok(WinRTValue::object_with_iid(obj.into_unknown(), iid, true))
+                Ok(unsafe { WinRTValue::object_from_verified_abi(obj.into_unknown(), iid, true) })
             }
             other => Ok(other),
         };
@@ -633,11 +633,13 @@ pub fn box_ireference(value: WinRTValue, value_type: TypeHandle) -> Result<WinRT
 
     crate::apartment::ensure_winrt_apartment()?;
     let agile = is_value_agile(&value_type, &value);
-    Ok(WinRTValue::object_with_iid(
-        DynamicReference::create(value, value_type, iid, agile),
-        iid,
-        true,
-    ))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            DynamicReference::create(value, value_type, iid, agile),
+            iid,
+            true,
+        )
+    })
 }
 
 #[cfg(test)]

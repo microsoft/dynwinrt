@@ -83,13 +83,13 @@ impl DynWinRtDelegate {
         )
       })
     });
-    dynwinrt::delegate::try_create_delegate_with_signature(
+    dynwinrt::delegate::try_create_delegate_value_with_signature(
       iid,
       signature,
       dynwinrt::delegate::DelegateThreadingPolicy::OwnerThread,
       native_callback,
     )
-    .map(|object| Self(dynwinrt::WinRTValue::object_with_iid(object, iid, false)))
+    .map(Self)
     .map_err(|error| {
       crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.createWithSignature")
     })

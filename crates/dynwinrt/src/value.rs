@@ -10,15 +10,27 @@ use crate::{
     result,
 };
 
+/// Returns `true` only when `iid` positively identifies a built-in interface
+/// that inherits `IInspectable`.
+#[inline]
+pub(crate) fn is_positively_inspectable_iid(iid: GUID) -> bool {
+    iid == IInspectable::IID || iid == windows::Win32::System::WinRT::IActivationFactory::IID
+}
+
 /// A COM interface pointer paired with verified interface provenance.
 ///
 /// # Soundness invariants
 /// - `known_iid == GUID::zeroed()` means the interface IID is unknown/unverified.
-/// - `is_inspectable` is `true` **only** when the pointer is proven to implement
-///   `IInspectable`. WinRT delegates and Classic COM interfaces are `IUnknown`-rooted
-///   and MUST leave `is_inspectable == false` unless explicitly proven otherwise.
+/// - `is_inspectable` is `true` **only** when the pointer is positively proven
+///   to implement `IInspectable`. WinRT delegates and Classic COM interfaces are
+///   `IUnknown`-rooted and MUST leave `is_inspectable == false` unless positively
+///   proven otherwise.
 /// - When `known_iid == GUID::zeroed()`, `is_inspectable` is forced to `false` so
 ///   unknown pointers always fail closed to `QueryInterface`.
+/// - Safe callers outside `dynwinrt` can obtain verified provenance ONLY through
+///   a live `QueryInterface` call (`ComObject::query_interface` / `WinRTValue::query_interface`
+///   / `WinRTValue::cast`) or from a typed native ABI output inside `dynwinrt`;
+///   provenance cannot be forged by safe Rust code.
 #[derive(Debug, Clone)]
 pub struct ComObject {
     raw: IUnknown,
@@ -37,17 +49,68 @@ impl ComObject {
         }
     }
 
-    /// Wrap an `IUnknown` with verified interface provenance.
+    /// Acquire a `ComObject` with verified provenance by executing a live
+    /// `QueryInterface(iid)` on `source`.
+    ///
+    /// Sets `known_iid = *iid` and marks `is_inspectable` only when `*iid`
+    /// positively identifies an `IInspectable`-rooted interface
+    /// (`IInspectable::IID` or `IActivationFactory::IID`). Never inherits
+    /// `is_inspectable` across arbitrary `QueryInterface` calls.
+    pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<Self> {
+        if source.as_raw().is_null() {
+            return Err(result::Error::WindowsError(
+                windows_core::Error::from_hresult(windows_core::HRESULT(0x80004003_u32 as i32)),
+            ));
+        }
+        let mut result = std::ptr::null_mut();
+        let hr = unsafe { source.query(iid, &mut result) };
+        if hr.is_err() {
+            if !result.is_null() {
+                unsafe { drop(IUnknown::from_raw(result)) };
+            }
+            hr.ok()?;
+        }
+        if result.is_null() {
+            return Err(result::Error::WindowsError(
+                windows_core::Error::from_hresult(windows_core::HRESULT(0x80004002_u32 as i32)),
+            ));
+        }
+        // Safety: `QueryInterface(iid)` succeeded and returned a non-null `+1`
+        // pointer implementing `*iid`; `is_inspectable` is set only when `*iid`
+        // positively identifies an `IInspectable`-rooted interface.
+        Ok(unsafe {
+            Self::from_verified_abi(
+                IUnknown::from_raw(result),
+                *iid,
+                is_positively_inspectable_iid(*iid),
+            )
+        })
+    }
+
+    /// Wrap an `IUnknown` whose interface provenance was verified at a native
+    /// ABI boundary (`QueryInterface` or typed `[out]` / return slot).
     ///
     /// Fails closed when `known_iid == GUID::zeroed()` (`is_inspectable` forced
-    /// to `false`). Normalizes `is_inspectable = true` when
-    /// `known_iid == IInspectable::IID`.
+    /// to `false`). Normalizes `is_inspectable = true` when `known_iid`
+    /// positively identifies an `IInspectable`-rooted interface.
+    ///
+    /// # Safety
+    /// - If `known_iid != GUID::zeroed()`, `raw` MUST be a valid interface
+    ///   pointer whose vtable conforms to `known_iid` (so native calls expecting
+    ///   `known_iid` may pass `raw` directly without calling `QueryInterface`).
+    /// - If `is_inspectable` is `true`, `raw`'s vtable MUST inherit
+    ///   `IInspectable` (slots 0..=5 valid as `IInspectable`), because callers
+    ///   expecting `IInspectable` may pass `raw` without calling `QueryInterface`.
     #[inline]
-    pub fn with_provenance(raw: IUnknown, known_iid: GUID, is_inspectable: bool) -> Self {
+    pub(crate) unsafe fn from_verified_abi(
+        raw: IUnknown,
+        known_iid: GUID,
+        is_inspectable: bool,
+    ) -> Self {
         let is_inspectable = if known_iid == GUID::zeroed() {
             false
         } else {
-            is_inspectable || known_iid == IInspectable::IID
+            is_inspectable || is_positively_inspectable_iid(known_iid)
         };
         Self {
             raw,
@@ -293,10 +356,24 @@ impl WinRTValue {
         Self::Object(ComObject::new(raw))
     }
 
-    /// Construct a `WinRTValue::Object` with verified interface provenance.
+    /// Query `source` for `iid` via `QueryInterface` and wrap the result with
+    /// verified provenance.
     #[inline]
-    pub fn object_with_iid(raw: IUnknown, known_iid: GUID, is_inspectable: bool) -> Self {
-        Self::Object(ComObject::with_provenance(raw, known_iid, is_inspectable))
+    pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<Self> {
+        ComObject::query_interface(source, iid).map(Self::Object)
+    }
+
+    /// Construct a `WinRTValue::Object` from an ABI-verified interface pointer.
+    ///
+    /// # Safety
+    /// Same safety contract as [`ComObject::from_verified_abi`].
+    #[inline]
+    pub(crate) unsafe fn object_from_verified_abi(
+        raw: IUnknown,
+        known_iid: GUID,
+        is_inspectable: bool,
+    ) -> Self {
+        Self::Object(unsafe { ComObject::from_verified_abi(raw, known_iid, is_inspectable) })
     }
 
     pub fn from_activation_factory(name: &windows::core::HSTRING) -> result::Result<WinRTValue> {
@@ -380,29 +457,23 @@ impl WinRTValue {
 
     pub fn cast(&self, iid: &GUID) -> result::Result<WinRTValue> {
         match self {
-            WinRTValue::Object(obj) => {
-                let mut result = std::ptr::null_mut();
-                unsafe { obj.query(iid, &mut result) }.ok()?;
-                if result.is_null() {
-                    return Err(result::Error::WindowsError(
-                        windows_core::Error::from_hresult(windows_core::HRESULT(
-                            0x80004002_u32 as i32,
-                        )),
-                    ));
-                }
-                // Only mark `is_inspectable` when the queried IID itself is
-                // `IInspectable::IID`; an `IInspectable` object can also expose
-                // `IUnknown`-only interfaces (e.g. `IBufferByteAccess`), so
-                // provenance must never inherit `is_inspectable` across arbitrary QI.
-                Ok(WinRTValue::object_with_iid(
-                    unsafe { IUnknown::from_raw(result) },
-                    *iid,
-                    *iid == IInspectable::IID,
-                ))
-            }
+            WinRTValue::Object(obj) => Self::query_interface(obj.as_unknown(), iid),
             WinRTValue::Async(info) => {
+                if info.info.as_raw().is_null() {
+                    return Err(result::Error::WindowsError(
+                        windows_core::Error::from_hresult(windows_core::HRESULT(
+                            0x80004003_u32 as i32,
+                        )),
+                    ));
+                }
                 let mut result = std::ptr::null_mut();
-                unsafe { info.info.query(iid, &mut result) }.ok()?;
+                let hr = unsafe { info.info.query(iid, &mut result) };
+                if hr.is_err() {
+                    if !result.is_null() {
+                        unsafe { drop(IUnknown::from_raw(result)) };
+                    }
+                    hr.ok()?;
+                }
                 if result.is_null() {
                     return Err(result::Error::WindowsError(
                         windows_core::Error::from_hresult(windows_core::HRESULT(
@@ -410,11 +481,15 @@ impl WinRTValue {
                         )),
                     ));
                 }
-                Ok(WinRTValue::object_with_iid(
-                    unsafe { IUnknown::from_raw(result) },
-                    *iid,
-                    *iid == IInspectable::IID,
-                ))
+                // Safety: `IAsyncInfo::query(iid)` succeeded and returned a
+                // non-null `+1` pointer implementing `*iid`.
+                Ok(unsafe {
+                    WinRTValue::object_from_verified_abi(
+                        IUnknown::from_raw(result),
+                        *iid,
+                        is_positively_inspectable_iid(*iid),
+                    )
+                })
             }
             _ => Err(result::Error::ExpectObjectTypeError(self.get_type_kind())),
         }

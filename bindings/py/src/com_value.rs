@@ -2489,22 +2489,10 @@ impl DynComValue {
                             ))
                         })?;
                     slot.ensure_tracked_idle_off_gil(object)?;
-                    let mut raw = std::ptr::null_mut();
-                    let hr = unsafe { object.query(&target_iid, &mut raw) };
-                    if hr.is_err() {
-                        return Err(dynwinrt::Error::WindowsError(
-                            dynwinrt::com::com_error_from_hresult(hr),
-                        ));
-                    }
-                    if raw.is_null() {
-                        return Err(dynwinrt::Error::WindowsError(
-                            dynwinrt::com::com_error_from_hresult(E_NOINTERFACE),
-                        ));
-                    }
-                    Ok::<NativeSend<(IUnknown, OwnedContextSlot)>, dynwinrt::Error>(NativeSend((
-                        unsafe { IUnknown::from_raw(raw) },
-                        slot,
-                    )))
+                    let queried = dynwinrt::com::query_interface(object, &target_iid)?;
+                    Ok::<NativeSend<(dynwinrt::ComObject, OwnedContextSlot)>, dynwinrt::Error>(
+                        NativeSend((queried, slot)),
+                    )
                 })();
                 drop(pin);
                 res
@@ -2512,14 +2500,7 @@ impl DynComValue {
         )
         .map_err(map_com_error)?
         .0;
-        Self::from_com_object_with_slot(
-            dynwinrt::ComObject::with_provenance(
-                queried,
-                target_iid,
-                target_iid == windows::core::IInspectable::IID,
-            ),
-            slot,
-        )
+        Self::from_com_object_with_slot(queried, slot)
     }
 }
 

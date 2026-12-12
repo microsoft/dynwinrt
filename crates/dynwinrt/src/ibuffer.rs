@@ -191,11 +191,7 @@ pub fn copy_to_ibuffer(bytes: &[u8]) -> Result<WinRTValue> {
 
     debug_assert_eq!(ibuffer.Length().ok(), Some(length));
     debug_assert_eq!(ibuffer.Capacity().ok(), Some(length));
-    Ok(WinRTValue::object_with_iid(
-        ibuffer.into(),
-        IBuffer::IID,
-        true,
-    ))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(ibuffer.into(), IBuffer::IID, true) })
 }
 
 #[cfg(test)]

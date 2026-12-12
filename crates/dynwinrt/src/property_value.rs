@@ -295,11 +295,7 @@ pub(crate) fn box_hstring_property_value(value: &HSTRING) -> Result<WinRTValue> 
     let boxed: IInspectable =
         call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(value))
             .map_err(Error::WindowsError)?;
-    Ok(WinRTValue::object_with_iid(
-        boxed.into(),
-        IInspectable::IID,
-        true,
-    ))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(boxed.into(), IInspectable::IID, true) })
 }
 
 /// Boxes `data` as a system `Windows.Foundation.PropertyValue`.
@@ -388,11 +384,7 @@ pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
         PropertyValueData::SizeArray(values) => call_pv_array!(factory, CreateSizeArray, values),
         PropertyValueData::RectArray(values) => call_pv_array!(factory, CreateRectArray, values),
     }?;
-    Ok(WinRTValue::object_with_iid(
-        boxed.into(),
-        IInspectable::IID,
-        true,
-    ))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(boxed.into(), IInspectable::IID, true) })
 }
 
 #[cfg(test)]

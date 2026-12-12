@@ -1021,7 +1021,7 @@ const ACTIVATION_FACTORY_CACHE_CAP: usize = 256;
 
 struct CachedFactoryEntry {
     iid: GUID,
-    factory: Arc<IUnknown>,
+    factory: Arc<dynwinrt::ComObject>,
     is_agile: bool,
     identity_raw: Option<usize>,
 }
@@ -1043,7 +1043,7 @@ impl ApartmentFactoryCache {
         }
     }
 
-    fn take_all(&mut self) -> (Option<NativeOwner>, Vec<(Arc<IUnknown>, bool)>) {
+    fn take_all(&mut self) -> (Option<NativeOwner>, Vec<(Arc<dynwinrt::ComObject>, bool)>) {
         let owner = self.owner.take();
         let by_class = std::mem::take(&mut self.by_class);
         self.insertion_order.clear();
@@ -1061,7 +1061,7 @@ impl ApartmentFactoryCache {
         &mut self,
         class_name: String,
         entry: CachedFactoryEntry,
-    ) -> Option<(Arc<IUnknown>, bool)> {
+    ) -> Option<(Arc<dynwinrt::ComObject>, bool)> {
         let iid = entry.iid;
         if let Some(list) = self.by_class.get_mut(&class_name)
             && let Some(existing) = list.iter_mut().find(|e| e.iid == iid)
@@ -1125,7 +1125,7 @@ thread_local! {
 fn dispose_factory_entries(
     py: Option<Python<'_>>,
     owner: Option<NativeOwner>,
-    entries: Vec<(Arc<IUnknown>, bool)>,
+    entries: Vec<(Arc<dynwinrt::ComObject>, bool)>,
 ) {
     if entries.is_empty() {
         return;
@@ -2505,6 +2505,8 @@ unsafe impl SameThreadNative for HSTRING {}
 unsafe impl SameThreadNative for IUnknown {}
 unsafe impl SameThreadNative for &IUnknown {}
 unsafe impl SameThreadNative for dynwinrt::ComObject {}
+unsafe impl SameThreadNative for Arc<dynwinrt::ComObject> {}
+unsafe impl SameThreadNative for Vec<Arc<dynwinrt::ComObject>> {}
 unsafe impl SameThreadNative for Arc<IUnknown> {}
 unsafe impl SameThreadNative for Vec<Arc<IUnknown>> {}
 unsafe impl SameThreadNative for PinnedArcReceiver {}
@@ -6069,16 +6071,10 @@ impl DynWinRTValue {
         }
 
         if let Some((factory_arc, is_agile, identity_raw)) = hit {
-            let cloned = detach_native(py, factory_arc, |arc| (*arc).clone());
-            let detached = DetachedValue::with_known_agility(
-                dynwinrt::WinRTValue::object_with_iid(
-                    cloned,
-                    target_iid,
-                    target_iid == IInspectable::IID,
-                ),
-                is_agile,
-            )
-            .with_identity_and_iid(identity_raw, Some(target_iid));
+            let cloned = detach_native(py, factory_arc, |arc| dynwinrt::ComObject::clone(&arc));
+            let detached =
+                DetachedValue::with_known_agility(dynwinrt::WinRTValue::Object(cloned), is_agile)
+                    .with_identity_and_iid(identity_raw, Some(target_iid));
             return tracked_detached_value_impl(py, detached, None, Some(current_owner));
         }
 
@@ -6089,14 +6085,7 @@ impl DynWinRTValue {
                 let base = raw_factory.as_object().ok_or_else(|| {
                     dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
                 })?;
-                let mut queried_raw = std::ptr::null_mut();
-                unsafe { base.query(&target_iid, &mut queried_raw) }.ok()?;
-                if queried_raw.is_null() {
-                    return Err(dynwinrt::Error::WindowsError(
-                        windows::core::Error::from_hresult(E_POINTER),
-                    ));
-                }
-                let queried = unsafe { IUnknown::from_raw(queried_raw) };
+                let queried = dynwinrt::ComObject::query_interface(&base, &target_iid)?;
                 let is_agile = queried.cast::<windows::core::imp::IAgileObject>().is_ok();
                 let identity_raw = queried
                     .cast::<IUnknown>()
@@ -6106,12 +6095,15 @@ impl DynWinRTValue {
                 // Acquire the returned caller reference inside the same detached
                 // block so no COM `AddRef` runs with the Python GIL held.
                 let returned_clone = queried.clone();
-                Ok::<(Arc<IUnknown>, IUnknown, bool, Option<usize>), dynwinrt::Error>((
-                    Arc::new(queried),
-                    returned_clone,
-                    is_agile,
-                    identity_raw,
-                ))
+                Ok::<
+                    (
+                        Arc<dynwinrt::ComObject>,
+                        dynwinrt::ComObject,
+                        bool,
+                        Option<usize>,
+                    ),
+                    dynwinrt::Error,
+                >((Arc::new(queried), returned_clone, is_agile, identity_raw))
             })
             .map_err(map_dynwinrt_error)?;
 
@@ -6162,11 +6154,7 @@ impl DynWinRTValue {
         }
 
         let detached = DetachedValue::with_known_agility(
-            dynwinrt::WinRTValue::object_with_iid(
-                returned_factory,
-                target_iid,
-                target_iid == IInspectable::IID,
-            ),
+            dynwinrt::WinRTValue::Object(returned_factory),
             is_agile,
         )
         .with_identity_and_iid(identity_raw, Some(target_iid));
@@ -7049,7 +7037,8 @@ impl DynWinRTValue {
             && has_owner
             && matches!(
                 &*value_arc,
-                dynwinrt::WinRTValue::Object(object) if !object.as_raw().is_null()
+                dynwinrt::WinRTValue::Object(object)
+                    if !object.as_raw().is_null() && object.known_iid() == target_iid
             )
         {
             let cloned = detach_native(py, PinnedArcReceiver(value_arc), |receiver| {
@@ -7090,11 +7079,7 @@ impl DynWinRTValue {
                         _ => {}
                     }
                 }
-                let casted = dynwinrt::WinRTValue::object_with_iid(
-                    receiver.query_iunknown(&target_iid)?,
-                    target_iid,
-                    target_iid == IInspectable::IID,
-                );
+                let casted = (*receiver.0).cast(&target_iid)?;
                 let mut detached = if has_owner {
                     let identity_raw = known_identity.or_else(|| {
                         casted
@@ -8812,7 +8797,7 @@ impl DynWinRtDelegate {
                     ))
                 })
             });
-        let object = dynwinrt::delegate::try_create_delegate_with_signature(
+        let delegate_value = dynwinrt::delegate::try_create_delegate_value_with_signature(
             iid.0,
             signature.0.clone(),
             dynwinrt::delegate::DelegateThreadingPolicy::Agile,
@@ -8825,9 +8810,7 @@ impl DynWinRtDelegate {
         let output = Py::new(
             py,
             DynWinRtDelegate {
-                value: Mutex::new(Some(Arc::new(dynwinrt::WinRTValue::object_with_iid(
-                    object, iid.0, false,
-                )))),
+                value: Mutex::new(Some(Arc::new(delegate_value))),
                 ownership: NativeOwnership::Agile,
             },
         )?;
@@ -13322,7 +13305,7 @@ state = {
                         format!("Tests.Class{i}"),
                         CachedFactoryEntry {
                             iid: GUID::from_u128(i as u128 + 1),
-                            factory: Arc::new(probe.clone()),
+                            factory: Arc::new(dynwinrt::ComObject::new(probe.clone())),
                             is_agile: true,
                             identity_raw: Some(probe.as_raw() as usize),
                         },
@@ -13769,14 +13752,13 @@ state = {
         use std::ffi::c_void;
         use std::sync::atomic::AtomicU32;
 
-        const WINRT_IID: GUID = GUID::from_u128(0x72001122_3344_5566_7788_99aabbccddee);
         const INTEROP_IID: GUID = GUID::from_u128(0x73001122_3344_5566_7788_99aabbccddee);
 
         #[repr(C)]
         struct ProvenanceProbe {
             vtable: *const windows::core::IUnknown_Vtbl,
             refs: AtomicU32,
-            winrt_qis: Arc<AtomicUsize>,
+            inspectable_qis: Arc<AtomicUsize>,
             interop_qis: Arc<AtomicUsize>,
         }
 
@@ -13788,17 +13770,17 @@ state = {
             };
 
             fn new() -> (IUnknown, Arc<AtomicUsize>, Arc<AtomicUsize>) {
-                let winrt_qis = Arc::new(AtomicUsize::new(0));
+                let inspectable_qis = Arc::new(AtomicUsize::new(0));
                 let interop_qis = Arc::new(AtomicUsize::new(0));
                 let raw = Box::into_raw(Box::new(Self {
                     vtable: &Self::VTABLE,
                     refs: AtomicU32::new(1),
-                    winrt_qis: Arc::clone(&winrt_qis),
+                    inspectable_qis: Arc::clone(&inspectable_qis),
                     interop_qis: Arc::clone(&interop_qis),
                 }));
                 (
                     unsafe { IUnknown::from_raw(raw.cast()) },
-                    winrt_qis,
+                    inspectable_qis,
                     interop_qis,
                 )
             }
@@ -13810,8 +13792,8 @@ state = {
             ) -> windows::core::HRESULT {
                 let obj = unsafe { &*this.cast::<Self>() };
                 let iid = unsafe { *iid };
-                if iid == WINRT_IID {
-                    obj.winrt_qis.fetch_add(1, Ordering::SeqCst);
+                if iid == IInspectable::IID {
+                    obj.inspectable_qis.fetch_add(1, Ordering::SeqCst);
                     unsafe { Self::add_ref(this) };
                     unsafe { *out = this };
                     return S_OK;
@@ -13852,21 +13834,21 @@ state = {
 
         Python::initialize();
         Python::attach(|py| {
-            let (raw_obj, winrt_qis, interop_qis) = ProvenanceProbe::new();
-            let detached = DetachedValue::resolve(dynwinrt::WinRTValue::object_with_iid(
-                raw_obj, WINRT_IID, true,
-            ))
-            .unwrap();
-            assert_eq!(detached.known_iid, Some(WINRT_IID));
+            let (raw_obj, inspectable_qis, interop_qis) = ProvenanceProbe::new();
+            let queried =
+                dynwinrt::WinRTValue::query_interface(&raw_obj, &IInspectable::IID).unwrap();
+            assert_eq!(inspectable_qis.load(Ordering::SeqCst), 1);
+            let detached = DetachedValue::resolve(queried).unwrap();
+            assert_eq!(detached.known_iid, Some(IInspectable::IID));
             let py_val = tracked_detached_value(py, detached).unwrap();
-            assert_eq!(py_val.get().known_iid, Some(WINRT_IID));
+            assert_eq!(py_val.get().known_iid, Some(IInspectable::IID));
 
-            // Matching cast(WINRT_IID) skips QI (0 QI calls) and preserves is_inspectable=true.
-            let same = DynWinRTValue::cast(py_val.bind(py), &WinGUID(WINRT_IID)).unwrap();
-            assert_eq!(winrt_qis.load(Ordering::SeqCst), 0);
+            // Matching cast(IInspectable::IID) skips QI (0 additional QI calls) and preserves is_inspectable=true.
+            let same = DynWinRTValue::cast(py_val.bind(py), &WinGUID(IInspectable::IID)).unwrap();
+            assert_eq!(inspectable_qis.load(Ordering::SeqCst), 1);
             match &*same.get().snapshot_live_arc().unwrap() {
                 dynwinrt::WinRTValue::Object(obj) => {
-                    assert_eq!(obj.known_iid(), WINRT_IID);
+                    assert_eq!(obj.known_iid(), IInspectable::IID);
                     assert!(obj.is_inspectable());
                 }
                 other => panic!("expected Object, got {other:?}"),
@@ -13883,6 +13865,11 @@ state = {
                 other => panic!("expected Object, got {other:?}"),
             }
 
+            // Second cast(INTEROP_IID) hits known_iid fast path: 0 additional QIs!
+            let interop2 = DynWinRTValue::cast(interop.bind(py), &WinGUID(INTEROP_IID)).unwrap();
+            assert_eq!(interop_qis.load(Ordering::SeqCst), 1);
+
+            interop2.get().release().unwrap();
             interop.get().release().unwrap();
             same.get().release().unwrap();
             py_val.get().release().unwrap();

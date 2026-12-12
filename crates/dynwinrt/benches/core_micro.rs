@@ -395,8 +395,11 @@ fn bench_property_value(c: &mut Criterion) {
     );
 
     let dummy_obj = PropertyValue::CreateInt32(7).unwrap();
-    let obj_arg =
-        WinRTValue::object_with_iid(dummy_obj.into(), windows::core::IInspectable::IID, true);
+    let obj_arg = WinRTValue::query_interface(
+        &dummy_obj.cast().unwrap(),
+        &windows::core::IInspectable::IID,
+    )
+    .unwrap();
     let obj_out = create_inspectable
         .invoke(pv_raw, &[obj_arg.clone()])
         .unwrap();

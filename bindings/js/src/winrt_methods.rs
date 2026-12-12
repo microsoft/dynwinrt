@@ -1552,39 +1552,51 @@ mod tests {
       release_calls: AtomicUsize::new(0),
       qi_calls: AtomicUsize::new(0),
     }));
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object_with_iid(
-      unsafe { IUnknown::from_raw(raw.cast()) },
-      TARGET_IID,
-      true,
-    ));
+    // Acquire verified provenance through real QueryInterface (1 QI, 1 AddRef).
+    let root = unsafe { IUnknown::from_raw(raw.cast()) };
+    let queried = dynwinrt::WinRTValue::query_interface(&root, &TARGET_IID).unwrap();
+    drop(root);
+    let value = DynWinRTValue::new(queried);
+    let base_qi = unsafe { &*raw }.qi_calls.load(Ordering::Relaxed);
+    let base_addref = unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed);
+    let base_release = unsafe { &*raw }.release_calls.load(Ordering::Relaxed);
+    assert_eq!(base_qi, 1);
 
-    // 1. Borrowing as an argument does 0 AddRef / 0 Release and defers reentrant release().
+    // 1. Borrowing as an argument does 0 AddRef / 0 Release and retains verified provenance.
     {
       let borrowed = value.borrow_checked_winrt_value().unwrap();
-      assert_eq!(unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed), 0);
-      assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), 0);
+      assert_eq!(
+        unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed),
+        base_addref
+      );
+      assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), base_qi);
       match &*borrowed {
         dynwinrt::WinRTValue::Object(obj) => {
           assert_eq!(obj.known_iid(), TARGET_IID);
-          assert!(obj.is_inspectable());
+          assert!(!obj.is_inspectable());
         }
         other => panic!("expected Object, got {other:?}"),
       }
     }
-    assert_eq!(unsafe { &*raw }.release_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+      unsafe { &*raw }.release_calls.load(Ordering::Relaxed),
+      base_release
+    );
 
-    // 2. cast_native(TARGET_IID) skips QI (0 QI calls) and gives an independent +1 COM ref,
-    //    preserving both known_iid and is_inspectable.
+    // 2. cast_native(TARGET_IID) skips QI (0 additional QI calls) and gives an independent +1 COM ref.
     let casted = value
       .cast_native(&WinGUID(TARGET_IID))
       .unwrap()
       .expect("matching known_iid cast succeeds");
-    assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), 0);
-    assert_eq!(unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), base_qi);
+    assert_eq!(
+      unsafe { &*raw }.add_ref_calls.load(Ordering::Relaxed),
+      base_addref + 1
+    );
     match &*casted.checked_winrt_value().unwrap() {
       dynwinrt::WinRTValue::Object(obj) => {
         assert_eq!(obj.known_iid(), TARGET_IID);
-        assert!(obj.is_inspectable());
+        assert!(!obj.is_inspectable());
       }
       other => panic!("expected Object, got {other:?}"),
     }
@@ -1592,14 +1604,20 @@ mod tests {
     // Releasing the cast result must NOT invalidate the source.
     casted.release().unwrap();
     assert!(!value.is_released());
-    assert_eq!(unsafe { &*raw }.release_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+      unsafe { &*raw }.release_calls.load(Ordering::Relaxed),
+      base_release + 1
+    );
 
     // 3. cast_native(IUnknown::IID) differs from known_iid -> runs 1 QI and sets is_inspectable=false.
     let as_unk = value
       .cast_native(&WinGUID(IUnknown::IID))
       .unwrap()
       .expect("QI to IUnknown succeeds");
-    assert_eq!(unsafe { &*raw }.qi_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+      unsafe { &*raw }.qi_calls.load(Ordering::Relaxed),
+      base_qi + 1
+    );
     match &*as_unk.checked_winrt_value().unwrap() {
       dynwinrt::WinRTValue::Object(obj) => {
         assert_eq!(obj.known_iid(), IUnknown::IID);

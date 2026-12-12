@@ -402,7 +402,7 @@ impl TypeHandle {
                         let (known_iid, is_inspectable) = self
                             .table
                             .output_provenance_for_kind(self.kind, winrt_interface_context);
-                        Ok(WinRTValue::object_with_iid(
+                        Ok(WinRTValue::object_from_verified_abi(
                             IUnknown::from_raw(ptr),
                             known_iid,
                             is_inspectable,
@@ -429,7 +429,7 @@ impl TypeHandle {
                         let (known_iid, is_inspectable) = self
                             .table
                             .output_provenance_for_kind(self.kind, winrt_interface_context);
-                        Ok(WinRTValue::object_with_iid(
+                        Ok(WinRTValue::object_from_verified_abi(
                             IUnknown::from_raw(ptr),
                             known_iid,
                             is_inspectable,
@@ -511,11 +511,13 @@ impl TypeHandle {
                     let (known_iid, is_inspectable) = self
                         .table
                         .output_provenance_for_kind(self.kind, winrt_interface_context);
-                    Ok(WinRTValue::object_with_iid(
-                        unsafe { IUnknown::from_raw(*p) },
-                        known_iid,
-                        is_inspectable,
-                    ))
+                    Ok(unsafe {
+                        WinRTValue::object_from_verified_abi(
+                            IUnknown::from_raw(*p),
+                            known_iid,
+                            is_inspectable,
+                        )
+                    })
                 }
             }
 
@@ -540,11 +542,13 @@ impl TypeHandle {
                     let (known_iid, is_inspectable) = self
                         .table
                         .output_provenance_for_kind(self.kind, winrt_interface_context);
-                    Ok(WinRTValue::object_with_iid(
-                        unsafe { IUnknown::from_raw(*p) },
-                        known_iid,
-                        is_inspectable,
-                    ))
+                    Ok(unsafe {
+                        WinRTValue::object_from_verified_abi(
+                            IUnknown::from_raw(*p),
+                            known_iid,
+                            is_inspectable,
+                        )
+                    })
                 }
             }
 

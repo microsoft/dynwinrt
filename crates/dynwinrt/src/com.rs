@@ -8641,11 +8641,46 @@ pub fn co_create_instance_with_clsctx(
             "CoCreateInstance succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::object_with_iid(
-        unsafe { IUnknown::from_raw(result) },
-        iid,
-        iid == IInspectable::IID,
-    ))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            IUnknown::from_raw(result),
+            iid,
+            crate::value::is_positively_inspectable_iid(iid),
+        )
+    })
+}
+
+/// Query `source` for `iid`, preserving Classic COM `IErrorInfo` on failure
+/// and returning a `ComObject` with verified interface provenance.
+pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<crate::ComObject> {
+    if source.as_raw().is_null() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(
+            windows::Win32::Foundation::E_POINTER,
+        )));
+    }
+    let mut raw = std::ptr::null_mut();
+    let hr = unsafe { source.query(iid, &mut raw) };
+    if hr.is_err() {
+        let error = com_error_from_hresult(hr);
+        if !raw.is_null() {
+            unsafe { drop(IUnknown::from_raw(raw)) };
+        }
+        return Err(result::Error::WindowsError(error));
+    }
+    if raw.is_null() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(
+            windows::Win32::Foundation::E_NOINTERFACE,
+        )));
+    }
+    // Safety: `QueryInterface(iid)` succeeded and returned a non-null `+1`
+    // pointer implementing `*iid`.
+    Ok(unsafe {
+        crate::ComObject::from_verified_abi(
+            IUnknown::from_raw(raw),
+            *iid,
+            crate::value::is_positively_inspectable_iid(*iid),
+        )
+    })
 }
 
 pub fn co_get_class_object(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
@@ -8678,20 +8713,24 @@ pub fn co_get_class_object_with_clsctx(
             "CoGetClassObject succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::object_with_iid(
-        unsafe { IUnknown::from_raw(result) },
-        iid,
-        iid == IInspectable::IID,
-    ))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            IUnknown::from_raw(result),
+            iid,
+            crate::value::is_positively_inspectable_iid(iid),
+        )
+    })
 }
 
 pub fn co_get_malloc() -> result::Result<WinRTValue> {
     let allocator = unsafe { CoGetMalloc(1) }.map_err(result::Error::WindowsError)?;
-    Ok(WinRTValue::object_with_iid(
-        allocator.into(),
-        windows::Win32::System::Com::IMalloc::IID,
-        false,
-    ))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            allocator.into(),
+            windows::Win32::System::Com::IMalloc::IID,
+            false,
+        )
+    })
 }
 
 pub fn create_error_info() -> result::Result<WinRTValue> {

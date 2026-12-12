@@ -16,7 +16,8 @@ use crate::value::{AsyncInfo, WinRTValue};
 
 mod signature;
 pub use signature::{
-    DelegateThreadingPolicy, SignatureDelegateCallback, try_create_delegate_with_signature,
+    DelegateThreadingPolicy, SignatureDelegateCallback, try_create_delegate_value_with_signature,
+    try_create_delegate_with_signature,
 };
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
@@ -532,8 +533,11 @@ pub fn try_create_delegate_value(
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
 ) -> crate::result::Result<WinRTValue> {
-    try_create_delegate(delegate_iid, param_types, callback)
-        .map(|delegate| WinRTValue::object_with_iid(delegate, delegate_iid, false))
+    try_create_delegate(delegate_iid, param_types, callback).map(|delegate| {
+        // Safety: `try_create_delegate` validated `delegate_iid` and built a
+        // delegate COM object implementing `delegate_iid` (`IUnknown`-rooted).
+        unsafe { WinRTValue::object_from_verified_abi(delegate, delegate_iid, false) }
+    })
 }
 
 /// Convenience: create a delegate and wrap as WinRTValue::Object.

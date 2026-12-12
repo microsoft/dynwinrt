@@ -297,61 +297,64 @@ impl MetadataTable {
     /// Verified `(known_iid, is_inspectable)` provenance for a non-null COM pointer
     /// returned from a typed `[out]` slot or direct return of `kind`.
     ///
-    /// - `winrt_interface_context == true` for WinRT methods/arrays/async results where
-    ///   `TypeKind::Interface(iid)` represents an `IInspectable`-rooted WinRT interface
-    ///   (excluding known `IUnknown`-only interop interfaces).
-    /// - `winrt_interface_context == false` for Classic COM methods where
-    ///   `TypeKind::Interface(iid)` represents an `IUnknown`-rooted COM interface unless
-    ///   `iid == IInspectable::IID`.
-    /// - `TypeKind::Delegate(_)` is always `IUnknown`-rooted (`is_inspectable == false`).
-    /// - `TypeKind::Parameterized(_)` can hold parameterized delegates (e.g.
-    ///   `TypedEventHandler<TSender, TResult>`), so `is_inspectable` is set only for
-    ///   known `IInspectable`-rooted WinRT generic interface PIIDs and fails closed
-    ///   otherwise.
+    /// `is_inspectable` is set to `true` **only** with positive evidence — never
+    /// via a denylist of `IUnknown`-only IIDs:
+    /// - `TypeKind::Object` -> `(IInspectable::IID, true)`
+    /// - `TypeKind::Interface(iid)` / `TypeKind::RuntimeClass(_)` -> `(iid, is_positively_inspectable_iid(iid))`
+    ///   (preserves exact-IID matching for `known_iid == expected_iid` without trusting
+    ///   arbitrary caller-supplied GUIDs as `IInspectable`)
+    /// - `TypeKind::Delegate(iid)` -> `(iid, false)`
+    /// - Built-in `TypeKind::IAsync*` -> `(iid, true)`
+    /// - `TypeKind::Parameterized(_)` -> `(iid, is_allowlisted_winrt_inspectable_piid)`
+    ///   only when `winrt_interface_context` is `true` (or `is_positively_inspectable_iid(iid)`),
+    ///   failing closed (`false`) on parameterized delegates (e.g. `TypedEventHandler`)
+    ///   and Classic COM contexts.
     pub(crate) fn output_provenance_for_kind(
         &self,
         kind: TypeKind,
         winrt_interface_context: bool,
     ) -> (GUID, bool) {
-        use windows_core::{IInspectable, IUnknown, Interface};
+        use windows_core::{IInspectable, Interface};
 
-        const IID_IBUFFER_BYTE_ACCESS: GUID =
-            GUID::from_u128(0x905a0fef_bc53_11df_8c49_001e4fc686da);
-        const IID_IMARSHAL: GUID = GUID::from_u128(0x00000003_0000_0000_c000_000000000046);
-        const IID_IWEAK_REFERENCE: GUID = GUID::from_u128(0x00000037_0000_0000_c000_000000000046);
-        const IID_IWEAK_REFERENCE_SOURCE: GUID =
-            GUID::from_u128(0x00000038_0000_0000_c000_000000000046);
         const PIID_IOBSERVABLE_MAP: GUID = GUID::from_u128(0x65df2bf5_bf39_41b5_aebc_5a9d865e472b);
         const PIID_IREFERENCE_ARRAY: GUID = GUID::from_u128(0x61c17707_2d65_11e0_9ae8_d48564015472);
         const PIID_IMAP_CHANGED_EVENT_ARGS: GUID =
             GUID::from_u128(0x9939f4df_050a_4c0f_aa60_77075f9c4777);
 
-        let is_known_iunknown_only = |iid: GUID| {
-            iid == IUnknown::IID
-                || iid == windows_core::imp::IAgileObject::IID
-                || iid == crate::memory_buffer::IID_IMEMORY_BUFFER_BYTE_ACCESS
-                || iid == crate::interop::IID_IINITIALIZE_WITH_WINDOW
-                || iid == IID_IBUFFER_BYTE_ACCESS
-                || iid == IID_IMARSHAL
-                || iid == IID_IWEAK_REFERENCE
-                || iid == IID_IWEAK_REFERENCE_SOURCE
+        let is_allowlisted_winrt_inspectable_piid = |piid: GUID| {
+            matches!(
+                piid,
+                IVECTOR
+                    | IVECTOR_VIEW
+                    | IITERABLE
+                    | IITERATOR
+                    | IMAP
+                    | IMAP_VIEW
+                    | IKEY_VALUE_PAIR
+                    | IOBSERVABLE_VECTOR
+                    | IREFERENCE
+                    | PIID_IOBSERVABLE_MAP
+                    | PIID_IREFERENCE_ARRAY
+                    | PIID_IMAP_CHANGED_EVENT_ARGS
+                    | IASYNC_OPERATION
+                    | IASYNC_ACTION_WITH_PROGRESS
+                    | IASYNC_OPERATION_WITH_PROGRESS
+            )
         };
 
         match kind {
             TypeKind::Object => (IInspectable::IID, true),
             TypeKind::RuntimeClass(_) => match self.try_iid_kind_pure(kind) {
-                Some(iid) if iid != GUID::zeroed() => (iid, !is_known_iunknown_only(iid)),
+                Some(iid) if iid != GUID::zeroed() => {
+                    (iid, crate::value::is_positively_inspectable_iid(iid))
+                }
                 _ => (GUID::zeroed(), false),
             },
             TypeKind::Interface(iid) => {
                 if iid == GUID::zeroed() {
                     (GUID::zeroed(), false)
-                } else if iid == IInspectable::IID {
-                    (IInspectable::IID, true)
-                } else if winrt_interface_context && !is_known_iunknown_only(iid) {
-                    (iid, true)
                 } else {
-                    (iid, false)
+                    (iid, crate::value::is_positively_inspectable_iid(iid))
                 }
             }
             TypeKind::Delegate(iid) => {
@@ -361,40 +364,27 @@ impl MetadataTable {
                     (iid, false)
                 }
             }
+            TypeKind::IAsyncAction
+            | TypeKind::IAsyncActionWithProgress(_)
+            | TypeKind::IAsyncOperation(_)
+            | TypeKind::IAsyncOperationWithProgress(_) => match self.try_iid_kind_pure(kind) {
+                Some(iid) if iid != GUID::zeroed() => (iid, true),
+                _ => (GUID::zeroed(), false),
+            },
             TypeKind::Parameterized(idx) => match self.try_iid_kind_pure(kind) {
                 Some(iid) if iid != GUID::zeroed() => {
-                    let is_inspectable = if iid == IInspectable::IID {
+                    let is_inspectable = if crate::value::is_positively_inspectable_iid(iid) {
                         true
                     } else if !winrt_interface_context {
                         false
                     } else {
                         let (generic_def, _) = self.get_parameterized(idx);
-                        let piid = match generic_def {
+                        match generic_def {
                             TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => {
-                                Some(piid)
+                                is_allowlisted_winrt_inspectable_piid(piid)
                             }
-                            _ => None,
-                        };
-                        matches!(
-                            piid,
-                            Some(
-                                IVECTOR
-                                    | IVECTOR_VIEW
-                                    | IITERABLE
-                                    | IITERATOR
-                                    | IMAP
-                                    | IMAP_VIEW
-                                    | IKEY_VALUE_PAIR
-                                    | IOBSERVABLE_VECTOR
-                                    | IREFERENCE
-                                    | PIID_IOBSERVABLE_MAP
-                                    | PIID_IREFERENCE_ARRAY
-                                    | PIID_IMAP_CHANGED_EVENT_ARGS
-                                    | IASYNC_OPERATION
-                                    | IASYNC_ACTION_WITH_PROGRESS
-                                    | IASYNC_OPERATION_WITH_PROGRESS
-                            )
-                        )
+                            _ => false,
+                        }
                     };
                     (iid, is_inspectable)
                 }
