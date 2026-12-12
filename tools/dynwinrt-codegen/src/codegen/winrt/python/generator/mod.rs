@@ -31,8 +31,10 @@ use super::method::{
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, is_py_reserved, to_snake_case};
 use super::shared::reorder_getters_before_setters;
 use super::signature::{
-    py_collect_argument_iid_consts, py_dynwinrt_type, py_generate_interface_registration,
-    py_interface_iid_expr, py_runtime_named_symbol, py_runtime_symbol, py_wrap_collection_item,
+    SlotAccessor, py_collect_argument_iid_consts, py_dynwinrt_type,
+    py_generate_interface_registration, py_interface_get_fn, py_interface_iid_expr,
+    py_interface_method_fn, py_interface_reg_base, py_interface_uses_dense_list,
+    py_runtime_named_symbol, py_runtime_symbol, py_wrap_collection_item,
 };
 use super::structs::{
     py_struct_field_getter, py_struct_field_read_type, py_struct_field_setter, py_struct_field_type,
@@ -78,6 +80,57 @@ fn emit_map_dispatch(out: &mut String, iid: &str, attribute: &str) {
     ));
 }
 
+/// Emit a `TYPE_CHECKING`-guarded PEP 562 module `__getattr__` so shared required
+/// interface classes (e.g. `uri_mod.IStringable`) and legacy private registration
+/// globals (e.g. `data_writer_mod._IDataWriter`) resolve lazily on demand without
+/// eager startup imports or eager `DynWinRTType.register_interface(...)` calls.
+fn emit_module_lazy_getattr(
+    out: &mut String,
+    lazy_attrs: &[(String, String, String)],
+    lazy_regs: &[(String, String)],
+) {
+    if lazy_attrs.is_empty() && lazy_regs.is_empty() {
+        return;
+    }
+    out.push_str("\nif not TYPE_CHECKING:\n");
+    if !lazy_attrs.is_empty() {
+        out.push_str("    _dynwinrt_lazy_attrs = {\n");
+        for (attr, module, symbol) in lazy_attrs {
+            out.push_str(&format!("        '{attr}': ('{module}', '{symbol}'),\n"));
+        }
+        out.push_str("    }\n");
+    }
+    if !lazy_regs.is_empty() {
+        out.push_str("    _dynwinrt_lazy_regs = {\n");
+        for (reg_var, getter) in lazy_regs {
+            out.push_str(&format!("        '{reg_var}': {getter},\n"));
+        }
+        out.push_str("    }\n");
+    }
+    out.push_str("\n    def __getattr__(name: str):\n");
+    if !lazy_attrs.is_empty() {
+        out.push_str(
+            "        target = _dynwinrt_lazy_attrs.get(name)\n\
+             \x20       if target is not None:\n\
+             \x20           value = _dynwinrt_symbol(target[0], target[1])\n\
+             \x20           globals()[name] = value\n\
+             \x20           return value\n",
+        );
+    }
+    if !lazy_regs.is_empty() {
+        out.push_str(
+            "        getter = _dynwinrt_lazy_regs.get(name)\n\
+             \x20       if getter is not None:\n\
+             \x20           value = getter()\n\
+             \x20           globals()[name] = value\n\
+             \x20           return value\n",
+        );
+    }
+    out.push_str(
+        "        raise AttributeError(f\"module {__name__!r} has no attribute {name!r}\")\n",
+    );
+}
+
 fn filtered_runtime_imports(
     context: &PythonProjectionContext,
     used: &HashSet<&str>,
@@ -118,6 +171,10 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::UnsupportedInterfaceBase),
         context.support_symbol_import(PythonSupportSymbol::ImplementableInterfaceBase),
         context.support_symbol_import(PythonSupportSymbol::ActivationFactory),
+        context.support_symbol_import(PythonSupportSymbol::ActivateInstance),
+        context.support_symbol_import(PythonSupportSymbol::CachedFactory),
+        context.support_symbol_import(PythonSupportSymbol::BindMethod),
+        context.support_symbol_import(PythonSupportSymbol::ExactWrap),
         context.support_symbol_import(PythonSupportSymbol::CtorError),
         context.support_symbol_import(PythonSupportSymbol::BoxReference),
         context.support_symbol_import(PythonSupportSymbol::UnboxReference),
@@ -299,6 +356,22 @@ from dynwinrt.dynwinrt import (
     _dynwinrt_track_projected, _dynwinrt_uuid, _dynwinrt_vector,
     _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope,
 )
+_dynwinrt_projected_from_native_exact = getattr(
+    sys.modules.get('dynwinrt.dynwinrt'),
+    '_dynwinrt_projected_from_native_exact',
+    None,
+)
+
+
+def _dynwinrt_exact_wrap_fallback(cls, obj, *, closable=False, full_name=None):
+    return cls._from_native_exact(obj)
+
+
+_dynwinrt_exact_wrap = (
+    _dynwinrt_projected_from_native_exact
+    if _dynwinrt_projected_from_native_exact is not None
+    else _dynwinrt_exact_wrap_fallback
+)
 
 
 @lru_cache(maxsize=None)
@@ -306,7 +379,409 @@ def _dynwinrt_symbol(module, name):
     return getattr(import_module(f'.{module}', __package__), name)
 
 
+_dynwinrt_cached_factory = getattr(DynWinRTValue, '_cached_activation_factory', None)
+if _dynwinrt_cached_factory is None:
+    def _dynwinrt_cached_factory(class_name, iid):
+        _base = DynWinRTValue.activation_factory(class_name)
+        try:
+            return _base.cast(iid)
+        finally:
+            _base.release()
+
+
+_FULL_METHOD_HANDLE_TYPE = None
+_REQUIRED_METHOD_HANDLE_ATTRS = (
+    'get_string', 'get_i32', 'get_u32', 'get_i64', 'get_u64',
+    'get_f32', 'get_f64', 'get_bool', 'get_obj',
+    'get_string_on_iid', 'get_i32_on_iid', 'get_u32_on_iid',
+    'get_bool_on_iid', 'get_f64_on_iid', 'get_obj_on_iid',
+    'set_hstring', 'set_bool', 'set_i32', 'set_u32',
+    'set_i64', 'set_u64', 'set_f32', 'set_f64', 'set_obj',
+    'invoke_hstring', 'invoke_2_hstring', 'invoke_hstring_to_str',
+    'invoke_i32', 'invoke_u32', 'invoke_f64', 'invoke_bool',
+    'invoke_obj', 'invoke_obj_to_bool',
+)
+
+
+def _dynwinrt_release_fallback(value):
+    rel = getattr(value, 'release', None)
+    if callable(rel):
+        try:
+            rel()
+        except Exception:
+            pass
+
+
+class _DynWinRTMethodHandleFallback:
+    __slots__ = ('_m',)
+
+    def __init__(self, method):
+        self._m = method
+
+    def invoke(self, obj, args):
+        return self._m.invoke(obj, args)
+
+    def invoke_detached(self, obj, args):
+        return self._m.invoke_detached(obj, args)
+
+    def invoke_all(self, obj, args):
+        return self._m.invoke_all(obj, args)
+
+    def invoke_composed(self, *args, **kwargs):
+        return self._m.invoke_composed(*args, **kwargs)
+
+    def invoke_composed_with_overrides(self, *args, **kwargs):
+        return self._m.invoke_composed_with_overrides(*args, **kwargs)
+
+    def invoke_composed_with_plan(self, *args, **kwargs):
+        return self._m.invoke_composed_with_plan(*args, **kwargs)
+
+    def get_string(self, obj):
+        fn = getattr(self._m, 'get_string', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_string()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_i32(self, obj):
+        fn = getattr(self._m, 'get_i32', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_number()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_u32(self, obj):
+        fn = getattr(self._m, 'get_u32', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_u32()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_i64(self, obj):
+        fn = getattr(self._m, 'get_i64', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_i64()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_u64(self, obj):
+        fn = getattr(self._m, 'get_u64', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_u64()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_f32(self, obj):
+        fn = getattr(self._m, 'get_f32', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_f64()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_f64(self, obj):
+        fn = getattr(self._m, 'get_f64', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_f64()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_bool(self, obj):
+        fn = getattr(self._m, 'get_bool', None)
+        if callable(fn):
+            return fn(obj)
+        r = self._m.invoke(obj, [])
+        try:
+            return r.to_bool()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def get_obj(self, obj):
+        fn = getattr(self._m, 'get_obj', None)
+        if callable(fn):
+            return fn(obj)
+        return self._m.invoke(obj, [])
+
+    def get_string_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_string_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_string(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def get_i32_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_i32_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_i32(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def get_u32_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_u32_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_u32(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def get_bool_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_bool_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_bool(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def get_f64_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_f64_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_f64(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def get_obj_on_iid(self, obj, iid):
+        fn = getattr(self._m, 'get_obj_on_iid', None)
+        if callable(fn):
+            return fn(obj, iid)
+        qi = obj.cast(iid)
+        try:
+            return self.get_obj(qi)
+        finally:
+            _dynwinrt_release_fallback(qi)
+
+    def set_hstring(self, obj, value):
+        fn = getattr(self._m, 'set_hstring', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_hstring(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_bool(self, obj, value):
+        fn = getattr(self._m, 'set_bool', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_bool(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_i32(self, obj, value):
+        fn = getattr(self._m, 'set_i32', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_i32(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_u32(self, obj, value):
+        fn = getattr(self._m, 'set_u32', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_u32(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_i64(self, obj, value):
+        fn = getattr(self._m, 'set_i64', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_i64(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_u64(self, obj, value):
+        fn = getattr(self._m, 'set_u64', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_u64(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_f32(self, obj, value):
+        fn = getattr(self._m, 'set_f32', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_f32(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_f64(self, obj, value):
+        fn = getattr(self._m, 'set_f64', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        v = DynWinRTValue.from_f64(value)
+        try:
+            self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def set_obj(self, obj, value):
+        fn = getattr(self._m, 'set_obj', None)
+        if callable(fn):
+            fn(obj, value)
+            return
+        self._m.invoke(obj, [value])
+
+    def invoke_hstring(self, obj, arg):
+        fn = getattr(self._m, 'invoke_hstring', None)
+        if callable(fn):
+            return fn(obj, arg)
+        v = DynWinRTValue.from_hstring(arg)
+        try:
+            return self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def invoke_2_hstring(self, obj, arg1, arg2):
+        fn = getattr(self._m, 'invoke_2_hstring', None)
+        if callable(fn):
+            return fn(obj, arg1, arg2)
+        v1 = DynWinRTValue.from_hstring(arg1)
+        v2 = None
+        try:
+            v2 = DynWinRTValue.from_hstring(arg2)
+            return self._m.invoke(obj, [v1, v2])
+        finally:
+            if v2 is not None:
+                _dynwinrt_release_fallback(v2)
+            _dynwinrt_release_fallback(v1)
+
+    def invoke_hstring_to_str(self, obj, arg):
+        fn = getattr(self._m, 'invoke_hstring_to_str', None)
+        if callable(fn):
+            return fn(obj, arg)
+        r = self.invoke_hstring(obj, arg)
+        try:
+            return r.to_string()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+    def invoke_i32(self, obj, arg):
+        fn = getattr(self._m, 'invoke_i32', None)
+        if callable(fn):
+            return fn(obj, arg)
+        v = DynWinRTValue.from_i32(arg)
+        try:
+            return self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def invoke_u32(self, obj, arg):
+        fn = getattr(self._m, 'invoke_u32', None)
+        if callable(fn):
+            return fn(obj, arg)
+        v = DynWinRTValue.from_u32(arg)
+        try:
+            return self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def invoke_f64(self, obj, arg):
+        fn = getattr(self._m, 'invoke_f64', None)
+        if callable(fn):
+            return fn(obj, arg)
+        v = DynWinRTValue.from_f64(arg)
+        try:
+            return self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def invoke_bool(self, obj, arg):
+        fn = getattr(self._m, 'invoke_bool', None)
+        if callable(fn):
+            return fn(obj, arg)
+        v = DynWinRTValue.from_bool(arg)
+        try:
+            return self._m.invoke(obj, [v])
+        finally:
+            _dynwinrt_release_fallback(v)
+
+    def invoke_obj(self, obj, arg):
+        fn = getattr(self._m, 'invoke_obj', None)
+        if callable(fn):
+            return fn(obj, arg)
+        return self._m.invoke(obj, [arg])
+
+    def invoke_obj_to_bool(self, obj, arg):
+        fn = getattr(self._m, 'invoke_obj_to_bool', None)
+        if callable(fn):
+            return fn(obj, arg)
+        r = self.invoke_obj(obj, arg)
+        try:
+            return r.to_bool()
+        finally:
+            _dynwinrt_release_fallback(r)
+
+
+def _dynwinrt_bind_method(method):
+    global _FULL_METHOD_HANDLE_TYPE
+    mt = type(method)
+    if mt is _FULL_METHOD_HANDLE_TYPE:
+        return method
+    if all(callable(getattr(method, _a, None)) for _a in _REQUIRED_METHOD_HANDLE_ATTRS):
+        _FULL_METHOD_HANDLE_TYPE = mt
+        return method
+    return _DynWinRTMethodHandleFallback(method)
+
+
+_IID_IActivationFactory = WinGUID.parse('00000035-0000-0000-c000-000000000046')
 _IActivationFactory = None
+_IActivationFactory_slot6 = None
 _IActivationFactory_lock = _threading_lock()
 
 
@@ -319,13 +794,26 @@ def _dynwinrt_activation_factory():
             if cached is None:
                 cached = DynWinRTType.register_interface(
                     'IActivationFactory',
-                    WinGUID.parse('00000035-0000-0000-c000-000000000046'),
+                    _IID_IActivationFactory,
                 ).add_method(
                     'ActivateInstance',
                     DynWinRTMethodSig().add_out(DynWinRTType.object()),
                 )
                 _IActivationFactory = cached
     return cached
+
+
+def _dynwinrt_activate_instance(class_name):
+    global _IActivationFactory_slot6
+    _m = _IActivationFactory_slot6
+    if _m is None:
+        _m = _dynwinrt_bind_method(_dynwinrt_activation_factory().method(6))
+        _IActivationFactory_slot6 = _m
+    _factory = _dynwinrt_cached_factory(class_name, _IID_IActivationFactory)
+    try:
+        return _m.get_obj(_factory)
+    finally:
+        _factory.release()
 
 
 def _dynwinrt_ctor_error(name, expected, args, kwargs):
@@ -371,9 +859,9 @@ def _dynwinrt_struct_replace(instance, fields, changes):
     )
 
 
-def _dynwinrt_wrap_values(module, name, values):
+def _dynwinrt_wrap_values(module, name, values, *, exact=False):
     wrapper = _dynwinrt_symbol(module, name)
-    wrap = getattr(wrapper, '_from_native', wrapper)
+    wrap = getattr(wrapper, '_from_native_exact' if exact else '_from_native', wrapper)
     return [None if value.is_null() else wrap(value) for value in values]
 
 
@@ -850,6 +1338,26 @@ class _ProjectedBase:
         _dynwinrt_track_projected(self, self._dynwinrt_full_name)
         _dynwinrt_cache_projected(self)
 
+    def _set_native_exact(self, obj: DynWinRTValue):
+        self._obj = obj
+        ciid = self._dynwinrt_collection_iid
+        if ciid is not None:
+            col = obj.cast(ciid)
+            try:
+                self._collection_obj = col
+                if self._dynwinrt_closable:
+                    self._closed = False
+                self._dynwinrt_native_ready = True
+                _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+            except BaseException:
+                col.release()
+                raise
+            return
+        if self._dynwinrt_closable:
+            self._closed = False
+        self._dynwinrt_native_ready = True
+        _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+
     def __init__(self, *args, **kwargs):
         if getattr(self, '_dynwinrt_native_ready', False):
             return
@@ -860,6 +1368,23 @@ class _ProjectedBase:
 
     @classmethod
     def _from_native(cls, obj: DynWinRTValue):
+        return _dynwinrt_projected_from_native(cls, obj, '_set_native')
+
+    @classmethod
+    def _from_native_exact(cls, obj: DynWinRTValue):
+        if (
+            _dynwinrt_projected_from_native_exact is not None
+            and cls._dynwinrt_collection_iid is None
+            and cls._set_native is _ProjectedBase._set_native
+        ):
+            return _dynwinrt_projected_from_native_exact(
+                cls,
+                obj,
+                closable=cls._dynwinrt_closable,
+                full_name=cls._dynwinrt_full_name,
+            )
+        if cls._set_native is _ProjectedBase._set_native:
+            return _dynwinrt_projected_from_native(cls, obj, '_set_native_exact')
         return _dynwinrt_projected_from_native(cls, obj, '_set_native')
 
 
@@ -1115,8 +1640,8 @@ pub fn generate_runtime_classes_stub() -> String {
 pub use class::generate_class;
 pub(crate) use class::generate_class_with_plan;
 pub use index::{
-    append_to_index, generate_index, generate_public_index, generate_public_struct_index,
-    generate_struct_index,
+    append_to_index, generate_facade_index_lines, generate_index, generate_public_index,
+    generate_public_struct_index, generate_struct_facade_index_lines, generate_struct_index,
 };
 pub use structs::generate_struct;
 pub use types::{generate_enum, generate_interface};

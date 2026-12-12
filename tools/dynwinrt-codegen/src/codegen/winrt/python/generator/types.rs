@@ -188,16 +188,24 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     body.push('\n');
 
     // Interface registration
+    let mut lazy_reg_entries = vec![(
+        registration_symbol.clone(),
+        py_interface_get_fn(&registration_symbol),
+    )];
     body.push_str(&py_generate_interface_registration(
         iface,
         &registration_symbol,
         &iface.name,
+        context,
     ));
     body.push('\n');
     for req in &inline_required_ifaces {
         let symbol = context.reference_name(&req.type_identity());
         let reg_var = context.registration_symbol(req);
-        body.push_str(&py_generate_interface_registration(req, &reg_var, &symbol));
+        lazy_reg_entries.push((reg_var.clone(), py_interface_get_fn(&reg_var)));
+        body.push_str(&py_generate_interface_registration(
+            req, &reg_var, &symbol, context,
+        ));
         body.push('\n');
     }
 
@@ -278,7 +286,12 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         body.push_str("    _dynwinrt_interface_iid = None\n");
     }
     body.push_str(&format!(
-        "    _dynwinrt_interface_reg = {registration_symbol}\n"
+        "    _dynwinrt_interface_reg = staticmethod({})\n",
+        py_interface_get_fn(&registration_symbol)
+    ));
+    body.push_str(&format!(
+        "    _dynwinrt_interface_method = staticmethod({})\n",
+        py_interface_method_fn(&registration_symbol)
     ));
     if plan.closable_helpers.close {
         body.push_str("    _dynwinrt_closable = True\n");
@@ -650,7 +663,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
 
     // Instance methods across self + flattened required interfaces (reorder so
     // every @property getter comes before any cross-interface @x.setter).
-    let primary_iface_var = registration_symbol;
+    let primary_method_accessor = SlotAccessor::for_local(iface, &registration_symbol);
     let primary_obj_expr = if observable_collection.is_some() {
         "self._observable_obj"
     } else {
@@ -666,7 +679,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     #[allow(clippy::too_many_arguments)]
     fn make_overload<'a>(
         primary_iface: &InterfaceMeta,
-        primary_iface_var: &str,
+        primary_method_accessor: &SlotAccessor,
         primary_obj_expr: &str,
         property_getters: &HashSet<String>,
         context: &PythonProjectionContext,
@@ -674,9 +687,9 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         method: &'a MethodMeta,
     ) -> InstanceOverload<'a> {
         let is_primary = std::ptr::eq(source, primary_iface);
-        let (iface_var, obj_expr, cast_iid_expr) = if is_primary {
+        let (method_accessor, obj_expr, cast_iid_expr) = if is_primary {
             (
-                primary_iface_var.to_string(),
+                primary_method_accessor.clone(),
                 primary_obj_expr.to_string(),
                 None,
             )
@@ -684,23 +697,23 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             let req_id = source.type_identity();
             if context.contains_identity(&req_id) {
                 let req_name = context.projected_name(&req_id);
-                let iface_var = format!(
-                    "{}._dynwinrt_interface_reg",
+                let method_accessor = SlotAccessor::Callable(format!(
+                    "{}._dynwinrt_interface_method",
                     py_runtime_symbol(context, &req_id, &req_name)
-                );
+                ));
                 let iid_expr = py_runtime_symbol(context, &req_id, &format!("IID_{req_name}"));
-                (iface_var, "self._obj".to_string(), Some(iid_expr))
+                (method_accessor, "self._obj".to_string(), Some(iid_expr))
             } else {
                 let symbol = context.reference_name(&req_id);
                 (
-                    context.registration_symbol(source),
+                    SlotAccessor::for_local(source, &context.registration_symbol(source)),
                     "self._obj".to_string(),
                     Some(format!("IID_{symbol}")),
                 )
             }
         };
         InstanceOverload {
-            iface_var,
+            method_accessor,
             obj_expr,
             cast_iid_expr,
             method,
@@ -759,7 +772,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             PlannedMember::Accessor(source, method) => generate_instance_accessor(
                 &make_overload(
                     iface,
-                    &primary_iface_var,
+                    &primary_method_accessor,
                     primary_obj_expr,
                     &property_getters,
                     context,
@@ -773,7 +786,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 |candidate| {
                     make_overload(
                         iface,
-                        &primary_iface_var,
+                        &primary_method_accessor,
                         primary_obj_expr,
                         &property_getters,
                         context,
@@ -790,7 +803,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         |candidate| {
             make_overload(
                 iface,
-                &primary_iface_var,
+                &primary_method_accessor,
                 primary_obj_expr,
                 &property_getters,
                 context,
@@ -816,6 +829,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     {
         body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
     }
+    emit_module_lazy_getattr(&mut body, &[], &lazy_reg_entries);
 
     let used = collect_identifiers(&body);
 

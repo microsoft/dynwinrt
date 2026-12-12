@@ -770,7 +770,7 @@ fn b20_nullable_reference_arrays_round_trip_and_typecheck() {
         "{py}"
     );
     assert!(
-        py.contains("[None if v.is_null() else v for v in _IArrayOps.method(7).invoke(self._obj, []).as_array().to_values()]"),
+        py.contains("[None if v.is_null() else v for v in (_s_IArrayOps[7] or _m_IArrayOps(7)).invoke(self._obj, []).as_array().to_values()]"),
         "{py}"
     );
     assert!(
@@ -1225,7 +1225,7 @@ class _FakeObjArrayVal:
                 return [fake_arr_objs, DynWinRTValue.null_value()]
         return _Arr()
 
-live_mod._ILiveProvider = _FakeIfaceReg({
+live_mod._c_ILiveProvider = _FakeIfaceReg({
     6: DynWinRTValue.from_i32(1),
     7: DynWinRTArray.from_i32_values([1, 99]).to_value(),
     8: DynWinRTValue.from_u32(1 | 0x40000000),

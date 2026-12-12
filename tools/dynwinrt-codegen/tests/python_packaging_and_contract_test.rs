@@ -218,14 +218,16 @@ fn zero_dep_backend_and_emit_wheel_install_offline_standard_editable_and_sdist()
     let uri_py =
         fs::read_to_string(project.join("src/uri_pkg/windows__foundation__uri.py")).unwrap();
     assert!(
-        uri_py.contains(
+        !uri_py.contains(
             "from .windows__foundation__i_stringable import IID_IStringable, IStringable"
         ),
-        "shared required interface should be imported rather than duplicated:\n{uri_py}"
+        "shared required interface should be resolved lazily instead of eagerly imported:\n{uri_py}"
     );
     assert!(
-        uri_py.contains("_IStringable = IStringable._dynwinrt_interface_reg"),
-        "shared required interface registration should be reused:\n{uri_py}"
+        uri_py.contains(
+            "_dynwinrt_symbol('windows__foundation__i_stringable', 'IStringable')._dynwinrt_interface_method"
+        ),
+        "shared required interface registration should be reused lazily:\n{uri_py}"
     );
     assert!(
         !uri_py.contains("\nclass IStringable"),

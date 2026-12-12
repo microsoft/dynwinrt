@@ -145,14 +145,12 @@ fn composable_factory_returns_public_instance() {
         &HashSet::new(),
     );
     assert!(
-        py.contains("_IWidgetFactory.method(6).invoke_all(")
+        py.contains("(_s_IWidgetFactory[6] or _m_IWidgetFactory(6)).invoke_all(")
             && py.contains("return Widget._from_native(_results[1])"),
         "Python composable factory must select the final public-instance output:\n{py}"
     );
     assert!(!py.contains("_f_IWidgetFactory = None"));
-    assert!(py.contains(
-        "return DynWinRTValue.activation_factory('Contoso.Widget').cast(IID_IWidgetFactory)"
-    ));
+    assert!(py.contains("return _dynwinrt_cached_factory('Contoso.Widget', IID_IWidgetFactory)"));
     assert!(
         py.contains(
             "self._set_native(type(self).create_instance(DynWinRTValue.null_value())._obj)"
@@ -161,7 +159,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(py.contains("if _is_python_subclass:"));
     assert!(py.contains(
-        "_IWidgetFactory.method(6).invoke_composed_with_plan(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
+        "(_s_IWidgetFactory[6] or _m_IWidgetFactory(6)).invoke_composed_with_plan(_factory, [], 0, 0, 1, False, _override_interfaces)"
     ));
     assert!(py.contains("_override_make_interface("));
     assert!(py.contains(
@@ -223,7 +221,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(
         duplicate_py.contains(
-            "_IWidgetFactory.method(6).invoke_composed_with_plan(Widget._get_f_IWidgetFactory(), [], 0, 0, 1, False, _override_interfaces)"
+            "(_s_IWidgetFactory[6] or _m_IWidgetFactory(6)).invoke_composed_with_plan(_factory, [], 0, 0, 1, False, _override_interfaces)"
         ),
         "same-signature activation must retain composable subclass support:\n{duplicate_py}"
     );
@@ -566,7 +564,9 @@ fn parameterized_default_interface_uses_computed_iid() {
     assert!(py.contains("IID_IVector_RowDefinition = DynWinRTType.parameterized("));
     assert!(py.contains("_dynwinrt_default_iid = IID_IVector_RowDefinition"));
     assert!(py.contains("def index_of(self, value: 'RowDefinitionLike') -> tuple[int, bool]:"));
-    assert!(py.contains("_IVector_RowDefinition.method(9).invoke_all("));
+    assert!(
+        py.contains("(_s_IVector_RowDefinition[9] or _m_IVector_RowDefinition(9)).invoke_all(")
+    );
 }
 
 #[test]
@@ -678,8 +678,11 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     assert!(py.contains("def create_with_metadata_provider("));
     assert!(py.contains("def create(on_launched: Callable[[], object] | None = None)"));
     assert!(
-        py.contains(".invoke(Application._get_s_IApplicationStatics()"),
-        "Python Application.Start should use unified GIL-releasing invoke():\n{py}"
+        py.contains("_factory = Application._get_s_IApplicationStatics()")
+            && py.contains(
+                "(_s_IApplicationStatics[6] or _m_IApplicationStatics(6)).set_obj(_factory,"
+            ),
+        "Python Application.Start should use unified GIL-releasing fast setter:\n{py}"
     );
     assert!(
         !py.contains(".invoke_detached("),

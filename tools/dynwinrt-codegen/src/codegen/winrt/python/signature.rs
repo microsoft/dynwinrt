@@ -1430,8 +1430,13 @@ pub(crate) fn py_convert_return(
             } else {
                 let wrapper =
                     py_runtime_type_symbol(context, typ, &context.projected_name_for_type(typ));
+                let from_method = if context.can_use_exact_sealed_return(typ) {
+                    "_from_native_exact"
+                } else {
+                    "_from_native"
+                };
                 format!(
-                    "(lambda value: None if value.is_null() else {}._from_native(value))({})",
+                    "(lambda value: None if value.is_null() else {}.{from_method}(value))({})",
                     wrapper, expr
                 )
             }
@@ -1621,17 +1626,29 @@ pub(crate) fn py_convert_array_return(
             arr_expr
         ),
         typ @ TypeMeta::RuntimeClass { .. } if context.is_known_type(typ) => {
-            let helper = if !context.raw_object_returns() && context.is_unsealed_class(typ) {
-                context.support_symbol_reference(PythonSupportSymbol::WrapUnsealedValues)
+            if !context.raw_object_returns() && context.is_unsealed_class(typ) {
+                format!(
+                    "{}('{}', '{}', {}.to_values())",
+                    context.support_symbol_reference(PythonSupportSymbol::WrapUnsealedValues),
+                    context.implementation_module_for_type(typ),
+                    context.projected_name_for_type(typ),
+                    arr_expr
+                )
+            } else if context.can_use_exact_sealed_return(typ) {
+                format!(
+                    "_dynwinrt_wrap_values('{}', '{}', {}.to_values(), exact=True)",
+                    context.implementation_module_for_type(typ),
+                    context.projected_name_for_type(typ),
+                    arr_expr
+                )
             } else {
-                "_dynwinrt_wrap_values"
-            };
-            format!(
-                "{helper}('{}', '{}', {}.to_values())",
-                context.implementation_module_for_type(typ),
-                context.projected_name_for_type(typ),
-                arr_expr
-            )
+                format!(
+                    "_dynwinrt_wrap_values('{}', '{}', {}.to_values())",
+                    context.implementation_module_for_type(typ),
+                    context.projected_name_for_type(typ),
+                    arr_expr
+                )
+            }
         }
         typ @ TypeMeta::Interface { .. } if context.is_known_type(typ) => {
             let projected_name = context.projected_name_for_type(typ);
@@ -1665,31 +1682,120 @@ pub(crate) fn py_convert_array_return(
     }
 }
 
-/// Generate a Python `_IFoo = DynWinRTType.register_interface(...)` block.
+pub(crate) fn py_interface_reg_base(var_name: &str) -> &str {
+    var_name.strip_prefix('_').unwrap_or(var_name)
+}
+
+pub(crate) fn py_interface_get_fn(var_name: &str) -> String {
+    format!("_get_{}", py_interface_reg_base(var_name))
+}
+
+pub(crate) fn py_interface_method_fn(var_name: &str) -> String {
+    format!("_m_{}", py_interface_reg_base(var_name))
+}
+
+pub(crate) fn py_interface_uses_dense_list(iface: &InterfaceMeta) -> bool {
+    iface
+        .methods
+        .iter()
+        .map(|m| m.vtable_index)
+        .max()
+        .is_some_and(|slot| slot <= 512)
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SlotAccessor {
+    /// Local dense slot cache `_s_<base>` + lazy initializer `_m_<base>(slot)`.
+    /// Emits `(_s_<base>[slot] or _m_<base>(slot))` so hot calls avoid a Python
+    /// function call frame completely.
+    DenseList { base: String },
+    /// Callable expression taking `(slot)` (dict-backed or cross-module accessor).
+    Callable(String),
+}
+
+impl SlotAccessor {
+    pub(crate) fn for_local(iface: &InterfaceMeta, reg_var: &str) -> Self {
+        let base = py_interface_reg_base(reg_var).to_string();
+        if py_interface_uses_dense_list(iface) {
+            Self::DenseList { base }
+        } else {
+            Self::Callable(format!("_m_{base}"))
+        }
+    }
+
+    pub(crate) fn call(&self, slot: usize) -> String {
+        match self {
+            Self::DenseList { base } => format!("(_s_{base}[{slot}] or _m_{base}({slot}))"),
+            Self::Callable(expr) => format!("{expr}({slot})"),
+        }
+    }
+}
+
+/// Generate a lazy Python interface registration + dense per-slot method-handle cache.
+///
+/// Uses pairwise-disjoint variable names (`_c_<Base>`, `_s_<Base>`, `_get_<Base>`,
+/// `_m_<Base>`) so custom interface names such as `IFoo` and `IFooM` can never collide.
 pub(crate) fn py_generate_interface_registration(
     iface: &InterfaceMeta,
     var_name: &str,
     symbol_name: &str,
+    context: &PythonProjectionContext,
 ) -> String {
+    let base = py_interface_reg_base(var_name);
+    let cache_var = format!("_c_{base}");
+    let slots_var = format!("_s_{base}");
+    let get_fn = format!("_get_{base}");
+    let method_fn = format!("_m_{base}");
+    let bind_method = context.support_symbol_reference(PythonSupportSymbol::BindMethod);
+    let max_slot = iface.methods.iter().map(|m| m.vtable_index).max();
+    let use_dense_list = py_interface_uses_dense_list(iface);
+
     let mut out = String::new();
-    out.push_str(&format!(
-        "{} = DynWinRTType.register_interface(\n",
-        var_name
-    ));
-    out.push_str(&format!("    \"{}\", IID_{symbol_name}) \\\n", iface.name));
-    for (i, method) in iface.methods.iter().enumerate() {
-        let trailing = if i + 1 < iface.methods.len() {
-            " \\"
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "    .add_method(\"{}\", {}){}\n",
-            method.name,
-            py_build_method_sig(method),
-            trailing
-        ));
+    out.push_str(&format!("{cache_var} = None\n"));
+    if let Some(max_slot) = max_slot.filter(|_| use_dense_list) {
+        out.push_str(&format!("{slots_var} = [None] * {}\n", max_slot + 1));
+    } else {
+        out.push_str(&format!("{slots_var} = {{}}\n"));
     }
+    out.push('\n');
+    out.push_str(&format!("def {get_fn}():\n"));
+    out.push_str(&format!("    global {cache_var}\n"));
+    out.push_str(&format!("    _t = {cache_var}\n"));
+    out.push_str("    if _t is None:\n");
+    if iface.methods.is_empty() {
+        out.push_str(&format!(
+            "        _t = DynWinRTType.register_interface(\"{}\", IID_{symbol_name})\n",
+            iface.name
+        ));
+    } else {
+        out.push_str("        _t = (\n");
+        out.push_str(&format!(
+            "            DynWinRTType.register_interface(\"{}\", IID_{symbol_name})\n",
+            iface.name
+        ));
+        for method in &iface.methods {
+            out.push_str(&format!(
+                "            .add_method(\"{}\", {})\n",
+                method.name,
+                py_build_method_sig(method),
+            ));
+        }
+        out.push_str("        )\n");
+    }
+    out.push_str(&format!("        {cache_var} = _t\n"));
+    out.push_str("    return _t\n\n");
+    out.push_str(&format!("def {method_fn}(slot):\n"));
+    if use_dense_list {
+        out.push_str(&format!("    _h = {slots_var}[slot]\n"));
+    } else {
+        out.push_str(&format!("    _h = {slots_var}.get(slot)\n"));
+    }
+    out.push_str("    if _h is None:\n");
+    out.push_str(&format!(
+        "        _h = {bind_method}({get_fn}().method(slot))\n"
+    ));
+    out.push_str(&format!("        {slots_var}[slot] = _h\n"));
+    out.push_str("    return _h\n");
     out
 }
 

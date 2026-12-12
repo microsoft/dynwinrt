@@ -599,17 +599,17 @@ async def run_check(
                     receiver,
                 ),
                 ('interface cast', released.to_string, receiver),
-                # A runtime-class parameter reaches native invoke() directly (stack-scoped QI).
+                # A runtime-class parameter reaches native invoke_obj_to_bool() directly (stack-scoped QI).
                 (
                     'runtime-class argument',
                     lambda: live.equals(released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of invoke_obj_to_bool()) {reason}',
                 ),
                 # An Object parameter reaches the native invocation unchanged.
                 (
                     'object argument',
                     lambda: property_value.create_inspectable(released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of invoke_obj()) {reason}',
                 ),
                 (
                     'array element',
@@ -936,7 +936,7 @@ async def run_check(
                 (
                     'argument',
                     lambda: setattr(obj, member, released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of set_obj()) {reason}',
                 ),
                 ('unbox', lambda: unbox(released), f'This WinRT object {reason}'),
             ):
