@@ -687,18 +687,29 @@ def test_generated_python_pod_from_native_cbstruct_and_pep688_buffer(
 ) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     winmd_env = os.environ.get("DYNWINRT_WIN32_WINMD", "").strip()
-    winmd = (
-        Path(winmd_env)
-        if winmd_env
-        else Path.home()
-        / ".nuget"
-        / "packages"
-        / "Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview"
-        / "Windows.Win32.winmd"
-    )
-    codegen_exe = repo_root / "target" / "debug" / "dynwinrt-codegen.exe"
+    if winmd_env:
+        winmd = Path(winmd_env)
+        if not winmd.is_file():
+            pytest.fail(f"DYNWINRT_WIN32_WINMD points to a missing file: {winmd}")
+    else:
+        winmd = (
+            Path.home()
+            / ".nuget"
+            / "packages"
+            / "Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview"
+            / "Windows.Win32.winmd"
+        )
+    codegen_env = os.environ.get("DYNWINRT_CODEGEN", "").strip()
+    if codegen_env:
+        codegen_exe = Path(codegen_env)
+        if not codegen_exe.is_file():
+            pytest.fail(f"DYNWINRT_CODEGEN points to a missing binary: {codegen_exe}")
+    else:
+        release_exe = repo_root / "target" / "release" / "dynwinrt-codegen.exe"
+        debug_exe = repo_root / "target" / "debug" / "dynwinrt-codegen.exe"
+        codegen_exe = release_exe if release_exe.is_file() else debug_exe
     if not winmd.is_file() or not codegen_exe.is_file():
-        pytest.skip("Win32 winmd or debug dynwinrt-codegen binary is unavailable")
+        pytest.skip("Win32 winmd or dynwinrt-codegen binary is unavailable")
 
     out_dir = tmp_path / "gen"
     gen = subprocess.run(
@@ -766,7 +777,18 @@ with BIND_OPTSArray(2) as opts_arr, create_rect_array(2) as rects:
     assert rects[1].bottom == -222
     assert rects.to_bytes()[16:32] == struct.pack("<iiii", 111, 0, 0, -222)
 
-    # 5. PEP 688 memoryview(create_rect_array(...)) on Python 3.12+
+    # 5. Unconditional C-level buffer protocol on .native_array (Python 3.11+)
+    native_mv = memoryview(rects.native_array)
+    try:
+        assert rects.active_buffer_exports == 1
+        assert native_mv.readonly
+        assert native_mv.shape == (2,)
+        assert native_mv.tobytes() == rects.to_bytes()
+    finally:
+        native_mv.release()
+    assert rects.active_buffer_exports == 0
+
+    # 6. PEP 688 memoryview(create_rect_array(...)) on Python 3.12+
     if sys.version_info >= (3, 12):
         mv = memoryview(rects)
         try:

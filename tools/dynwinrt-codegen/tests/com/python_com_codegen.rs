@@ -362,6 +362,7 @@ print("cross-namespace-import-ok")
         &positive_file,
         r#"from __future__ import annotations
 
+import sys
 from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
@@ -412,8 +413,11 @@ def check_positive(
         rect.left = 10
         rects = create_rect_array(_IndexCount())
         rects[0].right = 42
-        rect_mv: memoryview = memoryview(rects)
-        rect_mv.release()
+        native_mv: memoryview = memoryview(rects.native_array)
+        native_mv.release()
+        if sys.version_info >= (3, 12):
+            rect_mv: memoryview = memoryview(rects)
+            rect_mv.release()
         tb.set_thumbnail_clip(hwnd, rect)
         tb.set_thumbnail_clip(hwnd, None)
         as3: ITaskbarList3 = tb.as_interface(ITaskbarList3)
@@ -551,6 +555,48 @@ def check_negative(
             "mypy --strict failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
+        );
+
+        let py311_buffer = tmp.path().join("consumer_py311_buffer_mypy.py");
+        fs::write(
+            &py311_buffer,
+            r#"from __future__ import annotations
+
+from com import create_rect_array
+
+
+def check_py311_buffer() -> None:
+    rects = create_rect_array(1)
+    native_mv: memoryview = memoryview(rects.native_array)
+    native_mv.release()
+    _bad = memoryview(rects)  # type: ignore[arg-type]
+    _ = _bad
+"#,
+        )
+        .expect("write py311 buffer mypy check");
+        let py311_result = Command::new(&python)
+            .env("MYPYPATH", &mypy_path)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--python-version",
+                "3.11",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                tmp.path().join("mypy_cache_311").to_str().unwrap(),
+                out_dir.join("com").to_str().unwrap(),
+                positive_file.to_str().unwrap(),
+                py311_buffer.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mypy --strict --python-version 3.11");
+        assert!(
+            py311_result.status.success(),
+            "mypy --strict --python-version 3.11 failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&py311_result.stdout),
+            String::from_utf8_lossy(&py311_result.stderr)
         );
     }
 

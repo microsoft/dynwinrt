@@ -2,13 +2,14 @@
 // Licensed under the MIT License.
 
 import test from 'ava'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 import { asHandle, asHwnd } from '../dist/com.js'
 import { DynCom } from '../dist/com-abi.js'
+import { runCodegen } from '../scripts/run-codegen.mjs'
 
 const POINT_LAYOUT = {
   size: 8,
@@ -233,14 +234,14 @@ test('asHwnd accepts Electron Buffer/Uint8Array while asHandle rejects buffers',
     buf.writeUInt32LE(0x00123456, 0)
   }
 
-  t.is(asHwnd(buf), 0x00123456n)
-  t.is(asHwnd(new Uint8Array(buf)), 0x00123456n)
-  t.is(asHwnd(0x00123456n), 0x00123456n)
-  t.is(asHwnd(0x00123456), 0x00123456n)
+  t.is(asHwnd(buf) as bigint, 0x00123456n)
+  t.is(asHwnd(new Uint8Array(buf)) as bigint, 0x00123456n)
+  t.is(asHwnd(0x00123456n) as bigint, 0x00123456n)
+  t.is(asHwnd(0x00123456) as bigint, 0x00123456n)
   t.throws(() => asHwnd(Buffer.alloc(ptrWidth - 1)))
 
-  t.is(asHandle<'HICON'>(0xabcden), 0xabcden)
-  t.is(asHandle<'HBITMAP'>(42), 42n)
+  t.is(asHandle<'HICON'>(0xabcden) as bigint, 0xabcden)
+  t.is(asHandle<'HBITMAP'>(42) as bigint, 42n)
   t.throws(() => asHandle<'HICON'>(buf as unknown as bigint), {
     message: /Buffer\/Uint8Array is only accepted for HWND/,
   })
@@ -249,8 +250,9 @@ test('asHwnd accepts Electron Buffer/Uint8Array while asHandle rejects buffers',
 
 test('generated JS POD classes support live nested sub-views, readonly cbStruct, array iteration, and strict tsc', (t) => {
   const repoRoot = resolve(process.cwd(), '..', '..')
+  const configuredWinmd = process.env.DYNWINRT_WIN32_WINMD?.trim()
   const winmd =
-    process.env.DYNWINRT_WIN32_WINMD ||
+    configuredWinmd ||
     join(
       process.env.USERPROFILE || '',
       '.nuget',
@@ -258,11 +260,17 @@ test('generated JS POD classes support live nested sub-views, readonly cbStruct,
       'Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview',
       'Windows.Win32.winmd',
     )
-  const codegenExe = join(repoRoot, 'target', 'debug', 'dynwinrt-codegen.exe')
+  if (configuredWinmd) {
+    t.true(existsSync(winmd), `DYNWINRT_WIN32_WINMD points to missing file: ${winmd}`)
+  } else if (!existsSync(winmd)) {
+    t.log(`Skipping live codegen test (Windows.Win32.winmd unavailable at ${winmd})`)
+    t.pass()
+    return
+  }
+
   const tmpOut = mkdtempSync(join(tmpdir(), 'dynwinrt-js-pod-e2e-'))
   try {
-    const gen = spawnSync(
-      codegenExe,
+    const gen = runCodegen(
       [
         'generate',
         '--winmd',
@@ -274,13 +282,9 @@ test('generated JS POD classes support live nested sub-views, readonly cbStruct,
         '--output',
         tmpOut,
       ],
-      { encoding: 'utf8', windowsHide: true },
+      { cwd: repoRoot, encoding: 'utf8', windowsHide: true },
     )
-    if (gen.error || gen.status !== 0) {
-      t.log(`Skipping live codegen smoke (winmd/codegen unavailable): ${gen.stderr || gen.error}`)
-      t.pass()
-      return
-    }
+    t.is(gen.status, 0, `dynwinrt-codegen failed:\n${gen.stdout}\n${gen.stderr}`)
 
     const runtimeScript = `
 const assert = require('node:assert/strict');

@@ -407,8 +407,9 @@ pub(super) fn render_native_pod_pyi(layout: &NativePodLayout) -> String {
          \x20   def clone(self) -> {name}Array: ...\n\
          \x20   def copy(self) -> {name}Array: ...\n\
          \x20   def __copy__(self) -> {name}Array: ...\n\
-         \x20   def __buffer__(self, flags: int, /) -> memoryview: ...\n\
-         \x20   def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n\
+         \x20   if sys.version_info >= (3, 12):\n\
+         \x20       def __buffer__(self, flags: int, /) -> memoryview: ...\n\
+         \x20       def __release_buffer__(self, buffer: memoryview, /) -> None: ...\n\
          \x20   def release(self) -> None: ...\n\
          \x20   def __enter__(self) -> {name}Array: ...\n\
          \x20   def __exit__(\n\

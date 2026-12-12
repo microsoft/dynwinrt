@@ -2611,7 +2611,7 @@ fn python_pod_and_union_emit_atomic_active_read_layout_checks_and_pep688_buffer(
     assert!(pod_py.contains("native.assert_layout(NATIVE_LAYOUT_MyPoint)"));
     assert!(pod_py.contains("def __buffer__(self, flags: int, /) -> memoryview:"));
     assert!(pod_py.contains("def __release_buffer__(self, buffer: memoryview, /) -> None:"));
-    assert!(pod_pyi.contains("def __buffer__(self, flags: int, /) -> memoryview: ..."));
+    assert!(pod_pyi.contains(    "if sys.version_info >= (3, 12):\n        def __buffer__(self, flags: int, /) -> memoryview: ..."));
     assert!(pod_pyi.contains("def __release_buffer__(self, buffer: memoryview, /) -> None: ..."));
 
     let union_arch = NativeUnionArchitectureLayout {
