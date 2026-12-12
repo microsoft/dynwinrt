@@ -48,6 +48,7 @@ use crate::com_input::{
     parse_u16, parse_u32, parse_u64, parse_usize, snapshot_bytes_like,
     snapshot_contiguous_1d_buffer,
 };
+use crate::com_raw::{PyRawComReference, RawComInvocationLease, map_raw_error};
 use crate::com_resources::{
     AllocationInner, AllocationLease, DynComAllocation, DynComOwnedHandle, OwnedHandleGuard,
     OwnedHandleInner, OwnedHandleLease, PyOwnedHandleCleanup,
@@ -686,6 +687,9 @@ pub(crate) enum OwnedComStorage {
     StgMediumRef(Arc<StgMediumHolderInner>),
     AudioFormatRef(Arc<AudioFormatHolderInner>),
     CallbackBorrowedPointer(Arc<CallbackPointerScope>),
+    RawMemory(Arc<dynwinrt::com::raw::RawAllocation>),
+    RawCom(Arc<PyRawComReference>),
+    DetachedCom(Arc<PyRawComReference>),
 }
 
 impl Drop for OwnedComStorage {
@@ -757,7 +761,10 @@ impl Drop for OwnedComStorage {
             | Self::FormatEtcRef(_)
             | Self::StgMediumRef(_)
             | Self::AudioFormatRef(_)
-            | Self::CallbackBorrowedPointer(_) => {}
+            | Self::CallbackBorrowedPointer(_)
+            | Self::RawMemory(_)
+            | Self::RawCom(_)
+            | Self::DetachedCom(_) => {}
         }
     }
 }
@@ -1121,6 +1128,8 @@ pub(crate) enum ExternalLease {
     FormatEtc(FormatEtcLease),
     StgMedium(StgMediumLease),
     AudioFormat(AudioFormatLease),
+    RawMemory(dynwinrt::com::raw::RawInvocationLease),
+    RawCom(RawComInvocationLease),
 }
 
 /// RAII pin held for the duration of a detached native COM call so concurrent
@@ -1469,6 +1478,20 @@ impl ComValueInner {
                 scope.verify_active(operation)?;
                 let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
                 let pin = self.acquire_shared_lease(ExternalLease::None)?;
+                return Ok((PinnedComArg::Shared(value), pin, Vec::new()));
+            }
+            Some(OwnedComStorage::RawMemory(allocation)) => {
+                let lease = allocation
+                    .acquire_invocation_lease()
+                    .map_err(map_raw_error)?;
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::RawMemory(lease))?;
+                return Ok((PinnedComArg::Shared(value), pin, Vec::new()));
+            }
+            Some(OwnedComStorage::RawCom(reference) | OwnedComStorage::DetachedCom(reference)) => {
+                let lease = reference.acquire_invocation_lease()?;
+                let value = Arc::clone(state.value.as_ref().ok_or_else(released_com_error)?);
+                let pin = self.acquire_shared_lease(ExternalLease::RawCom(lease))?;
                 return Ok((PinnedComArg::Shared(value), pin, Vec::new()));
             }
             Some(_) => {
@@ -2380,6 +2403,124 @@ impl DynComValue {
                 ))
             }
             other => Self::from_plain_value(other, has_com),
+        }
+    }
+
+    pub(crate) fn null_value_internal() -> Self {
+        Self::new_scalar(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::Null),
+            ComValueKind::Null,
+        )
+    }
+
+    pub(crate) fn from_raw_memory_pointer(
+        address: usize,
+        allocation: Arc<dynwinrt::com::raw::RawAllocation>,
+    ) -> Self {
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                std::ptr::with_exposed_provenance_mut::<c_void>(address),
+            )),
+            OwnedComStorage::RawMemory(allocation),
+            ComValueKind::DataPointer,
+        )
+    }
+
+    pub(crate) fn from_raw_com_pointer(
+        address: usize,
+        reference: Arc<PyRawComReference>,
+        detached: bool,
+    ) -> Self {
+        let storage = if detached {
+            OwnedComStorage::DetachedCom(reference)
+        } else {
+            OwnedComStorage::RawCom(reference)
+        };
+        Self::new_with_storage(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                std::ptr::with_exposed_provenance_mut::<c_void>(address),
+            )),
+            storage,
+            ComValueKind::DataPointer,
+        )
+    }
+
+    pub(crate) fn from_external_raw_pointer(address: usize) -> Self {
+        Self::new_scalar(
+            dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::RawPtr(
+                std::ptr::with_exposed_provenance_mut::<c_void>(address),
+            )),
+            ComValueKind::DataPointer,
+        )
+    }
+
+    pub(crate) fn from_raw_native_struct(value: dynwinrt::com::NativeStructValue) -> Self {
+        Self::new_scalar(
+            dynwinrt::com::Value::NativeStruct(value),
+            ComValueKind::NativeStruct,
+        )
+    }
+
+    pub(crate) fn from_raw_native_union(value: dynwinrt::com::NativeUnionValue) -> Self {
+        Self::new_scalar(
+            dynwinrt::com::Value::NativeUnion(value),
+            ComValueKind::NativeUnion,
+        )
+    }
+
+    pub(crate) fn read_raw_struct_bytes(
+        &self,
+        expected_layout: &Arc<dynwinrt::com::NativeStructLayout>,
+    ) -> PyResult<Vec<u8>> {
+        let state = self
+            .inner
+            .lock_live_state("DynComRawStructLayout.read_value_bytes()")?;
+        if self.inner.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read raw struct bytes while an exclusive native COM invocation is in flight",
+            ));
+        }
+        match state.value_ref() {
+            Some(dynwinrt::com::Value::NativeStruct(value)) => {
+                if value.layout() != expected_layout {
+                    return Err(PyValueError::new_err(format!(
+                        "Raw struct value identity mismatch: expected `{}`",
+                        expected_layout.name()
+                    )));
+                }
+                Ok(value.bytes().to_vec())
+            }
+            _ => Err(PyTypeError::new_err(
+                "Raw struct value does not contain native struct storage",
+            )),
+        }
+    }
+
+    pub(crate) fn read_raw_union_bytes(
+        &self,
+        expected_layout: &Arc<dynwinrt::com::NativeUnionLayout>,
+    ) -> PyResult<Vec<u8>> {
+        let state = self
+            .inner
+            .lock_live_state("DynComRawUnionLayout.read_value_bytes()")?;
+        if self.inner.lease.load(Ordering::Acquire) < 0 {
+            return Err(PyRuntimeError::new_err(
+                "Cannot read raw union bytes while an exclusive native COM invocation is in flight",
+            ));
+        }
+        match state.value_ref() {
+            Some(dynwinrt::com::Value::NativeUnion(value)) => {
+                if value.layout() != expected_layout {
+                    return Err(PyValueError::new_err(format!(
+                        "Raw union value identity mismatch: expected `{}`",
+                        expected_layout.name()
+                    )));
+                }
+                Ok(value.bytes().to_vec())
+            }
+            _ => Err(PyTypeError::new_err(
+                "Raw union value does not contain native union storage",
+            )),
         }
     }
 
@@ -3651,6 +3792,9 @@ impl DynComValue {
                 | OwnedComStorage::StgMediumRef(_)
                 | OwnedComStorage::AudioFormatRef(_)
                 | OwnedComStorage::CallbackBorrowedPointer(_)
+                | OwnedComStorage::RawMemory(_)
+                | OwnedComStorage::RawCom(_)
+                | OwnedComStorage::DetachedCom(_)
                 | OwnedComStorage::WideString { .. }
                 | OwnedComStorage::AnsiString { .. } => {}
             }
@@ -3687,6 +3831,12 @@ impl DynComValue {
             Some(OwnedComStorage::CallbackBorrowedPointer(scope)) => {
                 scope.verify_active("DynComValue.to_handle()")?;
             }
+            Some(OwnedComStorage::RawMemory(allocation)) => {
+                allocation.validate_live().map_err(map_raw_error)?;
+            }
+            Some(OwnedComStorage::RawCom(reference) | OwnedComStorage::DetachedCom(reference)) => {
+                reference.validate_live()?;
+            }
             _ => {}
         }
         match state.value_ref() {
@@ -3717,6 +3867,12 @@ impl DynComValue {
             }
             Some(OwnedComStorage::CallbackBorrowedPointer(scope)) => {
                 scope.verify_active("DynComValue.to_pointer()")?;
+            }
+            Some(OwnedComStorage::RawMemory(allocation)) => {
+                allocation.validate_live().map_err(map_raw_error)?;
+            }
+            Some(OwnedComStorage::RawCom(reference) | OwnedComStorage::DetachedCom(reference)) => {
+                reference.validate_live()?;
             }
             _ => {}
         }
