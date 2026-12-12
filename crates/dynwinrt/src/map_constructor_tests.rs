@@ -217,7 +217,7 @@ impl Drop for Tracked {
 fn tracked(dropped: &Arc<AtomicUsize>) -> WinRTValue {
     let source: IClosable = Tracked(dropped.clone()).into();
     // Preparation must adjust this IClosable pointer to the declared interface.
-    WinRTValue::Object(unsafe { IUnknown::from_raw(source.into_raw()) })
+    WinRTValue::object(unsafe { IUnknown::from_raw(source.into_raw()) })
 }
 
 fn stringable(value: &WinRTValue) -> IStringable {
@@ -238,7 +238,7 @@ fn duplicate_constructor_retains_typed_keys_and_only_the_latest_value() {
     let old = tracked(&old_drops);
     let latest = tracked(&latest_drops);
     let expected_key = stringable(&key);
-    let alias = WinRTValue::Object(unsafe { IUnknown::from_raw(expected_key.clone().into_raw()) });
+    let alias = WinRTValue::object(unsafe { IUnknown::from_raw(expected_key.clone().into_raw()) });
     let entries = [(key.clone(), old.clone()), (alias, latest.clone())];
     let map: IMap<IStringable, IStringable> =
         checked_map(&entries, &typ, &typ).unwrap().cast().unwrap();
@@ -288,11 +288,11 @@ fn duplicate_constructor_preserves_first_boxed_string_key_identity() {
     let map: IMap<IInspectable, i32> = checked_map(
         &[
             (
-                WinRTValue::Object(first.cast().unwrap()),
+                WinRTValue::object(first.cast().unwrap()),
                 WinRTValue::I32(1),
             ),
             (
-                WinRTValue::Object(second.cast().unwrap()),
+                WinRTValue::object(second.cast().unwrap()),
                 WinRTValue::I32(2),
             ),
         ],
@@ -357,7 +357,7 @@ fn duplicate_constructor_validates_every_value_and_releases_failed_staging() {
         let key = tracked(&key_drops);
         let value = tracked(&value_drops);
         let invalid = if wrong_iid {
-            WinRTValue::Object(
+            WinRTValue::object(
                 PropertyValue::CreateString(windows_core::h!("not IStringable"))
                     .unwrap()
                     .cast()

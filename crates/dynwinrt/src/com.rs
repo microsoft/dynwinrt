@@ -4140,7 +4140,7 @@ impl CallbackMethodPlan {
                     if raw.is_null() {
                         winrt(WinRTValue::Null)
                     } else {
-                        winrt(WinRTValue::Object(
+                        winrt(WinRTValue::object(
                             unsafe { IUnknown::from_raw_borrowed(&raw) }
                                 .ok_or(SINK_E_POINTER)?
                                 .clone(),
@@ -5724,7 +5724,7 @@ impl PreparedBuffer<'_> {
                 ));
             }
             unsafe { slot.write(std::ptr::null_mut()) };
-            values.push(WinRTValue::Object(unsafe { IUnknown::from_raw(value) }));
+            values.push(WinRTValue::object(unsafe { IUnknown::from_raw(value) }));
         }
         self.cleanup_slots(element, fetched, capacity);
         Ok(values)
@@ -8024,7 +8024,7 @@ impl DynamicComSink {
         if value.is_null() {
             Value::WinRt(WinRTValue::Null)
         } else {
-            Value::WinRt(WinRTValue::Object(
+            Value::WinRt(WinRTValue::object(
                 unsafe { IUnknown::from_raw_borrowed(&value) }
                     .expect("non-null COM callback interface")
                     .clone(),
@@ -8641,7 +8641,11 @@ pub fn co_create_instance_with_clsctx(
             "CoCreateInstance succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+    Ok(WinRTValue::object_with_iid(
+        unsafe { IUnknown::from_raw(result) },
+        iid,
+        iid == IInspectable::IID,
+    ))
 }
 
 pub fn co_get_class_object(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
@@ -8674,12 +8678,20 @@ pub fn co_get_class_object_with_clsctx(
             "CoGetClassObject succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+    Ok(WinRTValue::object_with_iid(
+        unsafe { IUnknown::from_raw(result) },
+        iid,
+        iid == IInspectable::IID,
+    ))
 }
 
 pub fn co_get_malloc() -> result::Result<WinRTValue> {
     let allocator = unsafe { CoGetMalloc(1) }.map_err(result::Error::WindowsError)?;
-    Ok(WinRTValue::Object(allocator.into()))
+    Ok(WinRTValue::object_with_iid(
+        allocator.into(),
+        windows::Win32::System::Com::IMalloc::IID,
+        false,
+    ))
 }
 
 pub fn create_error_info() -> result::Result<WinRTValue> {
@@ -8763,7 +8775,7 @@ pub unsafe fn adopt_com_pointer(ptr: *mut c_void) -> WinRTValue {
     if ptr.is_null() {
         WinRTValue::Null
     } else {
-        WinRTValue::Object(unsafe { IUnknown::from_raw(ptr) })
+        WinRTValue::object(unsafe { IUnknown::from_raw(ptr) })
     }
 }
 
@@ -10087,7 +10099,7 @@ mod tests {
                 SinkCallbackResult::with_outputs(
                     HRESULT(0),
                     vec![
-                        Value::WinRt(WinRTValue::Object(object)),
+                        Value::WinRt(WinRTValue::object(object)),
                         Value::Buffer(ComBufferValue::from_owned_bytes(vec![1, 2, 3], 3)),
                     ],
                 )
@@ -10201,7 +10213,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(retained)),
+                    Value::WinRt(WinRTValue::object(retained)),
                 )
             }),
         )
@@ -10273,7 +10285,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(returned)),
+                    Value::WinRt(WinRTValue::object(returned)),
                 )
             }),
         )
@@ -10313,7 +10325,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(foreign)),
+                    Value::WinRt(WinRTValue::object(foreign)),
                 )
             }),
         )
@@ -17090,7 +17102,7 @@ mod tests {
         let handler = WorkItemHandler::new(|_| Ok(()));
         let operation = ThreadPool::RunAsync(&handler).map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let projected = project_winrt_async(&source, MetadataTable::new().async_action())?;
         assert!(matches!(projected, WinRTValue::Async(_)));
@@ -17130,7 +17142,7 @@ mod tests {
             .WriteAsync(&buffer)
             .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let wrong_result = table.make(TypeKind::U64);
@@ -17151,7 +17163,7 @@ mod tests {
             StorageFile::GetFileFromPathAsync(&HSTRING::from(path.to_string_lossy().as_ref()))
                 .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let storage_file_interface = table.interface(IStorageFile::IID);
@@ -17193,7 +17205,7 @@ mod tests {
             .WriteAsync(&buffer)
             .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let result_type = table.make(TypeKind::U32);

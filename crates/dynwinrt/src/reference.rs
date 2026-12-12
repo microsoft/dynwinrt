@@ -622,14 +622,22 @@ pub fn box_ireference(value: WinRTValue, value_type: TypeHandle) -> Result<WinRT
         // System PropertyValue::Create* returns IInspectable whose default vtable
         // slot 6 is IPropertyValue::get_Type. QI to IReference<T> so callers that
         // invoke slot 6 directly on the returned WinRTValue::Object hit get_Value.
-        return boxed?.cast(&iid);
+        let casted = boxed?.cast(&iid)?;
+        return match casted {
+            WinRTValue::Object(obj) => {
+                Ok(WinRTValue::object_with_iid(obj.into_unknown(), iid, true))
+            }
+            other => Ok(other),
+        };
     }
 
     crate::apartment::ensure_winrt_apartment()?;
     let agile = is_value_agile(&value_type, &value);
-    Ok(WinRTValue::Object(DynamicReference::create(
-        value, value_type, iid, agile,
-    )))
+    Ok(WinRTValue::object_with_iid(
+        DynamicReference::create(value, value_type, iid, agile),
+        iid,
+        true,
+    ))
 }
 
 #[cfg(test)]
@@ -795,7 +803,7 @@ mod tests {
             .unwrap()
             .cast::<IUnknown>()
             .unwrap();
-        let boxed = box_ireference(WinRTValue::Object(existing), table.u32_type()).unwrap();
+        let boxed = box_ireference(WinRTValue::object(existing), table.u32_type()).unwrap();
         let reference: IReference<u32> = boxed.as_object().unwrap().cast().unwrap();
         assert_eq!(reference.Value().unwrap(), 42);
     }

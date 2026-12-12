@@ -583,7 +583,7 @@ fn sdk_async_result_keeps_result_and_progress_metadata_until_drop() {
     let result = method
         .invoke(
             stream.as_raw(),
-            &[WinRTValue::Object(buffer.cast().unwrap())],
+            &[WinRTValue::object(buffer.cast().unwrap())],
         )
         .unwrap();
     drop(method);

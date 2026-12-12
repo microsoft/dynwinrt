@@ -89,7 +89,7 @@ impl DynWinRtDelegate {
       dynwinrt::delegate::DelegateThreadingPolicy::OwnerThread,
       native_callback,
     )
-    .map(|object| Self(dynwinrt::WinRTValue::Object(object)))
+    .map(|object| Self(dynwinrt::WinRTValue::object_with_iid(object, iid, false)))
     .map_err(|error| {
       crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.createWithSignature")
     })

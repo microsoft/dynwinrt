@@ -366,6 +366,14 @@ impl TypeHandle {
     }
 
     pub fn from_out(&self, ptr: *mut std::ffi::c_void) -> crate::result::Result<WinRTValue> {
+        self.from_out_with_context(ptr, true)
+    }
+
+    pub(crate) fn from_out_with_context(
+        &self,
+        ptr: *mut std::ffi::c_void,
+        winrt_interface_context: bool,
+    ) -> crate::result::Result<WinRTValue> {
         unsafe {
             match self.kind {
                 TypeKind::Bool => Ok(WinRTValue::Bool(*(ptr as *mut u8) != 0)),
@@ -391,7 +399,14 @@ impl TypeHandle {
                     if ptr.is_null() {
                         Ok(WinRTValue::Null)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        let (known_iid, is_inspectable) = self
+                            .table
+                            .output_provenance_for_kind(self.kind, winrt_interface_context);
+                        Ok(WinRTValue::object_with_iid(
+                            IUnknown::from_raw(ptr),
+                            known_iid,
+                            is_inspectable,
+                        ))
                     }
                 }
 
@@ -411,7 +426,14 @@ impl TypeHandle {
                         let iid = self.iid().unwrap();
                         make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        let (known_iid, is_inspectable) = self
+                            .table
+                            .output_provenance_for_kind(self.kind, winrt_interface_context);
+                        Ok(WinRTValue::object_with_iid(
+                            IUnknown::from_raw(ptr),
+                            known_iid,
+                            is_inspectable,
+                        ))
                     }
                 }
 
@@ -441,6 +463,14 @@ impl TypeHandle {
     }
 
     pub fn from_out_value(&self, out: &AbiValue) -> crate::result::Result<WinRTValue> {
+        self.from_out_value_with_context(out, true)
+    }
+
+    pub(crate) fn from_out_value_with_context(
+        &self,
+        out: &AbiValue,
+        winrt_interface_context: bool,
+    ) -> crate::result::Result<WinRTValue> {
         use crate::result::Error;
         match (self.kind, out) {
             (TypeKind::Bool, AbiValue::Bool(v)) => Ok(WinRTValue::Bool(*v != 0)),
@@ -478,7 +508,14 @@ impl TypeHandle {
                 if p.is_null() {
                     Ok(WinRTValue::Null)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    let (known_iid, is_inspectable) = self
+                        .table
+                        .output_provenance_for_kind(self.kind, winrt_interface_context);
+                    Ok(WinRTValue::object_with_iid(
+                        unsafe { IUnknown::from_raw(*p) },
+                        known_iid,
+                        is_inspectable,
+                    ))
                 }
             }
 
@@ -500,7 +537,14 @@ impl TypeHandle {
                     let iid = self.iid().unwrap();
                     make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    let (known_iid, is_inspectable) = self
+                        .table
+                        .output_provenance_for_kind(self.kind, winrt_interface_context);
+                    Ok(WinRTValue::object_with_iid(
+                        unsafe { IUnknown::from_raw(*p) },
+                        known_iid,
+                        is_inspectable,
+                    ))
                 }
             }
 
@@ -511,7 +555,7 @@ impl TypeHandle {
                 | TypeKind::IAsyncOperationWithProgress(_),
                 AbiValue::Pointer(_),
             ) => match out {
-                AbiValue::Pointer(p) => self.from_out(*p),
+                AbiValue::Pointer(p) => self.from_out_with_context(*p, winrt_interface_context),
                 _ => unreachable!(),
             },
 

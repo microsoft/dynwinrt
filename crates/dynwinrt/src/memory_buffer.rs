@@ -907,7 +907,7 @@ mod tests {
                 refs_created,
             });
             let unknown = unsafe { IUnknown::from_raw(Box::into_raw(obj).cast()) };
-            WinRTValue::Object(unknown)
+            WinRTValue::object(unknown)
         }
 
         unsafe fn from_ptr(this: *mut c_void) -> &'static Self {
@@ -1046,7 +1046,7 @@ mod tests {
             Err(Error::ExpectedMemoryBuffer(_))
         ));
         let uri = Uri::CreateUri(&"https://example.com".into()).unwrap();
-        let value = WinRTValue::Object(uri.cast().unwrap());
+        let value = WinRTValue::object(uri.cast().unwrap());
         let err = acquire_memory_buffer_lease(&value).unwrap_err();
         assert!(matches!(err, Error::WindowsError(_)));
         assert!(err.message().contains("0x80004002"));
@@ -1055,9 +1055,9 @@ mod tests {
     #[test]
     fn real_memory_buffer_and_reference_leases_share_storage_and_guard_close() -> Result<()> {
         let buffer = MemoryBuffer::Create(16)?;
-        let buf_value = WinRTValue::Object(buffer.cast()?);
+        let buf_value = WinRTValue::object(buffer.cast()?);
         let reference = buffer.CreateReference()?;
-        let ref_value = WinRTValue::Object(reference.cast()?);
+        let ref_value = WinRTValue::object(reference.cast()?);
 
         // Lease via IMemoryBuffer (CreateReference) and IMemoryBufferReference (direct borrow).
         let mut buf_lease = acquire_memory_buffer_lease(&buf_value)?;
@@ -1112,7 +1112,7 @@ mod tests {
 
         // Zero-length real MemoryBuffer.
         let zero = MemoryBuffer::Create(0)?;
-        let zero_val = WinRTValue::Object(zero.cast()?);
+        let zero_val = WinRTValue::object(zero.cast()?);
         let mut zero_lease = acquire_memory_buffer_lease(&zero_val)?;
         assert!(zero_lease.is_empty());
         assert!(!zero_lease.as_ptr().is_null());
@@ -1303,7 +1303,7 @@ mod tests {
 
         // Thread B acquires and drops a lease on unrelated object B — must NEVER block!
         let buf_b = MemoryBuffer::Create(16)?;
-        let val_b = WinRTValue::Object(buf_b.cast()?);
+        let val_b = WinRTValue::object(buf_b.cast()?);
         let lease_b = acquire_memory_buffer_lease(&val_b)?;
         assert_eq!(lease_b.len(), 16);
         drop(lease_b);
@@ -1336,10 +1336,10 @@ mod tests {
     #[test]
     fn close_guard_blocks_concurrent_lease_acquisition_and_releases_cleanly() -> Result<()> {
         let buffer = MemoryBuffer::Create(16)?;
-        let buf_value = WinRTValue::Object(buffer.cast()?);
+        let buf_value = WinRTValue::object(buffer.cast()?);
         let buf_unk: IUnknown = buffer.cast()?;
         let other = MemoryBuffer::Create(8)?;
-        let other_value = WinRTValue::Object(other.cast()?);
+        let other_value = WinRTValue::object(other.cast()?);
 
         let close_guard = enter_memory_buffer_close_guard(&buf_unk)?;
 

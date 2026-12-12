@@ -121,7 +121,7 @@ impl DynComBorrowedCopyTestFixture {
       .fixture
       .object(&kind)
       .map_err(|error| native_error(env, error))?;
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Object(object));
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
     value.bind_current_com_apartment_in(env)?;
     Ok(value)
   }

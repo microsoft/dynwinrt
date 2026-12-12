@@ -124,6 +124,22 @@ impl ReceiverBorrowGuard<'_> {
   }
 }
 
+/// Pins a `DynWinRTValue`'s validated `WinRTValue` immutably across a native COM
+/// call without COM `AddRef`/`Release` and without holding a `RefCell` borrow.
+pub(crate) struct BorrowedWinRTValue<'a> {
+  _guard: Option<ActiveBorrowGuard<'a>>,
+  value: &'a dynwinrt::WinRTValue,
+}
+
+impl std::ops::Deref for BorrowedWinRTValue<'_> {
+  type Target = dynwinrt::WinRTValue;
+
+  #[inline]
+  fn deref(&self) -> &Self::Target {
+    self.value
+  }
+}
+
 pub(crate) enum ObjectOrAsyncReceiver<'a> {
   Object(ReceiverBorrowGuard<'a>),
   Async(windows_future::IAsyncInfo),
@@ -183,6 +199,35 @@ impl DynWinRTValue {
     Ok(cloned)
   }
 
+  /// Borrow the validated WinRT carrier across a native COM call without COM
+  /// `AddRef`/`Release` and without holding a `RefCell` borrow across COM calls.
+  #[inline]
+  pub(crate) fn borrow_checked_winrt_value(&self) -> napi::Result<BorrowedWinRTValue<'_>> {
+    if self.released.get() {
+      return Ok(BorrowedWinRTValue {
+        _guard: None,
+        value: com_value::null_winrt(),
+      });
+    }
+    let guard = self.acquire_borrow_guard()?;
+    {
+      let state = self.state.borrow();
+      state.ensure_existing_com_apartment()?;
+      if state.has_com_payload() {
+        return Err(napi::Error::from_reason(
+          "Expected a WinRT value, not a Classic COM payload",
+        ));
+      }
+    }
+    // Safety: `guard` holds `active_borrows > 0`, during which no code path
+    // calls `state.borrow_mut()` or mutates/drops `state.winrt`.
+    let value = unsafe { &(&*self.state.as_ptr()).winrt };
+    Ok(BorrowedWinRTValue {
+      _guard: Some(guard),
+      value,
+    })
+  }
+
   /// Extract a COM `IUnknown` (via `AddRef` for `Object` or `QI` for `Async`)
   /// without holding a `RefCell` borrow across the COM call.
   #[inline]
@@ -226,7 +271,7 @@ impl DynWinRTValue {
     }
     // Safety: `_guard` pins `state` immutably with zero `borrow_mut()`.
     let object = match unsafe { &(&*self.state.as_ptr()).winrt } {
-      dynwinrt::WinRTValue::Object(object) => object.clone(),
+      dynwinrt::WinRTValue::Object(object) => object.as_unknown().clone(),
       _ => unreachable!("validated Object variant"),
     };
     Ok(object)
@@ -501,8 +546,24 @@ impl DynWinRTValue {
     &self,
     iid: &WinGUID,
   ) -> napi::Result<Result<DynWinRTValue, dynwinrt::Error>> {
+    let has_com_binding = self.com_binding().is_some();
     let checked = self.clone_checked_winrt_value()?;
-    Ok(checked.cast(&iid.0).map(|result| {
+    let casted = match checked {
+      dynwinrt::WinRTValue::Object(ref object)
+        if !has_com_binding
+          && !object.as_raw().is_null()
+          && object.known_iid() != windows::core::GUID::zeroed()
+          && object.known_iid() == iid.0 =>
+      {
+        // `clone_checked_winrt_value()` already ran under `ActiveBorrowGuard`
+        // with zero held `RefCell` borrow and acquired an independent `+1` COM
+        // reference. Because provenance already matches `iid.0` exactly, skip
+        // redundant `QueryInterface` while preserving `(known_iid, is_inspectable)`.
+        Ok(checked)
+      }
+      other => other.cast(&iid.0),
+    };
+    Ok(casted.map(|result| {
       let result = DynWinRTValue::new(result);
       result.copy_com_bookkeeping_from(self);
       result.set_memory_buffer_parent(self.memory_buffer_parent());
@@ -518,7 +579,9 @@ impl DynWinRTValue {
       napi::Error::from_reason("castBase() requires a non-null WinRT Object value")
     })?;
     Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
-      let result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(base));
+      // Aggregated inner base pointers must remain unverified (`GUID::zeroed()`,
+      // `is_inspectable: false`) so passing them to parameters delegates QI to outer.
+      let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(base));
       result.copy_com_bookkeeping_from(self);
       result.set_memory_buffer_parent(self.memory_buffer_parent());
       result
@@ -551,7 +614,7 @@ impl std::fmt::Display for DynWinRTValue {
         dynwinrt::WinRTValue::I32(i) => write!(f, "{i}"),
         dynwinrt::WinRTValue::I64(i) => write!(f, "{i}"),
         dynwinrt::WinRTValue::Guid(g) => f.write_str(&crate::winrt_types::format_guid(g)),
-        dynwinrt::WinRTValue::Object(o) => write!(f, "Object: {o:?}"),
+        dynwinrt::WinRTValue::Object(o) => write!(f, "Object: {:?}", o.as_unknown()),
         _ => f.write_str("Unsupported type"),
       })
       .unwrap_or_else(|_| f.write_str("Unsupported type"))
@@ -750,7 +813,7 @@ impl DynWinRTValue {
     let inherited = com_input::InputBindings::inherit(&items);
     let vector = dynwinrt::vector::create_vector_from_values(&wrt_items, &element_type.0, iids)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
-    let result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(vector));
+    let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(vector));
     if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }
@@ -786,7 +849,7 @@ impl DynWinRTValue {
     let inherited = com_input::InputBindings::inherit(&all_inputs);
     let map = dynwinrt::map::create_map_from_values(&entries, &key_type.0, &value_type.0, iids)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
-    let result = DynWinRTValue::new(dynwinrt::WinRTValue::Object(map));
+    let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(map));
     if result.has_input_bindings() {
       result.set_input_bindings(Some(inherited));
     }
@@ -1034,7 +1097,9 @@ impl DynWinRTValue {
       dynwinrt::WinRTValue::Guid(g) => {
         crate::utf16::str_to_js(env, &crate::winrt_types::format_guid(g))
       }
-      dynwinrt::WinRTValue::Object(o) => crate::utf16::str_to_js(env, &format!("Object: {:?}", o)),
+      dynwinrt::WinRTValue::Object(o) => {
+        crate::utf16::str_to_js(env, &format!("Object: {:?}", o.as_unknown()))
+      }
       _ => crate::utf16::str_to_js(env, "Unsupported type"),
     })?
   }

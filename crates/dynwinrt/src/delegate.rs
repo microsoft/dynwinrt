@@ -416,7 +416,7 @@ fn marshal_abi_ptr(raw: *mut c_void, typ: &TypeHandle) -> Result<WinRTValue, HRE
                 Ok(WinRTValue::Null)
             } else {
                 let obj = unsafe { IUnknown::from_raw_borrowed(&raw) }.unwrap();
-                Ok(WinRTValue::Object(obj.clone()))
+                Ok(WinRTValue::object(obj.clone()))
             }
         }
         TypeKind::IAsyncAction
@@ -532,7 +532,8 @@ pub fn try_create_delegate_value(
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
 ) -> crate::result::Result<WinRTValue> {
-    try_create_delegate(delegate_iid, param_types, callback).map(WinRTValue::Object)
+    try_create_delegate(delegate_iid, param_types, callback)
+        .map(|delegate| WinRTValue::object_with_iid(delegate, delegate_iid, false))
 }
 
 /// Convenience: create a delegate and wrap as WinRTValue::Object.

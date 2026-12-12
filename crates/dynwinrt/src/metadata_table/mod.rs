@@ -1094,7 +1094,7 @@ mod tests {
         );
 
         // .as() pattern: cast to specific interface, then call methods
-        let uri_obj = WinRTValue::Object(uri.cast::<IUnknown>().unwrap());
+        let uri_obj = WinRTValue::object(uri.cast::<IUnknown>().unwrap());
 
         // .as(IUri) → QI to default interface, then invoke
         let uri_as_iuri = uri_obj.cast(&uri_iid).unwrap();

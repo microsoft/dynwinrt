@@ -276,7 +276,7 @@ impl TestComposablePanelFixture {
         crate::runtime::tracked_detached_value(
             py,
             crate::runtime::DetachedValue::with_known_agility(
-                dynwinrt::WinRTValue::Object(factory),
+                dynwinrt::WinRTValue::object(factory),
                 true,
             ),
         )

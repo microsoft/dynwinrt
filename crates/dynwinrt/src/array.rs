@@ -1219,7 +1219,11 @@ impl ArrayData {
                         if self.element_type.is_async() {
                             self.element_type.from_out(obj.into_raw())?
                         } else {
-                            WinRTValue::Object(obj)
+                            let (known_iid, is_inspectable) = self
+                                .element_type
+                                .table()
+                                .output_provenance_for_kind(self.element_type.kind(), true);
+                            WinRTValue::object_with_iid(obj, known_iid, is_inspectable)
                         }
                     }
                 }
@@ -2038,7 +2042,7 @@ mod tests {
         let _ = idata_writer;
 
         let ibuffer = writer.DetachBuffer()?;
-        let ibuffer_value = WinRTValue::Object(ibuffer.cast()?);
+        let ibuffer_value = WinRTValue::object(ibuffer.cast()?);
         assert_eq!(crate::copy_from_ibuffer(&ibuffer_value)?, payload);
         Ok(())
     }

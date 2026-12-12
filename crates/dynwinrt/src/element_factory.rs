@@ -171,7 +171,7 @@ impl DynamicElementFactory {
             return Err(E_POINTER);
         }
         let borrowed = IUnknown::from_raw_borrowed(&args).ok_or(E_POINTER)?;
-        Ok(WinRTValue::Object(borrowed.clone()))
+        Ok(WinRTValue::object(borrowed.clone()))
     }
 
     unsafe extern "system" fn get_element(
@@ -242,7 +242,7 @@ pub fn create_element_factory_value(
     get_element: ElementFactoryGetCallback,
     recycle_element: ElementFactoryRecycleCallback,
 ) -> WinRTValue {
-    WinRTValue::Object(create_element_factory(get_element, recycle_element))
+    WinRTValue::object(create_element_factory(get_element, recycle_element))
 }
 
 #[cfg(test)]
@@ -275,7 +275,7 @@ mod tests {
                 assert!(matches!(value, WinRTValue::Object(_)));
                 let raw = returned_raw as *mut c_void;
                 let borrowed = unsafe { IUnknown::from_raw_borrowed(&raw) }.unwrap();
-                Ok(WinRTValue::Object(borrowed.clone()))
+                Ok(WinRTValue::object(borrowed.clone()))
             }),
             Box::new(move |value| {
                 assert!(matches!(value, WinRTValue::Object(_)));

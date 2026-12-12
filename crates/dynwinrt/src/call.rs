@@ -2259,7 +2259,7 @@ where
                         AbiType::Guid => AbiValue::Guid(cif.call(CodePtr(fptr), ffi_args_slice)),
                         AbiType::Ptr => AbiValue::Pointer(cif.call(CodePtr(fptr), ffi_args_slice)),
                     };
-                    typ.from_out_value(&value)
+                    typ.from_out_value_with_context(&value, !com_error_info)
                         .map(|value| (Some(NativeCallValue::WinRt(value)), None))
                         .map_err(|error| {
                             windows_core::Error::new(
@@ -2415,7 +2415,7 @@ where
             }
             let slot_ref = &mut slots[p.value_index];
             if let OutSlot::Scalar(abi) = slot_ref {
-                let mut out_value = p.typ.from_out_value(abi).unwrap();
+                let mut out_value = p.from_out_value(abi).unwrap();
                 // Safety: null IUnknown crashes on clone/drop. Replace with Null variant.
                 out_value.sanitize_null_object();
                 let conversion_owns_native_value = !matches!(out_value, WinRTValue::RawPtr(_));

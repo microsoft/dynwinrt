@@ -1281,7 +1281,7 @@ mod tests {
         let table = crate::MetadataTable::new();
         let values = items
             .into_iter()
-            .map(crate::WinRTValue::Object)
+            .map(crate::WinRTValue::object)
             .collect::<Vec<_>>();
         create_vector_from_values(&values, &table.object(), iids).unwrap()
     }

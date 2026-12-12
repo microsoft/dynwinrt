@@ -653,7 +653,7 @@ fn set_error_info(py: Python<'_>, error_info: Option<&Bound<'_, DynComValue>>) -
                             ))
                         })?;
                     slot.ensure_tracked_idle_off_gil(borrowed)?;
-                    Ok::<dynwinrt::WinRTValue, dynwinrt::Error>(dynwinrt::WinRTValue::Object(
+                    Ok::<dynwinrt::WinRTValue, dynwinrt::Error>(dynwinrt::WinRTValue::object(
                         borrowed.clone(),
                     ))
                 })();

@@ -56,7 +56,7 @@ pub fn winrt_implementation_test_delegate_result(
   if pointer.is_null() {
     return Err(napi::Error::from_reason("QueryInterface returned null"));
   }
-  let delegate = WinRTValue::Object(unsafe { windows_core::IUnknown::from_raw(pointer) });
+  let delegate = WinRTValue::object(unsafe { windows_core::IUnknown::from_raw(pointer) });
   let invoke = move || {
     let pointer = delegate.as_object().unwrap().as_raw();
     let vtable = unsafe { *pointer.cast::<*const ResultDelegateVtbl>() };

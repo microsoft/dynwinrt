@@ -144,7 +144,7 @@ pub fn winrt_composition_test_retain(value: &DynWinRTValue) -> napi::Result<()> 
   let previous = RETAINED_PANEL
     .lock()
     .unwrap()
-    .replace(WinRTValue::Object(panel));
+    .replace(WinRTValue::object(panel));
   drop(previous);
   Ok(())
 }
@@ -249,7 +249,7 @@ impl TestComposablePanelFixture {
   #[napi]
   pub fn factory(&self) -> DynWinRTValue {
     let factory = create_mock_panel_factory(self.protected_only, self.metrics.clone());
-    DynWinRTValue::new(WinRTValue::Object(factory))
+    DynWinRTValue::new(WinRTValue::object(factory))
   }
 
   #[napi]

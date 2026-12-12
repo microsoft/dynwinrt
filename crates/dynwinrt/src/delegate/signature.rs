@@ -515,7 +515,7 @@ mod tests {
         )
         .unwrap();
         let raw = delegate.as_raw();
-        *retained.lock().unwrap() = Some(WinRTValue::Object(delegate));
+        *retained.lock().unwrap() = Some(WinRTValue::object(delegate));
         let vtable = unsafe { *raw.cast::<*const ResultVtbl>() };
         let mut output = -1;
         unsafe { ((*vtable).invoke)(raw, &mut output) }

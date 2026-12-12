@@ -2,13 +2,124 @@
 // Licensed under the MIT License.
 
 use libffi::middle::Arg;
-use windows_core::{GUID, IUnknown, Interface};
+use windows_core::{GUID, IInspectable, IUnknown, Interface};
 use windows_future::IAsyncInfo;
 
 use crate::{
     metadata_table::{TypeHandle, TypeKind},
     result,
 };
+
+/// A COM interface pointer paired with verified interface provenance.
+///
+/// # Soundness invariants
+/// - `known_iid == GUID::zeroed()` means the interface IID is unknown/unverified.
+/// - `is_inspectable` is `true` **only** when the pointer is proven to implement
+///   `IInspectable`. WinRT delegates and Classic COM interfaces are `IUnknown`-rooted
+///   and MUST leave `is_inspectable == false` unless explicitly proven otherwise.
+/// - When `known_iid == GUID::zeroed()`, `is_inspectable` is forced to `false` so
+///   unknown pointers always fail closed to `QueryInterface`.
+#[derive(Debug, Clone)]
+pub struct ComObject {
+    raw: IUnknown,
+    known_iid: GUID,
+    is_inspectable: bool,
+}
+
+impl ComObject {
+    /// Wrap an `IUnknown` with unknown/unverified interface provenance (fail-closed).
+    #[inline]
+    pub const fn new(raw: IUnknown) -> Self {
+        Self {
+            raw,
+            known_iid: GUID::zeroed(),
+            is_inspectable: false,
+        }
+    }
+
+    /// Wrap an `IUnknown` with verified interface provenance.
+    ///
+    /// Fails closed when `known_iid == GUID::zeroed()` (`is_inspectable` forced
+    /// to `false`). Normalizes `is_inspectable = true` when
+    /// `known_iid == IInspectable::IID`.
+    #[inline]
+    pub fn with_provenance(raw: IUnknown, known_iid: GUID, is_inspectable: bool) -> Self {
+        let is_inspectable = if known_iid == GUID::zeroed() {
+            false
+        } else {
+            is_inspectable || known_iid == IInspectable::IID
+        };
+        Self {
+            raw,
+            known_iid,
+            is_inspectable,
+        }
+    }
+
+    /// Borrow the underlying `IUnknown` smart pointer.
+    #[inline]
+    pub fn as_unknown(&self) -> &IUnknown {
+        &self.raw
+    }
+
+    /// Unwrap the underlying `IUnknown` smart pointer, discarding provenance.
+    #[inline]
+    pub fn into_unknown(self) -> IUnknown {
+        self.raw
+    }
+
+    /// Verified IID for this interface pointer, or `GUID::zeroed()` when unknown.
+    #[inline]
+    pub const fn known_iid(&self) -> GUID {
+        self.known_iid
+    }
+
+    /// Verified IID as `Option<GUID>`, returning `None` when unknown (`GUID::zeroed()`).
+    #[inline]
+    pub fn known_iid_opt(&self) -> Option<GUID> {
+        (self.known_iid != GUID::zeroed()).then_some(self.known_iid)
+    }
+
+    /// True only when this interface pointer is proven to inherit `IInspectable`.
+    #[inline]
+    pub const fn is_inspectable(&self) -> bool {
+        self.is_inspectable
+    }
+
+    /// True when this pointer is proven to satisfy `expected_iid` without
+    /// requiring `QueryInterface`.
+    #[inline]
+    pub fn matches_iid(&self, expected_iid: &GUID) -> bool {
+        if *expected_iid == GUID::zeroed() {
+            return false;
+        }
+        (self.known_iid != GUID::zeroed() && self.known_iid == *expected_iid)
+            || (self.is_inspectable && *expected_iid == IInspectable::IID)
+    }
+}
+
+impl std::ops::Deref for ComObject {
+    type Target = IUnknown;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+impl From<IUnknown> for ComObject {
+    #[inline]
+    fn from(raw: IUnknown) -> Self {
+        Self::new(raw)
+    }
+}
+
+impl From<ComObject> for IUnknown {
+    #[inline]
+    fn from(object: ComObject) -> Self {
+        object.raw
+    }
+}
 
 #[derive(Debug)]
 pub struct ArrayOfIUnknownData(pub windows::core::Array<IUnknown>);
@@ -151,7 +262,7 @@ pub enum WinRTValue {
     U64(u64),
     F32(f32),
     F64(f64),
-    Object(IUnknown),
+    Object(ComObject),
     /// Null COM object pointer. Separate from Object because IUnknown::from_raw(null)
     /// crashes on clone/drop (dereferences null vtable pointer).
     Null,
@@ -176,6 +287,18 @@ unsafe impl Send for WinRTValue {}
 unsafe impl Sync for WinRTValue {}
 
 impl WinRTValue {
+    /// Construct a `WinRTValue::Object` with unknown/unverified provenance (fail-closed).
+    #[inline]
+    pub const fn object(raw: IUnknown) -> Self {
+        Self::Object(ComObject::new(raw))
+    }
+
+    /// Construct a `WinRTValue::Object` with verified interface provenance.
+    #[inline]
+    pub fn object_with_iid(raw: IUnknown, known_iid: GUID, is_inspectable: bool) -> Self {
+        Self::Object(ComObject::with_provenance(raw, known_iid, is_inspectable))
+    }
+
     pub fn from_activation_factory(name: &windows::core::HSTRING) -> result::Result<WinRTValue> {
         crate::roapi::ro_get_activation_factory_2(name)
     }
@@ -218,7 +341,7 @@ impl WinRTValue {
                 if obj.as_raw().is_null() {
                     None
                 } else {
-                    Some(obj.clone())
+                    Some(obj.as_unknown().clone())
                 }
             }
             WinRTValue::Async(a) => Some(a.info.cast().ok()?),
@@ -250,7 +373,7 @@ impl WinRTValue {
             // mem::forget the null IUnknown to prevent Drop from calling Release on null
             let old = std::mem::replace(self, WinRTValue::Null);
             if let WinRTValue::Object(o) = old {
-                std::mem::forget(o);
+                std::mem::forget(o.into_unknown());
             }
         }
     }
@@ -260,12 +383,38 @@ impl WinRTValue {
             WinRTValue::Object(obj) => {
                 let mut result = std::ptr::null_mut();
                 unsafe { obj.query(iid, &mut result) }.ok()?;
-                Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+                if result.is_null() {
+                    return Err(result::Error::WindowsError(
+                        windows_core::Error::from_hresult(windows_core::HRESULT(
+                            0x80004002_u32 as i32,
+                        )),
+                    ));
+                }
+                // Only mark `is_inspectable` when the queried IID itself is
+                // `IInspectable::IID`; an `IInspectable` object can also expose
+                // `IUnknown`-only interfaces (e.g. `IBufferByteAccess`), so
+                // provenance must never inherit `is_inspectable` across arbitrary QI.
+                Ok(WinRTValue::object_with_iid(
+                    unsafe { IUnknown::from_raw(result) },
+                    *iid,
+                    *iid == IInspectable::IID,
+                ))
             }
             WinRTValue::Async(info) => {
                 let mut result = std::ptr::null_mut();
                 unsafe { info.info.query(iid, &mut result) }.ok()?;
-                Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+                if result.is_null() {
+                    return Err(result::Error::WindowsError(
+                        windows_core::Error::from_hresult(windows_core::HRESULT(
+                            0x80004002_u32 as i32,
+                        )),
+                    ));
+                }
+                Ok(WinRTValue::object_with_iid(
+                    unsafe { IUnknown::from_raw(result) },
+                    *iid,
+                    *iid == IInspectable::IID,
+                ))
             }
             _ => Err(result::Error::ExpectObjectTypeError(self.get_type_kind())),
         }
@@ -375,7 +524,11 @@ impl WinRTValue {
             WinRTValue::F32(v) => v as *mut f32 as _,
             WinRTValue::F64(v) => v as *mut f64 as _,
             WinRTValue::HString(s) => s as *mut windows_core::HSTRING as _,
-            WinRTValue::Object(o) => o as *mut IUnknown as _,
+            WinRTValue::Object(o) => {
+                o.known_iid = GUID::zeroed();
+                o.is_inspectable = false;
+                &mut o.raw as *mut IUnknown as _
+            }
             WinRTValue::HResult(hr) => hr as *mut windows_core::HRESULT as _,
             WinRTValue::Guid(g) => g as *mut windows_core::GUID as _,
             WinRTValue::RawPtr(p) => p as *mut *mut std::ffi::c_void as *mut std::ffi::c_void,
@@ -405,7 +558,7 @@ impl WinRTValue {
             WinRTValue::U64(v) => arg(v),
             WinRTValue::F32(v) => arg(v),
             WinRTValue::F64(v) => arg(v),
-            WinRTValue::Object(p) => arg(p),
+            WinRTValue::Object(p) => arg(&p.raw),
             WinRTValue::HString(hstr) => arg(hstr),
             WinRTValue::HResult(hr) => arg(hr),
             WinRTValue::Guid(g) => arg(g),
