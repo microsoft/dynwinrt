@@ -976,26 +976,38 @@ pub fn write_com_unsafe_raw_runtime_stub(output: &Path) {
         .join("node_modules")
         .join("@microsoft")
         .join("dynwinrt");
-    fs::create_dir_all(&package).expect("create COM unsafe raw runtime stub");
+    fs::create_dir_all(&package).expect("create COM unsafe runtime stub");
     fs::write(
         package.join("package.json"),
         r#"{
   "name": "@microsoft/dynwinrt",
   "version": "0.0.0",
   "exports": {
+    "./com/unsafe": {
+      "types": "./com-unsafe.d.ts"
+    },
     "./com/unsafe/raw": {
-      "types": "./com-unsafe-raw.d.ts"
+      "types": "./com-unsafe.d.ts"
     }
   }
 }"#,
     )
-    .expect("write COM unsafe raw package stub");
+    .expect("write COM unsafe package stub");
     fs::write(
-        package.join("com-unsafe-raw.d.ts"),
+        package.join("com-unsafe.d.ts"),
         r#"export declare class WinGuid {
   private constructor();
   private readonly __winGuidBrand: never;
   static parse(guid: string): WinGuid;
+}
+export interface DynComError extends Error {
+  readonly hresult?: number;
+  readonly code?: string;
+  readonly stage?: string;
+}
+export interface ComInterfaceType<T> {
+  readonly IID: WinGuid;
+  _fromNative(value: unknown): T;
 }
 export declare class DynWinRtValue {
   private constructor();
@@ -1025,5 +1037,5 @@ export declare class DynComRawOwnedComPointer {
 }
 "#,
     )
-    .expect("write COM unsafe raw runtime declarations");
+    .expect("write COM unsafe runtime declarations");
 }

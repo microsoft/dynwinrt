@@ -228,6 +228,8 @@ pub struct UnsafeStrategyRequirement {
     pub nullable: Option<bool>,
     pub pointee_layouts: Option<BTreeMap<String, Option<UnsafeNativeLayout>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_element_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_modes: Option<Vec<String>>,
 }
 

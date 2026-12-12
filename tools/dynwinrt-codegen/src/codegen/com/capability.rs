@@ -4103,6 +4103,7 @@ mod tests {
         );
         input.native_array = Some(RawArrayRelation {
             count_param_index: Some(1),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -4461,6 +4462,7 @@ mod tests {
         );
         caller_buffer.native_array = Some(RawArrayRelation {
             count_param_index: Some(1),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Bytes,
             two_call: false,

@@ -3,7 +3,7 @@
 
 //! JavaScript / TypeScript renderer for the language-neutral `unsafe_ir` plan.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::com_metadata::ComInterfaceMeta;
 
@@ -15,8 +15,7 @@ use super::super::javascript::naming::{camel_case, escape_js_binding_name};
 use super::plan::{
     UnsafeAbiType, UnsafeExactInterfaceOutputCallPlan, UnsafeExecutableMethodPlan,
     UnsafeInterfacePlan, UnsafeMethodPlan, UnsafeMethodStatus, UnsafeOutputKind, UnsafeOutputPlan,
-    UnsafeOutputSource, UnsafeParamDirection, UnsafeParamKind, UnsafePointerOwnershipKind,
-    UnsafeReturnKind, plan_unsafe_interface_with_metadata,
+    UnsafeParamDirection, UnsafeParamKind, UnsafeReturnKind, plan_unsafe_interface_with_metadata,
 };
 use super::{
     Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeExactInterfaceOutput,
@@ -209,7 +208,6 @@ fn build_js_support(
 
 pub const JS_IMPLEMENTED_POINTER_MODES: &[&str] = &[
     "raw",
-    "unclassified",
     "borrowed",
     "coTaskMem",
     "bstr",
@@ -225,32 +223,57 @@ pub const JS_IMPLEMENTED_HANDLE_MODES: &[&str] = &[
     "closeHandle",
     "destroyIcon",
     "deleteObject",
+    "regCloseKey",
+    "deleteDC",
+    "destroyMenu",
 ];
+
+fn replace_exact_module_basename(value: &str, from: &str, to: &str) -> Option<String> {
+    let (prefix, basename) = value
+        .rfind(|character| character == '/' || character == '\\')
+        .map_or(("", value), |index| value.split_at(index + 1));
+    (basename == from).then(|| format!("{prefix}{to}"))
+}
+
+fn rebase_runtime_import(import_name: String, parent_depth: usize) -> String {
+    if import_name.starts_with("./") || import_name.starts_with("../") {
+        format!("{}{import_name}", "../".repeat(parent_depth))
+    } else {
+        import_name
+    }
+}
+
+pub(crate) fn com_unsafe_runtime_import_name() -> String {
+    let import_name = crate::codegen::project::get_import_name();
+    match import_name.as_str() {
+        "@microsoft/dynwinrt"
+        | "@microsoft/dynwinrt/com"
+        | "@microsoft/dynwinrt/com/abi"
+        | "@microsoft/dynwinrt/com/unsafe"
+        | "@microsoft/dynwinrt/com/unsafe/raw" => "@microsoft/dynwinrt/com/unsafe".into(),
+        _ => replace_exact_module_basename(&import_name, "com.js", "com-unsafe.js")
+            .or_else(|| replace_exact_module_basename(&import_name, "com-abi.js", "com-unsafe.js"))
+            .or_else(|| {
+                replace_exact_module_basename(&import_name, "com-unsafe-raw.js", "com-unsafe.js")
+            })
+            .unwrap_or(import_name),
+    }
+}
+
+fn com_unsafe_runtime_import_name_for_depth(parent_depth: usize) -> String {
+    rebase_runtime_import(com_unsafe_runtime_import_name(), parent_depth)
+}
 
 fn js_allowed_output_modes(output: &UnsafeOutputPlan) -> Vec<String> {
     match &output.kind {
         UnsafeOutputKind::Pointer {
-            allowed_ownerships,
-            is_safe_array,
-            ..
-        } => {
-            let mut modes = allowed_ownerships
-                .iter()
-                .map(|kind| kind.key())
-                .filter(|mode| JS_IMPLEMENTED_POINTER_MODES.contains(mode))
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            // JS v1 `UnsafePointerOutput.unclassified()` is accepted only on
-            // general untyped parameter outputs where every ownership mode is open,
-            // never on SAFEARRAY**, string pointers, BSTR, or direct returns.
-            if matches!(output.source, UnsafeOutputSource::Param { .. })
-                && !is_safe_array
-                && allowed_ownerships.len() == UnsafePointerOwnershipKind::ALL.len()
-            {
-                modes.push("unclassified".into());
-            }
-            modes
-        }
+            allowed_ownerships, ..
+        } => allowed_ownerships
+            .iter()
+            .map(|kind| kind.key())
+            .filter(|mode| JS_IMPLEMENTED_POINTER_MODES.contains(mode))
+            .map(str::to_string)
+            .collect(),
         UnsafeOutputKind::Handle {
             allowed_cleanups, ..
         } => allowed_cleanups
@@ -276,11 +299,12 @@ fn strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafePointee".into(),
+                    strategy: "pointee".into(),
                     reasons: pointee.reasons.clone(),
                     direction: Some(pointee.direction.key().into()),
                     nullable: Some(pointee.nullable),
                     pointee_layouts: Some(pointee.layouts.clone()),
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -289,19 +313,20 @@ fn strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeCountedBuffer".into(),
+                    strategy: "countedBuffer".into(),
                     reasons: buffer.reasons.clone(),
                     direction: Some(buffer.direction.key().into()),
                     nullable: Some(buffer.nullable),
-                    pointee_layouts: None,
+                    pointee_layouts: Some(buffer.element_layouts.clone()),
+                    fixed_element_count: buffer.fixed_element_count,
                     allowed_modes: None,
                 });
             }
             UnsafeParamKind::Output { output_index } => {
                 let output = &exec.outputs[*output_index];
                 let strategy = match &output.kind {
-                    UnsafeOutputKind::Pointer { .. } => "UnsafePointerOutput",
-                    UnsafeOutputKind::Handle { .. } => "UnsafeHandleOutput",
+                    UnsafeOutputKind::Pointer { .. } => "pointerOutput",
+                    UnsafeOutputKind::Handle { .. } => "handleOutput",
                 };
                 requirements.push(UnsafeStrategyRequirement {
                     source: Some("parameter".into()),
@@ -312,6 +337,7 @@ fn strategy_requirements_from_executable(
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: Some(js_allowed_output_modes(output)),
                 });
             }
@@ -320,11 +346,12 @@ fn strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeInterfaceReplacement".into(),
+                    strategy: "interfaceReplacement".into(),
                     reasons: replacement.reasons.clone(),
                     direction: Some(UnsafeParamDirection::InOut.key().into()),
                     nullable: Some(replacement.nullable),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -333,11 +360,12 @@ fn strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeRawCall".into(),
+                    strategy: "unmodeledManualContract".into(),
                     reasons: reasons.clone(),
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -348,8 +376,8 @@ fn strategy_requirements_from_executable(
         let (strategy, pointee_layouts) = match &output.kind {
             UnsafeOutputKind::Pointer {
                 pointee_layouts, ..
-            } => ("UnsafePointerOutput", pointee_layouts.clone()),
-            UnsafeOutputKind::Handle { .. } => ("UnsafeHandleOutput", None),
+            } => ("pointerOutput", pointee_layouts.clone()),
+            UnsafeOutputKind::Handle { .. } => ("handleOutput", None),
         };
         requirements.push(UnsafeStrategyRequirement {
             source: Some("return".into()),
@@ -360,6 +388,7 @@ fn strategy_requirements_from_executable(
             direction: Some("return".into()),
             nullable: None,
             pointee_layouts,
+            fixed_element_count: None,
             allowed_modes: Some(js_allowed_output_modes(output)),
         });
     }
@@ -368,11 +397,12 @@ fn strategy_requirements_from_executable(
             source: None,
             parameter_index: None,
             parameter_name: None,
-            strategy: "UnsafeRawCall".into(),
+            strategy: "unmodeledManualContract".into(),
             reasons: exec.raw_fallback_reasons.clone(),
             direction: None,
             nullable: None,
             pointee_layouts: None,
+            fixed_element_count: None,
             allowed_modes: None,
         });
     }
@@ -412,6 +442,7 @@ struct RenderedMethod {
     registration: String,
     js: String,
     dts: String,
+    runtime_type_imports: BTreeSet<&'static str>,
 }
 
 fn render_unsafe_class(
@@ -419,11 +450,9 @@ fn render_unsafe_class(
     class_name: &str,
     support: &UnsafeInterfaceSupport,
 ) -> Result<(String, String), String> {
-    let raw_runtime_import = serde_json::to_string(
-        &super::super::javascript::render::com_raw_runtime_import_name_for_depth(
-            super::super::javascript::layout::canonical_namespace_depth(&plan.namespace) + 1,
-        ),
-    )
+    let raw_runtime_import = serde_json::to_string(&com_unsafe_runtime_import_name_for_depth(
+        super::super::javascript::layout::canonical_namespace_depth(&plan.namespace) + 1,
+    ))
     .map_err(|error| error.to_string())?;
     let executable = plan
         .methods
@@ -447,12 +476,16 @@ fn render_unsafe_class(
         .iter()
         .map(|(method, exec)| render_method(method, exec, &mut layouts))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut runtime_type_imports = BTreeSet::<&'static str>::new();
+    for method in &rendered {
+        runtime_type_imports.extend(method.runtime_type_imports.iter().copied());
+    }
     let mut js = String::new();
     js.push_str("// Generated by dynwinrt-codegen — do not edit\n'use strict';\n");
     js.push_str(&format!("const {{ DynCom, DynComMethodSig, DynComUnsafe, DynComRaw, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer, DynComRawStructLayout, DynComRawUnionLayout, WinGuid }} = require({raw_runtime_import});\n\n"));
     if uses_strategy_runtime {
         js.push_str(&format!(
-            "const {{ __prepareStrategy, __prepareDirectOutput, __prepareWritableStorage, __prepareExactWritableSpan, __strategyArgument, __assertRawContract, __validateStrategySpans, __activateStrategies, __markDispatchEntered, __finishStrategy, __finishDirectOutput, __failStrategy, __releaseExtracted, __attachUnsafeOutputs }} = require('{}');\n\n",
+            "const {{ __preparePointee, __prepareCountedBuffer, __prepareWritableStorage, __prepareExactWritableSpan, __preparePointerOutput, __prepareDirectPointerOutput, __prepareHandleOutput, __prepareDirectHandleOutput, __prepareReplacement, __prepareMultiOutputOptions, __strategyArgument, __validateStrategySpans, __activateStrategies, __markDispatchEntered, __finishStrategy, __finishDirectOutput, __failStrategy, __releaseExtracted, __attachUnsafeOutputs }} = require('{}');\n\n",
             runtime_path
         ));
     }
@@ -495,34 +528,46 @@ fn render_unsafe_class(
     js.push_str("    static iid = IID;\n    static support = _support;\n");
     js.push_str("    get nativeValue() { return this._obj; }\n");
     js.push_str("    release() { this._obj.release(); }\n");
+    js.push_str("    dispose() { this.release(); }\n");
     for method in &rendered {
         js.push_str(&method.js);
     }
     js.push_str("}\n");
+    js.push_str(&format!(
+        "if (typeof Symbol.dispose === 'symbol') {{\n    Object.defineProperty({class_name}.prototype, Symbol.dispose, {{ __proto__: null, value: {class_name}.prototype.dispose, writable: true, configurable: true }});\n}}\n"
+    ));
     js.push_str(&format!("exports.{class_name} = {class_name};\n"));
 
     let mut dts = String::new();
     dts.push_str("// Generated by dynwinrt-codegen — do not edit\n");
-    dts.push_str(&format!("import type {{ DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer, DynWinRtValue, WinGuid }} from {raw_runtime_import};\n\n"));
-    if has_manual {
+    dts.push_str(&format!("import type {{ DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer, DynWinRtValue, WinGuid }} from {raw_runtime_import};\n"));
+    if !runtime_type_imports.is_empty() {
         dts.push_str(&format!(
-            "import type {{ UnsafePointee, UnsafePointerOutput, UnsafeHandleOutput, UnsafeInterfaceReplacement, UnsafeInterfaceReplacementResult, UnsafeCountedBuffer, UnsafeRawCall }} from '{}';\n\n",
+            "import type {{ {} }} from '{}';\n",
+            runtime_type_imports
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "),
             runtime_path
         ));
     }
+    dts.push('\n');
+    dts.push_str("type _ComDisposable = SymbolConstructor extends {\n    readonly dispose: infer DisposeSymbol extends symbol;\n}\n    ? { [K in DisposeSymbol]: () => void }\n    : {};\ndeclare const _ComDisposableBase: abstract new () => _ComDisposable;\n\n");
     dts.push_str("export type UnsafeMethodStatus = 'raw_metadata_complete' | 'raw_manual_contract' | 'raw_runtime_blocked';\n");
     dts.push_str("export type UnsafeCleanupAvailability = 'none_required' | 'standard_supported' | 'known_external' | 'unknown';\n");
     dts.push_str("export interface UnsafeMethodLifecycle { readonly cleanup: UnsafeCleanupAvailability; readonly requires_external_pointer_or_callback: boolean; readonly requires_external_acquisition: boolean; readonly requires_current_apartment: boolean; }\n");
     dts.push_str("export interface UnsafeMethodTargetSupport { readonly classification: UnsafeMethodStatus; readonly first_blocker_reason: string | null; readonly blocker_reasons: readonly string[]; readonly manual_contract_reasons: readonly string[]; readonly lifecycle: UnsafeMethodLifecycle; }\n");
     dts.push_str("export interface UnsafeNativeLayoutRequirement { readonly size: number; readonly alignment: number; }\n");
-    dts.push_str("export interface UnsafeStrategyRequirement { readonly source?: 'parameter' | 'return'; readonly parameterIndex: number | null; readonly parameterName: string | null; readonly strategy: 'UnsafePointee' | 'UnsafePointerOutput' | 'UnsafeHandleOutput' | 'UnsafeInterfaceReplacement' | 'UnsafeCountedBuffer' | 'UnsafeRawCall'; readonly reasons: readonly string[]; readonly direction: 'in' | 'out' | 'inout' | 'return' | null; readonly nullable: boolean | null; readonly pointeeLayouts: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeNativeLayoutRequirement | null>> | null; readonly allowedModes?: readonly string[]; }\n");
+    dts.push_str("export interface UnsafeStrategyRequirement { readonly source?: 'parameter' | 'return'; readonly parameterIndex: number | null; readonly parameterName: string | null; readonly strategy: 'pointee' | 'countedBuffer' | 'pointerOutput' | 'handleOutput' | 'interfaceReplacement'; readonly reasons: readonly string[]; readonly direction: 'in' | 'out' | 'inout' | 'return' | null; readonly nullable: boolean | null; readonly pointeeLayouts: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeNativeLayoutRequirement | null>> | null; readonly fixedElementCount?: number; readonly allowedModes?: readonly string[]; }\n");
     dts.push_str("export interface UnsafeExactInterfaceOutput { readonly entryId: string; readonly familyId: string; readonly contractKind: string; readonly parameterIndex: number; readonly parameterName: string; readonly interfaceIid: string; readonly argumentOptional: boolean; readonly nullableOnSuccess: boolean; readonly reason: string; readonly citation: string; }\n");
     dts.push_str("export interface UnsafeExactInterfaceOutputCall { readonly entryId: string; readonly familyId: string; readonly contractKind: string; readonly sourceFingerprint: string; readonly flagsParamIndex: number; readonly contextParamIndex: number; readonly synchronousOutputParamIndex: number | null; readonly semisynchronousOutputParamIndex: number | null; readonly synchronousFlags: number; readonly semisynchronousFlagValue: number; readonly flagsOptionName: string; readonly synchronousOutputOptionName: string | null; readonly semisynchronousOutputOptionName: string | null; readonly reason: string; readonly citation: string; }\n");
     dts.push_str("export interface UnsafeMethodSupport { readonly name: string; readonly projectedName: string; readonly declaringIid: string; readonly absoluteSlot: number; readonly signatureFingerprint: string; readonly status: UnsafeMethodStatus; readonly reasons: readonly string[]; readonly strategyRequirements: readonly UnsafeStrategyRequirement[]; readonly exactInterfaceOutputs: readonly UnsafeExactInterfaceOutput[]; readonly exactInterfaceOutputCall: UnsafeExactInterfaceOutputCall | null; readonly targets: Readonly<Record<'x64' | 'i686' | 'arm64', UnsafeMethodTargetSupport>>; }\n");
     dts.push_str("export interface UnsafeMetadataFile { readonly file: string; readonly package: string; readonly version: string; readonly sha256: string; }\n");
     dts.push_str("export interface UnsafeMetadataSupport { readonly setSha256: string; readonly files: readonly UnsafeMetadataFile[]; readonly definingFile: UnsafeMetadataFile | null; }\n");
     dts.push_str(&format!("export interface UnsafeInterfaceSupport {{ readonly schemaVersion: {UNSAFE_SUPPORT_SCHEMA_VERSION}; readonly metadata: UnsafeMetadataSupport; readonly interfaceName: string; readonly interfaceIid: string; readonly root: 'IUnknown' | 'IInspectable' | 'Unknown'; readonly baseIids: readonly string[]; readonly unsafeClass: string; readonly modulePath: string; readonly methods: readonly UnsafeMethodSupport[]; }}\n\n"));
-    dts.push_str(&format!("export declare class {class_name} {{\n"));
+    dts.push_str(&format!(
+        "export declare class {class_name} extends _ComDisposableBase {{\n"
+    ));
     dts.push_str("    private constructor();\n");
     dts.push_str(&format!(
         "    static from(value: DynWinRtValue | {{ readonly nativeValue: DynWinRtValue }}): {class_name};\n"
@@ -530,7 +575,9 @@ fn render_unsafe_class(
     dts.push_str(
         "    static readonly iid: WinGuid;\n    static readonly support: UnsafeInterfaceSupport;\n",
     );
-    dts.push_str("    readonly nativeValue: DynWinRtValue;\n    release(): void;\n");
+    dts.push_str(
+        "    readonly nativeValue: DynWinRtValue;\n    release(): void;\n    dispose(): void;\n",
+    );
     for method in &rendered {
         dts.push_str(&method.dts);
     }
@@ -711,6 +758,7 @@ fn render_method(
             registration,
             js,
             dts,
+            runtime_type_imports: BTreeSet::new(),
         });
     }
     let mut js =
@@ -733,6 +781,7 @@ fn render_method(
         registration,
         js,
         dts,
+        runtime_type_imports: BTreeSet::new(),
     })
 }
 
@@ -911,7 +960,77 @@ fn render_exact_interface_output_call_method(
         registration,
         js,
         dts,
+        runtime_type_imports: BTreeSet::new(),
     })
+}
+
+struct RenderedManualOutput {
+    key: String,
+    display_name: String,
+    is_handle: bool,
+    is_direct_return: bool,
+    allowed_modes: Vec<String>,
+    record_var: String,
+    result_var: String,
+}
+
+struct RenderedManualReplacement {
+    key: String,
+    record_var: String,
+    result_var: String,
+    nullable: bool,
+}
+
+fn format_mode_literal_union(modes: &[String]) -> String {
+    modes
+        .iter()
+        .map(|mode| format!("'{mode}'"))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn output_option_constraint(
+    out: &RenderedManualOutput,
+    imports: &mut BTreeSet<&'static str>,
+) -> String {
+    let union = format_mode_literal_union(&out.allowed_modes);
+    let helper = match (out.is_handle, out.is_direct_return) {
+        (false, false) => "PointerOutputOption",
+        (false, true) => "DirectPointerOutputOption",
+        (true, false) => "HandleOutputOption",
+        (true, true) => "DirectHandleOutputOption",
+    };
+    imports.insert(helper);
+    format!("{helper}<{union}>")
+}
+
+fn output_result_type(
+    out: &RenderedManualOutput,
+    option_expr: &str,
+    imports: &mut BTreeSet<&'static str>,
+) -> String {
+    let helper = if out.is_handle {
+        "HandleOutputResult"
+    } else {
+        "PointerOutputResult"
+    };
+    imports.insert(helper);
+    format!("{helper}<{option_expr}>")
+}
+
+fn choose_non_colliding_name(
+    used: &BTreeSet<String>,
+    candidates: &[&str],
+) -> Result<String, String> {
+    for candidate in candidates {
+        if !used.contains(*candidate) {
+            return Ok((*candidate).to_string());
+        }
+    }
+    Err(format!(
+        "Unable to pick non-colliding parameter/result key from {:?}",
+        candidates
+    ))
 }
 
 fn render_manual_method(
@@ -920,135 +1039,285 @@ fn render_manual_method(
     layouts: &mut LayoutRegistry,
     registration: String,
 ) -> Result<RenderedMethod, String> {
+    if method.has_raw_fallback() {
+        return Err(format!(
+            "{}.{}::{} has unmodeled manual contract reasons and fails closed in JS *Unsafe v2",
+            method.declaring_namespace, method.declaring_interface, method.metadata_name
+        ));
+    }
+
     let requirements = strategy_requirements_from_executable(exec);
+    let mut public_param_indices = Vec::new();
     let mut public_args = Vec::new();
     let mut dts_args = Vec::new();
     let mut native_args = Vec::new();
     let mut preparation = String::new();
-    let mut result_strategies = Vec::<(String, String)>::new();
-    let mut generic_types = Vec::new();
     let mut record_names = Vec::new();
+    let mut rendered_outputs = Vec::<RenderedManualOutput>::new();
+    let mut rendered_replacements = Vec::<RenderedManualReplacement>::new();
+    let mut runtime_type_imports = BTreeSet::<&'static str>::new();
+    let mut used_positional_names = BTreeSet::<String>::new();
+    let mut used_output_keys = BTreeSet::<String>::new();
 
     for param in &exec.params {
         let name = safe_identifier(&param.name);
-        public_args.push(name.clone());
         let index = param.index;
         match &param.kind {
+            UnsafeParamKind::Output { output_index } => {
+                let output = &exec.outputs[*output_index];
+                let allowed_modes = js_allowed_output_modes(output);
+                if allowed_modes.is_empty() {
+                    return Err(format!(
+                        "{}.{}::{} output `{}` has no supported JS ownership/cleanup modes",
+                        method.declaring_namespace,
+                        method.declaring_interface,
+                        method.metadata_name,
+                        param.name
+                    ));
+                }
+                if !used_output_keys.insert(name.clone()) {
+                    return Err(format!(
+                        "{}.{}::{} has duplicate output option key `{name}`",
+                        method.declaring_namespace,
+                        method.declaring_interface,
+                        method.metadata_name
+                    ));
+                }
+                let record_var = format!("_manualRecord{index}");
+                let result_var = format!("_outputResult{}", rendered_outputs.len());
+                record_names.push(record_var.clone());
+                native_args.push(format!("__strategyArgument({record_var})"));
+                rendered_outputs.push(RenderedManualOutput {
+                    key: name,
+                    display_name: param.name.clone(),
+                    is_handle: matches!(output.kind, UnsafeOutputKind::Handle { .. }),
+                    is_direct_return: false,
+                    allowed_modes,
+                    record_var,
+                    result_var,
+                });
+            }
             UnsafeParamKind::Pointee(pointee) => {
-                dts_args.push(format!("{name}: UnsafePointee"));
+                public_param_indices.push(index);
+                used_positional_names.insert(name.clone());
+                public_args.push(name.clone());
+                let base_type = if pointee.direction == UnsafeParamDirection::In {
+                    "DynComRawMemory | DynComRawPointer"
+                } else {
+                    "DynComRawMemory"
+                };
+                dts_args.push(format!(
+                    "{name}: {base_type}{}",
+                    if pointee.nullable { " | null" } else { "" }
+                ));
                 let contract = serialize_pointee_contract(
                     pointee.direction,
                     pointee.nullable,
                     &pointee.layouts,
                 )?;
+                let param_name_json =
+                    serde_json::to_string(&param.name).map_err(|error| error.to_string())?;
                 preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareStrategy({name}, 'UnsafePointee', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
+                    "            _manualRecord{index} = __preparePointee({name}, {param_name_json}, {contract});\n            _prepared.push(_manualRecord{index});\n"
                 ));
                 record_names.push(format!("_manualRecord{index}"));
                 native_args.push(format!("__strategyArgument(_manualRecord{index})"));
             }
             UnsafeParamKind::Buffer(buffer) => {
-                dts_args.push(format!("{name}: UnsafeCountedBuffer"));
-                let contract = serialize_non_pointee_contract(buffer.direction, buffer.nullable)?;
+                public_param_indices.push(index);
+                used_positional_names.insert(name.clone());
+                public_args.push(name.clone());
+                dts_args.push(format!(
+                    "{name}: DynComRawMemory{}",
+                    if buffer.nullable { " | null" } else { "" }
+                ));
+                let contract = serialize_buffer_contract(
+                    buffer.direction,
+                    buffer.nullable,
+                    buffer.fixed_element_count,
+                    &buffer.element_layouts,
+                )?;
+                let param_name_json =
+                    serde_json::to_string(&param.name).map_err(|error| error.to_string())?;
                 preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareStrategy({name}, 'UnsafeCountedBuffer', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
+                    "            _manualRecord{index} = __prepareCountedBuffer({name}, {param_name_json}, {contract});\n            _prepared.push(_manualRecord{index});\n"
                 ));
                 record_names.push(format!("_manualRecord{index}"));
-                native_args.push(format!("__strategyArgument(_manualRecord{index})"));
-            }
-            UnsafeParamKind::Output { output_index } => {
-                let output = &exec.outputs[*output_index];
-                let strategy = match &output.kind {
-                    UnsafeOutputKind::Pointer { .. } => "UnsafePointerOutput",
-                    UnsafeOutputKind::Handle { .. } => "UnsafeHandleOutput",
-                };
-                let generic = format!("T{}", generic_types.len());
-                generic_types.push(generic.clone());
-                dts_args.push(format!("{name}: {strategy}<{generic}>"));
-                let allowed_modes = js_allowed_output_modes(output);
-                let contract =
-                    serialize_output_contract(param.direction, param.optional, &allowed_modes)?;
-                preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareStrategy({name}, '{strategy}', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
-                ));
-                record_names.push(format!("_manualRecord{index}"));
-                result_strategies.push((format!("_manualRecord{index}"), generic));
                 native_args.push(format!("__strategyArgument(_manualRecord{index})"));
             }
             UnsafeParamKind::Replacement(replacement) => {
-                dts_args.push(format!("{name}: UnsafeInterfaceReplacement"));
-                let contract = serialize_non_pointee_contract(
-                    UnsafeParamDirection::InOut,
+                public_param_indices.push(index);
+                used_positional_names.insert(name.clone());
+                public_args.push(name.clone());
+                let option_type = if replacement.interface_iid.is_some() {
+                    runtime_type_imports.insert("InterfaceReplacementOptions");
+                    "InterfaceReplacementOptions"
+                } else {
+                    runtime_type_imports.insert("InterfaceReplacementOptionsWithIid");
+                    "InterfaceReplacementOptionsWithIid"
+                };
+                runtime_type_imports.insert("UnsafeInterfaceReplacementResult");
+                dts_args.push(format!(
+                    "{name}: {option_type}{}",
+                    if replacement.nullable { " | null" } else { "" }
+                ));
+                let contract = serialize_replacement_contract(
                     replacement.nullable,
+                    replacement.interface_iid.as_deref(),
                 )?;
+                let param_name_json =
+                    serde_json::to_string(&param.name).map_err(|error| error.to_string())?;
+                let record_var = format!("_manualRecord{index}");
+                let result_var = format!("_replacementResult{}", rendered_replacements.len());
                 preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareStrategy({name}, 'UnsafeInterfaceReplacement', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
+                    "            {record_var} = __prepareReplacement({name}, {param_name_json}, {contract});\n            _prepared.push({record_var});\n"
                 ));
-                record_names.push(format!("_manualRecord{index}"));
-                result_strategies.push((
-                    format!("_manualRecord{index}"),
-                    "UnsafeInterfaceReplacementResult".into(),
-                ));
-                native_args.push(format!("__strategyArgument(_manualRecord{index})"));
-            }
-            UnsafeParamKind::RawFallback { .. } => {
-                dts_args.push(format!("{name}: UnsafeRawCall"));
-                let contract = serialize_non_pointee_contract(param.direction, param.optional)?;
-                preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareStrategy({name}, 'UnsafeRawCall', '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
-                ));
-                record_names.push(format!("_manualRecord{index}"));
-                native_args.push(format!("__strategyArgument(_manualRecord{index})"));
+                record_names.push(record_var.clone());
+                native_args.push(format!("__strategyArgument({record_var})"));
+                rendered_replacements.push(RenderedManualReplacement {
+                    key: name,
+                    record_var,
+                    result_var,
+                    nullable: replacement.nullable,
+                });
             }
             UnsafeParamKind::WritableStorage { pointee_layouts } => {
-                dts_args.push(format!("{name}: DynComRawMemory"));
+                public_param_indices.push(index);
+                used_positional_names.insert(name.clone());
+                public_args.push(name.clone());
+                dts_args.push(format!(
+                    "{name}: DynComRawMemory{}",
+                    if param.optional { " | null" } else { "" }
+                ));
                 let contract =
                     serialize_pointee_contract(param.direction, param.optional, pointee_layouts)?;
+                let param_name_json =
+                    serde_json::to_string(&param.name).map_err(|error| error.to_string())?;
                 preparation.push_str(&format!(
-                    "            _manualRecord{index} = __prepareWritableStorage({name}, '{}', {contract});\n            _prepared.push(_manualRecord{index});\n",
-                    param.name
+                    "            _manualRecord{index} = __prepareWritableStorage({name}, {param_name_json}, {contract});\n            _prepared.push(_manualRecord{index});\n"
                 ));
                 record_names.push(format!("_manualRecord{index}"));
                 native_args.push(format!("__strategyArgument(_manualRecord{index})"));
             }
             UnsafeParamKind::DirectValue | UnsafeParamKind::ExactInterfaceOutput(_) => {
+                public_param_indices.push(index);
+                used_positional_names.insert(name.clone());
+                public_args.push(name.clone());
                 let typ = render_abi_type(&param.abi_type, layouts)?;
                 dts_args.push(format!("{name}: {}", typ.dts_input));
                 native_args.push(render_argument(&param.name, &param.abi_type));
             }
+            UnsafeParamKind::RawFallback { .. } => {
+                return Err(format!(
+                    "{}.{}::{} parameter `{}` has unmodeled manual contract reasons",
+                    method.declaring_namespace,
+                    method.declaring_interface,
+                    method.metadata_name,
+                    param.name
+                ));
+            }
         }
     }
 
-    let mut direct_return_generic = None;
     if let Some(output_index) = exec.direct_return_output {
         let output = &exec.outputs[output_index];
-        let strategy = match &output.kind {
-            UnsafeOutputKind::Pointer { .. } => "UnsafePointerOutput",
-            UnsafeOutputKind::Handle { .. } => "UnsafeHandleOutput",
-        };
-        let generic = format!("T{}", generic_types.len());
-        generic_types.push(generic.clone());
-        direct_return_generic = Some(generic.clone());
-        public_args.push("returnOutput".into());
-        dts_args.push(format!("returnOutput: {strategy}<{generic}>"));
         let allowed_modes = js_allowed_output_modes(output);
-        let contract = serialize_direct_output_contract(&allowed_modes)?;
-        preparation.push_str(&format!(
-            "            _returnRecord = __prepareDirectOutput(returnOutput, '{strategy}', 'returnOutput', {contract});\n            _prepared.push(_returnRecord);\n"
-        ));
-        record_names.push("_returnRecord".into());
+        if allowed_modes.is_empty() {
+            return Err(format!(
+                "{}.{}::{} direct return has no supported JS ownership/cleanup modes",
+                method.declaring_namespace, method.declaring_interface, method.metadata_name
+            ));
+        }
+        let key = choose_non_colliding_name(
+            &used_output_keys,
+            &["returnValue", "nativeReturnValue", "directReturn"],
+        )?;
+        used_output_keys.insert(key.clone());
+        let record_var = "_returnRecord".to_string();
+        record_names.push(record_var.clone());
+        rendered_outputs.push(RenderedManualOutput {
+            key: key.clone(),
+            display_name: key,
+            is_handle: matches!(output.kind, UnsafeOutputKind::Handle { .. }),
+            is_direct_return: true,
+            allowed_modes,
+            record_var,
+            result_var: "_directResult".into(),
+        });
     }
 
-    let has_method_fallback = !exec.raw_fallback_reasons.is_empty();
-    if has_method_fallback {
-        public_args.push("unsafeContract".into());
-        dts_args.push("unsafeContract: UnsafeRawCall".into());
-        preparation.push_str("            __assertRawContract(unsafeContract);\n");
+    let mut options_param: Option<String> = None;
+    let mut generics = String::new();
+    let uses_multi_output = rendered_outputs.len() >= 2;
+    if rendered_outputs.len() == 1 {
+        let out = &rendered_outputs[0];
+        let param_name = choose_non_colliding_name(
+            &used_positional_names,
+            &["options", "unsafeOptions", "unsafeOutputOptions"],
+        )?;
+        let constraint = output_option_constraint(out, &mut runtime_type_imports);
+        generics = format!("<const O extends {constraint}>");
+        public_args.push(param_name.clone());
+        dts_args.push(format!("{param_name}: O"));
+        let helper = match (out.is_handle, out.is_direct_return) {
+            (false, false) => "__preparePointerOutput",
+            (false, true) => "__prepareDirectPointerOutput",
+            (true, false) => "__prepareHandleOutput",
+            (true, true) => "__prepareDirectHandleOutput",
+        };
+        let contract = serialize_output_contract(&out.allowed_modes)?;
+        let display_json =
+            serde_json::to_string(&out.display_name).map_err(|error| error.to_string())?;
+        preparation.push_str(&format!(
+            "            {} = {helper}({param_name}, {display_json}, {contract});\n            _prepared.push({});\n",
+            out.record_var, out.record_var
+        ));
+        options_param = Some(param_name);
+    } else if uses_multi_output {
+        let param_name = choose_non_colliding_name(
+            &used_positional_names,
+            &["options", "unsafeOptions", "unsafeOutputOptions"],
+        )?;
+        let constraint_fields = rendered_outputs
+            .iter()
+            .map(|out| {
+                let constraint = output_option_constraint(out, &mut runtime_type_imports);
+                format!("readonly {}: {constraint}", out.key)
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        generics = format!("<const O extends {{ {constraint_fields} }}>");
+        public_args.push(param_name.clone());
+        dts_args.push(format!("{param_name}: {{ readonly outputs: O }}"));
+        let key_list = serde_json::to_string(
+            &rendered_outputs
+                .iter()
+                .map(|out| out.key.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| error.to_string())?;
+        let param_name_json =
+            serde_json::to_string(&param_name).map_err(|error| error.to_string())?;
+        preparation.push_str(&format!(
+            "            const _outputOptions = __prepareMultiOutputOptions({param_name}, {key_list}, {param_name_json});\n"
+        ));
+        for out in &rendered_outputs {
+            let helper = match (out.is_handle, out.is_direct_return) {
+                (false, false) => "__preparePointerOutput",
+                (false, true) => "__prepareDirectPointerOutput",
+                (true, false) => "__prepareHandleOutput",
+                (true, true) => "__prepareDirectHandleOutput",
+            };
+            let contract = serialize_output_contract(&out.allowed_modes)?;
+            let key_json = serde_json::to_string(&out.key).map_err(|error| error.to_string())?;
+            let display_json =
+                serde_json::to_string(&out.display_name).map_err(|error| error.to_string())?;
+            preparation.push_str(&format!(
+                "            {} = {helper}(_outputOptions[{key_json}], {display_json}, {contract});\n            _prepared.push({});\n",
+                out.record_var, out.record_var
+            ));
+        }
+        options_param = Some(param_name);
     }
 
     let reason_text = method.reasons.join(", ");
@@ -1075,7 +1344,7 @@ fn render_manual_method(
     validate_parameter_identifiers(
         method,
         exec,
-        0..exec.params.len(),
+        public_param_indices.iter().copied(),
         [
             "DynComRaw",
             "Object",
@@ -1095,11 +1364,17 @@ fn render_manual_method(
             "_extracted",
             "_directResult",
             "_finishError",
-            "__prepareStrategy",
-            "__prepareDirectOutput",
+            "_outputOptions",
+            "__preparePointee",
+            "__prepareCountedBuffer",
             "__prepareWritableStorage",
+            "__preparePointerOutput",
+            "__prepareDirectPointerOutput",
+            "__prepareHandleOutput",
+            "__prepareDirectHandleOutput",
+            "__prepareReplacement",
+            "__prepareMultiOutputOptions",
             "__strategyArgument",
-            "__assertRawContract",
             "__validateStrategySpans",
             "__activateStrategies",
             "__markDispatchEntered",
@@ -1112,79 +1387,133 @@ fn render_manual_method(
         .into_iter()
         .map(str::to_string)
         .chain(record_names.iter().cloned())
-        .chain((0..result_strategies.len()).map(|index| format!("_manualResult{index}")))
         .chain(
-            exec.direct_return_output
-                .map(|_| "returnOutput".to_string()),
+            rendered_outputs
+                .iter()
+                .filter(|out| !out.is_direct_return)
+                .map(|out| out.result_var.clone()),
         )
-        .chain(has_method_fallback.then(|| "unsafeContract".to_string())),
+        .chain(
+            rendered_replacements
+                .iter()
+                .map(|rep| rep.result_var.clone()),
+        )
+        .chain(options_param),
     )?;
     let name = safe_method_identifier(&camel_case(&method.projected_name));
     let mut js = format!(
-        "    /** @unsafe Manual outbound ABI. Missing facts: {reason_text}. Required strategies: {requirement_text}. */\n    {name}({}) {{\n        const _prepared = [];\n        const _dispatch = DynComRaw.__createDispatchState();\n{record_declarations}        let _out;\n        try {{\n",
+        "    /** @unsafe Manual outbound ABI. Missing facts: {reason_text}. Required contracts: {requirement_text}. */\n    {name}({}) {{\n        const _prepared = [];\n        const _dispatch = DynComRaw.__createTransferDispatch();\n{record_declarations}        let _out;\n        try {{\n",
         public_args.join(", ")
     );
     js.push_str(&preparation);
     js.push_str(&format!(
-        "            const _method = _interface.method({});\n            const _nativeArgs = [{}];\n            __validateStrategySpans(_prepared);\n            __activateStrategies(_prepared);\n            _out = DynComRaw.__invokeAllTracked(_method, this._obj, _nativeArgs, _dispatch);\n            __markDispatchEntered(_prepared, _dispatch);\n        }} catch (_error) {{\n            __markDispatchEntered(_prepared, _dispatch);\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {{\n                try {{ const _unsafeOutput = __failStrategy(_prepared[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); }} catch (_cleanup) {{ _cleanupErrors.push(_cleanup); }}\n            }}\n            const _primary = __attachUnsafeOutputs(_error, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Native call and unsafe output cleanup both failed', {{ cause: _primary }});\n            throw _primary;\n        }}\n",
+        "            const _method = _interface.method({});\n            const _nativeArgs = [{}];\n            __validateStrategySpans(_prepared);\n            __activateStrategies(_prepared, _dispatch);\n            _out = DynComRaw.__invokeAllTrackedTransfer(_method, this._obj, _nativeArgs, _dispatch);\n            __markDispatchEntered(_prepared, _dispatch);\n        }} catch (_error) {{\n            __markDispatchEntered(_prepared, _dispatch);\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {{\n                try {{ const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); }} catch (_cleanup) {{ _cleanupErrors.push(_cleanup); }}\n            }}\n            const _primary = __attachUnsafeOutputs(_error, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Native call and unsafe output cleanup both failed', {{ __proto__: null, cause: _primary }});\n            throw _primary;\n        }}\n",
         method.absolute_slot,
         native_args.join(", ")
     ));
-    let mut result_values = Vec::new();
-    let mut result_types = Vec::new();
+
+    let mut result_entries = Vec::<(String, String, String)>::new();
+    let mut used_result_keys = BTreeSet::<String>::new();
+    for out in &rendered_outputs {
+        used_result_keys.insert(out.key.clone());
+    }
+    for rep in &rendered_replacements {
+        if !used_result_keys.insert(rep.key.clone()) {
+            return Err(format!(
+                "{}.{}::{} has colliding result key `{}`",
+                method.declaring_namespace,
+                method.declaring_interface,
+                method.metadata_name,
+                rep.key
+            ));
+        }
+    }
+
     js.push_str("        const _extracted = [];\n        try {\n");
-    if let Some(generic) = direct_return_generic {
-        js.push_str(
-            "            const _directResult = __finishDirectOutput(_returnRecord, DynComRawPointer.fromAddress(DynCom.asPointerBigint(_out[0])));\n            _extracted.push(_directResult);\n",
-        );
-        result_values.push("_directResult".into());
-        result_types.push(generic);
-    } else if exec.return_kind.returns_value() {
+    if exec.direct_return_output.is_none() && exec.return_kind.returns_value() {
         let (dts_return, return_expr) = render_return_value(&exec.return_kind, "_out[0]", layouts)?;
         let conversion = return_expr.expect("returns_value guarantees a return expression");
         js.push_str(&format!(
-            "            const _directResult = {conversion};\n            _extracted.push(_directResult);\n"
+            "            const _directResult = {conversion};\n            _extracted.push([null, _directResult]);\n"
         ));
-        result_values.push("_directResult".into());
-        result_types.push(dts_return);
+        let key = choose_non_colliding_name(
+            &used_result_keys,
+            &["returnValue", "nativeReturnValue", "directReturn"],
+        )?;
+        used_result_keys.insert(key.clone());
+        result_entries.push((key, "_directResult".into(), dts_return));
     }
-    for (index, (record, result_type)) in result_strategies.iter().enumerate() {
+    for out in &rendered_outputs {
+        if out.is_direct_return {
+            js.push_str(&format!(
+                "            const {} = __finishDirectOutput({}, DynComRawPointer.fromAddress(DynCom.asPointerBigint(_out[0])));\n            _extracted.push([{}, {}]);\n",
+                out.result_var, out.record_var, out.record_var, out.result_var
+            ));
+        } else {
+            js.push_str(&format!(
+                "            const {} = __finishStrategy({});\n            _extracted.push([{}, {}]);\n",
+                out.result_var, out.record_var, out.record_var, out.result_var
+            ));
+        }
+        let option_expr = if uses_multi_output {
+            format!("O['{}']", out.key)
+        } else {
+            "O".to_string()
+        };
+        let dts_type = output_result_type(out, &option_expr, &mut runtime_type_imports);
+        result_entries.push((out.key.clone(), out.result_var.clone(), dts_type));
+    }
+    for rep in &rendered_replacements {
         js.push_str(&format!(
-            "            const _manualResult{index} = __finishStrategy({record});\n            _extracted.push(_manualResult{index});\n"
+            "            const {} = __finishStrategy({});\n            _extracted.push([{}, {}]);\n",
+            rep.result_var, rep.record_var, rep.record_var, rep.result_var
         ));
-        result_values.push(format!("_manualResult{index}"));
-        result_types.push(result_type.clone());
+        let dts_type = if rep.nullable {
+            "UnsafeInterfaceReplacementResult | null".into()
+        } else {
+            "UnsafeInterfaceReplacementResult".into()
+        };
+        result_entries.push((rep.key.clone(), rep.result_var.clone(), dts_type));
     }
-    match result_values.as_slice() {
+    match result_entries.as_slice() {
         [] => {}
-        [value] => js.push_str(&format!("            return {value};\n")),
-        values => js.push_str(&format!(
-            "            return Object.freeze([{}]);\n",
-            values.join(", ")
-        )),
+        [(_, value, _)] => js.push_str(&format!("            return {value};\n")),
+        entries => {
+            let fields = entries
+                .iter()
+                .map(|(key, value, _)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            js.push_str(&format!(
+                "            return Object.freeze({{ {fields} }});\n"
+            ));
+        }
     }
     js.push_str(
-        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { cause: _primary });\n            throw _primary;\n        }\n",
+        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { __proto__: null, cause: _primary });\n            throw _primary;\n        }\n",
     );
     js.push_str("    }\n");
-    let dts_return = match result_types.as_slice() {
+    let dts_return = match result_entries.as_slice() {
         [] => "void".into(),
-        [result] => result.clone(),
-        results => format!("readonly [{}]", results.join(", ")),
-    };
-    let generics = if generic_types.is_empty() {
-        String::new()
-    } else {
-        format!("<{}>", generic_types.join(", "))
+        [(_, _, result)] => result.clone(),
+        entries => {
+            let fields = entries
+                .iter()
+                .map(|(key, _, result)| format!("readonly {key}: {result}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("{{ {fields} }}")
+        }
     };
     let dts = format!(
-        "    /** @unsafe Manual outbound ABI. Missing facts: {reason_text}. Required strategies: {requirement_text}. */\n    {name}{generics}({}): {dts_return};\n",
+        "    /** @unsafe Manual outbound ABI. Missing facts: {reason_text}. Required contracts: {requirement_text}. */\n    {name}{generics}({}): {dts_return};\n",
         dts_args.join(", ")
     );
     Ok(RenderedMethod {
         registration,
         js,
         dts,
+        runtime_type_imports,
     })
 }
 
@@ -1201,35 +1530,35 @@ fn serialize_pointee_contract(
     .map_err(|error| error.to_string())
 }
 
-fn serialize_non_pointee_contract(
+fn serialize_buffer_contract(
     direction: UnsafeParamDirection,
     nullable: bool,
+    fixed_element_count: Option<usize>,
+    element_layouts: &BTreeMap<String, Option<UnsafeNativeLayout>>,
 ) -> Result<String, String> {
     serde_json::to_string(&serde_json::json!({
         "direction": direction.key(),
         "nullable": nullable,
-        "pointeeLayouts": serde_json::Value::Null,
+        "fixedElementCount": fixed_element_count,
+        "elementLayouts": element_layouts,
     }))
     .map_err(|error| error.to_string())
 }
 
-fn serialize_output_contract(
-    direction: UnsafeParamDirection,
-    nullable: bool,
-    allowed_modes: &[String],
-) -> Result<String, String> {
+fn serialize_output_contract(allowed_modes: &[String]) -> Result<String, String> {
     serde_json::to_string(&serde_json::json!({
-        "direction": direction.key(),
-        "nullable": nullable,
-        "pointeeLayouts": serde_json::Value::Null,
         "allowedModes": allowed_modes,
     }))
     .map_err(|error| error.to_string())
 }
 
-fn serialize_direct_output_contract(allowed_modes: &[String]) -> Result<String, String> {
+fn serialize_replacement_contract(
+    nullable: bool,
+    default_iid: Option<&str>,
+) -> Result<String, String> {
     serde_json::to_string(&serde_json::json!({
-        "allowedModes": allowed_modes,
+        "nullable": nullable,
+        "defaultIid": default_iid,
     }))
     .map_err(|error| error.to_string())
 }
@@ -1527,17 +1856,29 @@ pub fn render_unsafe_package_files(
         .copied()
         .filter(|support| short_name_counts[support.unsafe_class.as_str()] == 1)
         .collect::<Vec<_>>();
-    let runtime_names = [
-        "UnsafePointee",
-        "UnsafeRawCall",
-        "UnsafeCountedBuffer",
-        "UnsafeOwnedPointer",
-        "UnsafePointerOutput",
-        "UnsafeHandleOutput",
-        "UnsafeInterfaceReplacement",
-        "UnsafeInterfaceReplacementResult",
+    let runtime_value_names = ["UnsafeOwnedPointer", "UnsafeInterfaceReplacementResult"];
+    let runtime_type_names = [
+        "ComProjectionConstructor",
+        "PointerOwnershipMode",
+        "AnyPointerOwnershipMode",
+        "OwnedPointerOwnershipMode",
+        "HandleCleanupMode",
+        "OwnedHandleCleanupMode",
+        "UnsafeOutputSlotOptions",
+        "UnsafeDirectReturnOptions",
+        "PointerOutputOption",
+        "DirectPointerOutputOption",
+        "HandleOutputOption",
+        "DirectHandleOutputOption",
+        "PointerOutputResult",
+        "HandleOutputResult",
+        "InterfaceReplacementMode",
+        "InterfaceReplacementOptions",
+        "InterfaceReplacementOptionsWithIid",
+        "UnsafeFailureOutput",
+        "DynComUnsafeError",
     ];
-    let mut cjs = runtime_names
+    let mut cjs = runtime_value_names
         .iter()
         .map(|name| format!("exports.{name} = require('./runtime.js').{name};\n"))
         .collect::<String>();
@@ -1554,7 +1895,7 @@ pub fn render_unsafe_package_files(
     );
     let mut esm = format!(
         "export {{ {} }} from './runtime.js';\n",
-        runtime_names.join(", ")
+        runtime_value_names.join(", ")
     );
     esm.push_str(
         &unique
@@ -1567,7 +1908,22 @@ pub fn render_unsafe_package_files(
             })
             .collect::<String>(),
     );
-    let dts = esm.clone();
+    let mut dts = format!(
+        "export {{ {} }} from './runtime.js';\nexport type {{ {} }} from './runtime.js';\n",
+        runtime_value_names.join(", "),
+        runtime_type_names.join(", ")
+    );
+    dts.push_str(
+        &unique
+            .iter()
+            .map(|support| {
+                format!(
+                    "export {{ {} }} from './{}.js';\n",
+                    support.unsafe_class, support.module_path
+                )
+            })
+            .collect::<String>(),
+    );
     let support = serde_json::to_string_pretty(&serde_json::json!({
         "schemaVersion": UNSAFE_SUPPORT_SCHEMA_VERSION,
         "interfaces": supports,
@@ -1588,54 +1944,75 @@ pub fn render_unsafe_package_files(
 }
 
 fn render_unsafe_runtime_files() -> Vec<(String, String)> {
-    let raw_runtime_import = serde_json::to_string(
-        &super::super::javascript::render::com_raw_runtime_import_name_for_depth(1),
-    )
-    .expect("serializing the runtime import name cannot fail");
+    let raw_runtime_import = serde_json::to_string(&com_unsafe_runtime_import_name_for_depth(1))
+        .expect("serializing the runtime import name cannot fail");
     let mut js = r#"// Generated by dynwinrt-codegen — do not edit
 'use strict';
 const {
-  DynCom,
   DynComUnsafe,
   DynComRaw,
   DynComRawCleanup,
   DynComRawMemory,
   DynComRawOwnedComPointer,
   DynComRawPointer,
-} = require(__DYNWINRT_RAW_RUNTIME_IMPORT__);
+  WinGuid,
+  projectAs,
+  __comProjectionIid,
+} = require(__DYNWINRT_UNSAFE_RUNTIME_IMPORT__);
 
-const tokens = Object.freeze({
-  pointee: Symbol('UnsafePointee'),
-  raw: Symbol('UnsafeRawCall'),
-  output: Symbol('UnsafePointerOutput'),
+const _ObjectPrototype = Object.prototype;
+const _getPrototypeOf = Object.getPrototypeOf;
+const _create = Object.create;
+const _freeze = Object.freeze;
+const _defineProperty = Object.defineProperty;
+const _defineProperties = Object.defineProperties;
+const _hasOwn = Object.prototype.hasOwnProperty;
+const _ownKeys = Reflect.ownKeys;
+const _isArray = Array.isArray;
+const _AggregateError = AggregateError;
+
+const tokens = _freeze({
   owned: Symbol('UnsafeOwnedPointer'),
-  handle: Symbol('UnsafeHandleOutput'),
-  counted: Symbol('UnsafeCountedBuffer'),
-  replacement: Symbol('UnsafeInterfaceReplacement'),
   replacementResult: Symbol('UnsafeInterfaceReplacementResult'),
 });
 
-const pointeeState = new WeakMap();
-const rawCallState = new WeakMap();
-const countedState = new WeakMap();
-const outputState = new WeakMap();
 const ownedState = new WeakMap();
-const handleState = new WeakMap();
-const replacementState = new WeakMap();
 const replacementResultState = new WeakMap();
 const preparationState = new WeakMap();
+const preparedRecords = new WeakSet();
 
-function brand(instance, prototype, stateMap, state) {
-  if (Object.getPrototypeOf(instance) !== prototype) throw new TypeError('Unsafe strategy subclassing is not supported');
-  stateMap.set(instance, state);
-  return Object.freeze(instance);
-}
+const POINTER_PARAM_OPTION_KEYS = new Set(['ownership', 'iid', 'as', 'slot', 'nullable']);
+const POINTER_DIRECT_OPTION_KEYS = new Set(['ownership', 'iid', 'as', 'nullable']);
+const HANDLE_PARAM_OPTION_KEYS = new Set(['cleanup', 'slot', 'nullable']);
+const HANDLE_DIRECT_OPTION_KEYS = new Set(['cleanup', 'nullable']);
+const REPLACEMENT_OPTION_KEYS = new Set(['owner', 'mode', 'iid', 'slot']);
+const MULTI_OUTPUT_OUTER_KEYS = new Set(['outputs']);
 
 function stateFor(value, constructor, stateMap, name) {
-  if (Object.getPrototypeOf(value) !== constructor.prototype || !stateMap.has(value)) {
+  if (!value || _getPrototypeOf(value) !== constructor.prototype || !stateMap.has(value)) {
     throw new TypeError(`${name} must be an exact generated ${constructor.name}`);
   }
   return stateMap.get(value);
+}
+
+function snapshotPlainObject(value, allowedKeys, name) {
+  if (value === null || typeof value !== 'object') {
+    throw new TypeError(`${name} must be a plain options object`);
+  }
+  const proto = _getPrototypeOf(value);
+  if (proto !== _ObjectPrototype && proto !== null) {
+    throw new TypeError(`${name} must be a plain options object`);
+  }
+  const keys = _ownKeys(value);
+  const snapshot = _create(null);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index];
+    if (typeof key !== 'string' || !allowedKeys.has(key)) {
+      throw new TypeError(`${name} contains unrecognized option key '${String(key)}'`);
+    }
+    snapshot[key] = value[key];
+  }
+  return snapshot;
 }
 
 function pointerSpan(pointer, width, name) {
@@ -1646,58 +2023,79 @@ function pointerSpan(pointer, width, name) {
   if (start < 0n || size < 0n || start >= limit || end < start || end > limit) {
     throw new RangeError(`${name} native span overflow`);
   }
-  return Object.freeze({ start, end, name });
+  return _freeze({ start, end, name });
 }
 
 function rawPointer(value, name, nullable) {
   if (value === null && nullable) return DynComRawPointer.null();
   let pointer;
-  if (value instanceof DynComRawMemory) pointer = value.pointer();
-  else if (value instanceof DynComRawPointer) pointer = value;
-  else throw new TypeError(`${name} must be DynComRawMemory or DynComRawPointer${nullable ? ' or null' : ''}`);
+  if (value instanceof DynComRawMemory) {
+    if (value.released) throw new Error(`${name} memory has been released`);
+    pointer = value.pointer();
+  } else if (value instanceof DynComRawPointer) {
+    pointer = value;
+  } else {
+    throw new TypeError(`${name} must be DynComRawMemory or DynComRawPointer${nullable ? ' or null' : ''}`);
+  }
   if (pointer.isNull && !nullable) throw new TypeError(`${name} requires a non-null native pointer`);
   return pointer;
 }
 
-function argumentValue(value, name, nullable) {
-  return rawPointer(value, name, nullable).toValue();
+function currentArchKey() {
+  const target = process.arch === 'ia32' ? 'i686' : process.arch;
+  if (!['x64', 'i686', 'arm64'].includes(target)) {
+    throw new Error(`Unsupported target architecture ${process.arch}`);
+  }
+  return target;
+}
+
+function validateLayoutEntry(layout, name) {
+  if (layout !== null && (!Number.isSafeInteger(layout.size) || layout.size <= 0
+      || !Number.isSafeInteger(layout.alignment) || layout.alignment <= 0
+      || (layout.alignment & (layout.alignment - 1)) !== 0)) {
+    throw new TypeError(`${name} has an invalid generated native layout`);
+  }
+  return layout;
 }
 
 function currentPointeeLayout(contract, name) {
   if (!contract || !['in', 'out', 'inout'].includes(contract.direction) || typeof contract.nullable !== 'boolean') {
     throw new TypeError(`${name} has an invalid generated pointee contract`);
   }
-  const target = process.arch === 'ia32' ? 'i686' : process.arch;
-  if (!['x64', 'i686', 'arm64'].includes(target)
-      || !contract.pointeeLayouts
-      || !Object.prototype.hasOwnProperty.call(contract.pointeeLayouts, target)) {
+  const target = currentArchKey();
+  if (!contract.pointeeLayouts || !_hasOwn.call(contract.pointeeLayouts, target)) {
     throw new Error(`${name} has no pointee contract for ${process.arch}`);
   }
-  const layout = contract.pointeeLayouts[target];
-  if (layout !== null && (!Number.isSafeInteger(layout.size) || layout.size <= 0
-      || !Number.isSafeInteger(layout.alignment) || layout.alignment <= 0
-      || (layout.alignment & (layout.alignment - 1)) !== 0)) {
-    throw new TypeError(`${name} has an invalid generated pointee layout`);
-  }
-  return layout;
+  return validateLayoutEntry(contract.pointeeLayouts[target], name);
 }
 
-function preparePointeeValue(value, nullableStrategy, contract, name) {
+function currentBufferElementLayout(contract, name) {
+  if (!contract || !['in', 'out', 'inout'].includes(contract.direction) || typeof contract.nullable !== 'boolean') {
+    throw new TypeError(`${name} has an invalid generated buffer contract`);
+  }
+  const target = currentArchKey();
+  if (!contract.elementLayouts || !_hasOwn.call(contract.elementLayouts, target)) {
+    throw new Error(`${name} has no counted-buffer contract for ${process.arch}`);
+  }
+  return validateLayoutEntry(contract.elementLayouts[target], name);
+}
+
+function preparePointeeValue(value, contract, name) {
   const layout = currentPointeeLayout(contract, name);
-  const nullable = contract.nullable && nullableStrategy;
+  const nullable = contract.nullable;
   if (value === null) {
     if (!nullable) throw new TypeError(`${name} requires a non-null native pointer`);
     return { argument: DynComRawPointer.null().toValue(), spans: [] };
   }
   if (contract.direction === 'in') {
-    return { argument: argumentValue(value, name, nullable), spans: [] };
+    return { argument: rawPointer(value, name, nullable).toValue(), spans: [] };
   }
   if (value instanceof DynComRawPointer && value.isNull) {
     if (!nullable) throw new TypeError(`${name} requires a non-null native pointer`);
     return { argument: value.toValue(), spans: [] };
   }
   if (!(value instanceof DynComRawMemory)) {
-    throw new TypeError(`${name} writable pointee requires bounded DynComRawMemory`);
+    throw new TypeError(`${name} writable pointee requires bounded DynComRawMemory${nullable ? ' or null' : ''}`);
   }
   if (value.released) throw new Error(`${name} writable pointee storage has been released`);
   const pointer = value.pointer();
@@ -1720,33 +2118,6 @@ function preparePointeeValue(value, nullableStrategy, contract, name) {
     argument: pointer.toValue(),
     spans: [pointerSpan(pointer, spanWidth, name)],
   };
-}
-
-class UnsafePointee {
-  constructor(token, value, nullable) {
-    if (token !== tokens.pointee) throw new TypeError('Use UnsafePointee factory methods');
-    return brand(this, UnsafePointee.prototype, pointeeState, { value, nullable });
-  }
-  static required(value) { return new UnsafePointee(tokens.pointee, value, false); }
-  static nullable(value = null) { return new UnsafePointee(tokens.pointee, value, true); }
-}
-
-class UnsafeRawCall {
-  constructor(token, value, acknowledgement) {
-    if (token !== tokens.raw) throw new TypeError('Use UnsafeRawCall factory methods');
-    return brand(this, UnsafeRawCall.prototype, rawCallState, { value, acknowledgement });
-  }
-  static value(value) { return new UnsafeRawCall(tokens.raw, value, false); }
-  static acknowledge() { return new UnsafeRawCall(tokens.raw, null, true); }
-}
-
-class UnsafeCountedBuffer {
-  constructor(token, value, nullable) {
-    if (token !== tokens.counted) throw new TypeError('Use UnsafeCountedBuffer factory methods');
-    return brand(this, UnsafeCountedBuffer.prototype, countedState, { value, nullable });
-  }
-  static required(value) { return new UnsafeCountedBuffer(tokens.counted, value, false); }
-  static nullable(value = null) { return new UnsafeCountedBuffer(tokens.counted, value, true); }
 }
 
 function finalizeOwnedState(state) {
@@ -1773,28 +2144,62 @@ function releaseOwnedState(state, unregisterToken = null) {
 }
 
 class UnsafeOwnedPointer {
-  constructor(token, pointer, cleanup) {
+  constructor(token, pointer, ownership, cleanup) {
     if (token !== tokens.owned) throw new TypeError('UnsafeOwnedPointer cannot be constructed directly');
     const unregisterToken = {};
-    const state = { pointer, cleanup, released: false, finalized: false, unregisterToken };
+    const state = { pointer, ownership, cleanup, released: false, finalized: false, unregisterToken };
     ownedState.set(this, state);
     ownedFinalizer.register(this, state, unregisterToken);
-    return Object.freeze(this);
+    return _freeze(this);
   }
   get pointer() {
     const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
     if (state.released) throw new Error('Unsafe owned pointer has been released');
     return state.pointer;
   }
-  get released() { return stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer').released; }
-  view(size, alignment) { return DynComRawMemory.fromUnsafePointer(this.pointer, size, alignment); }
+  get ownership() {
+    return stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer').ownership;
+  }
+  get released() {
+    return stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer').released;
+  }
+  view(size, alignment) {
+    return DynComRawMemory.fromUnsafePointer(this.pointer, size, alignment);
+  }
   release() {
     const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
     releaseOwnedState(state, state.unregisterToken);
   }
+  dispose() {
+    this.release();
+  }
 }
 
-const pointerCleanups = Object.freeze({
+class UnsafeInterfaceReplacementResult {
+  constructor(token, previous, current) {
+    if (token !== tokens.replacementResult) throw new TypeError('UnsafeInterfaceReplacementResult cannot be constructed directly');
+    replacementResultState.set(this, { previous, current, released: false });
+    return _freeze(this);
+  }
+  get previous() {
+    return stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result').previous;
+  }
+  get current() {
+    return stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result').current;
+  }
+  release() {
+    const state = stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result');
+    if (state.released) return;
+    state.previous?.release();
+    if (state.current !== state.previous) state.current?.release();
+    state.released = true;
+  }
+  dispose() {
+    this.release();
+  }
+}
+
+const pointerCleanups = _freeze({
   coTaskMem: pointer => DynComRawCleanup.coTaskMemFree(pointer),
   bstr: pointer => DynComRawCleanup.sysFreeString(pointer),
   localAlloc: pointer => DynComRawCleanup.localFree(pointer),
@@ -1803,153 +2208,63 @@ const pointerCleanups = Object.freeze({
   closeHandle: pointer => DynComRawCleanup.closeHandle(pointer),
   destroyIcon: pointer => DynComRawCleanup.destroyIcon(pointer),
   deleteObject: pointer => DynComRawCleanup.deleteObject(pointer),
+  regCloseKey: pointer => DynComRawCleanup.regCloseKey(pointer),
+  deleteDC: pointer => DynComRawCleanup.deleteDC(pointer),
+  destroyMenu: pointer => DynComRawCleanup.destroyMenu(pointer),
 });
 
-class UnsafePointerOutput {
-  constructor(token, mode, iid, slot, nullable) {
-    if (token !== tokens.output) throw new TypeError('Use UnsafePointerOutput factory methods');
-    const exactIid = mode === 'com' ? DynComRaw.__validateGuid(iid) : null;
-    const actualSlot = slot ?? DynComRawMemory.allocate(DynComRaw.pointerSize(), DynComRaw.pointerSize());
-    if (!(actualSlot instanceof DynComRawMemory)) throw new TypeError('output slot must be DynComRawMemory');
-    return brand(this, UnsafePointerOutput.prototype, outputState, {
-      mode,
-      iid: exactIid,
-      slot: actualSlot,
-      ownsSlot: slot == null,
-      nullable,
-      phase: 'fresh',
-      dispatchEntered: false,
-      failurePointer: undefined,
-    });
-  }
-  static unclassified(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'unclassified', null, slot, nullable); }
-  static borrowed(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'borrowed', null, slot, nullable); }
-  static comOwned(iid, slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'com', iid, slot, nullable); }
-  static coTaskMem(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'coTaskMem', null, slot, nullable); }
-  static bstr(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'bstr', null, slot, nullable); }
-  static localAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'localAlloc', null, slot, nullable); }
-  static globalAlloc(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'globalAlloc', null, slot, nullable); }
-  static safeArray(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'safeArray', null, slot, nullable); }
-  static rawResponsibility(slot = null, nullable = false) { return new UnsafePointerOutput(tokens.output, 'raw', null, slot, nullable); }
-  takeFailurePointer() {
-    return takeFailurePointer(this);
-  }
-}
-
-class UnsafeHandleOutput {
-  constructor(token, output) {
-    if (token !== tokens.handle) throw new TypeError('Use UnsafeHandleOutput factory methods');
-    return brand(this, UnsafeHandleOutput.prototype, handleState, { output });
-  }
-  static borrowed(slot = null, nullable = false) { return new UnsafeHandleOutput(tokens.handle, new UnsafePointerOutput(tokens.output, 'borrowed', null, slot, nullable)); }
-  static closeHandle(slot = null, nullable = false) { return new UnsafeHandleOutput(tokens.handle, new UnsafePointerOutput(tokens.output, 'closeHandle', null, slot, nullable)); }
-  static destroyIcon(slot = null, nullable = false) { return new UnsafeHandleOutput(tokens.handle, new UnsafePointerOutput(tokens.output, 'destroyIcon', null, slot, nullable)); }
-  static deleteObject(slot = null, nullable = false) { return new UnsafeHandleOutput(tokens.handle, new UnsafePointerOutput(tokens.output, 'deleteObject', null, slot, nullable)); }
-  static rawResponsibility(slot = null, nullable = false) { return new UnsafeHandleOutput(tokens.handle, new UnsafePointerOutput(tokens.output, 'raw', null, slot, nullable)); }
-  takeFailurePointer() { return takeFailurePointer(this); }
-}
-
-class UnsafeInterfaceReplacementResult {
-  constructor(token, previous, current) {
-    if (token !== tokens.replacementResult) throw new TypeError('UnsafeInterfaceReplacementResult cannot be constructed directly');
-    replacementResultState.set(this, { previous, current, released: false });
-    return Object.freeze(this);
-  }
-  get previous() { return stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result').previous; }
-  get current() { return stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result').current; }
-  release() {
-    const state = stateFor(this, UnsafeInterfaceReplacementResult, replacementResultState, 'replacement result');
-    if (state.released) return;
-    state.previous?.release();
-    if (state.current !== state.previous) state.current?.release();
-    state.released = true;
-  }
-}
-
-class UnsafeInterfaceReplacement {
-  constructor(token, mode, owner, iid, slot) {
-    if (token !== tokens.replacement) throw new TypeError('Use UnsafeInterfaceReplacement factory methods');
-    if (!(owner instanceof DynComRawOwnedComPointer)) throw new TypeError('replacement requires DynComRawOwnedComPointer');
-    const exactIid = DynComRaw.__validateGuid(iid);
-    const actualSlot = slot ?? DynComRawMemory.allocate(DynComRaw.pointerSize(), DynComRaw.pointerSize());
-    if (!(actualSlot instanceof DynComRawMemory)) throw new TypeError('replacement slot must be DynComRawMemory');
-    return brand(this, UnsafeInterfaceReplacement.prototype, replacementState, {
-      mode,
-      owner,
-      iid: exactIid,
-      slot: actualSlot,
-      ownsSlot: slot == null,
-      phase: 'fresh',
-      dispatchEntered: false,
-      oldAddress: owner.address,
-      invocationOwner: null,
-      failurePointer: undefined,
-    });
-  }
-  static consumesOld(owner, iid, slot = null) { return new UnsafeInterfaceReplacement(tokens.replacement, 'consumes', owner, iid, slot); }
-  static preservesOld(owner, iid, slot = null) { return new UnsafeInterfaceReplacement(tokens.replacement, 'preserves', owner, iid, slot); }
-  static unchanged(owner, iid, slot = null) { return new UnsafeInterfaceReplacement(tokens.replacement, 'unchanged', owner, iid, slot); }
-}
-
-const preparedRecords = new WeakSet();
-
 function preparedFor(record) {
-  if (Object.getPrototypeOf(record) !== Object.prototype || !preparedRecords.has(record) || !preparationState.has(record)) {
-    throw new TypeError('Prepared strategy record is not authentic');
+  if (!record || _getPrototypeOf(record) !== _ObjectPrototype || !preparedRecords.has(record) || !preparationState.has(record)) {
+    throw new TypeError('Prepared unsafe record is not authentic');
   }
   return preparationState.get(record);
 }
 
-function outputStateFor(strategy) {
-  if (Object.getPrototypeOf(strategy) === UnsafePointerOutput.prototype) {
-    return outputState.get(strategy);
-  }
-  if (Object.getPrototypeOf(strategy) === UnsafeHandleOutput.prototype) {
-    const handle = stateFor(strategy, UnsafeHandleOutput, handleState, 'handle output');
-    return stateFor(handle.output, UnsafePointerOutput, outputState, 'handle output');
-  }
-  return null;
+function opaquePreparation(record) {
+  const opaque = _freeze({});
+  preparationState.set(opaque, record);
+  preparedRecords.add(opaque);
+  return opaque;
 }
 
-function outputStateForExpected(strategy, expected, name) {
-  if (expected === 'UnsafePointerOutput') {
-    if (!strategy || Object.getPrototypeOf(strategy) !== UnsafePointerOutput.prototype || !outputState.has(strategy)) {
-      throw new TypeError(`${name} must be an exact generated UnsafePointerOutput`);
-    }
-    return outputState.get(strategy);
-  }
-  if (expected === 'UnsafeHandleOutput') {
-    if (!strategy || Object.getPrototypeOf(strategy) !== UnsafeHandleOutput.prototype || !handleState.has(strategy)) {
-      throw new TypeError(`${name} must be an exact generated UnsafeHandleOutput`);
-    }
-    const handle = handleState.get(strategy);
-    return stateFor(handle.output, UnsafePointerOutput, outputState, name);
-  }
-  throw new TypeError(`Unsupported unsafe output strategy ${expected}`);
-}
-
-function assertAllowedOutputMode(state, contract, name) {
-  if (!contract || contract.allowedModes === undefined) return;
-  if (!Array.isArray(contract.allowedModes) || contract.allowedModes.length === 0) {
+function assertAllowedOutputMode(mode, contract, name, label) {
+  if (!contract || !_isArray(contract.allowedModes) || contract.allowedModes.length === 0) {
     throw new TypeError(`${name} has an invalid generated output contract`);
   }
-  if (!contract.allowedModes.includes(state.mode)) {
+  if (!contract.allowedModes.includes(mode)) {
     throw new TypeError(
-      `${name} does not allow output mode '${state.mode}'; allowed modes: ${contract.allowedModes.join(', ')}`
+      `${name} does not allow ${label} '${mode}'; allowed values: ${contract.allowedModes.join(', ')}`
     );
   }
 }
 
-function ensureFresh(state, name) {
-  if (state.phase !== 'fresh') throw new Error(`${name} is ${state.phase}; expected fresh`);
+function parseOptionalBoolean(snapshot, key, name) {
+  if (!(key in snapshot) || snapshot[key] === undefined) return false;
+  if (typeof snapshot[key] !== 'boolean') {
+    throw new TypeError(`${name}.${key} must be a boolean`);
+  }
+  return snapshot[key];
 }
 
-function outputSpan(state, name) {
-  if (state.slot.released) throw new Error(`${name} output slot has been released`);
-  if (state.slot.size < BigInt(DynComRaw.pointerSize())) {
+function resolveOptionalSlot(snapshot, name) {
+  if (!('slot' in snapshot) || snapshot.slot === undefined || snapshot.slot === null) {
+    return {
+      slot: DynComRawMemory.allocate(DynComRaw.pointerSize(), DynComRaw.pointerSize()),
+      ownsSlot: true,
+    };
+  }
+  if (!(snapshot.slot instanceof DynComRawMemory)) {
+    throw new TypeError(`${name}.slot must be DynComRawMemory`);
+  }
+  return { slot: snapshot.slot, ownsSlot: false };
+}
+
+function outputSpan(slot, name) {
+  if (slot.released) throw new Error(`${name} output slot has been released`);
+  if (slot.size < BigInt(DynComRaw.pointerSize())) {
     throw new RangeError(`${name} output slot is smaller than pointer width`);
   }
-  const pointer = state.slot.pointer();
+  const pointer = slot.pointer();
   if (pointer.isNull) throw new TypeError(`${name} output slot has a null address`);
   if (pointer.address % BigInt(DynComRaw.pointerSize()) !== 0n) {
     throw new RangeError(`${name} output slot is not pointer-aligned`);
@@ -1957,76 +2272,236 @@ function outputSpan(state, name) {
   return pointerSpan(pointer, DynComRaw.pointerSize(), name);
 }
 
-function opaquePreparation(record) {
-  const opaque = Object.freeze({});
-  preparationState.set(opaque, record);
-  preparedRecords.add(opaque);
-  return opaque;
-}
-
-function __prepareStrategy(strategy, expected, name, contract) {
-  let record;
-  if (expected === 'UnsafePointee') {
-    const state = stateFor(strategy, UnsafePointee, pointeeState, name);
-    const prepared = preparePointeeValue(state.value, state.nullable, contract, name);
-    record = { strategy, kind: expected, argument: prepared.argument, spans: prepared.spans, state: null };
-  } else if (expected === 'UnsafeRawCall') {
-    const state = stateFor(strategy, UnsafeRawCall, rawCallState, name);
-    if (state.acknowledgement) throw new TypeError(`${name} requires UnsafeRawCall.value(...)`);
-    const argument = state.value instanceof DynComRawMemory || state.value instanceof DynComRawPointer
-      ? argumentValue(state.value, name, false)
-      : state.value;
-    record = { strategy, kind: expected, argument, spans: [], state: null };
-  } else if (expected === 'UnsafeCountedBuffer') {
-    const state = stateFor(strategy, UnsafeCountedBuffer, countedState, name);
-    const pointer = rawPointer(state.value, name, state.nullable);
-    const spans = [];
-    if (!pointer.isNull) {
-      if (!(state.value instanceof DynComRawMemory)) {
-        throw new TypeError(`${name} requires DynComRawMemory so its writable span is known`);
-      }
-      spans.push(pointerSpan(pointer, state.value.size, name));
-    }
-    record = { strategy, kind: expected, argument: pointer.toValue(), spans, state: null };
-  } else if (expected === 'UnsafePointerOutput' || expected === 'UnsafeHandleOutput') {
-    const state = outputStateForExpected(strategy, expected, name);
-    assertAllowedOutputMode(state, contract, name);
-    ensureFresh(state, name);
-    const span = outputSpan(state, name);
-    record = { strategy, kind: expected, argument: state.slot.pointer().toValue(), spans: [span], state };
-  } else if (expected === 'UnsafeInterfaceReplacement') {
-    const state = stateFor(strategy, UnsafeInterfaceReplacement, replacementState, name);
-    ensureFresh(state, name);
-    const span = outputSpan(state, name);
-    record = { strategy, kind: expected, argument: state.slot.pointer().toValue(), spans: [span], state };
-  } else {
-    throw new TypeError(`Unsupported unsafe strategy ${expected}`);
+function preparePointerOutputInternal(options, name, contract, directReturn) {
+  const allowedKeys = directReturn ? POINTER_DIRECT_OPTION_KEYS : POINTER_PARAM_OPTION_KEYS;
+  const snapshot = snapshotPlainObject(options, allowedKeys, name);
+  const mode = snapshot.ownership;
+  if (typeof mode !== 'string') {
+    throw new TypeError(`${name} requires an explicit 'ownership' mode`);
   }
-  return opaquePreparation(record);
-}
-
-function __prepareDirectOutput(strategy, expected, name, contract) {
-  const state = outputStateForExpected(strategy, expected, name);
-  assertAllowedOutputMode(state, contract, name);
-  ensureFresh(state, name);
-  if (!state.ownsSlot) {
-    throw new TypeError(`${name} direct return does not accept a caller-supplied output slot`);
+  assertAllowedOutputMode(mode, contract, name, 'ownership');
+  const nullable = parseOptionalBoolean(snapshot, 'nullable', name);
+  let exactIid = null;
+  let projection = null;
+  const hasIid = 'iid' in snapshot && snapshot.iid !== undefined;
+  const hasAs = 'as' in snapshot && snapshot.as !== undefined;
+  if (mode === 'com') {
+    if (hasIid === hasAs) {
+      throw new TypeError(`${name} with ownership 'com' requires exactly one of 'iid' or 'as'`);
+    }
+    if (hasIid) {
+      exactIid = DynComRaw.__validateGuid(snapshot.iid);
+    } else {
+      exactIid = __comProjectionIid(snapshot.as);
+      projection = snapshot.as;
+    }
+  } else if (hasIid || hasAs) {
+    throw new TypeError(`${name} only accepts 'iid' or 'as' when ownership is 'com'`);
+  }
+  if (directReturn) {
+    return opaquePreparation({
+      kind: 'DirectOutput',
+      parameterName: name,
+      argument: null,
+      spans: [],
+      state: {
+        parameterName: name,
+        mode,
+        iid: exactIid,
+        projection,
+        slot: null,
+        ownsSlot: false,
+        nullable,
+        phase: 'fresh',
+        dispatchEntered: false,
+      },
+    });
+  }
+  const { slot, ownsSlot } = resolveOptionalSlot(snapshot, name);
+  let span;
+  try {
+    span = outputSpan(slot, name);
+  } catch (error) {
+    if (ownsSlot && !slot.released) slot.release();
+    throw error;
   }
   return opaquePreparation({
-    strategy,
-    kind: 'DirectOutput',
-    expected,
-    argument: null,
-    spans: [],
-    state,
+    kind: 'PointerOutput',
+    parameterName: name,
+    argument: slot.pointer().toValue(),
+    spans: [span],
+    state: {
+      parameterName: name,
+      mode,
+      iid: exactIid,
+      projection,
+      slot,
+      ownsSlot,
+      nullable,
+      phase: 'fresh',
+      dispatchEntered: false,
+    },
+  });
+}
+
+function prepareHandleOutputInternal(options, name, contract, directReturn) {
+  const allowedKeys = directReturn ? HANDLE_DIRECT_OPTION_KEYS : HANDLE_PARAM_OPTION_KEYS;
+  const snapshot = snapshotPlainObject(options, allowedKeys, name);
+  const mode = snapshot.cleanup;
+  if (typeof mode !== 'string') {
+    throw new TypeError(`${name} requires an explicit 'cleanup' mode`);
+  }
+  assertAllowedOutputMode(mode, contract, name, 'cleanup');
+  const nullable = parseOptionalBoolean(snapshot, 'nullable', name);
+  if (directReturn) {
+    return opaquePreparation({
+      kind: 'DirectOutput',
+      parameterName: name,
+      argument: null,
+      spans: [],
+      state: {
+        parameterName: name,
+        mode,
+        iid: null,
+        projection: null,
+        slot: null,
+        ownsSlot: false,
+        nullable,
+        phase: 'fresh',
+        dispatchEntered: false,
+      },
+    });
+  }
+  const { slot, ownsSlot } = resolveOptionalSlot(snapshot, name);
+  let span;
+  try {
+    span = outputSpan(slot, name);
+  } catch (error) {
+    if (ownsSlot && !slot.released) slot.release();
+    throw error;
+  }
+  return opaquePreparation({
+    kind: 'HandleOutput',
+    parameterName: name,
+    argument: slot.pointer().toValue(),
+    spans: [span],
+    state: {
+      parameterName: name,
+      mode,
+      iid: null,
+      projection: null,
+      slot,
+      ownsSlot,
+      nullable,
+      phase: 'fresh',
+      dispatchEntered: false,
+    },
+  });
+}
+
+function __preparePointerOutput(options, name, contract) {
+  return preparePointerOutputInternal(options, name, contract, false);
+}
+
+function __prepareDirectPointerOutput(options, name, contract) {
+  return preparePointerOutputInternal(options, name, contract, true);
+}
+
+function __prepareHandleOutput(options, name, contract) {
+  return prepareHandleOutputInternal(options, name, contract, false);
+}
+
+function __prepareDirectHandleOutput(options, name, contract) {
+  return prepareHandleOutputInternal(options, name, contract, true);
+}
+
+function __prepareMultiOutputOptions(options, expectedKeys, name) {
+  const outer = snapshotPlainObject(options, MULTI_OUTPUT_OUTER_KEYS, name);
+  if (!('outputs' in outer)) {
+    throw new TypeError(`${name} requires an explicit 'outputs' object`);
+  }
+  const keySet = new Set(expectedKeys);
+  const outputs = snapshotPlainObject(outer.outputs, keySet, `${name}.outputs`);
+  for (let index = 0; index < expectedKeys.length; index++) {
+    const key = expectedKeys[index];
+    if (!(key in outputs) || outputs[key] === undefined) {
+      throw new TypeError(`${name}.outputs is missing required entry '${key}'`);
+    }
+  }
+  return outputs;
+}
+
+function __preparePointee(value, name, contract) {
+  const prepared = preparePointeeValue(value, contract, name);
+  return opaquePreparation({
+    kind: 'Pointee',
+    parameterName: name,
+    argument: prepared.argument,
+    spans: prepared.spans,
+    state: null,
+  });
+}
+
+function __prepareCountedBuffer(value, name, contract) {
+  const layout = currentBufferElementLayout(contract, name);
+  const nullable = contract.nullable;
+  if (value === null) {
+    if (!nullable) throw new TypeError(`${name} counted buffer requires bounded DynComRawMemory`);
+    return opaquePreparation({
+      kind: 'CountedBuffer',
+      parameterName: name,
+      argument: DynComRawPointer.null().toValue(),
+      spans: [],
+      state: null,
+    });
+  }
+  if (!(value instanceof DynComRawMemory)) {
+    throw new TypeError(`${name} counted buffer requires bounded DynComRawMemory${nullable ? ' or null' : ''}`);
+  }
+  if (value.released) throw new Error(`${name} counted buffer storage has been released`);
+  const pointer = value.pointer();
+  if (pointer.isNull) {
+    if (!nullable) throw new TypeError(`${name} requires a non-null native pointer`);
+    return opaquePreparation({
+      kind: 'CountedBuffer',
+      parameterName: name,
+      argument: pointer.toValue(),
+      spans: [],
+      state: null,
+    });
+  }
+  if (layout !== null) {
+    const alignment = BigInt(layout.alignment);
+    if (value.alignment < alignment || pointer.address % alignment !== 0n) {
+      throw new RangeError(`${name} counted buffer does not satisfy element alignment ${layout.alignment}`);
+    }
+    if (contract.fixedElementCount !== null && contract.fixedElementCount !== undefined) {
+      if (!Number.isSafeInteger(contract.fixedElementCount) || contract.fixedElementCount <= 0) {
+        throw new TypeError(`${name} has an invalid fixedElementCount`);
+      }
+      const minByteSize = BigInt(contract.fixedElementCount) * BigInt(layout.size);
+      if (value.size < minByteSize) {
+        throw new RangeError(
+          `${name} counted buffer requires at least ${minByteSize} bytes (${contract.fixedElementCount} * ${layout.size}), got ${value.size}`
+        );
+      }
+    }
+  }
+  const spans = contract.direction === 'in' ? [] : [pointerSpan(pointer, value.size, name)];
+  return opaquePreparation({
+    kind: 'CountedBuffer',
+    parameterName: name,
+    argument: pointer.toValue(),
+    spans,
+    state: null,
   });
 }
 
 function __prepareWritableStorage(value, name, contract) {
-  const prepared = preparePointeeValue(value, false, contract, name);
+  const prepared = preparePointeeValue(value, contract, name);
   return opaquePreparation({
-    strategy: null,
     kind: 'WritableStorage',
+    parameterName: name,
     argument: prepared.argument,
     spans: prepared.spans,
     state: null,
@@ -2037,8 +2512,8 @@ function __prepareExactWritableSpan(value, name, optional) {
   if (value === null) {
     if (!optional) throw new TypeError(`${name} requires bounded DynComRawMemory`);
     return opaquePreparation({
-      strategy: null,
       kind: 'ExactWritableStorage',
+      parameterName: name,
       argument: DynComRawPointer.null().toValue(),
       spans: [],
       state: null,
@@ -2052,11 +2527,73 @@ function __prepareExactWritableSpan(value, name, optional) {
   const pointer = value.pointer();
   if (!value.readPointer(0).isNull) throw new Error(`${name} output slot must start null`);
   return opaquePreparation({
-    strategy: null,
     kind: 'ExactWritableStorage',
+    parameterName: name,
     argument: pointer.toValue(),
     spans: [pointerSpan(pointer, width, name)],
     state: null,
+  });
+}
+
+function __prepareReplacement(options, name, contract) {
+  if (!contract || typeof contract.nullable !== 'boolean') {
+    throw new TypeError(`${name} has an invalid generated replacement contract`);
+  }
+  if (options === null) {
+    if (!contract.nullable) throw new TypeError(`${name} requires a replacement options object`);
+    return opaquePreparation({
+      kind: 'NullReplacement',
+      parameterName: name,
+      argument: DynComRawPointer.null().toValue(),
+      spans: [],
+      state: null,
+    });
+  }
+  const snapshot = snapshotPlainObject(options, REPLACEMENT_OPTION_KEYS, name);
+  const owner = snapshot.owner;
+  if (!(owner instanceof DynComRawOwnedComPointer)) {
+    throw new TypeError(`${name}.owner must be DynComRawOwnedComPointer`);
+  }
+  if (owner.released) {
+    throw new Error(`${name}.owner has already been released`);
+  }
+  const mode = snapshot.mode;
+  if (mode !== 'consumesOld' && mode !== 'preservesOld' && mode !== 'unchanged') {
+    throw new TypeError(`${name}.mode must be 'consumesOld', 'preservesOld', or 'unchanged'`);
+  }
+  let exactIid;
+  if ('iid' in snapshot && snapshot.iid !== undefined) {
+    exactIid = DynComRaw.__validateGuid(snapshot.iid);
+  } else if (typeof contract.defaultIid === 'string' && contract.defaultIid.length > 0) {
+    exactIid = WinGuid.parse(contract.defaultIid);
+  } else {
+    throw new TypeError(`${name} requires an explicit 'iid' WinGuid`);
+  }
+  const { slot, ownsSlot } = resolveOptionalSlot(snapshot, name);
+  let span;
+  try {
+    span = outputSpan(slot, name);
+  } catch (error) {
+    if (ownsSlot && !slot.released) slot.release();
+    throw error;
+  }
+  return opaquePreparation({
+    kind: 'Replacement',
+    parameterName: name,
+    argument: slot.pointer().toValue(),
+    spans: [span],
+    state: {
+      parameterName: name,
+      mode,
+      owner,
+      iid: exactIid,
+      slot,
+      ownsSlot,
+      phase: 'fresh',
+      dispatchEntered: false,
+      oldAddress: owner.address,
+      invocationOwner: null,
+    },
   });
 }
 
@@ -2064,58 +2601,57 @@ function __strategyArgument(record) {
   return preparedFor(record).argument;
 }
 
-function __assertRawContract(strategy, name = 'unsafeContract') {
-  const state = stateFor(strategy, UnsafeRawCall, rawCallState, name);
-  if (!state.acknowledgement) {
-    throw new TypeError('Use UnsafeRawCall.acknowledge() for a method-level raw contract');
-  }
-}
-
 function __validateStrategySpans(records) {
   const spans = [];
   const replacementOwners = new Set();
-  for (const opaque of records) {
-    const record = preparedFor(opaque);
-    if (record.kind === 'UnsafeInterfaceReplacement') {
+  for (let i = 0; i < records.length; i++) {
+    const record = preparedFor(records[i]);
+    if (record.kind === 'Replacement') {
       if (replacementOwners.has(record.state.owner)) {
-        throw new RangeError('Replacement owner is used by multiple replacement strategies');
+        throw new RangeError('Replacement owner is used by multiple replacement contracts');
       }
       replacementOwners.add(record.state.owner);
     }
-    for (const span of record.spans) {
-      for (const existing of spans) {
+    for (let j = 0; j < record.spans.length; j++) {
+      const span = record.spans[j];
+      for (let k = 0; k < spans.length; k++) {
+        const existing = spans[k];
         if (span.start < existing.end && existing.start < span.end) {
           throw new RangeError(`Unsafe writable spans overlap: ${existing.name} and ${span.name}`);
         }
       }
-
       spans.push(span);
     }
   }
 }
 
-function rollbackActivation(record) {
+function ensureFresh(state, name) {
+  if (state.phase !== 'fresh') throw new Error(`${name} is ${state.phase}; expected fresh`);
+}
+
+function rollbackActivation(record, dispatch) {
   const state = record.state;
   try {
     if (record.kind === 'DirectOutput' && state.phase === 'prepared') {
-      state.phase = 'fresh';
+      state.phase = 'rolled-back';
       state.dispatchEntered = false;
       return;
     }
-    if (record.kind === 'UnsafeInterfaceReplacement' && state.mode === 'consumes' && state.phase === 'prepared') {
-      const pointer = state.slot.readPointer(0);
-      state.slot.writePointer(0, DynComRawPointer.null());
-      if (pointer.isNull) throw new Error('Consumes-old rollback found a null slot');
-      state.owner = DynComRawOwnedComPointer.assumeTransferred(pointer);
+    if (record.kind === 'Replacement' && state.mode === 'consumesOld' && state.phase === 'prepared') {
+      DynComRaw.__rollbackTransfer(dispatch, state.owner, state.slot, 0);
+      if (state.ownsSlot && !state.slot.released) state.slot.release();
     } else if (state?.phase === 'prepared') {
-      state.slot.writePointer(0, DynComRawPointer.null());
+      if (state.slot && !state.slot.released) {
+        state.slot.writePointer(0, DynComRawPointer.null());
+        if (state.ownsSlot) state.slot.release();
+      }
     }
-    if (record.kind === 'UnsafeInterfaceReplacement' && state.invocationOwner !== null) {
+    if (record.kind === 'Replacement' && state.invocationOwner !== null) {
       state.invocationOwner.release();
       state.invocationOwner = null;
     }
     if (state) {
-      state.phase = 'fresh';
+      state.phase = 'rolled-back';
       state.dispatchEntered = false;
     }
   } catch (error) {
@@ -2124,22 +2660,22 @@ function rollbackActivation(record) {
   }
 }
 
-function __activateStrategies(records) {
+function __activateStrategies(records, dispatch) {
   const activated = [];
   try {
-    for (const opaque of records) {
-      const record = preparedFor(opaque);
+    for (let i = 0; i < records.length; i++) {
+      const record = preparedFor(records[i]);
       if (record.kind === 'DirectOutput') {
-        ensureFresh(record.state, record.expected);
+        ensureFresh(record.state, record.parameterName);
         record.state.phase = 'prepared';
         activated.push(record);
-      } else if (record.kind === 'UnsafePointerOutput' || record.kind === 'UnsafeHandleOutput') {
-        ensureFresh(record.state, record.kind);
+      } else if (record.kind === 'PointerOutput' || record.kind === 'HandleOutput') {
+        ensureFresh(record.state, record.parameterName);
         record.state.slot.writePointer(0, DynComRawPointer.null());
         record.state.phase = 'prepared';
         activated.push(record);
-      } else if (record.kind === 'UnsafeInterfaceReplacement' && record.state.mode !== 'consumes') {
-        ensureFresh(record.state, record.kind);
+      } else if (record.kind === 'Replacement' && record.state.mode !== 'consumesOld') {
+        ensureFresh(record.state, record.parameterName);
         record.state.invocationOwner = record.state.owner.retain();
         try {
           record.state.slot.writePointer(0, record.state.owner.pointer());
@@ -2152,11 +2688,11 @@ function __activateStrategies(records) {
         }
       }
     }
-    for (const opaque of records) {
-      const record = preparedFor(opaque);
-      if (record.kind === 'UnsafeInterfaceReplacement' && record.state.mode === 'consumes') {
-        ensureFresh(record.state, record.kind);
-        record.state.owner.transferTo(record.state.slot);
+    for (let i = 0; i < records.length; i++) {
+      const record = preparedFor(records[i]);
+      if (record.kind === 'Replacement' && record.state.mode === 'consumesOld') {
+        ensureFresh(record.state, record.parameterName);
+        DynComRaw.__transferForDispatch(dispatch, record.state.owner, record.state.slot, 0);
         record.state.phase = 'prepared';
         activated.push(record);
       }
@@ -2164,17 +2700,23 @@ function __activateStrategies(records) {
   } catch (error) {
     const rollbackErrors = [];
     for (let index = activated.length - 1; index >= 0; index--) {
-      try { rollbackActivation(activated[index]); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
+      try { rollbackActivation(activated[index], dispatch); } catch (rollbackError) { rollbackErrors.push(rollbackError); }
     }
-    if (rollbackErrors.length) throw new AggregateError([error, ...rollbackErrors], 'Unsafe strategy activation and rollback both failed', { cause: error });
+    if (rollbackErrors.length) {
+      throw new _AggregateError(
+        [error, ...rollbackErrors],
+        'Unsafe contract activation and rollback both failed',
+        { __proto__: null, cause: error },
+      );
+    }
     throw error;
   }
 }
 
 function __markDispatchEntered(records, dispatch) {
-  if (!DynComRaw.__dispatchEntered(dispatch)) return;
-  for (const opaque of records) {
-    const record = preparedFor(opaque);
+  if (!DynComRaw.__transferDispatchEntered(dispatch)) return;
+  for (let i = 0; i < records.length; i++) {
+    const record = preparedFor(records[i]);
     if (record.state?.phase === 'prepared') record.state.dispatchEntered = true;
   }
 }
@@ -2182,7 +2724,7 @@ function __markDispatchEntered(records, dispatch) {
 function takeOutputPointer(state) {
   const pointer = state.slot.readPointer(0);
   state.slot.writePointer(0, DynComRawPointer.null());
-  if (state.ownsSlot) state.slot.release();
+  if (state.ownsSlot && !state.slot.released) state.slot.release();
   return pointer;
 }
 
@@ -2198,7 +2740,7 @@ function cleanupOutputPointer(state, pointer) {
 function finishOutput(state) {
   if (state.phase !== 'prepared') throw new Error(`Unsafe output is ${state.phase}; expected prepared`);
   const pointer = state.slot.readPointer(0);
-  if (pointer.isNull && !state.nullable) throw new Error('Required pointer output was null');
+  if (pointer.isNull && !state.nullable) throw new Error(`Required output '${state.parameterName}' was null`);
   if (pointer.isNull) {
     takeOutputPointer(state);
     state.phase = 'finished';
@@ -2206,20 +2748,30 @@ function finishOutput(state) {
   }
   if (state.mode === 'com') {
     const managed = DynComUnsafe.borrowComPointer(pointer.address, state.iid);
+    let result = managed;
     try {
+      if (state.projection !== null) {
+        result = projectAs(managed, state.projection);
+      }
       const extracted = takeOutputPointer(state);
       DynComRawOwnedComPointer.assumeTransferred(extracted).release();
       state.phase = 'finished';
-      return managed;
+      if (state.projection !== null) {
+        managed.release();
+      }
+      return result;
     } catch (error) {
-      managed.release();
+      if (result !== managed) {
+        try { result.release(); } catch {}
+      }
+      try { managed.release(); } catch {}
       throw error;
     }
   }
   const extracted = takeOutputPointer(state);
   state.phase = 'finished';
   if (pointerCleanups[state.mode]) {
-    return new UnsafeOwnedPointer(tokens.owned, extracted, pointerCleanups[state.mode]);
+    return new UnsafeOwnedPointer(tokens.owned, extracted, state.mode, pointerCleanups[state.mode]);
   }
   return extracted;
 }
@@ -2231,10 +2783,9 @@ function __finishDirectOutput(record, pointer) {
   }
   const state = prepared.state;
   if (state.phase !== 'prepared') throw new Error(`Unsafe direct output is ${state.phase}; expected prepared`);
-  if (state.ownsSlot && !state.slot.released) state.slot.release();
   if (pointer.isNull && !state.nullable) {
     state.phase = 'failed';
-    throw new Error('Required pointer output was null');
+    throw new Error(`Required output '${state.parameterName}' was null`);
   }
   if (pointer.isNull) {
     state.phase = 'finished';
@@ -2249,23 +2800,37 @@ function __finishDirectOutput(record, pointer) {
       try {
         DynComRawOwnedComPointer.assumeTransferred(pointer).release();
       } catch (cleanupError) {
-        throw new AggregateError([error, cleanupError], 'Direct COM return validation and cleanup both failed', { cause: error });
+        throw new _AggregateError(
+          [error, cleanupError],
+          'Direct COM return validation and cleanup both failed',
+          { __proto__: null, cause: error },
+        );
       }
       throw error;
     }
+    let result = managed;
     try {
+      if (state.projection !== null) {
+        result = projectAs(managed, state.projection);
+      }
       DynComRawOwnedComPointer.assumeTransferred(pointer).release();
       state.phase = 'finished';
-      return managed;
+      if (state.projection !== null) {
+        managed.release();
+      }
+      return result;
     } catch (error) {
       state.phase = 'failed';
-      managed.release();
+      if (result !== managed) {
+        try { result.release(); } catch {}
+      }
+      try { managed.release(); } catch {}
       throw error;
     }
   }
   state.phase = 'finished';
   if (pointerCleanups[state.mode]) {
-    return new UnsafeOwnedPointer(tokens.owned, pointer, pointerCleanups[state.mode]);
+    return new UnsafeOwnedPointer(tokens.owned, pointer, state.mode, pointerCleanups[state.mode]);
   }
   return pointer;
 }
@@ -2281,7 +2846,7 @@ function finishReplacement(state) {
     verified.release();
   }
   let previous = null;
-  if (state.mode !== 'consumes') {
+  if (state.mode !== 'consumesOld') {
     if (state.invocationOwner === null) {
       throw new Error('Interface replacement invocation owner is missing');
     }
@@ -2295,43 +2860,61 @@ function finishReplacement(state) {
   }
   const extracted = takeOutputPointer(state);
   state.phase = 'finished';
-  if (state.mode !== 'consumes' && extracted.address === state.oldAddress) {
+  if (state.mode !== 'consumesOld' && extracted.address === state.oldAddress) {
     return new UnsafeInterfaceReplacementResult(tokens.replacementResult, previous, previous);
   }
   const current = extracted.isNull ? null : DynComRawOwnedComPointer.assumeTransferred(extracted);
-  return new UnsafeInterfaceReplacementResult(
-    tokens.replacementResult,
-    previous,
-    current,
-  );
+  return new UnsafeInterfaceReplacementResult(tokens.replacementResult, previous, current);
 }
 
 function __finishStrategy(record) {
   const prepared = preparedFor(record);
-  if (prepared.kind === 'UnsafePointerOutput' || prepared.kind === 'UnsafeHandleOutput') {
+  if (prepared.kind === 'PointerOutput' || prepared.kind === 'HandleOutput') {
     return finishOutput(prepared.state);
   }
-  if (prepared.kind === 'UnsafeInterfaceReplacement') return finishReplacement(prepared.state);
+  if (prepared.kind === 'Replacement') return finishReplacement(prepared.state);
+  if (prepared.kind === 'NullReplacement') return null;
   throw new TypeError(`${prepared.kind} does not produce an output result`);
 }
 
-function preserveFailurePointer(state, pointer) {
-  state.failurePointer = pointer;
-  return Object.freeze({ strategy: state.mode, pointer });
+function makeFailureOutput(parameter, mode, pointer) {
+  let taken = false;
+  return _freeze({
+    parameter,
+    mode,
+    pointer,
+    takeFailurePointer() {
+      if (taken) throw new Error('No raw failure pointer is available');
+      taken = true;
+      return pointer;
+    },
+  });
 }
 
 function failOutput(state) {
-  if (state.phase !== 'prepared') return null;
-  const pointer = takeOutputPointer(state);
-  if (state.mode === 'raw' || state.mode === 'unclassified' || state.mode === 'borrowed') {
+  if (state.phase === 'fresh') {
+    if (state.ownsSlot && state.slot && !state.slot.released) state.slot.release();
     state.phase = 'failed';
-    return preserveFailurePointer(state, pointer);
+    return null;
+  }
+  if (state.phase !== 'prepared') return null;
+  if (!state.dispatchEntered) {
+    if (state.slot && !state.slot.released) {
+      state.slot.writePointer(0, DynComRawPointer.null());
+      if (state.ownsSlot) state.slot.release();
+    }
+    state.phase = 'failed';
+    return null;
+  }
+  const pointer = takeOutputPointer(state);
+  if (state.mode === 'raw' || state.mode === 'borrowed') {
+    state.phase = 'failed';
+    return makeFailureOutput(state.parameterName, state.mode, pointer);
   }
   try {
     cleanupOutputPointer(state, pointer);
     state.phase = 'failed';
   } catch (error) {
-    state.failurePointer = pointer;
     state.phase = 'cleanup-failed';
     throw error;
   }
@@ -2339,16 +2922,20 @@ function failOutput(state) {
 }
 
 function failDirectOutput(state) {
-  if (state.phase !== 'prepared') return null;
-  if (state.ownsSlot && !state.slot.released) state.slot.release();
+  if (state.phase !== 'prepared' && state.phase !== 'fresh') return null;
   state.phase = 'failed';
   return null;
 }
 
-function failReplacement(state) {
+function failReplacement(state, dispatch) {
+  if (state.phase === 'fresh') {
+    if (state.ownsSlot && state.slot && !state.slot.released) state.slot.release();
+    state.phase = 'failed';
+    return null;
+  }
   if (state.phase !== 'prepared') return null;
   if (!state.dispatchEntered) {
-    rollbackActivation({ kind: 'UnsafeInterfaceReplacement', state });
+    rollbackActivation({ kind: 'Replacement', state }, dispatch);
     return null;
   }
   try {
@@ -2366,43 +2953,32 @@ function failReplacement(state) {
   return null;
 }
 
-function __failStrategy(record) {
+function __failStrategy(record, dispatch) {
   const prepared = preparedFor(record);
-  if (prepared.kind === 'DirectOutput') {
-    return failDirectOutput(prepared.state);
-  }
-  if (prepared.kind === 'UnsafePointerOutput' || prepared.kind === 'UnsafeHandleOutput') {
-    return failOutput(prepared.state);
-  }
-  if (prepared.kind === 'UnsafeInterfaceReplacement') return failReplacement(prepared.state);
+  if (prepared.kind === 'DirectOutput') return failDirectOutput(prepared.state);
+  if (prepared.kind === 'PointerOutput' || prepared.kind === 'HandleOutput') return failOutput(prepared.state);
+  if (prepared.kind === 'Replacement') return failReplacement(prepared.state, dispatch);
   return null;
 }
 
-function takeFailurePointer(strategy) {
-  let state = outputStateFor(strategy);
-  if (!state && Object.getPrototypeOf(strategy) === UnsafeInterfaceReplacement.prototype) {
-    state = stateFor(strategy, UnsafeInterfaceReplacement, replacementState, 'interface replacement');
-  }
-  if (!state || !['failed', 'cleanup-failed'].includes(state.phase) || state.failurePointer === undefined) {
-    throw new Error('No raw failure pointer is available');
-  }
-  const pointer = state.failurePointer;
-  state.failurePointer = undefined;
-  state.phase = 'failure-taken';
-  return pointer;
-}
-
-function __releaseExtracted(value) {
+function __releaseExtracted(entry) {
+  const record = _isArray(entry) ? entry[0] : null;
+  const value = _isArray(entry) ? entry[1] : entry;
   if (value == null) return null;
-  if (Object.getPrototypeOf(value) === UnsafeOwnedPointer.prototype && ownedState.has(value)) {
+  if (_getPrototypeOf(value) === UnsafeOwnedPointer.prototype && ownedState.has(value)) {
     value.release();
     return null;
   }
-  if (Object.getPrototypeOf(value) === UnsafeInterfaceReplacementResult.prototype && replacementResultState.has(value)) {
+  if (_getPrototypeOf(value) === UnsafeInterfaceReplacementResult.prototype && replacementResultState.has(value)) {
     value.release();
     return null;
   }
-  if (value instanceof DynComRawPointer) return Object.freeze({ strategy: 'raw', pointer: value });
+  if (value instanceof DynComRawPointer) {
+    const prepared = record ? preparedFor(record) : null;
+    const parameter = prepared?.parameterName ?? 'output';
+    const mode = prepared?.state?.mode === 'borrowed' ? 'borrowed' : 'raw';
+    return makeFailureOutput(parameter, mode, value);
+  }
   if (typeof value.release === 'function') {
     value.release();
     return null;
@@ -2412,69 +2988,75 @@ function __releaseExtracted(value) {
 
 function __attachUnsafeOutputs(error, outputs) {
   if (outputs.length === 0) return error;
-  Object.defineProperty(error, 'unsafeOutputs', {
+  _defineProperty(error, 'unsafeOutputs', {
+    __proto__: null,
     configurable: false,
     enumerable: true,
     writable: false,
-    value: Object.freeze(outputs.slice()),
+    value: _freeze(outputs.slice()),
   });
   return error;
 }
 
-for (const constructor of [
-  UnsafePointee,
-  UnsafeRawCall,
-  UnsafeCountedBuffer,
-  UnsafeOwnedPointer,
-  UnsafePointerOutput,
-  UnsafeHandleOutput,
-  UnsafeInterfaceReplacement,
-  UnsafeInterfaceReplacementResult,
-]) {
-  Object.freeze(constructor.prototype);
-  Object.freeze(constructor);
+if (typeof Symbol.dispose === 'symbol') {
+  for (const constructor of [UnsafeOwnedPointer, UnsafeInterfaceReplacementResult]) {
+    _defineProperty(constructor.prototype, Symbol.dispose, {
+      __proto__: null,
+      value: constructor.prototype.dispose,
+      writable: false,
+      configurable: false,
+    });
+  }
 }
 
-exports.UnsafePointee = UnsafePointee;
-exports.UnsafeRawCall = UnsafeRawCall;
-exports.UnsafeCountedBuffer = UnsafeCountedBuffer;
+for (const constructor of [UnsafeOwnedPointer, UnsafeInterfaceReplacementResult]) {
+  _freeze(constructor.prototype);
+  _freeze(constructor);
+}
+
 exports.UnsafeOwnedPointer = UnsafeOwnedPointer;
-exports.UnsafePointerOutput = UnsafePointerOutput;
-exports.UnsafeHandleOutput = UnsafeHandleOutput;
-exports.UnsafeInterfaceReplacement = UnsafeInterfaceReplacement;
 exports.UnsafeInterfaceReplacementResult = UnsafeInterfaceReplacementResult;
-Object.defineProperties(exports, {
-  __prepareStrategy: { value: __prepareStrategy },
-  __prepareDirectOutput: { value: __prepareDirectOutput },
-  __prepareWritableStorage: { value: __prepareWritableStorage },
-  __prepareExactWritableSpan: { value: __prepareExactWritableSpan },
-  __strategyArgument: { value: __strategyArgument },
-  __assertRawContract: { value: __assertRawContract },
-  __validateStrategySpans: { value: __validateStrategySpans },
-  __activateStrategies: { value: __activateStrategies },
-  __markDispatchEntered: { value: __markDispatchEntered },
-  __finishStrategy: { value: __finishStrategy },
-  __finishDirectOutput: { value: __finishDirectOutput },
-  __failStrategy: { value: __failStrategy },
-  __releaseExtracted: { value: __releaseExtracted },
-  __attachUnsafeOutputs: { value: __attachUnsafeOutputs },
+_defineProperties(exports, {
+  __proto__: null,
+  __preparePointee: { __proto__: null, value: __preparePointee },
+  __prepareCountedBuffer: { __proto__: null, value: __prepareCountedBuffer },
+  __prepareWritableStorage: { __proto__: null, value: __prepareWritableStorage },
+  __prepareExactWritableSpan: { __proto__: null, value: __prepareExactWritableSpan },
+  __preparePointerOutput: { __proto__: null, value: __preparePointerOutput },
+  __prepareDirectPointerOutput: { __proto__: null, value: __prepareDirectPointerOutput },
+  __prepareHandleOutput: { __proto__: null, value: __prepareHandleOutput },
+  __prepareDirectHandleOutput: { __proto__: null, value: __prepareDirectHandleOutput },
+  __prepareReplacement: { __proto__: null, value: __prepareReplacement },
+  __prepareMultiOutputOptions: { __proto__: null, value: __prepareMultiOutputOptions },
+  __strategyArgument: { __proto__: null, value: __strategyArgument },
+  __validateStrategySpans: { __proto__: null, value: __validateStrategySpans },
+  __activateStrategies: { __proto__: null, value: __activateStrategies },
+  __markDispatchEntered: { __proto__: null, value: __markDispatchEntered },
+  __finishStrategy: { __proto__: null, value: __finishStrategy },
+  __finishDirectOutput: { __proto__: null, value: __finishDirectOutput },
+  __failStrategy: { __proto__: null, value: __failStrategy },
+  __releaseExtracted: { __proto__: null, value: __releaseExtracted },
+  __attachUnsafeOutputs: { __proto__: null, value: __attachUnsafeOutputs },
 });
 /*__TEST_EXPORTS__*/
 "#
-    .replace("__DYNWINRT_RAW_RUNTIME_IMPORT__", &raw_runtime_import);
+    .replace("__DYNWINRT_UNSAFE_RUNTIME_IMPORT__", &raw_runtime_import);
     let test_exports =
         if std::env::var("DYNWINRT_CODEGEN_TEST_STRATEGY_RUNTIME").as_deref() == Ok("1") {
-            r#"Object.defineProperties(exports, {
+            r#"_defineProperties(exports, {
+  __proto__: null,
   __testRunOwnedFinalizer: {
+    __proto__: null,
     value(value) {
       const state = stateFor(value, UnsafeOwnedPointer, ownedState, 'owned pointer');
       return finalizeOwnedState(state);
     },
   },
   __testCreateOwnedPointer: {
-    value(cleanup) {
+    __proto__: null,
+    value(cleanup, ownership = 'coTaskMem') {
       if (typeof cleanup !== 'function') throw new TypeError('cleanup must be a function');
-      return new UnsafeOwnedPointer(tokens.owned, DynComRawPointer.null(), cleanup);
+      return new UnsafeOwnedPointer(tokens.owned, DynComRawPointer.null(), ownership, cleanup);
     },
   },
 });"#
@@ -2484,84 +3066,186 @@ Object.defineProperties(exports, {
     js = js.replace("/*__TEST_EXPORTS__*/", test_exports);
     let dts = r#"// Generated by dynwinrt-codegen — do not edit
 import type {
+  ComInterfaceType,
+  DynComError,
   DynComRawMemory,
   DynComRawOwnedComPointer,
   DynComRawPointer,
   DynWinRtValue,
   WinGuid,
-} from __DYNWINRT_RAW_RUNTIME_IMPORT__;
+} from __DYNWINRT_UNSAFE_RUNTIME_IMPORT__;
 
-export type UnsafeRawArgument = DynWinRtValue | DynComRawMemory | DynComRawPointer;
-export type UnsafePointerResult = DynComRawPointer | DynWinRtValue | UnsafeOwnedPointer | null;
-export type UnsafeHandleResult = DynComRawPointer | UnsafeOwnedPointer | null;
+type _ComDisposable = SymbolConstructor extends {
+  readonly dispose: infer DisposeSymbol extends symbol;
+}
+  ? { [K in DisposeSymbol]: () => void }
+  : {};
+declare const _ComDisposableBase: abstract new () => _ComDisposable;
 
-export declare class UnsafePointee {
-  private constructor();
-  static required(value: DynComRawMemory | DynComRawPointer): UnsafePointee;
-  static nullable(value?: DynComRawMemory | DynComRawPointer | null): UnsafePointee;
+export type ComProjectionConstructor<T = unknown> = ComInterfaceType<T>;
+
+export type PointerOwnershipMode =
+  | 'raw'
+  | 'borrowed'
+  | 'coTaskMem'
+  | 'bstr'
+  | 'localAlloc'
+  | 'globalAlloc'
+  | 'safeArray';
+
+export type AnyPointerOwnershipMode = PointerOwnershipMode | 'com';
+
+export type HandleCleanupMode =
+  | 'borrowed'
+  | 'raw'
+  | 'closeHandle'
+  | 'destroyIcon'
+  | 'deleteObject'
+  | 'regCloseKey'
+  | 'deleteDC'
+  | 'destroyMenu';
+
+export type OwnedHandleCleanupMode = Exclude<HandleCleanupMode, 'borrowed' | 'raw'>;
+
+export type OwnedPointerOwnershipMode =
+  | Exclude<PointerOwnershipMode, 'raw' | 'borrowed'>
+  | OwnedHandleCleanupMode;
+
+export interface UnsafeOutputSlotOptions {
+  readonly slot?: DynComRawMemory | null;
+  readonly nullable?: boolean;
 }
 
-export declare class UnsafeRawCall {
-  private constructor();
-  static value(value: UnsafeRawArgument): UnsafeRawCall;
-  static acknowledge(): UnsafeRawCall;
+export interface UnsafeDirectReturnOptions {
+  readonly slot?: never;
+  readonly nullable?: boolean;
 }
 
-export declare class UnsafeCountedBuffer {
-  private constructor();
-  static required(value: DynComRawMemory | DynComRawPointer): UnsafeCountedBuffer;
-  static nullable(value?: DynComRawMemory | DynComRawPointer | null): UnsafeCountedBuffer;
+type _ComPointerOutputOption<Base> =
+  | (Base & {
+      readonly ownership: 'com';
+      readonly iid: WinGuid;
+      readonly as?: never;
+    })
+  | (Base & {
+      readonly ownership: 'com';
+      readonly as: ComProjectionConstructor<unknown>;
+      readonly iid?: never;
+    });
+
+export type PointerOutputOption<Allowed extends AnyPointerOwnershipMode = AnyPointerOwnershipMode> =
+  | (Exclude<Allowed, 'com'> extends never
+      ? never
+      : UnsafeOutputSlotOptions & {
+          readonly ownership: Exclude<Allowed, 'com'>;
+          readonly iid?: never;
+          readonly as?: never;
+        })
+  | ('com' extends Allowed ? _ComPointerOutputOption<UnsafeOutputSlotOptions> : never);
+
+export type DirectPointerOutputOption<Allowed extends AnyPointerOwnershipMode = AnyPointerOwnershipMode> =
+  | (Exclude<Allowed, 'com'> extends never
+      ? never
+      : UnsafeDirectReturnOptions & {
+          readonly ownership: Exclude<Allowed, 'com'>;
+          readonly iid?: never;
+          readonly as?: never;
+        })
+  | ('com' extends Allowed ? _ComPointerOutputOption<UnsafeDirectReturnOptions> : never);
+
+export type HandleOutputOption<Allowed extends HandleCleanupMode = HandleCleanupMode> =
+  UnsafeOutputSlotOptions & {
+    readonly cleanup: Allowed;
+  };
+
+export type DirectHandleOutputOption<Allowed extends HandleCleanupMode = HandleCleanupMode> =
+  UnsafeDirectReturnOptions & {
+    readonly cleanup: Allowed;
+  };
+
+type _NullableOf<O> = 'nullable' extends keyof O
+  ? true extends O['nullable']
+    ? null
+    : never
+  : never;
+
+export type PointerOutputResult<
+  O extends PointerOutputOption | DirectPointerOutputOption,
+> = O extends unknown
+  ?
+      | (O extends { readonly ownership: 'com'; readonly as: ComProjectionConstructor<infer T> }
+          ? T
+          : O extends { readonly ownership: 'com' }
+            ? DynWinRtValue
+            : O extends {
+                  readonly ownership:
+                    | 'coTaskMem'
+                    | 'bstr'
+                    | 'localAlloc'
+                    | 'globalAlloc'
+                    | 'safeArray';
+                }
+              ? UnsafeOwnedPointer
+              : DynComRawPointer)
+      | _NullableOf<O>
+  : never;
+
+export type HandleOutputResult<
+  O extends HandleOutputOption | DirectHandleOutputOption,
+> = O extends unknown
+  ?
+      | (O extends { readonly cleanup: OwnedHandleCleanupMode }
+          ? UnsafeOwnedPointer
+          : DynComRawPointer)
+      | _NullableOf<O>
+  : never;
+
+export type InterfaceReplacementMode = 'consumesOld' | 'preservesOld' | 'unchanged';
+
+export interface InterfaceReplacementOptions {
+  readonly owner: DynComRawOwnedComPointer;
+  readonly mode: InterfaceReplacementMode;
+  readonly iid?: WinGuid;
+  readonly slot?: DynComRawMemory | null;
 }
 
-export declare class UnsafeOwnedPointer {
+export interface InterfaceReplacementOptionsWithIid {
+  readonly owner: DynComRawOwnedComPointer;
+  readonly mode: InterfaceReplacementMode;
+  readonly iid: WinGuid;
+  readonly slot?: DynComRawMemory | null;
+}
+
+export declare class UnsafeOwnedPointer extends _ComDisposableBase {
   private constructor();
   readonly pointer: DynComRawPointer;
+  readonly ownership: OwnedPointerOwnershipMode;
   readonly released: boolean;
   view(size: bigint | number, alignment: bigint | number): DynComRawMemory;
   release(): void;
+  dispose(): void;
 }
 
-export declare class UnsafePointerOutput<T = UnsafePointerResult> {
-  private constructor();
-  private readonly __resultType: (value: T) => T;
-  static unclassified(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<DynComRawPointer | null>;
-  static borrowed(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<DynComRawPointer | null>;
-  static comOwned(iid: WinGuid, slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<DynWinRtValue | null>;
-  static coTaskMem(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<UnsafeOwnedPointer | null>;
-  static bstr(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<UnsafeOwnedPointer | null>;
-  static localAlloc(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<UnsafeOwnedPointer | null>;
-  static globalAlloc(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<UnsafeOwnedPointer | null>;
-  static safeArray(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<UnsafeOwnedPointer | null>;
-  static rawResponsibility(slot?: DynComRawMemory | null, nullable?: boolean): UnsafePointerOutput<DynComRawPointer | null>;
-  takeFailurePointer(): DynComRawPointer;
-}
-
-export declare class UnsafeHandleOutput<T = UnsafeHandleResult> {
-  private constructor();
-  private readonly __resultType: (value: T) => T;
-  static borrowed(slot?: DynComRawMemory | null, nullable?: boolean): UnsafeHandleOutput<DynComRawPointer | null>;
-  static closeHandle(slot?: DynComRawMemory | null, nullable?: boolean): UnsafeHandleOutput<UnsafeOwnedPointer | null>;
-  static destroyIcon(slot?: DynComRawMemory | null, nullable?: boolean): UnsafeHandleOutput<UnsafeOwnedPointer | null>;
-  static deleteObject(slot?: DynComRawMemory | null, nullable?: boolean): UnsafeHandleOutput<UnsafeOwnedPointer | null>;
-  static rawResponsibility(slot?: DynComRawMemory | null, nullable?: boolean): UnsafeHandleOutput<DynComRawPointer | null>;
-  takeFailurePointer(): DynComRawPointer;
-}
-
-export declare class UnsafeInterfaceReplacementResult {
+export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase {
   private constructor();
   readonly previous: DynComRawOwnedComPointer | null;
   readonly current: DynComRawOwnedComPointer | null;
   release(): void;
+  dispose(): void;
 }
 
-export declare class UnsafeInterfaceReplacement {
-  private constructor();
-  static consumesOld(owner: DynComRawOwnedComPointer, iid: WinGuid, slot?: DynComRawMemory | null): UnsafeInterfaceReplacement;
-  static preservesOld(owner: DynComRawOwnedComPointer, iid: WinGuid, slot?: DynComRawMemory | null): UnsafeInterfaceReplacement;
-  static unchanged(owner: DynComRawOwnedComPointer, iid: WinGuid, slot?: DynComRawMemory | null): UnsafeInterfaceReplacement;
+export interface UnsafeFailureOutput {
+  readonly parameter: string;
+  readonly mode: 'raw' | 'borrowed';
+  readonly pointer: DynComRawPointer;
+  takeFailurePointer(): DynComRawPointer;
+}
+
+export interface DynComUnsafeError extends DynComError {
+  readonly unsafeOutputs?: readonly UnsafeFailureOutput[];
 }
 "#
-    .replace("__DYNWINRT_RAW_RUNTIME_IMPORT__", &raw_runtime_import);
+    .replace("__DYNWINRT_UNSAFE_RUNTIME_IMPORT__", &raw_runtime_import);
     vec![
         ("unsafe/runtime.js".into(), js),
         ("unsafe/runtime.d.ts".into(), dts),
@@ -2570,6 +3254,7 @@ export declare class UnsafeInterfaceReplacement {
 
 #[cfg(test)]
 mod tests {
+    use super::super::plan::UnsafeOutputSource;
     use super::*;
     use crate::codegen::com::capability::MetadataFileIdentity;
     use crate::codegen::com::unsafe_ir::windows_relative_path_key;
@@ -2810,29 +3495,34 @@ mod tests {
             "_nativeArgs",
             "_manualRecord1",
             "DynComRaw",
-            "__prepareStrategy",
+            "__preparePointerOutput",
             "_unsafeOutputs",
         ] {
             let error = parameter_fixture(&[name], true).unwrap_err();
             assert!(error.contains("collides with generated binding"), "{error}");
         }
+        // When a positional parameter is named `options`, the trailing required
+        // options argument automatically avoids collision as `unsafeOptions`.
         let output = generate_unsafe_interface_files_with_identity(
             &interface(vec![method(
                 "GetPointer",
                 3,
                 vec![param(
-                    "returnOutput",
+                    "options",
                     raw(RawNativeType::U32, 0),
                     RawParamDirection::In,
                 )],
                 raw(RawNativeType::Void, 1),
             )]),
             identity(),
-        );
-        let error = output.unwrap_err();
+        )
+        .expect("options fallback should succeed");
+        let js = output.js.unwrap();
+        let dts = output.dts.unwrap();
+        assert!(js.contains("getPointer(options, unsafeOptions)"), "{js}");
         assert!(
-            error.contains("JavaScript binding `returnOutput`"),
-            "{error}"
+            dts.contains("getPointer<const O extends DirectPointerOutputOption<'borrowed' | 'raw'>>(options: number, unsafeOptions: O): PointerOutputResult<O>;"),
+            "{dts}"
         );
     }
 
@@ -2880,16 +3570,43 @@ mod tests {
         let js = output.js.as_deref().expect("executable JavaScript");
         let dts = output.dts.as_deref().expect("executable declarations");
         assert!(js.contains("getURL()"));
-        assert!(js.contains("allocate(value)"));
-        assert!(js.contains("__prepareStrategy(value, 'UnsafePointerOutput'"));
-        assert!(js.contains("__failStrategy(_prepared[_index])"));
+        assert!(js.contains("allocate(options)"));
+        assert!(js.contains("__preparePointerOutput(options, \"value\""));
+        assert!(js.contains("__failStrategy(_prepared[_index], _dispatch)"));
         assert!(js.contains("__finishStrategy(_manualRecord0)"));
+        assert!(js.contains("dispose() { this.release(); }"));
+        assert!(js.contains("Symbol.dispose"));
         assert!(
-            dts.contains("allocate<T0>(value: UnsafePointerOutput<T0>): readonly [number, T0]")
+            dts.contains(
+                "allocate<const O extends PointerOutputOption<'raw' | 'borrowed' | 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'safeArray' | 'com'>>(options: O): { readonly returnValue: number; readonly value: PointerOutputResult<O> };"
+            ),
+            "{dts}"
         );
+        assert!(dts.contains("export declare class ITestUnsafe extends _ComDisposableBase"));
+        assert!(dts.contains("dispose(): void;"));
         assert!(!js.contains("useRecord("));
         assert!(!js.contains("implementation"));
         assert!(dts.contains("private constructor()"));
+        for legacy in [
+            "UnsafePointee",
+            "UnsafeCountedBuffer",
+            "UnsafeRawCall",
+            "UnsafePointerOutput",
+            "UnsafeHandleOutput",
+            "UnsafeInterfaceReplacement\"",
+            "UnsafeInterfaceReplacement,",
+            "UnsafeInterfaceReplacement<",
+            "UnsafeInterfaceReplacement ",
+        ] {
+            assert!(
+                !js.contains(legacy),
+                "unexpected legacy {legacy} in JS:\n{js}"
+            );
+            assert!(
+                !dts.contains(legacy),
+                "unexpected legacy {legacy} in DTS:\n{dts}"
+            );
+        }
         assert_eq!(
             output
                 .support
@@ -2966,12 +3683,18 @@ mod tests {
         crate::codegen::project::set_import_name(&previous);
 
         for content in [output.js.unwrap(), output.dts.unwrap()] {
-            assert!(content.contains("\"../../../dist/com-unsafe-raw.js\""));
-            assert!(!content.contains("@microsoft/dynwinrt/com/unsafe/raw"));
+            assert!(
+                content.contains("\"../../../dist/com-unsafe.js\""),
+                "{content}"
+            );
+            assert!(!content.contains("@microsoft/dynwinrt/com/unsafe"));
         }
         for (_, content) in runtime {
-            assert!(content.contains("\"../../dist/com-unsafe-raw.js\""));
-            assert!(!content.contains("@microsoft/dynwinrt/com/unsafe/raw"));
+            assert!(
+                content.contains("\"../../dist/com-unsafe.js\""),
+                "{content}"
+            );
+            assert!(!content.contains("@microsoft/dynwinrt/com/unsafe"));
         }
     }
 
@@ -3221,13 +3944,28 @@ mod tests {
         assert!(js.contains("returns(DynCom.pointerType())"));
         assert!(js.contains("DynComRawPointer.fromAddress(DynCom.asPointerBigint(_out[0]))"));
         assert!(!js.contains("returnsVoid()"));
-        assert!(dts.contains("getBufferPointer<T0>(returnOutput: UnsafePointerOutput<T0>): T0"));
-        assert!(dts.contains("getStatusPointer<T0>(returnOutput: UnsafePointerOutput<T0>): T0"));
-        assert!(dts.contains("getHwnd<T0>(returnOutput: UnsafeHandleOutput<T0>): T0"));
+        assert!(
+            dts.contains(
+                "getBufferPointer<const O extends DirectPointerOutputOption<'borrowed' | 'raw'>>(options: O): PointerOutputResult<O>;"
+            ),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(
+                "getStatusPointer<const O extends DirectPointerOutputOption<'borrowed' | 'raw'>>(options: O): PointerOutputResult<O>;"
+            ),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(
+                "getHwnd<const O extends DirectHandleOutputOption<'borrowed' | 'raw'>>(options: O): HandleOutputResult<O>;"
+            ),
+            "{dts}"
+        );
         assert!(output.support.methods.iter().all(|m| {
             m.strategy_requirements
                 .iter()
-                .all(|req| req.strategy != "UnsafeRawCall")
+                .all(|req| req.strategy != "unmodeledManualContract")
         }));
     }
 
@@ -3374,13 +4112,28 @@ mod tests {
 
         let output = render_unsafe_interface_plan(&plan).unwrap();
         let dts = output.dts.as_deref().unwrap();
-        assert!(dts.contains("getName<T0>(ppwszName: UnsafePointerOutput<T0>): T0"));
-        assert!(dts.contains("getDC<T0>(phdc: UnsafeHandleOutput<T0>): T0"));
-        assert!(dts.contains("getVariantArray<T0>(ppsaValues: UnsafePointerOutput<T0>): T0"));
+        assert!(
+            dts.contains(
+                "getName<const O extends PointerOutputOption<'coTaskMem' | 'localAlloc' | 'globalAlloc' | 'borrowed' | 'raw'>>(options: O): PointerOutputResult<O>;"
+            ),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(
+                "getDC<const O extends HandleOutputOption<'borrowed' | 'raw'>>(options: O): HandleOutputResult<O>;"
+            ),
+            "{dts}"
+        );
+        assert!(
+            dts.contains(
+                "getVariantArray<const O extends PointerOutputOption<'safeArray' | 'borrowed' | 'raw'>>(options: O): PointerOutputResult<O>;"
+            ),
+            "{dts}"
+        );
         assert!(output.support.methods.iter().all(|m| {
             m.strategy_requirements
                 .iter()
-                .all(|req| req.strategy != "UnsafeRawCall")
+                .all(|req| req.strategy != "unmodeledManualContract")
         }));
         let get_dc_req = &output.support.methods[1].strategy_requirements[0];
         assert_eq!(
@@ -3390,7 +4143,7 @@ mod tests {
     }
 
     #[test]
-    fn js_v1_allowed_modes_never_advertise_unimplemented_handle_factories() {
+    fn js_v2_handle_allowed_modes_enable_all_six_core_cleanups_and_keep_hdc_closed() {
         let make_handle_out = |ns: &str, name: &str| RawComType {
             native_type: RawNativeType::Named {
                 namespace: ns.into(),
@@ -3424,18 +4177,66 @@ mod tests {
                 )],
                 raw(RawNativeType::Void, 0),
             ),
+            method(
+                "GetDC",
+                5,
+                vec![param(
+                    "hdc",
+                    make_handle_out("Windows.Win32.Graphics.Gdi", "HDC"),
+                    RawParamDirection::Out,
+                )],
+                raw(RawNativeType::Void, 0),
+            ),
         ]);
         let output = generate_unsafe_interface_files_with_identity(&meta, identity()).unwrap();
-        let js = output.js.as_deref().unwrap();
-        assert!(!js.contains("regCloseKey"));
-        assert!(!js.contains("destroyMenu"));
-        for method in &output.support.methods {
-            let modes = method.strategy_requirements[0]
+        let dts = output.dts.as_deref().unwrap();
+        assert!(
+            dts.contains("HandleOutputOption<'regCloseKey' | 'borrowed' | 'raw'>"),
+            "{dts}"
+        );
+        assert!(
+            dts.contains("HandleOutputOption<'destroyMenu' | 'borrowed' | 'raw'>"),
+            "{dts}"
+        );
+        assert!(
+            dts.contains("HandleOutputOption<'borrowed' | 'raw'>"),
+            "{dts}"
+        );
+        assert_eq!(
+            output.support.methods[0].strategy_requirements[0]
                 .allowed_modes
                 .as_ref()
-                .unwrap();
-            assert_eq!(modes, &vec!["borrowed".to_string(), "raw".to_string()]);
-            for mode in modes {
+                .unwrap(),
+            &vec![
+                "regCloseKey".to_string(),
+                "borrowed".to_string(),
+                "raw".to_string(),
+            ]
+        );
+        assert_eq!(
+            output.support.methods[1].strategy_requirements[0]
+                .allowed_modes
+                .as_ref()
+                .unwrap(),
+            &vec![
+                "destroyMenu".to_string(),
+                "borrowed".to_string(),
+                "raw".to_string(),
+            ]
+        );
+        assert_eq!(
+            output.support.methods[2].strategy_requirements[0]
+                .allowed_modes
+                .as_ref()
+                .unwrap(),
+            &vec!["borrowed".to_string(), "raw".to_string()]
+        );
+        for method in &output.support.methods {
+            for mode in method.strategy_requirements[0]
+                .allowed_modes
+                .as_ref()
+                .unwrap()
+            {
                 assert!(JS_IMPLEMENTED_HANDLE_MODES.contains(&mode.as_str()));
             }
         }
@@ -3463,21 +4264,25 @@ mod tests {
                 .js
                 .as_deref()
                 .unwrap()
-                .contains("UnsafePointerOutput")
+                .contains("__preparePointerOutput(options")
         );
         assert!(
             output
                 .dts
                 .as_deref()
                 .unwrap()
-                .contains("allocate<T0>(value: UnsafePointerOutput<T0>): readonly [number, T0]",)
+                .contains(
+                    "allocate<const O extends PointerOutputOption<'raw' | 'borrowed' | 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'safeArray' | 'com'>>(options: O): { readonly returnValue: number; readonly value: PointerOutputResult<O> };"
+                ),
+            "{}",
+            output.dts.as_deref().unwrap()
         );
         assert_eq!(output.metadata_complete_methods, 0);
         assert_eq!(output.manual_methods, 1);
         assert_eq!(output.support.methods[0].status, "raw_manual_contract");
         assert_eq!(
             output.support.methods[0].strategy_requirements[0].strategy,
-            "UnsafePointerOutput"
+            "pointerOutput"
         );
     }
 
@@ -3589,7 +4394,11 @@ mod tests {
             .1;
         assert!(cjs.contains("require('./contoso/a/IFooUnsafe.js').IFooUnsafe"));
         assert!(esm.contains("export { IFooUnsafe } from './contoso/a/IFooUnsafe.js'"));
-        assert_eq!(esm, dts);
+        assert!(dts.contains(
+            "export { UnsafeOwnedPointer, UnsafeInterfaceReplacementResult } from './runtime.js';"
+        ));
+        assert!(dts.contains("export type { ComProjectionConstructor, PointerOwnershipMode"));
+        assert!(dts.contains("export { IFooUnsafe } from './contoso/a/IFooUnsafe.js';"));
     }
 
     #[test]
@@ -3694,21 +4503,62 @@ mod tests {
             .find(|(path, _)| path == "unsafe/runtime.d.ts")
             .unwrap()
             .1;
-        assert!(js.contains("const outputState = new WeakMap()"));
-        assert!(js.contains("function __prepareStrategy("));
-        assert!(js.contains("function __prepareDirectOutput("));
+        assert!(js.contains("require(\"@microsoft/dynwinrt/com/unsafe\")"));
+        assert!(dts.contains("from \"@microsoft/dynwinrt/com/unsafe\""));
+        assert!(js.contains("function snapshotPlainObject("));
+        assert!(js.contains("function __preparePointee("));
+        assert!(js.contains("function __prepareCountedBuffer("));
+        assert!(js.contains("function __preparePointerOutput("));
+        assert!(js.contains("function __prepareDirectPointerOutput("));
+        assert!(js.contains("function __prepareHandleOutput("));
+        assert!(js.contains("function __prepareDirectHandleOutput("));
+        assert!(js.contains("function __prepareReplacement("));
+        assert!(js.contains("function __prepareMultiOutputOptions("));
         assert!(js.contains("function __finishDirectOutput("));
         assert!(js.contains("function __validateStrategySpans("));
+        assert!(js.contains("DynComRaw.__transferForDispatch("));
+        assert!(js.contains("DynComRaw.__rollbackTransfer("));
         assert!(js.contains("const ownedFinalizer = new FinalizationRegistry("));
         assert!(js.contains("safeArray: pointer => DynComRawCleanup.safeArrayDestroy(pointer)"));
+        assert!(js.contains("regCloseKey: pointer => DynComRawCleanup.regCloseKey(pointer)"));
+        assert!(js.contains("deleteDC: pointer => DynComRawCleanup.deleteDC(pointer)"));
+        assert!(js.contains("destroyMenu: pointer => DynComRawCleanup.destroyMenu(pointer)"));
+        assert!(js.contains("Symbol.dispose"));
         assert!(!js.contains("__testRunOwnedFinalizer"));
         assert!(!js.contains("__testCreateOwnedPointer"));
         assert!(!dts.contains("prepare("));
         assert!(!dts.contains("finish("));
         assert!(!dts.contains("failure("));
-        assert!(dts.contains("static safeArray("));
+        assert!(dts.contains("export type PointerOutputOption<"));
+        assert!(dts.contains("export type HandleOutputOption<"));
+        assert!(dts.contains("export type PointerOutputResult<"));
+        assert!(dts.contains("export type HandleOutputResult<"));
         assert!(dts.contains("takeFailurePointer(): DynComRawPointer"));
-        assert!(dts.contains("private readonly __resultType: (value: T) => T"));
+        assert!(dts.contains("export declare class UnsafeOwnedPointer extends _ComDisposableBase"));
+        assert!(dts.contains(
+            "export declare class UnsafeInterfaceReplacementResult extends _ComDisposableBase"
+        ));
+        for legacy in [
+            "UnsafePointee",
+            "UnsafeCountedBuffer",
+            "UnsafeRawCall",
+            "UnsafePointerOutput",
+            "UnsafeHandleOutput",
+            "UnsafeInterfaceReplacement\"",
+            "UnsafeInterfaceReplacement ",
+            "UnsafeInterfaceReplacement,",
+            "UnsafeInterfaceReplacement;",
+            "UnsafeInterfaceReplacement{",
+        ] {
+            assert!(
+                !js.contains(legacy),
+                "unexpected legacy {legacy} in runtime.js"
+            );
+            assert!(
+                !dts.contains(legacy),
+                "unexpected legacy {legacy} in runtime.d.ts"
+            );
+        }
 
         let package = render_unsafe_package_files(&[]).unwrap();
         let index = &package
@@ -3716,8 +4566,15 @@ mod tests {
             .find(|(path, _)| path == "unsafe/index.js")
             .unwrap()
             .1;
-        assert!(!index.contains("__prepareStrategy"));
+        assert!(!index.contains("__preparePointerOutput"));
         assert!(!index.contains("__runOwnedFinalizerForTest"));
+        assert!(!index.contains("UnsafePointee"));
+        assert!(!index.contains("UnsafePointerOutput"));
+        assert!(!index.contains("UnsafeHandleOutput"));
+        assert!(!index.contains("UnsafeCountedBuffer"));
+        assert!(!index.contains("UnsafeRawCall"));
+        assert!(index.contains("exports.UnsafeOwnedPointer"));
+        assert!(index.contains("exports.UnsafeInterfaceReplacementResult"));
     }
 
     #[test]
@@ -3762,9 +4619,9 @@ mod tests {
                 .map(|requirement| requirement.strategy.clone())
                 .collect::<Vec<_>>()
         };
-        assert!(!strategies(&single).contains(&"UnsafeInterfaceReplacement".into()));
-        assert_eq!(strategies(&double), vec!["UnsafeInterfaceReplacement"]);
-        assert!(!strategies(&triple).contains(&"UnsafeInterfaceReplacement".into()));
+        assert!(!strategies(&single).contains(&"interfaceReplacement".into()));
+        assert_eq!(strategies(&double), vec!["interfaceReplacement"]);
+        assert!(!strategies(&triple).contains(&"interfaceReplacement".into()));
         assert!(
             single
                 .js
@@ -3777,7 +4634,14 @@ mod tests {
                 .js
                 .as_deref()
                 .unwrap()
-                .contains("addIn(DynCom.pointerType())")
+                .contains("__prepareReplacement(value, \"value\", {\"defaultIid\":\"30000000-0000-0000-c000-000000000046\",\"nullable\":false})")
+        );
+        assert!(
+            double
+                .dts
+                .as_deref()
+                .unwrap()
+                .contains("replace(value: InterfaceReplacementOptions, unrelated: DynComRawMemory | DynComRawPointer): UnsafeInterfaceReplacementResult;")
         );
         assert!(
             triple
@@ -3820,9 +4684,9 @@ mod tests {
         let requirements = &output.support.methods[0].strategy_requirements;
         assert_eq!(requirements.len(), 1);
         assert_eq!(requirements[0].parameter_index, Some(0));
-        assert_eq!(requirements[0].strategy, "UnsafeCountedBuffer");
+        assert_eq!(requirements[0].strategy, "countedBuffer");
         assert!(output.dts.as_deref().unwrap().contains(
-            "copy(buffer: UnsafeCountedBuffer, unrelated: DynWinRtValue | { readonly nativeValue: DynWinRtValue }): void"
+            "copy(buffer: DynComRawMemory, unrelated: DynWinRtValue | { readonly nativeValue: DynWinRtValue }): void"
         ));
     }
 
@@ -3883,7 +4747,7 @@ mod tests {
             .iter()
             .find(|requirement| requirement.parameter_name.as_deref() == Some("known"))
             .unwrap();
-        assert_eq!(known.strategy, "UnsafePointee");
+        assert_eq!(known.strategy, "pointee");
         assert_eq!(known.direction.as_deref(), Some("inout"));
         assert_eq!(known.nullable, Some(false));
         let layouts = known.pointee_layouts.as_ref().unwrap();
@@ -3897,7 +4761,7 @@ mod tests {
             .iter()
             .find(|requirement| requirement.parameter_name.as_deref() == Some("unknown"))
             .unwrap();
-        assert_eq!(unknown.strategy, "UnsafePointee");
+        assert_eq!(unknown.strategy, "pointee");
         assert_eq!(unknown.direction.as_deref(), Some("out"));
         assert!(
             unknown
@@ -3909,9 +4773,13 @@ mod tests {
         );
 
         let js = output.js.as_deref().unwrap();
-        assert!(js.contains("__prepareStrategy(known, 'UnsafePointee'"));
-        assert!(js.contains("__prepareWritableStorage(actual, 'actual'"));
+        let dts = output.dts.as_deref().unwrap();
+        assert!(js.contains("__preparePointee(known, \"known\""));
+        assert!(js.contains("__prepareWritableStorage(actual, \"actual\""));
         assert!(js.contains("\"direction\":\"inout\""));
         assert!(js.contains("\"size\":8"));
+        assert!(dts.contains(
+            "write(known: DynComRawMemory, unknown: DynComRawMemory, actual: DynComRawMemory): void"
+        ));
     }
 }

@@ -2818,6 +2818,7 @@ mod tests {
         let mut array_iid = raw_guid_param("iid", 1);
         array_iid.native_array = Some(crate::com_metadata::RawArrayRelation {
             count_param_index: Some(0),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -2869,6 +2870,7 @@ mod tests {
         ]);
         in_out.native_array = Some(crate::com_metadata::RawArrayRelation {
             count_param_index: Some(2),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,

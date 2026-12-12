@@ -173,7 +173,7 @@ impl RawComReference {
     Ok(self.lock_value()?.is_none())
   }
 
-  fn transfer_to_memory(&self, memory: &RawAllocation, offset: usize) -> napi::Result<()> {
+  fn transfer_to_memory(&self, memory: &RawAllocation, offset: usize) -> napi::Result<usize> {
     self.ensure_owner_thread()?;
     let leased_slot = {
       let mut value = self.lock_value()?;
@@ -195,7 +195,7 @@ impl RawComReference {
             unreachable!("unique RawComSlot on owner thread cannot gain a lease under lock")
           }
         }
-        return Ok(());
+        return Ok(address);
       }
       slot.clone()
     };
@@ -203,13 +203,13 @@ impl RawComReference {
     // An invocation lease is active: acquire the destination's `+1` COM
     // reference outside the mutex before publishing to memory or disarming `self`.
     let transferred = (*leased_slot.value).clone();
+    let transferred_address = transferred.as_raw() as usize;
     let result = {
       let mut value = self.lock_value()?;
       match value.as_ref() {
-        Some(current) if Arc::ptr_eq(current, &leased_slot) => {
-          let address = transferred.as_raw() as usize;
-          memory.write_usize(offset, address).map(|()| value.take())
-        }
+        Some(current) if Arc::ptr_eq(current, &leased_slot) => memory
+          .write_usize(offset, transferred_address)
+          .map(|()| value.take()),
         _ => Err(napi::Error::from_reason(
           "Raw COM reference has been consumed or released",
         )),
@@ -220,7 +220,7 @@ impl RawComReference {
         std::mem::forget(transferred);
         drop(disarmed);
         drop(leased_slot);
-        Ok(())
+        Ok(transferred_address)
       }
       Err(error) => {
         drop(transferred);
@@ -228,6 +228,45 @@ impl RawComReference {
         Err(error)
       }
     }
+  }
+
+  fn rollback_from_memory(
+    &self,
+    memory: &RawAllocation,
+    offset: usize,
+    expected_address: usize,
+  ) -> napi::Result<()> {
+    self.ensure_owner_thread()?;
+    if expected_address == 0 {
+      return Err(napi::Error::from_reason(
+        "Transfer rollback requires a non-null recorded COM address",
+      ));
+    }
+    memory.validate_live()?;
+    let mut value = self.lock_value()?;
+    if value.is_some() {
+      return Err(napi::Error::from_reason(
+        "Cannot roll back transfer into an already-live Raw COM reference",
+      ));
+    }
+    let slot_address = memory.read_usize(offset)?;
+    if slot_address != expected_address {
+      return Err(napi::Error::from_reason(
+        "Transfer rollback slot contents do not match the recorded transfer receipt",
+      ));
+    }
+    memory.write_usize(offset, 0)?;
+    // Safety: `expected_address` is the exact `+1` COM interface pointer that
+    // `transfer_to_memory` wrote into `(memory, offset)` for this exact
+    // dispatch session, native dispatch has not entered, the slot has now been
+    // zeroed, and `self` holds no active COM pointer.
+    let restored = unsafe {
+      IUnknown::from_raw(std::ptr::with_exposed_provenance_mut::<c_void>(
+        slot_address,
+      ))
+    };
+    *value = Some(RawComSlot::new(self.owner_thread, restored));
+    Ok(())
   }
 
   fn finalize_owner(&self) {
@@ -417,6 +456,108 @@ fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Resu
   Ok(value)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferDispatchPhase {
+  Preparing,
+  InFlight,
+  AbortedBeforeEntry,
+  Entered,
+}
+
+struct TransferReceipt {
+  owner: Arc<RawComReference>,
+  memory: Arc<RawAllocation>,
+  offset: usize,
+  slot_phys: usize,
+  address: usize,
+  consumed: bool,
+}
+
+struct TransferDispatchInner {
+  phase: TransferDispatchPhase,
+  receipts: Vec<TransferReceipt>,
+}
+
+native_class! {
+  pub struct DynComRawTransferDispatch {
+    owner_thread: ThreadId,
+    inner: std::cell::RefCell<TransferDispatchInner>,
+  }
+}
+
+impl DynComRawTransferDispatch {
+  fn new() -> Self {
+    Self {
+      owner_thread: std::thread::current().id(),
+      inner: std::cell::RefCell::new(TransferDispatchInner {
+        phase: TransferDispatchPhase::Preparing,
+        receipts: Vec::new(),
+      }),
+    }
+  }
+
+  fn ensure_owner_thread(&self) -> napi::Result<()> {
+    if std::thread::current().id() == self.owner_thread {
+      Ok(())
+    } else {
+      Err(napi::Error::from_reason(
+        "Raw COM transfer dispatch state used from a different thread",
+      ))
+    }
+  }
+
+  fn borrow_inner(&self) -> napi::Result<std::cell::Ref<'_, TransferDispatchInner>> {
+    self.ensure_owner_thread()?;
+    self
+      .inner
+      .try_borrow()
+      .map_err(|_| napi::Error::from_reason("Raw COM transfer dispatch state is currently busy"))
+  }
+
+  fn borrow_inner_mut(&self) -> napi::Result<std::cell::RefMut<'_, TransferDispatchInner>> {
+    self.ensure_owner_thread()?;
+    self
+      .inner
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Raw COM transfer dispatch state is currently busy"))
+  }
+
+  fn seal_entered(&self) {
+    if let Ok(mut inner) = self.inner.try_borrow_mut() {
+      inner.phase = TransferDispatchPhase::Entered;
+      for receipt in &mut inner.receipts {
+        receipt.consumed = true;
+      }
+    }
+  }
+}
+
+struct DispatchFlightGuard<'a> {
+  dispatch: &'a DynComRawTransferDispatch,
+  armed: bool,
+}
+
+impl<'a> DispatchFlightGuard<'a> {
+  fn new(dispatch: &'a DynComRawTransferDispatch) -> Self {
+    Self {
+      dispatch,
+      armed: true,
+    }
+  }
+
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl Drop for DispatchFlightGuard<'_> {
+  fn drop(&mut self) {
+    if self.armed {
+      self.dispatch.seal_entered();
+    }
+  }
+}
+
 native_class! {
   pub struct DynComRaw;
 }
@@ -431,6 +572,143 @@ impl DynComRaw {
   #[napi(js_name = "__validateExactOutputSlot")]
   pub fn validate_exact_output_slot(memory: &DynComRawMemory) -> napi::Result<()> {
     memory.allocation.validate_exact_output_slot()
+  }
+
+  #[napi(js_name = "__createTransferDispatch")]
+  pub fn create_transfer_dispatch() -> DynComRawTransferDispatch {
+    DynComRawTransferDispatch::new()
+  }
+
+  #[napi(js_name = "__transferDispatchEntered")]
+  pub fn transfer_dispatch_entered(dispatch: &DynComRawTransferDispatch) -> napi::Result<bool> {
+    Ok(dispatch.borrow_inner()?.phase == TransferDispatchPhase::Entered)
+  }
+
+  #[napi(js_name = "__transferForDispatch")]
+  pub fn transfer_for_dispatch(
+    dispatch: &DynComRawTransferDispatch,
+    owner: &DynComRawOwnedComPointer,
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    let offset = optional_offset(offset, "__transferForDispatch() offset")?;
+    let mut inner = dispatch.borrow_inner_mut()?;
+    if inner.phase != TransferDispatchPhase::Preparing {
+      return Err(napi::Error::from_reason(
+        "Cannot transfer ownership into a dispatch state that is no longer preparing",
+      ));
+    }
+    let width = std::mem::size_of::<usize>();
+    memory.allocation.checked_offset(offset, width)?;
+    let slot_phys = memory.allocation.pointer_address(offset)?;
+    let slot_end = slot_phys
+      .checked_add(width)
+      .ok_or_else(|| napi::Error::from_reason("__transferForDispatch() slot span overflowed"))?;
+    for receipt in &inner.receipts {
+      if receipt.consumed {
+        continue;
+      }
+      if Arc::ptr_eq(&receipt.owner, &owner.state) {
+        return Err(napi::Error::from_reason(
+          "Raw COM owner already has an active transfer receipt for this dispatch",
+        ));
+      }
+      let existing_end = receipt
+        .slot_phys
+        .checked_add(width)
+        .expect("validated active transfer slot span");
+      if slot_phys < existing_end && receipt.slot_phys < slot_end {
+        return Err(napi::Error::from_reason(
+          "Transfer destination slot overlaps an active transfer receipt for this dispatch",
+        ));
+      }
+    }
+    let address = owner.state.transfer_to_memory(&memory.allocation, offset)?;
+    inner.receipts.push(TransferReceipt {
+      owner: Arc::clone(&owner.state),
+      memory: Arc::clone(&memory.allocation),
+      offset,
+      slot_phys,
+      address,
+      consumed: false,
+    });
+    Ok(())
+  }
+
+  #[napi(js_name = "__rollbackTransfer")]
+  pub fn rollback_transfer(
+    dispatch: &DynComRawTransferDispatch,
+    owner: &DynComRawOwnedComPointer,
+    memory: &DynComRawMemory,
+    offset: Option<Either<BigInt, f64>>,
+  ) -> napi::Result<()> {
+    let offset = optional_offset(offset, "__rollbackTransfer() offset")?;
+    let expected_address = {
+      let mut inner = dispatch.borrow_inner_mut()?;
+      if !matches!(
+        inner.phase,
+        TransferDispatchPhase::Preparing | TransferDispatchPhase::AbortedBeforeEntry
+      ) {
+        return Err(napi::Error::from_reason(
+          "Cannot roll back transfer after native dispatch has started or entered",
+        ));
+      }
+      let receipt = inner
+        .receipts
+        .iter_mut()
+        .find(|receipt| {
+          !receipt.consumed
+            && Arc::ptr_eq(&receipt.owner, &owner.state)
+            && Arc::ptr_eq(&receipt.memory, &memory.allocation)
+            && receipt.offset == offset
+        })
+        .ok_or_else(|| {
+          napi::Error::from_reason(
+            "No active transfer receipt matches this dispatch state, owner, and slot",
+          )
+        })?;
+      receipt.consumed = true;
+      receipt.address
+    };
+    owner
+      .state
+      .rollback_from_memory(&memory.allocation, offset, expected_address)
+  }
+
+  #[napi(js_name = "__invokeAllTrackedTransfer")]
+  pub fn invoke_all_tracked_transfer_js(
+    env: Env,
+    method: &crate::com::DynComMethodHandle,
+    obj: &DynWinRTValue,
+    args: Vec<&DynWinRTValue>,
+    dispatch: &DynComRawTransferDispatch,
+  ) -> napi::Result<Vec<DynWinRTValue>> {
+    {
+      let mut inner = dispatch.borrow_inner_mut()?;
+      if inner.phase != TransferDispatchPhase::Preparing {
+        return Err(napi::Error::from_reason(
+          "Transfer dispatch state is single-use and has already been dispatched",
+        ));
+      }
+      inner.phase = TransferDispatchPhase::InFlight;
+    }
+    let mut guard = DispatchFlightGuard::new(dispatch);
+    let inner_dispatch = DynComRaw::create_dispatch_state();
+    let result = DynComRaw::invoke_all_tracked_js(env, method, obj, args, &inner_dispatch);
+    let entered = DynComRaw::dispatch_entered(&inner_dispatch);
+    {
+      let mut inner = dispatch.borrow_inner_mut()?;
+      if entered {
+        inner.phase = TransferDispatchPhase::Entered;
+        for receipt in &mut inner.receipts {
+          receipt.consumed = true;
+        }
+      } else {
+        inner.phase = TransferDispatchPhase::AbortedBeforeEntry;
+      }
+    }
+    guard.disarm();
+    result
   }
 }
 
@@ -507,6 +785,24 @@ impl DynComRawCleanup {
     })
   }
 
+  fn reg_close_key_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    cleanup_external_ui_handle(env, pointer, "regCloseKey", |address| unsafe {
+      dynwinrt::com::raw::reg_close_key(address)
+    })
+  }
+
+  fn destroy_menu_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    cleanup_external_ui_handle(env, pointer, "destroyMenu", |address| unsafe {
+      dynwinrt::com::raw::destroy_menu(address)
+    })
+  }
+
+  fn delete_dc_impl(env: Option<Env>, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    cleanup_external_ui_handle(env, pointer, "deleteDC", |address| unsafe {
+      dynwinrt::com::raw::delete_dc(address)
+    })
+  }
+
   #[cfg(test)]
   fn local_free(pointer: &mut DynComRawPointer) -> napi::Result<()> {
     Self::local_free_impl(None, pointer)
@@ -551,6 +847,21 @@ impl DynComRawCleanup {
   #[cfg(test)]
   fn delete_object(pointer: &mut DynComRawPointer) -> napi::Result<()> {
     Self::delete_object_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn reg_close_key(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::reg_close_key_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn destroy_menu(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::destroy_menu_impl(None, pointer)
+  }
+
+  #[cfg(test)]
+  fn delete_dc(pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::delete_dc_impl(None, pointer)
   }
 }
 
@@ -626,6 +937,21 @@ impl DynComRawCleanup {
   #[napi(js_name = "deleteObject")]
   pub fn delete_object_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
     Self::delete_object_impl(Some(env), pointer)
+  }
+
+  #[napi(js_name = "regCloseKey")]
+  pub fn reg_close_key_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::reg_close_key_impl(Some(env), pointer)
+  }
+
+  #[napi(js_name = "destroyMenu")]
+  pub fn destroy_menu_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::destroy_menu_impl(Some(env), pointer)
+  }
+
+  #[napi(js_name = "deleteDC")]
+  pub fn delete_dc_js(env: Env, pointer: &mut DynComRawPointer) -> napi::Result<()> {
+    Self::delete_dc_impl(Some(env), pointer)
   }
 }
 
@@ -824,7 +1150,10 @@ impl DynComRawOwnedComPointer {
     offset: Option<Either<BigInt, f64>>,
   ) -> napi::Result<()> {
     let offset = optional_offset(offset, "transferTo() offset")?;
-    self.state.transfer_to_memory(&memory.allocation, offset)
+    self
+      .state
+      .transfer_to_memory(&memory.allocation, offset)
+      .map(|_| ())
   }
 
   #[napi(js_name = "intoManaged")]
@@ -6274,5 +6603,143 @@ mod tests {
       drop(leases);
       assert_eq!(destroyed.load(AtomicOrdering::SeqCst), 1);
     }
+  }
+
+  #[test]
+  fn transfer_dispatch_rollback_restores_owner_in_place_and_enforces_receipt_invariants() {
+    let mut object = RawTrackedComObject {
+      vtable: &RAW_TRACKED_VTABLE,
+      addrefs: AtomicU32::new(0),
+      releases: AtomicU32::new(0),
+    };
+    let managed = raw_tracked_managed(&mut object);
+
+    // 1. Happy path: transfer -> rollback in Preparing phase restores exact owner in place.
+    let owner = DynComRawOwnedComPointer::add_ref(&managed).unwrap();
+    let expected_addr = owner.address().unwrap().get_u64().1 as usize;
+    let slot = raw_memory(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+    let dispatch = DynComRaw::create_transfer_dispatch();
+    assert!(!DynComRaw::transfer_dispatch_entered(&dispatch).unwrap());
+
+    DynComRaw::transfer_for_dispatch(&dispatch, &owner, &slot, None).unwrap();
+    assert!(owner.released().unwrap());
+    assert_eq!(slot.allocation.read_usize(0).unwrap(), expected_addr);
+    assert_eq!(object.releases.load(AtomicOrdering::Relaxed), 0);
+
+    // Duplicate transfer on same owner or overlapping slot is rejected.
+    let other_owner = DynComRawOwnedComPointer::add_ref(&managed).unwrap();
+    let other_slot = raw_memory(std::mem::size_of::<usize>(), std::mem::align_of::<usize>());
+    assert!(DynComRaw::transfer_for_dispatch(&dispatch, &owner, &other_slot, None).is_err());
+    assert!(DynComRaw::transfer_for_dispatch(&dispatch, &other_owner, &slot, None).is_err());
+
+    // Wrong owner / wrong slot / wrong offset / wrong dispatch state all reject rollback.
+    let unrelated_dispatch = DynComRaw::create_transfer_dispatch();
+    assert!(DynComRaw::rollback_transfer(&unrelated_dispatch, &owner, &slot, None).is_err());
+    assert!(DynComRaw::rollback_transfer(&dispatch, &other_owner, &slot, None).is_err());
+    assert!(DynComRaw::rollback_transfer(&dispatch, &owner, &other_slot, None).is_err());
+    assert!(DynComRaw::rollback_transfer(&dispatch, &owner, &slot, Some(number(1))).is_err());
+
+    // Exact matching receipt rolls back in place and zeroes slot without touching refcount.
+    DynComRaw::rollback_transfer(&dispatch, &owner, &slot, None).unwrap();
+    assert!(!owner.released().unwrap());
+    assert_eq!(owner.address().unwrap().get_u64().1 as usize, expected_addr);
+    assert_eq!(slot.allocation.read_usize(0).unwrap(), 0);
+    assert_eq!(object.releases.load(AtomicOrdering::Relaxed), 0);
+
+    // Double rollback is rejected (one-shot receipt).
+    assert!(DynComRaw::rollback_transfer(&dispatch, &owner, &slot, None).is_err());
+
+    // 2. AbortedBeforeEntry allows rollback of existing receipt, rejects new transfers.
+    let aborted = DynComRaw::create_transfer_dispatch();
+    DynComRaw::transfer_for_dispatch(&aborted, &owner, &slot, None).unwrap();
+    aborted.borrow_inner_mut().unwrap().phase = TransferDispatchPhase::AbortedBeforeEntry;
+    assert!(DynComRaw::transfer_for_dispatch(&aborted, &other_owner, &other_slot, None).is_err());
+    DynComRaw::rollback_transfer(&aborted, &owner, &slot, None).unwrap();
+    assert!(!owner.released().unwrap());
+
+    // 3. InFlight and Entered permanently reject rollback.
+    let in_flight = DynComRaw::create_transfer_dispatch();
+    DynComRaw::transfer_for_dispatch(&in_flight, &owner, &slot, None).unwrap();
+    in_flight.borrow_inner_mut().unwrap().phase = TransferDispatchPhase::InFlight;
+    assert!(DynComRaw::rollback_transfer(&in_flight, &owner, &slot, None).is_err());
+    in_flight.seal_entered();
+    assert!(DynComRaw::transfer_dispatch_entered(&in_flight).unwrap());
+    assert!(DynComRaw::rollback_transfer(&in_flight, &owner, &slot, None).is_err());
+    // Clean up the transferred +1 still in `slot` from the simulated InFlight/Entered test.
+    let mut transferred = slot.read_pointer(number(0)).unwrap();
+    slot
+      .write_pointer(number(0), &DynComRawPointer::null())
+      .unwrap();
+    DynComRawOwnedComPointer::assume_transferred(&mut transferred, None)
+      .unwrap()
+      .release()
+      .unwrap();
+
+    // 4. Tampered slot pointer before rollback is rejected without forging IUnknown::from_raw.
+    let tampered_owner = DynComRawOwnedComPointer::add_ref(&managed).unwrap();
+    let tampered_dispatch = DynComRaw::create_transfer_dispatch();
+    DynComRaw::transfer_for_dispatch(&tampered_dispatch, &tampered_owner, &slot, None).unwrap();
+    let saved_addr = slot.allocation.read_usize(0).unwrap();
+    slot.allocation.write_usize(0, 0xdead_beef).unwrap();
+    assert!(
+      DynComRaw::rollback_transfer(&tampered_dispatch, &tampered_owner, &slot, None).is_err()
+    );
+    assert!(tampered_owner.released().unwrap());
+    slot.allocation.write_usize(0, 0).unwrap();
+    let mut cleanup_saved = external_pointer(saved_addr);
+    DynComRawOwnedComPointer::assume_transferred(&mut cleanup_saved, None)
+      .unwrap()
+      .release()
+      .unwrap();
+
+    other_owner.release().unwrap();
+    managed.release().unwrap();
+    assert_eq!(
+      object.releases.load(AtomicOrdering::Relaxed),
+      object.addrefs.load(AtomicOrdering::Relaxed) + 1
+    );
+  }
+
+  #[test]
+  fn raw_cleanup_supports_all_six_core_handle_cleanups_and_retains_on_failure() {
+    use windows::Win32::{
+      Graphics::Gdi::CreateCompatibleDC,
+      System::Registry::{RegOpenKeyExW, HKEY_CURRENT_USER, KEY_READ},
+      UI::WindowsAndMessaging::CreatePopupMenu,
+    };
+
+    // RegCloseKey valid + invalid retryable
+    let mut key = windows::Win32::System::Registry::HKEY::default();
+    unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, None, Some(0), KEY_READ, &mut key) }
+      .ok()
+      .unwrap();
+    let mut key_ptr = external_pointer(key.0 as usize);
+    DynComRawCleanup::reg_close_key(&mut key_ptr).unwrap();
+    assert!(DynComRawCleanup::reg_close_key(&mut key_ptr).is_err());
+
+    let mut bad_key = external_pointer(0x1234_567b);
+    assert!(DynComRawCleanup::reg_close_key(&mut bad_key).is_err());
+    assert_eq!(bad_key.address_bits().unwrap(), 0x1234_567b);
+
+    // DestroyMenu valid + invalid retryable
+    let menu = unsafe { CreatePopupMenu() }.unwrap();
+    let mut menu_ptr = external_pointer(menu.0 as usize);
+    DynComRawCleanup::destroy_menu(&mut menu_ptr).unwrap();
+    assert!(DynComRawCleanup::destroy_menu(&mut menu_ptr).is_err());
+
+    let mut bad_menu = external_pointer(0x0bad_f00d);
+    assert!(DynComRawCleanup::destroy_menu(&mut bad_menu).is_err());
+    assert_eq!(bad_menu.address_bits().unwrap(), 0x0bad_f00d);
+
+    // DeleteDC valid + invalid retryable
+    let dc = unsafe { CreateCompatibleDC(None) };
+    assert!(!dc.is_invalid());
+    let mut dc_ptr = external_pointer(dc.0 as usize);
+    DynComRawCleanup::delete_dc(&mut dc_ptr).unwrap();
+    assert!(DynComRawCleanup::delete_dc(&mut dc_ptr).is_err());
+
+    let mut bad_dc = external_pointer(0x0bad_cafe);
+    assert!(DynComRawCleanup::delete_dc(&mut bad_dc).is_err());
+    assert_eq!(bad_dc.address_bits().unwrap(), 0x0bad_cafe);
   }
 }
