@@ -60,7 +60,8 @@ pub(crate) fn map_raw_error(error: dynwinrt::com::raw::RawError) -> PyErr {
         RawErrorKind::InvalidArgument | RawErrorKind::OutOfBounds => {
             PyValueError::new_err(error.into_message())
         }
-        RawErrorKind::Released
+        RawErrorKind::InvalidState
+        | RawErrorKind::Released
         | RawErrorKind::WrongThread
         | RawErrorKind::Poisoned
         | RawErrorKind::AllocationFailed => PyRuntimeError::new_err(error.into_message()),
@@ -1796,6 +1797,13 @@ impl DynComRawMemory {
 
     fn release(&self) -> PyResult<()> {
         self.allocation.release().map_err(map_raw_error)
+    }
+
+    #[pyo3(signature = (allow_cross_thread = false))]
+    fn _invalidate_for_owner_cleanup(&self, allow_cross_thread: bool) -> PyResult<()> {
+        self.allocation
+            .invalidate_external_if_unleased(allow_cross_thread)
+            .map_err(map_raw_error)
     }
 
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {

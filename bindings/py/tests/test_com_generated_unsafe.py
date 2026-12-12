@@ -84,6 +84,12 @@ gdi32.GetObjectW.restype = ctypes.c_int
 gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
 gdi32.DeleteObject.restype = wintypes.BOOL
 
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.CreateMenu.argtypes = []
+user32.CreateMenu.restype = ctypes.c_void_p
+user32.IsMenu.argtypes = [ctypes.c_void_p]
+user32.IsMenu.restype = wintypes.BOOL
+
 
 def _resolve_win32_winmd() -> Path | None:
     env = os.environ.get("DYNWINRT_WIN32_WINMD")
@@ -265,6 +271,25 @@ _IEXTRACT_IMAGE_PROTOS: tuple[Any, ...] = (
         ctypes.c_void_p,
     ),  # 3 GetLocation
     _wf(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),  # 4 Extract
+)
+
+_IEXTRACT_ICON_W_PROTOS: tuple[Any, ...] = (
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ),  # 3 GetIconLocation
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_uint32,
+    ),  # 4 Extract
 )
 
 _IDXGI_OBJECT_PROTOS: tuple[Any, ...] = (
@@ -615,6 +640,7 @@ def generated_unsafe_pkg(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "Windows.Win32.Devices.Fax.IStillImageW",
         "Windows.Win32.Data.Xml.XmlLite.IXmlReader",
         "Windows.Win32.UI.Shell.IExtractImage",
+        "Windows.Win32.UI.Shell.IExtractIconW",
     ]
     res = subprocess.run(
         [
@@ -666,6 +692,7 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
         "UnsafeOwnedMemoryView",
         "UnsafeOwnedPointer",
         "UnsafeInterfaceReplacementResult",
+        "UnsafeFailedHandle",
         "UnsafeFailureOutput",
         "DynComUnsafeError",
         "DynComUnsafeExceptionGroup",
@@ -703,6 +730,8 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
         cu.HandleOutput()  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         cu.UnsafeOwnedMemoryView()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        cu.UnsafeFailedHandle()  # type: ignore[call-arg]
 
 
 def test_resolve_codegen_bin_honors_env_and_fails_if_invalid(
@@ -1069,6 +1098,361 @@ def test_release_extracted_preserves_failure_output_and_detaches_finalizer(
     assert taken.address == raw_block
     assert rec.claimed
     ole32.CoTaskMemFree(taken.address)
+
+
+def test_derived_pointer_dispatch_lease_blocks_reentrant_owner_and_view_release(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+    from com.unsafe import IHostMallocUnsafe
+    from dynwinrt.com.abi import DynComInterface, DynComMethodSig, DynComType
+    from dynwinrt.com.unsafe import DynComRaw
+
+    def worker() -> None:
+        freed = [0]
+        raw_block = ole32.CoTaskMemAlloc(64)
+        assert raw_block
+
+        def tracked_free(ptr: DynComRawPointer) -> None:
+            freed[0] += 1
+            ole32.CoTaskMemFree(ptr.address)
+
+        owned = rt.UnsafeOwnedPointer(
+            rt._TOKEN,
+            DynComRawPointer.from_address(raw_block),
+            "co_task_mem",
+            tracked_free,
+        )
+        view = owned.view(64, 8)
+        derived_ptr = view.pointer(0)
+        slice_ptr = view.slice(8, 16, 8).pointer(0)
+
+        owner_errs: list[RuntimeError] = []
+        view_errs: list[RuntimeError] = []
+        seen_addrs: list[int] = []
+
+        def on_free(_this: int, p_mem: int) -> int:
+            seen_addrs.append(p_mem)
+            # Re-entrant release of BOTH `owned` and `view` MUST fail closed while
+            # the native call holds an active RawInvocationLease via `derived_ptr` / `slice_ptr`!
+            try:
+                owned.release()
+            except RuntimeError as exc:
+                owner_errs.append(exc)
+            try:
+                view.release()
+            except RuntimeError as exc:
+                view_errs.append(exc)
+            assert freed[0] == 0
+            return S_OK
+
+        hm_fixture = _FullVtableComObject(
+            str(IHostMallocUnsafe.IID),
+            _IHOST_MALLOC_PROTOS,
+            {5: on_free},
+        )
+        hm_raw = hm_fixture.adopt_as_com_value()
+        try:
+            with IHostMallocUnsafe.from_value(hm_raw) as hm:
+                # 1. Passing derived `view.pointer(0)` directly to a generated `*Unsafe` method!
+                hm.free(derived_ptr)
+                assert seen_addrs == [raw_block]
+                assert len(owner_errs) == 1
+                assert len(view_errs) == 1
+                assert freed[0] == 0
+                assert not owned.released
+
+                # 2. Passing derived `slice.pointer(0).to_value()` directly to `DynComMethodHandle.invoke`!
+                iface = DynComInterface("IHostMallocLeaseProbe", IHostMallocUnsafe.IID)
+                iface = iface.add_method_at(
+                    5, "free", DynComMethodSig().add_in(DynComType.data_pointer()).hresult()
+                )
+                iface.method(5).invoke(hm.raw_value, [slice_ptr.to_value()])
+                assert seen_addrs == [raw_block, raw_block + 8]
+                assert len(owner_errs) == 2
+                assert len(view_errs) == 2
+                assert freed[0] == 0
+
+            # Once all native calls return, `owned.release()` succeeds and invalidates all pointers!
+            owned.release()
+            assert freed[0] == 1
+            assert owned.released
+            assert view.is_released
+            with pytest.raises(RuntimeError):
+                _ = derived_ptr.address
+            with pytest.raises(RuntimeError):
+                _ = slice_ptr.address
+        finally:
+            hm_raw.release()
+
+    _run_in_sta(worker)
+
+
+def test_cross_thread_gc_finalization_invalidates_derived_pointers_without_error(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+    from com.unsafe import IHostMallocUnsafe
+
+    unraisable_errors: list[Any] = []
+    orig_hook = sys.unraisablehook
+
+    def capture_unraisable(args: Any) -> None:
+        unraisable_errors.append(args)
+
+    sys.unraisablehook = capture_unraisable
+    try:
+        # (a) Drop last ref to `owned` on a DIFFERENT OS thread while derived `view.pointer(0)`
+        #     and `slice.pointer(0)` survive on the creator thread -> cleanly invalidates both
+        #     and invokes cleanup without raising in the weakref finalizer!
+        freed = [0]
+        raw_block = ole32.CoTaskMemAlloc(64)
+        assert raw_block
+
+        def tracked_free(ptr: DynComRawPointer) -> None:
+            freed[0] += 1
+            ole32.CoTaskMemFree(ptr.address)
+
+        owned: Any = rt.UnsafeOwnedPointer(
+            rt._TOKEN,
+            DynComRawPointer.from_address(raw_block),
+            "co_task_mem",
+            tracked_free,
+        )
+        derived_ptr = owned.view(64, 8).pointer(0)
+        slice_ptr = owned.view(64, 8).slice(8, 16, 8).pointer(0)
+        assert derived_ptr.address == raw_block
+        assert slice_ptr.address == raw_block + 8
+
+        handoff: list[Any] = [owned]
+        del owned
+
+        def drop_on_foreign_thread() -> None:
+            handoff.clear()
+            gc.collect()
+
+        t = threading.Thread(target=drop_on_foreign_thread)
+        t.start()
+        t.join(timeout=15)
+        assert not t.is_alive()
+
+        assert unraisable_errors == [], f"finalizer raised unraisable error: {unraisable_errors}"
+        assert freed[0] == 1
+        with pytest.raises(RuntimeError):
+            _ = derived_ptr.address
+        with pytest.raises(RuntimeError):
+            _ = slice_ptr.address
+
+        # (b) Cross-thread GC finalization while an active native call holds a lease on
+        #     `derived_ptr` MUST NOT free native memory!
+        def leased_worker() -> None:
+            leased_freed = [0]
+            raw_block2 = ole32.CoTaskMemAlloc(64)
+            assert raw_block2
+
+            def tracked_free2(ptr: DynComRawPointer) -> None:
+                leased_freed[0] += 1
+                ole32.CoTaskMemFree(ptr.address)
+
+            owned2: Any = rt.UnsafeOwnedPointer(
+                rt._TOKEN,
+                DynComRawPointer.from_address(raw_block2),
+                "co_task_mem",
+                tracked_free2,
+            )
+            derived_ptr2 = owned2.view(64, 8).pointer(0)
+            handoff2: list[Any] = [owned2]
+            del owned2
+
+            def on_free_during_foreign_gc(_this: int, _p_mem: int) -> int:
+                def drop_while_leased() -> None:
+                    handoff2.clear()
+                    gc.collect()
+
+                bg = threading.Thread(target=drop_while_leased)
+                bg.start()
+                bg.join(timeout=15)
+                assert not bg.is_alive()
+                # Finalizer MUST see the active RawInvocationLease and refuse to free!
+                assert leased_freed[0] == 0
+                return S_OK
+
+            hm_fixture = _FullVtableComObject(
+                str(IHostMallocUnsafe.IID),
+                _IHOST_MALLOC_PROTOS,
+                {5: on_free_during_foreign_gc},
+            )
+            hm_raw = hm_fixture.adopt_as_com_value()
+            try:
+                with IHostMallocUnsafe.from_value(hm_raw) as hm:
+                    hm.free(derived_ptr2)
+                assert leased_freed[0] == 0
+            finally:
+                hm_raw.release()
+                # Manually free the intentionally retained allocation once the lease dropped.
+                ole32.CoTaskMemFree(raw_block2)
+
+        _run_in_sta(leased_worker)
+        assert unraisable_errors == [], f"finalizer raised unraisable error: {unraisable_errors}"
+    finally:
+        sys.unraisablehook = orig_hook
+
+
+def test_multi_output_failed_handle_single_owner_transfer_and_retry(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+    from com.unsafe import (
+        DynComUnsafeError,
+        DynComUnsafeExceptionGroup,
+        HandleOutput,
+        IExtractIconWUnsafe,
+        UnsafeFailedHandle,
+    )
+    from dynwinrt.com.unsafe import adopt_owned_handle
+
+    # (a) Real generated multi-output handle method (`IExtractIconWUnsafe.extract`):
+    #     output #1 (`phicon_large`) adopts a `DynComOwnedHandle`, output #2 (`phicon_small`)
+    #     is null (`nullable=False`) -> rollback calls `phicon_large.release()` which fails ->
+    #     single-owner `UnsafeFailedHandle` preserved on `.failed_handles` (NEVER a raw pointer!).
+    def worker() -> None:
+        def on_extract(
+            _this: int,
+            _psz_file: int,
+            _idx: int,
+            phicon_large: Any,
+            phicon_small: Any,
+            _icon_size: int,
+        ) -> int:
+            phicon_large[0] = 0xDEADBEEF
+            phicon_small[0] = 0
+            return S_OK
+
+        icon_fixture = _FullVtableComObject(
+            str(IExtractIconWUnsafe.IID),
+            _IEXTRACT_ICON_W_PROTOS,
+            {4: on_extract},
+        )
+        icon_raw = icon_fixture.adopt_as_com_value()
+        file_buf = ctypes.create_unicode_buffer("shell32.dll")
+        try:
+            with IExtractIconWUnsafe.from_value(icon_raw) as extractor:
+                with pytest.raises(DynComUnsafeExceptionGroup) as eg_info:
+                    extractor.extract(
+                        DynComRawPointer.from_address(ctypes.addressof(file_buf)),
+                        0,
+                        32,
+                        phicon_large=HandleOutput.owned("DestroyIcon"),
+                        phicon_small=HandleOutput.owned("DestroyIcon", nullable=False),
+                    )
+                eg = eg_info.value
+                assert isinstance(eg, ExceptionGroup)
+                assert len(eg.exceptions) == 2
+                assert isinstance(eg.exceptions[0], DynComUnsafeError)
+                # No fabricated raw pointer claimant!
+                assert eg.unsafe_outputs == ()
+                assert eg.exceptions[0].unsafe_outputs == ()
+                # Single-owner UnsafeFailedHandle preserves the original DynComOwnedHandle!
+                assert len(eg.failed_handles) == 1
+                assert eg.exceptions[0].failed_handles == eg.failed_handles
+                fh = eg.failed_handles[0]
+                assert isinstance(fh, UnsafeFailedHandle)
+                assert fh.parameter == "phiconLarge"
+                assert fh.cleanup == "DestroyIcon"
+                assert fh.value == 0xDEADBEEF
+                assert not fh.claimed
+                assert not hasattr(fh, "pointer")
+                taken = fh.take()
+                assert isinstance(taken, DynComOwnedHandle)
+                assert taken.value == 0xDEADBEEF
+                assert taken.cleanup_kind == "DestroyIcon"
+                assert fh.claimed
+                with pytest.raises(RuntimeError, match="already been taken"):
+                    fh.take()
+        finally:
+            icon_raw.release()
+
+    _run_in_sta(worker)
+
+    # (b) Real retryable Win32 handle (`HMENU` via `CreateMenu`/`DestroyMenu`, thread-affine):
+    #     rollback fails on a foreign thread, transfers the EXACT single `DynComOwnedHandle`
+    #     once (concurrent `.take()` race has exactly 1 winner), and owner-thread retry destroys it!
+    hmenu = user32.CreateMenu()
+    assert hmenu
+    assert user32.IsMenu(hmenu)
+    owned_menu = adopt_owned_handle(hmenu, "DestroyMenu")
+    captured_group: list[Any] = []
+
+    def fail_rollback_on_foreign_thread() -> None:
+        unsafe_outs: list[Any] = []
+        failed_handles: list[Any] = []
+        cleanup_errs: list[BaseException] = []
+        try:
+            rt.release_extracted(None, owned_menu, unsafe_outs, failed_handles)
+        except BaseException as exc:
+            cleanup_errs.append(exc)
+        primary = rt.attach_unsafe_outputs(
+            RuntimeError("sibling output extraction failed"),
+            unsafe_outs,
+            failed_handles,
+        )
+        captured_group.append(
+            rt.combine_cleanup_errors(
+                primary,
+                cleanup_errs,
+                "Multi-output handle rollback failed",
+                unsafe_outs,
+                failed_handles,
+            )
+        )
+
+    ft = threading.Thread(target=fail_rollback_on_foreign_thread)
+    ft.start()
+    ft.join(timeout=15)
+    assert not ft.is_alive()
+
+    eg2 = captured_group[0]
+    assert isinstance(eg2, DynComUnsafeExceptionGroup)
+    assert eg2.unsafe_outputs == ()
+    assert len(eg2.failed_handles) == 1
+    fh2 = eg2.failed_handles[0]
+    assert fh2.cleanup == "DestroyMenu"
+    assert not fh2.claimed
+
+    # 8 concurrent threads race on `fh2.take()` -> exactly ONE winner receiving `owned_menu`!
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    winners: list[DynComOwnedHandle] = []
+    losers: list[RuntimeError] = []
+    lock = threading.Lock()
+
+    def racer() -> None:
+        barrier.wait()
+        try:
+            h = fh2.take()
+            with lock:
+                winners.append(h)
+        except RuntimeError as exc:
+            with lock:
+                losers.append(exc)
+
+    threads = [threading.Thread(target=racer) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert len(winners) == 1
+    assert len(losers) == n_threads - 1
+    assert winners[0] is owned_menu
+    assert fh2.claimed
+    assert not owned_menu.is_released
+
+    # Retry cleanup on the owning thread -> succeeds cleanly and destroys the real HMENU!
+    winners[0].release()
+    assert owned_menu.is_released
+    assert user32.IsMenu(hmenu) == 0
 
 
 # ======================================================================

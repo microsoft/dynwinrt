@@ -54,6 +54,7 @@ pub const PY_UNSAFE_RUNTIME_PUBLIC_EXPORTS: &[&str] = &[
     "PointerOutput",
     "PointerOwnership",
     "ReplacementMode",
+    "UnsafeFailedHandle",
     "UnsafeFailureOutput",
     "UnsafeInterfaceReplacementResult",
     "UnsafeOwnedMemoryView",
@@ -2388,6 +2389,7 @@ fn render_py_manual_method(
         "        except BaseException as _finish_error:\n\
          \x20           _cleanup_errors = []\n\
          \x20           _unsafe_outputs = []\n\
+         \x20           _failed_handles: list[Any] = []\n\
          \x20           for _rec in reversed(_prepared):\n\
          \x20               try:\n\
          \x20                   fail_record(_rec, _dispatch, _unsafe_outputs)\n\
@@ -2395,12 +2397,12 @@ fn render_py_manual_method(
          \x20                   _cleanup_errors.append(_cleanup)\n\
          \x20           for _src_rec, _val in reversed(_extracted):\n\
          \x20               try:\n\
-         \x20                   release_extracted(_src_rec, _val, _unsafe_outputs)\n\
+         \x20                   release_extracted(_src_rec, _val, _unsafe_outputs, _failed_handles)\n\
          \x20               except BaseException as _cleanup:\n\
          \x20                   _cleanup_errors.append(_cleanup)\n\
-         \x20           _primary = attach_unsafe_outputs(_finish_error, _unsafe_outputs)\n\
+         \x20           _primary = attach_unsafe_outputs(_finish_error, _unsafe_outputs, _failed_handles)\n\
          \x20           if _cleanup_errors:\n\
-         \x20               raise combine_cleanup_errors(_primary, _cleanup_errors, \"Unsafe result extraction and cleanup both failed\", _unsafe_outputs) from _primary\n\
+         \x20               raise combine_cleanup_errors(_primary, _cleanup_errors, \"Unsafe result extraction and cleanup both failed\", _unsafe_outputs, _failed_handles) from _primary\n\
          \x20           if _primary is _finish_error:\n\
          \x20               raise\n\
          \x20           raise _primary from _finish_error\n",
@@ -2754,6 +2756,7 @@ __all__ = [
     "PointerOutput",
     "PointerOwnership",
     "ReplacementMode",
+    "UnsafeFailedHandle",
     "UnsafeFailureOutput",
     "UnsafeInterfaceReplacementResult",
     "UnsafeOwnedMemoryView",
@@ -2900,6 +2903,7 @@ class _OwnedPointerState:
         "released",
         "finalized",
         "closing",
+        "owner_thread_id",
         "lock",
         "memories",
         "active_dispatches",
@@ -2910,6 +2914,7 @@ class _OwnedPointerState:
     released: bool
     finalized: bool
     closing: bool
+    owner_thread_id: int
     lock: threading.RLock
     memories: list[DynComRawMemory]
     active_dispatches: int
@@ -2926,9 +2931,22 @@ class _OwnedPointerState:
         self.released = False
         self.finalized = False
         self.closing = False
+        self.owner_thread_id = threading.get_ident()
         self.lock = threading.RLock()
         self.memories = []
         self.active_dispatches = 0
+
+
+def _prune_released_memories(state: _OwnedPointerState) -> None:
+    kept: list[DynComRawMemory] = []
+    for mem in state.memories:
+        try:
+            if not mem.is_released:
+                kept.append(mem)
+        except RuntimeError:
+            # Foreign-thread root views remain tracked until cross-thread finalization.
+            kept.append(mem)
+    state.memories = kept
 
 
 def _finalize_owned_state(state: _OwnedPointerState) -> bool:
@@ -2936,14 +2954,21 @@ def _finalize_owned_state(state: _OwnedPointerState) -> bool:
         if state.released or state.finalized:
             return state.released
         state.closing = True
-        state.finalized = True
-        for child_mem in list(state.memories):
-            if not child_mem.is_released:
-                try:
-                    child_mem.release()
-                except BaseException:
-                    pass
+        for idx, child_mem in enumerate(list(state.memories)):
+            try:
+                cast(Any, child_mem)._invalidate_for_owner_cleanup(True)
+            except BaseException:
+                # An active RawInvocationLease pins this view or a derived pointer;
+                # never free native memory while leased.
+                state.memories = state.memories[idx:]
+                state.closing = False
+                return False
         state.memories.clear()
+        state.finalized = True
+        if state.ownership == "safe_array" and threading.get_ident() != state.owner_thread_id:
+            # SAFEARRAY may contain apartment-affine COM pointers; do not destroy
+            # cross-apartment from a foreign GC thread.
+            return False
         try:
             state.cleanup(state.pointer)
             state.released = True
@@ -2958,16 +2983,19 @@ class UnsafeOwnedMemoryView:
 
     Holds a strong reference to its owning `UnsafeOwnedPointer` so GC cannot
     finalize the native allocation while any view or slice remains reachable.
-    All derived `DynComRawMemory` instances are tracked directly on
-    `_OwnedPointerState` (zero Python references, zero GC cycles) and
-    invalidated before native free — including when a caller retains only a
-    derived `view.pointer(0)` across GC of `owned`.
+    Root `DynComRawMemory` instances are tracked directly on `_OwnedPointerState`
+    (zero Python references, zero GC cycles) and atomically invalidated via
+    `RawAllocation::invalidate_external_if_unleased` before native free —
+    blocking release while any active native call leases the view, a slice, or
+    a derived `view.pointer(0)`, and cleanly invalidating detached pointers
+    even during cross-thread GC finalization.
     """
 
-    __slots__ = ("_owner", "_state", "_memory")
+    __slots__ = ("_owner", "_state", "_memory", "_is_root")
     _owner: UnsafeOwnedPointer
     _state: _OwnedPointerState
     _memory: DynComRawMemory
+    _is_root: bool
 
     def __init__(
         self,
@@ -2975,12 +3003,14 @@ class UnsafeOwnedMemoryView:
         owner: UnsafeOwnedPointer,
         state: _OwnedPointerState,
         memory: DynComRawMemory,
+        is_root: bool,
     ) -> None:
         if token is not _TOKEN:
             raise TypeError("UnsafeOwnedMemoryView cannot be constructed directly")
         object.__setattr__(self, "_owner", owner)
         object.__setattr__(self, "_state", state)
         object.__setattr__(self, "_memory", memory)
+        object.__setattr__(self, "_is_root", is_root)
 
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError("UnsafeOwnedMemoryView is immutable")
@@ -3017,9 +3047,7 @@ class UnsafeOwnedMemoryView:
         with state.lock:
             mem = self._live_memory()
             sub_mem = mem.slice(offset, size, alignment)
-            state.memories = [m for m in state.memories if not m.is_released]
-            state.memories.append(sub_mem)
-            return UnsafeOwnedMemoryView(_TOKEN, self._owner, state, sub_mem)
+            return UnsafeOwnedMemoryView(_TOKEN, self._owner, state, sub_mem, False)
 
     def pointer(self, offset: SupportsIndex = 0) -> DynComRawPointer:
         return self._live_memory().pointer(offset)
@@ -3111,15 +3139,15 @@ class UnsafeOwnedMemoryView:
     def release(self) -> None:
         state = self._state
         with state.lock:
-            if self._memory.is_released:
-                state.memories = [m for m in state.memories if not m.is_released]
-                return
             if state.active_dispatches > 0:
                 raise RuntimeError(
                     "Cannot release UnsafeOwnedMemoryView while a native call is active"
                 )
-            self._memory.release()
-            state.memories = [m for m in state.memories if not m.is_released]
+            if self._is_root:
+                cast(Any, self._memory)._invalidate_for_owner_cleanup(False)
+                _prune_released_memories(state)
+            else:
+                self._memory.release()
 
     def __enter__(self) -> UnsafeOwnedMemoryView:
         mem = self._live_memory()
@@ -3187,10 +3215,10 @@ class UnsafeOwnedPointer:
         with state.lock:
             if state.released or state.finalized or state.closing:
                 raise RuntimeError("UnsafeOwnedPointer has been released")
-            state.memories = [m for m in state.memories if not m.is_released]
+            _prune_released_memories(state)
             mem = DynComRawMemory.from_unsafe_pointer(state.pointer, size, alignment)
             state.memories.append(mem)
-            return UnsafeOwnedMemoryView(_TOKEN, self, state, mem)
+            return UnsafeOwnedMemoryView(_TOKEN, self, state, mem, True)
 
     def release(self) -> None:
         state = self._state
@@ -3199,21 +3227,21 @@ class UnsafeOwnedPointer:
                 return
             if state.finalized:
                 raise RuntimeError("UnsafeOwnedPointer finalizer has already run")
+            if state.ownership == "safe_array" and threading.get_ident() != state.owner_thread_id:
+                raise RuntimeError(
+                    "UnsafeOwnedPointer(ownership='safe_array') must be released on its owning thread"
+                )
             if state.active_dispatches > 0:
                 raise RuntimeError(
                     "Cannot release UnsafeOwnedPointer while a derived UnsafeOwnedMemoryView is active in a native call"
                 )
             state.closing = True
             try:
-                remaining: list[DynComRawMemory] = []
                 for idx, child_mem in enumerate(list(state.memories)):
-                    if child_mem.is_released:
-                        continue
                     try:
-                        child_mem.release()
+                        cast(Any, child_mem)._invalidate_for_owner_cleanup(False)
                     except BaseException:
-                        remaining.extend(state.memories[idx:])
-                        state.memories = [m for m in remaining if not m.is_released]
+                        state.memories = state.memories[idx:]
                         raise
                 state.memories.clear()
                 state.cleanup(state.pointer)
@@ -3401,28 +3429,101 @@ class UnsafeFailureOutput:
             return ptr
 
 
+@final
+class UnsafeFailedHandle:
+    """Thread-safe single-use claim wrapper retaining the original `DynComOwnedHandle`
+    when rollback release fails, preventing duplicate handle claimants."""
+
+    __slots__ = ("_parameter", "_cleanup", "_value", "_handle", "_claimed", "_lock")
+    _parameter: str
+    _cleanup: OwnedHandleCleanup
+    _value: int
+    _handle: DynComOwnedHandle | None
+    _claimed: bool
+    _lock: threading.Lock
+
+    def __init__(
+        self,
+        token: object,
+        parameter: str,
+        cleanup: OwnedHandleCleanup,
+        handle: DynComOwnedHandle,
+    ) -> None:
+        if token is not _TOKEN:
+            raise TypeError("UnsafeFailedHandle cannot be constructed directly")
+        try:
+            handle_val = handle.value
+        except RuntimeError:
+            handle_val = 0
+        object.__setattr__(self, "_parameter", parameter)
+        object.__setattr__(self, "_cleanup", cleanup)
+        object.__setattr__(self, "_value", handle_val)
+        object.__setattr__(self, "_handle", handle)
+        object.__setattr__(self, "_claimed", False)
+        object.__setattr__(self, "_lock", threading.Lock())
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("UnsafeFailedHandle is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("UnsafeFailedHandle is immutable")
+
+    @property
+    def parameter(self) -> str:
+        return self._parameter
+
+    @property
+    def cleanup(self) -> OwnedHandleCleanup:
+        return self._cleanup
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @property
+    def claimed(self) -> bool:
+        with self._lock:
+            return self._claimed
+
+    def take(self) -> DynComOwnedHandle:
+        with self._lock:
+            if self._claimed or self._handle is None:
+                raise RuntimeError(
+                    f"UnsafeFailedHandle for {self._parameter!r} has already been taken"
+                )
+            handle = self._handle
+            object.__setattr__(self, "_claimed", True)
+            object.__setattr__(self, "_handle", None)
+            return handle
+
+
 class DynComUnsafeError(OSError):
-    """COM/unsafe failure preserving signed HRESULT `winerror` and dirty failure outputs."""
+    """COM/unsafe failure preserving signed HRESULT `winerror`, dirty outputs, and failed handles."""
 
     unsafe_outputs: tuple[UnsafeFailureOutput, ...]
+    failed_handles: tuple[UnsafeFailedHandle, ...]
 
     def __init__(
         self,
         *args: Any,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = (),
+        failed_handles: tuple[UnsafeFailedHandle, ...] = (),
     ) -> None:
         super().__init__(*args)
         self.unsafe_outputs = tuple(unsafe_outputs)
+        self.failed_handles = tuple(failed_handles)
 
 
 class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
     """ExceptionGroup raised when native failure and unsafe cleanup both fail.
 
-    Preserves take-once `unsafe_outputs` directly on the group as well as on
-    the primary `DynComUnsafeError` child exception so callers can always retry cleanup.
+    Preserves take-once `unsafe_outputs` and single-owner `failed_handles` directly
+    on the group as well as on the primary `DynComUnsafeError` child exception so
+    callers can always inspect and retry cleanup cleanly.
     """
 
     unsafe_outputs: tuple[UnsafeFailureOutput, ...]
+    failed_handles: tuple[UnsafeFailedHandle, ...]
 
     def __new__(
         cls,
@@ -3430,9 +3531,11 @@ class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
         exceptions: Sequence[Exception],
         *,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = (),
+        failed_handles: tuple[UnsafeFailedHandle, ...] = (),
     ) -> DynComUnsafeExceptionGroup:
         obj = super().__new__(cls, message, list(exceptions))
         obj.unsafe_outputs = tuple(unsafe_outputs)
+        obj.failed_handles = tuple(failed_handles)
         return obj
 
     def __init__(
@@ -3441,6 +3544,7 @@ class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
         exceptions: Sequence[Exception],
         *,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = (),
+        failed_handles: tuple[UnsafeFailedHandle, ...] = (),
     ) -> None:
         pass
 
@@ -3453,6 +3557,7 @@ class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
             self.message,
             excs,
             unsafe_outputs=self.unsafe_outputs,
+            failed_handles=self.failed_handles,
         )
 
 
@@ -4501,11 +4606,28 @@ def finish_record(rec: _PreparedRecord) -> Any:
             rec.phase = "finished"
             return _project_com_value(managed, rec.as_type)
         if rec.mode in _HANDLE_CLEANUPS:
-            owned_handle = adopt_owned_handle(ptr.address, rec.mode)
+            extracted = _take_output_pointer(rec)
             try:
-                _take_output_pointer(rec)
-            except BaseException:
-                owned_handle.release()
+                owned_handle = adopt_owned_handle(extracted.address, rec.mode)
+            except BaseException as exc:
+                rec.phase = "failed"
+                try:
+                    _HANDLE_CLEANUPS[rec.mode](extracted)
+                except BaseException as cleanup_exc:
+                    mode_h: Any = rec.mode
+                    recovery = UnsafeFailureOutput(
+                        _TOKEN,
+                        rec.name,
+                        mode_h,
+                        DynComRawPointer.from_address(extracted.address),
+                    )
+                    primary = attach_unsafe_outputs(exc, [recovery])
+                    raise combine_cleanup_errors(
+                        primary,
+                        [cleanup_exc],
+                        "Handle output adoption and cleanup both failed",
+                        [recovery],
+                    ) from primary
                 raise
             rec.phase = "finished"
             return owned_handle
@@ -4703,6 +4825,7 @@ def release_extracted(
     src_rec: _PreparedRecord | None,
     value: Any,
     unsafe_outputs: list[UnsafeFailureOutput],
+    failed_handles: list[UnsafeFailedHandle] | None = None,
 ) -> None:
     if value is None:
         return
@@ -4752,16 +4875,13 @@ def release_extracted(
     if isinstance(value, DynComOwnedHandle):
         if value.is_released:
             return
-        handle_addr = value.value
         cleanup_kind: Any = value.cleanup_kind
         try:
             value.release()
         except BaseException:
-            if handle_addr != 0:
-                unsafe_outputs.append(
-                    UnsafeFailureOutput(
-                        _TOKEN, param, cleanup_kind, DynComRawPointer.from_address(handle_addr)
-                    )
+            if not value.is_released and failed_handles is not None:
+                failed_handles.append(
+                    UnsafeFailedHandle(_TOKEN, param, cleanup_kind, value)
                 )
             raise
         return
@@ -4817,13 +4937,16 @@ def cleanup_exact_owned_interface_output(
 def attach_unsafe_outputs(
     error: BaseException,
     outputs: Sequence[UnsafeFailureOutput],
+    failed_handles: Sequence[UnsafeFailedHandle] = (),
 ) -> BaseException:
-    if not outputs:
+    if not outputs and not failed_handles:
         return error
     if isinstance(error, DynComUnsafeError):
         frozen = (*error.unsafe_outputs, *outputs)
+        frozen_handles = (*error.failed_handles, *failed_handles)
     else:
         frozen = tuple(outputs)
+        frozen_handles = tuple(failed_handles)
     if isinstance(error, OSError):
         winerror = getattr(error, "winerror", None)
         strerror = error.strerror if error.strerror is not None else str(error)
@@ -4836,6 +4959,7 @@ def attach_unsafe_outputs(
                     winerror,
                     error.filename2,
                     unsafe_outputs=frozen,
+                    failed_handles=frozen_handles,
                 )
             else:
                 wrapped = DynComUnsafeError(
@@ -4844,6 +4968,7 @@ def attach_unsafe_outputs(
                     error.filename,
                     winerror,
                     unsafe_outputs=frozen,
+                    failed_handles=frozen_handles,
                 )
         else:
             wrapped = DynComUnsafeError(
@@ -4851,10 +4976,15 @@ def attach_unsafe_outputs(
                 strerror,
                 error.filename,
                 unsafe_outputs=frozen,
+                failed_handles=frozen_handles,
             )
         wrapped.__cause__ = error
         return wrapped
-    wrapped = DynComUnsafeError(str(error), unsafe_outputs=frozen)
+    wrapped = DynComUnsafeError(
+        str(error),
+        unsafe_outputs=frozen,
+        failed_handles=frozen_handles,
+    )
     wrapped.__cause__ = error
     return wrapped
 
@@ -4864,6 +4994,7 @@ def combine_cleanup_errors(
     cleanup_errors: Sequence[BaseException],
     message: str,
     unsafe_outputs: Sequence[UnsafeFailureOutput] = (),
+    failed_handles: Sequence[UnsafeFailedHandle] = (),
 ) -> BaseException:
     if not cleanup_errors:
         return primary
@@ -4874,6 +5005,7 @@ def combine_cleanup_errors(
             message,
             exc_list,
             unsafe_outputs=tuple(unsafe_outputs),
+            failed_handles=tuple(failed_handles),
         )
     else:
         group = BaseExceptionGroup(message, all_errors)
@@ -4972,6 +5104,7 @@ __all__ = [
     "PointerOutput",
     "PointerOwnership",
     "ReplacementMode",
+    "UnsafeFailedHandle",
     "UnsafeFailureOutput",
     "UnsafeInterfaceReplacementResult",
     "UnsafeOwnedMemoryView",
@@ -5086,23 +5219,41 @@ class UnsafeFailureOutput:
     def take(self) -> DynComRawPointer: ...
 
 
+@final
+class UnsafeFailedHandle:
+    def __init__(self, _never: NoReturn, /) -> None: ...
+    @property
+    def parameter(self) -> str: ...
+    @property
+    def cleanup(self) -> OwnedHandleCleanup: ...
+    @property
+    def value(self) -> int: ...
+    @property
+    def claimed(self) -> bool: ...
+    def take(self) -> DynComOwnedHandle: ...
+
+
 class DynComUnsafeError(OSError):
     unsafe_outputs: tuple[UnsafeFailureOutput, ...]
+    failed_handles: tuple[UnsafeFailedHandle, ...]
     def __init__(
         self,
         *args: Any,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = ...,
+        failed_handles: tuple[UnsafeFailedHandle, ...] = ...,
     ) -> None: ...
 
 
 class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
     unsafe_outputs: tuple[UnsafeFailureOutput, ...]
+    failed_handles: tuple[UnsafeFailedHandle, ...]
     def __new__(
         cls,
         message: str,
         exceptions: Sequence[Exception],
         *,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = ...,
+        failed_handles: tuple[UnsafeFailedHandle, ...] = ...,
     ) -> DynComUnsafeExceptionGroup: ...
     def __init__(
         self,
@@ -5110,6 +5261,7 @@ class DynComUnsafeExceptionGroup(ExceptionGroup[Exception]):
         exceptions: Sequence[Exception],
         *,
         unsafe_outputs: tuple[UnsafeFailureOutput, ...] = ...,
+        failed_handles: tuple[UnsafeFailedHandle, ...] = ...,
     ) -> None: ...
 
 
@@ -5417,6 +5569,7 @@ def release_extracted(
     src_rec: Any,
     value: Any,
     unsafe_outputs: list[UnsafeFailureOutput],
+    failed_handles: list[UnsafeFailedHandle] | None = ...,
 ) -> None: ...
 def take_exact_owned_interface_output(
     slot: _MemoryLike | None,
@@ -5428,12 +5581,14 @@ def cleanup_exact_owned_interface_output(slot: _MemoryLike | None) -> None: ...
 def attach_unsafe_outputs(
     error: BaseException,
     outputs: Sequence[UnsafeFailureOutput],
+    failed_handles: Sequence[UnsafeFailedHandle] = ...,
 ) -> BaseException: ...
 def combine_cleanup_errors(
     primary: BaseException,
     cleanup_errors: Sequence[BaseException],
     message: str,
     unsafe_outputs: Sequence[UnsafeFailureOutput] = ...,
+    failed_handles: Sequence[UnsafeFailedHandle] = ...,
 ) -> BaseException: ...
 "####
     .to_string()

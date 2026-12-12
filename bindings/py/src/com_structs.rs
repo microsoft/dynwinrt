@@ -184,7 +184,8 @@ fn map_raw_error(error: dynwinrt::com::raw::RawError) -> PyErr {
         RawErrorKind::InvalidArgument | RawErrorKind::OutOfBounds => {
             PyValueError::new_err(error.into_message())
         }
-        RawErrorKind::Released
+        RawErrorKind::InvalidState
+        | RawErrorKind::Released
         | RawErrorKind::WrongThread
         | RawErrorKind::Poisoned
         | RawErrorKind::AllocationFailed => PyRuntimeError::new_err(error.into_message()),

@@ -298,6 +298,7 @@ from com.unsafe import (
     IXmlReaderUnsafe,
     InterfaceReplacement,
     PointerOutput,
+    UnsafeFailedHandle,
     UnsafeInterfaceReplacementResult,
     UnsafeOwnedMemoryView,
     UnsafeOwnedPointer,
@@ -418,11 +419,20 @@ def check_positive(
             _claimed: bool = item.claimed
             _taken: DynComRawPointer = item.take()
             _ = (_addr, _is_null, _claimed, _taken)
+        for fh in exc.failed_handles:
+            _fh_param: str = fh.parameter
+            _fh_val: int = fh.value
+            _fh_claimed: bool = fh.claimed
+            _fh_handle: DynComOwnedHandle = fh.take()
+            _ = (_fh_param, _fh_val, _fh_claimed, _fh_handle)
     try:
-        raise DynComUnsafeExceptionGroup("fail", [RuntimeError("a")], unsafe_outputs=())
+        raise DynComUnsafeExceptionGroup(
+            "fail", [RuntimeError("a")], unsafe_outputs=(), failed_handles=()
+        )
     except DynComUnsafeExceptionGroup as eg:
         _eg_outs = eg.unsafe_outputs
-        _ = _eg_outs
+        _eg_handles: tuple[UnsafeFailedHandle, ...] = eg.failed_handles
+        _ = (_eg_outs, _eg_handles)
     _ = _ho
 "#,
     )
@@ -439,6 +449,7 @@ from com.unsafe import (
     ID3DBlobUnsafe,
     IStillImageWUnsafe,
     IXmlReaderUnsafe,
+    UnsafeFailedHandle,
     UnsafeFailureOutput,
 )
 
@@ -457,6 +468,7 @@ def check_negative(
     blob.get_buffer_pointer(ownership="borrowed", slot=mem)  # type: ignore[call-overload]
     sti.get_sti_launch_information(ptr, mem, mem)  # type: ignore[arg-type]
     ID3DBlobUnsafe()  # type: ignore[call-arg]
+    UnsafeFailedHandle()  # type: ignore[call-arg]
     _ = fail_out.pointer  # type: ignore[attr-defined]
 "#,
     )
@@ -473,6 +485,7 @@ from com.unsafe import (
     ID3DBlobUnsafe,
     IStillImageWUnsafe,
     IXmlReaderUnsafe,
+    UnsafeFailedHandle,
     UnsafeFailureOutput,
 )
 
@@ -491,6 +504,7 @@ def check_negative(
     blob.get_buffer_pointer(ownership="borrowed", slot=mem)  # pyright: ignore[reportCallIssue]
     sti.get_sti_launch_information(ptr, mem, mem)  # pyright: ignore[reportArgumentType]
     ID3DBlobUnsafe()  # pyright: ignore[reportCallIssue]
+    UnsafeFailedHandle()  # pyright: ignore[reportCallIssue]
     fail_out.pointer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 "#,
     )
