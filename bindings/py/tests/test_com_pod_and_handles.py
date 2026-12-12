@@ -482,3 +482,322 @@ def check(hicon: HICON, hbmp: HBITMAP, owned_bmp: DynComOwnedHandle[HBITMAP]) ->
     assert pyright_res.returncode == 0, (
         f"pyright failed:\n{pyright_res.stdout}\n{pyright_res.stderr}"
     )
+
+
+_SCALAR_UNION_DESCRIPTOR = json.dumps(
+    {
+        "name": "Test.ScalarUnion",
+        "x86": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_u64", "count": 1, "type": {"kind": "u64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+                {"name": "as_bytes", "count": 8, "type": {"kind": "u8"}},
+            ],
+        },
+        "x64": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_u64", "count": 1, "type": {"kind": "u64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+                {"name": "as_bytes", "count": 8, "type": {"kind": "u8"}},
+            ],
+        },
+        "arm64": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_u64", "count": 1, "type": {"kind": "u64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+                {"name": "as_bytes", "count": 8, "type": {"kind": "u8"}},
+            ],
+        },
+    }
+)
+
+_ALT_UNION_DESCRIPTOR = json.dumps(
+    {
+        "name": "Test.AltUnion",
+        "x86": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_f64", "count": 1, "type": {"kind": "f64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+        "x64": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_f64", "count": 1, "type": {"kind": "f64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+        "arm64": {
+            "size": 8,
+            "alignment": 8,
+            "fields": [
+                {"name": "as_f64", "count": 1, "type": {"kind": "f64"}},
+                {"name": "as_i32", "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+    }
+)
+
+_RECT_DESCRIPTOR = json.dumps(
+    {
+        "name": "Windows.Win32.Foundation.RECT",
+        "x86": {
+            "size": 16,
+            "alignment": 4,
+            "fields": [
+                {"name": "left", "offset": 0, "count": 1, "type": {"kind": "i32"}},
+                {"name": "top", "offset": 4, "count": 1, "type": {"kind": "i32"}},
+                {"name": "right", "offset": 8, "count": 1, "type": {"kind": "i32"}},
+                {"name": "bottom", "offset": 12, "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+        "x64": {
+            "size": 16,
+            "alignment": 4,
+            "fields": [
+                {"name": "left", "offset": 0, "count": 1, "type": {"kind": "i32"}},
+                {"name": "top", "offset": 4, "count": 1, "type": {"kind": "i32"}},
+                {"name": "right", "offset": 8, "count": 1, "type": {"kind": "i32"}},
+                {"name": "bottom", "offset": 12, "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+        "arm64": {
+            "size": 16,
+            "alignment": 4,
+            "fields": [
+                {"name": "left", "offset": 0, "count": 1, "type": {"kind": "i32"}},
+                {"name": "top", "offset": 4, "count": 1, "type": {"kind": "i32"}},
+                {"name": "right", "offset": 8, "count": 1, "type": {"kind": "i32"}},
+                {"name": "bottom", "offset": 12, "count": 1, "type": {"kind": "i32"}},
+            ],
+        },
+    }
+)
+
+
+def test_union_atomic_require_active_and_concurrent_variant_switching() -> None:
+    with com.DynComNativeUnion(_SCALAR_UNION_DESCRIPTOR, "as_u64") as u:
+        u.set_field("as_u64", 0x1122334455667788)
+        assert u.get_field("as_u64", require_active=True) == 0x1122334455667788
+        # Explicit raw reinterpretation remains opt-in (default require_active=False)
+        assert u.get_field("as_bytes") == [0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11]
+        # Atomic active-field guard rejects inactive variant reads
+        with pytest.raises(ValueError, match="active_field"):
+            u.get_field("as_i32", require_active=True)
+
+        # Free-threaded race stress: concurrent writers switch between two sentinel
+        # variants while readers use require_active=True; no reader may ever observe
+        # the other variant's bytes decoded as the requested variant.
+        errors: list[BaseException] = []
+        stop = threading.Event()
+        u64_sentinel = 0x55AA55AA55AA55AA
+        i32_sentinel = -123456789
+        u.set_field("as_u64", u64_sentinel)
+
+        def writer() -> None:
+            try:
+                for _ in range(400):
+                    u.set_field("as_u64", u64_sentinel)
+                    u.set_field("as_i32", i32_sentinel)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        def reader(field: str, expected: int) -> None:
+            try:
+                while not stop.is_set():
+                    try:
+                        val = u.get_field(field, require_active=True)
+                    except ValueError:
+                        continue
+                    if val != expected:
+                        raise AssertionError(
+                            f"Torn/TOCTOU union read for {field}: got {val!r}, expected {expected!r}"
+                        )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t_w = threading.Thread(target=writer)
+        t_r1 = threading.Thread(target=reader, args=("as_u64", u64_sentinel))
+        t_r2 = threading.Thread(target=reader, args=("as_i32", i32_sentinel))
+        for t in (t_r1, t_r2, t_w):
+            t.start()
+        for t in (t_w, t_r1, t_r2):
+            t.join(timeout=15)
+        assert not errors, errors
+
+
+def test_size_of_layout_immutable_via_native_struct_and_assert_layout_checks() -> None:
+    with (
+        DynComNativeStruct(_RECT_PAIR_DESCRIPTOR) as sized,
+        DynComNativeStruct(_RECT_DESCRIPTOR) as rect,
+        DynComNativeStructArray(_RECT_PAIR_DESCRIPTOR, 2) as sized_arr,
+        DynComNativeStructArray(_RECT_DESCRIPTOR, 2) as rect_arr,
+        com.DynComNativeUnion(_SCALAR_UNION_DESCRIPTOR, "as_u64") as u1,
+        com.DynComNativeUnion(_ALT_UNION_DESCRIPTOR, "as_f64") as u2,
+    ):
+        # sizeOfLayout enforcement in DynComNativeStruct.set_field / __setitem__
+        assert sized["cbSize"] == 24
+        with pytest.raises(ValueError, match="sizeOfLayout"):
+            sized.set_field("cbSize", 8)
+        with pytest.raises(ValueError, match="sizeOfLayout"):
+            sized["cbSize"] = 8
+        with pytest.raises(ValueError, match="sizeOfLayout"):
+            sized.set_field(0, 8)
+        with pytest.raises(ValueError, match="sizeOfLayout"):
+            sized.set_field(-4, 8)
+        assert sized["cbSize"] == 24
+        # Sub-view inside array also enforces sizeOfLayout
+        elem0 = sized_arr[0]
+        with pytest.raises(ValueError, match="sizeOfLayout"):
+            elem0.set_field("cbSize", 8)
+        assert elem0["cbSize"] == 24
+
+        # Nominal layout verification on struct, array, and union (exact layout match)
+        sized.assert_layout(_RECT_PAIR_DESCRIPTOR)
+        elem0.assert_layout(_RECT_PAIR_DESCRIPTOR)
+        rect.assert_layout(_RECT_DESCRIPTOR)
+        sized_arr.assert_layout(_RECT_PAIR_DESCRIPTOR)
+        rect_arr.assert_layout(_RECT_DESCRIPTOR)
+        u1.assert_layout(_SCALAR_UNION_DESCRIPTOR)
+        u2.assert_layout(_ALT_UNION_DESCRIPTOR)
+
+        with pytest.raises(TypeError, match="layout mismatch"):
+            rect.assert_layout(_RECT_PAIR_DESCRIPTOR)
+        with pytest.raises(TypeError, match="layout mismatch"):
+            sized.assert_layout(_RECT_DESCRIPTOR)
+        with pytest.raises(TypeError, match="layout mismatch"):
+            rect_arr.assert_layout(_RECT_PAIR_DESCRIPTOR)
+        with pytest.raises(TypeError, match="layout mismatch"):
+            u1.assert_layout(_ALT_UNION_DESCRIPTOR)
+
+
+def test_generated_python_pod_from_native_cbstruct_and_pep688_buffer(
+    tmp_path: Path,
+) -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    winmd_env = os.environ.get("DYNWINRT_WIN32_WINMD", "").strip()
+    winmd = (
+        Path(winmd_env)
+        if winmd_env
+        else Path.home()
+        / ".nuget"
+        / "packages"
+        / "Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview"
+        / "Windows.Win32.winmd"
+    )
+    codegen_exe = repo_root / "target" / "debug" / "dynwinrt-codegen.exe"
+    if not winmd.is_file() or not codegen_exe.is_file():
+        pytest.skip("Win32 winmd or debug dynwinrt-codegen binary is unavailable")
+
+    out_dir = tmp_path / "gen"
+    gen = subprocess.run(
+        [
+            str(codegen_exe),
+            "generate",
+            "--lang",
+            "py",
+            "--winmd",
+            str(winmd),
+            "--class-name",
+            "Windows.Win32.UI.Shell.ITaskbarList3,Windows.Win32.System.Com.IBindCtx",
+            "--output",
+            str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert gen.returncode == 0, f"codegen failed:\n{gen.stdout}\n{gen.stderr}"
+
+    script = tmp_path / "check_pod.py"
+    script.write_text(
+        """from __future__ import annotations
+import struct
+import sys
+from com import BIND_OPTS, BIND_OPTSArray, RECT, RECTArray, create_rect_array
+
+# 1. BIND_OPTS cbStruct is read-only both on wrapper and through native_struct.set_field
+with BIND_OPTS() as opts:
+    assert opts.cb_struct == opts.byte_size == 16
+    try:
+        opts.native_struct.set_field("cbStruct", 8)
+        raise AssertionError("expected ValueError for native_struct.set_field('cbStruct', 8)")
+    except ValueError:
+        pass
+    assert opts.cb_struct == 16
+
+    # 2. Nominal layout mismatch rejected by RECT.from_native(...)
+    try:
+        RECT.from_native(opts.native_struct)
+        raise AssertionError("expected TypeError for RECT.from_native(BIND_OPTS().native_struct)")
+    except TypeError:
+        pass
+
+with BIND_OPTSArray(2) as opts_arr, create_rect_array(2) as rects:
+    # 3. Cross-kind and cross-layout rejections
+    for bad in (rects.native_array, 123, None):
+        try:
+            RECT.from_native(bad)  # type: ignore[arg-type]
+            raise AssertionError(f"expected TypeError for RECT.from_native({bad!r})")
+        except TypeError:
+            pass
+    try:
+        RECTArray.from_native(opts_arr.native_array)
+        raise AssertionError("expected TypeError for RECTArray.from_native(BIND_OPTSArray)")
+    except TypeError:
+        pass
+
+    # 4. Positive live sub-view identity preserved through RECT.from_native(...)
+    live = RECT.from_native(rects.native_array.get(1))
+    live.left = 111
+    live.bottom = -222
+    assert rects[1].left == 111
+    assert rects[1].bottom == -222
+    assert rects.to_bytes()[16:32] == struct.pack("<iiii", 111, 0, 0, -222)
+
+    # 5. PEP 688 memoryview(create_rect_array(...)) on Python 3.12+
+    if sys.version_info >= (3, 12):
+        mv = memoryview(rects)
+        try:
+            assert rects.active_buffer_exports == 1
+            assert mv.readonly
+            assert mv.shape == (2,)
+            assert mv.tobytes() == rects.to_bytes()
+            try:
+                rects[0].left = 5
+                raise AssertionError("expected BufferError while memoryview is open")
+            except BufferError:
+                pass
+        finally:
+            mv.release()
+        assert rects.active_buffer_exports == 0
+        rects[0].left = 5
+        assert bytes(rects)[:4] == struct.pack("<i", 5)
+
+print("generated-py-pod-checks-ok")
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    existing_pypath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{out_dir}{os.pathsep}{existing_pypath}" if existing_pypath else str(out_dir)
+    res = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"check_pod failed:\n{res.stdout}\n{res.stderr}"
+    assert "generated-py-pod-checks-ok" in res.stdout

@@ -2992,6 +2992,14 @@ fn native_pod_wrapper_emits_named_fields_readonly_cbstruct_live_subview_and_bran
         js.contains("POINT._fromNative(this._struct.getNestedStructView(1))"),
         "{js}"
     );
+    assert!(
+        js.contains("DynCom.assertNativeStructLayout(_nativeLayout_SIZED_SAMPLE, native);"),
+        "{js}"
+    );
+    assert!(
+        js.contains("DynCom.assertNativeStructArrayLayout(_nativeLayout_SIZED_SAMPLE, native);"),
+        "{js}"
+    );
     assert!(js.contains("readUtf16Field(3)"), "{js}");
     assert!(js.contains("writeUtf16Field(3, value)"), "{js}");
     assert!(

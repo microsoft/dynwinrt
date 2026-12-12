@@ -40,6 +40,7 @@ class THUMBBUTTON {
     static zeroed() { return new THUMBBUTTON(); }
     static fromBytes(bytes) { return THUMBBUTTON._fromNative(DynCom.createNativeStruct(_nativeLayout_THUMBBUTTON, bytes)); }
     static _fromNative(native) {
+        DynCom.assertNativeStructLayout(_nativeLayout_THUMBBUTTON, native);
         const instance = Object.create(THUMBBUTTON.prototype);
         instance._struct = native;
         return instance;
@@ -95,6 +96,7 @@ class THUMBBUTTONArray {
         }
     }
     static _fromNative(native) {
+        DynCom.assertNativeStructArrayLayout(_nativeLayout_THUMBBUTTON, native);
         const instance = Object.create(THUMBBUTTONArray.prototype);
         instance._array = native;
         return instance;

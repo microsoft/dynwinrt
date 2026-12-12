@@ -480,8 +480,6 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
     let mut enum_imports = BTreeMap::<(String, String), String>::new();
     let mut needs_coerce_enum = false;
     let mut needs_normalize_u32_flags = false;
-    let mut readonly_field_names = Vec::new();
-    let mut readonly_field_indices = Vec::new();
 
     let mut init_params = Vec::new();
     let mut init_assigns = String::new();
@@ -493,8 +491,6 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
         let prop = py_pod_field_name(&field.name, &mut used);
         let readonly = layout.is_size_of_layout_field(&field.name);
         if readonly {
-            readonly_field_names.push(field.name.clone());
-            readonly_field_indices.push(index);
             properties_py.push_str(&format!(
                 "    @property\n\
                  \x20   def {prop}(self) -> int:\n\
@@ -774,7 +770,10 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
          \x20   def from_bytes(cls, data: _DynWinRtAny) -> {name}:\n\
          \x20       return cls.from_native(_DynComNativeStruct.from_bytes({layout_var}, data))\n\n\
          \x20   @classmethod\n\
-         \x20   def from_native(cls, native: _DynComNativeStruct) -> {name}:\n\
+         \x20   def from_native(cls, native: _DynWinRtAny) -> {name}:\n\
+         \x20       if not isinstance(native, _DynComNativeStruct):\n\
+         \x20           raise TypeError(f\"Expected DynComNativeStruct for {{cls.__name__}}, got {{type(native).__name__}}\")\n\
+         \x20       native.assert_layout({layout_var})\n\
          \x20       wrapper = object.__new__(cls)\n\
          \x20       wrapper._struct = native\n\
          \x20       return wrapper\n\n\
@@ -806,30 +805,10 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
     ));
     out.push_str(&properties_py);
 
-    let set_field_guard = if readonly_field_names.is_empty() {
-        String::new()
-    } else {
-        let names_tuple = readonly_field_names
-            .iter()
-            .map(|n| py_string_literal(n))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let indices_tuple = readonly_field_indices
-            .iter()
-            .map(|i| i.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!(
-            "        if (isinstance(field, str) and field in ({names_tuple},)) or (isinstance(field, _DynWinRtSupportsIndex) and not isinstance(field, bool) and _dynwinrt_operator.index(field) in ({indices_tuple},)):\n\
-             \x20           if not isinstance(value, _DynWinRtSupportsIndex) or isinstance(value, bool) or _dynwinrt_operator.index(value) != self._struct.byte_size:\n\
-             \x20               raise ValueError(\"{name} sizeOfLayout field is read-only\")\n"
-        )
-    };
     out.push_str(&format!(
         "    def get_field(self, field: str | _DynWinRtSupportsIndex) -> _DynWinRtAny:\n\
          \x20       return self._struct.get_field(field)\n\n\
          \x20   def set_field(self, field: str | _DynWinRtSupportsIndex, value: _DynWinRtAny) -> None:\n\
-         {set_field_guard}\
          \x20       self._struct.set_field(field, value)\n\n\
          \x20   def __getitem__(self, key: str | _DynWinRtSupportsIndex, /) -> _DynWinRtAny:\n\
          \x20       return self._struct.get_field(key)\n\n\
@@ -882,7 +861,10 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
          \x20   def from_structs(cls, items: _DynWinRtAny) -> {name}Array:\n\
          \x20       return cls.from_native(_DynComNativeStructArray.from_structs({layout_var}, [_dynwinrt_unwrap_struct(_item) for _item in items]))\n\n\
          \x20   @classmethod\n\
-         \x20   def from_native(cls, native: _DynComNativeStructArray) -> {name}Array:\n\
+         \x20   def from_native(cls, native: _DynWinRtAny) -> {name}Array:\n\
+         \x20       if not isinstance(native, _DynComNativeStructArray):\n\
+         \x20           raise TypeError(f\"Expected DynComNativeStructArray for {{cls.__name__}}, got {{type(native).__name__}}\")\n\
+         \x20       native.assert_layout({layout_var})\n\
          \x20       wrapper = object.__new__(cls)\n\
          \x20       wrapper._array = native\n\
          \x20       return wrapper\n\n\
@@ -932,6 +914,10 @@ fn render_native_pod_py(layout: &NativePodLayout) -> String {
          \x20       return self.clone()\n\n\
          \x20   def __copy__(self) -> {name}Array:\n\
          \x20       return self.clone()\n\n\
+         \x20   def __buffer__(self, flags: int, /) -> memoryview:\n\
+         \x20       return memoryview(self._array)\n\n\
+         \x20   def __release_buffer__(self, buffer: memoryview, /) -> None:\n\
+         \x20       buffer.release()\n\n\
          \x20   def release(self) -> None:\n\
          \x20       self._array.release()\n\n\
          \x20   def __enter__(self) -> {name}Array:\n\
@@ -1000,9 +986,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                     properties_py.push_str(&format!(
                         "    @property\n\
                          \x20   def {prop}(self) -> bool:\n\
-                         \x20       if self._union.active_field != {raw_lit}:\n\
-                         \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                         \x20       return bool(self._union.get_field({raw_lit}))\n\n\
+                         \x20       return bool(self._union.get_field({raw_lit}, require_active=True))\n\n\
                          \x20   @{prop}.setter\n\
                          \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                          \x20       if not isinstance(value, bool):\n\
@@ -1020,9 +1004,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                     properties_py.push_str(&format!(
                         "    @property\n\
                          \x20   def {prop}(self) -> {en_name}:\n\
-                         \x20       if self._union.active_field != {raw_lit}:\n\
-                         \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                         \x20       return coerce_enum({en_name}, int(self._union.get_field({raw_lit})))\n\n\
+                         \x20       return coerce_enum({en_name}, int(self._union.get_field({raw_lit}, require_active=True)))\n\n\
                          \x20   @{prop}.setter\n\
                          \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                          \x20       self._union.set_field({raw_lit}, value)\n\n"
@@ -1037,9 +1019,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                     properties_py.push_str(&format!(
                         "    @property\n\
                          \x20   def {prop}(self) -> {n_name}:\n\
-                         \x20       if self._union.active_field != {raw_lit}:\n\
-                         \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                         \x20       return {n_name}.from_native(self._union.get_field({raw_lit}))\n\n\
+                         \x20       return {n_name}.from_native(self._union.get_field({raw_lit}, require_active=True))\n\n\
                          \x20   @{prop}.setter\n\
                          \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                          \x20       self._union.set_field({raw_lit}, unwrap_native_struct(value))\n\n"
@@ -1050,9 +1030,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                     properties_py.push_str(&format!(
                         "    @property\n\
                          \x20   def {prop}(self) -> _DynWinRtAny:\n\
-                         \x20       if self._union.active_field != {raw_lit}:\n\
-                         \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                         \x20       return self._union.get_field({raw_lit})\n\n\
+                         \x20       return self._union.get_field({raw_lit}, require_active=True)\n\n\
                          \x20   @{prop}.setter\n\
                          \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                          \x20       self._union.set_field({raw_lit}, unwrap_native_struct(value))\n\n"
@@ -1062,9 +1040,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                     properties_py.push_str(&format!(
                         "    @property\n\
                          \x20   def {prop}(self) -> _DynWinRtAny:\n\
-                         \x20       if self._union.active_field != {raw_lit}:\n\
-                         \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                         \x20       return self._union.get_field({raw_lit})\n\n\
+                         \x20       return self._union.get_field({raw_lit}, require_active=True)\n\n\
                          \x20   @{prop}.setter\n\
                          \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                          \x20       self._union.set_field({raw_lit}, value)\n\n"
@@ -1078,9 +1054,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                 properties_py.push_str(&format!(
                     "    @property\n\
                      \x20   def {prop}(self) -> bytes:\n\
-                     \x20       if self._union.active_field != {raw_lit}:\n\
-                     \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                     \x20       return bytes(self._union.get_field({raw_lit}))\n\n\
+                     \x20       return bytes(self._union.get_field({raw_lit}, require_active=True))\n\n\
                      \x20   @{prop}.setter\n\
                      \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                      \x20       self._union.set_field({raw_lit}, bytes(value) if isinstance(value, (bytes, bytearray, memoryview)) else list(value))\n\n"
@@ -1089,9 +1063,7 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
                 properties_py.push_str(&format!(
                     "    @property\n\
                      \x20   def {prop}(self) -> tuple[_DynWinRtAny, ...]:\n\
-                     \x20       if self._union.active_field != {raw_lit}:\n\
-                     \x20           raise ValueError(f\"{name} active_field is {{self._union.active_field!r}}, not {raw_lit}\")\n\
-                     \x20       return tuple(self._union.get_field({raw_lit}))\n\n\
+                     \x20       return tuple(self._union.get_field({raw_lit}, require_active=True))\n\n\
                      \x20   @{prop}.setter\n\
                      \x20   def {prop}(self, value: _DynWinRtAny) -> None:\n\
                      \x20       self._union.set_field({raw_lit}, list(value))\n\n"
@@ -1148,7 +1120,10 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
          \x20   def from_bytes(cls, active_field: str, data: _DynWinRtAny) -> {name}:\n\
          \x20       return cls.from_native(_DynComNativeUnion.from_bytes({layout_var}, active_field, data))\n\n\
          \x20   @classmethod\n\
-         \x20   def from_native(cls, native: _DynComNativeUnion) -> {name}:\n\
+         \x20   def from_native(cls, native: _DynWinRtAny) -> {name}:\n\
+         \x20       if not isinstance(native, _DynComNativeUnion):\n\
+         \x20           raise TypeError(f\"Expected DynComNativeUnion for {{cls.__name__}}, got {{type(native).__name__}}\")\n\
+         \x20       native.assert_layout({layout_var})\n\
          \x20       wrapper = object.__new__(cls)\n\
          \x20       wrapper._union = native\n\
          \x20       return wrapper\n\n\

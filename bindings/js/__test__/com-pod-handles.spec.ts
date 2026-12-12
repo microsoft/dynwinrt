@@ -200,6 +200,24 @@ test('DynComNativeUnion enforces active-field discipline and zeroes stale bytes'
     const bytes = u.getField('asBytes') as number[]
     t.is(bytes.length, 8)
     t.deepEqual(bytes.slice(4), [0, 0, 0, 0])
+
+    // Nominal union layout verification passes for matching descriptor and rejects mismatched unions/structs.
+    t.notThrows(() => DynCom.assertNativeUnionLayout(UNION_DESC, u))
+    const altUnionDesc = JSON.stringify({
+      name: 'Test.AltUnion',
+      x86: { size: 8, alignment: 8, fields: [{ name: 'asF64', count: 1, type: { kind: 'f64' } }] },
+      x64: { size: 8, alignment: 8, fields: [{ name: 'asF64', count: 1, type: { kind: 'f64' } }] },
+      arm64: { size: 8, alignment: 8, fields: [{ name: 'asF64', count: 1, type: { kind: 'f64' } }] },
+    })
+    t.throws(() => DynCom.assertNativeUnionLayout(altUnionDesc, u), { instanceOf: TypeError })
+    t.throws(
+      () =>
+        DynCom.assertNativeUnionLayout(
+          UNION_DESC,
+          DynCom.createNativeStruct(POINT_DESC) as unknown as typeof u,
+        ),
+      { instanceOf: TypeError },
+    )
   } finally {
     u.dispose()
   }
@@ -282,19 +300,31 @@ assert.equal(fd.bytes.readUInt32LE(4), 0x11223344);
 assert.equal(fd.bytes.readUInt32LE(8), 0x55667788);
 fd.dispose();
 
-// BIND_OPTS readonly cbStruct!
+// BIND_OPTS readonly cbStruct & nominal _fromNative layout validation!
 const opts = new BIND_OPTS({ grfMode: 2 });
 assert.equal(opts.cbStruct, BIND_OPTS.byteSize);
 assert.equal(opts.cbStruct, 16);
 assert.equal(opts.grfMode, 2);
 assert.throws(() => { 'use strict'; opts.cbStruct = 99; });
 assert.throws(() => new BIND_OPTS({ cbStruct: 99 }));
+assert.throws(() => opts.nativeStruct.setField('cbStruct', 8));
+assert.throws(() => RECT._fromNative(opts.nativeStruct), TypeError);
+assert.throws(() => RECT._fromNative({}), TypeError);
+assert.throws(() => RECT._fromNative(null), TypeError);
+
+// RECTArray live sub-view mutation, nominal _fromNative validation & iteration!
+const rects = new RECTArray(2);
+const optsArr = new (require(${JSON.stringify(join(tmpOut, 'com', 'windows', 'win32', 'system', 'com', 'BIND_OPTS.js'))}).BIND_OPTSArray)(2);
+assert.throws(() => RECT._fromNative(rects.nativeArray), TypeError);
+assert.throws(() => RECTArray._fromNative(opts.nativeStruct), TypeError);
+assert.throws(() => RECTArray._fromNative(optsArr.nativeArray), TypeError);
+optsArr.dispose();
 opts.dispose();
 
-// RECTArray live sub-view mutation & iteration!
-const rects = new RECTArray(2);
-rects.at(0).left = 10;
-rects.at(0).bottom = 40;
+// Positive: RECT._fromNative on a live array sub-view preserves live backing identity!
+const liveView = RECT._fromNative(rects.nativeArray.at(0));
+liveView.left = 10;
+liveView.bottom = 40;
 assert.equal(rects.at(0).left, 10);
 assert.equal(rects.bytes.readInt32LE(0), 10);
 assert.equal(rects.bytes.readInt32LE(12), 40);

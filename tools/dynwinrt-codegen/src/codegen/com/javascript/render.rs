@@ -757,6 +757,7 @@ fn render_native_pod_files(layout: &NativePodLayout) -> (String, String) {
          \x20   static zeroed() {{ return new {name}(); }}\n\
          \x20   static fromBytes(bytes) {{ return {name}._fromNative(DynCom.createNativeStruct({layout_var}, bytes)); }}\n\
          \x20   static _fromNative(native) {{\n\
+         \x20       DynCom.assertNativeStructLayout({layout_var}, native);\n\
          \x20       const instance = Object.create({name}.prototype);\n\
          \x20       instance._struct = native;\n\
          \x20       return instance;\n\
@@ -803,6 +804,7 @@ fn render_native_pod_files(layout: &NativePodLayout) -> (String, String) {
          \x20       }}\n\
          \x20   }}\n\
          \x20   static _fromNative(native) {{\n\
+         \x20       DynCom.assertNativeStructArrayLayout({layout_var}, native);\n\
          \x20       const instance = Object.create({name}Array.prototype);\n\
          \x20       instance._array = native;\n\
          \x20       return instance;\n\
@@ -1059,6 +1061,7 @@ fn render_native_union_files(layout: &NativeUnionLayout) -> (String, String) {
          \x20   static get alignment() {{ return _getMetrics_{name}()[1]; }}\n\
          \x20   static fromBytes(activeField, bytes) {{ return new {name}(activeField, bytes); }}\n\
          \x20   static _fromNative(native) {{\n\
+         \x20       DynCom.assertNativeUnionLayout({layout_var}, native);\n\
          \x20       const instance = Object.create({name}.prototype);\n\
          \x20       instance._union = native;\n\
          \x20       return instance;\n\

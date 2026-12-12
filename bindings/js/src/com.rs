@@ -8088,6 +8088,110 @@ impl DynCom {
     Ok(value as u32)
   }
 
+  #[napi]
+  pub fn assert_native_struct_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeStruct")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = native_struct_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeStruct, _>(env.raw(), value.raw(), |native| {
+        Ok(Arc::clone(&native.layout))
+      })
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeStruct for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native struct layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
+  #[napi]
+  pub fn assert_native_struct_array_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeStructArray")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = native_struct_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeStructArray, _>(
+        env.raw(),
+        value.raw(),
+        |native| Ok(Arc::clone(&native.layout)),
+      )
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeStructArray for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native struct array layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
+  #[napi]
+  pub fn assert_native_union_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeUnion")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = semantic_native_union_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeUnion, _>(env.raw(), value.raw(), |native| {
+        Ok(Arc::clone(&native.layout))
+      })
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeUnion for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native union layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
   #[napi(js_name = "nativeStruct")]
   pub fn native_struct_js(
     env: Env,

@@ -4,11 +4,12 @@
 //! Safe Classic COM POD native struct, contiguous struct array (with PEP 3118
 //! buffer export), and C-POD union storage for `dynwinrt.com`.
 
+use std::collections::HashMap;
 use std::ffi::{CString, c_int, c_void};
 use std::fmt::Write as _;
 use std::mem::size_of;
 use std::sync::{
-    Arc, Mutex, MutexGuard,
+    Arc, Mutex, MutexGuard, OnceLock,
     atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
 };
 
@@ -33,6 +34,7 @@ use crate::errors::map_dynwinrt_error;
 use crate::runtime::WinGUID;
 
 const MAX_NATIVE_AGGREGATE_DEPTH: usize = 64;
+const MAX_CACHED_POD_LAYOUTS: usize = 4096;
 const GUID_PEP3118_FORMAT: &str = "T{<I:data1:<H:data2:<H:data3:(8)<B:data4:}";
 
 // ======================================================================
@@ -219,9 +221,76 @@ fn current_architecture_key() -> PyResult<&'static str> {
         .map_err(|err| PyRuntimeError::new_err(err.into_message()))
 }
 
+fn cached_native_struct_layout(raw: &str) -> PyResult<Arc<dynwinrt::com::NativeStructLayout>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<dynwinrt::com::NativeStructLayout>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(layout) = guard.get(raw) {
+            return Ok(Arc::clone(layout));
+        }
+    }
+    dynwinrt::com::raw::validate_descriptor_size(raw).map_err(map_raw_error)?;
+    let root: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| PyValueError::new_err(format!("Invalid native descriptor JSON: {err}")))?;
+    let layout = dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() < MAX_CACHED_POD_LAYOUTS {
+            guard.insert(raw.to_owned(), Arc::clone(&layout));
+        }
+    }
+    Ok(layout)
+}
+
+fn cached_native_union_layout(raw: &str) -> PyResult<Arc<dynwinrt::com::NativeUnionLayout>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<dynwinrt::com::NativeUnionLayout>>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(layout) = guard.get(raw) {
+            return Ok(Arc::clone(layout));
+        }
+    }
+    dynwinrt::com::raw::validate_descriptor_size(raw).map_err(map_raw_error)?;
+    let root: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|err| PyValueError::new_err(format!("Invalid native descriptor JSON: {err}")))?;
+    let layout = dynwinrt::com::raw::parse_native_union_value(&root).map_err(map_raw_error)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() < MAX_CACHED_POD_LAYOUTS {
+            guard.insert(raw.to_owned(), Arc::clone(&layout));
+        }
+    }
+    Ok(layout)
+}
+
+fn resolve_native_struct_layout(
+    descriptor: &Bound<'_, PyAny>,
+) -> PyResult<Arc<dynwinrt::com::NativeStructLayout>> {
+    if let Ok(text) = descriptor.cast::<PyString>() {
+        return cached_native_struct_layout(text.to_str()?);
+    }
+    let (_, root) = descriptor_to_json(descriptor)?;
+    dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)
+}
+
+fn resolve_native_union_layout(
+    descriptor: &Bound<'_, PyAny>,
+) -> PyResult<Arc<dynwinrt::com::NativeUnionLayout>> {
+    if let Ok(text) = descriptor.cast::<PyString>() {
+        return cached_native_union_layout(text.to_str()?);
+    }
+    let (_, root) = descriptor_to_json(descriptor)?;
+    dynwinrt::com::raw::parse_native_union_value(&root).map_err(map_raw_error)
+}
+
 pub(crate) fn parse_native_struct_descriptor(
     descriptor: &Bound<'_, PyAny>,
 ) -> PyResult<(String, Arc<dynwinrt::com::NativeStructLayout>)> {
+    if let Ok(text) = descriptor.cast::<PyString>() {
+        let raw = text.to_str()?;
+        let layout = cached_native_struct_layout(raw)?;
+        return Ok((raw.to_owned(), layout));
+    }
     let (canonical, root) = descriptor_to_json(descriptor)?;
     let layout = dynwinrt::com::raw::parse_native_struct_value(&root).map_err(map_raw_error)?;
     Ok((canonical, layout))
@@ -230,9 +299,47 @@ pub(crate) fn parse_native_struct_descriptor(
 pub(crate) fn parse_native_union_descriptor(
     descriptor: &Bound<'_, PyAny>,
 ) -> PyResult<(String, Arc<dynwinrt::com::NativeUnionLayout>)> {
+    if let Ok(text) = descriptor.cast::<PyString>() {
+        let raw = text.to_str()?;
+        let layout = cached_native_union_layout(raw)?;
+        return Ok((raw.to_owned(), layout));
+    }
     let (canonical, root) = descriptor_to_json(descriptor)?;
     let layout = dynwinrt::com::raw::parse_native_union_value(&root).map_err(map_raw_error)?;
     Ok((canonical, layout))
+}
+
+fn validate_size_fields_for_write(
+    layout: &dynwinrt::com::NativeStructLayout,
+    field_offset: usize,
+    staged: &[u8],
+    current_struct_slice: &[u8],
+) -> PyResult<()> {
+    if layout.size_field_offsets().is_empty() {
+        return Ok(());
+    }
+    let expected = layout.size() as u32;
+    let write_end = field_offset + staged.len();
+    for &size_offset in layout.size_field_offsets() {
+        let size_end = size_offset + 4;
+        if write_end <= size_offset || field_offset >= size_end {
+            continue;
+        }
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&current_struct_slice[size_offset..size_end]);
+        let overlap_start = field_offset.max(size_offset);
+        let overlap_end = write_end.min(size_end);
+        bytes[overlap_start - size_offset..overlap_end - size_offset]
+            .copy_from_slice(&staged[overlap_start - field_offset..overlap_end - field_offset]);
+        let actual = u32::from_ne_bytes(bytes);
+        if actual != expected {
+            return Err(PyValueError::new_err(format!(
+                "Cannot modify read-only sizeOfLayout field in `{}` to {actual} (must remain {expected})",
+                layout.name()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Build a canonical JSON descriptor string from a core `NativeStructLayout`
@@ -1535,12 +1642,25 @@ impl DynComNativeStruct {
         DynComNativeStruct::subview_of_struct(&self.inner, Arc::clone(nested), spec.offset())
     }
 
+    fn assert_layout(&self, descriptor: &Bound<'_, PyAny>) -> PyResult<()> {
+        let expected = resolve_native_struct_layout(descriptor)?;
+        if Arc::ptr_eq(&self.inner.layout, &expected) || self.inner.layout == expected {
+            return Ok(());
+        }
+        Err(PyTypeError::new_err(format!(
+            "Native struct layout mismatch: expected `{}`, received `{}`",
+            expected.name(),
+            self.inner.layout.name()
+        )))
+    }
+
     fn set_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let spec = resolve_struct_field(&self.inner.layout, field)?;
         // Stage and validate all Python coercions outside `self.inner` locks so
         // custom `__index__` / overlapping sub-view copies never deadlock.
         let staged = stage_struct_field_value(spec, value)?;
         self.inner.with_writable_slice("write", |slice| {
+            validate_size_fields_for_write(&self.inner.layout, spec.offset(), &staged, slice)?;
             slice[spec.offset()..spec.offset() + staged.len()].copy_from_slice(&staged);
             Ok(())
         })
@@ -2280,6 +2400,18 @@ impl DynComNativeStructArray {
         self.inner.active_buffer_exports()
     }
 
+    fn assert_layout(&self, descriptor: &Bound<'_, PyAny>) -> PyResult<()> {
+        let expected = resolve_native_struct_layout(descriptor)?;
+        if Arc::ptr_eq(&self.inner.layout, &expected) || self.inner.layout == expected {
+            return Ok(());
+        }
+        Err(PyTypeError::new_err(format!(
+            "Native struct array layout mismatch: expected `{}`, received `{}`",
+            expected.name(),
+            self.inner.layout.name()
+        )))
+    }
+
     fn __len__(&self) -> PyResult<usize> {
         let guard = self.inner.lock_state()?;
         if guard.is_none() {
@@ -2830,8 +2962,25 @@ impl DynComNativeUnion {
             .is_none()
     }
 
-    #[pyo3(signature = (field=None))]
-    fn get_field(&self, py: Python<'_>, field: Option<&str>) -> PyResult<Py<PyAny>> {
+    fn assert_layout(&self, descriptor: &Bound<'_, PyAny>) -> PyResult<()> {
+        let expected = resolve_native_union_layout(descriptor)?;
+        if Arc::ptr_eq(&self.inner.layout, &expected) || self.inner.layout == expected {
+            return Ok(());
+        }
+        Err(PyTypeError::new_err(format!(
+            "Native union layout mismatch: expected `{}`, received `{}`",
+            expected.name(),
+            self.inner.layout.name()
+        )))
+    }
+
+    #[pyo3(signature = (field=None, *, require_active=false))]
+    fn get_field(
+        &self,
+        py: Python<'_>,
+        field: Option<&str>,
+        require_active: bool,
+    ) -> PyResult<Py<PyAny>> {
         let (target_name, snapshot) = {
             let guard = self.inner.lock_state()?;
             let state = guard
@@ -2839,7 +2988,23 @@ impl DynComNativeUnion {
                 .ok_or_else(|| released_union_err(self.inner.layout.name()))?;
             self.inner.ensure_readable("read")?;
             let target_name = match field {
-                Some(name) => name.to_owned(),
+                Some(name) => {
+                    if require_active {
+                        let active = state.active_field.as_deref().ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "DynComNativeUnion `{}` has no known active_field; cannot read `{name}`",
+                                self.inner.layout.name()
+                            ))
+                        })?;
+                        if active != name {
+                            return Err(PyValueError::new_err(format!(
+                                "DynComNativeUnion `{}` active_field is `{active}`, not `{name}`",
+                                self.inner.layout.name()
+                            )));
+                        }
+                    }
+                    name.to_owned()
+                }
                 None => state.active_field.clone().ok_or_else(|| {
                     PyValueError::new_err(format!(
                         "DynComNativeUnion `{}` has no known active_field; pass an explicit field name to get_field()",

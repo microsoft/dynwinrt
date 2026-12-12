@@ -412,6 +412,8 @@ def check_positive(
         rect.left = 10
         rects = create_rect_array(_IndexCount())
         rects[0].right = 42
+        rect_mv: memoryview = memoryview(rects)
+        rect_mv.release()
         tb.set_thumbnail_clip(hwnd, rect)
         tb.set_thumbnail_clip(hwnd, None)
         as3: ITaskbarList3 = tb.as_interface(ITaskbarList3)

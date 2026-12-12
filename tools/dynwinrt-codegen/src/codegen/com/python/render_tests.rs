@@ -1320,15 +1320,20 @@ import sys, types
 
 events = []
 class _FakeStruct:
-    def __init__(self, desc): events.append(('struct_new', desc))
+    def __init__(self, desc): self.desc = desc; events.append(('struct_new', desc))
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     @staticmethod
     def from_bytes(desc, data): events.append(('struct_bytes', data)); return _FakeStruct(desc)
 
 class _FakeStructArray:
     def __init__(self, desc, count):
         assert type(count) is int
+        self.desc = desc
         self.count = count
         events.append(('arr_count', count))
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     def __len__(self): return self.count
     @staticmethod
     def from_bytes(desc, data):
@@ -1567,11 +1572,16 @@ class _FakeGuid:
     def parse(s): return s
 class _FakeWinRTValue: pass
 class _FakeStruct:
-    def __init__(self, idx): self.idx = idx
-    def clone(self): return _FakeStruct(self.idx)
+    def __init__(self, idx, desc=None): self.idx = idx; self.desc = desc
+    def assert_layout(self, desc):
+        if self.desc is not None and self.desc != desc: raise TypeError('layout mismatch')
+    def clone(self): return _FakeStruct(self.idx, self.desc)
 class _FakeStructArray:
     def __init__(self, desc, count):
-        self._items = [_FakeStruct(i) for i in range(count)]
+        self.desc = desc
+        self._items = [_FakeStruct(i, desc) for i in range(count)]
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     def __len__(self): return len(self._items)
     def __getitem__(self, i): return self._items[i]
     def __enter__(self): return self
@@ -1911,11 +1921,16 @@ class _FakeGuid:
     def parse(s): return s
 class _FakeWinRTValue: pass
 class _FakeStruct:
-    def __init__(self, idx): self.idx = idx
-    def clone(self): return _FakeStruct(self.idx)
+    def __init__(self, idx, desc=None): self.idx = idx; self.desc = desc
+    def assert_layout(self, desc):
+        if self.desc is not None and self.desc != desc: raise TypeError('layout mismatch')
+    def clone(self): return _FakeStruct(self.idx, self.desc)
 class _FakeStructArray:
     def __init__(self, desc, count):
-        self._items = [_FakeStruct(i) for i in range(count)]
+        self.desc = desc
+        self._items = [_FakeStruct(i, desc) for i in range(count)]
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     def __len__(self): return len(self._items)
     def __getitem__(self, i): return self._items[i]
     def __enter__(self): return self
@@ -2063,13 +2078,18 @@ import sys, types
 
 class _FakeStruct:
     def __init__(self, desc): self.desc = desc
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     @staticmethod
     def from_bytes(desc, data): return _FakeStruct(desc)
 
 class _FakeStructArray:
     def __init__(self, desc, count):
         assert type(count) is int
+        self.desc = desc
         self.count = count
+    def assert_layout(self, desc):
+        if self.desc != desc: raise TypeError('layout mismatch')
     def __len__(self): return self.count
     @staticmethod
     def from_bytes(desc, data): return _FakeStructArray(desc, len(data) // 8)
@@ -2552,4 +2572,84 @@ assert (8, [('i64', 10), ('u32', 2)]) in legacy_calls
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn python_pod_and_union_emit_atomic_active_read_layout_checks_and_pep688_buffer() {
+    let pod_arch = NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            NativePodField {
+                name: "x".into(),
+                offset: 0,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+            NativePodField {
+                name: "y".into(),
+                offset: 4,
+                count: 1,
+                typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+        ],
+    };
+    let pod = NativePodLayout {
+        namespace: "Tests.Com".into(),
+        name: "MyPoint".into(),
+        initializers: vec![],
+        x86: pod_arch.clone(),
+        x64: pod_arch.clone(),
+        arm64: pod_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
+    };
+    let pod_py = super::render_native_pod_py(&pod);
+    let pod_pyi = super::super::stubs::render_native_pod_pyi(&pod);
+    assert!(pod_py.contains("native.assert_layout(NATIVE_LAYOUT_MyPoint)"));
+    assert!(pod_py.contains("def __buffer__(self, flags: int, /) -> memoryview:"));
+    assert!(pod_py.contains("def __release_buffer__(self, buffer: memoryview, /) -> None:"));
+    assert!(pod_pyi.contains("def __buffer__(self, flags: int, /) -> memoryview: ..."));
+    assert!(pod_pyi.contains("def __release_buffer__(self, buffer: memoryview, /) -> None: ..."));
+
+    let union_arch = NativeUnionArchitectureLayout {
+        size: 8,
+        alignment: 8,
+        fields: vec![
+            NativeUnionField {
+                name: "asU64".into(),
+                count: 1,
+                typ: NativeUnionFieldType::Scalar(NativePodScalar::U64),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+            NativeUnionField {
+                name: "asBytes".into(),
+                count: 8,
+                typ: NativeUnionFieldType::Scalar(NativePodScalar::U8),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+        ],
+    };
+    let union = NativeUnionLayout {
+        namespace: "Tests.Com".into(),
+        name: "MyUnion".into(),
+        x86: union_arch.clone(),
+        x64: union_arch.clone(),
+        arm64: union_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
+    };
+    let union_py = super::render_native_union_py(&union);
+    assert!(
+        union_py.contains("self._union.get_field(\"asU64\", require_active=True)")
+            && union_py.contains("self._union.get_field(\"asBytes\", require_active=True)")
+            && !union_py.contains("if self._union.active_field !="),
+        "Python union getters must read atomically via require_active=True:\n{union_py}"
+    );
+    assert!(
+        union_py.contains("native.assert_layout(NATIVE_UNION_LAYOUT_MyUnion)"),
+        "Python union from_native must enforce nominal layout:\n{union_py}"
+    );
 }

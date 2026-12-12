@@ -37,6 +37,7 @@ class RECT {
     static zeroed() { return new RECT(); }
     static fromBytes(bytes) { return RECT._fromNative(DynCom.createNativeStruct(_nativeLayout_RECT, bytes)); }
     static _fromNative(native) {
+        DynCom.assertNativeStructLayout(_nativeLayout_RECT, native);
         const instance = Object.create(RECT.prototype);
         instance._struct = native;
         return instance;
@@ -86,6 +87,7 @@ class RECTArray {
         }
     }
     static _fromNative(native) {
+        DynCom.assertNativeStructArrayLayout(_nativeLayout_RECT, native);
         const instance = Object.create(RECTArray.prototype);
         instance._array = native;
         return instance;
