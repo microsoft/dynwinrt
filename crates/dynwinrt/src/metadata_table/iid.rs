@@ -300,13 +300,13 @@ impl MetadataTable {
     /// `is_inspectable` is set to `true` **only** with positive evidence — never
     /// via a denylist of `IUnknown`-only IIDs:
     /// - `TypeKind::Object` -> `(IInspectable::IID, true)`
-    /// - `TypeKind::Interface(iid)` / `TypeKind::RuntimeClass(_)` -> `(iid, is_positively_inspectable_iid(iid))`
+    /// - `TypeKind::Interface(iid)` / `TypeKind::RuntimeClass(_)` -> `(iid, iid == IInspectable::IID)`
     ///   (preserves exact-IID matching for `known_iid == expected_iid` without trusting
     ///   arbitrary caller-supplied GUIDs as `IInspectable`)
     /// - `TypeKind::Delegate(iid)` -> `(iid, false)`
     /// - Built-in `TypeKind::IAsync*` -> `(iid, true)`
     /// - `TypeKind::Parameterized(_)` -> `(iid, is_allowlisted_winrt_inspectable_piid)`
-    ///   only when `winrt_interface_context` is `true` (or `is_positively_inspectable_iid(iid)`),
+    ///   only when `winrt_interface_context` is `true` (or `iid == IInspectable::IID`),
     ///   failing closed (`false`) on parameterized delegates (e.g. `TypedEventHandler`)
     ///   and Classic COM contexts.
     pub(crate) fn output_provenance_for_kind(
@@ -345,16 +345,14 @@ impl MetadataTable {
         match kind {
             TypeKind::Object => (IInspectable::IID, true),
             TypeKind::RuntimeClass(_) => match self.try_iid_kind_pure(kind) {
-                Some(iid) if iid != GUID::zeroed() => {
-                    (iid, crate::value::is_positively_inspectable_iid(iid))
-                }
+                Some(iid) if iid != GUID::zeroed() => (iid, iid == IInspectable::IID),
                 _ => (GUID::zeroed(), false),
             },
             TypeKind::Interface(iid) => {
                 if iid == GUID::zeroed() {
                     (GUID::zeroed(), false)
                 } else {
-                    (iid, crate::value::is_positively_inspectable_iid(iid))
+                    (iid, iid == IInspectable::IID)
                 }
             }
             TypeKind::Delegate(iid) => {
@@ -373,7 +371,7 @@ impl MetadataTable {
             },
             TypeKind::Parameterized(idx) => match self.try_iid_kind_pure(kind) {
                 Some(iid) if iid != GUID::zeroed() => {
-                    let is_inspectable = if crate::value::is_positively_inspectable_iid(iid) {
+                    let is_inspectable = if iid == IInspectable::IID {
                         true
                     } else if !winrt_interface_context {
                         false

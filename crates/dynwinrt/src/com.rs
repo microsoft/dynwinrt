@@ -8645,7 +8645,7 @@ pub fn co_create_instance_with_clsctx(
         WinRTValue::object_from_verified_abi(
             IUnknown::from_raw(result),
             iid,
-            crate::value::is_positively_inspectable_iid(iid),
+            iid == IInspectable::IID,
         )
     })
 }
@@ -8678,7 +8678,7 @@ pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<crate::C
         crate::ComObject::from_verified_abi(
             IUnknown::from_raw(raw),
             *iid,
-            crate::value::is_positively_inspectable_iid(*iid),
+            *iid == IInspectable::IID,
         )
     })
 }
@@ -8717,7 +8717,7 @@ pub fn co_get_class_object_with_clsctx(
         WinRTValue::object_from_verified_abi(
             IUnknown::from_raw(result),
             iid,
-            crate::value::is_positively_inspectable_iid(iid),
+            iid == IInspectable::IID,
         )
     })
 }

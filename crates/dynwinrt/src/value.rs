@@ -10,13 +10,6 @@ use crate::{
     result,
 };
 
-/// Returns `true` only when `iid` positively identifies a built-in interface
-/// that inherits `IInspectable`.
-#[inline]
-pub(crate) fn is_positively_inspectable_iid(iid: GUID) -> bool {
-    iid == IInspectable::IID || iid == windows::Win32::System::WinRT::IActivationFactory::IID
-}
-
 /// A COM interface pointer paired with verified interface provenance.
 ///
 /// # Soundness invariants
@@ -52,10 +45,8 @@ impl ComObject {
     /// Acquire a `ComObject` with verified provenance by executing a live
     /// `QueryInterface(iid)` on `source`.
     ///
-    /// Sets `known_iid = *iid` and marks `is_inspectable` only when `*iid`
-    /// positively identifies an `IInspectable`-rooted interface
-    /// (`IInspectable::IID` or `IActivationFactory::IID`). Never inherits
-    /// `is_inspectable` across arbitrary `QueryInterface` calls.
+    /// Sets `known_iid = *iid` and marks `is_inspectable = (*iid == IInspectable::IID)`.
+    /// Never infers or inherits `is_inspectable` across arbitrary `QueryInterface` calls.
     pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<Self> {
         if source.as_raw().is_null() {
             return Err(result::Error::WindowsError(
@@ -76,14 +67,10 @@ impl ComObject {
             ));
         }
         // Safety: `QueryInterface(iid)` succeeded and returned a non-null `+1`
-        // pointer implementing `*iid`; `is_inspectable` is set only when `*iid`
-        // positively identifies an `IInspectable`-rooted interface.
+        // pointer implementing `*iid`; `is_inspectable` is true only when `*iid`
+        // is literally `IInspectable::IID`.
         Ok(unsafe {
-            Self::from_verified_abi(
-                IUnknown::from_raw(result),
-                *iid,
-                is_positively_inspectable_iid(*iid),
-            )
+            Self::from_verified_abi(IUnknown::from_raw(result), *iid, *iid == IInspectable::IID)
         })
     }
 
@@ -91,8 +78,9 @@ impl ComObject {
     /// ABI boundary (`QueryInterface` or typed `[out]` / return slot).
     ///
     /// Fails closed when `known_iid == GUID::zeroed()` (`is_inspectable` forced
-    /// to `false`). Normalizes `is_inspectable = true` when `known_iid`
-    /// positively identifies an `IInspectable`-rooted interface.
+    /// to `false`). Honors the caller's verified `is_inspectable` flag without
+    /// promoting non-`IInspectable` IIDs (such as `IActivationFactory::IID`) from
+    /// `false` to `true`.
     ///
     /// # Safety
     /// - If `known_iid != GUID::zeroed()`, `raw` MUST be a valid interface
@@ -110,7 +98,7 @@ impl ComObject {
         let is_inspectable = if known_iid == GUID::zeroed() {
             false
         } else {
-            is_inspectable || is_positively_inspectable_iid(known_iid)
+            is_inspectable || known_iid == IInspectable::IID
         };
         Self {
             raw,
@@ -487,7 +475,7 @@ impl WinRTValue {
                     WinRTValue::object_from_verified_abi(
                         IUnknown::from_raw(result),
                         *iid,
-                        is_positively_inspectable_iid(*iid),
+                        *iid == IInspectable::IID,
                     )
                 })
             }

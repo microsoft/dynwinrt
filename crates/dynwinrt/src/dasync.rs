@@ -535,9 +535,9 @@ impl WinRTAsyncFuture {
                 out.out_ptr(),
             );
             hr.ok().map_err(Error::WindowsError)?;
-            // Pointer types use RawPtr(null) as buffer; convert via from_out.
+            // Pointer types use RawPtr(null) as buffer; convert via from_out_verified.
             if let WinRTValue::RawPtr(raw_ptr) = out {
-                out = rt.from_out(raw_ptr)?;
+                out = unsafe { rt.from_out_verified(raw_ptr, true)? };
             }
 
             out.sanitize_null_object();

@@ -536,13 +536,13 @@ impl ParameterType {
         }
     }
 
-    pub(crate) fn from_out_with_context(
+    pub(crate) unsafe fn from_out_verified(
         &self,
         ptr: *mut std::ffi::c_void,
         winrt_interface_context: bool,
     ) -> crate::result::Result<WinRTValue> {
         match self {
-            Self::WinRT(typ) => typ.from_out_with_context(ptr, winrt_interface_context),
+            Self::WinRT(typ) => unsafe { typ.from_out_verified(ptr, winrt_interface_context) },
             Self::Pointer
             | Self::CoTaskMemWideString
             | Self::Bstr { .. }
@@ -565,15 +565,15 @@ impl ParameterType {
         }
     }
 
-    pub(crate) fn from_out_value_with_context(
+    pub(crate) unsafe fn from_out_value_verified(
         &self,
         value: &AbiValue,
         winrt_interface_context: bool,
     ) -> crate::result::Result<WinRTValue> {
         match (self, value) {
-            (Self::WinRT(typ), value) => {
-                typ.from_out_value_with_context(value, winrt_interface_context)
-            }
+            (Self::WinRT(typ), value) => unsafe {
+                typ.from_out_value_verified(value, winrt_interface_context)
+            },
             (
                 Self::Pointer
                 | Self::CoTaskMemWideString
@@ -709,14 +709,24 @@ impl Parameter {
         self.kind == ParamKind::OutFillArray
     }
 
-    pub(crate) fn from_out(&self, ptr: *mut std::ffi::c_void) -> crate::result::Result<WinRTValue> {
-        self.typ
-            .from_out_with_context(ptr, self.winrt_interface_context)
+    pub(crate) unsafe fn from_out_verified(
+        &self,
+        ptr: *mut std::ffi::c_void,
+    ) -> crate::result::Result<WinRTValue> {
+        unsafe {
+            self.typ
+                .from_out_verified(ptr, self.winrt_interface_context)
+        }
     }
 
-    pub(crate) fn from_out_value(&self, value: &AbiValue) -> crate::result::Result<WinRTValue> {
-        self.typ
-            .from_out_value_with_context(value, self.winrt_interface_context)
+    pub(crate) unsafe fn from_out_value_verified(
+        &self,
+        value: &AbiValue,
+    ) -> crate::result::Result<WinRTValue> {
+        unsafe {
+            self.typ
+                .from_out_value_verified(value, self.winrt_interface_context)
+        }
     }
 
     pub(crate) unsafe fn cleanup_failed_pointer(&self, ptr: *mut std::ffi::c_void) {
@@ -1514,11 +1524,7 @@ fn coerce_input_object_with_iid(
         ResolvedInputObject::Owned(queried) => Ok(Some(unsafe {
             // Safety: `resolve_input_object_for_iid` obtained `queried` via a
             // successful `QueryInterface(iid)`.
-            WinRTValue::object_from_verified_abi(
-                queried,
-                *iid,
-                crate::value::is_positively_inspectable_iid(*iid),
-            )
+            WinRTValue::object_from_verified_abi(queried, *iid, *iid == IInspectable::IID)
         })),
     }
 }
@@ -2816,7 +2822,7 @@ impl Method {
             hr.ok()?;
         }
         if let WinRTValue::RawPtr(raw_ptr) = out {
-            out = out_param.from_out(raw_ptr).map_err(|e| {
+            out = unsafe { out_param.from_out_verified(raw_ptr) }.map_err(|e| {
                 windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
             })?;
         }
@@ -2835,7 +2841,7 @@ impl Method {
         mut out: WinRTValue,
     ) -> windows_core::Result<DirectResult> {
         if let WinRTValue::RawPtr(raw_ptr) = out {
-            out = out_param.from_out(raw_ptr).map_err(|e| {
+            out = unsafe { out_param.from_out_verified(raw_ptr) }.map_err(|e| {
                 windows_core::Error::new(windows_core::HRESULT(-1), &format!("{:?}", e))
             })?;
         }
@@ -2848,8 +2854,7 @@ impl Method {
         typ: &ParameterType,
         raw_ret: AbiValue,
     ) -> windows_core::Result<DirectResult> {
-        let mut ret = typ
-            .from_out_value_with_context(&raw_ret, !self.com_error_info)
+        let mut ret = unsafe { typ.from_out_value_verified(&raw_ret, !self.com_error_info) }
             .map_err(|error| invalid_argument(&error.message()))?;
         ret.sanitize_null_object();
         Ok(DirectResult::One(ret))
@@ -2863,7 +2868,7 @@ impl Method {
         out_param: &Parameter,
         mut out: WinRTValue,
     ) -> windows_core::Result<DirectResult> {
-        let mut ret = match typ.from_out_value_with_context(&raw_ret, !self.com_error_info) {
+        let mut ret = match unsafe { typ.from_out_value_verified(&raw_ret, !self.com_error_info) } {
             Ok(value) => value,
             Err(error) => {
                 if let WinRTValue::RawPtr(ptr) = &mut out {
@@ -2875,7 +2880,7 @@ impl Method {
         };
         ret.sanitize_null_object();
         if let WinRTValue::RawPtr(raw_ptr) = out {
-            out = match out_param.from_out(raw_ptr) {
+            out = match unsafe { out_param.from_out_verified(raw_ptr) } {
                 Ok(value) => value,
                 Err(error) => {
                     if cleanup != OutputCleanup::None
@@ -3179,7 +3184,7 @@ impl Method {
                     out_param.typ.default_value(),
                     out_param.output_cleanup,
                     |raw_ptr| {
-                        out_param.from_out(raw_ptr).map_err(|e| {
+                        unsafe { out_param.from_out_verified(raw_ptr) }.map_err(|e| {
                             windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))
                         })
                     },
@@ -3694,9 +3699,7 @@ fn from_out_for_kind_with_provenance(
                 })
             }
         }
-        _ => table
-            .make(kind)
-            .from_out_with_context(raw_ptr, true)
+        _ => unsafe { table.make(kind).from_out_verified(raw_ptr, true) }
             .map_err(|e| windows_core::Error::new(windows_core::HRESULT(-1), format!("{:?}", e))),
     }
 }
@@ -6456,8 +6459,10 @@ mod tests {
         );
         assert_eq!(iface_non_insp_qis.load(Ordering::SeqCst), 1);
 
-        // Positive-evidence outputs: TypeKind::Object, IActivationFactory, IAsync*, and
-        // allowlisted WinRT generics (IVector<HSTRING>) set is_inspectable = true -> 0 QIs!
+        // Positive-evidence outputs: TypeKind::Object, IAsync*, and allowlisted WinRT generics
+        // (IVector<HSTRING>) set is_inspectable = true -> 0 QIs!
+        // Meanwhile, arbitrary Interface(IActivationFactory::IID) does NOT auto-promote to
+        // is_inspectable=true; only OS ro_get_activation_factory_2 sets is_inspectable=true.
         let (obj_prod, obj_prod_qis, _) = make_mock(IInspectable::IID, true);
         let produced_obj = get_object_out
             .call_getter_object(obj_prod.as_raw())
@@ -6474,20 +6479,67 @@ mod tests {
         assert_eq!(obj_prod_qis.load(Ordering::SeqCst), 0);
 
         let iact_iid = windows::Win32::System::WinRT::IActivationFactory::IID;
-        let (act_prod, act_prod_qis, _) = make_mock(iact_iid, true);
+        let (act_prod, act_prod_qis, _) = make_mock(iact_iid, false);
         let produced_act = get_activation_factory_out
             .invoke_single(act_prod.as_raw(), &[])
             .unwrap()
             .unwrap();
         let WinRTValue::Object(act_out) = &produced_act else {
-            panic!("expected Object from IActivationFactory getter");
+            panic!("expected Object from Interface(IActivationFactory) getter");
         };
         assert_eq!(act_out.known_iid(), iact_iid);
-        assert!(act_out.is_inspectable());
-        let _ = inspectable_in
-            .invoke_single(host.as_raw(), std::slice::from_ref(&produced_act))
-            .unwrap();
+        assert!(!act_out.is_inspectable());
+        assert!(coerce_input_object(&table.interface(iact_iid), &produced_act)?.is_none());
         assert_eq!(act_prod_qis.load(Ordering::SeqCst), 0);
+        assert!(
+            inspectable_in
+                .invoke_single(host.as_raw(), std::slice::from_ref(&produced_act))
+                .is_err()
+        );
+        assert_eq!(act_prod_qis.load(Ordering::SeqCst), 1);
+
+        // ComObject::from_verified_abi must NEVER promote IActivationFactory::IID from false to true.
+        let (no_promote_unk, _, _) = make_mock(iact_iid, false);
+        let no_promote =
+            unsafe { crate::ComObject::from_verified_abi(no_promote_unk, iact_iid, false) };
+        assert_eq!(no_promote.known_iid(), iact_iid);
+        assert!(!no_promote.is_inspectable());
+
+        // ComObject::query_interface(&obj, &IActivationFactory::IID) sets is_inspectable = false,
+        // while OS ro_get_activation_factory_2 sets known_iid = IActivationFactory::IID, is_inspectable = true.
+        let (qi_act_src, _, _) = make_mock(iact_iid, true);
+        let qi_act = crate::ComObject::query_interface(&qi_act_src, &iact_iid).unwrap();
+        assert_eq!(qi_act.known_iid(), iact_iid);
+        assert!(!qi_act.is_inspectable());
+
+        let os_factory = crate::ro_get_activation_factory_2(h!("Windows.Foundation.Uri")).unwrap();
+        let WinRTValue::Object(os_factory_obj) = &os_factory else {
+            panic!("expected Object from ro_get_activation_factory_2");
+        };
+        assert_eq!(os_factory_obj.known_iid(), iact_iid);
+        assert!(os_factory_obj.is_inspectable());
+
+        // Safe public TypeHandle::from_out / from_out_value MUST fail closed with unknown provenance
+        // (GUID::zeroed(), is_inspectable == false) across Object, Interface, RuntimeClass, and Parameterized.
+        for ty in [&object_ty, &winrt_iface, &winrt_rc, &ivector_str] {
+            let (raw_a, _, _) = make_mock(IID_CUSTOM_WINRT, false);
+            let out_a = ty.from_out(raw_a.into_raw()).unwrap();
+            let WinRTValue::Object(obj_a) = out_a else {
+                panic!("expected Object from TypeHandle::from_out");
+            };
+            assert_eq!(obj_a.known_iid(), GUID::zeroed());
+            assert!(!obj_a.is_inspectable());
+
+            let (raw_b, _, _) = make_mock(IID_CUSTOM_WINRT, false);
+            let out_b = ty
+                .from_out_value(&AbiValue::Pointer(raw_b.into_raw()))
+                .unwrap();
+            let WinRTValue::Object(obj_b) = out_b else {
+                panic!("expected Object from TypeHandle::from_out_value");
+            };
+            assert_eq!(obj_b.known_iid(), GUID::zeroed());
+            assert!(!obj_b.is_inspectable());
+        }
 
         // Built-in IAsync* types positively report is_inspectable = true.
         assert_eq!(
@@ -6594,8 +6646,8 @@ mod tests {
         assert_eq!(vec_prod_qis.load(Ordering::SeqCst), 0);
 
         // 7. Safe ComObject::query_interface / WinRTValue::cast MUST NOT inherit
-        //    is_inspectable onto non-allowlisted IIDs, and sets is_inspectable=true
-        //    only for IInspectable::IID / IActivationFactory::IID.
+        //    is_inspectable onto non-IInspectable IIDs, and sets is_inspectable=true
+        //    only for IInspectable::IID.
         let (qi_src, _, _) = make_mock(IID_CUSTOM_WINRT, true);
         let qi_custom = WinRTValue::query_interface(&qi_src, &IID_CUSTOM_WINRT).unwrap();
         let WinRTValue::Object(qi_custom_obj) = &qi_custom else {

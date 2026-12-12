@@ -365,13 +365,34 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw output pointer into a `WinRTValue`.
+    ///
+    /// For COM object types, returns a fail-closed `WinRTValue::Object` with
+    /// unknown provenance (`known_iid == GUID::zeroed()`, `is_inspectable == false`)
+    /// so external callers cannot fabricate verified provenance without `QueryInterface`.
     pub fn from_out(&self, ptr: *mut std::ffi::c_void) -> crate::result::Result<WinRTValue> {
-        self.from_out_with_context(ptr, true)
+        unsafe { self.from_out_inner(ptr, false, false) }
     }
 
-    pub(crate) fn from_out_with_context(
+    /// Convert a raw pointer written by a native COM/WinRT `[out]` ABI slot
+    /// matching `self.kind` into a `WinRTValue` with verified provenance.
+    ///
+    /// # Safety
+    /// - `ptr` MUST be a valid `+1` pointer (or null) written by a native
+    ///   COM/WinRT method whose ABI `[out]` parameter contract matches `self.kind`
+    ///   and `winrt_interface_context`.
+    pub(crate) unsafe fn from_out_verified(
         &self,
         ptr: *mut std::ffi::c_void,
+        winrt_interface_context: bool,
+    ) -> crate::result::Result<WinRTValue> {
+        unsafe { self.from_out_inner(ptr, true, winrt_interface_context) }
+    }
+
+    unsafe fn from_out_inner(
+        &self,
+        ptr: *mut std::ffi::c_void,
+        verified_abi: bool,
         winrt_interface_context: bool,
     ) -> crate::result::Result<WinRTValue> {
         unsafe {
@@ -398,7 +419,7 @@ impl TypeHandle {
                 | TypeKind::RuntimeClass(_) => {
                     if ptr.is_null() {
                         Ok(WinRTValue::Null)
-                    } else {
+                    } else if verified_abi {
                         let (known_iid, is_inspectable) = self
                             .table
                             .output_provenance_for_kind(self.kind, winrt_interface_context);
@@ -407,6 +428,8 @@ impl TypeHandle {
                             known_iid,
                             is_inspectable,
                         ))
+                    } else {
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -425,7 +448,7 @@ impl TypeHandle {
                         let raw = IUnknown::from_raw(ptr);
                         let iid = self.iid().unwrap();
                         make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
-                    } else {
+                    } else if verified_abi {
                         let (known_iid, is_inspectable) = self
                             .table
                             .output_provenance_for_kind(self.kind, winrt_interface_context);
@@ -434,6 +457,8 @@ impl TypeHandle {
                             known_iid,
                             is_inspectable,
                         ))
+                    } else {
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -462,13 +487,34 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw `AbiValue` output into a `WinRTValue`.
+    ///
+    /// For COM object types, returns a fail-closed `WinRTValue::Object` with
+    /// unknown provenance (`known_iid == GUID::zeroed()`, `is_inspectable == false`)
+    /// so external callers cannot fabricate verified provenance without `QueryInterface`.
     pub fn from_out_value(&self, out: &AbiValue) -> crate::result::Result<WinRTValue> {
-        self.from_out_value_with_context(out, true)
+        unsafe { self.from_out_value_inner(out, false, false) }
     }
 
-    pub(crate) fn from_out_value_with_context(
+    /// Convert an `AbiValue` written by a native COM/WinRT `[out]` or direct
+    /// return ABI slot matching `self.kind` into a `WinRTValue` with verified provenance.
+    ///
+    /// # Safety
+    /// - Pointer values in `out` MUST be valid `+1` pointers (or null) written
+    ///   by a native COM/WinRT method whose ABI contract matches `self.kind` and
+    ///   `winrt_interface_context`.
+    pub(crate) unsafe fn from_out_value_verified(
         &self,
         out: &AbiValue,
+        winrt_interface_context: bool,
+    ) -> crate::result::Result<WinRTValue> {
+        unsafe { self.from_out_value_inner(out, true, winrt_interface_context) }
+    }
+
+    unsafe fn from_out_value_inner(
+        &self,
+        out: &AbiValue,
+        verified_abi: bool,
         winrt_interface_context: bool,
     ) -> crate::result::Result<WinRTValue> {
         use crate::result::Error;
@@ -507,7 +553,7 @@ impl TypeHandle {
             ) => {
                 if p.is_null() {
                     Ok(WinRTValue::Null)
-                } else {
+                } else if verified_abi {
                     let (known_iid, is_inspectable) = self
                         .table
                         .output_provenance_for_kind(self.kind, winrt_interface_context);
@@ -518,6 +564,8 @@ impl TypeHandle {
                             is_inspectable,
                         )
                     })
+                } else {
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 
@@ -538,7 +586,7 @@ impl TypeHandle {
                     let raw = unsafe { IUnknown::from_raw(*p) };
                     let iid = self.iid().unwrap();
                     make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
-                } else {
+                } else if verified_abi {
                     let (known_iid, is_inspectable) = self
                         .table
                         .output_provenance_for_kind(self.kind, winrt_interface_context);
@@ -549,6 +597,8 @@ impl TypeHandle {
                             is_inspectable,
                         )
                     })
+                } else {
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 
@@ -559,7 +609,9 @@ impl TypeHandle {
                 | TypeKind::IAsyncOperationWithProgress(_),
                 AbiValue::Pointer(_),
             ) => match out {
-                AbiValue::Pointer(p) => self.from_out_with_context(*p, winrt_interface_context),
+                AbiValue::Pointer(p) => unsafe {
+                    self.from_out_inner(*p, verified_abi, winrt_interface_context)
+                },
                 _ => unreachable!(),
             },
 
