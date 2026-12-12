@@ -9,9 +9,12 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 import gc
+import importlib.util
 import json
 import math
+import os
 import platform
+import shutil
 import struct
 import subprocess
 import sys
@@ -1607,10 +1610,7 @@ def test_concurrent_independent_worker_threads():
 # ======================================================================
 
 
-def test_unsafe_stubs_strict_mypy_and_pyright(tmp_path: Path):
-    positive = tmp_path / "positive.py"
-    positive.write_text(
-        """
+_UNSAFE_STUB_POSITIVE_SOURCE = """
 from __future__ import annotations
 
 from dynwinrt.com import DynComOwnedHandle
@@ -1692,9 +1692,32 @@ def check(val: DynComValue) -> None:
     ac: DynComValue = adopt_owned_com_pointer(0, "00000000-0000-0000-C000-000000000046")
     bc: DynComValue = borrow_com_pointer(None, "00000000-0000-0000-C000-000000000046")
     _ = (st, sb, ut, ub, h, ac, bc)
-""",
-        encoding="utf-8",
-    )
+"""
+
+
+def _resolve_pyright_command() -> list[str] | None:
+    configured = os.environ.get("DYNWINRT_PYRIGHT")
+    if configured:
+        path = Path(configured)
+        if len(path.parts) > 1:
+            assert path.is_file(), f"Configured DYNWINRT_PYRIGHT does not exist: {path}"
+        return [configured]
+    for candidate in ("pyright.cmd", "pyright"):
+        found = shutil.which(candidate)
+        if found:
+            return [found]
+    for name in ("pyright.exe", "pyright.cmd"):
+        sibling = Path(sys.executable).parent / name
+        if sibling.is_file():
+            return [str(sibling)]
+    if importlib.util.find_spec("pyright") is not None:
+        return [sys.executable, "-m", "pyright"]
+    return None
+
+
+def test_unsafe_stubs_strict_mypy(tmp_path: Path):
+    positive = tmp_path / "positive.py"
+    positive.write_text(_UNSAFE_STUB_POSITIVE_SOURCE, encoding="utf-8")
 
     negative = tmp_path / "negative.py"
     negative.write_text(
@@ -1761,7 +1784,19 @@ def bad_usages(mem: DynComRawMemory, ptr: DynComRawPointer) -> None:
     )
     assert mypy_neg.returncode == 0, mypy_neg.stdout + mypy_neg.stderr
 
-    # Also verify pyright in strict mode catches every negative error without `# type: ignore`.
+
+def test_unsafe_stubs_pyright(tmp_path: Path):
+    pyright_cmd = _resolve_pyright_command()
+    if pyright_cmd is None:
+        if os.environ.get("DYNWINRT_REQUIRE_PYRIGHT") == "1":
+            pytest.fail(
+                "pyright is required (DYNWINRT_REQUIRE_PYRIGHT=1); set DYNWINRT_PYRIGHT or install pyright"
+            )
+        pytest.skip("pyright is not installed")
+
+    positive = tmp_path / "positive.py"
+    positive.write_text(_UNSAFE_STUB_POSITIVE_SOURCE, encoding="utf-8")
+
     pyright_neg = tmp_path / "pyright_neg.py"
     pyright_neg.write_text(
         """
@@ -1779,9 +1814,7 @@ def check(mem: DynComRawMemory, ptr: DynComRawPointer) -> None:
     )
     pr_pos = subprocess.run(
         [
-            sys.executable,
-            "-m",
-            "pyright",
+            *pyright_cmd,
             "--pythonpath",
             sys.executable,
             "--level",
@@ -1796,9 +1829,7 @@ def check(mem: DynComRawMemory, ptr: DynComRawPointer) -> None:
 
     pr_neg = subprocess.run(
         [
-            sys.executable,
-            "-m",
-            "pyright",
+            *pyright_cmd,
             "--pythonpath",
             sys.executable,
             "--level",
