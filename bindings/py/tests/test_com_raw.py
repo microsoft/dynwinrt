@@ -624,21 +624,30 @@ def test_tracked_dispatch_rollback_and_reentrant_leases_via_live_com_sink():
 
             with create_sink_handle(iface, callback) as sink:
                 recv = sink.value
-                state = DynComRaw._create_dispatch_state()
-                assert not DynComRaw._dispatch_entered(state)
+                pre_fail_state = DynComRaw._create_dispatch_state()
+                assert not DynComRaw._dispatch_entered(pre_fail_state)
 
-                # Pre-dispatch error keeps _dispatch_entered == False!
+                # Pre-dispatch error keeps _dispatch_entered == False and consumes the single-use state!
                 with pytest.raises(TypeError):
-                    DynComRaw._invoke_all_tracked(method, DynComValue.null_value(), [], state)
-                assert not DynComRaw._dispatch_entered(state)
+                    DynComRaw._invoke_all_tracked(method, DynComValue.null_value(), [], pre_fail_state)
+                assert not DynComRaw._dispatch_entered(pre_fail_state)
+                with pytest.raises(RuntimeError, match="only be used once"):
+                    DynComRaw._invoke_all_tracked(method, recv, [], pre_fail_state)
 
+                # Fresh single-use state enters dispatch and records `_dispatch_entered == True`.
+                entered_state = DynComRaw._create_dispatch_state()
                 DynComRaw._invoke_all_tracked(
                     method,
                     recv,
                     [mem.pointer().to_value(), owner.pointer().to_value()],
-                    state,
+                    entered_state,
                 )
-                assert DynComRaw._dispatch_entered(state)
+                assert DynComRaw._dispatch_entered(entered_state)
+                # Second call on the same state fails closed WITHOUT erasing `entered == True`!
+                with pytest.raises(RuntimeError, match="only be used once"):
+                    DynComRaw._invoke_all_tracked(method, DynComValue.null_value(), [], entered_state)
+                assert DynComRaw._dispatch_entered(entered_state)
+
                 assert observed["mem_released"] is True
                 assert observed["owner_released"] is True
                 assert observed["transferred_addr"] == addr
@@ -647,18 +656,109 @@ def test_tracked_dispatch_rollback_and_reentrant_leases_via_live_com_sink():
                 # After return, invocation lease dropped -> shell_link (+1) + dest_slot (+1) == 2!
                 assert _iunknown_refcount(addr) == 2
 
-                # Test _rollback_transfer restores ownership cleanly into `owner`.
-                DynComRaw._rollback_transfer(owner, dest_slot, 0)
-                assert not owner.is_released
-                assert owner.address == addr
+                # Post-entry `_rollback_transfer` MUST fail closed with RuntimeError!
+                with pytest.raises(RuntimeError, match="after native dispatch entered"):
+                    DynComRaw._rollback_transfer(entered_state, owner, dest_slot, 0)
+                assert owner.is_released
+                assert dest_slot.read_pointer(0).address == addr
+
+                # Clean up `dest_slot`'s +1 and verify pre-dispatch rollback succeeds cleanly!
+                DynComRawOwnedComPointer.assume_transferred(dest_slot.read_pointer(0)).release()
+                dest_slot.write_pointer(0, DynComRawPointer.null())
+                assert _iunknown_refcount(addr) == 1
+
+                rollback_owner = DynComRawOwnedComPointer.add_ref(shell_link)
+                rollback_state = DynComRaw._create_dispatch_state()
+                rollback_owner.transfer_to(dest_slot, 0)
+                with pytest.raises(TypeError):
+                    DynComRaw._invoke_all_tracked(method, DynComValue.null_value(), [], rollback_state)
+                assert not DynComRaw._dispatch_entered(rollback_state)
+                DynComRaw._rollback_transfer(rollback_state, rollback_owner, dest_slot, 0)
+                assert not rollback_owner.is_released
+                assert rollback_owner.address == addr
                 assert dest_slot.read_pointer(0).is_null
                 assert _iunknown_refcount(addr) == 2
 
-                owner.release()
+                rollback_owner.release()
                 assert _iunknown_refcount(addr) == 1
 
             dest_slot.release()
             shell_link.release()
+
+    _run_in_thread(worker)
+
+
+def test_reentrant_variant_clear_fails_closed_for_external_pointer_and_owned_memory():
+    QI_FN = ctypes.WINFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+    )
+    ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+    RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
+
+    class _Vtbl(ctypes.Structure):
+        _fields_ = [
+            ("QueryInterface", QI_FN),
+            ("AddRef", ADDREF_FN),
+            ("Release", RELEASE_FN),
+        ]
+
+    class _Obj(ctypes.Structure):
+        _fields_ = [("lpVtbl", ctypes.POINTER(_Vtbl))]
+
+    var_size = 24 if PTR_SIZE == 8 else 16
+
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # Case 1: external DynComRawPointer -> reentrant clear on same ext_ptr,
+            # fresh ext_ptr, owned memory, and slice all fail closed with RuntimeError!
+            with DynComRawMemory.allocate(var_size, 8) as vmem:
+                vmem_addr = vmem.pointer(0).address
+                ext_ptr = DynComRawPointer.from_address(vmem_addr)
+                releases = [0]
+                reentrant_errors: list[type[BaseException]] = []
+
+                def on_release(_this: int) -> int:
+                    releases[0] += 1
+                    if releases[0] == 1:
+                        for call in (
+                            lambda: DynComRawCleanup.variant_clear(ext_ptr),
+                            lambda: DynComRawCleanup.variant_clear(DynComRawPointer.from_address(vmem_addr)),
+                            lambda: DynComRawCleanup.variant_clear_in(vmem, 0),
+                            lambda: DynComRawCleanup.variant_clear_in(vmem.slice(0, var_size), 0),
+                        ):
+                            try:
+                                call()
+                            except BaseException as exc:  # noqa: BLE001
+                                reentrant_errors.append(type(exc))
+                    return 0
+
+                vtbl = _Vtbl(
+                    QI_FN(lambda _t, _r, _p: E_NOINTERFACE),
+                    ADDREF_FN(lambda _t: 2),
+                    RELEASE_FN(on_release),
+                )
+                obj = _Obj(ctypes.pointer(vtbl))
+
+                vmem.write_u16(0, 13)  # VT_UNKNOWN
+                vmem.write_usize(8, ctypes.addressof(obj))
+                DynComRawCleanup.variant_clear(ext_ptr)
+                assert releases[0] == 1
+                assert reentrant_errors == [RuntimeError, RuntimeError, RuntimeError, RuntimeError]
+                assert vmem.read_u16(0) == 0
+                # External pointer was restored (not consumed) after in-place clear completed.
+                assert ext_ptr.address == vmem_addr
+                DynComRawCleanup.variant_clear(ext_ptr)
+
+                # Case 2: owned DynComRawMemory via variant_clear_in(vmem, 0).
+                releases[0] = 0
+                reentrant_errors.clear()
+                vmem.write_u16(0, 13)  # VT_UNKNOWN
+                vmem.write_usize(8, ctypes.addressof(obj))
+                DynComRawCleanup.variant_clear_in(vmem, 0)
+                assert releases[0] == 1
+                assert reentrant_errors == [RuntimeError, RuntimeError, RuntimeError, RuntimeError]
+                assert vmem.read_u16(0) == 0
+                DynComRawCleanup.variant_clear_in(vmem, 0)
 
     _run_in_thread(worker)
 

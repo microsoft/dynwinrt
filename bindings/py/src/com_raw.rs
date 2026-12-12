@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, align_of, size_of};
 use std::sync::{
-    Arc, Mutex, MutexGuard, Weak,
-    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock, Mutex, MutexGuard, Weak,
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::thread;
 
@@ -273,6 +273,7 @@ pub(crate) fn drain_com_apartment_raw_com_ptrs(py: Python<'_>) -> PyResult<bool>
                         .value
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .slot
                         .as_ref()
                         .is_some_and(|slot| Arc::strong_count(slot) > 1);
                 if busy {
@@ -319,13 +320,24 @@ pub(crate) fn drain_com_apartment_raw_com_ptrs(py: Python<'_>) -> PyResult<bool>
     ))
 }
 
+#[derive(Clone, Copy)]
+struct TransferReceipt {
+    slot_address: usize,
+    com_address: usize,
+}
+
+struct PyRawComState {
+    slot: Option<Arc<PyRawComSlot>>,
+    last_transfer: Option<TransferReceipt>,
+}
+
 /// Shared apartment-bound raw COM ownership cell backing
 /// [`DynComRawOwnedComPointer`], `RawPointerKind::ComBorrowed`,
 /// `RawPointerKind::DetachedCom`, and `OwnedComStorage::RawCom`/`DetachedCom`.
 pub(crate) struct PyRawComReference {
     owner: ComOwner,
     foreign_drops: Option<Arc<ForeignComDropQueue>>,
-    value: Mutex<Option<Arc<PyRawComSlot>>>,
+    value: Mutex<PyRawComState>,
     releasing: AtomicBool,
 }
 
@@ -360,19 +372,23 @@ impl PyRawComReference {
         let reference = Arc::new(Self {
             owner,
             foreign_drops: foreign_drops.clone(),
-            value: Mutex::new(None),
+            value: Mutex::new(PyRawComState {
+                slot: None,
+                last_transfer: None,
+            }),
             releasing: AtomicBool::new(false),
         });
         let tracked = track_raw_com_ref_if_in_apartment(&reference);
         let slot = PyRawComSlot::new(owner, value, foreign_drops, tracked);
-        *reference
+        reference
             .value
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(slot);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .slot = Some(slot);
         reference
     }
 
-    fn lock_value(&self) -> PyResult<MutexGuard<'_, Option<Arc<PyRawComSlot>>>> {
+    fn lock_value(&self) -> PyResult<MutexGuard<'_, PyRawComState>> {
         self.value
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Raw COM reference lock is poisoned"))
@@ -380,14 +396,14 @@ impl PyRawComReference {
 
     fn live_slot(&self, action: &str) -> PyResult<Arc<PyRawComSlot>> {
         self.owner.verify_current(action)?;
-        self.lock_value()?.as_ref().cloned().ok_or_else(|| {
+        self.lock_value()?.slot.as_ref().cloned().ok_or_else(|| {
             PyRuntimeError::new_err("Raw COM reference has been consumed or released")
         })
     }
 
     pub(crate) fn validate_live(&self) -> PyResult<()> {
         self.owner.verify_current("Raw COM reference use")?;
-        if self.lock_value()?.is_some() {
+        if self.lock_value()?.slot.is_some() {
             Ok(())
         } else {
             Err(PyRuntimeError::new_err(
@@ -399,6 +415,7 @@ impl PyRawComReference {
     pub(crate) fn address(&self) -> PyResult<usize> {
         self.owner.verify_current("Raw COM reference address")?;
         self.lock_value()?
+            .slot
             .as_ref()
             .map(|slot| slot.value.as_raw() as usize)
             .ok_or_else(|| {
@@ -423,9 +440,14 @@ impl PyRawComReference {
 
     fn take_value(&self, py: Python<'_>, action: &str) -> PyResult<IUnknown> {
         self.owner.verify_current(action)?;
-        let slot = self.lock_value()?.take().ok_or_else(|| {
-            PyRuntimeError::new_err("Raw COM reference has been consumed or released")
-        })?;
+        let slot = {
+            let mut state = self.lock_value()?;
+            let slot = state.slot.take().ok_or_else(|| {
+                PyRuntimeError::new_err("Raw COM reference has been consumed or released")
+            })?;
+            state.last_transfer = None;
+            slot
+        };
         match Arc::try_unwrap(slot) {
             Ok(slot) => Ok(slot.into_inner()),
             Err(slot) => {
@@ -449,7 +471,11 @@ impl PyRawComReference {
             ));
         }
         let _reset = ReleasingFlagReset(&self.releasing);
-        let slot = self.lock_value()?.take();
+        let slot = {
+            let mut state = self.lock_value()?;
+            state.last_transfer = None;
+            state.slot.take()
+        };
         if let Some(slot) = slot {
             detach_native(py, NativeSend(slot), drop);
         }
@@ -459,7 +485,7 @@ impl PyRawComReference {
     fn released(&self) -> PyResult<bool> {
         self.owner
             .verify_current("DynComRawOwnedComPointer.is_released")?;
-        Ok(self.lock_value()?.is_none())
+        Ok(self.lock_value()?.slot.is_none())
     }
 
     fn transfer_to_memory(
@@ -471,19 +497,27 @@ impl PyRawComReference {
         self.owner
             .verify_current("DynComRawOwnedComPointer.transfer_to()")?;
         let leased_slot = {
-            let mut value = self.lock_value()?;
-            let Some(slot) = value.as_ref() else {
+            let mut state = self.lock_value()?;
+            let Some(slot) = state.slot.as_ref() else {
                 return Err(PyRuntimeError::new_err(
                     "Raw COM reference has been consumed or released",
                 ));
             };
             if Arc::strong_count(slot) == 1 {
-                let address = slot.value.as_raw() as usize;
-                memory.write_usize(offset, address).map_err(map_raw_error)?;
-                let slot = value
+                let slot_address = memory.pointer_address(offset).map_err(map_raw_error)?;
+                let com_address = slot.value.as_raw() as usize;
+                memory
+                    .write_usize(offset, com_address)
+                    .map_err(map_raw_error)?;
+                let slot = state
+                    .slot
                     .take()
                     .expect("validated live COM reference remains present");
-                drop(value);
+                state.last_transfer = Some(TransferReceipt {
+                    slot_address,
+                    com_address,
+                });
+                drop(state);
                 match Arc::try_unwrap(slot) {
                     Ok(slot) => std::mem::forget(slot.into_inner()),
                     Err(_) => {
@@ -506,14 +540,23 @@ impl PyRawComReference {
             |NativeSend(slot)| (*slot.value).clone(),
         );
         let result = {
-            let mut value = self.lock_value()?;
-            match value.as_ref() {
+            let mut state = self.lock_value()?;
+            match state.slot.as_ref() {
                 Some(current) if Arc::ptr_eq(current, &leased_slot) => {
-                    let address = transferred.as_raw() as usize;
-                    memory
-                        .write_usize(offset, address)
-                        .map_err(map_raw_error)
-                        .map(|()| value.take())
+                    let slot_address = memory.pointer_address(offset).map_err(map_raw_error);
+                    slot_address.and_then(|slot_address| {
+                        let com_address = transferred.as_raw() as usize;
+                        memory
+                            .write_usize(offset, com_address)
+                            .map_err(map_raw_error)
+                            .map(|()| {
+                                state.last_transfer = Some(TransferReceipt {
+                                    slot_address,
+                                    com_address,
+                                });
+                                state.slot.take()
+                            })
+                    })
                 }
                 _ => Err(PyRuntimeError::new_err(
                     "Raw COM reference has been consumed or released",
@@ -535,15 +578,28 @@ impl PyRawComReference {
 
     fn rollback_transfer_from_memory(
         self: &Arc<Self>,
+        dispatch_state: &DynComRawDispatchState,
         memory: &dynwinrt::com::raw::RawAllocation,
         offset: usize,
     ) -> PyResult<()> {
+        dispatch_state.ensure_can_rollback()?;
         self.owner
             .verify_current("DynComRaw._rollback_transfer()")?;
-        let mut value = self.lock_value()?;
-        if value.is_some() {
+        let mut state = self.lock_value()?;
+        if state.slot.is_some() {
             return Err(PyRuntimeError::new_err(
                 "DynComRaw._rollback_transfer(): target DynComRawOwnedComPointer is already live",
+            ));
+        }
+        let Some(receipt) = state.last_transfer else {
+            return Err(PyRuntimeError::new_err(
+                "DynComRaw._rollback_transfer(): target DynComRawOwnedComPointer has no pending transfer_to() to roll back",
+            ));
+        };
+        let slot_address = memory.pointer_address(offset).map_err(map_raw_error)?;
+        if slot_address != receipt.slot_address {
+            return Err(PyValueError::new_err(
+                "DynComRaw._rollback_transfer(): memory slot does not match the destination of transfer_to()",
             ));
         }
         let address = memory.read_usize(offset).map_err(map_raw_error)?;
@@ -552,22 +608,37 @@ impl PyRawComReference {
                 "DynComRaw._rollback_transfer(): cannot roll back from a null pointer slot",
             ));
         }
+        if address != receipt.com_address {
+            return Err(PyRuntimeError::new_err(
+                "DynComRaw._rollback_transfer(): slot pointer no longer matches the transferred COM pointer",
+            ));
+        }
+        // Re-check dispatch state immediately before mutating slot/ownership.
+        dispatch_state.ensure_can_rollback()?;
         memory.write_usize(offset, 0).map_err(map_raw_error)?;
+        state.last_transfer = None;
         // Safety: `transfer_to` moved one `+1` COM reference into `memory` at
-        // `offset`, the slot was just read and zeroed atomically under lock,
-        // and native dispatch never entered.
+        // `offset`, the slot was verified against `receipt`, read and zeroed
+        // atomically under lock, and native dispatch never entered.
         let restored =
             unsafe { IUnknown::from_raw(std::ptr::with_exposed_provenance_mut::<c_void>(address)) };
         let tracked = track_raw_com_ref_if_in_apartment(self);
         let slot = PyRawComSlot::new(self.owner, restored, self.foreign_drops.clone(), tracked);
-        *value = Some(slot);
+        state.slot = Some(slot);
         Ok(())
     }
 
     fn finalize_owner(&self) {
         let slot = match self.value.lock() {
-            Ok(mut value) => value.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Ok(mut state) => {
+                state.last_transfer = None;
+                state.slot.take()
+            }
+            Err(poisoned) => {
+                let mut state = poisoned.into_inner();
+                state.last_transfer = None;
+                state.slot.take()
+            }
         };
         drop(slot);
     }
@@ -576,8 +647,15 @@ impl PyRawComReference {
 impl Drop for PyRawComReference {
     fn drop(&mut self) {
         let slot = match self.value.get_mut() {
-            Ok(value) => value.take(),
-            Err(poisoned) => poisoned.into_inner().take(),
+            Ok(state) => {
+                state.last_transfer = None;
+                state.slot.take()
+            }
+            Err(poisoned) => {
+                let state = poisoned.into_inner();
+                state.last_transfer = None;
+                state.slot.take()
+            }
         };
         drop(slot);
     }
@@ -720,11 +798,45 @@ fn query_managed_com_value_detached(
 // DynComRaw & DynComRawDispatchState
 // ======================================================================
 
-/// Internal dispatch-entry tracker used by generated `*Unsafe` companions.
-/// Registered on `_com` only and excluded from `dynwinrt.com.unsafe.__all__`.
+pub(crate) const DISPATCH_STATE_READY: u8 = 0;
+pub(crate) const DISPATCH_STATE_IN_FLIGHT: u8 = 1;
+pub(crate) const DISPATCH_STATE_ENTERED: u8 = 2;
+pub(crate) const DISPATCH_STATE_FAILED_PRE_DISPATCH: u8 = 3;
+
+/// Single-use internal dispatch-entry tracker used by generated `*Unsafe`
+/// companions. Registered on `_com` only and excluded from
+/// `dynwinrt.com.unsafe.__all__`.
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
 pub struct DynComRawDispatchState {
-    entered: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+}
+
+impl DynComRawDispatchState {
+    fn ensure_can_rollback(&self) -> PyResult<()> {
+        match self.state.load(Ordering::Acquire) {
+            DISPATCH_STATE_READY | DISPATCH_STATE_FAILED_PRE_DISPATCH => Ok(()),
+            DISPATCH_STATE_IN_FLIGHT => Err(PyRuntimeError::new_err(
+                "cannot roll back a COM pointer transfer while native dispatch is in flight",
+            )),
+            DISPATCH_STATE_ENTERED => Err(PyRuntimeError::new_err(
+                "cannot roll back a COM pointer transfer after native dispatch entered",
+            )),
+            _ => Err(PyRuntimeError::new_err("invalid DynComRawDispatchState")),
+        }
+    }
+}
+
+struct DispatchStateGuard(Arc<AtomicU8>);
+
+impl Drop for DispatchStateGuard {
+    fn drop(&mut self) {
+        let _ = self.0.compare_exchange(
+            DISPATCH_STATE_IN_FLIGHT,
+            DISPATCH_STATE_FAILED_PRE_DISPATCH,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
@@ -740,13 +852,13 @@ impl DynComRaw {
     #[staticmethod]
     fn _create_dispatch_state() -> DynComRawDispatchState {
         DynComRawDispatchState {
-            entered: Arc::new(AtomicBool::new(false)),
+            state: Arc::new(AtomicU8::new(DISPATCH_STATE_READY)),
         }
     }
 
     #[staticmethod]
     fn _dispatch_entered(state: &DynComRawDispatchState) -> bool {
-        state.entered.load(Ordering::Acquire)
+        state.state.load(Ordering::Acquire) == DISPATCH_STATE_ENTERED
     }
 
     #[staticmethod]
@@ -766,26 +878,83 @@ impl DynComRaw {
         args: Option<&Bound<'_, PyAny>>,
         state: &DynComRawDispatchState,
     ) -> PyResult<Vec<DynComValue>> {
-        state.entered.store(false, Ordering::Release);
-        method.invoke_all_tracked_impl(py, receiver, args, Arc::clone(&state.entered))
+        if state
+            .state
+            .compare_exchange(
+                DISPATCH_STATE_READY,
+                DISPATCH_STATE_IN_FLIGHT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PyRuntimeError::new_err(
+                "DynComRawDispatchState can only be used once",
+            ));
+        }
+        let _guard = DispatchStateGuard(Arc::clone(&state.state));
+        method.invoke_all_tracked_impl(py, receiver, args, Arc::clone(&state.state))
     }
 
     #[staticmethod]
-    #[pyo3(signature = (owner, slot, offset = StrictUsizeArg::ZERO))]
+    #[pyo3(signature = (state, owner, slot, offset = StrictUsizeArg::ZERO))]
     fn _rollback_transfer(
+        state: &DynComRawDispatchState,
         owner: &DynComRawOwnedComPointer,
         slot: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
         owner
             .state
-            .rollback_transfer_from_memory(&slot.allocation, offset.0)
+            .rollback_transfer_from_memory(state, &slot.allocation, offset.0)
     }
 }
 
 // ======================================================================
 // DynComRawCleanup
 // ======================================================================
+
+/// Tracks active physical `[start, end)` byte intervals currently executing
+/// off-GIL in-place cleanup (`VariantClear`, `PropVariantClear`,
+/// `ReleaseStgMedium`) so neither concurrent free-threaded callers nor
+/// same-thread reentrant COM `Release()` callbacks (even via slices, parent
+/// views, or newly created `DynComRawPointer`s) can double-clear overlapping
+/// native storage.
+static ACTIVE_IN_PLACE_CLEANUP_SPANS: LazyLock<Mutex<Vec<(usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+struct InPlaceCleanupSpanGuard {
+    span: (usize, usize),
+}
+
+impl InPlaceCleanupSpanGuard {
+    fn acquire(start: usize, size: usize, operation: &str) -> PyResult<Self> {
+        let end = start.checked_add(size).ok_or_else(|| {
+            PyOverflowError::new_err(format!("{operation}(): cleanup byte range overflowed"))
+        })?;
+        let mut active = ACTIVE_IN_PLACE_CLEANUP_SPANS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.iter().any(|&(a, b)| start < b && a < end) {
+            return Err(PyRuntimeError::new_err(format!(
+                "{operation}(): overlapping in-place cleanup is already in progress for this memory range"
+            )));
+        }
+        active.push((start, end));
+        Ok(Self { span: (start, end) })
+    }
+}
+
+impl Drop for InPlaceCleanupSpanGuard {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_IN_PLACE_CLEANUP_SPANS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = active.iter().rposition(|&s| s == self.span) {
+            active.swap_remove(pos);
+        }
+    }
+}
 
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
 pub struct DynComRawCleanup;
@@ -833,21 +1002,33 @@ fn cleanup_external_pointer_detached(
     }
 }
 
-fn cleanup_in_place_memory_detached(
+fn cleanup_in_place_memory_detached<T>(
     py: Python<'_>,
-    memory: &DynComRawMemory,
+    allocation: Arc<dynwinrt::com::raw::RawAllocation>,
     offset: usize,
+    operation: &str,
     cleanup: impl FnOnce(
         &dynwinrt::com::raw::RawAllocation,
         usize,
     ) -> Result<(), dynwinrt::com::raw::RawCleanupError>
     + Send,
 ) -> PyResult<()> {
-    let allocation = Arc::clone(&memory.allocation);
-    detach_native(py, NativeSend(allocation), move |NativeSend(allocation)| {
+    // Validate owner thread, live backing, bounds, and alignment and obtain a
+    // physical lease BEFORE registering the span so backing memory cannot
+    // deallocate or be reused at the same address while cleanup is active.
+    // Keep `_lease` alive until AFTER `_span_guard` drops (reverse declaration
+    // order) so the address range cannot be reallocated while still registered.
+    let (typed_ptr, _lease) = allocation
+        .acquire_aligned_lease::<T>(offset)
+        .map_err(map_raw_error)?;
+    let _span_guard =
+        InPlaceCleanupSpanGuard::acquire(typed_ptr as usize, size_of::<T>(), operation)?;
+    let result = detach_native(py, NativeSend(allocation), move |NativeSend(allocation)| {
         cleanup(&allocation, offset).map_err(DetachedRawCleanupError::from_cleanup_error_off_gil)
-    })
-    .map_err(DetachedRawCleanupError::into_py_err)
+    });
+    drop(_span_guard);
+    drop(_lease);
+    result.map_err(DetachedRawCleanupError::into_py_err)
 }
 
 fn cleanup_in_place_target_detached<T>(
@@ -867,7 +1048,13 @@ fn cleanup_in_place_target_detached<T>(
             Some(v) => parse_usize(v, "offset")?,
             None => 0,
         };
-        return cleanup_in_place_memory_detached(py, memory.get(), offset, cleanup_in_memory);
+        return cleanup_in_place_memory_detached::<T>(
+            py,
+            Arc::clone(&memory.get().allocation),
+            offset,
+            operation,
+            cleanup_in_memory,
+        );
     }
     if let Ok(pointer) = target.cast::<DynComRawPointer>() {
         if offset.is_some() {
@@ -882,14 +1069,28 @@ fn cleanup_in_place_target_detached<T>(
             },
             External(usize),
         }
+        let pointer_ref = pointer.get();
         let resolved = {
-            let kind = pointer.get().lock_kind()?;
+            let mut kind = pointer_ref.lock_kind()?;
             match &*kind {
                 RawPointerKind::Owned { allocation, offset } => ResolvedTarget::Owned {
                     allocation: Arc::clone(allocation),
                     offset: *offset,
                 },
-                RawPointerKind::External(addr) => ResolvedTarget::External(*addr),
+                RawPointerKind::External(addr) => {
+                    let addr = *addr;
+                    if addr == 0 || !addr.is_multiple_of(align_of::<T>()) {
+                        return Err(PyValueError::new_err(format!(
+                            "{operation}(): pointer must be non-null and aligned to {} bytes",
+                            align_of::<T>()
+                        )));
+                    }
+                    // Reserve the external pointer atomically BEFORE releasing
+                    // the mutex so concurrent threads or reentrant COM callbacks
+                    // observe `Cleaning` and fail closed instead of double-clearing.
+                    *kind = RawPointerKind::Cleaning(addr);
+                    ResolvedTarget::External(addr)
+                }
                 RawPointerKind::Cleaning(_) => {
                     return Err(PyRuntimeError::new_err(format!(
                         "{operation}(): raw pointer is currently being cleaned up or consumed"
@@ -908,25 +1109,33 @@ fn cleanup_in_place_target_detached<T>(
             }
         };
         return match resolved {
-            ResolvedTarget::Owned { allocation, offset } => {
-                detach_native(py, NativeSend(allocation), move |NativeSend(allocation)| {
-                    cleanup_in_memory(&allocation, offset)
-                        .map_err(DetachedRawCleanupError::from_cleanup_error_off_gil)
-                })
-                .map_err(DetachedRawCleanupError::into_py_err)
-            }
+            ResolvedTarget::Owned { allocation, offset } => cleanup_in_place_memory_detached::<T>(
+                py,
+                allocation,
+                offset,
+                operation,
+                cleanup_in_memory,
+            ),
             ResolvedTarget::External(address) => {
-                if address == 0 || !address.is_multiple_of(align_of::<T>()) {
-                    return Err(PyValueError::new_err(format!(
-                        "{operation}(): pointer must be non-null and aligned to {} bytes",
-                        align_of::<T>()
-                    )));
+                // In-place cleanup empties the payload without freeing the
+                // container pointer itself; unconditionally restore `External`
+                // on exit (success, error, or unwind) once off-GIL work finishes.
+                struct ExternalInPlaceGuard<'a>(&'a DynComRawPointer);
+                impl Drop for ExternalInPlaceGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.abort_external_cleanup();
+                    }
                 }
+                let _ext_guard = ExternalInPlaceGuard(pointer_ref);
+                let _span_guard =
+                    InPlaceCleanupSpanGuard::acquire(address, size_of::<T>(), operation)?;
                 let ptr = std::ptr::with_exposed_provenance_mut::<c_void>(address);
-                detach_native(py, RawComPtr(ptr), move |raw| {
+                let result = detach_native(py, RawComPtr(ptr), move |raw| {
                     cleanup_raw_ptr(raw.0).map_err(DetachedComError::capture_windows_off_gil)
-                })
-                .map_err(DetachedComError::into_py_err)
+                });
+                drop(_span_guard);
+                drop(_ext_guard);
+                result.map_err(DetachedComError::into_py_err)
             }
         };
     }
@@ -997,9 +1206,15 @@ impl DynComRawCleanup {
         memory: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
-        cleanup_in_place_memory_detached(py, memory, offset.0, |allocation, offset| unsafe {
-            dynwinrt::com::raw::variant_clear_in(allocation, offset)
-        })
+        cleanup_in_place_memory_detached::<VARIANT>(
+            py,
+            Arc::clone(&memory.allocation),
+            offset.0,
+            "variant_clear_in",
+            |allocation, offset| unsafe {
+                dynwinrt::com::raw::variant_clear_in(allocation, offset)
+            },
+        )
     }
 
     #[staticmethod]
@@ -1026,9 +1241,15 @@ impl DynComRawCleanup {
         memory: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
-        cleanup_in_place_memory_detached(py, memory, offset.0, |allocation, offset| unsafe {
-            dynwinrt::com::raw::prop_variant_clear_in(allocation, offset)
-        })
+        cleanup_in_place_memory_detached::<PROPVARIANT>(
+            py,
+            Arc::clone(&memory.allocation),
+            offset.0,
+            "prop_variant_clear_in",
+            |allocation, offset| unsafe {
+                dynwinrt::com::raw::prop_variant_clear_in(allocation, offset)
+            },
+        )
     }
 
     #[staticmethod]
@@ -1055,9 +1276,15 @@ impl DynComRawCleanup {
         memory: &DynComRawMemory,
         offset: StrictUsizeArg,
     ) -> PyResult<()> {
-        cleanup_in_place_memory_detached(py, memory, offset.0, |allocation, offset| unsafe {
-            dynwinrt::com::raw::release_stg_medium_in(allocation, offset)
-        })
+        cleanup_in_place_memory_detached::<STGMEDIUM>(
+            py,
+            Arc::clone(&memory.allocation),
+            offset.0,
+            "release_stg_medium_in",
+            |allocation, offset| unsafe {
+                dynwinrt::com::raw::release_stg_medium_in(allocation, offset)
+            },
+        )
     }
 
     #[staticmethod]
@@ -3003,7 +3230,7 @@ mod tests {
     }
 
     #[test]
-    fn rollback_transfer_restores_owner_in_place_after_pre_dispatch_failure() {
+    fn rollback_transfer_and_single_use_dispatch_state_invariants() {
         Python::initialize();
         let handle = thread::spawn(|| {
             Python::attach(|py| {
@@ -3015,6 +3242,13 @@ mod tests {
                     state: PyRawComReference::new(unsafe { IUnknown::from_raw(raw) }).unwrap(),
                 };
                 let slot = DynComRawMemory {
+                    allocation: dynwinrt::com::raw::RawAllocation::allocate(
+                        size_of::<usize>(),
+                        align_of::<usize>(),
+                    )
+                    .unwrap(),
+                };
+                let other_slot = DynComRawMemory {
                     allocation: dynwinrt::com::raw::RawAllocation::allocate(
                         size_of::<usize>(),
                         align_of::<usize>(),
@@ -3035,34 +3269,412 @@ mod tests {
                 let iface = iface.add_method_at_for_test(3, "Noop", &sig);
                 let method = iface.method_for_test(3);
                 let bad_receiver = Py::new(py, DynComValue::null_value_internal()).unwrap();
-                let state = DynComRaw::_create_dispatch_state();
+                let failed_state = DynComRaw::_create_dispatch_state();
                 assert!(
                     DynComRaw::_invoke_all_tracked(
                         py,
                         &method,
                         bad_receiver.bind(py),
                         None,
-                        &state,
+                        &failed_state,
                     )
                     .is_err()
                 );
-                assert!(!DynComRaw::_dispatch_entered(&state));
+                assert!(!DynComRaw::_dispatch_entered(&failed_state));
+
+                // Reusing `failed_state` must fail closed with RuntimeError.
+                let reuse_err = DynComRaw::_invoke_all_tracked(
+                    py,
+                    &method,
+                    bad_receiver.bind(py),
+                    None,
+                    &failed_state,
+                )
+                .err()
+                .expect("expected RuntimeError on reused failed_state");
+                assert!(reuse_err.is_instance_of::<PyRuntimeError>(py));
+
+                // Mismatched memory slot must be rejected by `_rollback_transfer`.
+                other_slot.allocation.write_usize(0, raw as usize).unwrap();
+                assert!(
+                    DynComRaw::_rollback_transfer(
+                        &failed_state,
+                        &owner,
+                        &other_slot,
+                        StrictUsizeArg::ZERO,
+                    )
+                    .is_err()
+                );
+                other_slot.release().unwrap();
 
                 // Roll back the transfer atomically into the SAME `owner` instance!
-                DynComRaw::_rollback_transfer(&owner, &slot, StrictUsizeArg::ZERO).unwrap();
+                DynComRaw::_rollback_transfer(&failed_state, &owner, &slot, StrictUsizeArg::ZERO)
+                    .unwrap();
                 assert!(!owner.is_released().unwrap());
                 assert_eq!(owner.address().unwrap(), raw as usize);
                 assert_eq!(slot.allocation.read_usize(0).unwrap(), 0);
                 // Rolling back again into a live owner must fail closed.
                 assert!(
-                    DynComRaw::_rollback_transfer(&owner, &slot, StrictUsizeArg::ZERO).is_err()
+                    DynComRaw::_rollback_transfer(
+                        &failed_state,
+                        &owner,
+                        &slot,
+                        StrictUsizeArg::ZERO,
+                    )
+                    .is_err()
                 );
 
-                // Owner cleanly releases once.
-                owner.release(py).unwrap();
+                // Now test post-dispatch behavior: enter a live vtable call,
+                // verify second `_invoke_all_tracked` on same state fails closed
+                // WITHOUT erasing `_dispatch_entered == true`, and verify
+                // `_rollback_transfer` fails closed when state is ENTERED!
+                unsafe extern "system" fn noop_qi(
+                    this: *mut c_void,
+                    iid: *const GUID,
+                    result: *mut *mut c_void,
+                ) -> HRESULT {
+                    if unsafe { *iid } == IUnknown::IID {
+                        unsafe { *result = this };
+                        HRESULT(0)
+                    } else {
+                        unsafe { *result = std::ptr::null_mut() };
+                        E_NOINTERFACE
+                    }
+                }
+                unsafe extern "system" fn noop_addref(_this: *mut c_void) -> u32 {
+                    2
+                }
+                unsafe extern "system" fn noop_release(_this: *mut c_void) -> u32 {
+                    1
+                }
+                unsafe extern "system" fn noop_method(_this: *mut c_void) -> HRESULT {
+                    HRESULT(0)
+                }
+                let vtable: [*mut c_void; 4] = [
+                    noop_qi as *mut c_void,
+                    noop_addref as *mut c_void,
+                    noop_release as *mut c_void,
+                    noop_method as *mut c_void,
+                ];
+                #[repr(C)]
+                struct NoopRecv {
+                    vtable: *const *mut c_void,
+                }
+                let mut recv = Box::new(NoopRecv {
+                    vtable: vtable.as_ptr(),
+                });
+                let recv_val = Py::new(
+                    py,
+                    DynComValue::from_com_object(unsafe {
+                        IUnknown::from_raw((&mut *recv as *mut NoopRecv).cast())
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+                owner.transfer_to(py, &slot, StrictUsizeArg::ZERO).unwrap();
+                let entered_state = DynComRaw::_create_dispatch_state();
+                DynComRaw::_invoke_all_tracked(
+                    py,
+                    &method,
+                    recv_val.bind(py),
+                    None,
+                    &entered_state,
+                )
+                .unwrap();
+                assert!(DynComRaw::_dispatch_entered(&entered_state));
+
+                // Second call on the same state must fail with RuntimeError AND
+                // preserve `_dispatch_entered(&entered_state) == true`!
+                let second_err = DynComRaw::_invoke_all_tracked(
+                    py,
+                    &method,
+                    bad_receiver.bind(py),
+                    None,
+                    &entered_state,
+                )
+                .err()
+                .expect("expected RuntimeError on reused entered_state");
+                assert!(second_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(DynComRaw::_dispatch_entered(&entered_state));
+
+                // Rolling back with an entered state MUST fail closed with RuntimeError!
+                let rb_err = DynComRaw::_rollback_transfer(
+                    &entered_state,
+                    &owner,
+                    &slot,
+                    StrictUsizeArg::ZERO,
+                )
+                .unwrap_err();
+                assert!(rb_err.is_instance_of::<PyRuntimeError>(py));
+                assert!(owner.is_released().unwrap());
+                assert_eq!(slot.allocation.read_usize(0).unwrap(), raw as usize);
+
+                // Clean up slot via assume_transferred + release.
+                let slot_ptr = DynComRawPointer {
+                    kind: Mutex::new(RawPointerKind::External(raw as usize)),
+                };
+                let reclaimed =
+                    DynComRawOwnedComPointer::assume_transferred(py, &slot_ptr, None).unwrap();
+                reclaimed.release(py).unwrap();
                 assert_eq!(obj.releases.load(Ordering::Acquire), 1);
                 assert_eq!(obj.on_gil_releases.load(Ordering::Acquire), 0);
+
+                recv_val.bind(py).get().release_for_test(py).unwrap();
                 slot.release().unwrap();
+                unsafe { CoUninitialize() };
+            });
+        });
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn reentrant_in_place_variant_clear_rejects_external_pointer_and_owned_memory_double_clear() {
+        Python::initialize();
+        let handle = thread::spawn(|| {
+            Python::attach(|py| {
+                unsafe { CoInitializeEx(None, WIN_STA).ok().expect("STA init") };
+
+                #[repr(C)]
+                struct ReentrantClearObj {
+                    vtable: *const IUnknown_Vtbl,
+                    releases: AtomicU32,
+                    reentrant_same_ext_rejected: AtomicBool,
+                    reentrant_fresh_ext_rejected: AtomicBool,
+                    reentrant_mem_rejected: AtomicBool,
+                    reentrant_slice_rejected: AtomicBool,
+                    reentrant_owned_ptr_rejected: AtomicBool,
+                    ext_ptr: Option<Py<DynComRawPointer>>,
+                    mem: Option<Py<DynComRawMemory>>,
+                    addr: usize,
+                }
+
+                unsafe extern "system" fn rc_qi(
+                    this: *mut c_void,
+                    iid: *const GUID,
+                    result: *mut *mut c_void,
+                ) -> HRESULT {
+                    if unsafe { *iid } == IUnknown::IID {
+                        unsafe { *result = this };
+                        HRESULT(0)
+                    } else {
+                        unsafe { *result = std::ptr::null_mut() };
+                        E_NOINTERFACE
+                    }
+                }
+                unsafe extern "system" fn rc_addref(_this: *mut c_void) -> u32 {
+                    2
+                }
+                unsafe extern "system" fn rc_release(this: *mut c_void) -> u32 {
+                    let obj = unsafe { &*this.cast::<ReentrantClearObj>() };
+                    let count = obj.releases.fetch_add(1, Ordering::AcqRel);
+                    // Only attempt reentrant double-clear on the first Release;
+                    // if a bug allowed double-clear, `releases` would become > 1.
+                    if count == 0 {
+                        Python::attach(|py| {
+                            if let Some(ref ext_ptr) = obj.ext_ptr {
+                                let err = DynComRawCleanup::variant_clear(
+                                    py,
+                                    ext_ptr.bind(py).as_any(),
+                                    None,
+                                )
+                                .unwrap_err();
+                                obj.reentrant_same_ext_rejected.store(
+                                    err.is_instance_of::<PyRuntimeError>(py),
+                                    Ordering::Release,
+                                );
+                            }
+                            let fresh_ext = Py::new(
+                                py,
+                                DynComRawPointer {
+                                    kind: Mutex::new(RawPointerKind::External(obj.addr)),
+                                },
+                            )
+                            .unwrap();
+                            let err = DynComRawCleanup::variant_clear(
+                                py,
+                                fresh_ext.bind(py).as_any(),
+                                None,
+                            )
+                            .unwrap_err();
+                            obj.reentrant_fresh_ext_rejected
+                                .store(err.is_instance_of::<PyRuntimeError>(py), Ordering::Release);
+
+                            if let Some(ref mem) = obj.mem {
+                                let err_in = DynComRawCleanup::variant_clear_in(
+                                    py,
+                                    mem.bind(py).get(),
+                                    StrictUsizeArg::ZERO,
+                                )
+                                .unwrap_err();
+                                obj.reentrant_mem_rejected.store(
+                                    err_in.is_instance_of::<PyRuntimeError>(py),
+                                    Ordering::Release,
+                                );
+
+                                let sub = DynComRawMemory {
+                                    allocation: mem
+                                        .bind(py)
+                                        .get()
+                                        .allocation
+                                        .slice(0, size_of::<VARIANT>(), None)
+                                        .unwrap(),
+                                };
+                                let err_slice = DynComRawCleanup::variant_clear_in(
+                                    py,
+                                    &sub,
+                                    StrictUsizeArg::ZERO,
+                                )
+                                .unwrap_err();
+                                obj.reentrant_slice_rejected.store(
+                                    err_slice.is_instance_of::<PyRuntimeError>(py),
+                                    Ordering::Release,
+                                );
+
+                                let owned_ptr = Py::new(
+                                    py,
+                                    mem.bind(py).get().pointer(StrictUsizeArg::ZERO).unwrap(),
+                                )
+                                .unwrap();
+                                let err_owned_ptr = DynComRawCleanup::variant_clear(
+                                    py,
+                                    owned_ptr.bind(py).as_any(),
+                                    None,
+                                )
+                                .unwrap_err();
+                                obj.reentrant_owned_ptr_rejected.store(
+                                    err_owned_ptr.is_instance_of::<PyRuntimeError>(py),
+                                    Ordering::Release,
+                                );
+                            }
+                        });
+                    }
+                    0
+                }
+                static RC_VTBL: IUnknown_Vtbl = IUnknown_Vtbl {
+                    QueryInterface: rc_qi,
+                    AddRef: rc_addref,
+                    Release: rc_release,
+                };
+
+                let write_vt_unknown = |mem: &DynComRawMemory, raw_unk: *mut c_void| {
+                    let variant = VARIANT {
+                        Anonymous: VARIANT_0 {
+                            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                                vt: VT_UNKNOWN,
+                                wReserved1: 0,
+                                wReserved2: 0,
+                                wReserved3: 0,
+                                Anonymous: VARIANT_0_0_0 {
+                                    punkVal: ManuallyDrop::new(Some(unsafe {
+                                        IUnknown::from_raw(raw_unk)
+                                    })),
+                                },
+                            }),
+                        },
+                    };
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            (&variant as *const VARIANT).cast::<u8>(),
+                            size_of::<VARIANT>(),
+                        )
+                    };
+                    mem.allocation.write_bytes(0, bytes).unwrap();
+                    std::mem::forget(variant);
+                };
+
+                // Case 1: External DynComRawPointer -> variant_clear(ext_ptr).
+                let mem1 = Py::new(
+                    py,
+                    DynComRawMemory {
+                        allocation: dynwinrt::com::raw::RawAllocation::allocate(
+                            size_of::<VARIANT>(),
+                            align_of::<VARIANT>(),
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+                let addr1 = mem1.bind(py).get().allocation.pointer_address(0).unwrap();
+                let ext_ptr1 = Py::new(
+                    py,
+                    DynComRawPointer {
+                        kind: Mutex::new(RawPointerKind::External(addr1)),
+                    },
+                )
+                .unwrap();
+                let mut obj1 = Box::new(ReentrantClearObj {
+                    vtable: &RC_VTBL,
+                    releases: AtomicU32::new(0),
+                    reentrant_same_ext_rejected: AtomicBool::new(false),
+                    reentrant_fresh_ext_rejected: AtomicBool::new(false),
+                    reentrant_mem_rejected: AtomicBool::new(false),
+                    reentrant_slice_rejected: AtomicBool::new(false),
+                    reentrant_owned_ptr_rejected: AtomicBool::new(false),
+                    ext_ptr: Some(ext_ptr1.clone_ref(py)),
+                    mem: Some(mem1.clone_ref(py)),
+                    addr: addr1,
+                });
+                write_vt_unknown(
+                    mem1.bind(py).get(),
+                    (&mut *obj1 as *mut ReentrantClearObj).cast(),
+                );
+                DynComRawCleanup::variant_clear(py, ext_ptr1.bind(py).as_any(), None).unwrap();
+                assert_eq!(obj1.releases.load(Ordering::Acquire), 1);
+                assert!(obj1.reentrant_same_ext_rejected.load(Ordering::Acquire));
+                assert!(obj1.reentrant_fresh_ext_rejected.load(Ordering::Acquire));
+                assert!(obj1.reentrant_mem_rejected.load(Ordering::Acquire));
+                assert!(obj1.reentrant_slice_rejected.load(Ordering::Acquire));
+                assert!(obj1.reentrant_owned_ptr_rejected.load(Ordering::Acquire));
+                // After outer clear completes, external pointer is restored (not consumed)
+                // and subsequent clear on VT_EMPTY succeeds cleanly!
+                assert_eq!(ext_ptr1.bind(py).get().address().unwrap(), addr1);
+                DynComRawCleanup::variant_clear(py, ext_ptr1.bind(py).as_any(), None).unwrap();
+                obj1.ext_ptr = None;
+                obj1.mem = None;
+                mem1.bind(py).get().release().unwrap();
+
+                // Case 2: Owned DynComRawMemory -> variant_clear_in(mem2, 0).
+                let mem2 = Py::new(
+                    py,
+                    DynComRawMemory {
+                        allocation: dynwinrt::com::raw::RawAllocation::allocate(
+                            size_of::<VARIANT>(),
+                            align_of::<VARIANT>(),
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap();
+                let addr2 = mem2.bind(py).get().allocation.pointer_address(0).unwrap();
+                let mut obj2 = Box::new(ReentrantClearObj {
+                    vtable: &RC_VTBL,
+                    releases: AtomicU32::new(0),
+                    reentrant_same_ext_rejected: AtomicBool::new(false),
+                    reentrant_fresh_ext_rejected: AtomicBool::new(false),
+                    reentrant_mem_rejected: AtomicBool::new(false),
+                    reentrant_slice_rejected: AtomicBool::new(false),
+                    reentrant_owned_ptr_rejected: AtomicBool::new(false),
+                    ext_ptr: None,
+                    mem: Some(mem2.clone_ref(py)),
+                    addr: addr2,
+                });
+                write_vt_unknown(
+                    mem2.bind(py).get(),
+                    (&mut *obj2 as *mut ReentrantClearObj).cast(),
+                );
+                DynComRawCleanup::variant_clear_in(py, mem2.bind(py).get(), StrictUsizeArg::ZERO)
+                    .unwrap();
+                assert_eq!(obj2.releases.load(Ordering::Acquire), 1);
+                assert!(obj2.reentrant_fresh_ext_rejected.load(Ordering::Acquire));
+                assert!(obj2.reentrant_mem_rejected.load(Ordering::Acquire));
+                assert!(obj2.reentrant_slice_rejected.load(Ordering::Acquire));
+                assert!(obj2.reentrant_owned_ptr_rejected.load(Ordering::Acquire));
+                // Span was released cleanly on exit -> clearing VT_EMPTY succeeds.
+                DynComRawCleanup::variant_clear_in(py, mem2.bind(py).get(), StrictUsizeArg::ZERO)
+                    .unwrap();
+                obj2.mem = None;
+                mem2.bind(py).get().release().unwrap();
 
                 unsafe { CoUninitialize() };
             });

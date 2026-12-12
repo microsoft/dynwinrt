@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{
     Arc, LazyLock, Mutex, RwLock, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 use std::thread::{self, ThreadId};
 use std::time::Instant;
@@ -51,9 +51,10 @@ use crate::com_input::{
     parse_u32, parse_u64, parse_usize,
 };
 use crate::com_raw::{
-    DynComRaw, DynComRawCleanup, DynComRawDispatchState, DynComRawMemory, DynComRawOwnedComPointer,
-    DynComRawPointer, DynComRawStructLayout, DynComRawUnionLayout, adopt_owned_com_pointer,
-    borrow_com_pointer, drain_com_apartment_raw_com_ptrs, has_pending_apartment_raw_com_ptrs,
+    DISPATCH_STATE_ENTERED, DISPATCH_STATE_IN_FLIGHT, DynComRaw, DynComRawCleanup,
+    DynComRawDispatchState, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer,
+    DynComRawStructLayout, DynComRawUnionLayout, adopt_owned_com_pointer, borrow_com_pointer,
+    drain_com_apartment_raw_com_ptrs, has_pending_apartment_raw_com_ptrs,
 };
 use crate::com_resources::{
     DynComAllocation, DynComOwnedHandle, adopt_owned_handle, drain_com_apartment_allocations,
@@ -2358,14 +2359,14 @@ impl DynComMethodHandle {
         py: Python<'_>,
         receiver: &Bound<'_, DynComValue>,
         args: Option<&Bound<'_, PyAny>>,
-        dispatch_entered: Arc<AtomicBool>,
+        dispatch_state: Arc<AtomicU8>,
     ) -> PyResult<Vec<DynComValue>> {
         self.invoke_common_inner(
             py,
             receiver,
             args,
             "DynComRaw._invoke_all_tracked()",
-            Some(dispatch_entered),
+            Some(dispatch_state),
         )
     }
 
@@ -2385,7 +2386,7 @@ impl DynComMethodHandle {
         receiver: &Bound<'_, DynComValue>,
         args: Option<&Bound<'_, PyAny>>,
         operation: &str,
-        dispatch_entered: Option<Arc<AtomicBool>>,
+        dispatch_state: Option<Arc<AtomicU8>>,
     ) -> PyResult<Vec<DynComValue>> {
         let (raw_obj, cleanup) = self.prepare_invoke_cleanup(py, receiver, args, operation)?;
         let _flush = self
@@ -2399,9 +2400,9 @@ impl DynComMethodHandle {
                 method,
                 RawComPtr(raw_obj),
                 cleanup,
-                NativeSend(dispatch_entered),
+                NativeSend(dispatch_state),
             ),
-            move |(method, raw_obj, mut cleanup, NativeSend(dispatch_entered))| {
+            move |(method, raw_obj, mut cleanup, NativeSend(dispatch_state))| {
                 // Keep `native_args` alive until after `DetachedComError::capture_off_gil`
                 // so releasing COM arguments on error cannot clobber TLS `IErrorInfo`.
                 let mut native_args: Vec<dynwinrt::com::Value> = Vec::new();
@@ -2448,8 +2449,13 @@ impl DynComMethodHandle {
                                     dynwinrt_to_windows_result(
                                         receiver_slot.verify_owner_native(),
                                     )?;
-                                    if let Some(ref flag) = dispatch_entered {
-                                        flag.store(true, Ordering::Release);
+                                    if let Some(ref state) = dispatch_state {
+                                        let _ = state.compare_exchange(
+                                            DISPATCH_STATE_IN_FLIGHT,
+                                            DISPATCH_STATE_ENTERED,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
                                     }
                                     Ok(())
                                 },
@@ -2554,8 +2560,13 @@ impl DynComMethodHandle {
                                     dynwinrt_to_windows_result(
                                         receiver_slot.ensure_tracked_idle_off_gil(borrowed_view),
                                     )?;
-                                    if let Some(ref flag) = dispatch_entered {
-                                        flag.store(true, Ordering::Release);
+                                    if let Some(ref state) = dispatch_state {
+                                        let _ = state.compare_exchange(
+                                            DISPATCH_STATE_IN_FLIGHT,
+                                            DISPATCH_STATE_ENTERED,
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                        );
                                     }
                                     Ok(())
                                 },
