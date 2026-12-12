@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const DEFAULT_WINDOWS_WINMD: &str =
@@ -138,50 +139,44 @@ pub fn resolve_tsc() -> Option<PathBuf> {
 }
 
 pub fn resolve_tsc_with_requirement(required: bool, reason: &str) -> Option<PathBuf> {
-    let (tsc, explicitly_configured) = match std::env::var_os("DYNWINRT_TSC") {
-        Some(configured) => (PathBuf::from(configured), true),
-        None => (
-            repo_root()
-                .join("bindings")
-                .join("js")
-                .join("node_modules")
-                .join("typescript")
-                .join("bin")
-                .join("tsc"),
-            false,
-        ),
-    };
-    if !tsc.is_file() {
-        assert!(
-            !explicitly_configured,
-            "Configured DYNWINRT_TSC does not exist: {}",
-            tsc.display()
-        );
-        assert!(
-            !required,
-            "{reason} requires a TypeScript compiler, but it is missing at {}",
-            tsc.display()
-        );
-        eprintln!(
-            "Skipping: TypeScript compiler is missing at {}",
-            tsc.display()
-        );
-        return None;
-    }
-    match tsc_command(&tsc).arg("--version").output() {
-        Ok(output) if output.status.success() => Some(tsc),
-        result => {
-            assert!(
-                !explicitly_configured,
-                "Configured DYNWINRT_TSC could not run {}: {result:?}",
-                tsc.display()
-            );
+    static TSC_PROBE: OnceLock<Result<PathBuf, (bool, String)>> = OnceLock::new();
+    let probe = TSC_PROBE.get_or_init(|| {
+        let (tsc, explicitly_configured) = match std::env::var_os("DYNWINRT_TSC") {
+            Some(configured) => (PathBuf::from(configured), true),
+            None => (
+                repo_root()
+                    .join("bindings")
+                    .join("js")
+                    .join("node_modules")
+                    .join("typescript")
+                    .join("bin")
+                    .join("tsc"),
+                false,
+            ),
+        };
+        if !tsc.is_file() {
+            return Err((
+                explicitly_configured,
+                format!("TypeScript compiler is missing at {}", tsc.display()),
+            ));
+        }
+        match tsc_command(&tsc).arg("--version").output() {
+            Ok(output) if output.status.success() => Ok(tsc),
+            result => Err((
+                explicitly_configured,
+                format!("could not run {}: {result:?}", tsc.display()),
+            )),
+        }
+    });
+    match probe {
+        Ok(tsc) => Some(tsc.clone()),
+        Err((explicitly_configured, detail)) => {
+            assert!(!explicitly_configured, "Configured DYNWINRT_TSC: {detail}");
             assert!(
                 !required,
-                "{reason} requires a runnable TypeScript compiler at {}, but execution failed: {result:?}",
-                tsc.display()
+                "{reason} requires a TypeScript compiler: {detail}"
             );
-            eprintln!("Skipping: could not run {}", tsc.display());
+            eprintln!("Skipping: {detail}");
             None
         }
     }
