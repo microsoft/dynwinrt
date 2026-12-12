@@ -5717,10 +5717,15 @@ fn generated_unsafe_preserves_direct_void_pointer_returns() {
 
     assert!(js.contains("returns(DynCom.pointerType())"));
     assert!(js.contains("DynComRawPointer.fromAddress(DynCom.asPointerBigint(_out[0]))"));
-    assert!(
-        !js.contains("getBufferPointer(unsafeContract) {\n        _interface.method(3).invoke")
-    );
-    assert!(dts.contains("getBufferPointer(unsafeContract: UnsafeRawCall): DynComRawPointer"));
+    assert!(js.contains("__prepareDirectOutput(returnOutput, 'UnsafePointerOutput'"));
+    assert!(js.contains("__finishDirectOutput(_returnRecord"));
+    assert!(dts.contains("getBufferPointer<T0>(returnOutput: UnsafePointerOutput<T0>): T0"));
+    assert!(output.support.methods.iter().all(|method| {
+        method
+            .strategy_requirements
+            .iter()
+            .all(|req| req.strategy != "UnsafeRawCall")
+    }));
 }
 
 #[test]
@@ -7325,4 +7330,469 @@ fn canonical_pod_dedup_across_interfaces_and_incremental_orders() {
 
     fs::remove_dir_all(&output_dir).unwrap();
     remove_com_generation_lock(&output_dir);
+}
+
+#[test]
+fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk() {
+    use com::unsafe_ir::{
+        UnsafeHandleCleanupKind, UnsafeOutputKind, UnsafeOutputSource, UnsafeParamKind,
+        UnsafePointerOwnershipKind,
+    };
+
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let winmd = win32_winmd();
+    let session = com_metadata::ComMetadataSession::open(&winmd)
+        .expect("open Windows.Win32.winmd ComMetadataSession");
+    let metadata = com::capability::metadata_set_identity_for_session(&session)
+        .expect("compute metadata set identity");
+
+    // 1. Targeted representative regression checks for all 4 root causes.
+    let plan_for = |namespace: &str, name: &str| {
+        let iface = com_metadata::parse_com_interface(&winmd, namespace, name)
+            .unwrap_or_else(|| panic!("parse {namespace}.{name} returned None"));
+        com::plan_unsafe_interface_with_metadata(&iface, &metadata)
+            .unwrap_or_else(|e| panic!("plan {namespace}.{name}: {e}"))
+    };
+
+    // Bug 1: PWSTR* / PCWSTR* / LPVOID* pointer-depth >= 2 outputs -> UnsafeOutputKind::Pointer
+    for (ns, iface_name, method_name, param_name, expect_const_only) in [
+        (
+            "Windows.Win32.Data.Xml.XmlLite",
+            "IXmlReader",
+            "GetValue",
+            "ppwszValue",
+            true,
+        ),
+        (
+            "Windows.Win32.AI.MachineLearning.WinML",
+            "IWinMLModel",
+            "EnumerateMetadata",
+            "pKey",
+            true,
+        ),
+    ] {
+        let plan = plan_for(ns, iface_name);
+        let method = plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == method_name)
+            .unwrap_or_else(|| panic!("{iface_name}::{method_name} not found"));
+        assert!(
+            !method.has_raw_fallback(),
+            "{iface_name}::{method_name} had RawFallback"
+        );
+        let exec = method.executable.as_ref().expect("executable method");
+        let param = exec
+            .params
+            .iter()
+            .find(|p| p.name == param_name)
+            .unwrap_or_else(|| panic!("{iface_name}::{method_name} param {param_name} not found"));
+        let UnsafeParamKind::Output { output_index } = param.kind else {
+            panic!(
+                "{iface_name}::{method_name}({param_name}) expected Output, got {:?}",
+                param.kind
+            );
+        };
+        match &exec.outputs[output_index].kind {
+            UnsafeOutputKind::Pointer {
+                allowed_ownerships, ..
+            } => {
+                if expect_const_only {
+                    assert_eq!(
+                        allowed_ownerships.as_slice(),
+                        &[
+                            UnsafePointerOwnershipKind::Borrowed,
+                            UnsafePointerOwnershipKind::Raw,
+                        ],
+                        "{iface_name}::{method_name}({param_name}) const string pointer must fail closed to [Borrowed, Raw]"
+                    );
+                }
+            }
+            other => panic!(
+                "{iface_name}::{method_name}({param_name}) expected Pointer output, got {other:?}"
+            ),
+        }
+    }
+
+    // Bug 2: 1-field handle struct outputs (HDC*, HANDLE*, HBITMAP*) -> no nested_pointer_lifetime, no RawFallback
+    {
+        let plan = plan_for(
+            "Windows.Win32.Graphics.Direct2D",
+            "ID2D1GdiInteropRenderTarget",
+        );
+        let get_dc = plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "GetDC")
+            .expect("ID2D1GdiInteropRenderTarget::GetDC");
+        assert!(
+            !get_dc
+                .reasons
+                .iter()
+                .any(|r| r == "nested_pointer_lifetime"),
+            "GetDC leaked nested_pointer_lifetime: {:?}",
+            get_dc.reasons
+        );
+        assert!(!get_dc.has_raw_fallback(), "GetDC had RawFallback");
+        let exec = get_dc.executable.as_ref().expect("GetDC executable");
+        assert!(exec.outputs.iter().any(|out| matches!(
+            &out.kind,
+            UnsafeOutputKind::Handle { handle_name, allowed_cleanups, .. }
+                if handle_name == "HDC"
+                    && allowed_cleanups == &[
+                        UnsafeHandleCleanupKind::Borrowed,
+                        UnsafeHandleCleanupKind::Raw,
+                    ]
+        )));
+
+        let extract_plan = plan_for("Windows.Win32.UI.Shell", "IExtractImage");
+        let extract = extract_plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "Extract")
+            .expect("IExtractImage::Extract");
+        assert!(!extract.has_raw_fallback(), "Extract had RawFallback");
+        let exec = extract.executable.as_ref().expect("Extract executable");
+        assert!(exec.outputs.iter().any(|out| matches!(
+            &out.kind,
+            UnsafeOutputKind::Handle { handle_name, allowed_cleanups, .. }
+                if handle_name == "HBITMAP"
+                    && allowed_cleanups == &[
+                        UnsafeHandleCleanupKind::DeleteObject,
+                        UnsafeHandleCleanupKind::Borrowed,
+                        UnsafeHandleCleanupKind::Raw,
+                    ]
+        )));
+    }
+
+    // Category 3: Out SAFEARRAY** (VT_VARIANT) -> UnsafeOutputKind::Pointer restricted to [SafeArray, Borrowed, Raw]
+    {
+        let plan = plan_for("Windows.Win32.System.ComponentServices", "ICOMAdminCatalog");
+        let method = plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "GetMultipleComponentsInfo")
+            .expect("ICOMAdminCatalog::GetMultipleComponentsInfo");
+        assert!(
+            !method.has_raw_fallback(),
+            "GetMultipleComponentsInfo had RawFallback"
+        );
+        let exec = method.executable.as_ref().expect("executable");
+        let sa_outputs: Vec<_> = exec
+            .outputs
+            .iter()
+            .filter(|out| {
+                matches!(
+                    &out.kind,
+                    UnsafeOutputKind::Pointer {
+                        is_safe_array: true,
+                        allowed_ownerships,
+                        ..
+                    } if allowed_ownerships == &[
+                        UnsafePointerOwnershipKind::SafeArray,
+                        UnsafePointerOwnershipKind::Borrowed,
+                        UnsafePointerOwnershipKind::Raw,
+                    ]
+                )
+            })
+            .collect();
+        assert_eq!(sa_outputs.len(), 4, "expected 4 SAFEARRAY** outputs");
+    }
+
+    // Category 4: Direct-return pointer and handle outputs -> fail-closed allowed modes
+    {
+        let blob_plan = plan_for("Windows.Win32.Graphics.Direct3D", "ID3DBlob");
+        let get_ptr = blob_plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "GetBufferPointer")
+            .expect("ID3DBlob::GetBufferPointer");
+        assert!(
+            !get_ptr.has_raw_fallback(),
+            "GetBufferPointer had RawFallback"
+        );
+        let exec = get_ptr.executable.as_ref().expect("executable");
+        let out_idx = exec
+            .direct_return_output
+            .expect("GetBufferPointer must have DirectReturn output");
+        assert_eq!(
+            exec.outputs[out_idx].source,
+            UnsafeOutputSource::DirectReturn
+        );
+        assert!(matches!(
+            &exec.outputs[out_idx].kind,
+            UnsafeOutputKind::Pointer {
+                is_safe_array: false,
+                allowed_ownerships,
+                ..
+            } if allowed_ownerships == &[
+                UnsafePointerOwnershipKind::Borrowed,
+                UnsafePointerOwnershipKind::Raw,
+            ]
+        ));
+
+        let hwnd_plan = plan_for("Windows.Win32.Graphics.Direct2D", "ID2D1HwndRenderTarget");
+        let get_hwnd = hwnd_plan
+            .methods
+            .iter()
+            .find(|m| m.metadata_name == "GetHwnd")
+            .expect("ID2D1HwndRenderTarget::GetHwnd");
+        assert!(!get_hwnd.has_raw_fallback(), "GetHwnd had RawFallback");
+        let exec = get_hwnd.executable.as_ref().expect("executable");
+        let out_idx = exec
+            .direct_return_output
+            .expect("GetHwnd must have DirectReturn output");
+        assert_eq!(
+            exec.outputs[out_idx].source,
+            UnsafeOutputSource::DirectReturn
+        );
+        assert!(matches!(
+            &exec.outputs[out_idx].kind,
+            UnsafeOutputKind::Handle {
+                handle_name,
+                allowed_cleanups,
+                ..
+            } if handle_name == "HWND"
+                && allowed_cleanups == &[
+                    UnsafeHandleCleanupKind::Borrowed,
+                    UnsafeHandleCleanupKind::Raw,
+                ]
+        ));
+    }
+
+    // 2. Exhaustive full-SDK audit across ALL 7,929 eligible interfaces in Windows.Win32.winmd.
+    let mut interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session)
+        .into_iter()
+        .filter(|interface| {
+            (interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop"))
+                && !(interface.interface.namespace == "Windows.Win32.UI.Controls.RichEdit"
+                    && interface.interface.name == "ITextHost2")
+        })
+        .collect::<Vec<_>>();
+    interfaces.sort_by(|left, right| {
+        format!("{}.{}", left.interface.namespace, left.interface.name).cmp(&format!(
+            "{}.{}",
+            right.interface.namespace, right.interface.name
+        ))
+    });
+    assert_eq!(interfaces.len(), 7_929);
+
+    let mut safe_complete = 0usize;
+    let mut incomplete_total = 0usize;
+    let mut non_blocked_incomplete = 0usize;
+    let mut raw_metadata_complete_x64 = 0usize;
+    let mut raw_manual_contract_x64 = 0usize;
+    let mut raw_runtime_blocked_x64 = 0usize;
+    let mut raw_fallback_params = 0usize;
+    let mut raw_fallback_methods = 0usize;
+    let mut raw_call_requirements = 0usize;
+    let mut direct_return_outputs = 0usize;
+    let mut safe_array_outputs = 0usize;
+    let mut fallback_details = Vec::new();
+    let mut sample_supports = Vec::new();
+
+    for interface in &interfaces {
+        if com::generate_complete_com_interface_files_with_session(interface, &winmd, &session)
+            .is_ok()
+        {
+            safe_complete += 1;
+            continue;
+        }
+        incomplete_total += 1;
+        let plan =
+            com::plan_unsafe_interface_with_metadata(interface, &metadata).unwrap_or_else(|e| {
+                panic!(
+                    "plan {}.{}: {e}",
+                    interface.interface.namespace, interface.interface.name
+                )
+            });
+        let has_blocked_identity = plan.root == com::unsafe_ir::UnsafeInterfaceRoot::Unknown
+            || plan.iid.is_empty()
+            || plan.iid == "00000000-0000-0000-0000-000000000000";
+        let is_blocked_x64 = has_blocked_identity
+            || plan.methods.iter().any(|m| {
+                m.targets["x64"].classification
+                    == com::capability::RawClassification::RawRuntimeBlocked
+            });
+        let is_manual_x64 = !is_blocked_x64
+            && plan.methods.iter().any(|m| {
+                m.targets["x64"].classification
+                    == com::capability::RawClassification::RawManualContract
+            });
+        if is_blocked_x64 {
+            raw_runtime_blocked_x64 += 1;
+        } else {
+            non_blocked_incomplete += 1;
+            if is_manual_x64 {
+                raw_manual_contract_x64 += 1;
+            } else {
+                raw_metadata_complete_x64 += 1;
+            }
+        }
+        for method in &plan.methods {
+            if let Some(exec) = &method.executable {
+                if exec.direct_return_output.is_some() {
+                    direct_return_outputs += 1;
+                }
+                for out in &exec.outputs {
+                    if matches!(
+                        out.kind,
+                        UnsafeOutputKind::Pointer {
+                            is_safe_array: true,
+                            ..
+                        }
+                    ) {
+                        safe_array_outputs += 1;
+                    }
+                }
+            }
+        }
+        let param_fb = plan.raw_fallback_param_count();
+        let method_fb = plan.raw_fallback_method_count();
+        if param_fb > 0 || method_fb > 0 {
+            for method in &plan.methods {
+                if method.has_raw_fallback() {
+                    let exec = method.executable.as_ref().unwrap();
+                    fallback_details.push(format!(
+                        "{}.{}::{} (non_blocked={}): params={:?}, method={:?}",
+                        plan.namespace,
+                        plan.name,
+                        method.metadata_name,
+                        !is_blocked_x64,
+                        exec.params
+                            .iter()
+                            .filter_map(|p| match &p.kind {
+                                UnsafeParamKind::RawFallback { reasons } => {
+                                    Some((p.name.clone(), reasons.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                        exec.raw_fallback_reasons
+                    ));
+                }
+            }
+        }
+        raw_fallback_params += param_fb;
+        raw_fallback_methods += method_fb;
+
+        let output = com::unsafe_ir::javascript::render_unsafe_interface_plan(&plan)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "render {}.{}: {e}",
+                    interface.interface.namespace, interface.interface.name
+                )
+            });
+        for method in &output.support.methods {
+            for req in &method.strategy_requirements {
+                if req.strategy == "UnsafeRawCall" {
+                    raw_call_requirements += 1;
+                }
+                match req.strategy.as_str() {
+                    "UnsafePointerOutput" => {
+                        let modes = req.allowed_modes.as_deref().unwrap_or_else(|| {
+                            panic!(
+                                "{}.{}::{} missing allowedModes for UnsafePointerOutput",
+                                plan.namespace, plan.name, method.name
+                            )
+                        });
+                        assert!(!modes.is_empty());
+                        for mode in modes {
+                            assert!(
+                                com::unsafe_ir::javascript::JS_IMPLEMENTED_POINTER_MODES
+                                    .contains(&mode.as_str()),
+                                "{}.{}::{} advertised unimplemented JS pointer mode `{mode}`",
+                                plan.namespace,
+                                plan.name,
+                                method.name
+                            );
+                        }
+                    }
+                    "UnsafeHandleOutput" => {
+                        let modes = req.allowed_modes.as_deref().unwrap_or_else(|| {
+                            panic!(
+                                "{}.{}::{} missing allowedModes for UnsafeHandleOutput",
+                                plan.namespace, plan.name, method.name
+                            )
+                        });
+                        assert!(!modes.is_empty());
+                        for mode in modes {
+                            assert!(
+                                com::unsafe_ir::javascript::JS_IMPLEMENTED_HANDLE_MODES
+                                    .contains(&mode.as_str()),
+                                "{}.{}::{} advertised unimplemented JS handle mode `{mode}`",
+                                plan.namespace,
+                                plan.name,
+                                method.name
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matches!(
+            plan.qualified_name.as_str(),
+            "Windows.Win32.Data.Xml.XmlLite.IXmlReader"
+                | "Windows.Win32.Graphics.Direct2D.ID2D1GdiInteropRenderTarget"
+                | "Windows.Win32.Graphics.Direct3D.ID3DBlob"
+                | "Windows.Win32.Graphics.Direct2D.ID2D1HwndRenderTarget"
+                | "Windows.Win32.System.ComponentServices.ICOMAdminCatalog"
+        ) {
+            sample_supports.push(output.support);
+        }
+    }
+
+    println!(
+        "SDK audit: safe_complete={safe_complete}, incomplete_total={incomplete_total}, \
+         non_blocked_incomplete={non_blocked_incomplete} (metadata_complete={raw_metadata_complete_x64}, \
+         manual={raw_manual_contract_x64}), blocked={raw_runtime_blocked_x64}, \
+         direct_return_outputs={direct_return_outputs}, safe_array_outputs={safe_array_outputs}, \
+         raw_fallback_params={raw_fallback_params}, raw_fallback_methods={raw_fallback_methods}, \
+         raw_call_requirements={raw_call_requirements}"
+    );
+    if !fallback_details.is_empty() {
+        for detail in fallback_details.iter().take(30) {
+            println!("  FALLBACK: {detail}");
+        }
+    }
+
+    assert_eq!(
+        safe_complete, 5_721,
+        "safe-complete baseline must not regress"
+    );
+    assert_eq!(incomplete_total, 2_208);
+    assert_eq!(non_blocked_incomplete, 1_819);
+    assert_eq!(raw_metadata_complete_x64, 393);
+    assert_eq!(raw_manual_contract_x64, 1_426);
+    assert_eq!(raw_runtime_blocked_x64, 389);
+    assert_eq!(
+        raw_fallback_params,
+        0,
+        "expected 0 RawFallback parameters across Windows.Win32.winmd: {:?}",
+        &fallback_details[..fallback_details.len().min(10)]
+    );
+    assert_eq!(
+        raw_fallback_methods,
+        0,
+        "expected 0 RawFallback methods across Windows.Win32.winmd: {:?}",
+        &fallback_details[..fallback_details.len().min(10)]
+    );
+    assert_eq!(
+        raw_call_requirements, 0,
+        "expected 0 UnsafeRawCall strategy requirements across Windows.Win32.winmd"
+    );
+
+    // 3. Deterministic support.json across repeated package renders.
+    let first_pkg = com::render_unsafe_package_files(&sample_supports).unwrap();
+    let mut reversed = sample_supports.clone();
+    reversed.reverse();
+    let second_pkg = com::render_unsafe_package_files(&reversed).unwrap();
+    assert_eq!(
+        first_pkg, second_pkg,
+        "support.json and package files must be deterministic"
+    );
 }

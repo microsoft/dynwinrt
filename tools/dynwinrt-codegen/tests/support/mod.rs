@@ -969,3 +969,61 @@ export declare class DynComNativeStructArray {
     )
     .expect("write COM runtime declarations");
 }
+
+pub fn write_com_unsafe_raw_runtime_stub(output: &Path) {
+    write_node_globals_stub(output);
+    let package = output
+        .join("node_modules")
+        .join("@microsoft")
+        .join("dynwinrt");
+    fs::create_dir_all(&package).expect("create COM unsafe raw runtime stub");
+    fs::write(
+        package.join("package.json"),
+        r#"{
+  "name": "@microsoft/dynwinrt",
+  "version": "0.0.0",
+  "exports": {
+    "./com/unsafe/raw": {
+      "types": "./com-unsafe-raw.d.ts"
+    }
+  }
+}"#,
+    )
+    .expect("write COM unsafe raw package stub");
+    fs::write(
+        package.join("com-unsafe-raw.d.ts"),
+        r#"export declare class WinGuid {
+  private constructor();
+  private readonly __winGuidBrand: never;
+  static parse(guid: string): WinGuid;
+}
+export declare class DynWinRtValue {
+  private constructor();
+  private readonly __dynWinRtValueBrand: never;
+  release(): void;
+}
+export declare class DynComRawPointer {
+  private constructor();
+  private readonly __dynComRawPointerBrand: never;
+  readonly address: bigint;
+  readonly isNull: boolean;
+}
+export declare class DynComRawMemory {
+  private constructor();
+  private readonly __dynComRawMemoryBrand: never;
+  readonly size: bigint;
+  readonly alignment: bigint;
+  readonly released: boolean;
+  release(): void;
+}
+export declare class DynComRawOwnedComPointer {
+  private constructor();
+  private readonly __dynComRawOwnedComPointerBrand: never;
+  readonly address: bigint;
+  readonly released: boolean;
+  release(): void;
+}
+"#,
+    )
+    .expect("write COM unsafe raw runtime declarations");
+}
