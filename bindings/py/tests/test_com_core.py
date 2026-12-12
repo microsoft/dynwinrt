@@ -1980,3 +1980,199 @@ def test_wheel_contains_com_typing_metadata():
     assert (package_dir / "com" / "_projection.py").is_file()
     assert (package_dir / "com" / "unsafe" / "__init__.py").is_file()
     assert (package_dir / "com" / "unsafe" / "__init__.pyi").is_file()
+
+
+def test_com_method_handle_scalar_fast_paths_live_and_fail_closed():
+    def worker() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            # 1. Live IShellLinkW scalar getters & setters (u16, i32)
+            shell_iface = (
+                DynComInterface.register_iunknown("IShellLinkW", IID_ISHELL_LINK_W)
+                .add_method_at(12, "GetHotkey", DynComMethodSig().add_out(DynComType.u16()))
+                .add_method_at(13, "SetHotkey", DynComMethodSig().add_in(DynComType.u16()))
+                .add_method_at(14, "GetShowCmd", DynComMethodSig().add_out(DynComType.i32()))
+                .add_method_at(15, "SetShowCmd", DynComMethodSig().add_in(DynComType.i32()))
+            )
+            with co_create_instance(CLSID_SHELL_LINK, IID_ISHELL_LINK_W, CLSCTX_INPROC_SERVER) as link:
+                m_get_hk = shell_iface.method(12)
+                m_set_hk = shell_iface.method(13)
+                m_get_sc = shell_iface.method(14)
+                m_set_sc = shell_iface.method(15)
+
+                m_set_hk.invoke_u16_void(link, 0x0241)
+                assert m_get_hk.get_u16(link) == 0x0241
+                m_set_sc.invoke_i32_void(link, 3)
+                assert m_get_sc.get_i32(link) == 3
+
+                # Fail-closed mismatches on live handles
+                with pytest.raises(ValueError):
+                    m_get_sc.get_u32(link)
+                with pytest.raises(ValueError):
+                    m_get_sc.get_win32_bool(link)
+                with pytest.raises(ValueError):
+                    m_set_sc.invoke_u32_void(link, 3)
+                with pytest.raises(TypeError):
+                    m_set_sc.invoke_i32_void(link, True)  # type: ignore[arg-type]
+                with pytest.raises(OverflowError):
+                    m_set_hk.invoke_u16_void(link, 0x10000)
+
+            # 2. Live IMalloc::HeapMinimize() (0-in, 0-out, void return)
+            malloc_iface = DynComInterface.register_iunknown(
+                "IMalloc", IID_IMALLOC
+            ).add_method_at(8, "HeapMinimize", DynComMethodSig().void_return())
+            with co_get_malloc() as malloc:
+                m_min = malloc_iface.method(8)
+                assert m_min.invoke_void(malloc) is None
+                with pytest.raises(ValueError):
+                    m_min.invoke_void_hr(malloc)
+
+            # 3. Live IStream via CreateStreamOnHGlobal: revert (void_hr), commit (u32_void),
+            #    set_size (u64_void), seek (scalar2 -> u64), plus rich IErrorInfo on failure!
+            ole32 = ctypes.WinDLL("ole32")
+            ole32.CreateStreamOnHGlobal.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p),
+            ]
+            ole32.CreateStreamOnHGlobal.restype = ctypes.c_long
+            raw_ptr = ctypes.c_void_p()
+            assert ole32.CreateStreamOnHGlobal(None, 1, ctypes.byref(raw_ptr)) == 0
+            new_cap = ctypes.pythonapi.PyCapsule_New
+            new_cap.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+            new_cap.restype = ctypes.py_object
+            cap = new_cap(raw_ptr, b"ole32.IStream", None)
+
+            iid_istream = "0000000c-0000-0000-c000-000000000046"
+            stream_iface = (
+                DynComInterface.register_iunknown("IStream", iid_istream)
+                .add_method_at(
+                    5,
+                    "Seek",
+                    DynComMethodSig()
+                    .add_in(DynComType.i64())
+                    .add_in(DynComType.u32())
+                    .add_out(DynComType.u64()),
+                )
+                .add_method_at(6, "SetSize", DynComMethodSig().add_in(DynComType.u64()))
+                .add_method_at(8, "Commit", DynComMethodSig().add_in(DynComType.u32()))
+                .add_method_at(9, "Revert", DynComMethodSig())
+            )
+            icreate = (
+                DynComInterface.register_iunknown("ICreateErrorInfo", IID_ICREATE_ERROR_INFO)
+                .add_method_at(4, "SetSource", DynComMethodSig().add_in(DynComType.pwstr()))
+                .add_method_at(5, "SetDescription", DynComMethodSig().add_in(DynComType.pwstr()))
+            )
+            with from_capsule(cap, name="ole32.IStream", adopt=True) as stream:
+                m_seek = stream_iface.method(5)
+                m_set_size = stream_iface.method(6)
+                m_commit = stream_iface.method(8)
+                m_revert = stream_iface.method(9)
+
+                m_set_size.invoke_u64_void(stream, 64)
+                m_commit.invoke_u32_void(stream, 0)
+                m_revert.invoke_void_hr(stream)
+                assert m_seek.invoke_scalar2(stream, 12, 0) == 12
+
+                # Rich IErrorInfo propagation through fast path on invalid Seek origin (99)
+                with create_error_info() as cei:
+                    icreate.method(4).invoke(cei, [DynComValue.from_pwstr("DynWinRT.FastSeek")])
+                    icreate.method(5).invoke(
+                        cei, [DynComValue.from_pwstr("Fast path seek failure detail")]
+                    )
+                    with cei.query_interface(IID_IERROR_INFO) as ei:
+                        set_error_info(ei)
+                with pytest.raises(OSError) as exc_info:
+                    m_seek.invoke_scalar2(stream, 0, 99)
+                assert exc_info.value.winerror == -2147287015  # STG_E_SEEKERROR
+                assert "DynWinRT.FastSeek" in str(exc_info.value)
+                assert "Fast path seek failure detail" in str(exc_info.value)
+                assert get_error_info() is None
+
+    _run_in_thread(worker)
+
+
+def test_late_apartment_teardown_during_arg_extraction_fails_closed_before_dispatch():
+    import collections.abc
+
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    def worker() -> None:
+        assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+        dispatched = False
+
+        def on_call(slot: int, *args: Any) -> int:
+            nonlocal dispatched
+            dispatched = True
+            return 0
+
+        iid_sink = "8c5d91a0-7f12-432b-b95e-3d8a7e1c4b22"
+        iface = (
+            DynComInterface.register_iunknown("ILateCheckSink", iid_sink)
+            .add_method_at(3, "SetVal", DynComMethodSig().add_in(DynComType.i32()))
+            .add_method_at(
+                4,
+                "AddTwo",
+                DynComMethodSig()
+                .add_in(DynComType.i64())
+                .add_in(DynComType.u32())
+                .add_out(DynComType.u64()),
+            )
+        )
+        m_set = iface.method(3)
+        m_add = iface.method(4)
+        sink_handle = com_abi.create_sink_handle(iface, on_call)
+        recv = sink_handle.to_value()
+        arg_val = DynComValue.from_i32(42)
+
+        class _UninitSeq(collections.abc.Sequence):  # type: ignore[type-arg]
+            def __init__(self, items: list[DynComValue]) -> None:
+                self._items = items
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, idx: Any) -> Any:
+                if idx == 0:
+                    ole32.CoUninitialize()
+                return self._items[idx]
+
+        class _UninitIndex:
+            def __index__(self) -> int:
+                ole32.CoUninitialize()
+                return 7
+
+        try:
+            # 1. invoke() late owner check catches external CoUninitialize in Sequence.__getitem__
+            with pytest.raises(OSError) as exc1:
+                m_set.invoke(recv, _UninitSeq([arg_val]))
+            assert exc1.value.winerror == -2147024809  # E_INVALIDARG
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            # 2. invoke_all() late owner check catches external CoUninitialize in Sequence.__getitem__
+            with pytest.raises(OSError) as exc2:
+                m_set.invoke_all(recv, _UninitSeq([arg_val]))
+            assert exc2.value.winerror == -2147024809  # E_INVALIDARG
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            # 3. Scalar fast paths parse __index__ BEFORE pinning receiver
+            with pytest.raises(RuntimeError, match="owning COM apartment"):
+                m_set.invoke_i32_void(recv, _UninitIndex())
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+
+            with pytest.raises(RuntimeError, match="owning COM apartment"):
+                m_add.invoke_scalar2(recv, 10, _UninitIndex())
+            assert dispatched is False
+            assert ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED) == 0
+        finally:
+            recv.release()
+            sink_handle.dispose()
+            ole32.CoUninitialize()
+
+    _run_in_thread(worker)

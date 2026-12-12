@@ -1040,7 +1040,7 @@ fn dispatch_invoke_consumes_w7_3_result_and_excep_info_without_double_unwrap() {
     assert!(
         rendered
             .py
-            .contains("with _IFakeDispatch.method(6).invoke_dispatch("),
+            .contains("with (_s_IFakeDispatch[6] or _m_IFakeDispatch(6)).invoke_dispatch("),
         "IDispatch::Invoke must scope DynComDispatchInvokeResult with `with`:\n{}",
         rendered.py
     );
@@ -2069,6 +2069,449 @@ assert pod_supports_index.SupportsIndex is _FakeStruct
         assert!(
             output.status.success(),
             "Python POD shadowed-name runtime check failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn slot_cache_and_scalar_fast_paths_render_fail_closed_and_support_pre_p8_fallback() {
+    let signed_enum = ProjectedComEnum {
+        namespace: "Tests.Com".into(),
+        name: "MyMode".into(),
+        underlying: ComEnumUnderlying::I32,
+        members: vec![ProjectedComEnumMember {
+            name: "Default".into(),
+            value: ProjectedEnumValue::Signed(0),
+        }],
+    };
+    let mut iface = base_interface(
+        "IFastProbe",
+        vec![
+            // Slot 3: 0-in 0-out HRESULT -> invoke_void_hr
+            ProjectedComMethod {
+                name: "Ping".into(),
+                vtable_index: 3,
+                params: vec![],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 4: 0-in 0-out Void -> invoke_void
+            ProjectedComMethod {
+                name: "Flush".into(),
+                vtable_index: 4,
+                params: vec![],
+                return_convention: ComReturnConvention::Void,
+                results: vec![],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 5: 0-in SemanticHResult -> invoke_semantic_hr
+            ProjectedComMethod {
+                name: "IsDirty".into(),
+                vtable_index: 5,
+                params: vec![],
+                return_convention: ComReturnConvention::SemanticHResult,
+                results: vec![ProjectedComResult {
+                    typ: ComType::HResult,
+                    source: ResultSource::DirectReturn,
+                    conversion: ResultConversion::Value,
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 6: 0-in -> Enum(i32) -> coerce_enum(MyMode, ...get_i32)
+            ProjectedComMethod {
+                name: "GetMode".into(),
+                vtable_index: 6,
+                params: vec![out_param(
+                    "mode",
+                    ComType::Enum {
+                        namespace: "Tests.Com".into(),
+                        name: "MyMode".into(),
+                        underlying: ComEnumUnderlying::I32,
+                        signed_bit_pattern_input: false,
+                    },
+                )],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![ProjectedComResult {
+                    typ: ComType::Enum {
+                        namespace: "Tests.Com".into(),
+                        name: "MyMode".into(),
+                        underlying: ComEnumUnderlying::I32,
+                        signed_bit_pattern_input: false,
+                    },
+                    source: ResultSource::Param(0),
+                    conversion: ResultConversion::Value,
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 7: 1-in u32 flags with signed_bit_pattern_input -> invoke_u32_void(..., normalize_u32_flags(...))
+            ProjectedComMethod {
+                name: "SetFlags".into(),
+                vtable_index: 7,
+                params: vec![in_param(
+                    "flags",
+                    ComType::Enum {
+                        namespace: "Tests.Com".into(),
+                        name: "MyMode".into(),
+                        underlying: ComEnumUnderlying::U32,
+                        signed_bit_pattern_input: true,
+                    },
+                )],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 8: 2-in (i64, u32) -> u64 -> invoke_scalar2
+            ProjectedComMethod {
+                name: "Seek".into(),
+                vtable_index: 8,
+                params: vec![
+                    in_param("offset", ComType::Primitive(ComPrimitive::I64)),
+                    in_param("origin", ComType::Primitive(ComPrimitive::U32)),
+                    out_param("pos", ComType::Primitive(ComPrimitive::U64)),
+                ],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![ProjectedComResult {
+                    typ: ComType::Primitive(ComPrimitive::U64),
+                    source: ResultSource::Param(2),
+                    conversion: ResultConversion::Value,
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 9: 0-in 0-out HRESULT WITH context_effect -> MUST fail closed to .invoke()
+            ProjectedComMethod {
+                name: "ContextOp".into(),
+                vtable_index: 9,
+                params: vec![],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 10: OwnedHandle(DeleteObject) -> MUST fail closed to .invoke()
+            ProjectedComMethod {
+                name: "TakeHandle".into(),
+                vtable_index: 10,
+                params: vec![out_param(
+                    "hbmp",
+                    ComType::PointerAlias {
+                        namespace: "Tests.Com".into(),
+                        name: "HBITMAP".into(),
+                        kind: PointerAliasKind::HandleValue,
+                    },
+                )],
+                return_convention: ComReturnConvention::HResult,
+                results: vec![ProjectedComResult {
+                    typ: ComType::PointerAlias {
+                        namespace: "Tests.Com".into(),
+                        name: "HBITMAP".into(),
+                        kind: PointerAliasKind::HandleValue,
+                    },
+                    source: ResultSource::Param(0),
+                    conversion: ResultConversion::OwnedHandle(OwnedHandleCleanup::DeleteObject),
+                }],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+            // Slot 11: SemanticHResult + Out u32 (2 results) -> MUST fail closed to .invoke_all()
+            ProjectedComMethod {
+                name: "TryCount".into(),
+                vtable_index: 11,
+                params: vec![out_param("count", ComType::Primitive(ComPrimitive::U32))],
+                return_convention: ComReturnConvention::SemanticHResult,
+                results: vec![
+                    ProjectedComResult {
+                        typ: ComType::HResult,
+                        source: ResultSource::DirectReturn,
+                        conversion: ResultConversion::Value,
+                    },
+                    ProjectedComResult {
+                        typ: ComType::Primitive(ComPrimitive::U32),
+                        source: ResultSource::Param(0),
+                        conversion: ResultConversion::Value,
+                    },
+                ],
+                string_buffer: None,
+                typed_buffers: vec![],
+                shared_counts: vec![],
+                kind: ProjectedComMethodKind::Normal,
+                doc: None,
+            },
+        ],
+    );
+    iface.referenced_enums = vec![signed_enum];
+    iface.borrowed_storage = Some(ProjectedBorrowedStorage {
+        copy: None,
+        context_effects: BTreeMap::from([(9usize, "{\"version\":1,\"effect\":\"probe\"}".into())]),
+        copy_only: false,
+        evidence_dependencies: crate::contract_registry::EvidenceDependencies::default(),
+    });
+
+    let finalized = finalize_py_interface(&iface, &BTreeSet::new()).unwrap();
+    let rendered = render_py_com_interface(&finalized).unwrap();
+
+    // Slot cache structure + zero per-call `.method(` outside `_m_IFastProbe` + zero `.unsafe`.
+    assert!(rendered.py.contains("_c_IFastProbe = LazyComInterface("));
+    assert!(
+        rendered
+            .py
+            .contains("_s_IFastProbe: list[DynComMethodHandle | None] = [None] * 12")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("def _m_IFastProbe(slot: int) -> DynComMethodHandle:")
+    );
+    assert_eq!(
+        rendered.py.matches(".method(").count(),
+        1,
+        "only _m_IFastProbe may call .method(slot):\n{}",
+        rendered.py
+    );
+    assert!(!rendered.py.contains("com.unsafe"));
+    assert!(!rendered.pyi.contains("com.unsafe"));
+
+    // Fast-path adoptions.
+    assert!(
+        rendered
+            .py
+            .contains("(_s_IFastProbe[3] or _m_IFastProbe(3)).invoke_void_hr(self._obj)")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("(_s_IFastProbe[4] or _m_IFastProbe(4)).invoke_void(self._obj)")
+    );
+    assert!(
+        rendered.py.contains(
+            "return (_s_IFastProbe[5] or _m_IFastProbe(5)).invoke_semantic_hr(self._obj)"
+        )
+    );
+    assert!(rendered.py.contains(
+        "return coerce_enum(MyMode, (_s_IFastProbe[6] or _m_IFastProbe(6)).get_i32(self._obj))"
+    ));
+    assert!(rendered.py.contains(
+        "(_s_IFastProbe[7] or _m_IFastProbe(7)).invoke_u32_void(self._obj, normalize_u32_flags(flags))"
+    ));
+    assert!(rendered.py.contains(
+        "return (_s_IFastProbe[8] or _m_IFastProbe(8)).invoke_scalar2(self._obj, offset, origin)"
+    ));
+
+    // Fail-closed exclusions keep general invoke/invoke_all while still using slot cache.
+    assert!(
+        rendered
+            .py
+            .contains("(_s_IFastProbe[9] or _m_IFastProbe(9)).invoke(self._obj, [])")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("_out = (_s_IFastProbe[10] or _m_IFastProbe(10)).invoke(self._obj, [])")
+    );
+    assert!(
+        rendered
+            .py
+            .contains("_r = (_s_IFastProbe[11] or _m_IFastProbe(11)).invoke_all(self._obj, [])")
+    );
+
+    // Execute generated module against BOTH a P8 runtime mock AND a pre-P8 mock
+    // to verify slot caching (method(slot) called once) and pre-P8 fallback.
+    let tmp = std::env::temp_dir().join(format!("dynwinrt-py-fast-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("com").join("tests").join("com");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(tmp.join("com").join("__init__.py"), "").unwrap();
+    std::fs::write(tmp.join("com").join("tests").join("__init__.py"), "").unwrap();
+    std::fs::write(pkg.join("__init__.py"), "").unwrap();
+    std::fs::write(
+        tmp.join("com").join("_com_runtime.py"),
+        super::super::runtime::render_com_runtime_py(),
+    )
+    .unwrap();
+    for (rel, content) in &rendered.extra_files {
+        if rel.ends_with(".py") {
+            let full = tmp.join("com").join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, content).unwrap();
+        }
+    }
+    std::fs::write(pkg.join("i_fast_probe.py"), &rendered.py).unwrap();
+
+    let script = r#"
+import importlib, sys, types
+
+method_lookups = []
+fast_calls = []
+legacy_calls = []
+use_p8 = True
+
+class _FakeGuid:
+    @staticmethod
+    def parse(s): return s
+class _FakeWinRTValue: pass
+class _FakeValue:
+    def __init__(self, v): self.v = v
+    def cast(self, iid): return self
+    def to_int(self): return int(self.v)
+    def to_hresult(self): return int(self.v)
+    def take_owned_handle(self): return self.v
+    @staticmethod
+    def from_u32(v): return ('u32', int(v))
+    @staticmethod
+    def from_i64(v): return ('i64', int(v))
+
+class _P8Handle:
+    def __init__(self, slot): self.slot = slot
+    def invoke(self, obj, args): fast_calls.append(('invoke', self.slot, args)); return _FakeValue(77)
+    def invoke_all(self, obj, args): fast_calls.append(('invoke_all', self.slot, args)); return [_FakeValue(1), _FakeValue(2)]
+    def invoke_void_hr(self, obj): fast_calls.append(('invoke_void_hr', self.slot))
+    def invoke_void(self, obj): fast_calls.append(('invoke_void', self.slot))
+    def invoke_semantic_hr(self, obj): fast_calls.append(('invoke_semantic_hr', self.slot)); return 1
+    def get_i32(self, obj): fast_calls.append(('get_i32', self.slot)); return 0
+    def invoke_u32_void(self, obj, a0): fast_calls.append(('invoke_u32_void', self.slot, a0))
+    def invoke_scalar2(self, obj, a0, a1): fast_calls.append(('invoke_scalar2', self.slot, a0, a1)); return 42
+    def invoke_scalar3(self, obj, a0, a1, a2): fast_calls.append(('invoke_scalar3', self.slot, a0, a1, a2))
+
+class _PreP8Handle:
+    def __init__(self, slot): self.slot = slot
+    def invoke(self, obj, args):
+        legacy_calls.append((self.slot, args))
+        if self.slot == 5: return _FakeValue(1)
+        if self.slot == 6: return _FakeValue(0)
+        if self.slot == 8: return _FakeValue(99)
+        return _FakeValue(0)
+    def invoke_all(self, obj, args):
+        legacy_calls.append((self.slot, args))
+        return [_FakeValue(1), _FakeValue(5)]
+
+class _FakeInterface:
+    @staticmethod
+    def register_iunknown(name, iid): return _FakeInterface()
+    def add_method_at(self, slot, name, sig): return self
+    def method(self, slot):
+        method_lookups.append(slot)
+        return _P8Handle(slot) if use_p8 else _PreP8Handle(slot)
+class _FakeSig:
+    def add_in(self, t): return self
+    def add_out(self, t): return self
+    def void_return(self): return self
+    def semantic_hresult(self): return self
+    def with_context_effect(self, d): return self
+class _FakeType:
+    @staticmethod
+    def i32(): return 'i32'
+    @staticmethod
+    def u32(): return 'u32'
+    @staticmethod
+    def i64(): return 'i64'
+    @staticmethod
+    def u64(): return 'u64'
+    @staticmethod
+    def delete_object_handle(): return 'h'
+
+m_root = types.ModuleType('dynwinrt')
+m_root.WinGUID = _FakeGuid
+m_root.DynWinRTValue = _FakeWinRTValue
+m_com = types.ModuleType('dynwinrt.com')
+m_com.DynComAllocation = object
+m_com.DynComNativeStruct = object
+m_com.DynComOwnedHandle = object
+m_com.DynComSinkHandle = object
+m_com.from_winrt = lambda v: v
+m_com.project_as = lambda v, cls: cls._from_com_native(v)
+m_abi = types.ModuleType('dynwinrt.com.abi')
+m_abi.DynComAsync = object
+m_abi.DynComBorrowedCopyPlan = object
+m_abi.DynComInterface = _FakeInterface
+m_abi.DynComMethodHandle = _P8Handle
+m_abi.DynComMethodSig = _FakeSig
+m_abi.DynComType = _FakeType
+m_abi.DynComValue = _FakeValue
+m_abi.create_object_handle = lambda *a, **k: None
+m_abi.create_sink_handle = lambda *a, **k: None
+m_abi.projection_iid = lambda cls: cls.IID
+m_abi.register_projection = lambda cls, iid: None
+sys.modules['dynwinrt'] = m_root
+sys.modules['dynwinrt.com'] = m_com
+sys.modules['dynwinrt.com.abi'] = m_abi
+
+import com.tests.com.i_fast_probe as mod
+obj = mod.IFastProbe._from_com_native(_FakeValue('obj'))
+
+# P8 path: call each method twice -> .method(slot) only called ONCE per slot!
+for _ in range(2):
+    obj.ping()
+    obj.flush()
+    assert obj.is_dirty() == 1
+    assert obj.get_mode() == 0
+    obj.set_flags(-1)
+    assert obj.seek(10, 2) == 42
+    obj.context_op()
+    assert obj.try_count() == (1, 2)
+
+assert sorted(method_lookups) == [3, 4, 5, 6, 7, 8, 9, 11], f'unexpected lookups: {method_lookups}'
+assert ('invoke_void_hr', 3) in fast_calls
+assert ('invoke_u32_void', 7, 0xFFFFFFFF) in fast_calls
+assert ('invoke_scalar2', 8, 10, 2) in fast_calls
+assert isinstance(mod._s_IFastProbe[3], _P8Handle)
+
+# Pre-P8 fallback path: reload module with pre-P8 handle lacking invoke_scalar3
+use_p8 = False
+method_lookups.clear()
+mod = importlib.reload(mod)
+obj2 = mod.IFastProbe._from_com_native(_FakeValue('obj'))
+obj2.ping()
+obj2.flush()
+assert obj2.is_dirty() == 1
+assert obj2.get_mode() == 0
+obj2.set_flags(-1)
+assert obj2.seek(10, 2) == 99
+assert (3, []) in legacy_calls
+assert (4, []) in legacy_calls
+assert (7, [('u32', 0xFFFFFFFF)]) in legacy_calls
+assert (8, [('i64', 10), ('u32', 2)]) in legacy_calls
+"#;
+    let output = std::process::Command::new("python")
+        .env("PYTHONPATH", &tmp)
+        .args(["-c", script])
+        .output();
+    let _ = std::fs::remove_dir_all(&tmp);
+    if let Ok(output) = output {
+        assert!(
+            output.status.success(),
+            "Python slot-cache + fast-path + pre-P8 fallback check failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
