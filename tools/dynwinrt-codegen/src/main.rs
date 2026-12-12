@@ -13093,7 +13093,7 @@ mod tests {
         assert!(point_stub.contains("unpack_point as unpack_point"));
         let foundation_index =
             fs::read_to_string(package.join("windows/foundation/__init__.py")).unwrap();
-        assert!(foundation_index.contains("if _typing.TYPE_CHECKING:"));
+        assert!(foundation_index.contains("if TYPE_CHECKING:"));
         assert!(foundation_index.contains("def __getattr__(name: str) -> object:"));
         assert!(
             !foundation_index
@@ -13498,7 +13498,7 @@ mod tests {
         assert!(facade.contains("IID_IWidget as IID_IWidget"));
         assert!(facade.contains("IWidget as IWidget"));
         let root_runtime = fs::read_to_string(package.join("__init__.py")).unwrap();
-        assert!(root_runtime.contains("if _typing.TYPE_CHECKING:"));
+        assert!(root_runtime.contains("if TYPE_CHECKING:"));
         assert!(root_runtime.contains("def __getattr__(name: str) -> object:"));
         assert!(
             root_runtime.contains("\"IWidget\": (\".contoso.foundation.i_widget\", \"IWidget\")")
@@ -13556,7 +13556,7 @@ mod tests {
         let merged = merge_python_lazy_root_indexes(&existing, &generated, &HashSet::new());
 
         assert!(merged.contains("from importlib import import_module as _import_module"));
-        assert!(merged.contains("import typing as _typing"));
+        assert!(merged.contains("from typing import TYPE_CHECKING"));
         assert!(merged.contains("\"First\": (\".contoso__first\", \"First\")"));
         assert!(merged.contains("\"Second\": (\".contoso__second\", \"Second\")"));
         assert!(merged.contains("\"Shared\": (\".contoso__second\", \"Shared\")"));
@@ -13568,9 +13568,7 @@ mod tests {
             "eager top-level import must not remain:\n{merged}"
         );
         assert!(
-            merged.contains(
-                "if _typing.TYPE_CHECKING:\n    from .contoso__first import First as First"
-            )
+            merged.contains("if TYPE_CHECKING:\n    from .contoso__first import First as First")
         );
         assert!(merged.contains("else:\n    def __getattr__(name: str) -> object:"));
         assert!(merged.contains("def __dir__() -> list[str]:"));

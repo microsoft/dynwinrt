@@ -45,18 +45,43 @@ pub fn render_lazy_index_with_contract(
     let mut reserved = collect_reserved_index_names(exports);
     let builtins_var = alloc_lazy_index_internal("_builtins", &mut reserved);
     let import_mod_var = alloc_lazy_index_internal("_import_module", &mut reserved);
-    let typing_var = alloc_lazy_index_internal("_typing", &mut reserved);
+    let (typing_import_line, type_checking_expr) = if reserved.insert("TYPE_CHECKING".to_string()) {
+        (
+            "from typing import TYPE_CHECKING\n".to_string(),
+            "TYPE_CHECKING".to_string(),
+        )
+    } else if reserved.insert("typing".to_string()) {
+        (
+            "import typing\n".to_string(),
+            "typing.TYPE_CHECKING".to_string(),
+        )
+    } else {
+        let typing_var = alloc_lazy_index_internal("_typing", &mut reserved);
+        (
+            format!("import typing as {typing_var}\n"),
+            format!("{typing_var}.TYPE_CHECKING"),
+        )
+    };
     let exports_var = alloc_lazy_index_internal("_EXPORTS", &mut reserved);
     let contract_fn = runtime_contract
         .as_ref()
         .map(|_| alloc_lazy_index_internal("_check_runtime_contract", &mut reserved));
+
+    let has_multi_segment = exports
+        .values()
+        .any(|(module, _)| module.trim_start_matches('.').contains('.'));
+    let has_sibling_leaf_collision = exports.iter().any(|(name, (module, _))| {
+        let rest = module.strip_prefix('.').unwrap_or(module);
+        !rest.contains('.') && rest != name && exports.contains_key(rest)
+    });
 
     let mut out = String::from(HEADER);
     out.push_str(&format!("import builtins as {builtins_var}\n"));
     out.push_str(&format!(
         "from importlib import import_module as {import_mod_var}\n"
     ));
-    out.push_str(&format!("import typing as {typing_var}\n\n"));
+    out.push_str(&typing_import_line);
+    out.push('\n');
     if let (Some((min_abi, max_abi, caps)), Some(fn_name)) = (runtime_contract, contract_fn) {
         let required_caps = caps
             .iter()
@@ -100,7 +125,7 @@ pub fn render_lazy_index_with_contract(
          \x20       {builtins_var}.set({builtins_var}.globals()) | {builtins_var}.set(__all__)\n\
          \x20   )\n\n\n",
     ));
-    out.push_str(&format!("if {typing_var}.TYPE_CHECKING:\n"));
+    out.push_str(&format!("if {type_checking_expr}:\n"));
     if exports.is_empty() {
         out.push_str("    pass\n");
     } else {
@@ -135,29 +160,44 @@ pub fn render_lazy_index_with_contract(
          \x20       except {builtins_var}.KeyError:\n\
          \x20           raise {builtins_var}.AttributeError(\n\
          \x20               f\"module {{__name__!r}} has no attribute {{name!r}}\"\n\
-         \x20           ) from None\n\
-         \x20       parent_name, _, leaf_name = module_name.rpartition(\".\")\n\
-         \x20       if parent_name.strip(\".\"):\n\
-         \x20           parent_mod = {import_mod_var}(parent_name, __name__)\n\
-         \x20           if symbol_name in {builtins_var}.getattr(parent_mod, \"__all__\", ()):\n\
-         \x20               candidate = {builtins_var}.getattr(parent_mod, symbol_name)\n\
-         \x20               if not {builtins_var}.isinstance(candidate, {builtins_var}.type(parent_mod)):\n\
-         \x20                   {builtins_var}.globals()[name] = candidate\n\
-         \x20                   return candidate\n\
-         \x20       namespace = {builtins_var}.globals()\n\
-         \x20       preserve_leaf = not parent_name and leaf_name != name and leaf_name in {exports_var}\n\
-         \x20       had_leaf = preserve_leaf and leaf_name in namespace\n\
-         \x20       prev_leaf = namespace[leaf_name] if had_leaf else None\n\
-         \x20       target_mod = {import_mod_var}(module_name, __name__)\n\
-         \x20       value = {builtins_var}.getattr(target_mod, symbol_name)\n\
-         \x20       namespace[name] = value\n\
-         \x20       if preserve_leaf and namespace.get(leaf_name) is target_mod:\n\
-         \x20           if had_leaf:\n\
-         \x20               namespace[leaf_name] = prev_leaf\n\
-         \x20           else:\n\
-         \x20               del namespace[leaf_name]\n\
-         \x20       return value\n",
+         \x20           ) from None\n",
     ));
+    if has_multi_segment {
+        out.push_str(&format!(
+            "\x20       parent_name = module_name.rpartition(\".\")[0]\n\
+             \x20       if parent_name.strip(\".\"):\n\
+             \x20           parent_mod = {import_mod_var}(parent_name, __name__)\n\
+             \x20           if symbol_name in {builtins_var}.getattr(parent_mod, \"__all__\", ()):\n\
+             \x20               candidate = {builtins_var}.getattr(parent_mod, symbol_name)\n\
+             \x20               if not {builtins_var}.isinstance(candidate, {builtins_var}.type(parent_mod)):\n\
+             \x20                   {builtins_var}.globals()[name] = candidate\n\
+             \x20                   return candidate\n",
+        ));
+    }
+    if has_sibling_leaf_collision {
+        out.push_str(&format!(
+            "\x20       parent_name, _, leaf_name = module_name.rpartition(\".\")\n\
+             \x20       namespace = {builtins_var}.globals()\n\
+             \x20       preserve_leaf = not parent_name and leaf_name != name and leaf_name in {exports_var}\n\
+             \x20       had_leaf = preserve_leaf and leaf_name in namespace\n\
+             \x20       prev_leaf = namespace[leaf_name] if had_leaf else None\n\
+             \x20       target_mod = {import_mod_var}(module_name, __name__)\n\
+             \x20       value = {builtins_var}.getattr(target_mod, symbol_name)\n\
+             \x20       namespace[name] = value\n\
+             \x20       if preserve_leaf and namespace.get(leaf_name) is target_mod:\n\
+             \x20           if had_leaf:\n\
+             \x20               namespace[leaf_name] = prev_leaf\n\
+             \x20           else:\n\
+             \x20               del namespace[leaf_name]\n\
+             \x20       return value\n",
+        ));
+    } else {
+        out.push_str(&format!(
+            "\x20       value = {builtins_var}.getattr({import_mod_var}(module_name, __name__), symbol_name)\n\
+             \x20       {builtins_var}.globals()[name] = value\n\
+             \x20       return value\n",
+        ));
+    }
     out
 }
 

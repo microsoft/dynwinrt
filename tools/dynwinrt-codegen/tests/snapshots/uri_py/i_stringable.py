@@ -2,8 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
-    _ImplementableInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg,
-    _implementation_scalar, _implementation_sync,
+    _ImplementableInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
+    _dynwinrt_lazy_reg, _implementation_scalar, _implementation_sync,
 )
 from typing import Protocol
 
@@ -14,21 +14,14 @@ _s_IStringable = [None] * 7
 
 def _get_IStringable():
     global _c_IStringable
-    _t = _c_IStringable
-    if _t is None:
-        _t = (
+    if _c_IStringable is None:
+        _c_IStringable = (
             DynWinRTType.register_interface("IStringable", IID_IStringable)
             .add_method("ToString", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
         )
-        _c_IStringable = _t
-    return _t
+    return _c_IStringable
 
-def _m_IStringable(slot):
-    _h = _s_IStringable[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IStringable().method(slot))
-        _s_IStringable[slot] = _h
-    return _h
+_m_IStringable = _dynwinrt_make_slot_getter(_s_IStringable, _get_IStringable)
 
 
 class IStringableHandlers(Protocol):
@@ -52,14 +45,6 @@ class IStringable(_ImplementableInterfaceBase):
         return (_s_IStringable[6] or _m_IStringable(6)).get_string(self._obj)
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IStringable': _get_IStringable,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

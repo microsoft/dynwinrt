@@ -2,9 +2,9 @@
 from __future__ import annotations
 from ._runtime import (
     Sequence, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTArray,
-    _UnsupportedInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg,
-    _dynwinrt_collection_item, _property, _dynwinrt_array, _dynwinrt_symbol,
-    _dynwinrt_wrap_values,
+    _UnsupportedInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
+    _dynwinrt_lazy_reg, _dynwinrt_collection_item, _property, _dynwinrt_array,
+    _dynwinrt_symbol, _dynwinrt_wrap_values,
 )
 from dynwinrt.dynwinrt import _WinRTIteratorMixin
 
@@ -18,24 +18,17 @@ _s_IIterator_IWwwFormUrlDecoderEntry = [None] * 10
 
 def _get_IIterator_IWwwFormUrlDecoderEntry():
     global _c_IIterator_IWwwFormUrlDecoderEntry
-    _t = _c_IIterator_IWwwFormUrlDecoderEntry
-    if _t is None:
-        _t = (
+    if _c_IIterator_IWwwFormUrlDecoderEntry is None:
+        _c_IIterator_IWwwFormUrlDecoderEntry = (
             DynWinRTType.register_interface("IIterator_IWwwFormUrlDecoderEntry", IID_IIterator_IWwwFormUrlDecoderEntry)
             .add_method("get_Current", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))
             .add_method("get_HasCurrent", DynWinRTMethodSig().add_out(DynWinRTType.bool_type()))
             .add_method("MoveNext", DynWinRTMethodSig().add_out(DynWinRTType.bool_type()))
             .add_method("GetMany", DynWinRTMethodSig().add_out_fill(DynWinRTType.array_type(DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).add_out(DynWinRTType.u32_type()))
         )
-        _c_IIterator_IWwwFormUrlDecoderEntry = _t
-    return _t
+    return _c_IIterator_IWwwFormUrlDecoderEntry
 
-def _m_IIterator_IWwwFormUrlDecoderEntry(slot):
-    _h = _s_IIterator_IWwwFormUrlDecoderEntry[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IIterator_IWwwFormUrlDecoderEntry().method(slot))
-        _s_IIterator_IWwwFormUrlDecoderEntry[slot] = _h
-    return _h
+_m_IIterator_IWwwFormUrlDecoderEntry = _dynwinrt_make_slot_getter(_s_IIterator_IWwwFormUrlDecoderEntry, _get_IIterator_IWwwFormUrlDecoderEntry)
 
 
 class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfaceBase):
@@ -62,14 +55,6 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
         return _dynwinrt_wrap_values('windows__foundation__i_www_form_url_decoder_entry', 'IWwwFormUrlDecoderEntry', _results[0].as_array().to_values())[:_results[1].to_number()]
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IIterator_IWwwFormUrlDecoderEntry': _get_IIterator_IWwwFormUrlDecoderEntry,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

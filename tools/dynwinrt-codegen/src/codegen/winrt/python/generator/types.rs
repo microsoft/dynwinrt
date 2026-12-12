@@ -830,7 +830,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     {
         body.push_str(&format!("\n{name}Like = {name}\n", name = iface.name));
     }
-    emit_module_lazy_getattr(&mut body, &[], &lazy_reg_entries);
+    emit_module_lazy_getattr(&mut body, context, &[], &lazy_reg_entries);
 
     let used = collect_identifiers(&body);
 

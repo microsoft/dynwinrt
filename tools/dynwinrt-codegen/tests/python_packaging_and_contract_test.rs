@@ -225,7 +225,7 @@ fn zero_dep_backend_and_emit_wheel_install_offline_standard_editable_and_sdist()
     );
     assert!(
         uri_py.contains(
-            "_dynwinrt_symbol('windows__foundation__i_stringable', 'IStringable')._dynwinrt_interface_method"
+            "_dynwinrt_make_shared_slot_getter(_s_IStringable, 'windows__foundation__i_stringable', 'IStringable')"
         ),
         "shared required interface registration should be reused lazily:\n{uri_py}"
     );

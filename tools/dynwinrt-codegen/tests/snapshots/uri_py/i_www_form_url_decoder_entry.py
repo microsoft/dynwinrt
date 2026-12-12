@@ -2,8 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
-    _ImplementableInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg, _property,
-    _implementation_scalar, _implementation_sync,
+    _ImplementableInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
+    _dynwinrt_lazy_reg, _property, _implementation_scalar, _implementation_sync,
 )
 from typing import Protocol
 
@@ -14,22 +14,15 @@ _s_IWwwFormUrlDecoderEntry = [None] * 8
 
 def _get_IWwwFormUrlDecoderEntry():
     global _c_IWwwFormUrlDecoderEntry
-    _t = _c_IWwwFormUrlDecoderEntry
-    if _t is None:
-        _t = (
+    if _c_IWwwFormUrlDecoderEntry is None:
+        _c_IWwwFormUrlDecoderEntry = (
             DynWinRTType.register_interface("IWwwFormUrlDecoderEntry", IID_IWwwFormUrlDecoderEntry)
             .add_method("get_Name", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
             .add_method("get_Value", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
         )
-        _c_IWwwFormUrlDecoderEntry = _t
-    return _t
+    return _c_IWwwFormUrlDecoderEntry
 
-def _m_IWwwFormUrlDecoderEntry(slot):
-    _h = _s_IWwwFormUrlDecoderEntry[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IWwwFormUrlDecoderEntry().method(slot))
-        _s_IWwwFormUrlDecoderEntry[slot] = _h
-    return _h
+_m_IWwwFormUrlDecoderEntry = _dynwinrt_make_slot_getter(_s_IWwwFormUrlDecoderEntry, _get_IWwwFormUrlDecoderEntry)
 
 
 class IWwwFormUrlDecoderEntryHandlers(Protocol):
@@ -60,14 +53,6 @@ class IWwwFormUrlDecoderEntry(_ImplementableInterfaceBase):
         return (_s_IWwwFormUrlDecoderEntry[7] or _m_IWwwFormUrlDecoderEntry(7)).get_string(self._obj)
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IWwwFormUrlDecoderEntry': _get_IWwwFormUrlDecoderEntry,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

@@ -1647,7 +1647,8 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                 if shared_required {
                     assert!(
                         source.contains(&format!(
-                            "_dynwinrt_symbol('{required_module}', '{}')._dynwinrt_interface_method",
+                            "_dynwinrt_make_shared_slot_getter(_s_{}, '{required_module}', '{}')",
+                            context.projected_name_for_interface(&required),
                             context.projected_name_for_interface(&required)
                         )),
                         "shared required interface should reuse standalone module lazily:\n{source}"
@@ -1691,7 +1692,8 @@ fn python_native_registration_class_routes_reserve_all_emitted_interfaces() {
                     if shared_required && interface.iid == required.iid {
                         assert!(
                             source.contains(&format!(
-                                "_dynwinrt_symbol('{required_module}', '{}')._dynwinrt_interface_method",
+                                "_dynwinrt_make_shared_slot_getter(_s_{}, '{required_module}', '{}')",
+                                context.projected_name_for_interface(&required),
                                 context.projected_name_for_interface(&required)
                             )),
                             "{source}"
@@ -3098,7 +3100,7 @@ fn python_companion_aliases_cover_inherited_identities_and_required_views() {
                     } else {
                         assert!(
                             text.contains(&format!(
-                                "_dynwinrt_symbol('{required_module}', 'WidgetLike')._dynwinrt_interface_method"
+                                "_dynwinrt_make_shared_slot_getter(_s_WidgetLike, '{required_module}', 'WidgetLike')"
                             )),
                             "{text}"
                         );
@@ -3259,7 +3261,7 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
                     assert!(source.contains(&format!("DynWinRTType.struct_type('Audit.{leaf}'")));
                 } else {
                     assert!(
-                        source.contains("._dynwinrt_interface_method"),
+                        source.contains("_dynwinrt_make_shared_slot_getter("),
                         "packaged class should reuse shared default interface registration:\n{source}"
                     );
                 }

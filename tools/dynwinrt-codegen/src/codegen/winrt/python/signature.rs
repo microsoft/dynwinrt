@@ -1746,7 +1746,7 @@ pub(crate) fn py_generate_interface_registration(
     let slots_var = format!("_s_{base}");
     let get_fn = format!("_get_{base}");
     let method_fn = format!("_m_{base}");
-    let bind_method = context.support_symbol_reference(PythonSupportSymbol::BindMethod);
+    let make_slot = context.support_symbol_reference(PythonSupportSymbol::MakeSlotGetter);
     let max_slot = iface.methods.iter().map(|m| m.vtable_index).max();
     let use_dense_list = py_interface_uses_dense_list(iface);
 
@@ -1760,15 +1760,14 @@ pub(crate) fn py_generate_interface_registration(
     out.push('\n');
     out.push_str(&format!("def {get_fn}():\n"));
     out.push_str(&format!("    global {cache_var}\n"));
-    out.push_str(&format!("    _t = {cache_var}\n"));
-    out.push_str("    if _t is None:\n");
+    out.push_str(&format!("    if {cache_var} is None:\n"));
     if iface.methods.is_empty() {
         out.push_str(&format!(
-            "        _t = DynWinRTType.register_interface(\"{}\", IID_{symbol_name})\n",
+            "        {cache_var} = DynWinRTType.register_interface(\"{}\", IID_{symbol_name})\n",
             iface.name
         ));
     } else {
-        out.push_str("        _t = (\n");
+        out.push_str(&format!("        {cache_var} = (\n"));
         out.push_str(&format!(
             "            DynWinRTType.register_interface(\"{}\", IID_{symbol_name})\n",
             iface.name
@@ -1782,20 +1781,10 @@ pub(crate) fn py_generate_interface_registration(
         }
         out.push_str("        )\n");
     }
-    out.push_str(&format!("        {cache_var} = _t\n"));
-    out.push_str("    return _t\n\n");
-    out.push_str(&format!("def {method_fn}(slot):\n"));
-    if use_dense_list {
-        out.push_str(&format!("    _h = {slots_var}[slot]\n"));
-    } else {
-        out.push_str(&format!("    _h = {slots_var}.get(slot)\n"));
-    }
-    out.push_str("    if _h is None:\n");
+    out.push_str(&format!("    return {cache_var}\n\n"));
     out.push_str(&format!(
-        "        _h = {bind_method}({get_fn}().method(slot))\n"
+        "{method_fn} = {make_slot}({slots_var}, {get_fn})\n"
     ));
-    out.push_str(&format!("        {slots_var}[slot] = _h\n"));
-    out.push_str("    return _h\n");
     out
 }
 

@@ -252,8 +252,10 @@ pub(crate) fn generate_class_with_plan<'a>(
         if is_reused_shared {
             let identity = iface.type_identity();
             let projected_name = context.projected_name(&identity);
-            let cache_var = format!("_c_{reg_base}");
+            let impl_module = context.implementation_module(&identity);
             let slots_var = format!("_s_{reg_base}");
+            let make_shared =
+                context.support_symbol_reference(PythonSupportSymbol::MakeSharedSlotGetter);
             let max_slot = iface.methods.iter().map(|m| m.vtable_index).max();
             let use_dense_list = py_interface_uses_dense_list(iface);
             let runtime_sym = py_runtime_symbol(context, &identity, &projected_name);
@@ -263,29 +265,14 @@ pub(crate) fn generate_class_with_plan<'a>(
                     format!("lambda: {runtime_sym}._dynwinrt_interface_reg"),
                 ));
             }
-            body.push_str(&format!("{cache_var} = None\n"));
             if let Some(max_slot) = max_slot.filter(|_| use_dense_list) {
-                body.push_str(&format!("{slots_var} = [None] * {}\n\n", max_slot + 1));
+                body.push_str(&format!("{slots_var} = [None] * {}\n", max_slot + 1));
                 body.push_str(&format!(
-                    "def {method_fn}(slot):\n\
-                     \x20   global {cache_var}\n\
-                     \x20   _f = {cache_var}\n\
-                     \x20   if _f is None:\n\
-                     \x20       _f = {runtime_sym}._dynwinrt_interface_method\n\
-                     \x20       {cache_var} = _f\n\
-                     \x20   _h = _f(slot)\n\
-                     \x20   {slots_var}[slot] = _h\n\
-                     \x20   return _h\n\n",
+                    "{method_fn} = {make_shared}({slots_var}, '{impl_module}', '{projected_name}')\n\n"
                 ));
             } else {
                 body.push_str(&format!(
-                    "\ndef {method_fn}(slot):\n\
-                     \x20   global {cache_var}\n\
-                     \x20   _f = {cache_var}\n\
-                     \x20   if _f is None:\n\
-                     \x20       _f = {runtime_sym}._dynwinrt_interface_method\n\
-                     \x20       {cache_var} = _f\n\
-                     \x20   return _f(slot)\n\n",
+                    "{method_fn} = {make_shared}(None, '{impl_module}', '{projected_name}')\n\n"
                 ));
             }
         } else {
@@ -1072,7 +1059,7 @@ pub(crate) fn generate_class_with_plan<'a>(
         ));
     }
     body.push_str(&format!("\n{class_name_str}Like = {class_name_str}\n"));
-    emit_module_lazy_getattr(&mut body, &lazy_shared_attrs, &lazy_reg_entries);
+    emit_module_lazy_getattr(&mut body, context, &lazy_shared_attrs, &lazy_reg_entries);
 
     let used = collect_identifiers(&body);
 

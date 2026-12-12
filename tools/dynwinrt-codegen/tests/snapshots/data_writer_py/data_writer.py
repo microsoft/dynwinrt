@@ -4,11 +4,11 @@ from ._runtime import (
     Sequence, TYPE_CHECKING, UUID, WinGUID, datetime, timedelta, DynWinRTType,
     DynWinRTMethodSig, DynWinRTValue, DynWinRTArray, DynWinRTStruct, _RuntimeClassBase,
     _InterfaceBase, _dynwinrt_activate_instance, _dynwinrt_cached_factory,
-    _dynwinrt_bind_method, _dynwinrt_exact_wrap, _dynwinrt_ctor_error, _property,
-    _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_can_cast, _dynwinrt_datetime_to_ticks,
-    _dynwinrt_enum, _dynwinrt_guid, _dynwinrt_legacy_call, _dynwinrt_ticks_to_datetime,
-    _dynwinrt_ticks_to_timedelta, _dynwinrt_timedelta_to_ticks, _dynwinrt_symbol,
-    _dynwinrt_track_projected,
+    _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap,
+    _dynwinrt_ctor_error, _property, _dynwinrt_array, _dynwinrt_bind_overload,
+    _dynwinrt_can_cast, _dynwinrt_datetime_to_ticks, _dynwinrt_enum, _dynwinrt_guid,
+    _dynwinrt_legacy_call, _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta,
+    _dynwinrt_timedelta_to_ticks, _dynwinrt_symbol, _dynwinrt_track_projected,
 )
 from dynwinrt import WinRTCoroutine
 from dynwinrt.dynwinrt import _DynWinRTAsync
@@ -30,9 +30,8 @@ _s_IDataWriter = [None] * 33
 
 def _get_IDataWriter():
     global _c_IDataWriter
-    _t = _c_IDataWriter
-    if _t is None:
-        _t = (
+    if _c_IDataWriter is None:
+        _c_IDataWriter = (
             DynWinRTType.register_interface("IDataWriter", IID_IDataWriter)
             .add_method("get_UnstoredBufferLength", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
             .add_method("get_UnicodeEncoding", DynWinRTMethodSig().add_out(DynWinRTType.enum_type('Windows.Storage.Streams.UnicodeEncoding', ['Utf8', 'Utf16LE', 'Utf16BE'], [0, 1, 2])))
@@ -62,57 +61,37 @@ def _get_IDataWriter():
             .add_method("DetachBuffer", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))))
             .add_method("DetachStream", DynWinRTMethodSig().add_out(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))))
         )
-        _c_IDataWriter = _t
-    return _t
+    return _c_IDataWriter
 
-def _m_IDataWriter(slot):
-    _h = _s_IDataWriter[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IDataWriter().method(slot))
-        _s_IDataWriter[slot] = _h
-    return _h
+_m_IDataWriter = _dynwinrt_make_slot_getter(_s_IDataWriter, _get_IDataWriter)
 
 _c_IDataWriterFactory = None
 _s_IDataWriterFactory = [None] * 7
 
 def _get_IDataWriterFactory():
     global _c_IDataWriterFactory
-    _t = _c_IDataWriterFactory
-    if _t is None:
-        _t = (
+    if _c_IDataWriterFactory is None:
+        _c_IDataWriterFactory = (
             DynWinRTType.register_interface("IDataWriterFactory", IID_IDataWriterFactory)
             .add_method("CreateDataWriter", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('905a0fe6-bc53-11df-8c49-001e4fc686da'))).add_out(DynWinRTType.runtime_class('Windows.Storage.Streams.DataWriter', DynWinRTType.interface(WinGUID.parse('64b89265-d341-4922-b38a-dd4af8808c4e')))))
         )
-        _c_IDataWriterFactory = _t
-    return _t
+    return _c_IDataWriterFactory
 
-def _m_IDataWriterFactory(slot):
-    _h = _s_IDataWriterFactory[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IDataWriterFactory().method(slot))
-        _s_IDataWriterFactory[slot] = _h
-    return _h
+_m_IDataWriterFactory = _dynwinrt_make_slot_getter(_s_IDataWriterFactory, _get_IDataWriterFactory)
 
 _c_IClosable = None
 _s_IClosable = [None] * 7
 
 def _get_IClosable():
     global _c_IClosable
-    _t = _c_IClosable
-    if _t is None:
-        _t = (
+    if _c_IClosable is None:
+        _c_IClosable = (
             DynWinRTType.register_interface("IClosable", IID_IClosable)
             .add_method("Close", DynWinRTMethodSig())
         )
-        _c_IClosable = _t
-    return _t
+    return _c_IClosable
 
-def _m_IClosable(slot):
-    _h = _s_IClosable[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IClosable().method(slot))
-        _s_IClosable[slot] = _h
-    return _h
+_m_IClosable = _dynwinrt_make_slot_getter(_s_IClosable, _get_IClosable)
 
 
 def unpack_date_time(v: DynWinRTValue) -> datetime:
@@ -328,16 +307,8 @@ class IClosable(_InterfaceBase):
 DataWriterLike = DataWriter
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IDataWriter': _get_IDataWriter,
         '_IDataWriterFactory': _get_IDataWriterFactory,
         '_IClosable': _get_IClosable,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

@@ -183,11 +183,11 @@ fn lazy_registration_and_slot_cache_avoid_ifoo_ifoom_collisions() {
         "_c_IFoo = None",
         "_s_IFoo = [None] * 7",
         "def _get_IFoo():",
-        "def _m_IFoo(slot):",
+        "_m_IFoo = _dynwinrt_make_slot_getter(_s_IFoo, _get_IFoo)",
         "_c_IFooM = None",
         "_s_IFooM = [None] * 7",
         "def _get_IFooM():",
-        "def _m_IFooM(slot):",
+        "_m_IFooM = _dynwinrt_make_slot_getter(_s_IFooM, _get_IFooM)",
         "(_s_IFoo[6] or _m_IFoo(6)).get_i32(self._obj)",
         "(_s_IFooM[6] or _m_IFooM(6)).get_string_on_iid(self._obj, IID_IFooM)",
     ] {
@@ -259,7 +259,24 @@ rt.DynWinRTMethodSig = FakeSig
 rt.DynWinRTValue = object
 rt._RuntimeClassBase = FakeBase
 rt._InterfaceBase = FakeBase
-rt._dynwinrt_bind_method = lambda m: m
+def _make_slot_getter(slots, getter):
+    def _m(slot):
+        h = slots[slot]
+        if h is None:
+            h = getter().method(slot)
+            slots[slot] = h
+        return h
+    return _m
+def _make_lazy_getattr(ns, mod_name, attrs=None, regs=None):
+    def __getattr__(name):
+        if regs is not None and name in regs:
+            val = regs[name]()
+            ns[name] = val
+            return val
+        raise AttributeError(name)
+    return __getattr__
+rt._dynwinrt_make_slot_getter = _make_slot_getter
+rt._dynwinrt_make_lazy_getattr = _make_lazy_getattr
 rt._property = property
 sys.modules["dualsdk._runtime"] = rt
 
@@ -494,8 +511,8 @@ fn pep562_lazy_namespace_init_skips_siblings_supports_star_import_and_passes_str
         for rel in ["__init__.py", "windows/foundation/__init__.py"] {
             let init_src = fs::read_to_string(pkg_dir.join(rel)).unwrap();
             assert!(
-                init_src.contains("import typing as _typing")
-                    && init_src.contains("if _typing.TYPE_CHECKING:")
+                init_src.contains("from typing import TYPE_CHECKING")
+                    && init_src.contains("if TYPE_CHECKING:")
                     && init_src.contains("else:\n    def __getattr__(name: str) -> object:")
                     && init_src.contains("def __dir__() -> list[str]:")
                     && init_src.contains("_EXPORTS: dict[str, tuple[str, str]] = {"),
@@ -1041,7 +1058,7 @@ fn pep562_init_internal_names_never_shadow_public_winrt_symbols_like_typing() {
 
     let mut file = writer::File::new("ShadowFixture");
     let enum_base = file.TypeRef("System", "Enum");
-    for enum_name in ["_typing", "_EXPORTS", "_import_module"] {
+    for enum_name in ["_typing", "_EXPORTS", "_import_module", "TYPE_CHECKING"] {
         file.TypeDef(
             "Contoso.Shadow",
             enum_name,
@@ -1101,41 +1118,59 @@ fn pep562_init_internal_names_never_shadow_public_winrt_symbols_like_typing() {
 
         // Internal globals in both root and namespace __init__.py must be disambiguated
         // away from the exported WinRT symbols `_typing`, `_EXPORTS`, and `_import_module`.
-        for rel in ["__init__.py", "contoso/shadow/__init__.py"] {
-            let init_src = fs::read_to_string(pkg_dir.join(rel)).unwrap();
-            assert!(
-                !init_src.contains("import typing as _typing\n")
-                    && !init_src
-                        .contains("from importlib import import_module as _import_module\n")
-                    && !init_src.contains("\n_EXPORTS: dict[str, tuple[str, str]] = {"),
-                "internal PEP 562 globals shadowed public WinRT symbols in {rel} (no_pyi={no_pyi}):\n{init_src}"
-            );
-        }
+        let root_init = fs::read_to_string(pkg_dir.join("__init__.py")).unwrap();
+        assert!(
+            !root_init.contains("from typing import TYPE_CHECKING\n")
+                && root_init.contains("import typing\n")
+                && root_init.contains("if typing.TYPE_CHECKING:\n")
+                && !root_init.contains("import typing as _typing\n")
+                && !root_init.contains("from importlib import import_module as _import_module\n")
+                && !root_init.contains("\n_EXPORTS: dict[str, tuple[str, str]] = {"),
+            "root __init__.py did not disambiguate colliding names properly (no_pyi={no_pyi}):\n{root_init}"
+        );
+        let ns_init = fs::read_to_string(pkg_dir.join("contoso/shadow/__init__.py")).unwrap();
+        assert!(
+            !ns_init.contains("from typing import TYPE_CHECKING\n")
+                && !ns_init.contains("import typing\n")
+                && !ns_init.contains("import typing as _typing\n")
+                && ns_init.contains("import typing as _dwrt_typing_2\n")
+                && ns_init.contains("if _dwrt_typing_2.TYPE_CHECKING:\n")
+                && !ns_init.contains("from importlib import import_module as _import_module\n")
+                && !ns_init.contains("\n_EXPORTS: dict[str, tuple[str, str]] = {"),
+            "namespace __init__.py did not disambiguate colliding names including .typing submodule (no_pyi={no_pyi}):\n{ns_init}"
+        );
 
         // Runtime verification (zero dynwinrt wheel required!):
-        // `from pkg.contoso.shadow import _typing` returns the WinRT enum, NOT Python's typing module!
+        // `from pkg.contoso.shadow import _typing, TYPE_CHECKING` returns the WinRT enums, NOT stdlib!
         let runtime_script = format!(
             "{FAKE_DYNWINRT_BOOTSTRAP}\n{}",
             format!(
                 r#"
 from enum import IntEnum
 import typing as stdlib_typing
-from {pkg_name}.contoso.shadow import _typing, _EXPORTS, _import_module
+from {pkg_name}.contoso.shadow import _typing, _EXPORTS, _import_module, TYPE_CHECKING
 assert _typing is not stdlib_typing, "WinRT enum _typing was shadowed by stdlib typing!"
-assert issubclass(_typing, IntEnum) and _typing.Fast == 1
-assert issubclass(_EXPORTS, IntEnum) and _EXPORTS.Fast == 1
-assert issubclass(_import_module, IntEnum) and _import_module.Fast == 1
+assert TYPE_CHECKING is not False, "WinRT enum TYPE_CHECKING was shadowed by typing.TYPE_CHECKING!"
+for sym in (_typing, _EXPORTS, _import_module, TYPE_CHECKING):
+    assert issubclass(sym, IntEnum) and sym.Fast == 1
 
-from {pkg_name} import _typing as root_typing, _EXPORTS as root_exports, _import_module as root_import
+from {pkg_name} import (
+    _typing as root_typing,
+    _EXPORTS as root_exports,
+    _import_module as root_import,
+    TYPE_CHECKING as root_tc,
+)
 assert root_typing is _typing
 assert root_exports is _EXPORTS
 assert root_import is _import_module
+assert root_tc is TYPE_CHECKING
 
 ns = {{}}
 exec("from {pkg_name}.contoso.shadow import *", ns)
 assert ns["_typing"] is _typing
 assert ns["_EXPORTS"] is _EXPORTS
 assert ns["_import_module"] is _import_module
+assert ns["TYPE_CHECKING"] is TYPE_CHECKING
 "#
             )
         );

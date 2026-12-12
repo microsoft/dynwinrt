@@ -2,8 +2,8 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
-    _ImplementableInterfaceBase, _dynwinrt_bind_method, _dynwinrt_lazy_reg, _property,
-    _implementation_scalar, _implementation_sync,
+    _ImplementableInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
+    _dynwinrt_lazy_reg, _property, _implementation_scalar, _implementation_sync,
 )
 from typing import Protocol
 
@@ -14,22 +14,15 @@ _s_IUriRuntimeClassWithAbsoluteCanonicalUri = [None] * 8
 
 def _get_IUriRuntimeClassWithAbsoluteCanonicalUri():
     global _c_IUriRuntimeClassWithAbsoluteCanonicalUri
-    _t = _c_IUriRuntimeClassWithAbsoluteCanonicalUri
-    if _t is None:
-        _t = (
+    if _c_IUriRuntimeClassWithAbsoluteCanonicalUri is None:
+        _c_IUriRuntimeClassWithAbsoluteCanonicalUri = (
             DynWinRTType.register_interface("IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
             .add_method("get_AbsoluteCanonicalUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
             .add_method("get_DisplayIri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
         )
-        _c_IUriRuntimeClassWithAbsoluteCanonicalUri = _t
-    return _t
+    return _c_IUriRuntimeClassWithAbsoluteCanonicalUri
 
-def _m_IUriRuntimeClassWithAbsoluteCanonicalUri(slot):
-    _h = _s_IUriRuntimeClassWithAbsoluteCanonicalUri[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IUriRuntimeClassWithAbsoluteCanonicalUri().method(slot))
-        _s_IUriRuntimeClassWithAbsoluteCanonicalUri[slot] = _h
-    return _h
+_m_IUriRuntimeClassWithAbsoluteCanonicalUri = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassWithAbsoluteCanonicalUri, _get_IUriRuntimeClassWithAbsoluteCanonicalUri)
 
 
 class IUriRuntimeClassWithAbsoluteCanonicalUriHandlers(Protocol):
@@ -60,14 +53,6 @@ class IUriRuntimeClassWithAbsoluteCanonicalUri(_ImplementableInterfaceBase):
         return (_s_IUriRuntimeClassWithAbsoluteCanonicalUri[7] or _m_IUriRuntimeClassWithAbsoluteCanonicalUri(7)).get_string(self._obj)
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IUriRuntimeClassWithAbsoluteCanonicalUri': _get_IUriRuntimeClassWithAbsoluteCanonicalUri,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

@@ -2,8 +2,9 @@
 from __future__ import annotations
 from ._runtime import (
     TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue, _RuntimeClassBase,
-    _InterfaceBase, _dynwinrt_cached_factory, _dynwinrt_bind_method, _dynwinrt_exact_wrap,
-    _dynwinrt_ctor_error, _property, _dynwinrt_bind_overload, _dynwinrt_symbol,
+    _InterfaceBase, _dynwinrt_cached_factory, _dynwinrt_make_slot_getter,
+    _dynwinrt_make_lazy_getattr, _dynwinrt_exact_wrap, _dynwinrt_ctor_error, _property,
+    _dynwinrt_bind_overload, _dynwinrt_symbol,
 )
 
 if TYPE_CHECKING:
@@ -21,9 +22,8 @@ _s_IUriRuntimeClass = [None] * 23
 
 def _get_IUriRuntimeClass():
     global _c_IUriRuntimeClass
-    _t = _c_IUriRuntimeClass
-    if _t is None:
-        _t = (
+    if _c_IUriRuntimeClass is None:
+        _c_IUriRuntimeClass = (
             DynWinRTType.register_interface("IUriRuntimeClass", IID_IUriRuntimeClass)
             .add_method("get_AbsoluteUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
             .add_method("get_DisplayUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
@@ -43,102 +43,68 @@ def _get_IUriRuntimeClass():
             .add_method("Equals", DynWinRTMethodSig().add_in(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))).add_out(DynWinRTType.bool_type()))
             .add_method("CombineUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
         )
-        _c_IUriRuntimeClass = _t
-    return _t
+    return _c_IUriRuntimeClass
 
-def _m_IUriRuntimeClass(slot):
-    _h = _s_IUriRuntimeClass[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IUriRuntimeClass().method(slot))
-        _s_IUriRuntimeClass[slot] = _h
-    return _h
+_m_IUriRuntimeClass = _dynwinrt_make_slot_getter(_s_IUriRuntimeClass, _get_IUriRuntimeClass)
 
 _c_IUriRuntimeClassFactory = None
 _s_IUriRuntimeClassFactory = [None] * 8
 
 def _get_IUriRuntimeClassFactory():
     global _c_IUriRuntimeClassFactory
-    _t = _c_IUriRuntimeClassFactory
-    if _t is None:
-        _t = (
+    if _c_IUriRuntimeClassFactory is None:
+        _c_IUriRuntimeClassFactory = (
             DynWinRTType.register_interface("IUriRuntimeClassFactory", IID_IUriRuntimeClassFactory)
             .add_method("CreateUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
             .add_method("CreateWithRelativeUri", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.Uri', DynWinRTType.interface(WinGUID.parse('9e365e57-48b2-4160-956f-c7385120bbfc')))))
         )
-        _c_IUriRuntimeClassFactory = _t
-    return _t
+    return _c_IUriRuntimeClassFactory
 
-def _m_IUriRuntimeClassFactory(slot):
-    _h = _s_IUriRuntimeClassFactory[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IUriRuntimeClassFactory().method(slot))
-        _s_IUriRuntimeClassFactory[slot] = _h
-    return _h
+_m_IUriRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassFactory, _get_IUriRuntimeClassFactory)
 
 _c_IUriEscapeStatics = None
 _s_IUriEscapeStatics = [None] * 8
 
 def _get_IUriEscapeStatics():
     global _c_IUriEscapeStatics
-    _t = _c_IUriEscapeStatics
-    if _t is None:
-        _t = (
+    if _c_IUriEscapeStatics is None:
+        _c_IUriEscapeStatics = (
             DynWinRTType.register_interface("IUriEscapeStatics", IID_IUriEscapeStatics)
             .add_method("UnescapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
             .add_method("EscapeComponent", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
         )
-        _c_IUriEscapeStatics = _t
-    return _t
+    return _c_IUriEscapeStatics
 
-def _m_IUriEscapeStatics(slot):
-    _h = _s_IUriEscapeStatics[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IUriEscapeStatics().method(slot))
-        _s_IUriEscapeStatics[slot] = _h
-    return _h
+_m_IUriEscapeStatics = _dynwinrt_make_slot_getter(_s_IUriEscapeStatics, _get_IUriEscapeStatics)
 
 _c_IUriRuntimeClassWithAbsoluteCanonicalUri = None
 _s_IUriRuntimeClassWithAbsoluteCanonicalUri = [None] * 8
 
 def _get_IUriRuntimeClassWithAbsoluteCanonicalUri():
     global _c_IUriRuntimeClassWithAbsoluteCanonicalUri
-    _t = _c_IUriRuntimeClassWithAbsoluteCanonicalUri
-    if _t is None:
-        _t = (
+    if _c_IUriRuntimeClassWithAbsoluteCanonicalUri is None:
+        _c_IUriRuntimeClassWithAbsoluteCanonicalUri = (
             DynWinRTType.register_interface("IUriRuntimeClassWithAbsoluteCanonicalUri", IID_IUriRuntimeClassWithAbsoluteCanonicalUri)
             .add_method("get_AbsoluteCanonicalUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
             .add_method("get_DisplayIri", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
         )
-        _c_IUriRuntimeClassWithAbsoluteCanonicalUri = _t
-    return _t
+    return _c_IUriRuntimeClassWithAbsoluteCanonicalUri
 
-def _m_IUriRuntimeClassWithAbsoluteCanonicalUri(slot):
-    _h = _s_IUriRuntimeClassWithAbsoluteCanonicalUri[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IUriRuntimeClassWithAbsoluteCanonicalUri().method(slot))
-        _s_IUriRuntimeClassWithAbsoluteCanonicalUri[slot] = _h
-    return _h
+_m_IUriRuntimeClassWithAbsoluteCanonicalUri = _dynwinrt_make_slot_getter(_s_IUriRuntimeClassWithAbsoluteCanonicalUri, _get_IUriRuntimeClassWithAbsoluteCanonicalUri)
 
 _c_IStringable = None
 _s_IStringable = [None] * 7
 
 def _get_IStringable():
     global _c_IStringable
-    _t = _c_IStringable
-    if _t is None:
-        _t = (
+    if _c_IStringable is None:
+        _c_IStringable = (
             DynWinRTType.register_interface("IStringable", IID_IStringable)
             .add_method("ToString", DynWinRTMethodSig().add_out(DynWinRTType.hstring()))
         )
-        _c_IStringable = _t
-    return _t
+    return _c_IStringable
 
-def _m_IStringable(slot):
-    _h = _s_IStringable[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IStringable().method(slot))
-        _s_IStringable[slot] = _h
-    return _h
+_m_IStringable = _dynwinrt_make_slot_getter(_s_IStringable, _get_IStringable)
 
 
 class Uri(_RuntimeClassBase):
@@ -323,18 +289,10 @@ class IStringable(_InterfaceBase):
 UriLike = Uri
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IUriRuntimeClass': _get_IUriRuntimeClass,
         '_IUriRuntimeClassFactory': _get_IUriRuntimeClassFactory,
         '_IUriEscapeStatics': _get_IUriEscapeStatics,
         '_IUriRuntimeClassWithAbsoluteCanonicalUri': _get_IUriRuntimeClassWithAbsoluteCanonicalUri,
         '_IStringable': _get_IStringable,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })

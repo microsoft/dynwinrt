@@ -3,8 +3,9 @@ from __future__ import annotations
 from ._runtime import (
     Iterator, Sequence, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
     DynWinRTArray, _RuntimeClassBase, _InterfaceBase, _dynwinrt_cached_factory,
-    _dynwinrt_bind_method, _dynwinrt_ctor_error, _dynwinrt_collection_item, _property,
-    _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_symbol, _dynwinrt_wrap_values,
+    _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_ctor_error,
+    _dynwinrt_collection_item, _property, _dynwinrt_array, _dynwinrt_bind_overload,
+    _dynwinrt_symbol, _dynwinrt_wrap_values,
 )
 from dynwinrt.dynwinrt import _WinRTIterableMixin, _WinRTSequenceMixin
 
@@ -23,87 +24,59 @@ _s_IWwwFormUrlDecoderRuntimeClass = [None] * 7
 
 def _get_IWwwFormUrlDecoderRuntimeClass():
     global _c_IWwwFormUrlDecoderRuntimeClass
-    _t = _c_IWwwFormUrlDecoderRuntimeClass
-    if _t is None:
-        _t = (
+    if _c_IWwwFormUrlDecoderRuntimeClass is None:
+        _c_IWwwFormUrlDecoderRuntimeClass = (
             DynWinRTType.register_interface("IWwwFormUrlDecoderRuntimeClass", IID_IWwwFormUrlDecoderRuntimeClass)
             .add_method("GetFirstValueByName", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.hstring()))
         )
-        _c_IWwwFormUrlDecoderRuntimeClass = _t
-    return _t
+    return _c_IWwwFormUrlDecoderRuntimeClass
 
-def _m_IWwwFormUrlDecoderRuntimeClass(slot):
-    _h = _s_IWwwFormUrlDecoderRuntimeClass[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IWwwFormUrlDecoderRuntimeClass().method(slot))
-        _s_IWwwFormUrlDecoderRuntimeClass[slot] = _h
-    return _h
+_m_IWwwFormUrlDecoderRuntimeClass = _dynwinrt_make_slot_getter(_s_IWwwFormUrlDecoderRuntimeClass, _get_IWwwFormUrlDecoderRuntimeClass)
 
 _c_IWwwFormUrlDecoderRuntimeClassFactory = None
 _s_IWwwFormUrlDecoderRuntimeClassFactory = [None] * 7
 
 def _get_IWwwFormUrlDecoderRuntimeClassFactory():
     global _c_IWwwFormUrlDecoderRuntimeClassFactory
-    _t = _c_IWwwFormUrlDecoderRuntimeClassFactory
-    if _t is None:
-        _t = (
+    if _c_IWwwFormUrlDecoderRuntimeClassFactory is None:
+        _c_IWwwFormUrlDecoderRuntimeClassFactory = (
             DynWinRTType.register_interface("IWwwFormUrlDecoderRuntimeClassFactory", IID_IWwwFormUrlDecoderRuntimeClassFactory)
             .add_method("CreateWwwFormUrlDecoder", DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.runtime_class('Windows.Foundation.WwwFormUrlDecoder', DynWinRTType.interface(WinGUID.parse('d45a0451-f225-4542-9296-0e1df5d254df')))))
         )
-        _c_IWwwFormUrlDecoderRuntimeClassFactory = _t
-    return _t
+    return _c_IWwwFormUrlDecoderRuntimeClassFactory
 
-def _m_IWwwFormUrlDecoderRuntimeClassFactory(slot):
-    _h = _s_IWwwFormUrlDecoderRuntimeClassFactory[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IWwwFormUrlDecoderRuntimeClassFactory().method(slot))
-        _s_IWwwFormUrlDecoderRuntimeClassFactory[slot] = _h
-    return _h
+_m_IWwwFormUrlDecoderRuntimeClassFactory = _dynwinrt_make_slot_getter(_s_IWwwFormUrlDecoderRuntimeClassFactory, _get_IWwwFormUrlDecoderRuntimeClassFactory)
 
 _c_IVectorView_IWwwFormUrlDecoderEntry = None
 _s_IVectorView_IWwwFormUrlDecoderEntry = [None] * 10
 
 def _get_IVectorView_IWwwFormUrlDecoderEntry():
     global _c_IVectorView_IWwwFormUrlDecoderEntry
-    _t = _c_IVectorView_IWwwFormUrlDecoderEntry
-    if _t is None:
-        _t = (
+    if _c_IVectorView_IWwwFormUrlDecoderEntry is None:
+        _c_IVectorView_IWwwFormUrlDecoderEntry = (
             DynWinRTType.register_interface("IVectorView_IWwwFormUrlDecoderEntry", IID_IVectorView_IWwwFormUrlDecoderEntry)
             .add_method("GetAt", DynWinRTMethodSig().add_in(DynWinRTType.u32_type()).add_out(DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))
             .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
             .add_method("IndexOf", DynWinRTMethodSig().add_in(DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).add_out(DynWinRTType.u32_type()).add_out(DynWinRTType.bool_type()))
             .add_method("GetMany", DynWinRTMethodSig().add_in(DynWinRTType.u32_type()).add_out_fill(DynWinRTType.array_type(DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')))).add_out(DynWinRTType.u32_type()))
         )
-        _c_IVectorView_IWwwFormUrlDecoderEntry = _t
-    return _t
+    return _c_IVectorView_IWwwFormUrlDecoderEntry
 
-def _m_IVectorView_IWwwFormUrlDecoderEntry(slot):
-    _h = _s_IVectorView_IWwwFormUrlDecoderEntry[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IVectorView_IWwwFormUrlDecoderEntry().method(slot))
-        _s_IVectorView_IWwwFormUrlDecoderEntry[slot] = _h
-    return _h
+_m_IVectorView_IWwwFormUrlDecoderEntry = _dynwinrt_make_slot_getter(_s_IVectorView_IWwwFormUrlDecoderEntry, _get_IVectorView_IWwwFormUrlDecoderEntry)
 
 _c_IIterable_IWwwFormUrlDecoderEntry = None
 _s_IIterable_IWwwFormUrlDecoderEntry = [None] * 7
 
 def _get_IIterable_IWwwFormUrlDecoderEntry():
     global _c_IIterable_IWwwFormUrlDecoderEntry
-    _t = _c_IIterable_IWwwFormUrlDecoderEntry
-    if _t is None:
-        _t = (
+    if _c_IIterable_IWwwFormUrlDecoderEntry is None:
+        _c_IIterable_IWwwFormUrlDecoderEntry = (
             DynWinRTType.register_interface("IIterable_IWwwFormUrlDecoderEntry", IID_IIterable_IWwwFormUrlDecoderEntry)
             .add_method("First", DynWinRTMethodSig().add_out(DynWinRTType.parameterized(WinGUID.parse('6a79e863-4300-459a-9966-cbb660963ee1'), [DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))])))
         )
-        _c_IIterable_IWwwFormUrlDecoderEntry = _t
-    return _t
+    return _c_IIterable_IWwwFormUrlDecoderEntry
 
-def _m_IIterable_IWwwFormUrlDecoderEntry(slot):
-    _h = _s_IIterable_IWwwFormUrlDecoderEntry[slot]
-    if _h is None:
-        _h = _dynwinrt_bind_method(_get_IIterable_IWwwFormUrlDecoderEntry().method(slot))
-        _s_IIterable_IWwwFormUrlDecoderEntry[slot] = _h
-    return _h
+_m_IIterable_IWwwFormUrlDecoderEntry = _dynwinrt_make_slot_getter(_s_IIterable_IWwwFormUrlDecoderEntry, _get_IIterable_IWwwFormUrlDecoderEntry)
 
 
 class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
@@ -199,17 +172,9 @@ class IIterable_IWwwFormUrlDecoderEntry(_WinRTIterableMixin, _InterfaceBase):
 WwwFormUrlDecoderLike = WwwFormUrlDecoder
 
 if not TYPE_CHECKING:
-    _dynwinrt_lazy_regs = {
+    __getattr__ = _dynwinrt_make_lazy_getattr(globals(), __name__, regs={
         '_IWwwFormUrlDecoderRuntimeClass': _get_IWwwFormUrlDecoderRuntimeClass,
         '_IWwwFormUrlDecoderRuntimeClassFactory': _get_IWwwFormUrlDecoderRuntimeClassFactory,
         '_IVectorView_IWwwFormUrlDecoderEntry': _get_IVectorView_IWwwFormUrlDecoderEntry,
         '_IIterable_IWwwFormUrlDecoderEntry': _get_IIterable_IWwwFormUrlDecoderEntry,
-    }
-
-    def __getattr__(name: str):
-        getter = _dynwinrt_lazy_regs.get(name)
-        if getter is not None:
-            value = getter()
-            globals()[name] = value
-            return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    })
