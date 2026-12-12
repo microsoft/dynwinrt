@@ -791,7 +791,6 @@ def _iter_package_files(cfg: _Config) -> list[tuple[str, str]]:
                 com_dir,
                 f"{import_name}/com",
                 exclude_root_files=frozenset({".dynwinrt-com-py-manifest.json"}),
-                exclude_root_dirs=frozenset({"unsafe"}),
             )
         )
     if not entries:
@@ -1011,7 +1010,6 @@ def build_sdist(
             com_dir,
             com_prefix,
             exclude_root_files=frozenset({".dynwinrt-com-py-manifest.json"}),
-            exclude_root_dirs=frozenset({"unsafe"}),
         ):
             with open(full, "rb") as stream:
                 members.append((arcname, stream.read()))

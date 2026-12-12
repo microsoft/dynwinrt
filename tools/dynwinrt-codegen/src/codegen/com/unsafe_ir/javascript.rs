@@ -2624,6 +2624,7 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
+            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,

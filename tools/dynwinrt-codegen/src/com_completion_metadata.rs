@@ -115,6 +115,7 @@ fn parse_audio_completion_from_index(
                     .contains(windows_metadata::ParamAttributes::Optional),
                 const_attribute: param.has_attribute("ConstAttribute"),
                 native_array: None,
+                native_array_count_const: None,
                 string_pointer_array: None,
                 free_with: None,
                 safe_array_evidence: None,

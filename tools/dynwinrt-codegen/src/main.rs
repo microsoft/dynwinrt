@@ -1343,6 +1343,9 @@ fn run() -> Result<(), String> {
             // cannot collide with or leak into the WinRT root surface.
             if has_com_selection && lang == "py" {
                 let com_view = output_view.scoped("com");
+                let unsafe_metadata: std::sync::OnceLock<
+                    Result<com::capability::MetadataSetIdentity, String>,
+                > = std::sync::OnceLock::new();
                 let com_session = get_com_session()
                     .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd}"))?;
 
@@ -1382,6 +1385,9 @@ fn run() -> Result<(), String> {
                             root: "Windows.Win32.Media.Audio.ActivateAudioInterfaceAsync".into(),
                             name: com_metadata::completion::AUDIO_EXPORT.into(),
                             files,
+                            unsafe_support: None,
+                            summary: None,
+                            no_callable_error: None,
                         })
                     }
                     PyComWorkItem::Interface(com_iface) => {
@@ -1390,26 +1396,109 @@ fn run() -> Result<(), String> {
                             com_iface.interface.namespace, com_iface.interface.name
                         );
                         let name = com_iface.interface.name.clone();
-                        let out = com::generate_py_com_interface_files_with_session(
+                        match com::generate_py_com_interface_files_with_session(
                             com_iface,
                             &winmd,
                             com_session,
-                        )
-                        .map_err(|safe_error| {
-                            format!(
-                                "Classic-COM Python safe codegen for {root} failed: {safe_error}. \
-                                 (*Unsafe raw companions are not yet available for `--lang py`; \
-                                 use `--lang js` for unsafe COM companions.)"
-                            )
-                        })?;
-                        let module =
-                            com::canonical_py_module_path(&com_iface.interface.namespace, &name)?;
-                        let mut files = vec![(format!("{module}.py"), out.py)];
-                        if pyi {
-                            files.push((format!("{module}.pyi"), out.pyi));
+                        ) {
+                            Ok(out) => {
+                                let module = com::canonical_py_module_path(
+                                    &com_iface.interface.namespace,
+                                    &name,
+                                )?;
+                                let mut files = vec![(format!("{module}.py"), out.py)];
+                                if pyi {
+                                    files.push((format!("{module}.pyi"), out.pyi));
+                                }
+                                files.extend(out.extra_files);
+                                Ok(com_output_py::PlannedPyComRoot {
+                                    root,
+                                    name,
+                                    files,
+                                    unsafe_support: None,
+                                    summary: None,
+                                    no_callable_error: None,
+                                })
+                            }
+                            Err(safe_error) => {
+                                let identity = unsafe_metadata
+                                    .get_or_init(|| {
+                                        com::capability::metadata_set_identity_for_session(
+                                            com_session,
+                                        )
+                                    })
+                                    .as_ref()
+                                    .map_err(Clone::clone)?;
+                                let unsafe_output =
+                                    com::generate_py_unsafe_interface_files_with_metadata(
+                                        com_iface,
+                                        identity,
+                                    )
+                                    .map_err(|error| {
+                                        format!(
+                                            "Classic-COM Python unsafe codegen for {name} failed after safe projection failed ({safe_error}): {error}"
+                                        )
+                                    })?;
+                                let files = match (
+                                    unsafe_output.py.clone(),
+                                    unsafe_output.pyi.clone(),
+                                ) {
+                                    (Some(py_code), Some(pyi_code)) => {
+                                        let mut files = vec![(
+                                            format!("unsafe/{}.py", unsafe_output.module_path),
+                                            py_code,
+                                        )];
+                                        if pyi {
+                                            files.push((
+                                                format!("unsafe/{}.pyi", unsafe_output.module_path),
+                                                pyi_code,
+                                            ));
+                                        }
+                                        files
+                                    }
+                                    (None, None) => Vec::new(),
+                                    _ => {
+                                        return Err(format!(
+                                            "Classic-COM Python unsafe codegen for {name} produced an incomplete class"
+                                        ));
+                                    }
+                                };
+                                let no_callable_error = (unsafe_output.metadata_complete_methods
+                                    + unsafe_output.manual_methods
+                                    == 0)
+                                    .then(|| {
+                                        let reasons = unsafe_output
+                                            .support
+                                            .methods
+                                            .iter()
+                                            .flat_map(|method| method.reasons.iter().cloned())
+                                            .collect::<BTreeSet<_>>()
+                                            .into_iter()
+                                            .collect::<Vec<_>>();
+                                        format!(
+                                            "Classic-COM codegen for {name} emitted a support report but no callable class: {safe_error}. \
+                                             No raw-metadata-complete outbound methods are available \
+                                             (manual: {}, blocked: {}, reasons: {}).",
+                                            unsafe_output.manual_methods,
+                                            unsafe_output.blocked_methods,
+                                            serde_json::to_string(&reasons)
+                                                .expect("serializing string reasons cannot fail")
+                                        )
+                                    });
+                                Ok(com_output_py::PlannedPyComRoot {
+                                    root,
+                                    name,
+                                    files,
+                                    unsafe_support: Some(unsafe_output.support),
+                                    summary: Some((
+                                        unsafe_output.metadata_complete_methods,
+                                        unsafe_output.manual_methods,
+                                        unsafe_output.blocked_methods,
+                                    )),
+                                    no_callable_error,
+                                })
+                            }
                         }
-                        files.extend(out.extra_files);
-                        Ok(com_output_py::PlannedPyComRoot { root, name, files })
                     }
                     PyComWorkItem::Coclass(coclass) => {
                         let root = format!("{}.{}", coclass.namespace, coclass.name);
@@ -1435,6 +1524,9 @@ fn run() -> Result<(), String> {
                             root,
                             name: coclass.name.clone(),
                             files,
+                            unsafe_support: None,
+                            summary: None,
+                            no_callable_error: None,
                         })
                     }
                 });
@@ -1442,11 +1534,31 @@ fn run() -> Result<(), String> {
                     .into_iter()
                     .collect::<Result<Vec<_>, String>>()?;
 
-                let (planned_files, root_files) =
+                let (mut planned_files, mut root_files) =
                     com_output_py::collect_planned_py_com_files(&generated, pyi)?;
 
                 if !dry_run {
                     com_view.ensure_safe_parent(".dynwinrt-write-check")?;
+                    let unsafe_package = com_output_py::prepare_py_generated_unsafe_package_view(
+                        &com_view, &generated, pyi,
+                    )?;
+                    for (file_name, content) in unsafe_package.runtime_files {
+                        com_output_py::insert_planned_py_com_file(
+                            &mut planned_files,
+                            file_name,
+                            content,
+                        )?;
+                    }
+                    for output in generated
+                        .iter()
+                        .filter(|output| output.unsafe_support.is_some())
+                    {
+                        let files = root_files.entry(output.root.clone()).or_default();
+                        files.insert("unsafe/_runtime.py".into());
+                        if pyi {
+                            files.insert("unsafe/_runtime.pyi".into());
+                        }
+                    }
                     let manifest_update = com_output_py::prepare_py_com_manifest_view(
                         &com_view,
                         &root_files,
@@ -1466,8 +1578,20 @@ fn run() -> Result<(), String> {
                     }
                     let batch: Vec<(&String, &String)> = planned_files.iter().collect();
                     com_view.write_str_batch(&batch)?;
-                    let warn_paths =
+                    if let Some(support_json) = &unsafe_package.support_json {
+                        com_view.ensure_safe_destination("unsafe/support.json")?;
+                        com_view.write_str("unsafe/support.json", support_json)?;
+                    }
+                    if unsafe_package.remove_existing {
+                        com_output_py::remove_py_generated_unsafe_package_files_view(&com_view)?;
+                    }
+                    let mut warn_paths =
                         com_output_py::write_py_com_package_indexes_view(&com_view, pyi)?;
+                    if unsafe_package.support_json.is_some() {
+                        warn_paths.extend(com_output_py::write_py_unsafe_package_indexes_view(
+                            &com_view, pyi,
+                        )?);
+                    }
                     python_output_paths::warn(final_output_dir, &warn_paths)?;
                 } else {
                     let mut dry_run_paths = BTreeSet::new();
@@ -1493,7 +1617,42 @@ fn run() -> Result<(), String> {
 
                 for output in &generated {
                     if dry_run {
-                        println!("[dry-run] Would generate {} (Python COM)", output.name);
+                        if let Some((metadata_complete, manual, blocked)) = output.summary {
+                            if output.no_callable_error.is_some() {
+                                let reasons = output
+                                    .unsafe_support
+                                    .as_ref()
+                                    .into_iter()
+                                    .flat_map(|support| &support.methods)
+                                    .flat_map(|method| method.reasons.iter().cloned())
+                                    .collect::<BTreeSet<_>>();
+                                println!(
+                                    "[dry-run] Report-only {}Unsafe {{\"metadataComplete\":{metadata_complete},\"manual\":{manual},\"blocked\":{blocked},\"reasons\":{}}}",
+                                    output.name,
+                                    serde_json::to_string(&reasons)
+                                        .expect("serializing string reasons cannot fail")
+                                );
+                            } else {
+                                println!(
+                                    "[dry-run] Would generate {}Unsafe (metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}, Python COM)",
+                                    output.name
+                                );
+                            }
+                        } else {
+                            println!("[dry-run] Would generate {} (Python COM)", output.name);
+                        }
+                    } else if let Some((metadata_complete, manual, blocked)) = output.summary {
+                        if output.no_callable_error.is_some() {
+                            println!(
+                                "Generated {}Unsafe support report (raw metadata-complete: {metadata_complete}, manual: {manual}, blocked: {blocked}; no callable class, Python COM)",
+                                output.name
+                            );
+                        } else {
+                            println!(
+                                "Generated {}Unsafe (raw metadata-complete: {metadata_complete}, manual executable: {manual}, blocked omitted: {blocked}, Python COM)",
+                                output.name
+                            );
+                        }
                     } else {
                         let main_count = if pyi { 2 } else { 1 };
                         let emitted = output
@@ -1510,7 +1669,28 @@ fn run() -> Result<(), String> {
                     }
                 }
 
+                let no_callable_errors = generated
+                    .iter()
+                    .filter_map(|output| output.no_callable_error.clone())
+                    .collect::<Vec<_>>();
+                let allow_report_only_com_commit = bootstrap.is_none()
+                    && !from_spec
+                    && !has_winrt_selection
+                    && win32_namespaces.is_empty()
+                    && class_requests.len() == 1;
+                if !no_callable_errors.is_empty() && !allow_report_only_com_commit {
+                    return Err(no_callable_errors.join("\n"));
+                }
+
                 if !has_winrt_selection {
+                    if !no_callable_errors.is_empty() {
+                        drop(com_view);
+                        drop(output_view);
+                        if !dry_run && let Some(transaction) = output_transaction.take() {
+                            transaction.commit()?;
+                        }
+                        return Err(no_callable_errors.join("\n"));
+                    }
                     let mut emitted_wheel: Option<PathBuf> = None;
                     if !dry_run {
                         if let Some(bootstrap) = bootstrap {
