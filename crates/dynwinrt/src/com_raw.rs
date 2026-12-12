@@ -63,6 +63,7 @@ pub enum RawErrorKind {
     WrongThread,
     Poisoned,
     AllocationFailed,
+    InvalidState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +106,10 @@ impl RawError {
 
     pub fn allocation_failed(message: impl Into<String>) -> Self {
         Self::new(RawErrorKind::AllocationFailed, message)
+    }
+
+    pub fn invalid_state(message: impl Into<String>) -> Self {
+        Self::new(RawErrorKind::InvalidState, message)
     }
 
     pub const fn kind(&self) -> RawErrorKind {
@@ -375,13 +380,14 @@ impl RawAllocation {
             address,
             ownership: RawStorageOwnership::External,
         });
+        let storage_probe = Arc::downgrade(&storage);
         Ok(Arc::new(Self {
             owner_thread: std::thread::current().id(),
             size,
             alignment,
             owned: false,
             storage: Mutex::new(Some(RawAllocationBacking::Root(storage))),
-            storage_probe: Weak::new(),
+            storage_probe,
         }))
     }
 
@@ -683,6 +689,41 @@ impl RawAllocation {
         self.ensure_owner_thread()?;
         let backing = self.lock_storage()?.take();
         drop(backing);
+        Ok(())
+    }
+
+    /// Invalidate an externally backed allocation only if no active
+    /// [`RawInvocationLease`] pins its backing storage (through this view,
+    /// a derived slice, or a derived pointer).
+    pub fn invalidate_external_if_unleased(
+        &self,
+        allow_cross_thread: bool,
+    ) -> Result<(), RawError> {
+        if !allow_cross_thread {
+            self.ensure_owner_thread()?;
+        }
+        let mut backing = self.lock_storage()?;
+        match backing.as_ref() {
+            Some(RawAllocationBacking::Root(storage)) if Arc::strong_count(storage) > 1 => {
+                return Err(RawError::invalid_state(
+                    "Raw COM external memory cannot be invalidated while an active native call holds a lease on it or a derived pointer",
+                ));
+            }
+            Some(RawAllocationBacking::Slice { .. }) => {
+                return Err(RawError::invalid_state(
+                    "Raw COM slice cannot be invalidated as a root external allocation",
+                ));
+            }
+            None if self.storage_probe.strong_count() > 0 => {
+                return Err(RawError::invalid_state(
+                    "Raw COM external memory cannot be invalidated while an active native call holds a lease on it or a derived pointer",
+                ));
+            }
+            _ => {}
+        }
+        let removed = backing.take();
+        drop(backing);
+        drop(removed);
         Ok(())
     }
 
@@ -2154,6 +2195,86 @@ mod tests {
         assert_eq!(stack_buf[1], 0xCAFE_BABEu64);
         ext.release().unwrap();
         assert!(!ext.is_physically_deallocated());
+    }
+
+    #[test]
+    fn invalidate_external_if_unleased_enforces_root_slice_manual_release_and_thread_checks() {
+        let mut stack_buf = [0u64; 4];
+        // Safety: `stack_buf` outlives every view, slice, and lease in this test.
+        let ext = unsafe {
+            RawAllocation::external(
+                stack_buf.as_mut_ptr().expose_provenance(),
+                size_of_val(&stack_buf),
+                align_of::<u64>(),
+                "test",
+            )
+        }
+        .unwrap();
+        let slice = ext.slice(8, 16, None).unwrap();
+
+        // Slices cannot be invalidated as root external allocations.
+        assert_eq!(
+            slice
+                .invalidate_external_if_unleased(false)
+                .unwrap_err()
+                .kind(),
+            RawErrorKind::InvalidState
+        );
+
+        // Active lease on root view blocks invalidation.
+        let root_lease = ext.acquire_invocation_lease().unwrap();
+        assert_eq!(
+            ext.invalidate_external_if_unleased(false)
+                .unwrap_err()
+                .kind(),
+            RawErrorKind::InvalidState
+        );
+        assert!(!ext.released().unwrap());
+        drop(root_lease);
+
+        // Active lease on derived slice blocks root invalidation (and even after manual release).
+        let slice_lease = slice.acquire_invocation_lease().unwrap();
+        assert_eq!(
+            ext.invalidate_external_if_unleased(false)
+                .unwrap_err()
+                .kind(),
+            RawErrorKind::InvalidState
+        );
+        ext.release().unwrap();
+        assert!(ext.released().unwrap());
+        assert_eq!(
+            ext.invalidate_external_if_unleased(false)
+                .unwrap_err()
+                .kind(),
+            RawErrorKind::InvalidState
+        );
+        drop(slice_lease);
+        ext.invalidate_external_if_unleased(false).unwrap();
+
+        // Cross-thread check respects `allow_cross_thread`.
+        let ext2 = unsafe {
+            RawAllocation::external(
+                stack_buf.as_mut_ptr().expose_provenance(),
+                size_of_val(&stack_buf),
+                align_of::<u64>(),
+                "test",
+            )
+        }
+        .unwrap();
+        let ext2_bg = Arc::clone(&ext2);
+        std::thread::spawn(move || {
+            assert_eq!(
+                ext2_bg
+                    .invalidate_external_if_unleased(false)
+                    .unwrap_err()
+                    .kind(),
+                RawErrorKind::WrongThread
+            );
+            ext2_bg.invalidate_external_if_unleased(true).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(ext2.released().unwrap());
     }
 
     #[test]

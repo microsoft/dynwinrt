@@ -540,6 +540,7 @@ repRes.dispose();
         "ICOMAdminCatalogUnsafe",
     );
     let extract_js = read_unsafe("Windows.Win32.UI.Shell", "IExtractImageUnsafe");
+    let prop_sheet_js = read_unsafe("Windows.Win32.System.Mmc", "IExtendPropertySheet2Unsafe");
     let font_face_js = read_unsafe(
         "Windows.Win32.Graphics.DirectWrite",
         "IDWriteFontFaceUnsafe",
@@ -568,11 +569,20 @@ let invokeThrows = false;
 let invokePreDispatchThrows = false;
 let nextDirectReturn = 0x5555n;
 let slotWriteBackValue = 0x7777n;
+let slotWriteBackQueue = null;
+let onCoTaskMemFree = null;
 const viewEvents = [];
 const memoryByAddr = new Map();
 
 class FakePointer {{
-  constructor(address) {{ this.address = BigInt(address); }}
+  constructor(address, allocation = null) {{
+    this._address = BigInt(address);
+    this._allocation = allocation;
+  }}
+  get address() {{
+    if (this._allocation && this._allocation.released) throw new Error('Raw COM memory has been released');
+    return this._address;
+  }}
   get isNull() {{ return this.address === 0n; }}
   toValue() {{ return {{ ptr: this.address }}; }}
   static null() {{ return new FakePointer(0n); }}
@@ -582,35 +592,61 @@ class FakeMemory {{
   constructor(size, alignment, track = true) {{
     this.size = BigInt(size);
     this.alignment = BigInt(alignment);
-    this.released = false;
     this._addr = 0x1000n + BigInt(slotsAllocated++) * 0x1000n;
+    this._allocation = {{
+      released: false,
+      addr: this._addr,
+      viewOf: undefined,
+    }};
     this._stored = FakePointer.null();
     if (track) memoryByAddr.set(this._addr, this);
   }}
+  get released() {{ return this._allocation.released; }}
+  set released(v) {{ this._allocation.released = v; }}
   static allocate(size, alignment) {{ return new FakeMemory(size, alignment, true); }}
   static fromUnsafePointer(ptr, size, alignment) {{
     const m = new FakeMemory(size, alignment, false);
-    m._viewOf = ptr.address;
+    m._allocation.viewOf = ptr.address;
     return m;
   }}
+  __createInvalidator() {{
+    const weakAlloc = new WeakRef(this._allocation);
+    return {{
+      invalidate() {{
+        const alloc = weakAlloc.deref();
+        if (!alloc) return;
+        if (alloc.viewOf !== undefined && viewReleaseThrows) {{
+          throw new Error('view-release-boom');
+        }}
+        if (!alloc.released) {{
+          alloc.released = true;
+          slotsReleased++;
+          if (alloc.viewOf !== undefined) viewEvents.push(`release-view:${{alloc.viewOf.toString(16)}}`);
+        }}
+      }},
+      isDead() {{
+        return weakAlloc.deref() === undefined;
+      }},
+    }};
+  }}
   pointer() {{
-    if (this.released) throw new Error('Raw memory has been released');
-    return new FakePointer(this._addr);
+    if (this._allocation.released) throw new Error('Raw COM memory has been released');
+    return new FakePointer(this._addr, this._allocation);
   }}
   readBytes() {{
-    if (this.released) throw new Error('Raw memory has been released');
+    if (this._allocation.released) throw new Error('Raw COM memory has been released');
     return Buffer.alloc(4);
   }}
   readPointer() {{ return this._stored; }}
   writePointer(_off, p) {{ this._stored = p; }}
   release() {{
-    if (this._viewOf !== undefined && viewReleaseThrows) {{
+    if (this._allocation.viewOf !== undefined && viewReleaseThrows) {{
       throw new Error('view-release-boom');
     }}
-    if (!this.released) {{
-      this.released = true;
+    if (!this._allocation.released) {{
+      this._allocation.released = true;
       slotsReleased++;
-      if (this._viewOf !== undefined) viewEvents.push(`release-view:${{this._viewOf.toString(16)}}`);
+      if (this._allocation.viewOf !== undefined) viewEvents.push(`release-view:${{this._allocation.viewOf.toString(16)}}`);
     }}
   }}
 }}
@@ -700,7 +736,8 @@ const fakeRawModule = {{
         if (arg && typeof arg === 'object' && typeof arg.ptr === 'bigint') {{
           const mem = memoryByAddr.get(arg.ptr);
           if (mem && !mem.released) {{
-            mem.writePointer(0, new FakePointer(slotWriteBackValue));
+            const nextVal = slotWriteBackQueue && slotWriteBackQueue.length > 0 ? slotWriteBackQueue.shift() : slotWriteBackValue;
+            mem.writePointer(0, new FakePointer(nextVal));
           }}
         }}
       }}
@@ -710,7 +747,11 @@ const fakeRawModule = {{
   }},
   DynComRawCleanup: {{
     safeArrayDestroy() {{ safeArrayDestroyed++; }},
-    coTaskMemFree(ptr) {{ coTaskMemFreed++; viewEvents.push(`free:${{ptr.address.toString(16)}}`); }},
+    coTaskMemFree(ptr) {{
+      if (onCoTaskMemFree) onCoTaskMemFree(ptr);
+      coTaskMemFreed++;
+      viewEvents.push(`free:${{ptr.address.toString(16)}}`);
+    }},
     sysFreeString() {{}},
     localFree() {{}},
     globalFree() {{}},
@@ -746,6 +787,7 @@ const {{ ID2D1HwndRenderTargetUnsafe }} = loadCompanion({hwnd_js});
 const {{ ID3DBlobUnsafe }} = loadCompanion({blob_js});
 const {{ ICOMAdminCatalogUnsafe }} = loadCompanion({catalog_js});
 const {{ IExtractImageUnsafe }} = loadCompanion({extract_js});
+const {{ IExtendPropertySheet2Unsafe }} = loadCompanion({prop_sheet_js});
 const {{ IDWriteFontFaceUnsafe }} = loadCompanion({font_face_js});
 const {{ IStillImageWUnsafe }} = loadCompanion({sti_js});
 const {{ IDXGIObjectUnsafe }} = loadCompanion({dxgi_js});
@@ -1171,6 +1213,118 @@ for (let failAt = 0; failAt < 3; failAt++) {{
       await new Promise((resolve) => setTimeout(resolve, 15));
     }}
     assert.equal(coTaskMemFreed, freedBefore + 1, 'finalizer must run once both UnsafeOwnedPointer and its views become unreachable');
+
+    // 15c. Derived pointer ONLY (const ptr = owned.view(...).pointer(0)): when temporary view & owned collect, finalizer invalidates ptr BEFORE freeing native memory
+    const freedBeforeDerived = coTaskMemFreed;
+    const derivedOnlyPtr = (() => {{
+      const slot = FakeMemory.allocate(8, 8);
+      const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+      const rec = rt.__preparePointerOutput({{ ownership: 'coTaskMem', slot }}, 'derivedGcBuf', {{ allowedModes: ['coTaskMem'] }});
+      rt.__activateStrategies([rec], d);
+      d.phase = 'entered';
+      d.entered = true;
+      rt.__markDispatchEntered([rec], d);
+      slot.writePointer(0, new FakePointer(0xcccc3n));
+      const tempOwned = rt.__finishStrategy(rec);
+      slot.release();
+      return tempOwned.view(64, 8).pointer(0);
+    }})();
+    assert.ok(derivedOnlyPtr.address > 0n);
+    for (let i = 0; i < 12 && coTaskMemFreed === freedBeforeDerived; i++) {{
+      global.gc();
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }}
+    assert.equal(coTaskMemFreed, freedBeforeDerived + 1, 'finalizer must run when only derived pointer survives');
+    assert.throws(() => derivedOnlyPtr.address, /released/, 'derived pointer must fail closed after finalizer invalidates shared allocation');
+    assert.throws(() => derivedOnlyPtr.toValue(), /released/);
+  }}
+
+  // 15d. state.closing guard blocks re-entrant view()/pointer/release() during cleanup and resets cleanly if cleanup throws
+  {{
+    const slot = FakeMemory.allocate(8, 8);
+    const d = fakeRawModule.DynComRaw.__createTransferDispatch();
+    const rec = rt.__preparePointerOutput({{ ownership: 'coTaskMem', slot }}, 'closingBuf', {{ allowedModes: ['coTaskMem'] }});
+    rt.__activateStrategies([rec], d);
+    d.phase = 'entered';
+    d.entered = true;
+    rt.__markDispatchEntered([rec], d);
+    slot.writePointer(0, new FakePointer(0xdddd4n));
+    const closingOwned = rt.__finishStrategy(rec);
+    slot.release();
+
+    let sawReentryChecks = false;
+    onCoTaskMemFree = () => {{
+      assert.throws(() => closingOwned.view(16, 4), /released/);
+      assert.throws(() => closingOwned.pointer, /released/);
+      assert.throws(() => closingOwned.release(), /already in progress/);
+      sawReentryChecks = true;
+      throw new Error('transient-free-boom');
+    }};
+    try {{
+      assert.throws(() => closingOwned.release(), /transient-free-boom/);
+    }} finally {{
+      onCoTaskMemFree = null;
+    }}
+    assert.equal(sawReentryChecks, true);
+    assert.equal(closingOwned.released, false);
+    // Retry succeeds after state.closing resets in finally
+    closingOwned.release();
+    assert.equal(closingOwned.released, true);
+  }}
+
+  // 16. Multi-output __releaseExtracted failure: output #1 extracted (UnsafeOwnedHandle), output #2 throws, rolling back output #1 throws -> recovery entry attached on AggregateError + primary cause, finalizer disarmed
+  {{
+    const propSheet = IExtendPropertySheet2Unsafe.from(fakeNativeObj);
+    const hPalMem = FakeMemory.allocate(8, 8);
+    const deleteBefore = deleteObjectCount;
+    // IExtendPropertySheet2::GetWatermarks(lpIDataObject, lphWatermark, lphHeader, lphPalette, bStretch):
+    // In JS, bStretch is an input/out? Wait: output slots are lphWatermark (1st), lphHeader (2nd), lphPalette (3rd).
+    slotWriteBackQueue = [0x1111n, 0n, 0x3333n];
+    deleteObjectThrows = true;
+    let multiErr;
+    try {{
+      propSheet.getWatermarks(fakeNativeObj, hPalMem, {{
+        outputs: {{
+          lphWatermark: {{ cleanup: 'deleteObject' }},
+          lphHeader: {{ cleanup: 'deleteObject' }},
+          lphPalette: {{ cleanup: 'raw' }},
+        }},
+      }});
+    }} catch (err) {{
+      multiErr = err;
+    }} finally {{
+      slotWriteBackQueue = null;
+      deleteObjectThrows = false;
+      hPalMem.release();
+    }}
+    assert.ok(multiErr instanceof AggregateError);
+    assert.equal(multiErr.unsafeOutputs.length, 2, 'must include both unextracted raw output and failed extracted cleanup output');
+    const wmRecovery = multiErr.unsafeOutputs.find((o) => o.parameter === 'lphWatermark');
+    const palRecovery = multiErr.unsafeOutputs.find((o) => o.parameter === 'lphPalette');
+    assert.ok(wmRecovery);
+    assert.ok(palRecovery);
+    assert.equal(wmRecovery.mode, 'deleteObject');
+    assert.equal(wmRecovery.address, 0x1111n);
+    assert.equal(wmRecovery.claimed, false);
+    assert.equal('pointer' in wmRecovery, false);
+    assert.equal(wmRecovery.take().address, 0x1111n);
+    assert.equal(wmRecovery.claimed, true);
+    assert.throws(() => wmRecovery.take(), /already been claimed/);
+    // Primary error shares the exact one-shot recovery entry
+    const causeWm = multiErr.cause.unsafeOutputs.find((o) => o.parameter === 'lphWatermark');
+    assert.equal(causeWm.claimed, true);
+    assert.equal(palRecovery.mode, 'raw');
+    assert.equal(palRecovery.address, 0x3333n);
+    assert.equal(palRecovery.take().address, 0x3333n);
+
+    // Finalizer must be disarmed so GC does not double-free lphWatermark after recovery handoff
+    if (typeof global.gc === 'function') {{
+      for (let i = 0; i < 4; i++) {{
+        global.gc();
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }}
+      assert.equal(deleteObjectCount, deleteBefore, 'disarmed finalizer must not double-free recovered extracted resource');
+    }}
   }}
 }})().catch((err) => {{
   console.error(err);
@@ -1185,6 +1339,7 @@ for (let failAt = 0; failAt < 3; failAt++) {{
         hwnd_js = serde_json::to_string(&hwnd_js).unwrap(),
         catalog_js = serde_json::to_string(&catalog_js).unwrap(),
         extract_js = serde_json::to_string(&extract_js).unwrap(),
+        prop_sheet_js = serde_json::to_string(&prop_sheet_js).unwrap(),
         font_face_js = serde_json::to_string(&font_face_js).unwrap(),
         sti_js = serde_json::to_string(&sti_js).unwrap(),
         dxgi_js = serde_json::to_string(&dxgi_js).unwrap(),

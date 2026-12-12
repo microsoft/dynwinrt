@@ -63,7 +63,8 @@ pub(crate) fn map_raw_error(error: dynwinrt::com::raw::RawError) -> PyErr {
         RawErrorKind::Released
         | RawErrorKind::WrongThread
         | RawErrorKind::Poisoned
-        | RawErrorKind::AllocationFailed => PyRuntimeError::new_err(error.into_message()),
+        | RawErrorKind::AllocationFailed
+        | RawErrorKind::InvalidState => PyRuntimeError::new_err(error.into_message()),
     }
 }
 

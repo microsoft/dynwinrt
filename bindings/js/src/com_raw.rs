@@ -3,7 +3,7 @@
 
 use std::{
   ffi::c_void,
-  sync::{Arc, Mutex, MutexGuard},
+  sync::{Arc, Mutex, MutexGuard, Weak},
   thread::ThreadId,
 };
 
@@ -329,6 +329,13 @@ impl RawAllocation {
 
   pub(super) fn acquire_invocation_lease(&self) -> napi::Result<RawInvocationLease> {
     self.0.acquire_invocation_lease().map_err(map_raw_error)
+  }
+
+  fn invalidate_external_if_unleased(&self) -> napi::Result<()> {
+    self
+      .0
+      .invalidate_external_if_unleased(false)
+      .map_err(map_raw_error)
   }
 
   fn checked_offset(&self, offset: usize, width: usize) -> napi::Result<()> {
@@ -1437,6 +1444,28 @@ impl DynComRawUnionLayout {
 }
 
 native_class! {
+  pub struct DynComRawMemoryInvalidator {
+    allocation: Weak<RawAllocation>,
+  }
+}
+
+#[napi]
+impl DynComRawMemoryInvalidator {
+  #[napi]
+  pub fn invalidate(&self) -> napi::Result<()> {
+    if let Some(allocation) = self.allocation.upgrade() {
+      allocation.invalidate_external_if_unleased()?;
+    }
+    Ok(())
+  }
+
+  #[napi]
+  pub fn is_dead(&self) -> bool {
+    self.allocation.strong_count() == 0
+  }
+}
+
+native_class! {
   pub struct DynComRawMemory {
     allocation: Arc<RawAllocation>,
   }
@@ -1537,6 +1566,13 @@ impl DynComRawMemory {
   #[napi]
   pub fn dispose(&self) -> napi::Result<()> {
     self.release()
+  }
+
+  #[napi(js_name = "__createInvalidator")]
+  pub fn create_invalidator(&self) -> DynComRawMemoryInvalidator {
+    DynComRawMemoryInvalidator {
+      allocation: Arc::downgrade(&self.allocation),
+    }
   }
 
   #[napi]
@@ -6741,5 +6777,57 @@ mod tests {
     let mut bad_dc = external_pointer(0x0bad_cafe);
     assert!(DynComRawCleanup::delete_dc(&mut bad_dc).is_err());
     assert_eq!(bad_dc.address_bits().unwrap(), 0x0bad_cafe);
+  }
+
+  #[test]
+  fn dyn_com_raw_memory_invalidator_respects_leases_and_invalidates_derived_pointers() {
+    let mut backing_buf = [0u64; 8];
+    let ext_ptr = external_pointer(backing_buf.as_mut_ptr() as usize);
+    let memory = DynComRawMemory::from_unsafe_pointer(&ext_ptr, number(64), number(8)).unwrap();
+    let invalidator = memory.create_invalidator();
+    assert!(!invalidator.is_dead());
+    let derived_ptr = memory.pointer(None).unwrap();
+    let expected_addr = derived_ptr.address_bits().unwrap();
+    assert_eq!(expected_addr, backing_buf.as_mut_ptr() as usize);
+
+    // Active invocation lease acquired from the derived `view.pointer(0)` via native call
+    // dispatch blocks invalidation (simulating reentrant `owner.release()` mid-call).
+    let derived_val = derived_ptr.to_value().unwrap();
+    let leases = crate::com_value::collect_invocation_leases(&[&derived_val]).unwrap();
+    assert!(invalidator.invalidate().is_err());
+    assert!(!memory.released().unwrap());
+    assert_eq!(derived_ptr.address_bits().unwrap(), expected_addr);
+
+    // Even if caller manually called memory.release() while derived pointer is leased,
+    // invalidator still refuses until all active invocation leases drop.
+    memory.release().unwrap();
+    assert!(memory.released().unwrap());
+    assert!(invalidator.invalidate().is_err());
+    drop(leases);
+    invalidator.invalidate().unwrap();
+
+    // Re-test normal derived-pointer survival after dropping the DynComRawMemory wrapper.
+    let memory2 = DynComRawMemory::from_unsafe_pointer(&ext_ptr, number(64), number(8)).unwrap();
+    let invalidator2 = memory2.create_invalidator();
+    let derived_ptr2 = memory2.pointer(None).unwrap();
+    let addr2 = derived_ptr2.address_bits().unwrap();
+    drop(memory2);
+    assert!(!invalidator2.is_dead());
+    assert_eq!(derived_ptr2.address_bits().unwrap(), addr2);
+
+    // Invalidation upgrades Weak<RawAllocation> and releases the shared backing so derived_ptr2 fails closed.
+    invalidator2.invalidate().unwrap();
+    assert!(derived_ptr2.address_bits().is_err());
+
+    // Dropping the last derived pointer kills the weak ref cleanly.
+    drop(derived_ptr2);
+    assert!(invalidator2.is_dead());
+    invalidator2.invalidate().unwrap();
+
+    drop(derived_val);
+    drop(derived_ptr);
+    drop(memory);
+    assert!(invalidator.is_dead());
+    invalidator.invalidate().unwrap();
   }
 }

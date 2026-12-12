@@ -1490,7 +1490,7 @@ fn render_manual_method(
         }
     }
     js.push_str(
-        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch, _unsafeOutputs); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index]); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw __attachUnsafeOutputs(new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { __proto__: null, cause: _primary }), _unsafeOutputs);\n            throw _primary;\n        }\n",
+        "        } catch (_finishError) {\n            const _cleanupErrors = [];\n            const _unsafeOutputs = [];\n            for (let _index = _prepared.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __failStrategy(_prepared[_index], _dispatch, _unsafeOutputs); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            for (let _index = _extracted.length - 1; _index >= 0; _index--) {\n                try { const _unsafeOutput = __releaseExtracted(_extracted[_index], _unsafeOutputs); if (_unsafeOutput) _unsafeOutputs.push(_unsafeOutput); } catch (_cleanup) { _cleanupErrors.push(_cleanup); }\n            }\n            const _primary = __attachUnsafeOutputs(_finishError, _unsafeOutputs);\n            if (_cleanupErrors.length) throw __attachUnsafeOutputs(new AggregateError([_primary, ..._cleanupErrors], 'Unsafe result extraction and cleanup both failed', { __proto__: null, cause: _primary }), _unsafeOutputs);\n            throw _primary;\n        }\n",
     );
     js.push_str("    }\n");
     let dts_return = match result_entries.as_slice() {
@@ -1975,7 +1975,6 @@ const _ownKeys = Reflect.ownKeys;
 const _isArray = Array.isArray;
 const _AggregateError = AggregateError;
 const _Set = Set;
-const _WeakRef = WeakRef;
 
 const tokens = _freeze({
   owned: Symbol('UnsafeOwnedPointer'),
@@ -2130,25 +2129,18 @@ function preparePointeeValue(value, contract, name) {
 }
 
 function releaseOwnedViews(state) {
-  const views = state.views;
-  if (!views || views.size === 0) return;
-  for (const ref of views) {
-    const live = ref.deref();
-    if (!live) {
-      views.delete(ref);
-      continue;
-    }
-    if (!live.released) {
-      live.release();
-    }
-    ownedViewAnchors.delete(live);
-    views.delete(ref);
+  const invalidators = state.invalidators;
+  if (!invalidators || invalidators.size === 0) return;
+  for (const invalidator of invalidators) {
+    invalidator.invalidate();
+    invalidators.delete(invalidator);
   }
 }
 
 function finalizeOwnedState(state) {
-  if (state.released || state.finalized) return state.released;
+  if (state.released || state.finalized || state.closing) return state.released;
   state.finalized = true;
+  state.closing = true;
   try {
     releaseOwnedViews(state);
     state.cleanup(state.pointer);
@@ -2156,6 +2148,8 @@ function finalizeOwnedState(state) {
   } catch {
     // Finalizers cannot surface cleanup failure. The native resource is leaked
     // rather than risking a second cleanup with unknown partial effects.
+  } finally {
+    state.closing = false;
   }
   return state.released;
 }
@@ -2164,11 +2158,17 @@ const ownedFinalizer = new FinalizationRegistry(finalizeOwnedState);
 
 function releaseOwnedState(state, unregisterToken = null) {
   if (state.released) return;
+  if (state.closing) throw new Error('Unsafe owned resource release is already in progress');
   if (state.finalized) throw new Error('Unsafe owned pointer finalizer has already run');
-  releaseOwnedViews(state);
-  state.cleanup(state.pointer);
-  state.released = true;
-  if (unregisterToken) ownedFinalizer.unregister(unregisterToken);
+  state.closing = true;
+  try {
+    releaseOwnedViews(state);
+    state.cleanup(state.pointer);
+    state.released = true;
+    if (unregisterToken) ownedFinalizer.unregister(unregisterToken);
+  } finally {
+    state.closing = false;
+  }
 }
 
 class UnsafeOwnedPointer {
@@ -2180,9 +2180,10 @@ class UnsafeOwnedPointer {
       ownership,
       cleanup,
       released: false,
+      closing: false,
       finalized: false,
       unregisterToken,
-      views: new _Set(),
+      invalidators: new _Set(),
     };
     ownedState.set(this, state);
     ownedFinalizer.register(this, state, unregisterToken);
@@ -2190,7 +2191,7 @@ class UnsafeOwnedPointer {
   }
   get pointer() {
     const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
-    if (state.released) throw new Error('Unsafe owned pointer has been released');
+    if (state.released || state.closing) throw new Error('Unsafe owned pointer has been released');
     return state.pointer;
   }
   get ownership() {
@@ -2201,14 +2202,14 @@ class UnsafeOwnedPointer {
   }
   view(size, alignment) {
     const state = stateFor(this, UnsafeOwnedPointer, ownedState, 'owned pointer');
-    if (state.released) throw new Error('Unsafe owned pointer has been released');
+    if (state.released || state.closing) throw new Error('Unsafe owned pointer has been released');
     const memory = DynComRawMemory.fromUnsafePointer(state.pointer, size, alignment);
-    for (const ref of state.views) {
-      const live = ref.deref();
-      if (!live || live.released) state.views.delete(ref);
+    const invalidator = memory.__createInvalidator();
+    for (const existing of state.invalidators) {
+      if (existing.isDead()) state.invalidators.delete(existing);
     }
     ownedViewAnchors.set(memory, this);
-    state.views.add(new _WeakRef(memory));
+    state.invalidators.add(invalidator);
     return memory;
   }
   release() {
@@ -2224,14 +2225,23 @@ class UnsafeOwnedHandle {
   constructor(token, pointer, cleanupName, cleanup) {
     if (token !== tokens.ownedHandle) throw new TypeError('UnsafeOwnedHandle cannot be constructed directly');
     const unregisterToken = {};
-    const state = { pointer, cleanupName, cleanup, released: false, finalized: false, unregisterToken };
+    const state = {
+      pointer,
+      cleanupName,
+      cleanup,
+      released: false,
+      closing: false,
+      finalized: false,
+      unregisterToken,
+      invalidators: null,
+    };
     ownedHandleState.set(this, state);
     ownedFinalizer.register(this, state, unregisterToken);
     return _freeze(this);
   }
   get pointer() {
     const state = stateFor(this, UnsafeOwnedHandle, ownedHandleState, 'owned handle');
-    if (state.released) throw new Error('Unsafe owned handle has been released');
+    if (state.released || state.closing) throw new Error('Unsafe owned handle has been released');
     return state.pointer;
   }
   get value() {
@@ -3098,25 +3108,54 @@ function __failStrategy(record, dispatch, unsafeOutputs) {
   return null;
 }
 
-function __releaseExtracted(entry) {
-  const record = _isArray(entry) ? entry[0] : null;
+function releaseExtractedOwned(value, state, parameter, modeField, unsafeOutputs) {
+  if (state.released) return null;
+  const address = state.pointer.address;
+  const mode = state[modeField];
+  try {
+    value.release();
+    return null;
+  } catch (error) {
+    if (state.unregisterToken) ownedFinalizer.unregister(state.unregisterToken);
+    state.finalized = true;
+    state.released = true;
+    if (address !== 0n) {
+      let recoveryPointer = state.pointer;
+      try {
+        void recoveryPointer.address;
+      } catch {
+        recoveryPointer = DynComRawPointer.fromAddress(address);
+      }
+      const recovery = makeFailureOutput(parameter, mode, recoveryPointer);
+      if (_isArray(unsafeOutputs)) {
+        unsafeOutputs.push(recovery);
+      } else {
+        __attachUnsafeOutputs(error, [recovery]);
+      }
+    }
+    throw error;
+  }
+}
+
+function __releaseExtracted(entry, unsafeOutputs) {
+  const meta = _isArray(entry) ? entry[0] : null;
   const value = _isArray(entry) ? entry[1] : entry;
   if (value == null) return null;
+  const prepared = meta && typeof meta === 'object' ? preparedFor(meta) : null;
+  const parameter = typeof meta === 'string'
+    ? meta
+    : (prepared?.parameterName ?? prepared?.state?.parameterName ?? 'output');
   if (_getPrototypeOf(value) === UnsafeOwnedPointer.prototype && ownedState.has(value)) {
-    value.release();
-    return null;
+    return releaseExtractedOwned(value, ownedState.get(value), parameter, 'ownership', unsafeOutputs);
   }
   if (_getPrototypeOf(value) === UnsafeOwnedHandle.prototype && ownedHandleState.has(value)) {
-    value.release();
-    return null;
+    return releaseExtractedOwned(value, ownedHandleState.get(value), parameter, 'cleanupName', unsafeOutputs);
   }
   if (_getPrototypeOf(value) === UnsafeInterfaceReplacementResult.prototype && replacementResultState.has(value)) {
     value.release();
     return null;
   }
   if (value instanceof DynComRawPointer) {
-    const prepared = record ? preparedFor(record) : null;
-    const parameter = prepared?.parameterName ?? 'output';
     const mode = prepared?.state?.mode === 'borrowed' ? 'borrowed' : 'raw';
     return makeFailureOutput(parameter, mode, value);
   }
