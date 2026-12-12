@@ -150,7 +150,7 @@ fn iclosable_keeps_its_native_close_member() {
     assert_helpers(&interface, false, true);
     let runtime = common::generate_interface(&interface, &HashSet::new(), &HashSet::new());
     assert!(
-        runtime.contains("_IClosable.method(6).invoke(self._obj, [])"),
+        runtime.contains("(_s_IClosable[6] or _m_IClosable(6)).invoke(self._obj, [])"),
         "{runtime}"
     );
     assert!(!runtime.contains("self._closed"), "{runtime}");
@@ -186,7 +186,8 @@ fn closable_helpers_yield_to_native_members_and_aliases() {
         let runtime = common::generate_interface(&interface, &HashSet::new(), &HashSet::new());
         assert!(runtime.contains("    def close("), "{runtime}");
         assert!(
-            runtime.contains("_IResource.method(6).invoke(self._obj,"),
+            runtime.contains("(_s_IResource[6] or _m_IResource(6)).set_hstring(self._obj, reason)")
+                || runtime.contains("(_s_IResource[6] or _m_IResource(6)).get_i32(self._obj)"),
             "{runtime}"
         );
     }

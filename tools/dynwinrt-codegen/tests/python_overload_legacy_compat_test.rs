@@ -654,8 +654,8 @@ fn raw_async_interface_arguments_dispatch_to_their_native_slot() {
     assert!(
         source.contains("def use(self, *args, **kwargs):")
             && source.contains("IID_ARG_Windows_Foundation_IAsyncInfo = WinGUID.parse(")
-            && source.contains("_IAsyncInputProbe.method(6).invoke(")
-            && source.contains("_IAsyncInputProbe.method(7).invoke(")
+            && source.contains("(_s_IAsyncInputProbe[6] or _m_IAsyncInputProbe(6)).invoke_obj(")
+            && source.contains("(_s_IAsyncInputProbe[7] or _m_IAsyncInputProbe(7)).invoke_i32(")
             && !source.contains("_dynwinrt_legacy_call("),
         "{source}"
     );
@@ -1150,7 +1150,7 @@ fn old_dispatchers_and_guard_free_conversions_keep_their_exact_targets() {
         .unwrap();
     assert!(
         alias_class.contains("    def foo_version(self, *args, **kwargs):")
-            && alias_class.contains("_dynwinrt_invoke_iid(self._obj, IID_IAliasLegacyString, _IAliasLegacyString.method(6)")
+            && alias_class.contains("_dynwinrt_invoke_iid(self._obj, IID_IAliasLegacyString, (_s_IAliasLegacyString[6] or _m_IAliasLegacyString(6))")
             && !alias_class.contains("    foo_version = foo\n"),
         "{alias_source}"
     );

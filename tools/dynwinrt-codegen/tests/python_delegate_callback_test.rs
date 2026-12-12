@@ -66,10 +66,10 @@ impl Drop for Output {
     }
 }
 
-fn class_wrapper(module: &str, class: &str, argument: &str) -> String {
+fn exact_class_wrapper(module: &str, class: &str, argument: &str) -> String {
     format!(
         "(lambda value: None if value.is_null() else \
-         _dynwinrt_symbol('{module}', '{class}')._from_native(value))({argument})"
+         _dynwinrt_symbol('{module}', '{class}')._from_native_exact(value))({argument})"
     )
 }
 
@@ -514,8 +514,8 @@ fn bespoke_event_delegates_are_typed_and_projected() {
     assert!(
         py.contains(&format!(
             "'BackgroundTaskCompletedEventHandler_PARAM_TYPES'), lambda __p0__, __p1__: ({}, {}))",
-            class_wrapper(&module, "BackgroundTaskRegistration", "__p0__"),
-            class_wrapper(
+            exact_class_wrapper(&module, "BackgroundTaskRegistration", "__p0__"),
+            exact_class_wrapper(
                 &common::python_module(TypeIdentity::named(
                     TypeIdentityKind::Class,
                     "Windows.ApplicationModel.Background",
@@ -691,7 +691,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
         gamepad.contains(&format!(
             "'EventHandler_Gamepad_PARAM_TYPES'), lambda __p0__, __p1__: (\
              _dynwinrt_project_object(__p0__), {}))",
-            class_wrapper("windows__gaming__input__gamepad", "Gamepad", "__p1__")
+            exact_class_wrapper("windows__gaming__input__gamepad", "Gamepad", "__p1__")
         )),
         "{gamepad}"
     );
@@ -709,9 +709,15 @@ fn static_events_callback_parameters_and_setters_project_callables() {
             && !thread_pool.contains("_dynwinrt_legacy_call("),
         "{thread_pool}"
     );
-    for slot in [6, 7, 8] {
+    assert!(
+        thread_pool.contains("(_s_IThreadPoolStatics[6] or _m_IThreadPoolStatics(6)).invoke_obj("),
+        "{thread_pool}"
+    );
+    for slot in [7, 8] {
         assert!(
-            thread_pool.contains(&format!("_IThreadPoolStatics.method({slot}).invoke(")),
+            thread_pool.contains(&format!(
+                "(_s_IThreadPoolStatics[{slot}] or _m_IThreadPoolStatics({slot})).invoke("
+            )),
             "{thread_pool}"
         );
     }
@@ -754,7 +760,7 @@ fn static_events_callback_parameters_and_setters_project_callables() {
     assert!(
         timer.contains(&format!(
             "'TimerElapsedHandler_PARAM_TYPES'), lambda __p0__: ({},)",
-            class_wrapper(
+            exact_class_wrapper(
                 "windows__system__threading__thread_pool_timer",
                 "ThreadPoolTimer",
                 "__p0__"

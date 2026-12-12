@@ -928,6 +928,9 @@ binding.release_projected = release_projected
 exec(payload['handle'], binding.__dict__)
 runtime.DynWinRTImplementationDescriptor = binding.DynWinRTImplementationDescriptor
 runtime.DynWinRTImplementationHandle = binding.DynWinRTImplementationHandle
+_bind_start = payload['support'].index('_FULL_METHOD_HANDLE_TYPE = None')
+_bind_end = payload['support'].index('_IID_IActivationFactory =')
+exec(payload['support'][_bind_start:_bind_end], runtime.__dict__)
 exec('import inspect as _implementation_inspect' + payload['support'].split('import inspect as _implementation_inspect', 1)[1], runtime.__dict__)
 package = types.ModuleType('generated'); package.__path__ = []
 sys.modules.update({'generated': package, 'generated._runtime': runtime, 'dynwinrt': binding})

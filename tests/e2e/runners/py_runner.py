@@ -599,17 +599,17 @@ async def run_check(
                     receiver,
                 ),
                 ('interface cast', released.to_string, receiver),
-                # A runtime-class parameter reaches native invoke() directly (stack-scoped QI).
+                # A runtime-class parameter reaches native invoke_obj_to_bool() directly (stack-scoped QI).
                 (
                     'runtime-class argument',
                     lambda: live.equals(released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of invoke_obj_to_bool()) {reason}',
                 ),
                 # An Object parameter reaches the native invocation unchanged.
                 (
                     'object argument',
                     lambda: property_value.create_inspectable(released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of invoke_obj()) {reason}',
                 ),
                 (
                     'array element',
@@ -936,7 +936,7 @@ async def run_check(
                 (
                     'argument',
                     lambda: setattr(obj, member, released),
-                    f'This WinRT object (argument 0 of invoke()) {reason}',
+                    f'This WinRT object (argument 0 of set_obj()) {reason}',
                 ),
                 ('unbox', lambda: unbox(released), f'This WinRT object {reason}'),
             ):
@@ -4485,6 +4485,25 @@ async def run_check(
                 or not all(isinstance(value, str) for value in uri_strings)
             ):
                 cr['error'] = 'generated projection helper matrix failed'
+                return cr
+            # Verify sealed exact-IID wrapping preserves ProjectedLifetimeScope wrapper
+            # identity (a is b) and releases redundant native handles for both plain
+            # sealed classes (Uri) and sealed collection classes (WwwFormUrlDecoder).
+            dup_uri_native = uri._obj.cast(type(uri)._dynwinrt_default_iid)
+            uri_exact_again = type(uri)._from_native_exact(dup_uri_native)
+            if uri_exact_again is not uri or not dup_uri_native.is_released():
+                cr['error'] = (
+                    'Uri._from_native_exact did not preserve wrapper identity or '
+                    'release redundant native handle'
+                )
+                return cr
+            dup_query_native = query._obj.cast(type(query)._dynwinrt_default_iid)
+            query_exact_again = type(query)._from_native_exact(dup_query_native)
+            if query_exact_again is not query or not dup_query_native.is_released():
+                cr['error'] = (
+                    'WwwFormUrlDecoder._from_native_exact did not preserve wrapper '
+                    'identity or release redundant native handle'
+                )
                 return cr
             counters['projection'] = 1
 

@@ -268,19 +268,19 @@ fn observable_map_projects_python_mutable_mapping_and_typed_events() {
     }
     assert!(
         py.contains(
-            "        return _IObservableMap_String_Object.method(6).invoke(self._observable_obj, [_dynwinrt_delegate(callback, \
+            "        return (_s_IObservableMap_String_Object[6] or _m_IObservableMap_String_Object(6)).invoke_obj(self._observable_obj, _dynwinrt_delegate(callback, \
              _dynwinrt_symbol('map_changed_event_handler_string_object', 'IID_MapChangedEventHandler_String_Object'), \
              _dynwinrt_symbol('map_changed_event_handler_string_object', 'MapChangedEventHandler_String_Object_PARAM_TYPES'), \
              lambda __p0__, __p1__: (\
              (lambda value: None if value.is_null() else \
              _dynwinrt_symbol('i_observable_map_string_object', 'IObservableMap_String_Object')(value))(__p0__), \
              (lambda value: None if value.is_null() else \
-             _dynwinrt_symbol('i_map_changed_event_args_string', 'IMapChangedEventArgs_String')(value))(__p1__)))])\n"
+             _dynwinrt_symbol('i_map_changed_event_args_string', 'IMapChangedEventArgs_String')(value))(__p1__))))\n"
         ),
         "{py}"
     );
     assert!(
-        py.contains("_IObservableMap_String_Object.method(7).invoke(self._observable_obj"),
+        py.contains("(_s_IObservableMap_String_Object[7] or _m_IObservableMap_String_Object(7)).invoke(self._observable_obj"),
         "{py}"
     );
     assert!(
@@ -388,7 +388,7 @@ fn runtime_class_map_changed_events_project_observable_sender_and_arguments() {
     );
     assert!(
         py.contains(
-            "_dynwinrt_invoke_iid(self._obj, IID_IObservableMap_String_Object, _IObservableMap_String_Object.method(6)"
+            "_dynwinrt_invoke_iid(self._obj, IID_IObservableMap_String_Object, (_s_IObservableMap_String_Object[6] or _m_IObservableMap_String_Object(6))"
         ),
         "{py}"
     );

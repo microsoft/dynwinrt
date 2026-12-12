@@ -174,30 +174,28 @@ pub(crate) fn generate_class_with_plan<'a>(
         }
     }
 
-    // Shared required interfaces are imported at runtime from their standalone
-    // modules so their IIDs, DynWinRTType registrations, and wrapper classes are
-    // never duplicated inside every implementing class module.
+    // Shared required interfaces reuse their standalone module's registration and
+    // slot cache lazily via `_dynwinrt_symbol(...)` on first call so importing a
+    // class module (e.g. `FrameworkElement`) never eagerly imports dozens of
+    // sibling interface modules at startup.
     let mut shared_reused_ifaces: HashSet<TypeIdentity> = HashSet::new();
-    let mut runtime_interface_imports: Vec<String> = Vec::new();
+    let mut lazy_shared_attrs: Vec<(String, String, String)> = Vec::new();
     for req_iface in &class.required_interfaces {
         if is_shared_standalone_interface(context, req_iface, shared_iids) {
+            let identity = req_iface.type_identity();
             let symbol = interface_symbol(context, req_iface);
-            if shared_reused_ifaces.insert(req_iface.type_identity()) {
-                runtime_interface_imports.push(format_py_type_import(
-                    context,
-                    &req_iface.namespace,
-                    &req_iface.name,
-                    TypeKind::Interface,
+            if shared_reused_ifaces.insert(identity.clone()) {
+                lazy_shared_attrs.push((
+                    symbol.clone(),
+                    context.implementation_module(&identity),
+                    context.projected_name(&identity),
                 ));
-                let iid_name = format!("IID_{symbol}");
                 imported_names.insert(symbol);
-                imported_names.insert(iid_name.clone());
-                declared_iids.insert(iid_name);
             }
         }
     }
-    runtime_interface_imports.sort();
-    runtime_interface_imports.dedup();
+    lazy_shared_attrs.sort();
+    lazy_shared_attrs.dedup();
 
     let mut body = String::new();
     body.push_str(&super::super::collections::protocol_helper_typevars(
@@ -237,27 +235,52 @@ pub(crate) fn generate_class_with_plan<'a>(
     }
     body.push('\n');
 
-    // Interface registrations — reuse standalone registrations for shared interfaces.
+    // Interface registrations — reuse standalone lazy slot accessors for shared interfaces.
+    let mut lazy_reg_entries: Vec<(String, String)> = Vec::new();
+    let mut seen_lazy_regs: HashSet<String> = HashSet::new();
     for iface in class.all_interfaces() {
         let symbol = interface_symbol(context, iface);
         let reg_var = context.registration_symbol(iface);
-        if shared_reused_ifaces.contains(&iface.type_identity()) {
-            body.push_str(&format!("{reg_var} = {symbol}._dynwinrt_interface_reg\n"));
-        } else if class
-            .default_interface
-            .as_ref()
-            .is_some_and(|default_iface| std::ptr::eq(default_iface, iface))
-            && is_shared_standalone_interface(context, iface, shared_iids)
-        {
+        let reg_base = py_interface_reg_base(&reg_var);
+        let method_fn = py_interface_method_fn(&reg_var);
+        let is_reused_shared = shared_reused_ifaces.contains(&iface.type_identity())
+            || (class
+                .default_interface
+                .as_ref()
+                .is_some_and(|default_iface| std::ptr::eq(default_iface, iface))
+                && is_shared_standalone_interface(context, iface, shared_iids));
+        if is_reused_shared {
             let identity = iface.type_identity();
             let projected_name = context.projected_name(&identity);
-            body.push_str(&format!(
-                "{reg_var} = {}._dynwinrt_interface_reg\n",
-                py_runtime_symbol(context, &identity, &projected_name),
-            ));
+            let impl_module = context.implementation_module(&identity);
+            let slots_var = format!("_s_{reg_base}");
+            let make_shared =
+                context.support_symbol_reference(PythonSupportSymbol::MakeSharedSlotGetter);
+            let max_slot = iface.methods.iter().map(|m| m.vtable_index).max();
+            let use_dense_list = py_interface_uses_dense_list(iface);
+            let runtime_sym = py_runtime_symbol(context, &identity, &projected_name);
+            if seen_lazy_regs.insert(reg_var.clone()) {
+                lazy_reg_entries.push((
+                    reg_var.clone(),
+                    format!("lambda: {runtime_sym}._dynwinrt_interface_reg"),
+                ));
+            }
+            if let Some(max_slot) = max_slot.filter(|_| use_dense_list) {
+                body.push_str(&format!("{slots_var} = [None] * {}\n", max_slot + 1));
+                body.push_str(&format!(
+                    "{method_fn} = {make_shared}({slots_var}, '{impl_module}', '{projected_name}')\n\n"
+                ));
+            } else {
+                body.push_str(&format!(
+                    "{method_fn} = {make_shared}(None, '{impl_module}', '{projected_name}')\n\n"
+                ));
+            }
         } else {
+            if seen_lazy_regs.insert(reg_var.clone()) {
+                lazy_reg_entries.push((reg_var.clone(), py_interface_get_fn(&reg_var)));
+            }
             body.push_str(&py_generate_interface_registration(
-                iface, &reg_var, &symbol,
+                iface, &reg_var, &symbol, context,
             ));
             body.push('\n');
         }
@@ -448,9 +471,10 @@ pub(crate) fn generate_class_with_plan<'a>(
         );
     }
 
-    // Resolve activation factories per call. Keeping COM factories in Python
-    // class variables lets them outlive the thread's RoApartment and can crash
-    // during interpreter shutdown when WinUI releases them after RoUninitialize.
+    // Resolve activation factories via the thread-local apartment-scoped cache.
+    // Returned handles are fresh owned DynWinRTValues released per call so no
+    // COM factory can outlive the thread's RoApartment or crash WinUI shutdown.
+    let cached_factory = context.support_symbol_reference(PythonSupportSymbol::CachedFactory);
     let mut declared: HashSet<String> = HashSet::new();
     for iface in &class.factory_interfaces {
         let symbol = interface_symbol(context, iface);
@@ -459,7 +483,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             body.push_str("    @staticmethod\n");
             body.push_str(&format!("    def _get_{}():\n", key));
             body.push_str(&format!(
-                "        return DynWinRTValue.activation_factory('{full}').cast(IID_{iface})\n",
+                "        return {cached_factory}('{full}', IID_{iface})\n",
                 iface = symbol,
                 full = class.full_name,
             ));
@@ -473,7 +497,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             body.push_str("    @staticmethod\n");
             body.push_str(&format!("    def _get_{}():\n", key));
             body.push_str(&format!(
-                "        return DynWinRTValue.activation_factory('{full}').cast(IID_{iface})\n",
+                "        return {cached_factory}('{full}', IID_{iface})\n",
                 iface = symbol,
                 full = class.full_name,
             ));
@@ -497,9 +521,9 @@ pub(crate) fn generate_class_with_plan<'a>(
             context.class_name(class)
         ));
         body.push_str(&format!(
-            "        return {}._from_native({}().method(6).invoke(DynWinRTValue.activation_factory('{}'), []))\n",
+            "        return {}._from_native({}('{}'))\n",
             context.class_name(class),
-            context.support_symbol_reference(PythonSupportSymbol::ActivationFactory),
+            context.support_symbol_reference(PythonSupportSymbol::ActivateInstance),
             class.full_name
         ));
         body.push('\n');
@@ -715,7 +739,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             )
         };
         InstanceOverload {
-            iface_var: context.registration_symbol(iface),
+            method_accessor: SlotAccessor::for_local(iface, &context.registration_symbol(iface)),
             obj_expr,
             cast_iid_expr,
             method,
@@ -805,16 +829,18 @@ pub(crate) fn generate_class_with_plan<'a>(
     // IStringable → __str__ / __repr__ delegates to the runtime IStringable.
     const ISTRINGABLE_IID: &str = "96369f54-8eb6-48f0-abce-c1b211e627c3";
     if class.name != "IStringable"
-        && class
+        && let Some(stringable) = class
             .required_interfaces
             .iter()
-            .any(|ri| ri.iid == ISTRINGABLE_IID)
+            .find(|ri| ri.iid == ISTRINGABLE_IID)
     {
+        let stringable_symbol = interface_symbol(context, stringable);
+        let stringable_slot =
+            SlotAccessor::for_local(stringable, &context.registration_symbol(stringable)).call(6);
         body.push('\n');
         body.push_str("    def __str__(self) -> str:\n");
         body.push_str(&format!(
-            "        return {}(self._obj, IID_IStringable, _IStringable.method(6), []).to_string()\n",
-            context.support_symbol_reference(PythonSupportSymbol::InvokeIid)
+            "        return {stringable_slot}.get_string_on_iid(self._obj, IID_{stringable_symbol})\n",
         ));
         body.push('\n');
         body.push_str("    def __repr__(self) -> str:\n");
@@ -968,8 +994,9 @@ pub(crate) fn generate_class_with_plan<'a>(
             emit_map_dispatch(&mut body, &format!("IID_{symbol}"), "_obj");
         }
         let iface_plan = interface_member_plan(req_iface, context);
+        let method_accessor = SlotAccessor::for_local(req_iface, &reg_var);
         let overload = |method: &'a MethodMeta| InstanceOverload {
-            iface_var: reg_var.clone(),
+            method_accessor: method_accessor.clone(),
             obj_expr: "self._obj".into(),
             cast_iid_expr: None,
             method,
@@ -1032,6 +1059,7 @@ pub(crate) fn generate_class_with_plan<'a>(
         ));
     }
     body.push_str(&format!("\n{class_name_str}Like = {class_name_str}\n"));
+    emit_module_lazy_getattr(&mut body, context, &lazy_shared_attrs, &lazy_reg_entries);
 
     let used = collect_identifiers(&body);
 
@@ -1111,10 +1139,7 @@ pub(crate) fn generate_class_with_plan<'a>(
             r.namespace.clone(),
             r.name.clone(),
         ));
-        if context.is_known_ref(r)
-            && !delegate_names.contains(&identity)
-            && !shared_reused_ifaces.contains(&identity)
-        {
+        if context.is_known_ref(r) && !delegate_names.contains(&identity) {
             type_checking_imports.push(format_py_type_import(
                 context,
                 &r.namespace,
@@ -1186,9 +1211,6 @@ pub(crate) fn generate_class_with_plan<'a>(
             &used,
         ));
     }
-    for import in runtime_interface_imports {
-        out.push_str(&import);
-    }
     out.push('\n');
     emit_type_checking_imports(&mut out, type_checking_imports);
     out.push_str(&body);
@@ -1244,9 +1266,10 @@ struct PyCtorCandidate<'a> {
     /// Tie-breaker between constructors whose parameters sort equally: the call
     /// under pre-CLR-name method names, so renaming never reorders dispatch.
     order_key: String,
-    /// Aggregated call for Python subclasses. `None` means subclass activation
-    /// is not semantically available for this constructor shape.
-    composed_call_expr: Option<String>,
+    /// Aggregated `(factory_expr, call_expr)` for Python subclasses (`call_expr`
+    /// receives `_factory`, which is deterministically released in `finally:`).
+    /// `None` means subclass activation is not semantically available.
+    composed_call_expr: Option<(String, String)>,
     /// True when declared solely via `ConstructorKind::ProtectedComposition`:
     /// callable from Python subclasses (`super().__init__(...)`), rejected on direct `Cls(...)`.
     is_protected: bool,
@@ -1379,12 +1402,18 @@ fn build_ctor_candidates<'a>(
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let composed_call_expr = format!(
-                        "{registration}.method({vtable}).invoke_composed_with_plan({class}._get_f_{factory}(), [{wrapped_args}], {outer_index}, {inner_output_index}, {instance_output_index}, {agile}, _override_interfaces)",
-                        registration = context.registration_symbol(factory),
-                        factory = interface_symbol(context, factory),
+                    let composed_factory_expr = format!(
+                        "{class}._get_f_{factory}()",
                         class = context.class_name(class),
-                        vtable = method.vtable_index,
+                        factory = interface_symbol(context, factory),
+                    );
+                    let composed_call_expr = format!(
+                        "{slot_call}.invoke_composed_with_plan(_factory, [{wrapped_args}], {outer_index}, {inner_output_index}, {instance_output_index}, {agile}, _override_interfaces)",
+                        slot_call = SlotAccessor::for_local(
+                            factory,
+                            &context.registration_symbol(factory),
+                        )
+                        .call(method.vtable_index),
                         agile = if class.is_agile { "True" } else { "False" },
                     );
                     push_unique(
@@ -1393,7 +1422,7 @@ fn build_ctor_candidates<'a>(
                             public_params,
                             call_expr,
                             order_key,
-                            composed_call_expr: Some(composed_call_expr),
+                            composed_call_expr: Some((composed_factory_expr, composed_call_expr)),
                             is_protected,
                         },
                     );
@@ -1714,24 +1743,33 @@ fn generate_python_constructor(
         }
     }
     let push_composed_init_branch = |body: &mut Vec<String>,
-                                     composed_call: &str,
+                                     composed: &(String, String),
                                      needs_temps: bool| {
+        let (factory_expr, composed_call) = composed;
         body.push("if _is_python_subclass:".to_string());
         if needs_temps {
             body.push("    _temps: list[DynWinRTValue] = []".to_string());
             body.push("    try:".to_string());
+            body.push(format!("        _factory = {factory_expr}"));
+            body.push("        try:".to_string());
             body.push(format!(
-                "        _composed_obj, _composed_owner = {composed_call}"
+                "            _composed_obj, _composed_owner = {composed_call}"
             ));
+            body.push("        finally:".to_string());
+            body.push("            _factory.release()".to_string());
             body.push("    finally:".to_string());
             body.push(format!(
                 "        {}(_temps)",
                 context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps)
             ));
         } else {
+            body.push(format!("    _factory = {factory_expr}"));
+            body.push("    try:".to_string());
             body.push(format!(
-                "    _composed_obj, _composed_owner = {composed_call}"
+                "        _composed_obj, _composed_owner = {composed_call}"
             ));
+            body.push("    finally:".to_string());
+            body.push("        _factory.release()".to_string());
         }
         body.push("    _composed_ok = False".to_string());
         body.push("    try:".to_string());

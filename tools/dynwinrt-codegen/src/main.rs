@@ -6931,7 +6931,8 @@ fn plan_python_namespace_group_writes_view(
             continue;
         }
         let type_name = context.projected_name(&identity);
-        let runtime = python::generate_index(context, std::slice::from_ref(class), &[], &[]);
+        let runtime =
+            python::generate_facade_index_lines(context, std::slice::from_ref(class), &[], &[]);
         writes.push(build_python_facade(
             context,
             package_dir_rel,
@@ -6963,7 +6964,8 @@ fn plan_python_namespace_group_writes_view(
             continue;
         }
         let type_name = context.projected_name(&identity);
-        let runtime = python::generate_index(context, &[], std::slice::from_ref(interface), &[]);
+        let runtime =
+            python::generate_facade_index_lines(context, &[], std::slice::from_ref(interface), &[]);
         writes.push(build_python_facade(
             context,
             package_dir_rel,
@@ -7002,7 +7004,8 @@ fn plan_python_namespace_group_writes_view(
             continue;
         }
         let type_name = context.projected_name(&identity);
-        let runtime = python::generate_index(context, &[], &[], std::slice::from_ref(typ));
+        let runtime =
+            python::generate_facade_index_lines(context, &[], &[], std::slice::from_ref(typ));
         writes.push(build_python_facade(
             context,
             package_dir_rel,
@@ -7037,7 +7040,8 @@ fn plan_python_namespace_group_writes_view(
             continue;
         }
         let type_name = context.projected_name(&identity);
-        let runtime = python::generate_struct_index(context, std::slice::from_ref(typ));
+        let runtime =
+            python::generate_struct_facade_index_lines(context, std::slice::from_ref(typ));
         if runtime.lines().any(|line| line.starts_with("from .")) {
             writes.push(build_python_facade(
                 context,
@@ -7172,22 +7176,18 @@ fn build_python_facade(
             .map_or_else(|| export.trim(), |(_, alias)| alias.trim())
             == type_name
     });
-    let exports = if extension == "pyi" {
-        exports
-            .split(',')
-            .map(|export| {
-                let export = export.trim();
-                if export.contains(" as ") {
-                    export.to_string()
-                } else {
-                    format!("{export} as {export}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    } else {
-        exports.to_string()
-    };
+    let exports = exports
+        .split(',')
+        .map(|export| {
+            let export = export.trim();
+            if export.contains(" as ") {
+                export.to_string()
+            } else {
+                format!("{export} as {export}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     let relative_root = ".".repeat(namespace_segments.len() + 1);
     let mut facade =
         format!("{GENERATED_PYTHON_HEADER}from {relative_root}{source} import {exports}\n");
@@ -7362,68 +7362,22 @@ fn merge_python_lazy_root_indexes_with_capabilities(
         "\"{}\"",
         package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY
     ));
-    let mut out = String::from(GENERATED_PYTHON_HEADER);
-    out.push_str("from importlib import import_module as _import_module\n\n");
-    let required_caps = package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
+    let required_caps: Vec<&str> = package::PYTHON_REQUIRED_RUNTIME_CAPABILITIES
         .iter()
         .copied()
         .chain(
             (require_composable_overrides || retain_composable)
                 .then_some(package::PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY),
         )
-        .map(|cap| format!("\"{cap}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    out.push_str(&format!(
-        "def _check_runtime_contract():\n\
-         \x20   try:\n\
-         \x20       import dynwinrt as _dynwinrt_pkg\n\
-         \x20   except ModuleNotFoundError as _exc:\n\
-         \x20       if _exc.name != \"dynwinrt\":\n\
-         \x20           raise\n\
-         \x20       return\n\
-         \x20   _require = getattr(_dynwinrt_pkg, \"_require_runtime_contract\", None)\n\
-         \x20   if not callable(_require):\n\
-         \x20       raise RuntimeError(\n\
-         \x20           \"Incompatible dynwinrt runtime: missing runtime ABI contract support \"\n\
-         \x20           \"(generated bindings require ABI >={min_abi},<{max_abi}). \"\n\
-         \x20           \"Upgrade 'dynwinrt' or regenerate bindings with a matching 'dynwinrt-codegen'.\"\n\
-         \x20       )\n\
-         \x20   _require({min_abi}, {max_abi}, ({required_caps},))\n\
-         \n\
-         \n\
-         _check_runtime_contract()\n\n",
-        min_abi = package::PYTHON_RUNTIME_ABI_VERSION,
-        max_abi = package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
-    ));
-    out.push_str("__all__ = (\n");
-    for name in exports.keys() {
-        out.push_str(&format!("    \"{name}\",\n"));
-    }
-    out.push_str(")\n\n");
-    out.push_str("_EXPORTS = {\n");
-    for (name, (module, symbol)) in &exports {
-        out.push_str(&format!("    \"{name}\": (\"{module}\", \"{symbol}\"),\n"));
-    }
-    out.push_str(
-        "}\n\n\
-         \n\
-         def __getattr__(name):\n\
-         \x20   try:\n\
-         \x20       module_name, symbol_name = _EXPORTS[name]\n\
-         \x20   except KeyError:\n\
-         \x20       raise AttributeError(\n\
-         \x20           f\"module {__name__!r} has no attribute {name!r}\"\n\
-         \x20       ) from None\n\
-         \x20   value = getattr(_import_module(module_name, __name__), symbol_name)\n\
-         \x20   globals()[name] = value\n\
-         \x20   return value\n\
-         \n\
-         \n\
-         def __dir__():\n\
-         \x20   return sorted(set(globals()) | set(__all__))\n",
-    );
-    out
+        .collect();
+    python::render_lazy_index_with_contract(
+        &exports,
+        Some((
+            package::PYTHON_RUNTIME_ABI_VERSION,
+            package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
+            &required_caps,
+        )),
+    )
 }
 
 fn collect_python_root_exports(
@@ -11926,11 +11880,11 @@ mod tests {
             "{combined}"
         );
         assert!(
-            combined.contains("_Example_Left_IValue_interface = DynWinRTType.register_interface"),
+            combined.contains("def _get_Example_Left_IValue_interface():"),
             "{combined}"
         );
         assert!(
-            combined.contains("_Example_Right_IValue_interface = DynWinRTType.register_interface"),
+            combined.contains("def _get_Example_Right_IValue_interface():"),
             "{combined}"
         );
         let root = fs::read_to_string(package.join("__init__.py")).unwrap();
@@ -13139,8 +13093,13 @@ mod tests {
         assert!(point_stub.contains("unpack_point as unpack_point"));
         let foundation_index =
             fs::read_to_string(package.join("windows/foundation/__init__.py")).unwrap();
-        assert!(foundation_index.contains("def __getattr__(name):"));
-        assert!(!foundation_index.contains("from .point import"));
+        assert!(foundation_index.contains("if TYPE_CHECKING:"));
+        assert!(foundation_index.contains("def __getattr__(name: str) -> object:"));
+        assert!(
+            !foundation_index
+                .lines()
+                .any(|line| line.starts_with("from .point import"))
+        );
         assert!(foundation_index.contains("\"Point\": (\".point\", \"Point\")"));
         assert!(!foundation_index.contains("Point_TYPE"));
         let root_index = fs::read_to_string(package.join("__init__.py")).unwrap();
@@ -13539,7 +13498,8 @@ mod tests {
         assert!(facade.contains("IID_IWidget as IID_IWidget"));
         assert!(facade.contains("IWidget as IWidget"));
         let root_runtime = fs::read_to_string(package.join("__init__.py")).unwrap();
-        assert!(root_runtime.contains("def __getattr__(name):"));
+        assert!(root_runtime.contains("if TYPE_CHECKING:"));
+        assert!(root_runtime.contains("def __getattr__(name: str) -> object:"));
         assert!(
             root_runtime.contains("\"IWidget\": (\".contoso.foundation.i_widget\", \"IWidget\")")
         );
@@ -13596,13 +13556,22 @@ mod tests {
         let merged = merge_python_lazy_root_indexes(&existing, &generated, &HashSet::new());
 
         assert!(merged.contains("from importlib import import_module as _import_module"));
+        assert!(merged.contains("from typing import TYPE_CHECKING"));
         assert!(merged.contains("\"First\": (\".contoso__first\", \"First\")"));
         assert!(merged.contains("\"Second\": (\".contoso__second\", \"Second\")"));
         assert!(merged.contains("\"Shared\": (\".contoso__second\", \"Shared\")"));
         assert_eq!(merged.matches("\"Shared\": (").count(), 1);
-        assert!(!merged.contains("from .contoso__first import"));
-        assert!(merged.contains("def __getattr__(name):"));
-        assert!(merged.contains("def __dir__():"));
+        assert!(
+            !merged
+                .lines()
+                .any(|line| line.starts_with("from .contoso__first import")),
+            "eager top-level import must not remain:\n{merged}"
+        );
+        assert!(
+            merged.contains("if TYPE_CHECKING:\n    from .contoso__first import First as First")
+        );
+        assert!(merged.contains("else:\n    def __getattr__(name: str) -> object:"));
+        assert!(merged.contains("def __dir__() -> list[str]:"));
 
         let appended = merge_python_lazy_root_indexes(
             &merged,

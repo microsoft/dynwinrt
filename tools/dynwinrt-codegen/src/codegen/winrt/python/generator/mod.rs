@@ -31,8 +31,10 @@ use super::method::{
 use super::naming::{PythonProjectionContext, PythonSupportSymbol, is_py_reserved, to_snake_case};
 use super::shared::reorder_getters_before_setters;
 use super::signature::{
-    py_collect_argument_iid_consts, py_dynwinrt_type, py_generate_interface_registration,
-    py_interface_iid_expr, py_runtime_named_symbol, py_runtime_symbol, py_wrap_collection_item,
+    SlotAccessor, py_collect_argument_iid_consts, py_dynwinrt_type,
+    py_generate_interface_registration, py_interface_get_fn, py_interface_iid_expr,
+    py_interface_method_fn, py_interface_reg_base, py_interface_uses_dense_list,
+    py_runtime_named_symbol, py_runtime_symbol, py_wrap_collection_item,
 };
 use super::structs::{
     py_struct_field_getter, py_struct_field_read_type, py_struct_field_setter, py_struct_field_type,
@@ -78,6 +80,39 @@ fn emit_map_dispatch(out: &mut String, iid: &str, attribute: &str) {
     ));
 }
 
+/// Emit a `TYPE_CHECKING`-guarded PEP 562 module `__getattr__` so shared required
+/// interface classes (e.g. `uri_mod.IStringable`) and legacy private registration
+/// globals (e.g. `data_writer_mod._IDataWriter`) resolve lazily on demand without
+/// eager startup imports or eager `DynWinRTType.register_interface(...)` calls.
+fn emit_module_lazy_getattr(
+    out: &mut String,
+    context: &PythonProjectionContext,
+    lazy_attrs: &[(String, String, String)],
+    lazy_regs: &[(String, String)],
+) {
+    if lazy_attrs.is_empty() && lazy_regs.is_empty() {
+        return;
+    }
+    let make_getattr = context.support_symbol_reference(PythonSupportSymbol::MakeLazyGetattr);
+    out.push_str("\nif not TYPE_CHECKING:\n");
+    out.push_str(&format!("    __getattr__ = {make_getattr}(__name__"));
+    if !lazy_attrs.is_empty() {
+        out.push_str(", attrs={\n");
+        for (attr, module, symbol) in lazy_attrs {
+            out.push_str(&format!("        '{attr}': ('{module}', '{symbol}'),\n"));
+        }
+        out.push_str("    }");
+    }
+    if !lazy_regs.is_empty() {
+        out.push_str(", regs={\n");
+        for (reg_var, getter) in lazy_regs {
+            out.push_str(&format!("        '{reg_var}': {getter},\n"));
+        }
+        out.push_str("    }");
+    }
+    out.push_str(")\n");
+}
+
 fn filtered_runtime_imports(
     context: &PythonProjectionContext,
     used: &HashSet<&str>,
@@ -118,6 +153,14 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::UnsupportedInterfaceBase),
         context.support_symbol_import(PythonSupportSymbol::ImplementableInterfaceBase),
         context.support_symbol_import(PythonSupportSymbol::ActivationFactory),
+        context.support_symbol_import(PythonSupportSymbol::ActivateInstance),
+        context.support_symbol_import(PythonSupportSymbol::CachedFactory),
+        context.support_symbol_import(PythonSupportSymbol::BindMethod),
+        context.support_symbol_import(PythonSupportSymbol::MakeSlotGetter),
+        context.support_symbol_import(PythonSupportSymbol::MakeSharedSlotGetter),
+        context.support_symbol_import(PythonSupportSymbol::MakeLazyGetattr),
+        context.support_symbol_import(PythonSupportSymbol::LazyReg),
+        context.support_symbol_import(PythonSupportSymbol::ExactWrap),
         context.support_symbol_import(PythonSupportSymbol::CtorError),
         context.support_symbol_import(PythonSupportSymbol::BoxReference),
         context.support_symbol_import(PythonSupportSymbol::UnboxReference),
@@ -299,6 +342,22 @@ from dynwinrt.dynwinrt import (
     _dynwinrt_track_projected, _dynwinrt_uuid, _dynwinrt_vector,
     _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope,
 )
+_dynwinrt_projected_from_native_exact = getattr(
+    sys.modules.get('dynwinrt.dynwinrt'),
+    '_dynwinrt_projected_from_native_exact',
+    None,
+)
+
+
+def _dynwinrt_exact_wrap_fallback(cls, obj, *, closable=False, full_name=None):
+    return cls._from_native_exact(obj)
+
+
+_dynwinrt_exact_wrap = (
+    _dynwinrt_projected_from_native_exact
+    if _dynwinrt_projected_from_native_exact is not None
+    else _dynwinrt_exact_wrap_fallback
+)
 
 
 @lru_cache(maxsize=None)
@@ -306,7 +365,221 @@ def _dynwinrt_symbol(module, name):
     return getattr(import_module(f'.{module}', __package__), name)
 
 
+_dynwinrt_cached_factory = getattr(DynWinRTValue, '_cached_activation_factory', None)
+if _dynwinrt_cached_factory is None:
+    def _dynwinrt_cached_factory(class_name, iid):
+        _base = DynWinRTValue.activation_factory(class_name)
+        try:
+            return _base.cast(iid)
+        finally:
+            _base.release()
+
+
+_FULL_METHOD_HANDLE_TYPE = None
+_FB_GET = {
+    'get_string': 'to_string', 'get_i32': 'to_number', 'get_u32': 'to_u32',
+    'get_i64': 'to_i64', 'get_u64': 'to_u64', 'get_f32': 'to_f64',
+    'get_f64': 'to_f64', 'get_bool': 'to_bool', 'get_obj': None,
+}
+_FB_ON_IID = (
+    'get_string_on_iid', 'get_i32_on_iid', 'get_u32_on_iid',
+    'get_bool_on_iid', 'get_f64_on_iid', 'get_obj_on_iid',
+)
+_FB_SET = {
+    'set_hstring': 'from_hstring', 'set_bool': 'from_bool', 'set_i32': 'from_i32',
+    'set_u32': 'from_u32', 'set_i64': 'from_i64', 'set_u64': 'from_u64',
+    'set_f32': 'from_f32', 'set_f64': 'from_f64', 'set_obj': None,
+}
+_FB_INV = {
+    'invoke_hstring': ('from_hstring', None),
+    'invoke_hstring_to_str': ('from_hstring', 'to_string'),
+    'invoke_i32': ('from_i32', None), 'invoke_u32': ('from_u32', None),
+    'invoke_f64': ('from_f64', None), 'invoke_bool': ('from_bool', None),
+    'invoke_obj': (None, None), 'invoke_obj_to_bool': (None, 'to_bool'),
+}
+_REQUIRED_METHOD_HANDLE_ATTRS = (
+    *_FB_GET, *_FB_ON_IID, *_FB_SET, *_FB_INV, 'invoke_2_hstring',
+)
+
+
+def _dynwinrt_release_fallback(value):
+    rel = getattr(value, 'release', None)
+    if callable(rel):
+        try:
+            rel()
+        except Exception:
+            pass
+
+
+class _DynWinRTMethodHandleFallback:
+    __slots__ = ('_m',)
+
+    def __init__(self, method):
+        self._m = method
+
+    def __getattr__(self, name):
+        fn = getattr(self._m, name, None)
+        if callable(fn):
+            return fn
+        if name in _FB_GET:
+            conv = _FB_GET[name]
+
+            def _get(obj, _m=self._m, _c=conv):
+                r = _m.invoke(obj, [])
+                if _c is None:
+                    return r
+                try:
+                    return getattr(r, _c)()
+                finally:
+                    _dynwinrt_release_fallback(r)
+
+            return _get
+        if name in _FB_ON_IID:
+            base = getattr(self, name[:-7])
+
+            def _on_iid(obj, iid, _b=base):
+                qi = obj.cast(iid)
+                try:
+                    return _b(qi)
+                finally:
+                    _dynwinrt_release_fallback(qi)
+
+            return _on_iid
+        if name in _FB_SET:
+            wrap = _FB_SET[name]
+
+            def _set(obj, value, _m=self._m, _w=wrap):
+                v = value if _w is None else getattr(DynWinRTValue, _w)(value)
+                try:
+                    _m.invoke(obj, [v])
+                finally:
+                    if _w is not None:
+                        _dynwinrt_release_fallback(v)
+
+            return _set
+        if name in _FB_INV:
+            wrap, conv = _FB_INV[name]
+
+            def _inv(obj, arg, _m=self._m, _w=wrap, _c=conv):
+                v = arg if _w is None else getattr(DynWinRTValue, _w)(arg)
+                try:
+                    r = _m.invoke(obj, [v])
+                finally:
+                    if _w is not None:
+                        _dynwinrt_release_fallback(v)
+                if _c is None:
+                    return r
+                try:
+                    return getattr(r, _c)()
+                finally:
+                    _dynwinrt_release_fallback(r)
+
+            return _inv
+        if name == 'invoke_2_hstring':
+
+            def _inv2(obj, arg1, arg2, _m=self._m):
+                v1 = DynWinRTValue.from_hstring(arg1)
+                v2 = None
+                try:
+                    v2 = DynWinRTValue.from_hstring(arg2)
+                    return _m.invoke(obj, [v1, v2])
+                finally:
+                    if v2 is not None:
+                        _dynwinrt_release_fallback(v2)
+                    _dynwinrt_release_fallback(v1)
+
+            return _inv2
+        raise AttributeError(name)
+
+
+def _dynwinrt_bind_method(method):
+    global _FULL_METHOD_HANDLE_TYPE
+    mt = type(method)
+    if mt is _FULL_METHOD_HANDLE_TYPE:
+        return method
+    if all(callable(getattr(method, _a, None)) for _a in _REQUIRED_METHOD_HANDLE_ATTRS):
+        _FULL_METHOD_HANDLE_TYPE = mt
+        return method
+    return _DynWinRTMethodHandleFallback(method)
+
+
+def _dynwinrt_make_slot_getter(slots, getter):
+    if isinstance(slots, list):
+
+        def _m(slot):
+            _h = slots[slot]
+            if _h is None:
+                _h = _dynwinrt_bind_method(getter().method(slot))
+                slots[slot] = _h
+            return _h
+
+        return _m
+
+    def _m_dict(slot):
+        _h = slots.get(slot)
+        if _h is None:
+            _h = _dynwinrt_bind_method(getter().method(slot))
+            slots[slot] = _h
+        return _h
+
+    return _m_dict
+
+
+def _dynwinrt_make_shared_slot_getter(slots, module, name):
+    _f = None
+
+    def _m(slot):
+        nonlocal _f
+        if _f is None:
+            _f = _dynwinrt_symbol(module, name)._dynwinrt_interface_method
+        _h = _f(slot)
+        if slots is not None:
+            slots[slot] = _h
+        return _h
+
+    return _m
+
+
+import sys as _dynwinrt_sys
+
+
+def _dynwinrt_make_lazy_getattr(mod_name, attrs=None, regs=None):
+    def __getattr__(name: str):
+        if attrs is not None:
+            target = attrs.get(name)
+            if target is not None:
+                value = _dynwinrt_symbol(target[0], target[1])
+                mod = _dynwinrt_sys.modules.get(mod_name)
+                if mod is not None:
+                    mod.__dict__[name] = value
+                return value
+        if regs is not None:
+            getter = regs.get(name)
+            if getter is not None:
+                value = getter()
+                mod = _dynwinrt_sys.modules.get(mod_name)
+                ns = mod.__dict__ if mod is not None else getattr(getter, '__globals__', None)
+                if ns is not None:
+                    ns[name] = value
+                return value
+        raise AttributeError(f'module {mod_name!r} has no attribute {name!r}')
+
+    return __getattr__
+
+
+class _dynwinrt_lazy_reg:
+    __slots__ = ('_getter',)
+
+    def __init__(self, getter):
+        self._getter = getter
+
+    def __get__(self, instance, owner=None):
+        return self._getter()
+
+
+_IID_IActivationFactory = WinGUID.parse('00000035-0000-0000-c000-000000000046')
 _IActivationFactory = None
+_IActivationFactory_slot6 = None
 _IActivationFactory_lock = _threading_lock()
 
 
@@ -319,13 +592,26 @@ def _dynwinrt_activation_factory():
             if cached is None:
                 cached = DynWinRTType.register_interface(
                     'IActivationFactory',
-                    WinGUID.parse('00000035-0000-0000-c000-000000000046'),
+                    _IID_IActivationFactory,
                 ).add_method(
                     'ActivateInstance',
                     DynWinRTMethodSig().add_out(DynWinRTType.object()),
                 )
                 _IActivationFactory = cached
     return cached
+
+
+def _dynwinrt_activate_instance(class_name):
+    global _IActivationFactory_slot6
+    _m = _IActivationFactory_slot6
+    if _m is None:
+        _m = _dynwinrt_bind_method(_dynwinrt_activation_factory().method(6))
+        _IActivationFactory_slot6 = _m
+    _factory = _dynwinrt_cached_factory(class_name, _IID_IActivationFactory)
+    try:
+        return _m.get_obj(_factory)
+    finally:
+        _factory.release()
 
 
 def _dynwinrt_ctor_error(name, expected, args, kwargs):
@@ -371,9 +657,9 @@ def _dynwinrt_struct_replace(instance, fields, changes):
     )
 
 
-def _dynwinrt_wrap_values(module, name, values):
+def _dynwinrt_wrap_values(module, name, values, *, exact=False):
     wrapper = _dynwinrt_symbol(module, name)
-    wrap = getattr(wrapper, '_from_native', wrapper)
+    wrap = getattr(wrapper, '_from_native_exact' if exact else '_from_native', wrapper)
     return [None if value.is_null() else wrap(value) for value in values]
 
 
@@ -850,6 +1136,26 @@ class _ProjectedBase:
         _dynwinrt_track_projected(self, self._dynwinrt_full_name)
         _dynwinrt_cache_projected(self)
 
+    def _set_native_exact(self, obj: DynWinRTValue):
+        self._obj = obj
+        ciid = self._dynwinrt_collection_iid
+        if ciid is not None:
+            col = obj.cast(ciid)
+            try:
+                self._collection_obj = col
+                if self._dynwinrt_closable:
+                    self._closed = False
+                self._dynwinrt_native_ready = True
+                _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+            except BaseException:
+                col.release()
+                raise
+            return
+        if self._dynwinrt_closable:
+            self._closed = False
+        self._dynwinrt_native_ready = True
+        _dynwinrt_track_projected(self, self._dynwinrt_full_name)
+
     def __init__(self, *args, **kwargs):
         if getattr(self, '_dynwinrt_native_ready', False):
             return
@@ -860,6 +1166,23 @@ class _ProjectedBase:
 
     @classmethod
     def _from_native(cls, obj: DynWinRTValue):
+        return _dynwinrt_projected_from_native(cls, obj, '_set_native')
+
+    @classmethod
+    def _from_native_exact(cls, obj: DynWinRTValue):
+        if (
+            _dynwinrt_projected_from_native_exact is not None
+            and cls._dynwinrt_collection_iid is None
+            and cls._set_native is _ProjectedBase._set_native
+        ):
+            return _dynwinrt_projected_from_native_exact(
+                cls,
+                obj,
+                closable=cls._dynwinrt_closable,
+                full_name=cls._dynwinrt_full_name,
+            )
+        if cls._set_native is _ProjectedBase._set_native:
+            return _dynwinrt_projected_from_native(cls, obj, '_set_native_exact')
         return _dynwinrt_projected_from_native(cls, obj, '_set_native')
 
 
@@ -1115,8 +1438,9 @@ pub fn generate_runtime_classes_stub() -> String {
 pub use class::generate_class;
 pub(crate) use class::generate_class_with_plan;
 pub use index::{
-    append_to_index, generate_index, generate_public_index, generate_public_struct_index,
-    generate_struct_index,
+    append_to_index, generate_facade_index_lines, generate_index, generate_public_index,
+    generate_public_struct_index, generate_struct_facade_index_lines, generate_struct_index,
+    render_lazy_index_with_contract,
 };
 pub use structs::generate_struct;
 pub use types::{generate_enum, generate_interface};
