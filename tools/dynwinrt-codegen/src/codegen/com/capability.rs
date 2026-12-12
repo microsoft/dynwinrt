@@ -1117,7 +1117,7 @@ fn analyze_interface(interface: &ComInterfaceMeta, target: CensusTarget) -> Targ
     analysis.capability()
 }
 
-fn analyze_method(method: &RawComMethod, target: CensusTarget) -> Analysis {
+fn analyze_return(method: &RawComMethod, target: CensusTarget) -> Analysis {
     let mut analysis = analyze_type(
         &method.return_type,
         target,
@@ -1142,6 +1142,11 @@ fn analyze_method(method: &RawComMethod, target: CensusTarget) -> Analysis {
         analysis.manual.insert("missing_handle_ownership".into());
         analysis.lifecycle.cleanup = CleanupAvailability::Unknown;
     }
+    analysis
+}
+
+fn analyze_method(method: &RawComMethod, target: CensusTarget) -> Analysis {
+    let mut analysis = analyze_return(method, target);
     if !is_nonzero_iid(&method.declaring_iid) {
         analysis.blockers.insert("missing_declaring_iid".into());
     }
@@ -1269,6 +1274,15 @@ fn analyze_parameter(
     parameter
 }
 
+pub fn return_manual_reasons(method: &RawComMethod) -> Vec<String> {
+    CensusTarget::ALL
+        .into_iter()
+        .flat_map(|target| analyze_return(method, target).manual.into_iter())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 pub fn parameter_manual_reasons(
     method: &RawComMethod,
     param_index: usize,
@@ -1300,11 +1314,33 @@ pub(crate) struct RawPointeeLayout {
 pub(crate) fn parameter_pointee_layouts(
     param: &RawComParam,
 ) -> BTreeMap<String, Option<RawPointeeLayout>> {
-    let pointee = dereferenced_type(&param.typ);
+    type_pointee_layouts(&param.typ)
+}
+
+pub(crate) fn type_pointee_layouts(typ: &RawComType) -> BTreeMap<String, Option<RawPointeeLayout>> {
+    let pointee = dereferenced_type(typ);
+    target_abi_layouts(pointee.as_ref())
+}
+
+pub(crate) fn buffer_element_layouts(
+    typ: &RawComType,
+) -> BTreeMap<String, Option<RawPointeeLayout>> {
+    let element = match &typ.native_type {
+        RawNativeType::Array(element) | RawNativeType::FixedArray { element, .. }
+            if typ.pointer_depth == 0 =>
+        {
+            Some(element.as_ref().clone())
+        }
+        _ => dereferenced_type(typ),
+    };
+    target_abi_layouts(element.as_ref())
+}
+
+fn target_abi_layouts(typ: Option<&RawComType>) -> BTreeMap<String, Option<RawPointeeLayout>> {
     CensusTarget::ALL
         .into_iter()
         .map(|target| {
-            let layout = pointee.as_ref().and_then(|pointee| {
+            let layout = typ.and_then(|pointee| {
                 if pointee.pointer_depth == 0
                     && matches!(
                         &pointee.native_type,
@@ -1487,7 +1523,8 @@ fn analyze_type(
                 layout,
                 ..
             } if !is_pointer_sized_semantic_type(namespace, name)
-                && !is_special_abi_compound(namespace, name) =>
+                && !is_special_abi_compound(namespace, name)
+                && !is_confirmed_handle_type(typ) =>
             {
                 let identity = format!("{namespace}.{name}");
                 if stack.contains(&identity) {
@@ -1587,7 +1624,9 @@ fn analyze_type(
                     }
                 }
                 RawNamedKind::Struct => {
-                    if is_pointer_sized_semantic_type(namespace, name) {
+                    if is_pointer_sized_semantic_type(namespace, name)
+                        || is_confirmed_handle_type(typ)
+                    {
                         return analysis;
                     }
                     if is_special_abi_compound(namespace, name) {
@@ -1985,7 +2024,7 @@ fn abi_layout(
         ),
         RawNativeType::Named {
             namespace, name, ..
-        } if is_pointer_sized_semantic_type(namespace, name) => (
+        } if is_pointer_sized_semantic_type(namespace, name) || is_confirmed_handle_type(typ) => (
             Some(AbiLayout {
                 size: target.pointer_size(),
                 alignment: target.pointer_size(),
@@ -2053,13 +2092,17 @@ fn pointer_needs_manual_output_contract(typ: &RawComType) -> bool {
     }
 }
 
-fn effective_pointer_depth(typ: &RawComType) -> usize {
+pub(crate) fn effective_pointer_depth(typ: &RawComType) -> usize {
     typ.pointer_depth.saturating_add(
         typ.underlying
             .as_deref()
             .map(effective_pointer_depth)
             .unwrap_or(0),
     )
+}
+
+fn is_confirmed_handle_type(typ: &RawComType) -> bool {
+    super::model::metadata::census_raw_base_category(typ) == "Handle"
 }
 
 fn output_has_standard_cleanup(param: &RawComParam) -> bool {
@@ -5155,8 +5198,8 @@ mod tests {
                     counts.safe_incomplete_raw_runtime_blocked,
                 ),
                 (
-                    388 - usize::from(target == CensusTarget::I686),
-                    1_431 - 23 * usize::from(target == CensusTarget::I686),
+                    393 - usize::from(target == CensusTarget::I686),
+                    1_426 - 23 * usize::from(target == CensusTarget::I686),
                     389 + 24 * usize::from(target == CensusTarget::I686)
                 )
             );
