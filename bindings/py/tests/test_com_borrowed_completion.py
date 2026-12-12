@@ -265,7 +265,18 @@ def test_winrt_root_isolation_and_export_partitioning() -> None:
         "DynComBitmapCopy",
         "activate_audio_interface_async",
     }.isdisjoint(abi_all)
-    assert unsafe_all == {"adopt_owned_handle"}
+    assert unsafe_all == {
+        "DynComRaw",
+        "DynComRawCleanup",
+        "DynComRawMemory",
+        "DynComRawPointer",
+        "DynComRawOwnedComPointer",
+        "DynComRawStructLayout",
+        "DynComRawUnionLayout",
+        "adopt_owned_handle",
+        "adopt_owned_com_pointer",
+        "borrow_com_pointer",
+    }
 
     # Never expose test-hooks fixtures on public Python modules.
     for mod in (com, com_abi, com_unsafe):
