@@ -2114,13 +2114,17 @@ native_class! {
   }
 }
 
+struct DispatchInvokeResultState {
+  released: bool,
+  result: Option<DynWinRTValue>,
+  excep_info: Option<DynWinRTValue>,
+}
+
 native_class! {
   pub struct DynComDispatchInvokeResult {
     owner_thread: std::thread::ThreadId,
-    released: bool,
     hresult: i32,
-    result: Option<DynWinRTValue>,
-    excep_info: Option<DynWinRTValue>,
+    state: std::cell::RefCell<DispatchInvokeResultState>,
     arg_err: Option<u32>,
     finalization_error: Option<String>,
   }
@@ -2140,10 +2144,11 @@ impl DynComDispatchInvokeResult {
 impl Drop for DynComDispatchInvokeResult {
   fn drop(&mut self) {
     if std::thread::current().id() != self.owner_thread || super::winui_dispatcher_loop_exited() {
-      if let Some(result) = self.result.take() {
+      let state = self.state.get_mut();
+      if let Some(result) = state.result.take() {
         std::mem::forget(result);
       }
-      if let Some(excep_info) = self.excep_info.take() {
+      if let Some(excep_info) = state.excep_info.take() {
         std::mem::forget(excep_info);
       }
     }
@@ -2169,42 +2174,51 @@ impl DynComDispatchInvokeResult {
 
   #[napi(getter)]
   pub fn released(&self) -> bool {
-    self.released
+    self.state.borrow().released
   }
 
   #[napi]
-  pub fn take_result(&mut self) -> napi::Result<Option<DynWinRTValue>> {
+  pub fn take_result(&self) -> napi::Result<Option<DynWinRTValue>> {
     self.ensure_owner_thread()?;
-    if self.released {
+    let mut state = self.state.borrow_mut();
+    if state.released {
       return Err(napi::Error::from_reason(
         "DynComDispatchInvokeResult has been released",
       ));
     }
-    Ok(self.result.take())
+    Ok(state.result.take())
   }
 
   #[napi]
-  pub fn take_excep_info(&mut self) -> napi::Result<Option<DynWinRTValue>> {
+  pub fn take_excep_info(&self) -> napi::Result<Option<DynWinRTValue>> {
     self.ensure_owner_thread()?;
-    if self.released {
+    let mut state = self.state.borrow_mut();
+    if state.released {
       return Err(napi::Error::from_reason(
         "DynComDispatchInvokeResult has been released",
       ));
     }
-    Ok(self.excep_info.take())
+    Ok(state.excep_info.take())
   }
 
   #[napi]
-  pub fn release(&mut self) -> napi::Result<()> {
+  pub fn release(&self) -> napi::Result<()> {
     self.ensure_owner_thread()?;
-    self.released = true;
+    // Drain both owned slots and drop the RefMut guard before releasing
+    // native COM payloads so synchronous IUnknown::Release() reentrancy into
+    // JS can inspect or dispose this result without aliasing or BorrowMutError.
+    let (result, excep_info) = {
+      let mut state = self.state.borrow_mut();
+      state.released = true;
+      (state.result.take(), state.excep_info.take())
+    };
     let mut first_error = None;
-    if let Some(result) = self.result.take() {
+    if let Some(result) = result {
       if let Err(error) = result.release() {
         first_error.get_or_insert(error);
       }
     }
-    if let Some(excep_info) = self.excep_info.take() {
+    if let Some(excep_info) = excep_info {
       if let Err(error) = excep_info.release() {
         first_error.get_or_insert(error);
       }
@@ -2216,7 +2230,7 @@ impl DynComDispatchInvokeResult {
   }
 
   #[napi]
-  pub fn dispose(&mut self) -> napi::Result<()> {
+  pub fn dispose(&self) -> napi::Result<()> {
     self.release()
   }
 }
@@ -2362,25 +2376,27 @@ impl DynComMethodHandle {
       let (hresult, result, excep_info, arg_err, finalization_error) = result.into_parts();
       Ok(DynComDispatchInvokeResult {
         owner_thread: std::thread::current().id(),
-        released: false,
         hresult: hresult.0,
-        result: result.map(|value| {
-          DynWinRTValue::from_com_value(
-            dynwinrt::com::Value::Variant(value),
-            dynwinrt::com::PointerOutputKind::None,
-          )
-        }),
-        excep_info: excep_info.map(|value| {
-          DynWinRTValue::from_com_value(
-            dynwinrt::com::Value::ExcepInfo(value),
-            dynwinrt::com::PointerOutputKind::None,
-          )
+        state: std::cell::RefCell::new(DispatchInvokeResultState {
+          released: false,
+          result: result.map(|value| {
+            DynWinRTValue::from_com_value(
+              dynwinrt::com::Value::Variant(value),
+              dynwinrt::com::PointerOutputKind::None,
+            )
+          }),
+          excep_info: excep_info.map(|value| {
+            DynWinRTValue::from_com_value(
+              dynwinrt::com::Value::ExcepInfo(value),
+              dynwinrt::com::PointerOutputKind::None,
+            )
+          }),
         }),
         arg_err,
         finalization_error: finalization_error.map(|error| error.message()),
       })
     })?;
-    let mut instance = dispatch_result.into_instance(env)?;
+    let instance = dispatch_result.into_instance(env)?;
     if let Err(error) = crate::attach_symbol_dispose(*env, instance.as_object(env).raw()) {
       let _ = instance.dispose();
       return Err(error);
@@ -8282,5 +8298,139 @@ mod tests {
       assert!(!array.has_com_payload());
       assert_eq!(destroyed.load(Ordering::SeqCst), 1);
     }
+  }
+
+  #[test]
+  fn dispatch_invoke_result_allows_reentrant_access_during_variant_release() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use windows::core::{IUnknown, Interface, GUID, HRESULT};
+
+    #[repr(C)]
+    struct ReentrantUnknownVtbl {
+      qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+      add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+      release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct ReentrantUnknown {
+      vtbl: *const ReentrantUnknownVtbl,
+      refs: AtomicU32,
+      destroyed: Rc<AtomicUsize>,
+      on_release: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+
+    unsafe extern "system" fn qi(
+      this: *mut c_void,
+      iid: *const GUID,
+      out: *mut *mut c_void,
+    ) -> HRESULT {
+      if *iid == IUnknown::IID {
+        add_ref(this);
+        *out = this;
+        HRESULT(0)
+      } else {
+        *out = std::ptr::null_mut();
+        HRESULT(0x80004002u32 as i32)
+      }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      obj.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+      let obj = &*(this as *const ReentrantUnknown);
+      let prev = obj.refs.fetch_sub(1, Ordering::Release);
+      if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        let hook = obj.on_release.borrow_mut().take();
+        if let Some(hook) = hook {
+          hook();
+        }
+        obj.destroyed.fetch_add(1, Ordering::SeqCst);
+        drop(Box::from_raw(this as *mut ReentrantUnknown));
+      }
+      prev - 1
+    }
+
+    static VTBL: ReentrantUnknownVtbl = ReentrantUnknownVtbl {
+      qi,
+      add_ref,
+      release,
+    };
+
+    let destroyed = Rc::new(AtomicUsize::new(0));
+    let raw = Box::into_raw(Box::new(ReentrantUnknown {
+      vtbl: &VTBL,
+      refs: AtomicU32::new(1),
+      destroyed: destroyed.clone(),
+      on_release: RefCell::new(None),
+    }));
+    let unknown = unsafe { IUnknown::from_raw(raw.cast()) };
+    let variant = dynwinrt::com::VariantValue::from_unknown(Some(&unknown));
+    drop(unknown);
+    // The unclaimed VT_UNKNOWN VARIANT holds the sole COM reference.
+    assert_eq!(destroyed.load(Ordering::SeqCst), 0);
+
+    let invoke_result = Rc::new(DynComDispatchInvokeResult {
+      owner_thread: std::thread::current().id(),
+      hresult: 0,
+      state: RefCell::new(DispatchInvokeResultState {
+        released: false,
+        result: Some(DynWinRTValue::from_com_value(
+          dynwinrt::com::Value::Variant(variant),
+          dynwinrt::com::PointerOutputKind::None,
+        )),
+        excep_info: None,
+      }),
+      arg_err: None,
+      finalization_error: None,
+    });
+
+    let reentered = Rc::new(AtomicUsize::new(0));
+    let result_for_hook = invoke_result.clone();
+    let reentered_for_hook = reentered.clone();
+    unsafe {
+      *(*raw).on_release.borrow_mut() = Some(Box::new(move || {
+        reentered_for_hook.fetch_add(1, Ordering::SeqCst);
+        assert!(result_for_hook.released());
+        let take_err = result_for_hook
+          .take_result()
+          .err()
+          .expect("reentrant take_result must fail after release");
+        assert!(
+          take_err.reason.contains("released"),
+          "unexpected take_result error: {take_err}"
+        );
+        let excep_err = result_for_hook
+          .take_excep_info()
+          .err()
+          .expect("reentrant take_excep_info must fail after release");
+        assert!(
+          excep_err.reason.contains("released"),
+          "unexpected take_excep_info error: {excep_err}"
+        );
+        result_for_hook
+          .dispose()
+          .expect("reentrant dispose must be idempotent without BorrowMutError");
+      }));
+    }
+
+    assert!(!invoke_result.released());
+    invoke_result.dispose().unwrap();
+    assert_eq!(reentered.load(Ordering::SeqCst), 1);
+    assert!(invoke_result.released());
+    assert!(invoke_result
+      .take_result()
+      .err()
+      .expect("take_result must fail after release")
+      .reason
+      .contains("released"));
+    invoke_result.dispose().unwrap();
+    assert_eq!(destroyed.load(Ordering::SeqCst), 1);
   }
 }
