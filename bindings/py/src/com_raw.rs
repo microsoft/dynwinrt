@@ -907,6 +907,43 @@ impl Drop for DispatchStateGuard {
     }
 }
 
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "CoGetContextToken"]
+    fn raw_co_get_context_token(p_context_token: *mut usize) -> windows::core::HRESULT;
+}
+
+fn current_com_context_token() -> Option<usize> {
+    let mut token: usize = 0;
+    let hr = unsafe { raw_co_get_context_token(&mut token) };
+    (hr == windows::Win32::Foundation::S_OK).then_some(token)
+}
+
+#[pyclass(frozen, module = "dynwinrt.com.unsafe")]
+pub struct DynComRawApartmentGuard {
+    owner: ComOwner,
+    context_token: Option<usize>,
+}
+
+impl DynComRawApartmentGuard {
+    pub(crate) fn capture_current() -> Self {
+        Self {
+            owner: ComOwner::current(),
+            context_token: current_com_context_token(),
+        }
+    }
+}
+
+#[pymethods]
+impl DynComRawApartmentGuard {
+    fn matches_current(&self) -> bool {
+        if self.owner != ComOwner::current() {
+            return false;
+        }
+        self.context_token == current_com_context_token()
+    }
+}
+
 #[pyclass(frozen, module = "dynwinrt.com.unsafe")]
 pub struct DynComRaw;
 
@@ -915,6 +952,11 @@ impl DynComRaw {
     #[staticmethod]
     fn pointer_size() -> usize {
         size_of::<usize>()
+    }
+
+    #[staticmethod]
+    fn _capture_apartment_owner() -> DynComRawApartmentGuard {
+        DynComRawApartmentGuard::capture_current()
     }
 
     #[staticmethod]
@@ -3321,6 +3363,62 @@ mod tests {
             });
         });
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn apartment_guard_tracks_non_recycled_thread_and_apartment_transitions() {
+        let guard_from_exited_thread = thread::spawn(|| {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap()
+                    .into_explicit();
+            crate::runtime::record_shared_apartment_enter(true, false);
+            let guard = DynComRawApartmentGuard::capture_current();
+            assert!(guard.matches_current());
+
+            // Exiting STA and entering a fresh STA increments sta_epoch and invalidates the guard.
+            apt.dispose().unwrap();
+            crate::runtime::record_shared_apartment_leave();
+            assert!(!guard.matches_current());
+
+            let mut apt2 =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap()
+                    .into_explicit();
+            crate::runtime::record_shared_apartment_enter(true, false);
+            assert!(!guard.matches_current());
+            apt2.dispose().unwrap();
+            crate::runtime::record_shared_apartment_leave();
+
+            // Entering MTA on the same thread also mismatches an STA guard.
+            let mut apt_mta =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::MultiThreaded)
+                    .unwrap()
+                    .into_explicit();
+            crate::runtime::record_shared_apartment_enter(false, false);
+            assert!(!guard.matches_current());
+            apt_mta.dispose().unwrap();
+            crate::runtime::record_shared_apartment_leave();
+            guard
+        })
+        .join()
+        .unwrap();
+
+        // After the creating thread exits, a different thread never matches even in a new STA.
+        let mismatched = thread::spawn(move || {
+            let mut apt =
+                dynwinrt::com::enter_com_apartment(dynwinrt::com::ApartmentType::SingleThreaded)
+                    .unwrap()
+                    .into_explicit();
+            crate::runtime::record_shared_apartment_enter(true, false);
+            let matches = guard_from_exited_thread.matches_current();
+            apt.dispose().unwrap();
+            crate::runtime::record_shared_apartment_leave();
+            matches
+        })
+        .join()
+        .unwrap();
+        assert!(!mismatched);
     }
 
     #[test]

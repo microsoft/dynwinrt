@@ -2903,7 +2903,7 @@ class _OwnedPointerState:
         "released",
         "finalized",
         "closing",
-        "owner_thread_id",
+        "apartment_guard",
         "lock",
         "memories",
         "active_dispatches",
@@ -2914,7 +2914,7 @@ class _OwnedPointerState:
     released: bool
     finalized: bool
     closing: bool
-    owner_thread_id: int
+    apartment_guard: Any
     lock: threading.RLock
     memories: list[DynComRawMemory]
     active_dispatches: int
@@ -2931,7 +2931,9 @@ class _OwnedPointerState:
         self.released = False
         self.finalized = False
         self.closing = False
-        self.owner_thread_id = threading.get_ident()
+        self.apartment_guard = (
+            _RAW._capture_apartment_owner() if ownership == "safe_array" else None
+        )
         self.lock = threading.RLock()
         self.memories = []
         self.active_dispatches = 0
@@ -2965,9 +2967,9 @@ def _finalize_owned_state(state: _OwnedPointerState) -> bool:
                 return False
         state.memories.clear()
         state.finalized = True
-        if state.ownership == "safe_array" and threading.get_ident() != state.owner_thread_id:
+        if state.apartment_guard is not None and not state.apartment_guard.matches_current():
             # SAFEARRAY may contain apartment-affine COM pointers; do not destroy
-            # cross-apartment from a foreign GC thread.
+            # cross-apartment or after apartment teardown/transition.
             return False
         try:
             state.cleanup(state.pointer)
@@ -3227,9 +3229,9 @@ class UnsafeOwnedPointer:
                 return
             if state.finalized:
                 raise RuntimeError("UnsafeOwnedPointer finalizer has already run")
-            if state.ownership == "safe_array" and threading.get_ident() != state.owner_thread_id:
+            if state.apartment_guard is not None and not state.apartment_guard.matches_current():
                 raise RuntimeError(
-                    "UnsafeOwnedPointer(ownership='safe_array') must be released on its owning thread"
+                    "UnsafeOwnedPointer(ownership='safe_array') must be released in its owning COM apartment"
                 )
             if state.active_dispatches > 0:
                 raise RuntimeError(
@@ -3448,13 +3450,20 @@ class UnsafeFailedHandle:
         parameter: str,
         cleanup: OwnedHandleCleanup,
         handle: DynComOwnedHandle,
+        *,
+        value: int | None = None,
     ) -> None:
         if token is not _TOKEN:
             raise TypeError("UnsafeFailedHandle cannot be constructed directly")
-        try:
-            handle_val = handle.value
-        except RuntimeError:
-            handle_val = 0
+        if value is not None:
+            handle_val = value
+        else:
+            diag_fn = getattr(handle, "_diagnostic_value", None)
+            diag_val = diag_fn() if callable(diag_fn) else None
+            if isinstance(diag_val, int):
+                handle_val = diag_val
+            else:
+                handle_val = handle.value
         object.__setattr__(self, "_parameter", parameter)
         object.__setattr__(self, "_cleanup", cleanup)
         object.__setattr__(self, "_value", handle_val)
@@ -3972,6 +3981,7 @@ class _PreparedRecord:
         "invocation_owner",
         "owned_state",
         "owner_anchor",
+        "extracted_handle_value",
         "lease_acquired",
         "phase",
     )
@@ -4009,6 +4019,7 @@ class _PreparedRecord:
         self.invocation_owner: DynComRawOwnedComPointer | None = None
         self.owned_state = owned_state
         self.owner_anchor = owner_anchor
+        self.extracted_handle_value: int | None = None
         self.lease_acquired = False
         self.phase = "fresh"
 
@@ -4629,6 +4640,7 @@ def finish_record(rec: _PreparedRecord) -> Any:
                         [recovery],
                     ) from primary
                 raise
+            rec.extracted_handle_value = extracted.address
             rec.phase = "finished"
             return owned_handle
         extracted = _take_output_pointer(rec)
@@ -4743,6 +4755,7 @@ def finish_direct_output(rec: _PreparedRecord, pointer: DynComRawPointer) -> Any
                     [recovery],
                 ) from primary
             raise
+        rec.extracted_handle_value = ptr_addr
         rec.phase = "finished"
         return owned_handle
     rec.phase = "finished"
@@ -4876,12 +4889,24 @@ def release_extracted(
         if value.is_released:
             return
         cleanup_kind: Any = value.cleanup_kind
+        captured_value = src_rec.extracted_handle_value if src_rec is not None else None
+        if captured_value is None:
+            diag_fn = getattr(value, "_diagnostic_value", None)
+            diag_val = diag_fn() if callable(diag_fn) else None
+            if isinstance(diag_val, int):
+                captured_value = diag_val
         try:
             value.release()
         except BaseException:
             if not value.is_released and failed_handles is not None:
                 failed_handles.append(
-                    UnsafeFailedHandle(_TOKEN, param, cleanup_kind, value)
+                    UnsafeFailedHandle(
+                        _TOKEN,
+                        param,
+                        cleanup_kind,
+                        value,
+                        value=captured_value,
+                    )
                 )
             raise
         return

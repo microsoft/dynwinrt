@@ -282,6 +282,7 @@ pub struct DynComOwnedHandle {
 }
 
 impl DynComOwnedHandle {
+    #[cfg(test)]
     pub(crate) fn from_parts(
         address: usize,
         cleanup: PyOwnedHandleCleanup,
@@ -292,6 +293,29 @@ impl DynComOwnedHandle {
             cleanup,
             thread_affine.then(|| thread::current().id()),
         )
+    }
+
+    pub(crate) fn unarmed(cleanup: PyOwnedHandleCleanup, owner_thread: Option<ThreadId>) -> Self {
+        Self {
+            inner: Arc::new(OwnedHandleInner {
+                owner_thread,
+                state: Mutex::new(OwnedHandleState {
+                    address: None,
+                    cleanup,
+                    releasing: false,
+                }),
+                lease: AtomicIsize::new(0),
+            }),
+        }
+    }
+
+    pub(crate) fn arm_infallible(&self, address: usize) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.address = Some(address);
     }
 
     pub(crate) fn from_parts_with_owner(
@@ -366,6 +390,14 @@ impl DynComOwnedHandle {
             .is_none()
     }
 
+    fn _diagnostic_value(&self) -> Option<usize> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .address
+    }
+
     fn release(&self, py: Python<'_>) -> PyResult<()> {
         self.inner.release_detached(py)
     }
@@ -430,17 +462,31 @@ impl DynComOwnedHandle {
 
 /// Explicitly adopt a raw Win32 handle under a known cleanup contract
 /// (`dynwinrt.com.unsafe.adopt_owned_handle`).
+///
+/// Allocates the Python wrapper while unarmed and arms native ownership
+/// infallibly only after `Py::new` succeeds, so any error guarantees the
+/// caller's handle was neither adopted nor closed.
 #[pyfunction]
 #[pyo3(signature = (handle, cleanup, *, thread_affine=None))]
 pub(crate) fn adopt_owned_handle(
+    py: Python<'_>,
     handle: &Bound<'_, PyAny>,
     cleanup: &str,
     thread_affine: Option<bool>,
-) -> PyResult<DynComOwnedHandle> {
+) -> PyResult<Py<DynComOwnedHandle>> {
     let bits = parse_handle(handle, "handle")?;
+    if bits == 0 {
+        return Err(PyValueError::new_err(
+            "Owned Win32 handle address must be non-zero",
+        ));
+    }
     let cleanup_kind = PyOwnedHandleCleanup::parse(cleanup)?;
+    cleanup_kind.resolve_helper()?;
     let affine = thread_affine.unwrap_or_else(|| cleanup_kind.default_thread_affine());
-    DynComOwnedHandle::from_parts(bits, cleanup_kind, affine)
+    let owner_thread = affine.then(|| thread::current().id());
+    let py_handle = Py::new(py, DynComOwnedHandle::unarmed(cleanup_kind, owner_thread))?;
+    py_handle.get().arm_infallible(bits);
+    Ok(py_handle)
 }
 
 // ======================================================================
@@ -1757,6 +1803,38 @@ mod tests {
             assert!(!has_pending_apartment_allocations());
             assert!(a1.is_released());
             assert!(a2.is_released());
+        });
+    }
+
+    #[test]
+    fn adopt_owned_handle_is_transactional_and_never_arms_before_py_allocation() {
+        Python::initialize();
+        Python::attach(|py| {
+            // 1. Invalid inputs fail before arming or closing any handle.
+            let zero = pyo3::types::PyInt::new(py, 0usize);
+            assert!(adopt_owned_handle(py, zero.as_any(), "CloseHandle", None).is_err());
+
+            let event = unsafe { CreateEventW(None, true, false, None).expect("CreateEventW") };
+            let raw_event = event.0 as usize;
+            let event_py = pyo3::types::PyInt::new(py, raw_event);
+            assert!(adopt_owned_handle(py, event_py.as_any(), "NotACleanup", None).is_err());
+
+            // 2. Dropping an unarmed handle never attempts native cleanup.
+            let unarmed = DynComOwnedHandle::unarmed(PyOwnedHandleCleanup::CloseHandle, None);
+            assert!(unarmed.is_released());
+            assert_eq!(unarmed._diagnostic_value(), None);
+            drop(unarmed);
+
+            // 3. Real handle remains live until adopted, then arms only after Py::new succeeds.
+            let adopted = adopt_owned_handle(py, event_py.as_any(), "CloseHandle", None)
+                .expect("adopt live event");
+            let borrowed = adopted.get();
+            assert!(!borrowed.is_released());
+            assert_eq!(borrowed.value().expect("live value"), raw_event);
+            assert_eq!(borrowed._diagnostic_value(), Some(raw_event));
+            borrowed.release(py).expect("release adopted event");
+            assert!(borrowed.is_released());
+            assert_eq!(borrowed._diagnostic_value(), None);
         });
     }
 }

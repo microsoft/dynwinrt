@@ -51,10 +51,10 @@ use crate::com_input::{
     parse_u32, parse_u64, parse_usize,
 };
 use crate::com_raw::{
-    DISPATCH_STATE_ENTERED, DISPATCH_STATE_IN_FLIGHT, DynComRaw, DynComRawCleanup,
-    DynComRawDispatchState, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer,
-    DynComRawStructLayout, DynComRawUnionLayout, adopt_owned_com_pointer, borrow_com_pointer,
-    drain_com_apartment_raw_com_ptrs, has_pending_apartment_raw_com_ptrs,
+    DISPATCH_STATE_ENTERED, DISPATCH_STATE_IN_FLIGHT, DynComRaw, DynComRawApartmentGuard,
+    DynComRawCleanup, DynComRawDispatchState, DynComRawMemory, DynComRawOwnedComPointer,
+    DynComRawPointer, DynComRawStructLayout, DynComRawUnionLayout, adopt_owned_com_pointer,
+    borrow_com_pointer, drain_com_apartment_raw_com_ptrs, has_pending_apartment_raw_com_ptrs,
 };
 use crate::com_resources::{
     DynComAllocation, DynComOwnedHandle, adopt_owned_handle, drain_com_apartment_allocations,
@@ -4581,6 +4581,7 @@ pub(crate) fn register_com_submodule(parent: &Bound<'_, PyModule>) -> PyResult<(
     m.add_class::<DynComBorrowedCopyPlan>()?;
     m.add_class::<DynComAsync>()?;
     m.add_class::<DynComRaw>()?;
+    m.add_class::<DynComRawApartmentGuard>()?;
     m.add_class::<DynComRawDispatchState>()?;
     m.add_class::<DynComRawCleanup>()?;
     m.add_class::<DynComRawMemory>()?;

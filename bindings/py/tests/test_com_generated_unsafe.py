@@ -1417,6 +1417,8 @@ def test_multi_output_failed_handle_single_owner_transfer_and_retry(
     assert len(eg2.failed_handles) == 1
     fh2 = eg2.failed_handles[0]
     assert fh2.cleanup == "DestroyMenu"
+    assert fh2.value == hmenu
+    assert fh2.value != 0
     assert not fh2.claimed
 
     # 8 concurrent threads race on `fh2.take()` -> exactly ONE winner receiving `owned_menu`!
@@ -1453,6 +1455,130 @@ def test_multi_output_failed_handle_single_owner_transfer_and_retry(
     winners[0].release()
     assert owned_menu.is_released
     assert user32.IsMenu(hmenu) == 0
+
+
+def test_safe_array_apartment_guard_blocks_wrong_thread_exited_thread_and_apartment_change(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+    from dynwinrt.com import COINIT_MULTITHREADED
+
+    # 1. Producing thread creates a `safe_array` UnsafeOwnedPointer inside an STA and exits;
+    #    a different thread (even in a fresh STA) cannot release OR finalize it!
+    destroy_calls = [0]
+
+    def fake_safe_array_destroy(_ptr: DynComRawPointer) -> None:
+        destroy_calls[0] += 1
+
+    produced: list[Any] = []
+
+    def producer() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            owner = rt.UnsafeOwnedPointer(
+                rt._TOKEN,
+                DynComRawPointer.from_address(0x5A5A5A5A),
+                "safe_array",
+                fake_safe_array_destroy,
+            )
+            guard = object.__getattribute__(owner, "_state").apartment_guard
+            assert guard.matches_current()
+            produced.append(owner)
+
+    pt = threading.Thread(target=producer)
+    pt.start()
+    pt.join(timeout=15)
+    assert not pt.is_alive()
+
+    foreign_errors: list[RuntimeError] = []
+
+    def foreign_consumer() -> None:
+        with ComApartment(COINIT_APARTMENTTHREADED):
+            owner = produced.pop()
+            guard = object.__getattribute__(owner, "_state").apartment_guard
+            assert not guard.matches_current()
+            try:
+                owner.release()
+            except RuntimeError as exc:
+                foreign_errors.append(exc)
+            assert not owner.released
+            assert destroy_calls[0] == 0
+            # Dropping on foreign thread runs weakref.finalize, which MUST skip SafeArrayDestroy!
+            del owner
+            gc.collect()
+
+    ct = threading.Thread(target=foreign_consumer)
+    ct.start()
+    ct.join(timeout=15)
+    assert not ct.is_alive()
+    assert len(foreign_errors) == 1
+    assert destroy_calls[0] == 0
+
+    # 2. Same thread exits its STA and enters uninitialized / MTA / a new STA ->
+    #    `matches_current()` becomes False and `SafeArrayDestroy` is NOT invoked!
+    same_thread_destroy = [0]
+
+    def fake_safe_array_destroy2(_ptr: DynComRawPointer) -> None:
+        same_thread_destroy[0] += 1
+
+    same_thread_errors: list[Exception] = []
+
+    def apartment_switcher() -> None:
+        try:
+            with ComApartment(COINIT_APARTMENTTHREADED):
+                owner = rt.UnsafeOwnedPointer(
+                    rt._TOKEN,
+                    DynComRawPointer.from_address(0x6B6B6B6B),
+                    "safe_array",
+                    fake_safe_array_destroy2,
+                )
+                guard = object.__getattribute__(owner, "_state").apartment_guard
+                assert guard.matches_current()
+
+            # Outside the original STA (uninitialized)
+            assert not guard.matches_current()
+            with pytest.raises(RuntimeError, match="owning COM apartment"):
+                owner.release()
+            assert same_thread_destroy[0] == 0
+
+            # Re-initialized into MTA on the SAME thread
+            with ComApartment(COINIT_MULTITHREADED):
+                assert not guard.matches_current()
+                with pytest.raises(RuntimeError, match="owning COM apartment"):
+                    owner.release()
+                assert same_thread_destroy[0] == 0
+
+            # Re-initialized into a NEW STA epoch on the SAME thread
+            with ComApartment(COINIT_APARTMENTTHREADED):
+                assert not guard.matches_current()
+                with pytest.raises(RuntimeError, match="owning COM apartment"):
+                    owner.release()
+                assert same_thread_destroy[0] == 0
+
+                # Dropping in the new STA epoch MUST NOT call SafeArrayDestroy either!
+                del owner
+                gc.collect()
+                assert same_thread_destroy[0] == 0
+
+            # Positive check: releasing inside the SAME STA succeeds cleanly!
+            ok_calls = [0]
+            with ComApartment(COINIT_APARTMENTTHREADED):
+                with rt.UnsafeOwnedPointer(
+                    rt._TOKEN,
+                    DynComRawPointer.from_address(0x7C7C7C7C),
+                    "safe_array",
+                    lambda _p: ok_calls.__setitem__(0, ok_calls[0] + 1) if ok_calls else None,
+                ) as ok_owner:
+                    assert object.__getattribute__(ok_owner, "_state").apartment_guard.matches_current()
+                assert ok_calls[0] == 1
+        except BaseException as exc:  # noqa: BLE001
+            same_thread_errors.append(exc)  # type: ignore[arg-type]
+
+    st = threading.Thread(target=apartment_switcher)
+    st.start()
+    st.join(timeout=15)
+    assert not st.is_alive()
+    assert same_thread_errors == [], same_thread_errors
+    assert same_thread_destroy[0] == 0
 
 
 # ======================================================================
