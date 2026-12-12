@@ -130,6 +130,11 @@ pub enum ByteViewKind {
 #[derive(Clone)]
 pub enum ProjectedMember {
     Constructor(ProjectedConstructor),
+    /// JS-only static native-wrapping factory (`_fromNative`, `_fromNativeExact`, `_fromNativeBorrowed`).
+    FromNative {
+        name: String,
+        obj_expr: String,
+    },
     Property(ProjectedProperty),
     Method(ProjectedMethod),
     Event(ProjectedEvent),
@@ -377,6 +382,8 @@ pub struct ProjectedEnum {
     pub is_flags: bool,
     pub doc: Option<DocInfo>,
     pub members: Vec<ProjectedEnumMember>,
+    /// Lazy `T.enumType(...)` body emitted inside internal `_enumType_<Name>(T)`.
+    pub type_expr: String,
 }
 
 pub struct ProjectedEnumMember {
@@ -455,6 +462,13 @@ pub struct ProjectedClass {
     /// Additive `.d.ts` companion interface describing writable instance properties
     /// (`None` for static-only classes).
     pub writable_props: Option<ProjectedWritableProps>,
+    /// Standalone shared required interfaces whose QI-casting prototype members
+    /// are installed via `installInterfaceMixin(this.prototype, _castProto_IFoo(), ...)`
+    /// in exact `required_interfaces` priority order.
+    pub shared_mixins: Vec<String>,
+    /// Indices into `members` omitted from JS class body emission because they
+    /// are provided by `shared_mixins` (still emitted in `.d.ts`).
+    pub mixin_delegated_members: std::collections::HashSet<usize>,
 }
 
 pub struct DirectClosableDispose {
@@ -470,6 +484,9 @@ pub struct ProjectedIface {
     pub has_static_from: bool,
     pub has_parameterized_cast: bool,
     pub members: Vec<ProjectedMember>,
+    /// Optional QI-casting prototype members exported as internal `_castProto_<Name>()`
+    /// for standalone non-delegate, non-parameterized interfaces.
+    pub shared_mixin_members: Vec<ProjectedMember>,
     pub is_delegate: bool,
     /// Whether this interface is or flattens `Windows.Foundation.IClosable`.
     pub is_closable: bool,
@@ -500,6 +517,20 @@ pub struct ProjectedDelegate {
     pub(crate) projection: super::super::shared::implementation::ImplementationProjection,
 }
 
+#[derive(Clone, Debug)]
+pub struct ProjectedRegistration {
+    /// Local method-handle accessor name (e.g. `"_mIFrameworkElement"`).
+    pub accessor_name: String,
+    /// When `Some(module_name)`, delegates to the exported `_m<Name>` accessor
+    /// from standalone `./<module_name>.js`.
+    pub shared_from_module: Option<String>,
+    /// True when this module owns and exports `accessor_name` as its own
+    /// standalone interface registration (never pruned).
+    pub exported: bool,
+    /// Inline registration JS code (non-empty when `shared_from_module` is `None`).
+    pub inline_code: String,
+}
+
 /// A complete projected file ready for rendering.
 pub struct ProjectedFile {
     pub name: String,
@@ -508,7 +539,7 @@ pub struct ProjectedFile {
     /// IID constants (rendered as `const` in JS, `declare const` in DTS)
     pub iid_consts: Vec<ProjectedIidConst>,
     /// Interface registration blocks (JS only)
-    pub registrations: Vec<String>,
+    pub registrations: Vec<ProjectedRegistration>,
     pub structs: Vec<ProjectedStruct>,
     pub classes: Vec<ProjectedClass>,
     pub enums: Vec<ProjectedEnum>,
@@ -589,6 +620,19 @@ impl ProjectedFile {
             .filter(|constant| constant.exported)
             .map(|constant| constant.name.clone())
             .collect::<BTreeSet<_>>();
+        for reg in &self.registrations {
+            if reg.exported {
+                exports.insert(reg.accessor_name.clone());
+            }
+        }
+        for iface in &self.ifaces {
+            if !iface.shared_mixin_members.is_empty() {
+                exports.insert(super::signature::interface_mixin_export_name(&iface.name));
+            }
+        }
+        for en in &self.enums {
+            exports.insert(super::signature::enum_type_export_name(&en.name));
+        }
         for structure in &self.structs {
             exports.insert(format!("{}_Type", structure.name));
         }

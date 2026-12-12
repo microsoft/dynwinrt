@@ -353,10 +353,8 @@ pub fn tsfn_test_release_retained_delegate() {
 #[napi]
 pub fn tsfn_test_retain_com_sink(value: &DynWinRTValue) -> napi::Result<()> {
   let object = value
-    .winrt()
-    .as_object()
-    .ok_or_else(|| napi::Error::from_reason("COM sink test value is not a COM object"))?
-    .clone();
+    .winrt_as_object()
+    .ok_or_else(|| napi::Error::from_reason("COM sink test value is not a COM object"))?;
   let raw = object.into_raw() as usize;
   let previous = RETAINED_COM_SINK.swap(raw, Ordering::SeqCst);
   if previous != 0 {
@@ -724,8 +722,7 @@ fn clone_retained_element_factory() -> napi::Result<SendableIUnknown> {
 pub fn tsfn_test_retain_element_factory(factory: &DynWinRtElementFactory) -> napi::Result<()> {
   let value = factory.to_value();
   let object = value
-    .checked_winrt_value()?
-    .as_object()
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Element factory value is not a COM object"))?;
   let previous = RETAINED_ELEMENT_FACTORY
     .lock()
@@ -785,8 +782,7 @@ pub fn tsfn_test_invoke_retained_element_factory_get(
 ) -> napi::Result<i32> {
   let factory = clone_retained_element_factory()?;
   let arg_object = arg
-    .checked_winrt_value()?
-    .as_object()
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
   if foreign_thread.unwrap_or(false) {
     ensure_agile_object(&arg_object)?;
@@ -810,8 +806,7 @@ pub fn tsfn_test_invoke_retained_element_factory_recycle(
 ) -> napi::Result<i32> {
   let factory = clone_retained_element_factory()?;
   let arg_object = arg
-    .checked_winrt_value()?
-    .as_object()
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Element factory test arg must be an Object"))?;
   if foreign_thread.unwrap_or(false) {
     ensure_agile_object(&arg_object)?;

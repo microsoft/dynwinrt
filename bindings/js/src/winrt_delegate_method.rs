@@ -127,7 +127,7 @@ impl DynWinRtDelegateMethod {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(
         value.value().env,
         value.raw(),
-        |value| Ok(value.checked_winrt_value()?.clone()),
+        |value| value.clone_checked_winrt_value(),
       )
     }?;
     let args = self.arguments(args)?;

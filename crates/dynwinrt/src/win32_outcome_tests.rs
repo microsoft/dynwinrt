@@ -137,6 +137,7 @@ fn policy(plan: Arc<CallPlan>, rule: SuccessRule, cleanup: Cleanup) -> Arc<CallP
     };
     plan.contract = contract::resolve(&spec, &CallContract::default()).unwrap();
     plan.legacy_surface = contract::LegacySurface::new(&spec, &CallContract::default());
+    plan.recompute_fast_flags();
     Arc::new(plan)
 }
 

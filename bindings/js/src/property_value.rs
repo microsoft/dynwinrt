@@ -315,13 +315,13 @@ fn extract_unboxed_iunknown(
   object: IUnknown,
   depth: usize,
 ) -> Result<UnboxedNode, UnboxExtractError> {
-  let winrt = WinRTValue::Object(object);
+  let winrt = WinRTValue::object(object);
   match dynwinrt::unbox_property_value(&winrt)
     .map_err(|error| UnboxExtractError::Message(error.message()))?
   {
     PropertyValueUnboxResult::Null => Ok(UnboxedNode::Null),
     PropertyValueUnboxResult::NotPropertyValue => match winrt {
-      WinRTValue::Object(object) => Ok(UnboxedNode::Object(object)),
+      WinRTValue::Object(object) => Ok(UnboxedNode::Object(object.into_unknown())),
       _ => Ok(UnboxedNode::Null),
     },
     PropertyValueUnboxResult::Unsupported(pt) => Err(UnboxExtractError::Unsupported(pt)),
@@ -353,7 +353,7 @@ fn extract_unboxed_data(value: Data, depth: usize) -> Result<UnboxedNode, UnboxE
 fn rollback_created_wrappers(env: sys::napi_env, wrappers: &[sys::napi_value]) {
   for &raw in wrappers.iter().rev() {
     let _ = unsafe {
-      crate::native_class_ref::with_mut::<DynWinRTValue, _>(env, raw, |value| {
+      crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, raw, |value| {
         let _ = value.release();
         Ok(())
       })
@@ -370,7 +370,7 @@ fn materialize_unboxed_node<'env>(
   match node {
     UnboxedNode::Null => null_unknown(env),
     UnboxedNode::Object(object) => {
-      let wrapped = to_unknown(env, DynWinRTValue::new(WinRTValue::Object(object)))?;
+      let wrapped = to_unknown(env, DynWinRTValue::new(WinRTValue::object(object)))?;
       created_wrappers.push(wrapped.raw());
       Ok(wrapped)
     }
@@ -616,7 +616,8 @@ pub fn unbox_object<'env>(
 
   let unbox_result = unsafe {
     crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, native_target, |raw| {
-      dynwinrt::unbox_property_value(raw.checked_winrt_value()?)
+      let winrt = raw.clone_checked_winrt_value()?;
+      dynwinrt::unbox_property_value(&winrt)
         .map_err(|error| napi::Error::from_reason(error.message()))
     })
   }?;
@@ -783,7 +784,7 @@ fn extract_native_object<'env>(
     unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(raw_env, candidate.raw(), |native| {
         let winrt = native.checked_winrt_value()?;
-        if !is_winrt_object_value(winrt) {
+        if !is_winrt_object_value(&winrt) {
           return Err(napi::Error::new(
             napi::Status::InvalidArg,
             format!(
@@ -1636,12 +1637,7 @@ fn box_element_to_iunknown(
   if let Some(native) = extract_native_object(env, value)? {
     return unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(env.raw(), native.raw(), |v| {
-        let winrt = v.checked_winrt_value()?;
-        if winrt.is_null_object() {
-          Ok(None)
-        } else {
-          Ok(winrt.as_object())
-        }
+        v.checked_as_object()
       })
     };
   }

@@ -1455,7 +1455,7 @@ fn collection_com_agility_matches_element_and_observability_truthfulness() {
         (
             "IStringable",
             stringable_t.clone(),
-            WinRTValue::Object(probe_unk.clone()),
+            WinRTValue::object(probe_unk.clone()),
             false,
         ),
         (
@@ -1578,14 +1578,14 @@ fn collection_com_agility_matches_element_and_observability_truthfulness() {
             hstr_t.clone(),
             stringable_t.clone(),
             WinRTValue::HString(HSTRING::from("o")),
-            WinRTValue::Object(probe_unk.clone()),
+            WinRTValue::object(probe_unk.clone()),
             false,
         ),
         (
             "IStringable->i32",
             stringable_t.clone(),
             i32_t.clone(),
-            WinRTValue::Object(probe_unk.clone()),
+            WinRTValue::object(probe_unk.clone()),
             WinRTValue::I32(9),
             false,
         ),

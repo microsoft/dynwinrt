@@ -190,7 +190,7 @@ pub(crate) fn activation_factory_with_modules(
             }
             let ukn = unsafe { IUnknown::from_raw(factory.as_raw()) };
             std::mem::forget(factory);
-            Ok(WinRTValue::Object(ukn))
+            Ok(unsafe { WinRTValue::object_from_verified_abi(ukn, IActivationFactory::IID, true) })
         }
         Err(_) => {
             // Fallback: C++/WinRT-style DLL probing.
@@ -208,7 +208,9 @@ pub(crate) fn activation_factory_with_modules(
                     }
                     let ukn = unsafe { IUnknown::from_raw(factory.as_raw()) };
                     std::mem::forget(factory);
-                    Ok(WinRTValue::Object(ukn))
+                    Ok(unsafe {
+                        WinRTValue::object_from_verified_abi(ukn, IActivationFactory::IID, true)
+                    })
                 }
                 Err(e) => Err(crate::result::Error::WindowsError(e)),
             }
@@ -255,12 +257,16 @@ fn try_get_factory_from_module(
         if let Some(modules) = modules {
             let factory = unsafe { IActivationFactory::from_raw(factory_ptr) };
             modules.retain_factory(class_name, &factory, &mut owned_module)?;
-            return Ok(Some(WinRTValue::Object(factory.into())));
+            return Ok(Some(unsafe {
+                WinRTValue::object_from_verified_abi(factory.into(), IActivationFactory::IID, true)
+            }));
         }
         // Success — keep the DLL loaded (don't FreeLibrary) so the factory
         // and any objects it creates remain valid for the process lifetime.
         let factory_unk = unsafe { IUnknown::from_raw(factory_ptr) };
-        return Ok(Some(WinRTValue::Object(factory_unk)));
+        return Ok(Some(unsafe {
+            WinRTValue::object_from_verified_abi(factory_unk, IActivationFactory::IID, true)
+        }));
     }
 
     if modules.is_some()
@@ -356,12 +362,14 @@ pub fn query_interface(
     obj: WinRTValue,
     iid: &windows_core::GUID,
 ) -> windows_core::Result<WinRTValue> {
-    let mut result = std::ptr::null_mut();
     let unk = obj.as_object().unwrap();
-    unsafe {
-        (unk.query(iid, &mut result)).ok()?;
-    }
-    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+    WinRTValue::query_interface(&unk, iid).map_err(|err| match err {
+        crate::result::Error::WindowsError(error) => error,
+        other => windows_core::Error::new(
+            windows_core::HRESULT(0x80004002_u32 as i32),
+            other.message(),
+        ),
+    })
 }
 
 #[cfg(test)]

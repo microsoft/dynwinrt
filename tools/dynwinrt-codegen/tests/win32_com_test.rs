@@ -1428,11 +1428,11 @@ fn param_type_mapping() {
     // JS body: the SetProgressState signature must include u32 (TBPFLAG's underlying) for the enum arg
     // Look for slot 10 invocation:
     assert!(
-        js.contains("method(10)"),
+        js.contains("_mITaskbarList3(10)"),
         ".js must call vtable slot 10 for SetProgressState"
     );
     assert!(
-        js.contains("method(9)"),
+        js.contains("_mITaskbarList3(9)"),
         ".js must call vtable slot 9 for SetProgressValue"
     );
 }
@@ -1680,9 +1680,13 @@ fn js_body_uses_cocreateinstance_and_correct_slots() {
     assert!(js.contains("Windows.Win32.UI.Shell.ITaskbarList3"));
 
     // Base-aware slots
-    assert!(js.contains("method(3)"), "HrInit slot 3");
-    assert!(js.contains("method(9)"), "SetProgressValue slot 9");
-    assert!(js.contains("method(10)"), "SetProgressState slot 10");
+    assert!(js.contains("_mITaskbarList3(3)"), "HrInit slot 3");
+    assert!(js.contains("_mITaskbarList3(9)"), "SetProgressValue slot 9");
+    assert!(
+        js.contains("_mITaskbarList3(10)"),
+        "SetProgressState slot 10"
+    );
+    assert!(!js.contains("new Proxy"), "must not emit Proxy");
 
     // Should NOT contain WinRT `.method(6)` for a user method (that would be
     // the IInspectable-rooted slot for the first user method).
@@ -1883,7 +1887,7 @@ fn qi_only_interface_has_no_create() {
 
     // Slot 3 for GetClassID (only method, IUnknown-rooted)
     assert!(
-        js.contains("method(3)"),
+        js.contains("_mIPersist(3)"),
         "IPersist.GetClassID must invoke slot 3:\n{}",
         js
     );
@@ -1968,6 +1972,14 @@ fn snapshot_itaskbarlist3() {
         ));
     }
 
+    if std::env::var_os("DYNWINRT_UPDATE_SNAPSHOTS").is_some() {
+        for (name, actual) in &generated {
+            let path = snapshot_dir.join(name);
+            fs::write(&path, actual)
+                .unwrap_or_else(|error| panic!("Failed to update {name}: {error}"));
+        }
+    }
+
     let mut mismatches = Vec::new();
     for (name, actual) in &generated {
         let path = snapshot_dir.join(name);
@@ -2018,6 +2030,10 @@ fn snapshot_ishelllinkw_native_pod() {
 
     for (name, actual) in [("IShellLinkW.js", out.js), ("IShellLinkW.d.ts", out.dts)] {
         let path = snapshot_dir.join(name);
+        if std::env::var_os("DYNWINRT_UPDATE_SNAPSHOTS").is_some() {
+            fs::write(&path, &actual)
+                .unwrap_or_else(|error| panic!("Failed to update {name}: {error}"));
+        }
         let expected = fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("Failed to read {}: {error}", path.display()));
         assert_eq!(
@@ -4578,7 +4594,7 @@ fn com_p0_interfaces_generate_with_exact_pointer_and_ownership_contracts() {
                 .contains("DynCom.mallocInspectionPointer(pv)")
             && !malloc_output
                 .js
-                .contains("didAlloc(pv) {\n        const _out = _IMalloc.method(7).invoke(this._obj, [DynCom.mallocAllocationPointer(this._obj, pv)])")
+                .contains("didAlloc(pv) {\n        const _out = _mIMalloc(7).invoke(this._obj, [DynCom.mallocAllocationPointer(this._obj, pv)])")
             && malloc_output
                 .js
                 .contains("DynCom.takeMallocAllocationPointer(this._obj, pv)")
@@ -5705,6 +5721,173 @@ fn generated_unsafe_preserves_direct_void_pointer_returns() {
         !js.contains("getBufferPointer(unsafeContract) {\n        _interface.method(3).invoke")
     );
     assert!(dts.contains("getBufferPointer(unsafeContract: UnsafeRawCall): DynComRawPointer"));
+}
+
+#[test]
+fn incremental_com_upgrade_preserves_com_runtime_abi_and_caches_new_slots() {
+    if !win32_available() {
+        eprintln!("Skipping: Win32 winmd not available");
+        return;
+    }
+    let output_dir = std::env::temp_dir().join(format!(
+        "dynwinrt-codegen-com-incremental-upgrade-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+
+    // 1. Generate ITaskbarList3 first (recording _com_runtime.js in .dynwinrt-com-manifest.json).
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.UI.Shell"),
+        "ITaskbarList3",
+        &output_dir,
+    );
+    let com_dir = output_dir.join("com");
+    let runtime_path = com_dir.join("_com_runtime.js");
+    let runtime_before = fs::read_to_string(&runtime_path).expect("read _com_runtime.js");
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(com_dir.join(".dynwinrt-com-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        manifest["roots"]["Windows.Win32.UI.Shell.ITaskbarList3"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("_com_runtime.js"))
+    );
+
+    // 2. Incrementally generate IShellLinkW into the same output directory.
+    run_codegen_command(
+        &win32_winmd(),
+        Some("Windows.Win32.UI.Shell"),
+        "IShellLinkW",
+        &output_dir,
+    );
+    let runtime_after = fs::read_to_string(&runtime_path).expect("read _com_runtime.js after");
+    assert_eq!(
+        runtime_before, runtime_after,
+        "_com_runtime.js must remain byte-identical across incremental COM generation"
+    );
+
+    let shell_link_path = com_dir.join("windows/win32/ui/shell/IShellLinkW.js");
+    let shell_link_js = fs::read_to_string(&shell_link_path).unwrap();
+    assert!(!shell_link_js.contains("_createLazyInterface"));
+    assert!(shell_link_js.contains("const _mIShellLinkW = (slot) =>"));
+
+    // 3. Execute BOTH a pre-P3 proxy-style _createLazyInterface caller AND the new
+    //    IShellLinkW _mIShellLinkW(slot) caller against the same _com_runtime.js.
+    use std::io::Write;
+    let node_script = format!(
+        r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const runtimeJs = fs.readFileSync({runtime_path:?}, 'utf8');
+const shellLinkJs = fs.readFileSync({shell_link_path:?}, 'utf8');
+
+let registerCalls = 0;
+let methodCalls = 0;
+let invokeCalls = 0;
+const stubUnsafe = {{
+  WinGuid: {{ parse: (s) => s }},
+  DynComMethodSig: class {{
+    addIn() {{ return this; }}
+    addNullableIn() {{ return this; }}
+    addOut() {{ return this; }}
+    addOptionalOut() {{ return this; }}
+    addInOut() {{ return this; }}
+    addNullableInOut() {{ return this; }}
+    addInputBuffer() {{ return this; }}
+    addCallerOutputBuffer() {{ return this; }}
+    addCoTaskMemOutputBuffer() {{ return this; }}
+    preserveHresult() {{ return this; }}
+    returnsVoid() {{ return this; }}
+    returns() {{ return this; }}
+  }},
+  DynCom: {{
+    pointerType: () => 'ptr',
+    coTaskMemPointerType: () => 'cotask*',
+    i32Type: () => 'i32',
+    u16Type: () => 'u16',
+    u32Type: () => 'u32',
+    wideStringType: () => 'wstr',
+    nativeStructPointerType: () => 'pod*',
+    i32: (v) => v,
+    toNumber: (v) => v,
+    bindComObject: () => {{}},
+    registerIUnknownInterface() {{
+      registerCalls += 1;
+      return {{
+        addMethodAt() {{ return this; }},
+        method(slot) {{
+          methodCalls += 1;
+          return {{ invoke() {{ invokeCalls += 1; return slot; }} }};
+        }},
+      }};
+    }},
+  }},
+  __registerComProjection() {{}},
+}};
+
+const comRuntime = {{}};
+new Function('exports', 'require', runtimeJs)(comRuntime, () => stubUnsafe);
+
+// Pre-P3 caller contract: _createLazyInterface returns [get, proxy] with proxy.method(slot).invoke(...)
+let legacyInit = 0;
+const [legacyGet, legacyProxy] = comRuntime._createLazyInterface(() => {{
+  legacyInit += 1;
+  return {{
+    method(slot) {{
+      return {{ invoke() {{ return 'legacy:' + slot; }} }};
+    }},
+  }};
+}});
+assert.equal(legacyInit, 0);
+assert.equal(legacyProxy.method(3).invoke(), 'legacy:3');
+assert.equal(legacyGet().method(5).invoke(), 'legacy:5');
+assert.equal(legacyInit, 1);
+
+// New P3 module contract: IShellLinkW registers lazily and caches _mIShellLinkW(slot)
+const shellLinkMod = {{}};
+new Function('exports', 'require', shellLinkJs)(shellLinkMod, (id) => {{
+  if (id.endsWith('_com_runtime.js')) return comRuntime;
+  if (id.includes('WIN32_FIND_DATAW')) return {{ _nativeLayout_WIN32_FIND_DATAW: '{{}}', createWIN32_FIND_DATAW: () => ({{}}) }};
+  if (id.includes('ITEMIDLIST')) return {{ _nativeLayout_ITEMIDLIST: '{{}}', createITEMIDLIST: () => ({{}}) }};
+  return stubUnsafe;
+}});
+assert.equal(registerCalls, 0);
+const raw = {{ cast() {{ return this; }}, release() {{}} }};
+const link = shellLinkMod.IShellLinkW._fromNative(raw);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(link.getShowCmd(), 14);
+assert.equal(registerCalls, 1);
+assert.equal(methodCalls, 1);
+assert.equal(invokeCalls, 3);
+"#,
+    );
+    let mut child = Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn node");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(node_script.as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    let _ = fs::remove_dir_all(&output_dir);
+    remove_com_generation_lock(&output_dir);
+    assert!(
+        result.status.success(),
+        "incremental COM upgrade runtime check failed:\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 #[test]

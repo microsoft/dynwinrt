@@ -171,7 +171,7 @@ impl WinRtImplementation {
         }
         self.identity
             .as_ref()
-            .map(|identity| WinRTValue::Object(identity.clone()))
+            .map(|identity| WinRTValue::object(identity.clone()))
             .ok_or_else(|| error(RO_E_CLOSED, "WinRT implementation owner has been released"))
     }
 

@@ -172,6 +172,10 @@ test('package facades exactly partition native exports', (t) => {
     'win32FunctionDll',
     'win32FunctionEntryPoint',
     'win32Invoke',
+    'win32InvokeU32',
+    'win32InvokeI32',
+    'win32InvokeBool32',
+    'win32InvokeVoid',
     'win32InvokeWithSubsystem',
     'win32ResultReturnValue',
     'win32ResultOutputs',
@@ -2764,16 +2768,40 @@ test('WinRT entrypoints reject Classic COM payloads instead of treating them as 
     t.throws(() => method.invokeScheduled(uriFactory, [sidecar]), { message: /Classic COM payload/ })
     t.throws(() => method.getString(sidecar), { message: /Classic COM payload/ })
     t.throws(() => method.getI32(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getU32(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getI64(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getU64(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getF32(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getF64(sidecar), { message: /Classic COM payload/ })
     t.throws(() => method.getBool(sidecar), { message: /Classic COM payload/ })
     t.throws(() => method.getObj(sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.getStringOnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => method.getI32OnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => method.getBoolOnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => method.getU32OnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => method.getF64OnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
+    t.throws(() => method.getObjOnIid(sidecar, factoryIid), { message: /Classic COM payload/ })
     t.throws(() => method.setHstring(sidecar, 'x'), { message: /Classic COM payload/ })
     t.throws(() => method.setBool(sidecar, true), { message: /Classic COM payload/ })
     t.throws(() => method.setI32(sidecar, 1), { message: /Classic COM payload/ })
     t.throws(() => method.setU32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => method.setI64(sidecar, 1n), { message: /Classic COM payload/ })
+    t.throws(() => method.setU64(sidecar, 1n), { message: /Classic COM payload/ })
     t.throws(() => method.setF32(sidecar, 1.5), { message: /Classic COM payload/ })
     t.throws(() => method.setF64(sidecar, 1.5), { message: /Classic COM payload/ })
+    t.throws(() => method.setObj(sidecar, uriFactory), { message: /Classic COM payload/ })
+    t.throws(() => method.setObj(uriFactory, sidecar), { message: /Classic COM payload/ })
     t.throws(() => method.invokeHstring(sidecar, 'x'), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeHstringToString(sidecar, 'x'), { message: /Classic COM payload/ })
+    t.throws(() => method.invoke2Hstring(sidecar, 'a', 'b'), { message: /Classic COM payload/ })
     t.throws(() => method.invokeI32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeU32(sidecar, 1), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeF64(sidecar, 1.5), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeBool(sidecar, true), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeObj(sidecar, uriFactory), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeObj(uriFactory, sidecar), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeObjToBool(sidecar, uriFactory), { message: /Classic COM payload/ })
+    t.throws(() => method.invokeObjToBool(uriFactory, sidecar), { message: /Classic COM payload/ })
     t.throws(() => rawGetString(method, sidecar), { message: /Classic COM payload/ })
     t.throws(() => rawGetI32(method, sidecar), { message: /Classic COM payload/ })
   }
@@ -2842,6 +2870,19 @@ test('strict numeric validation, float toNumber(), setI64 number support, and ca
     t.throws(() => method.setI32(target, invalid), { message: /i32 range/ })
     t.throws(() => method.invokeI32(target, invalid), { message: /i32 range/ })
   }
+  for (const invalid of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 32]) {
+    t.throws(() => method.setU32(target, invalid), { message: /u32 range/ })
+    t.throws(() => method.invokeU32(target, invalid), { message: /u32 range/ })
+  }
+  for (const invalid of [1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    t.throws(() => method.setI64(target, invalid), { message: /safe integer/ })
+    t.throws(() => method.setU64(target, invalid), { message: /safe integer/ })
+  }
+  t.throws(() => method.setI64(target, 1n << 63n), { message: /signed 64-bit/ })
+  t.throws(() => method.setI64(target, -(1n << 63n) - 1n), { message: /signed 64-bit/ })
+  t.throws(() => method.setU64(target, -1), { message: /safe integer/ })
+  t.throws(() => method.setU64(target, -1n), { message: /unsigned 64-bit/ })
+  t.throws(() => method.setU64(target, 1n << 64n), { message: /unsigned 64-bit/ })
   for (const overflow of [3.5e38, -3.5e38]) {
     t.throws(() => method.setF32(target, overflow), { message: /f32 range/ })
   }

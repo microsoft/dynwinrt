@@ -90,6 +90,7 @@ impl TypeHandle {
     // -----------------------------------------------------------------------
 
     /// Get a MethodHandle by vtable index (6 = first user method).
+    #[inline]
     pub fn method(&self, vtable_index: usize) -> Option<MethodHandle> {
         match self.kind {
             TypeKind::Interface(iid) => self.table.method_by_vtable_index(&iid, vtable_index),
@@ -141,14 +142,14 @@ impl TypeHandle {
         match self.kind {
             kind if kind.is_com_pointer() => true,
             TypeKind::ArrayOfIUnknown => true,
-            TypeKind::Struct(_) => (0..self.field_count())
-                .any(|index| self.field_type(index).contains_com_references()),
+            TypeKind::Struct(id) => self.table.struct_contains_com_refs(id),
             TypeKind::Array(_) => self.array_element_type().contains_com_references(),
             _ => false,
         }
     }
 
     /// Create a zero-initialized ValueTypeData. Only valid for Struct types.
+    #[inline]
     pub fn default_value(&self) -> ValueTypeData {
         ValueTypeData::new(self)
     }
@@ -364,6 +365,12 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw output pointer into a `WinRTValue`.
+    ///
+    /// For COM object types, always returns a fail-closed `WinRTValue::Object`
+    /// with unknown provenance (`known_iid == GUID::zeroed()`,
+    /// `is_inspectable == false`) so caller-authored method signatures and
+    /// external callers never fabricate verified provenance without `QueryInterface`.
     pub fn from_out(&self, ptr: *mut std::ffi::c_void) -> crate::result::Result<WinRTValue> {
         unsafe {
             match self.kind {
@@ -390,7 +397,7 @@ impl TypeHandle {
                     if ptr.is_null() {
                         Ok(WinRTValue::Null)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -410,7 +417,7 @@ impl TypeHandle {
                         let iid = self.iid().unwrap();
                         make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                     } else {
-                        Ok(WinRTValue::Object(IUnknown::from_raw(ptr)))
+                        Ok(WinRTValue::object(IUnknown::from_raw(ptr)))
                     }
                 }
 
@@ -439,6 +446,12 @@ impl TypeHandle {
         }
     }
 
+    /// Convert a raw `AbiValue` output into a `WinRTValue`.
+    ///
+    /// For COM object types, always returns a fail-closed `WinRTValue::Object`
+    /// with unknown provenance (`known_iid == GUID::zeroed()`,
+    /// `is_inspectable == false`) so caller-authored method signatures and
+    /// external callers never fabricate verified provenance without `QueryInterface`.
     pub fn from_out_value(&self, out: &AbiValue) -> crate::result::Result<WinRTValue> {
         use crate::result::Error;
         match (self.kind, out) {
@@ -477,7 +490,7 @@ impl TypeHandle {
                 if p.is_null() {
                     Ok(WinRTValue::Null)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 
@@ -499,7 +512,7 @@ impl TypeHandle {
                     let iid = self.iid().unwrap();
                     make_async_value_from_kind(raw, generic_def, iid, &args, &self.table)
                 } else {
-                    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(*p) }))
+                    Ok(WinRTValue::object(unsafe { IUnknown::from_raw(*p) }))
                 }
             }
 

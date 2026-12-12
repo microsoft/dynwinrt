@@ -273,6 +273,17 @@ pub fn try_create_delegate_with_signature(
         .map_err(Into::into)
 }
 
+/// Create an IUnknown-rooted slot-3 delegate from a complete WinRT signature
+/// and wrap it in a fail-closed unverified `WinRTValue::Object`.
+pub fn try_create_delegate_value_with_signature(
+    iid: GUID,
+    signature: MethodSignature,
+    policy: DelegateThreadingPolicy,
+    callback: SignatureDelegateCallback,
+) -> crate::result::Result<WinRTValue> {
+    try_create_delegate_with_signature(iid, signature, policy, callback).map(WinRTValue::object)
+}
+
 pub(super) fn create_legacy(
     iid: GUID,
     types: Vec<crate::TypeHandle>,
@@ -515,7 +526,7 @@ mod tests {
         )
         .unwrap();
         let raw = delegate.as_raw();
-        *retained.lock().unwrap() = Some(WinRTValue::Object(delegate));
+        *retained.lock().unwrap() = Some(WinRTValue::object(delegate));
         let vtable = unsafe { *raw.cast::<*const ResultVtbl>() };
         let mut output = -1;
         unsafe { ((*vtable).invoke)(raw, &mut output) }

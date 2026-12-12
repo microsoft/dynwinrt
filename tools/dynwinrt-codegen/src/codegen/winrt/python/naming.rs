@@ -45,6 +45,14 @@ pub(crate) enum PythonSupportSymbol {
     UnsupportedInterfaceBase,
     ImplementableInterfaceBase,
     ActivationFactory,
+    ActivateInstance,
+    CachedFactory,
+    BindMethod,
+    MakeSlotGetter,
+    MakeSharedSlotGetter,
+    MakeLazyGetattr,
+    LazyReg,
+    ExactWrap,
     CtorError,
     BoxReference,
     UnboxReference,
@@ -82,6 +90,14 @@ impl PythonSupportSymbol {
             Self::UnsupportedInterfaceBase => "_UnsupportedInterfaceBase",
             Self::ImplementableInterfaceBase => "_ImplementableInterfaceBase",
             Self::ActivationFactory => "_dynwinrt_activation_factory",
+            Self::ActivateInstance => "_dynwinrt_activate_instance",
+            Self::CachedFactory => "_dynwinrt_cached_factory",
+            Self::BindMethod => "_dynwinrt_bind_method",
+            Self::MakeSlotGetter => "_dynwinrt_make_slot_getter",
+            Self::MakeSharedSlotGetter => "_dynwinrt_make_shared_slot_getter",
+            Self::MakeLazyGetattr => "_dynwinrt_make_lazy_getattr",
+            Self::LazyReg => "_dynwinrt_lazy_reg",
+            Self::ExactWrap => "_dynwinrt_exact_wrap",
             Self::CtorError => "_dynwinrt_ctor_error",
             Self::BoxReference => "_dynwinrt_box_reference",
             Self::UnboxReference => "_dynwinrt_unbox_reference",
@@ -658,6 +674,7 @@ pub struct PythonProjectionContext {
     delegate_invokes: Arc<HashMap<PythonTypeIdentity, MethodMeta>>,
     callable_delegates: Arc<HashSet<PythonTypeIdentity>>,
     unsealed_classes: Arc<HashSet<PythonTypeIdentity>>,
+    sealed_default_iids: Arc<HashMap<PythonTypeIdentity, String>>,
 }
 
 impl PythonProjectionContext {
@@ -810,6 +827,7 @@ impl PythonProjectionContext {
             delegate_invokes: Arc::default(),
             callable_delegates: Arc::default(),
             unsealed_classes: Arc::default(),
+            sealed_default_iids: Arc::default(),
         })
     }
 
@@ -1066,8 +1084,12 @@ impl PythonProjectionContext {
                 );
             }
         }
+        let mut registration_identities = Vec::new();
         for (identity, role) in registrations {
             let identity = self.normalize_identity(&identity);
+            if role.is_registration() {
+                registration_identities.push(identity.clone());
+            }
             symbols.insert(
                 (identity.clone(), role),
                 context.symbol_reference(&identity, role),
@@ -1128,6 +1150,50 @@ impl PythonProjectionContext {
         for identity in iid_owners {
             reserved.insert(format!("IID_{}", context.reference_name(&identity)));
         }
+        // Reserve all four lazy registration helper names (`_c_<Base>`,
+        // `_s_<Base>`, `_get_<Base>`, `_m_<Base>`) so no custom interface name
+        // (e.g., `IFoo` vs `IFooM` or `c_IFoo`) or support symbol can collide.
+        let mut seen_reg_identities = HashSet::new();
+        for identity in registration_identities {
+            if !seen_reg_identities.insert(identity.clone()) {
+                continue;
+            }
+            let current = context.symbol_reference(&identity, PythonSymbol::Registration);
+            let helper_names = |reg_var: &str| {
+                let base = reg_var.strip_prefix('_').unwrap_or(reg_var);
+                [
+                    format!("_c_{base}"),
+                    format!("_s_{base}"),
+                    format!("_get_{base}"),
+                    format!("_m_{base}"),
+                ]
+            };
+            let current_helpers = helper_names(&current);
+            if current_helpers.iter().any(|h| reserved.contains(h)) {
+                let candidate = PythonSymbol::Registration.named(&semantic_qualifier(&identity));
+                let mut name = candidate.clone();
+                let mut index = 0;
+                loop {
+                    let helpers = helper_names(&name);
+                    if !reserved.contains(&name) && helpers.iter().all(|h| !reserved.contains(h)) {
+                        reserved.insert(name.clone());
+                        reserved.extend(helpers);
+                        context
+                            .to_mut()
+                            .module_symbols
+                            .insert((identity.clone(), PythonSymbol::Registration), name);
+                        break;
+                    }
+                    name = format!(
+                        "{candidate}_{:016x}_{index}",
+                        stable_module_hash(&identity.canonical_key())
+                    );
+                    index += 1;
+                }
+            } else {
+                reserved.extend(current_helpers);
+            }
+        }
         // Support imports yield to metadata declarations and their allocated roles.
         for helper in [
             PythonSupportSymbol::ObjectInput,
@@ -1157,6 +1223,14 @@ impl PythonProjectionContext {
             PythonSupportSymbol::UnsupportedInterfaceBase,
             PythonSupportSymbol::ImplementableInterfaceBase,
             PythonSupportSymbol::ActivationFactory,
+            PythonSupportSymbol::ActivateInstance,
+            PythonSupportSymbol::CachedFactory,
+            PythonSupportSymbol::BindMethod,
+            PythonSupportSymbol::MakeSlotGetter,
+            PythonSupportSymbol::MakeSharedSlotGetter,
+            PythonSupportSymbol::MakeLazyGetattr,
+            PythonSupportSymbol::LazyReg,
+            PythonSupportSymbol::ExactWrap,
             PythonSupportSymbol::CtorError,
             PythonSupportSymbol::BoxReference,
             PythonSupportSymbol::UnboxReference,
@@ -1355,11 +1429,63 @@ impl PythonProjectionContext {
             }
         }
         Arc::make_mut(&mut self.unsealed_classes).extend(unsealed);
+        let unsealed_ref = &self.unsealed_classes;
+        let sealed = Arc::make_mut(&mut self.sealed_default_iids);
+        sealed.retain(|id, _| !unsealed_ref.contains(id));
+        for class in classes {
+            if !class.is_sealed
+                || class.is_composable()
+                || !super::has_native_projector(class)
+                || super::collections::stock_json_class_contract(class).is_some()
+            {
+                continue;
+            }
+            let Some(default_iface) = class.default_interface.as_ref() else {
+                continue;
+            };
+            if default_iface.iid.is_empty() {
+                continue;
+            }
+            let identity = TypeIdentity::named(
+                TypeIdentityKind::Class,
+                class.namespace.clone(),
+                class.name.clone(),
+            );
+            if !unsealed_ref.contains(&identity) {
+                sealed.insert(identity, default_iface.iid.clone());
+            }
+        }
     }
 
     pub(crate) fn is_unsealed_class(&self, typ: &TypeMeta) -> bool {
         matches!(typ, TypeMeta::RuntimeClass { .. })
             && self.unsealed_classes.contains(&self.identity_for_type(typ))
+    }
+
+    pub(crate) fn can_use_exact_sealed_return(&self, typ: &TypeMeta) -> bool {
+        let TypeMeta::RuntimeClass {
+            default_interface: Some(default_interface),
+            ..
+        } = typ
+        else {
+            return false;
+        };
+        let TypeMeta::Interface { iid, .. } = default_interface.as_ref() else {
+            return false;
+        };
+        if iid.is_empty() {
+            return false;
+        }
+        let identity = self.identity_for_type(typ);
+        !self.unsealed_classes.contains(&identity)
+            && self
+                .sealed_default_iids
+                .get(&identity)
+                .is_some_and(|default_iid| default_iid.eq_ignore_ascii_case(iid))
+    }
+
+    pub(crate) fn is_unsealed_class_identity(&self, identity: &PythonTypeIdentity) -> bool {
+        self.unsealed_classes.contains(identity)
     }
 
     /// Record the `Invoke` signatures, with generic arguments substituted, of

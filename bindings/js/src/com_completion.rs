@@ -1007,8 +1007,8 @@ fn dispatch(token: u64, env: sys::napi_env) -> napi::Result<()> {
       }
       .map_err(|error| CompletionError::contract("projection", error.to_string()))?;
       unsafe {
-        crate::native_class_ref::with_mut::<DynWinRTValue, _>(env, value, |wrapped| {
-          *wrapped.winrt_mut() = dynwinrt::WinRTValue::Object(object);
+        crate::native_class_ref::with_ref::<DynWinRTValue, _>(env, value, |wrapped| {
+          let _ = wrapped.replace_winrt(dynwinrt::WinRTValue::object(object))?;
           wrapped.bind_current_com_apartment()
         })
       }

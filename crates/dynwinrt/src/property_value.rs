@@ -295,7 +295,7 @@ pub(crate) fn box_hstring_property_value(value: &HSTRING) -> Result<WinRTValue> 
     let boxed: IInspectable =
         call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(value))
             .map_err(Error::WindowsError)?;
-    Ok(WinRTValue::Object(boxed.into()))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(boxed.into(), IInspectable::IID, true) })
 }
 
 /// Boxes `data` as a system `Windows.Foundation.PropertyValue`.
@@ -384,7 +384,7 @@ pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
         PropertyValueData::SizeArray(values) => call_pv_array!(factory, CreateSizeArray, values),
         PropertyValueData::RectArray(values) => call_pv_array!(factory, CreateRectArray, values),
     }?;
-    Ok(WinRTValue::Object(boxed.into()))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(boxed.into(), IInspectable::IID, true) })
 }
 
 #[cfg(test)]
@@ -398,7 +398,7 @@ mod tests {
     const E_NOTIMPL: HRESULT = HRESULT(0x80004001_u32 as i32);
 
     fn as_value<T: Interface>(value: &T) -> WinRTValue {
-        WinRTValue::Object(value.cast().expect("WinRT object as IUnknown"))
+        WinRTValue::object(value.cast().expect("WinRT object as IUnknown"))
     }
 
     fn samples() -> Vec<PropertyValueData> {

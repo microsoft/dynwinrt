@@ -204,7 +204,7 @@ fn newly_dispatched_methods_end_with_their_guard_free_legacy_tier() {
             "count_async",
             "count",
             "_count_async_10",
-            "DynWinRTValue.from_i32(count)",
+            ".set_i32(self._obj, count)",
         ),
         (
             "load_async",
@@ -615,7 +615,7 @@ fn real_classes_project_overloads_under_documented_clr_names() {
         "the canonical implementation should be defined once:\n{runtime}"
     );
     assert!(
-        runtime.contains("return _INumberFormatter2.method(6)"),
+        runtime.contains("return (_s_INumberFormatter2[6] or _m_INumberFormatter2(6))"),
         "{runtime}"
     );
 }
@@ -713,10 +713,8 @@ fn real_former_standalone_names_keep_calling_their_own_overload() {
     );
     let body = member_body(&runtime, &target);
     assert!(
-        body.contains(&format!(
-            "_INumberFormatter.method({})",
-            unsigned.vtable_index
-        )) && body.contains("DynWinRTValue.from_u64(value)"),
+        body.contains(&format!("_m_INumberFormatter({})", unsigned.vtable_index))
+            && body.contains("DynWinRTValue.from_u64(value)"),
         "{body}"
     );
     let stub = common::generate_interface_stub(formatter, &HashSet::new(), &HashSet::new());
@@ -743,7 +741,7 @@ fn real_former_standalone_names_keep_calling_their_own_overload() {
     let body = member_body(&runtime, &target);
     assert!(
         body.contains(&format!(
-            "_IPropertyMetadataStatics.method({})",
+            "_m_IPropertyMetadataStatics({})",
             with_default.vtable_index
         )) && body.contains("_dynwinrt_box_object_input(default_value, _temps)"),
         "{body}"

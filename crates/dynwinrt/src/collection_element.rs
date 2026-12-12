@@ -490,6 +490,107 @@ impl ElementSpec {
         }
     }
 
+    pub(crate) fn supports_map_hash_index(&self) -> bool {
+        if self.eq_fields.is_empty() {
+            matches!(self.word_kind(), Some(WordKind::HString | WordKind::Value))
+        } else {
+            self.eq_fields.len() == 1
+                && matches!(
+                    self.eq_fields[0].kind,
+                    EqFieldKind::U8
+                        | EqFieldKind::U16
+                        | EqFieldKind::U32
+                        | EqFieldKind::U64
+                        | EqFieldKind::F32
+                        | EqFieldKind::F64
+                        | EqFieldKind::Guid
+                )
+        }
+    }
+
+    unsafe fn hash_single_eq_field<H: std::hash::Hasher>(
+        field: EqFieldOp,
+        bytes: &[u8],
+        hasher: &mut H,
+    ) -> bool {
+        use std::hash::Hash;
+        match field.kind {
+            EqFieldKind::U8 => bytes[field.offset].hash(hasher),
+            EqFieldKind::U16 => u16::from_ne_bytes(field.read(bytes)).hash(hasher),
+            EqFieldKind::U32 => u32::from_ne_bytes(field.read(bytes)).hash(hasher),
+            EqFieldKind::U64 => u64::from_ne_bytes(field.read(bytes)).hash(hasher),
+            EqFieldKind::F32 => {
+                let value = f32::from_ne_bytes(field.read(bytes));
+                if value.is_nan() {
+                    return false;
+                }
+                let canonical = if value == 0.0 { 0u32 } else { value.to_bits() };
+                canonical.hash(hasher);
+            }
+            EqFieldKind::F64 => {
+                let value = f64::from_ne_bytes(field.read(bytes));
+                if value.is_nan() {
+                    return false;
+                }
+                let canonical = if value == 0.0 { 0u64 } else { value.to_bits() };
+                canonical.hash(hasher);
+            }
+            EqFieldKind::Guid => bytes[field.offset..field.offset + 16].hash(hasher),
+            EqFieldKind::HString | EqFieldKind::ComPointer => return false,
+        }
+        true
+    }
+
+    pub(crate) unsafe fn hash_word(
+        &self,
+        word: usize,
+        state: &std::collections::hash_map::RandomState,
+    ) -> Option<u64> {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let mut hasher = state.build_hasher();
+        if !self.eq_fields.is_empty() {
+            debug_assert_eq!(self.eq_fields.len(), 1);
+            let bytes = word.to_ne_bytes();
+            if !Self::hash_single_eq_field(self.eq_fields[0], &bytes, &mut hasher) {
+                return None;
+            }
+            return Some(hasher.finish());
+        }
+        match self.word_kind() {
+            Some(WordKind::HString) => {
+                if word == 0 {
+                    (&[] as &[u16]).hash(&mut hasher);
+                } else {
+                    let ptr = word as *mut c_void;
+                    let hstr: &HSTRING = &*(&ptr as *const *mut c_void as *const HSTRING);
+                    let wide: &[u16] = hstr;
+                    wide.hash(&mut hasher);
+                }
+                Some(hasher.finish())
+            }
+            Some(WordKind::Value) => {
+                normalize_value_word(word, self.layout.size()).hash(&mut hasher);
+                Some(hasher.finish())
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) unsafe fn hash_bytes(
+        &self,
+        bytes: &[u8],
+        state: &std::collections::hash_map::RandomState,
+    ) -> Option<u64> {
+        use std::hash::{BuildHasher, Hasher};
+        debug_assert_eq!(bytes.len(), self.layout.size());
+        debug_assert_eq!(self.eq_fields.len(), 1);
+        let mut hasher = state.build_hasher();
+        if !Self::hash_single_eq_field(self.eq_fields[0], bytes, &mut hasher) {
+            return None;
+        }
+        Some(hasher.finish())
+    }
+
     pub(crate) unsafe fn words_equal(&self, left: usize, right: usize) -> bool {
         if !self.eq_fields.is_empty() {
             let left_bytes = left.to_ne_bytes();
@@ -1003,14 +1104,14 @@ impl ElementPlan {
             if item.is_null_object() {
                 return Ok(ValidatedInput::Object(None));
             }
-            let Some(WinRTValue::Object(object)) =
-                crate::native_call::coerce_input_object(&self.typ, item)?
-            else {
+            let coerced = crate::native_call::coerce_input_object(&self.typ, item)?;
+            let effective = coerced.as_ref().unwrap_or(item);
+            let WinRTValue::Object(object) = effective else {
                 return Err(Error::InvalidCollectionValue(
                     "an object implementing the declared interface",
                 ));
             };
-            return Ok(ValidatedInput::Object(Some(object)));
+            return Ok(ValidatedInput::Object(Some(object.as_unknown().clone())));
         }
         if self.spec.is_hstring() {
             let WinRTValue::HString(value) = item else {
@@ -2041,6 +2142,49 @@ impl ElementStorage {
                 .position(|&stored| spec.words_equal(stored, word)),
             (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.position(ptr),
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::position"),
+        }
+    }
+
+    pub(crate) fn supports_map_hash_index(&self) -> bool {
+        self.spec().supports_map_hash_index()
+    }
+
+    pub(crate) unsafe fn hash_map_key(
+        &self,
+        needle: BorrowedItem,
+        state: &std::collections::hash_map::RandomState,
+    ) -> Option<u64> {
+        match (self, needle) {
+            (Self::Words { spec, .. }, BorrowedItem::Word(word)) => spec.hash_word(word, state),
+            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+                let slice = std::slice::from_raw_parts(ptr, buf.stride());
+                buf.spec.hash_bytes(slice, state)
+            }
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::hash_map_key"),
+        }
+    }
+
+    pub(crate) unsafe fn hash_map_key_at(
+        &self,
+        index: usize,
+        state: &std::collections::hash_map::RandomState,
+    ) -> Option<u64> {
+        match self {
+            Self::Words { items, spec } => spec.hash_word(items[index], state),
+            Self::Aligned(buf) => buf.spec.hash_bytes(buf.as_slice(index), state),
+        }
+    }
+
+    pub(crate) unsafe fn key_equals_at(&self, index: usize, needle: BorrowedItem) -> bool {
+        match (self, needle) {
+            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
+                spec.words_equal(items[index], word)
+            }
+            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+                let slice = std::slice::from_raw_parts(ptr, buf.stride());
+                buf.spec.bytes_equal(buf.as_slice(index), slice)
+            }
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::key_equals_at"),
         }
     }
 

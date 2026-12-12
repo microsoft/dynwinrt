@@ -248,7 +248,12 @@ fn run(program: &str, args: &[&str], input: &str) -> String {
 #[test]
 fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     let [js, dts, py, pyi] = generated(&fixture());
-    assert!(js.contains("signature: new DynWinRtMethodSig().addOut(DynWinRtType.hstring()).addIn(DynWinRtType.arrayType(DynWinRtType.i32())).addOutFill(DynWinRtType.arrayType(DynWinRtType.i32())).addOut(DynWinRtType.boolType())"), "{js}");
+    assert!(
+        js.contains("const _sig = () => new DynWinRtMethodSig();")
+            && js.contains("const _T = DynWinRtType;"),
+        "{js}"
+    );
+    assert!(js.contains("signature: _sig().addOut(_T.hstring()).addIn(_T.arrayType(_T.i32())).addOutFill(_T.arrayType(_T.i32())).addOut(_T.boolType())"), "{js}");
     assert!(py.contains("(8, \"Transform\", \"transform\", 2, lambda: DynWinRTMethodSig().add_out(DynWinRTType.hstring()).add_in(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out_fill(DynWinRTType.array_type(DynWinRTType.i32_type())).add_out(DynWinRTType.bool_type()),"), "{py}");
     assert!(dts.contains("transform(values: (number)[], bufferCapacity: number): { label: string; buffer: (number)[]; result: boolean }"), "{dts}");
     assert!(dts.contains("getTitle(): string") && dts.contains("setTitle(value: string): void"));
@@ -923,6 +928,9 @@ binding.release_projected = release_projected
 exec(payload['handle'], binding.__dict__)
 runtime.DynWinRTImplementationDescriptor = binding.DynWinRTImplementationDescriptor
 runtime.DynWinRTImplementationHandle = binding.DynWinRTImplementationHandle
+_bind_start = payload['support'].index('_FULL_METHOD_HANDLE_TYPE = None')
+_bind_end = payload['support'].index('_IID_IActivationFactory =')
+exec(payload['support'][_bind_start:_bind_end], runtime.__dict__)
 exec('import inspect as _implementation_inspect' + payload['support'].split('import inspect as _implementation_inspect', 1)[1], runtime.__dict__)
 package = types.ModuleType('generated'); package.__path__ = []
 sys.modules.update({'generated': package, 'generated._runtime': runtime, 'dynwinrt': binding})

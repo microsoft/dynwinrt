@@ -16,7 +16,8 @@ use crate::value::{AsyncInfo, WinRTValue};
 
 mod signature;
 pub use signature::{
-    DelegateThreadingPolicy, SignatureDelegateCallback, try_create_delegate_with_signature,
+    DelegateThreadingPolicy, SignatureDelegateCallback, try_create_delegate_value_with_signature,
+    try_create_delegate_with_signature,
 };
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
@@ -28,6 +29,8 @@ fn delegate_creation_error(code: HRESULT, message: impl AsRef<str>) -> crate::re
 }
 
 fn validate_delegate_iid(iid: GUID) -> windows_core::Result<()> {
+    const IID_IBUFFER_BYTE_ACCESS: GUID = GUID::from_u128(0x905a0fef_bc53_11df_8c49_001e4fc686da);
+
     if [
         GUID::zeroed(),
         IUnknown::IID,
@@ -36,6 +39,12 @@ fn validate_delegate_iid(iid: GUID) -> windows_core::Result<()> {
         windows_core::imp::IMarshal::IID,
         windows_core::imp::IWeakReferenceSource::IID,
         windows_core::imp::IWeakReference::IID,
+        windows::Win32::System::WinRT::IActivationFactory::IID,
+        IAsyncInfo::IID,
+        crate::metadata_table::IASYNC_ACTION,
+        IID_IBUFFER_BYTE_ACCESS,
+        crate::memory_buffer::IID_IMEMORY_BUFFER_BYTE_ACCESS,
+        crate::interop::IID_IINITIALIZE_WITH_WINDOW,
     ]
     .contains(&iid)
     {
@@ -416,7 +425,7 @@ fn marshal_abi_ptr(raw: *mut c_void, typ: &TypeHandle) -> Result<WinRTValue, HRE
                 Ok(WinRTValue::Null)
             } else {
                 let obj = unsafe { IUnknown::from_raw_borrowed(&raw) }.unwrap();
-                Ok(WinRTValue::Object(obj.clone()))
+                Ok(WinRTValue::object(obj.clone()))
             }
         }
         TypeKind::IAsyncAction
@@ -532,7 +541,7 @@ pub fn try_create_delegate_value(
     param_types: Vec<TypeHandle>,
     callback: DelegateCallback,
 ) -> crate::result::Result<WinRTValue> {
-    try_create_delegate(delegate_iid, param_types, callback).map(WinRTValue::Object)
+    try_create_delegate(delegate_iid, param_types, callback).map(WinRTValue::object)
 }
 
 /// Convenience: create a delegate and wrap as WinRTValue::Object.
@@ -886,6 +895,8 @@ mod tests {
 
     #[test]
     fn delegate_creation_rejects_reserved_iids_across_both_backends() {
+        const IID_IBUFFER_BYTE_ACCESS: GUID =
+            GUID::from_u128(0x905a0fef_bc53_11df_8c49_001e4fc686da);
         let table = MetadataTable::new();
         let reserved = [
             GUID::zeroed(),
@@ -895,6 +906,12 @@ mod tests {
             windows_core::imp::IMarshal::IID,
             windows_core::imp::IWeakReferenceSource::IID,
             windows_core::imp::IWeakReference::IID,
+            windows::Win32::System::WinRT::IActivationFactory::IID,
+            IAsyncInfo::IID,
+            crate::metadata_table::IASYNC_ACTION,
+            IID_IBUFFER_BYTE_ACCESS,
+            crate::memory_buffer::IID_IMEMORY_BUFFER_BYTE_ACCESS,
+            crate::interop::IID_IINITIALIZE_WITH_WINDOW,
         ];
         for iid in reserved {
             let fast = try_create_delegate(iid, vec![], Box::new(|_| HRESULT(0)));
@@ -902,6 +919,12 @@ mod tests {
             assert!(
                 fast_err.message().contains("resolved delegate IID"),
                 "{iid:?}: {fast_err:?}"
+            );
+
+            let fast_val = try_create_delegate_value(iid, vec![], Box::new(|_| HRESULT(0)));
+            assert!(
+                fast_val.is_err(),
+                "try_create_delegate_value must reject reserved IID {iid:?}"
             );
 
             let planned = try_create_delegate(
@@ -926,6 +949,17 @@ mod tests {
             assert!(
                 sig_err.message().contains("resolved delegate IID"),
                 "{iid:?}: {sig_err:?}"
+            );
+
+            let sig_val = try_create_delegate_value_with_signature(
+                iid,
+                crate::MethodSignature::new(&table),
+                DelegateThreadingPolicy::Agile,
+                Box::new(|_| Ok(Vec::new())),
+            );
+            assert!(
+                sig_val.is_err(),
+                "try_create_delegate_value_with_signature must reject reserved IID {iid:?}"
             );
         }
     }

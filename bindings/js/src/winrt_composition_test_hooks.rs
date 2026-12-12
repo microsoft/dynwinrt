@@ -75,8 +75,7 @@ pub fn winrt_composition_test_probe_interfaces(
   use windows::Win32::System::WinRT::{IWeakReference, IWeakReferenceSource};
 
   let object = value
-    .checked_winrt_value()?
-    .as_object()
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Expected a WinRT object"))?;
 
   let query_ok = |iid: &GUID| -> bool {
@@ -140,11 +139,12 @@ fn query_panel_interface(value: &WinRTValue) -> napi::Result<windows_core::IUnkn
 
 #[napi]
 pub fn winrt_composition_test_retain(value: &DynWinRTValue) -> napi::Result<()> {
-  let panel = query_panel_interface(value.checked_winrt_value()?)?;
+  let winrt = value.clone_checked_winrt_value()?;
+  let panel = query_panel_interface(&winrt)?;
   let previous = RETAINED_PANEL
     .lock()
     .unwrap()
-    .replace(WinRTValue::Object(panel));
+    .replace(WinRTValue::object(panel));
   drop(previous);
   Ok(())
 }
@@ -249,7 +249,7 @@ impl TestComposablePanelFixture {
   #[napi]
   pub fn factory(&self) -> DynWinRTValue {
     let factory = create_mock_panel_factory(self.protected_only, self.metrics.clone());
-    DynWinRTValue::new(WinRTValue::Object(factory))
+    DynWinRTValue::new(WinRTValue::object(factory))
   }
 
   #[napi]

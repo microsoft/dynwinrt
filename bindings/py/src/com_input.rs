@@ -119,7 +119,12 @@ pub(crate) fn parse_bool_strict(value: &Bound<'_, PyAny>, name: &str) -> PyResul
 }
 
 pub(crate) fn parse_i8(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i8> {
-    extract_index(value, name)?.extract::<i8>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<i8>()
+    } else {
+        extract_index(value, name)?.extract::<i8>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in signed 8-bit integer ({}..={})",
             i8::MIN,
@@ -129,7 +134,12 @@ pub(crate) fn parse_i8(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i8> {
 }
 
 pub(crate) fn parse_u8(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u8> {
-    extract_index(value, name)?.extract::<u8>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<u8>()
+    } else {
+        extract_index(value, name)?.extract::<u8>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in unsigned 8-bit integer (0..={})",
             u8::MAX
@@ -138,7 +148,12 @@ pub(crate) fn parse_u8(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u8> {
 }
 
 pub(crate) fn parse_i16(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i16> {
-    extract_index(value, name)?.extract::<i16>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<i16>()
+    } else {
+        extract_index(value, name)?.extract::<i16>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in signed 16-bit integer ({}..={})",
             i16::MIN,
@@ -148,7 +163,12 @@ pub(crate) fn parse_i16(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i16> {
 }
 
 pub(crate) fn parse_u16(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u16> {
-    extract_index(value, name)?.extract::<u16>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<u16>()
+    } else {
+        extract_index(value, name)?.extract::<u16>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in unsigned 16-bit integer (0..={})",
             u16::MAX
@@ -157,7 +177,12 @@ pub(crate) fn parse_u16(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u16> {
 }
 
 pub(crate) fn parse_i32(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i32> {
-    extract_index(value, name)?.extract::<i32>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<i32>()
+    } else {
+        extract_index(value, name)?.extract::<i32>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in signed 32-bit integer ({}..={})",
             i32::MIN,
@@ -167,7 +192,12 @@ pub(crate) fn parse_i32(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i32> {
 }
 
 pub(crate) fn parse_u32(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u32> {
-    extract_index(value, name)?.extract::<u32>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<u32>()
+    } else {
+        extract_index(value, name)?.extract::<u32>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in unsigned 32-bit integer (0..={})",
             u32::MAX
@@ -176,7 +206,12 @@ pub(crate) fn parse_u32(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u32> {
 }
 
 pub(crate) fn parse_i64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
-    extract_index(value, name)?.extract::<i64>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<i64>()
+    } else {
+        extract_index(value, name)?.extract::<i64>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in signed 64-bit integer ({}..={})",
             i64::MIN,
@@ -186,7 +221,12 @@ pub(crate) fn parse_i64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
 }
 
 pub(crate) fn parse_u64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
-    extract_index(value, name)?.extract::<u64>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<u64>()
+    } else {
+        extract_index(value, name)?.extract::<u64>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in unsigned 64-bit integer (0..={})",
             u64::MAX
@@ -195,7 +235,12 @@ pub(crate) fn parse_u64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
 }
 
 pub(crate) fn parse_isize(value: &Bound<'_, PyAny>, name: &str) -> PyResult<isize> {
-    extract_index(value, name)?.extract::<isize>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<isize>()
+    } else {
+        extract_index(value, name)?.extract::<isize>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in signed pointer-sized integer ({}..={})",
             isize::MIN,
@@ -205,7 +250,12 @@ pub(crate) fn parse_isize(value: &Bound<'_, PyAny>, name: &str) -> PyResult<isiz
 }
 
 pub(crate) fn parse_usize(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
-    extract_index(value, name)?.extract::<usize>().map_err(|_| {
+    let extracted = if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        value.extract::<usize>()
+    } else {
+        extract_index(value, name)?.extract::<usize>()
+    };
+    extracted.map_err(|_| {
         PyOverflowError::new_err(format!(
             "{name} must fit in unsigned pointer-sized integer (0..={})",
             usize::MAX
@@ -214,10 +264,21 @@ pub(crate) fn parse_usize(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usiz
 }
 
 pub(crate) fn parse_handle(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
+    if unsafe { ffi::PyLong_CheckExact(value.as_ptr()) } != 0 {
+        return value.extract::<usize>().map_err(|_| {
+            PyOverflowError::new_err(format!(
+                "{name} must be an unsigned pointer-sized integer between 0 and {}",
+                usize::MAX
+            ))
+        });
+    }
     parse_interop_handle(value, name)
 }
 
 pub(crate) fn parse_f64_strict(value: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
+    if unsafe { ffi::PyFloat_CheckExact(value.as_ptr()) } != 0 {
+        return Ok(unsafe { ffi::PyFloat_AS_DOUBLE(value.as_ptr()) });
+    }
     if value.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!(
             "{name} must be a float or int, not bool"

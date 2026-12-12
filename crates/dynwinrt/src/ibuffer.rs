@@ -191,9 +191,7 @@ pub fn copy_to_ibuffer(bytes: &[u8]) -> Result<WinRTValue> {
 
     debug_assert_eq!(ibuffer.Length().ok(), Some(length));
     debug_assert_eq!(ibuffer.Capacity().ok(), Some(length));
-    Ok(WinRTValue::Object(
-        ibuffer.cast().map_err(Error::WindowsError)?,
-    ))
+    Ok(unsafe { WinRTValue::object_from_verified_abi(ibuffer.into(), IBuffer::IID, true) })
 }
 
 #[cfg(test)]
@@ -347,7 +345,7 @@ mod tests {
     #[test]
     fn rejects_non_ibuffer_objects() {
         let uri = Uri::CreateUri(&"https://example.com".into()).unwrap();
-        let value = WinRTValue::Object(uri.cast().unwrap());
+        let value = WinRTValue::object(uri.cast().unwrap());
         let error = copy_from_ibuffer(&value).unwrap_err();
         assert!(matches!(error, Error::WindowsError(_)));
         assert!(error.message().contains("0x80004002"));

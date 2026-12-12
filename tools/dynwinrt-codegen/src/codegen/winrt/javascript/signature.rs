@@ -66,6 +66,41 @@ pub(crate) fn build_method_sig(
 // Type expression: recursive expansion (TypeScript)
 // ======================================================================
 
+pub(crate) fn enum_type_export_name(enum_name: &str) -> String {
+    format!("_enumType_{enum_name}")
+}
+
+pub(crate) fn interface_mixin_export_name(iface_name: &str) -> String {
+    format!("_castProto_{iface_name}")
+}
+
+pub(crate) fn format_enum_type_expr(
+    type_obj: &str,
+    full_name: &str,
+    members: &[crate::types::EnumMember],
+    underlying: &TypeMeta,
+) -> String {
+    let backing = match underlying {
+        TypeMeta::I32 => String::new(),
+        TypeMeta::U32 => format!(", {type_obj}.u32()"),
+        _ => panic!("WinRT enum backing type must be I32 or U32"),
+    };
+    if members.is_empty() && backing.is_empty() {
+        format!("{type_obj}.enumType('{full_name}')")
+    } else {
+        let names: Vec<String> = members.iter().map(|m| format!("'{}'", m.name)).collect();
+        let values: Vec<String> = members
+            .iter()
+            .map(|m| m.numeric_value(underlying).to_string())
+            .collect();
+        format!(
+            "{type_obj}.enumType('{full_name}', [{}], [{}]{backing})",
+            names.join(", "),
+            values.join(", "),
+        )
+    }
+}
+
 fn ts_interface_iid(context: &JavaScriptProjectionContext, typ: &TypeMeta) -> Option<String> {
     match typ {
         TypeMeta::Interface { iid, .. } if !iid.is_empty() => {
@@ -197,31 +232,15 @@ pub(crate) fn ts_dynwinrt_type(context: &JavaScriptProjectionContext, typ: &Type
             underlying,
             ..
         } => {
-            let full_name = format!(
-                "{}.{}",
-                namespace,
-                context.metadata_type_name(namespace, name)
-            );
-            let backing = match underlying.as_ref() {
-                TypeMeta::I32 => "",
-                TypeMeta::U32 => ", DynWinRtType.u32()",
-                _ => panic!("WinRT enum backing type must be I32 or U32"),
-            };
-            if members.is_empty() && backing.is_empty() {
-                format!("DynWinRtType.enumType('{}')", full_name)
+            if context.can_reuse_shared_enum_type(namespace, name, underlying) {
+                format!("{}(DynWinRtType)", ref_marker(&enum_type_export_name(name)))
             } else {
-                let names: Vec<String> = members.iter().map(|m| format!("'{}'", m.name)).collect();
-                let values: Vec<String> = members
-                    .iter()
-                    .map(|m| m.numeric_value(underlying).to_string())
-                    .collect();
-                format!(
-                    "DynWinRtType.enumType('{}', [{}], [{}]{})",
-                    full_name,
-                    names.join(", "),
-                    values.join(", "),
-                    backing
-                )
+                let full_name = format!(
+                    "{}.{}",
+                    namespace,
+                    context.metadata_type_name(namespace, name)
+                );
+                format_enum_type_expr("DynWinRtType", &full_name, members, underlying)
             }
         }
 
@@ -990,7 +1009,21 @@ fn runtime_class_wrap_expr_impl(
 ) -> String {
     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
     let value = runtime_class_iid_const(context, typ)
-        .map(|(iid, _)| nullable_reference_cast_expr_impl(name, &iid, own_fn))
+        .map(|(iid, _)| {
+            let cast_fallback = nullable_reference_cast_expr_impl(name, &iid, own_fn);
+            if let TypeMeta::RuntimeClass {
+                namespace,
+                name: cls_name,
+                ..
+            } = typ
+                && context.is_sealed_runtime_class(namespace, cls_name)
+            {
+                let cls_ref = ref_marker(cls_name);
+                format!("{name} instanceof {cls_ref} ? {name}._obj : {cast_fallback}")
+            } else {
+                cast_fallback
+            }
+        })
         .unwrap_or_else(|| format!("_unwrap({})", name));
     format!("({name} == null ? {null_val} : {value})")
 }
@@ -1142,6 +1175,32 @@ fn wrap_nullable_class_return(expr: &str, wrapper: &str) -> String {
     )
 }
 
+fn wrap_nullable_exact_class_return(expr: &str, wrapper: &str) -> String {
+    format!(
+        "((v) => v.isNull() ? null : {}._fromNativeExact(v))({})",
+        wrapper, expr
+    )
+}
+
+pub(crate) fn can_use_exact_sealed_return(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+) -> bool {
+    let TypeMeta::RuntimeClass {
+        namespace,
+        name,
+        default_interface,
+    } = typ
+    else {
+        return false;
+    };
+    context.is_sealed_runtime_class(namespace, name)
+        && default_interface
+            .as_deref()
+            .and_then(|di| ts_interface_iid(context, di))
+            .is_some()
+}
+
 fn wrap_nullable_interface_return(expr: &str, wrapper: &str) -> String {
     format!("((v) => v.isNull() ? null : new {}(v))({})", wrapper, expr)
 }
@@ -1205,7 +1264,7 @@ pub(crate) fn convert_array_return(
             let unpack = super::structs::struct_unpack_expr(context, name);
             format!("{}.toValues().map(v => {}(v))", arr_expr, unpack)
         }
-        TypeMeta::RuntimeClass {
+        typ @ TypeMeta::RuntimeClass {
             namespace, name, ..
         } if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
@@ -1217,6 +1276,11 @@ pub(crate) fn convert_array_return(
                 format!(
                     "{}.toValues().map(v => {}(v, {}, {}))",
                     arr_expr, project_cls, full_lit, r
+                )
+            } else if can_use_exact_sealed_return(context, typ) {
+                format!(
+                    "{}.toValues().map(v => v.isNull() ? null : {}._fromNativeExact(v))",
+                    arr_expr, r
                 )
             } else {
                 format!(
@@ -1359,9 +1423,11 @@ fn convert_return_impl(
             let wrapper = resolve_type_name(&concrete, deferred);
             unwrap_nullable_reference_return(expr, &wrapper)
         }
-        Some(TypeMeta::RuntimeClass {
-            namespace, name, ..
-        }) if known_types.contains(name) => {
+        Some(
+            typ @ TypeMeta::RuntimeClass {
+                namespace, name, ..
+            },
+        ) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
             if context.is_unsealed_runtime_class(namespace, name) {
                 let full_lit =
@@ -1374,7 +1440,11 @@ fn convert_return_impl(
                 };
                 format!("{}({}, {}, {})", ref_marker(helper), expr, full_lit, r)
             } else if release_source {
-                wrap_nullable_class_return(expr, &r)
+                if can_use_exact_sealed_return(context, typ) {
+                    wrap_nullable_exact_class_return(expr, &r)
+                } else {
+                    wrap_nullable_class_return(expr, &r)
+                }
             } else {
                 format!(
                     "((v) => v.isNull() ? null : {}._fromNativeBorrowed(v))({})",
@@ -1433,14 +1503,40 @@ fn convert_return_impl(
 // Interface registration helper (TypeScript)
 // ======================================================================
 
-/// Generate a `const <var_name> = DynWinRtType.registerInterface(...)` block.
-/// `var_name` controls the JS variable name (e.g. `"_IFoo"` for class-internal use).
+pub(crate) fn interface_method_accessor(iface_var: &str) -> String {
+    format!("_m{}", iface_var.strip_prefix('_').unwrap_or(iface_var))
+}
+
+pub(crate) fn interface_method_call(iface_var: &str, vtable_index: usize) -> String {
+    format!("{}({})", interface_method_accessor(iface_var), vtable_index)
+}
+
+fn short_reg_stem(base: &str) -> String {
+    if base.len() <= 24 {
+        return base.to_string();
+    }
+    let hash = base.as_bytes().iter().fold(0x811c9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x01000193)
+    });
+    let prefix: String = base.chars().take(12).collect();
+    format!("{prefix}_{hash:08x}")
+}
+
+/// Generate a lazy interface registration + dense per-slot method-handle cache.
+/// `var_name` controls the JS base variable name (e.g. `"_IFoo"` produces
+/// pairwise-disjoint `_c_IFoo`, `_s_IFoo`, and `_mIFoo(slot)`).
 pub(crate) fn generate_interface_registration(
     context: &JavaScriptProjectionContext,
     iface: &InterfaceMeta,
     var_name: &str,
-) -> String {
-    let cache_name = format!("{}Cache", var_name);
+    exported: bool,
+) -> super::ir::ProjectedRegistration {
+    let base = var_name.strip_prefix('_').unwrap_or(var_name);
+    let stem = short_reg_stem(base);
+    let cache_name = format!("_c_{stem}");
+    let slots_name = format!("_s_{stem}");
+    let method_name = interface_method_accessor(var_name);
+    let bind_method = ref_marker("bindMethodHandle");
     let mut registration = String::new();
     registration.push_str("DynWinRtType.registerInterface(\n");
     registration.push_str(&format!(
@@ -1458,19 +1554,27 @@ pub(crate) fn generate_interface_registration(
         registration.truncate(registration.len() - 1);
     }
 
+    let decl_prefix = if exported { "export const" } else { "const" };
     let mut out = String::new();
-    out.push_str(&format!("let {};\n", cache_name));
-    out.push_str(&format!("const {} = new Proxy({{}}, {{\n", var_name));
-    out.push_str("    get(_target, prop) {\n");
-    out.push_str(&format!("        {} ??= {};\n", cache_name, registration));
-    out.push_str(&format!("        const value = {}[prop];\n", cache_name));
+    out.push_str(&format!("let {cache_name}, {slots_name};\n"));
     out.push_str(&format!(
-        "        return typeof value === 'function' ? value.bind({}) : value;\n",
-        cache_name
+        "{decl_prefix} {method_name} = (s) => ({slots_name} ??= [])[s] ??= {bind_method}(({cache_name} ??= {registration}).method(s), DynWinRtValue);\n"
     ));
-    out.push_str("    }\n");
-    out.push_str("});\n");
-    out
+    super::ir::ProjectedRegistration {
+        accessor_name: method_name,
+        shared_from_module: None,
+        exported,
+        inline_code: out,
+    }
+}
+
+pub(crate) fn shared_interface_registration(iface_name: &str) -> super::ir::ProjectedRegistration {
+    super::ir::ProjectedRegistration {
+        accessor_name: interface_method_accessor(iface_name),
+        shared_from_module: Some(iface_name.to_string()),
+        exported: false,
+        inline_code: String::new(),
+    }
 }
 
 #[cfg(test)]

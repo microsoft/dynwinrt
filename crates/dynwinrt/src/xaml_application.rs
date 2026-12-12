@@ -1240,7 +1240,7 @@ pub(crate) fn create_xaml_application_with_factory(
         .map(|callback| query_interface(callback, &IID_XAML_LAUNCHED_CALLBACK))
         .transpose()?;
     let application = compose_xaml_application(&factory, provider, callback)?;
-    Ok(WinRTValue::Object(application))
+    Ok(WinRTValue::object(application))
 }
 
 #[cfg(test)]

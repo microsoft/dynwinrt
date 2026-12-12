@@ -425,12 +425,7 @@ fn render_js(
         runtime_imports.join(", "),
         com_runtime_import_name_for_module(&meta.namespace)
     ));
-    let mut helper_imports = vec![
-        "_claimOwnedOrCast",
-        "_fromNativeCast",
-        "_registerComClass",
-        "_createLazyInterface",
-    ];
+    let mut helper_imports = vec!["_claimOwnedOrCast", "_fromNativeCast", "_registerComClass"];
     if meta
         .methods
         .iter()
@@ -530,7 +525,7 @@ fn render_js(
     } else {
         "registerIInspectableInterface"
     };
-    let iface_var = format!("_{}", meta.name);
+    let iface_var = format!("_m{}", meta.name);
     let get_iface_var = format!("_get{}", meta.name);
     let method_lines = meta
         .methods
@@ -568,14 +563,16 @@ fn render_js(
         registration.push('\n');
         registration.push_str(method_lines.trim_end());
     }
+    let cache_var = format!("_c_{}", meta.name);
+    let slots_var = format!("_s_{}", meta.name);
     if meta.sink.is_some() {
         out.push_str(&format!(
-            "const [{get_iface_var}, {iface_var}] = _createLazyInterface(() => {registration});\n\n"
+            "let {cache_var}, {slots_var};\nconst {get_iface_var} = () => ({cache_var} ??= {registration});\nconst {iface_var} = (slot) => (({slots_var} ??= [])[slot] ??= {get_iface_var}().method(slot));\n\n"
         ));
         render_sink_specs_js(&mut out, meta);
     } else {
         out.push_str(&format!(
-            "const [, {iface_var}] = _createLazyInterface(() => {registration});\n\n"
+            "let {cache_var}, {slots_var};\nconst {iface_var} = (slot) => (({slots_var} ??= [])[slot] ??= ({cache_var} ??= {registration}).method(slot));\n\n"
         ));
     }
     out.push_str(&format!("export class {} {{\n", meta.name));
@@ -1216,7 +1213,7 @@ fn emit_audio_format_support_method_js(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        const _r = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+        "        const _r = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
         method.vtable_index,
         args.join(", ")
     ));
@@ -1300,7 +1297,7 @@ fn emit_dispatch_invoke_method_js(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        const _call = {iface_var}.method({}).invokeDispatch(this._obj, [{}]);\n",
+        "        const _call = {iface_var}({}).invokeDispatch(this._obj, [{}]);\n",
         method.vtable_index,
         args.join(", ")
     ));
@@ -1378,7 +1375,7 @@ fn emit_enumerator_next_method_js(
         args.push("DynCom.boolValue(true)".into());
     }
     out.push_str(&format!(
-        "        const _out = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+        "        const _out = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
         method.vtable_index,
         args.join(", ")
     ));
@@ -1833,12 +1830,12 @@ fn emit_two_call_buffer_method_body(
     match method.results.len() {
         0 => unreachable!("two-call buffers always produce a result"),
         1 => out.push_str(&format!(
-            "            const _out = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+            "            const _out = {iface_var}({}).invoke(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
         _ => out.push_str(&format!(
-            "            const _out = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+            "            const _out = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
@@ -1999,17 +1996,17 @@ fn emit_string_buffer_method_body(
     ));
     match method.results.len() {
         0 => out.push_str(&format!(
-            "        {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+            "        {iface_var}({}).invoke(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
         1 => out.push_str(&format!(
-            "        const _out = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+            "        const _out = {iface_var}({}).invoke(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
         _ => out.push_str(&format!(
-            "        const _out = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+            "        const _out = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
@@ -2049,13 +2046,13 @@ fn emit_invocation_and_results(
 ) {
     match method.results.len() {
         0 => out.push_str(&format!(
-            "        {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+            "        {iface_var}({}).invoke(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         )),
         1 => {
             out.push_str(&format!(
-                "        const _out = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+                "        const _out = {iface_var}({}).invoke(this._obj, [{}]);\n",
                 method.vtable_index,
                 args.join(", ")
             ));
@@ -2066,7 +2063,7 @@ fn emit_invocation_and_results(
         }
         _ => {
             out.push_str(&format!(
-                "        const _r = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+                "        const _r = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
                 method.vtable_index,
                 args.join(", ")
             ));
@@ -2174,7 +2171,7 @@ fn emit_flag_selected_string_method_js(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        const _hresult = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+        "        const _hresult = {iface_var}({}).invoke(this._obj, [{}]);\n",
         method.vtable_index,
         args.join(", ")
     ));
@@ -2269,7 +2266,7 @@ fn emit_conditional_interface_output_method_js(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        const _results = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+        "        const _results = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
         method.vtable_index,
         args.join(", ")
     ));
@@ -2342,7 +2339,7 @@ fn emit_restricted_activation_js(out: &mut String, js_method: &JsProjectedMethod
         .collect::<Vec<_>>()
         .join(", ");
     out.push_str(&format!(
-        "    {}(InterfaceClass) {{\n        const _iid = __comProjectionIid(InterfaceClass);\n        if (![{}].includes(_iid.toString().toLowerCase())) throw new TypeError('Interface is outside the supported null-parameter activation contract');\n        const _raw = {iface_var}.method({}).invoke(this._obj, [{}]);\n        let _owned;\n        try {{\n            _owned = DynCom.adoptComPointer(_raw, _iid);\n            return projectAs(_owned, InterfaceClass);\n        }} finally {{\n            if (_owned !== undefined) _owned.release();\n            _raw.release();\n        }}\n    }}\n",
+        "    {}(InterfaceClass) {{\n        const _iid = __comProjectionIid(InterfaceClass);\n        if (![{}].includes(_iid.toString().toLowerCase())) throw new TypeError('Interface is outside the supported null-parameter activation contract');\n        const _raw = {iface_var}({}).invoke(this._obj, [{}]);\n        let _owned;\n        try {{\n            _owned = DynCom.adoptComPointer(_raw, _iid);\n            return projectAs(_owned, InterfaceClass);\n        }} finally {{\n            if (_owned !== undefined) _owned.release();\n            _raw.release();\n        }}\n    }}\n",
         js_method.js_name, allowed, method.vtable_index, args.join(", ")
     ));
 }
@@ -2416,7 +2413,7 @@ fn emit_synthesized_interop_method_js(
     ));
     if method.results.len() == 1 {
         out.push_str(&format!(
-            "        const _raw = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+            "        const _raw = {iface_var}({}).invoke(this._obj, [{}]);\n",
             method.vtable_index,
             args.join(", ")
         ));
@@ -2487,7 +2484,7 @@ fn emit_dynamic_iid_invocation(
         0 => unreachable!("dynamic-IID methods always have an owned interface result"),
         1 => {
             out.push_str(&format!(
-                "        const _out = {iface_var}.method({}).invoke(this._obj, [{}]);\n",
+                "        const _out = {iface_var}({}).invoke(this._obj, [{}]);\n",
                 method.vtable_index,
                 args.join(", ")
             ));
@@ -2505,7 +2502,7 @@ fn emit_dynamic_iid_invocation(
         }
         _ => {
             out.push_str(&format!(
-                "        const _r = {iface_var}.method({}).invokeAll(this._obj, [{}]);\n",
+                "        const _r = {iface_var}({}).invokeAll(this._obj, [{}]);\n",
                 method.vtable_index,
                 args.join(", ")
             ));

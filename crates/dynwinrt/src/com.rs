@@ -4140,7 +4140,7 @@ impl CallbackMethodPlan {
                     if raw.is_null() {
                         winrt(WinRTValue::Null)
                     } else {
-                        winrt(WinRTValue::Object(
+                        winrt(WinRTValue::object(
                             unsafe { IUnknown::from_raw_borrowed(&raw) }
                                 .ok_or(SINK_E_POINTER)?
                                 .clone(),
@@ -5724,7 +5724,7 @@ impl PreparedBuffer<'_> {
                 ));
             }
             unsafe { slot.write(std::ptr::null_mut()) };
-            values.push(WinRTValue::Object(unsafe { IUnknown::from_raw(value) }));
+            values.push(WinRTValue::object(unsafe { IUnknown::from_raw(value) }));
         }
         self.cleanup_slots(element, fetched, capacity);
         Ok(values)
@@ -8024,7 +8024,7 @@ impl DynamicComSink {
         if value.is_null() {
             Value::WinRt(WinRTValue::Null)
         } else {
-            Value::WinRt(WinRTValue::Object(
+            Value::WinRt(WinRTValue::object(
                 unsafe { IUnknown::from_raw_borrowed(&value) }
                     .expect("non-null COM callback interface")
                     .clone(),
@@ -8641,7 +8641,46 @@ pub fn co_create_instance_with_clsctx(
             "CoCreateInstance succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            IUnknown::from_raw(result),
+            iid,
+            iid == IInspectable::IID,
+        )
+    })
+}
+
+/// Query `source` for `iid`, preserving Classic COM `IErrorInfo` on failure
+/// and returning a `ComObject` with verified interface provenance.
+pub fn query_interface(source: &IUnknown, iid: &GUID) -> result::Result<crate::ComObject> {
+    if source.as_raw().is_null() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(
+            windows::Win32::Foundation::E_POINTER,
+        )));
+    }
+    let mut raw = std::ptr::null_mut();
+    let hr = unsafe { source.query(iid, &mut raw) };
+    if hr.is_err() {
+        let error = com_error_from_hresult(hr);
+        if !raw.is_null() {
+            unsafe { drop(IUnknown::from_raw(raw)) };
+        }
+        return Err(result::Error::WindowsError(error));
+    }
+    if raw.is_null() {
+        return Err(result::Error::WindowsError(com_error_from_hresult(
+            windows::Win32::Foundation::E_NOINTERFACE,
+        )));
+    }
+    // Safety: `QueryInterface(iid)` succeeded and returned a non-null `+1`
+    // pointer implementing `*iid`.
+    Ok(unsafe {
+        crate::ComObject::from_verified_abi(
+            IUnknown::from_raw(raw),
+            *iid,
+            *iid == IInspectable::IID,
+        )
+    })
 }
 
 pub fn co_get_class_object(clsid: GUID, iid: GUID) -> result::Result<WinRTValue> {
@@ -8674,12 +8713,24 @@ pub fn co_get_class_object_with_clsctx(
             "CoGetClassObject succeeded without returning an interface",
         ));
     }
-    Ok(WinRTValue::Object(unsafe { IUnknown::from_raw(result) }))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            IUnknown::from_raw(result),
+            iid,
+            iid == IInspectable::IID,
+        )
+    })
 }
 
 pub fn co_get_malloc() -> result::Result<WinRTValue> {
     let allocator = unsafe { CoGetMalloc(1) }.map_err(result::Error::WindowsError)?;
-    Ok(WinRTValue::Object(allocator.into()))
+    Ok(unsafe {
+        WinRTValue::object_from_verified_abi(
+            allocator.into(),
+            windows::Win32::System::Com::IMalloc::IID,
+            false,
+        )
+    })
 }
 
 pub fn create_error_info() -> result::Result<WinRTValue> {
@@ -8763,7 +8814,7 @@ pub unsafe fn adopt_com_pointer(ptr: *mut c_void) -> WinRTValue {
     if ptr.is_null() {
         WinRTValue::Null
     } else {
-        WinRTValue::Object(unsafe { IUnknown::from_raw(ptr) })
+        WinRTValue::object(unsafe { IUnknown::from_raw(ptr) })
     }
 }
 
@@ -10087,7 +10138,7 @@ mod tests {
                 SinkCallbackResult::with_outputs(
                     HRESULT(0),
                     vec![
-                        Value::WinRt(WinRTValue::Object(object)),
+                        Value::WinRt(WinRTValue::object(object)),
                         Value::Buffer(ComBufferValue::from_owned_bytes(vec![1, 2, 3], 3)),
                     ],
                 )
@@ -10201,7 +10252,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(retained)),
+                    Value::WinRt(WinRTValue::object(retained)),
                 )
             }),
         )
@@ -10273,7 +10324,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(returned)),
+                    Value::WinRt(WinRTValue::object(returned)),
                 )
             }),
         )
@@ -10313,7 +10364,7 @@ mod tests {
                     .clone();
                 SinkCallbackResult::with_output(
                     HRESULT(0),
-                    Value::WinRt(WinRTValue::Object(foreign)),
+                    Value::WinRt(WinRTValue::object(foreign)),
                 )
             }),
         )
@@ -10589,7 +10640,6 @@ mod tests {
     static BSTR_FAKE_FREES: AtomicU32 = AtomicU32::new(0);
     static BSTR_INPUT_MATCHES: AtomicU32 = AtomicU32::new(0);
     static BSTR_EMPTY_INPUT_IS_NONNULL: AtomicU32 = AtomicU32::new(0);
-    static BSTR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     unsafe fn borrowed_bstr_string(value: *const u16) -> String {
         if value.is_null() {
@@ -12294,9 +12344,7 @@ mod tests {
 
     #[test]
     fn bstr_input_preserves_embedded_nul_and_is_call_local() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let original = BstrValue::new("embedded\0nul");
         let first_outputs = invoke_test_pod(
@@ -12322,9 +12370,7 @@ mod tests {
 
     #[test]
     fn null_bstr_input_requires_an_explicit_nullable_contract() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let null = Value::Bstr(BstrValue::null());
         let required = invoke_test_pod(
@@ -12348,9 +12394,7 @@ mod tests {
 
     #[test]
     fn bstr_output_preserves_embedded_nul_and_transfers_one_owner() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         reset_bstr_counts();
         let outputs = invoke_test_pod(
             write_bstr_output as *mut c_void,
@@ -12369,9 +12413,7 @@ mod tests {
 
     #[test]
     fn bstr_in_out_success_owns_unchanged_replaced_and_null_slots() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         for (function, expected, allocations, frees) in [
             (
                 leave_bstr_unchanged as *mut c_void,
@@ -12403,9 +12445,7 @@ mod tests {
 
     #[test]
     fn bstr_in_out_failure_cleans_unchanged_replaced_and_null_slots() {
-        let _guard = BSTR_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let _guard = crate::call::bstr_test_lock();
         for (function, allocations, frees) in [
             (leave_bstr_unchanged_then_fail as *mut c_void, 1, 1),
             (replace_bstr_then_fail as *mut c_void, 2, 2),
@@ -17101,7 +17141,7 @@ mod tests {
         let handler = WorkItemHandler::new(|_| Ok(()));
         let operation = ThreadPool::RunAsync(&handler).map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let projected = project_winrt_async(&source, MetadataTable::new().async_action())?;
         assert!(matches!(projected, WinRTValue::Async(_)));
@@ -17141,7 +17181,7 @@ mod tests {
             .WriteAsync(&buffer)
             .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let wrong_result = table.make(TypeKind::U64);
@@ -17162,7 +17202,7 @@ mod tests {
             StorageFile::GetFileFromPathAsync(&HSTRING::from(path.to_string_lossy().as_ref()))
                 .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let storage_file_interface = table.interface(IStorageFile::IID);
@@ -17204,7 +17244,7 @@ mod tests {
             .WriteAsync(&buffer)
             .map_err(result::Error::WindowsError)?;
         let object: IUnknown = operation.cast().map_err(result::Error::WindowsError)?;
-        let source = WinRTValue::Object(object);
+        let source = WinRTValue::object(object);
 
         let table = MetadataTable::new();
         let result_type = table.make(TypeKind::U32);

@@ -30,7 +30,7 @@ fn stock_uri_array_ownership_and_typed_qi_share_one_apartment() -> windows_core:
     {
         let uri = Uri::CreateUri(h!("https://example.com/first"))?;
         let default: IUriRuntimeClass = uri.cast()?;
-        let source = WinRTValue::Object(default.cast()?);
+        let source = WinRTValue::object(default.cast()?);
         let mislabeled = ArrayData::from_values(table.i32_type(), &[source.clone()]);
         assert!(mislabeled.contains_com_references());
         assert!(WinRTValue::Array(mislabeled).contains_com_references());
@@ -44,7 +44,7 @@ fn stock_uri_array_ownership_and_typed_qi_share_one_apartment() -> windows_core:
         let default: IUriRuntimeClass = uri.cast()?;
         let stringable: IStringable = uri.cast()?;
         assert_ne!(default.as_raw(), stringable.as_raw());
-        let source = WinRTValue::Object(default.cast()?);
+        let source = WinRTValue::object(default.cast()?);
         let checked = ArrayData::try_from_values(
             table.interface(IStringable::IID),
             &[source.clone(), WinRTValue::Null],

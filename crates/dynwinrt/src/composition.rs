@@ -1849,7 +1849,7 @@ fn compose_winrt_with_outer(
     if outer_index > invoke_args.len() {
         return Err(windows_core::Error::from_hresult(E_UNEXPECTED).into());
     }
-    invoke_args.insert(outer_index, WinRTValue::Object(outer.clone()));
+    invoke_args.insert(outer_index, WinRTValue::object(outer.clone()));
     let mut outputs = method.invoke(factory.as_raw(), &invoke_args)?;
     if inner_output_index >= outputs.len()
         || instance_output_index >= outputs.len()
@@ -2800,7 +2800,7 @@ mod tests {
         let echoed = panel_type
             .method(13)
             .unwrap()
-            .invoke(panel_obj.as_raw(), &[WinRTValue::Object(factory.clone())])
+            .invoke(panel_obj.as_raw(), &[WinRTValue::object(factory.clone())])
             .unwrap();
         assert_eq!(echoed[0].as_object().unwrap().as_raw(), factory.as_raw());
 
@@ -3552,7 +3552,7 @@ mod tests {
             .unwrap()
             .invoke(
                 state_factory.as_raw(),
-                &[WinRTValue::Object(state_outer.clone())],
+                &[WinRTValue::object(state_outer.clone())],
             )
             .unwrap();
         let state_inner = outputs[0].as_object().unwrap();
@@ -3613,7 +3613,7 @@ mod tests {
             let controlling = unsafe { IUnknown::from_raw(controlling) };
             drop(instance);
             let raw_ptr = controlling.as_raw();
-            let holder = Arc::new(Mutex::new(Some(WinRTValue::Object(controlling))));
+            let holder = Arc::new(Mutex::new(Some(WinRTValue::object(controlling))));
             let holder_hook = holder.clone();
             *metrics.qi_hook.lock().unwrap() = Some(Box::new(move || {
                 // Drop the ONLY external COM reference to GenericOuter mid-QI!
@@ -3656,7 +3656,7 @@ mod tests {
             let controlling = unsafe { IUnknown::from_raw(controlling) };
             drop(instance);
             let raw_ptr = controlling.as_raw();
-            let holder = Arc::new(Mutex::new(Some(WinRTValue::Object(controlling))));
+            let holder = Arc::new(Mutex::new(Some(WinRTValue::object(controlling))));
             let holder_hook = holder.clone();
             *metrics.qi_hook.lock().unwrap() = Some(Box::new(move || {
                 // Drop the ONLY external COM reference BEFORE inner calls delegate_add_ref().

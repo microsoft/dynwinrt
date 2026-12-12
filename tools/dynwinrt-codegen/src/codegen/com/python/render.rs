@@ -12,12 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::ir::{
-    ActivationPlan, BufferCountUnit, ComParamDirection, ComPrimitive, ComReturnConvention,
-    ComScalarRepr, ComSinkReturnConvention, ComType, CopyArguments, CopyResult, NativePodLayout,
-    NativeUnionLayout, PointerAliasKind, ProjectedComEnum, ProjectedComMethod,
-    ProjectedComMethodKind, ProjectedComParam, ProjectedEnumValue, ProjectedInterfaceRef,
-    ResultConversion, ResultSource, SharedCountPlan, StringBufferPlan, StringEncoding,
-    TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
+    ActivationPlan, BufferCountUnit, ComEnumUnderlying, ComParamDirection, ComPrimitive,
+    ComReturnConvention, ComScalarRepr, ComSinkReturnConvention, ComType, CopyArguments,
+    CopyResult, NativePodLayout, NativeUnionLayout, PointerAliasKind, ProjectedComEnum,
+    ProjectedComMethod, ProjectedComMethodKind, ProjectedComParam, ProjectedEnumValue,
+    ProjectedInterfaceRef, ResultConversion, ResultSource, SharedCountPlan, StringBufferPlan,
+    StringEncoding, TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
 };
 use super::PyComGeneratedOutput;
 use super::layout::{
@@ -410,6 +410,598 @@ fn render_native_union_py(layout: &NativeUnionLayout) -> String {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PyFastScalarKind {
+    Bool,
+    Win32Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    Isize,
+    Usize,
+    F32,
+    F64,
+    HResult,
+    Handle,
+}
+
+impl PyFastScalarKind {
+    fn wrap_expr(self, var: &str) -> String {
+        match self {
+            Self::Bool => format!("DynComValue.from_bool({var})"),
+            Self::Win32Bool => format!("DynComValue.from_win32_bool({var})"),
+            Self::I8 => format!("DynComValue.from_i8({var})"),
+            Self::U8 => format!("DynComValue.from_u8({var})"),
+            Self::I16 => format!("DynComValue.from_i16({var})"),
+            Self::U16 => format!("DynComValue.from_u16({var})"),
+            Self::I32 => format!("DynComValue.from_i32({var})"),
+            Self::U32 => format!("DynComValue.from_u32({var})"),
+            Self::I64 => format!("DynComValue.from_i64({var})"),
+            Self::U64 => format!("DynComValue.from_u64({var})"),
+            Self::Isize => format!("DynComValue.from_isize({var})"),
+            Self::Usize => format!("DynComValue.from_usize({var})"),
+            Self::F32 => format!("DynComValue.from_f32({var})"),
+            Self::F64 => format!("DynComValue.from_f64({var})"),
+            Self::HResult => format!("DynComValue.from_hresult({var})"),
+            Self::Handle => format!("DynComValue.from_handle({var})"),
+        }
+    }
+
+    fn unwrap_expr(self, expr: &str) -> String {
+        match self {
+            Self::Bool | Self::Win32Bool => format!("{expr}.to_bool()"),
+            Self::I8
+            | Self::U8
+            | Self::I16
+            | Self::U16
+            | Self::I32
+            | Self::U32
+            | Self::I64
+            | Self::U64
+            | Self::Isize
+            | Self::Usize => format!("{expr}.to_int()"),
+            Self::F32 | Self::F64 => format!("{expr}.to_float()"),
+            Self::HResult => format!("{expr}.to_hresult()"),
+            Self::Handle => format!("{expr}.to_handle()"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PyFastMethod {
+    InvokeVoidHr,
+    InvokeVoid,
+    InvokeSemanticHr,
+    GetBool,
+    GetWin32Bool,
+    GetU16,
+    GetI32,
+    GetU32,
+    GetI64,
+    GetU64,
+    GetF32,
+    GetF64,
+    InvokeBoolVoid,
+    InvokeWin32BoolVoid,
+    InvokeU16Void,
+    InvokeI32Void,
+    InvokeU32Void,
+    InvokeI64Void,
+    InvokeU64Void,
+    InvokeF32Void,
+    InvokeF64Void,
+    InvokeHandleVoid,
+    InvokeU32ToU32,
+    InvokeU32ToF32,
+    InvokeScalar1,
+    InvokeScalar2,
+    InvokeScalar3,
+}
+
+impl PyFastMethod {
+    const fn py_name(self) -> &'static str {
+        match self {
+            Self::InvokeVoidHr => "invoke_void_hr",
+            Self::InvokeVoid => "invoke_void",
+            Self::InvokeSemanticHr => "invoke_semantic_hr",
+            Self::GetBool => "get_bool",
+            Self::GetWin32Bool => "get_win32_bool",
+            Self::GetU16 => "get_u16",
+            Self::GetI32 => "get_i32",
+            Self::GetU32 => "get_u32",
+            Self::GetI64 => "get_i64",
+            Self::GetU64 => "get_u64",
+            Self::GetF32 => "get_f32",
+            Self::GetF64 => "get_f64",
+            Self::InvokeBoolVoid => "invoke_bool_void",
+            Self::InvokeWin32BoolVoid => "invoke_win32_bool_void",
+            Self::InvokeU16Void => "invoke_u16_void",
+            Self::InvokeI32Void => "invoke_i32_void",
+            Self::InvokeU32Void => "invoke_u32_void",
+            Self::InvokeI64Void => "invoke_i64_void",
+            Self::InvokeU64Void => "invoke_u64_void",
+            Self::InvokeF32Void => "invoke_f32_void",
+            Self::InvokeF64Void => "invoke_f64_void",
+            Self::InvokeHandleVoid => "invoke_handle_void",
+            Self::InvokeU32ToU32 => "invoke_u32_to_u32",
+            Self::InvokeU32ToF32 => "invoke_u32_to_f32",
+            Self::InvokeScalar1 => "invoke_scalar1",
+            Self::InvokeScalar2 => "invoke_scalar2",
+            Self::InvokeScalar3 => "invoke_scalar3",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PyFastPathPlan {
+    method: PyFastMethod,
+    input_kinds: Vec<PyFastScalarKind>,
+    output_kind: Option<PyFastScalarKind>,
+    return_enum_name: Option<String>,
+}
+
+struct PySlotEmitter<'a> {
+    slots_var: String,
+    method_fn: String,
+    context_effect_slots: &'a BTreeSet<usize>,
+    fast_slots: BTreeMap<usize, PyFastPathPlan>,
+}
+
+impl PySlotEmitter<'_> {
+    fn slot_expr(&self, vtable_index: usize) -> String {
+        format!(
+            "({}[{vtable_index}] or {}({vtable_index}))",
+            self.slots_var, self.method_fn
+        )
+    }
+
+    fn has_context_effect(&self, vtable_index: usize) -> bool {
+        self.context_effect_slots.contains(&vtable_index)
+    }
+}
+
+fn py_fast_scalar_kind(typ: &ComType) -> Option<PyFastScalarKind> {
+    match typ {
+        ComType::Primitive(primitive) => match primitive {
+            ComPrimitive::Bool => Some(PyFastScalarKind::Bool),
+            ComPrimitive::I8 => Some(PyFastScalarKind::I8),
+            ComPrimitive::U8 => Some(PyFastScalarKind::U8),
+            ComPrimitive::I16 => Some(PyFastScalarKind::I16),
+            ComPrimitive::U16 => Some(PyFastScalarKind::U16),
+            ComPrimitive::I32 => Some(PyFastScalarKind::I32),
+            ComPrimitive::U32 => Some(PyFastScalarKind::U32),
+            ComPrimitive::I64 => Some(PyFastScalarKind::I64),
+            ComPrimitive::U64 => Some(PyFastScalarKind::U64),
+            ComPrimitive::F32 => Some(PyFastScalarKind::F32),
+            ComPrimitive::F64 => Some(PyFastScalarKind::F64),
+            ComPrimitive::Char16 => None,
+        },
+        ComType::NativeIsize => Some(PyFastScalarKind::Isize),
+        ComType::NativeUsize => Some(PyFastScalarKind::Usize),
+        ComType::Win32Bool => Some(PyFastScalarKind::Win32Bool),
+        ComType::HResult => Some(PyFastScalarKind::HResult),
+        ComType::Enum { underlying, .. } => Some(match underlying {
+            ComEnumUnderlying::I8 => PyFastScalarKind::I8,
+            ComEnumUnderlying::U8 => PyFastScalarKind::U8,
+            ComEnumUnderlying::I16 => PyFastScalarKind::I16,
+            ComEnumUnderlying::U16 => PyFastScalarKind::U16,
+            ComEnumUnderlying::I32 => PyFastScalarKind::I32,
+            ComEnumUnderlying::U32 => PyFastScalarKind::U32,
+            ComEnumUnderlying::I64 => PyFastScalarKind::I64,
+            ComEnumUnderlying::U64 => PyFastScalarKind::U64,
+        }),
+        ComType::ScalarAlias { underlying, .. } => match underlying {
+            ComScalarRepr::Primitive(p) => py_fast_scalar_kind(&ComType::Primitive(*p)),
+            ComScalarRepr::NativeIsize => Some(PyFastScalarKind::Isize),
+            ComScalarRepr::NativeUsize => Some(PyFastScalarKind::Usize),
+        },
+        ComType::PointerAlias { kind, .. } => match kind {
+            PointerAliasKind::HandleValue => Some(PyFastScalarKind::Handle),
+            PointerAliasKind::DataPointer | PointerAliasKind::StringPointer(_) => None,
+        },
+        ComType::Guid
+        | ComType::GuidPointer
+        | ComType::HString
+        | ComType::RawPointer
+        | ComType::ExactNullPointer
+        | ComType::AllocatorPointer
+        | ComType::ConsumedAllocatorPointer
+        | ComType::InspectedAllocatorPointer
+        | ComType::NativePod { .. }
+        | ComType::NativePodPointer { .. }
+        | ComType::NativeUnionPointer { .. }
+        | ComType::Bstr
+        | ComType::Variant
+        | ComType::VariantByValue
+        | ComType::SafeArray { .. }
+        | ComType::PropVariant
+        | ComType::DispatchParams
+        | ComType::ExcepInfo
+        | ComType::StatStg
+        | ComType::FormatEtc
+        | ComType::StgMedium
+        | ComType::AudioFormat
+        | ComType::ManagedInterface { .. }
+        | ComType::CoTaskMemWideString
+        | ComType::StringArray { .. }
+        | ComType::TypedBuffer { .. }
+        | ComType::OwningArray { .. } => None,
+    }
+}
+
+fn classify_py_fast_path(
+    method: &ProjectedComMethod,
+    has_context_effect: bool,
+) -> Option<PyFastPathPlan> {
+    if has_context_effect
+        || !matches!(method.kind, ProjectedComMethodKind::Normal)
+        || method.string_buffer.is_some()
+        || !method.typed_buffers.is_empty()
+        || !method.shared_counts.is_empty()
+        || method.results.len() > 1
+    {
+        return None;
+    }
+
+    let mut input_kinds = Vec::new();
+    let mut out_param_count = 0usize;
+    for param in &method.params {
+        if param.nullable {
+            return None;
+        }
+        match param.direction {
+            ComParamDirection::In => {
+                if !param.surface_input {
+                    return None;
+                }
+                input_kinds.push(py_fast_scalar_kind(&param.typ)?);
+            }
+            ComParamDirection::Out => {
+                if !param.surface_result {
+                    return None;
+                }
+                let _ = py_fast_scalar_kind(&param.typ)?;
+                out_param_count += 1;
+            }
+            ComParamDirection::OptionalOut
+            | ComParamDirection::InOut
+            | ComParamDirection::OutStringBuffer
+            | ComParamDirection::InputBuffer
+            | ComParamDirection::CallerOutputBuffer
+            | ComParamDirection::CalleeAllocatedBuffer => return None,
+        }
+    }
+
+    if input_kinds.len() > 3 {
+        return None;
+    }
+
+    let (output_kind, return_enum_name) = match method.results.as_slice() {
+        [] => (None, None),
+        [result] => {
+            match &result.conversion {
+                ResultConversion::Value | ResultConversion::BorrowedHandle => {}
+                ResultConversion::Bstr
+                | ResultConversion::CoTaskMemString(_)
+                | ResultConversion::CoTaskMemData
+                | ResultConversion::ManagedCom
+                | ResultConversion::DynamicIidAdoption
+                | ResultConversion::HString
+                | ResultConversion::OwnedHandle(_)
+                | ResultConversion::Buffer
+                | ResultConversion::PlainArray
+                | ResultConversion::EnumeratorArray { .. }
+                | ResultConversion::OwningArray { .. }
+                | ResultConversion::Variant
+                | ResultConversion::SafeArray
+                | ResultConversion::PropVariant
+                | ResultConversion::ExcepInfo
+                | ResultConversion::StatStg
+                | ResultConversion::FormatEtc
+                | ResultConversion::StgMedium
+                | ResultConversion::AudioFormat
+                | ResultConversion::MallocAllocation
+                | ResultConversion::MallocReallocation => return None,
+            }
+            let kind = py_fast_scalar_kind(&result.typ)?;
+            let enum_name = match &result.typ {
+                ComType::Enum { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            (Some(kind), enum_name)
+        }
+        _ => return None,
+    };
+
+    enum ReturnCategory {
+        VoidHr,
+        VoidDirect,
+        SemanticHr,
+        Scalar(PyFastScalarKind),
+    }
+
+    let category = match &method.return_convention {
+        ComReturnConvention::HResult => match (out_param_count, output_kind) {
+            (0, None) => ReturnCategory::VoidHr,
+            (1, Some(kind)) if matches!(method.results[0].source, ResultSource::Param(_)) => {
+                ReturnCategory::Scalar(kind)
+            }
+            _ => return None,
+        },
+        ComReturnConvention::Void => match (out_param_count, output_kind) {
+            (0, None) => ReturnCategory::VoidDirect,
+            (1, Some(kind)) if matches!(method.results[0].source, ResultSource::Param(_)) => {
+                ReturnCategory::Scalar(kind)
+            }
+            _ => return None,
+        },
+        ComReturnConvention::Direct(ret_typ) => {
+            if out_param_count != 0 {
+                return None;
+            }
+            let direct_kind = py_fast_scalar_kind(ret_typ)?;
+            if output_kind != Some(direct_kind)
+                || !matches!(
+                    method.results.first().map(|r| r.source),
+                    Some(ResultSource::DirectReturn)
+                )
+            {
+                return None;
+            }
+            ReturnCategory::Scalar(direct_kind)
+        }
+        ComReturnConvention::SemanticHResult => {
+            if out_param_count != 0
+                || output_kind != Some(PyFastScalarKind::HResult)
+                || !matches!(
+                    method.results.first().map(|r| r.source),
+                    Some(ResultSource::DirectReturn)
+                )
+            {
+                return None;
+            }
+            ReturnCategory::SemanticHr
+        }
+        ComReturnConvention::DispatchInvokeHResult => return None,
+    };
+
+    let fast_method = match (input_kinds.as_slice(), category) {
+        ([], ReturnCategory::VoidHr) => PyFastMethod::InvokeVoidHr,
+        ([], ReturnCategory::VoidDirect) => PyFastMethod::InvokeVoid,
+        ([], ReturnCategory::SemanticHr) => PyFastMethod::InvokeSemanticHr,
+        ([], ReturnCategory::Scalar(kind)) => match kind {
+            PyFastScalarKind::Bool => PyFastMethod::GetBool,
+            PyFastScalarKind::Win32Bool => PyFastMethod::GetWin32Bool,
+            PyFastScalarKind::U16 => PyFastMethod::GetU16,
+            PyFastScalarKind::I32 => PyFastMethod::GetI32,
+            PyFastScalarKind::U32 => PyFastMethod::GetU32,
+            PyFastScalarKind::I64 => PyFastMethod::GetI64,
+            PyFastScalarKind::U64 => PyFastMethod::GetU64,
+            PyFastScalarKind::F32 => PyFastMethod::GetF32,
+            PyFastScalarKind::F64 => PyFastMethod::GetF64,
+            PyFastScalarKind::I8
+            | PyFastScalarKind::U8
+            | PyFastScalarKind::I16
+            | PyFastScalarKind::Isize
+            | PyFastScalarKind::Usize
+            | PyFastScalarKind::HResult
+            | PyFastScalarKind::Handle => return None,
+        },
+        ([a0], ReturnCategory::VoidHr | ReturnCategory::VoidDirect) => match a0 {
+            PyFastScalarKind::Bool => PyFastMethod::InvokeBoolVoid,
+            PyFastScalarKind::Win32Bool => PyFastMethod::InvokeWin32BoolVoid,
+            PyFastScalarKind::U16 => PyFastMethod::InvokeU16Void,
+            PyFastScalarKind::I32 => PyFastMethod::InvokeI32Void,
+            PyFastScalarKind::U32 => PyFastMethod::InvokeU32Void,
+            PyFastScalarKind::I64 => PyFastMethod::InvokeI64Void,
+            PyFastScalarKind::U64 => PyFastMethod::InvokeU64Void,
+            PyFastScalarKind::F32 => PyFastMethod::InvokeF32Void,
+            PyFastScalarKind::F64 => PyFastMethod::InvokeF64Void,
+            PyFastScalarKind::Handle => PyFastMethod::InvokeHandleVoid,
+            PyFastScalarKind::I8
+            | PyFastScalarKind::U8
+            | PyFastScalarKind::I16
+            | PyFastScalarKind::Isize
+            | PyFastScalarKind::Usize
+            | PyFastScalarKind::HResult => PyFastMethod::InvokeScalar1,
+        },
+        ([PyFastScalarKind::U32], ReturnCategory::Scalar(PyFastScalarKind::U32)) => {
+            PyFastMethod::InvokeU32ToU32
+        }
+        ([PyFastScalarKind::U32], ReturnCategory::Scalar(PyFastScalarKind::F32)) => {
+            PyFastMethod::InvokeU32ToF32
+        }
+        ([_], ReturnCategory::SemanticHr | ReturnCategory::Scalar(_)) => {
+            PyFastMethod::InvokeScalar1
+        }
+        ([_, _], _) => PyFastMethod::InvokeScalar2,
+        ([_, _, _], _) => PyFastMethod::InvokeScalar3,
+        _ => return None,
+    };
+
+    Some(PyFastPathPlan {
+        method: fast_method,
+        input_kinds,
+        output_kind,
+        return_enum_name,
+    })
+}
+
+fn render_fallback_class_py(meta: &PyProjectedInterface, slots: &PySlotEmitter<'_>) -> String {
+    if slots.fast_slots.is_empty() {
+        return String::new();
+    }
+    let used_methods: BTreeSet<PyFastMethod> =
+        slots.fast_slots.values().map(|plan| plan.method).collect();
+    let mut out = String::new();
+    out.push_str(&format!("class _Fallback_{}:\n", meta.name));
+    out.push_str("    __slots__ = (\"_slot\", \"_h\")\n\n");
+    out.push_str("    def __init__(self, slot: int, h: DynComMethodHandle) -> None:\n");
+    out.push_str("        self._slot = slot\n");
+    out.push_str("        self._h = h\n\n");
+    out.push_str("    def invoke(self, receiver: DynComValue, args: Any = None) -> Any:\n");
+    out.push_str("        return self._h.invoke(receiver, args)\n\n");
+    out.push_str("    def invoke_all(self, receiver: DynComValue, args: Any = None) -> Any:\n");
+    out.push_str("        return self._h.invoke_all(receiver, args)\n\n");
+    out.push_str(
+        "    def invoke_dispatch(self, receiver: DynComValue, args: Any = None) -> Any:\n",
+    );
+    out.push_str("        return self._h.invoke_dispatch(receiver, args)\n");
+
+    let emit_zero_arg_get = |out: &mut String, name: &str, kind: PyFastScalarKind| {
+        out.push_str(&format!(
+            "\n    def {name}(self, receiver: DynComValue) -> Any:\n\
+             \x20       _out = self._h.invoke(receiver, [])\n\
+             \x20       assert _out is not None\n\
+             \x20       return {}\n",
+            kind.unwrap_expr("_out")
+        ));
+    };
+    let emit_one_arg_void = |out: &mut String, name: &str, kind: PyFastScalarKind| {
+        out.push_str(&format!(
+            "\n    def {name}(self, receiver: DynComValue, arg0: Any) -> None:\n\
+             \x20       self._h.invoke(receiver, [{}])\n",
+            kind.wrap_expr("arg0")
+        ));
+    };
+    let emit_scalar_n = |out: &mut String, target: PyFastMethod, arity: usize| {
+        let params = (0..arity)
+            .map(|i| format!(", arg{i}: Any"))
+            .collect::<String>();
+        out.push_str(&format!(
+            "\n    def {}(self, receiver: DynComValue{params}) -> Any:\n",
+            target.py_name()
+        ));
+        for (&slot, plan) in &slots.fast_slots {
+            if plan.method != target {
+                continue;
+            }
+            let wrapped = plan
+                .input_kinds
+                .iter()
+                .enumerate()
+                .map(|(i, kind)| kind.wrap_expr(&format!("arg{i}")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("        if self._slot == {slot}:\n"));
+            if let Some(out_kind) = plan.output_kind {
+                out.push_str(&format!(
+                    "            _out = self._h.invoke(receiver, [{wrapped}])\n"
+                ));
+                out.push_str("            assert _out is not None\n");
+                out.push_str(&format!(
+                    "            return {}\n",
+                    out_kind.unwrap_expr("_out")
+                ));
+            } else {
+                out.push_str(&format!(
+                    "            self._h.invoke(receiver, [{wrapped}])\n"
+                ));
+                out.push_str("            return None\n");
+            }
+        }
+        out.push_str("        raise RuntimeError(f'Unexpected COM fallback slot {self._slot}')\n");
+    };
+
+    for method in used_methods {
+        match method {
+            PyFastMethod::InvokeVoidHr | PyFastMethod::InvokeVoid => {
+                out.push_str(&format!(
+                    "\n    def {}(self, receiver: DynComValue) -> None:\n\
+                     \x20       self._h.invoke(receiver, [])\n",
+                    method.py_name()
+                ));
+            }
+            PyFastMethod::InvokeSemanticHr => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::HResult);
+            }
+            PyFastMethod::GetBool => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::Bool);
+            }
+            PyFastMethod::GetWin32Bool => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::Win32Bool);
+            }
+            PyFastMethod::GetU16 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::U16);
+            }
+            PyFastMethod::GetI32 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::I32);
+            }
+            PyFastMethod::GetU32 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::U32);
+            }
+            PyFastMethod::GetI64 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::I64);
+            }
+            PyFastMethod::GetU64 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::U64);
+            }
+            PyFastMethod::GetF32 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::F32);
+            }
+            PyFastMethod::GetF64 => {
+                emit_zero_arg_get(&mut out, method.py_name(), PyFastScalarKind::F64);
+            }
+            PyFastMethod::InvokeBoolVoid => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::Bool);
+            }
+            PyFastMethod::InvokeWin32BoolVoid => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::Win32Bool);
+            }
+            PyFastMethod::InvokeU16Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::U16);
+            }
+            PyFastMethod::InvokeI32Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::I32);
+            }
+            PyFastMethod::InvokeU32Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::U32);
+            }
+            PyFastMethod::InvokeI64Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::I64);
+            }
+            PyFastMethod::InvokeU64Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::U64);
+            }
+            PyFastMethod::InvokeF32Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::F32);
+            }
+            PyFastMethod::InvokeF64Void => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::F64);
+            }
+            PyFastMethod::InvokeHandleVoid => {
+                emit_one_arg_void(&mut out, method.py_name(), PyFastScalarKind::Handle);
+            }
+            PyFastMethod::InvokeU32ToU32 => {
+                out.push_str(
+                    "\n    def invoke_u32_to_u32(self, receiver: DynComValue, arg0: Any) -> Any:\n\
+                     \x20       _out = self._h.invoke(receiver, [DynComValue.from_u32(arg0)])\n\
+                     \x20       assert _out is not None\n\
+                     \x20       return _out.to_int()\n",
+                );
+            }
+            PyFastMethod::InvokeU32ToF32 => {
+                out.push_str(
+                    "\n    def invoke_u32_to_f32(self, receiver: DynComValue, arg0: Any) -> Any:\n\
+                     \x20       _out = self._h.invoke(receiver, [DynComValue.from_u32(arg0)])\n\
+                     \x20       assert _out is not None\n\
+                     \x20       return _out.to_float()\n",
+                );
+            }
+            PyFastMethod::InvokeScalar1 => emit_scalar_n(&mut out, method, 1),
+            PyFastMethod::InvokeScalar2 => emit_scalar_n(&mut out, method, 2),
+            PyFastMethod::InvokeScalar3 => emit_scalar_n(&mut out, method, 3),
+        }
+    }
+    out.push('\n');
+    out
+}
+
 fn render_interface_py(
     meta: &PyProjectedInterface,
     native_pods: &[NativePodLayout],
@@ -417,7 +1009,20 @@ fn render_interface_py(
     native_unions: &[NativeUnionLayout],
 ) -> String {
     let self_identity = (meta.namespace.as_str(), meta.name.as_str());
-    let iface_var = format!("_{}", meta.name);
+    let cache_var = format!("_c_{}", meta.name);
+    let slots_var = format!("_s_{}", meta.name);
+    let method_fn = format!("_m_{}", meta.name);
+    let context_effect_slots: BTreeSet<usize> = meta
+        .borrowed_storage
+        .as_ref()
+        .map(|storage| storage.context_effects.keys().copied().collect())
+        .unwrap_or_default();
+    let mut slots = PySlotEmitter {
+        slots_var: slots_var.clone(),
+        method_fn: method_fn.clone(),
+        context_effect_slots: &context_effect_slots,
+        fast_slots: BTreeMap::new(),
+    };
 
     // Render method bodies first so we know the exact helper / runtime imports needed.
     let mut methods_body = String::new();
@@ -437,12 +1042,12 @@ fn render_interface_py(
                         .is_some_and(|cand| cand.public_name == overload.public_name)
                 })
                 .collect();
-            emit_overload_group_py(&mut methods_body, &group, &iface_var, self_identity);
+            emit_overload_group_py(&mut methods_body, &group, &mut slots, self_identity);
             continue;
         }
         match &method.semantic.kind {
             ProjectedComMethodKind::RestrictedActivation { .. } => {
-                emit_restricted_activation_py(&mut methods_body, method, &iface_var);
+                emit_restricted_activation_py(&mut methods_body, method, &slots);
             }
             ProjectedComMethodKind::Normal
             | ProjectedComMethodKind::FixedCapacityBytes { .. }
@@ -450,7 +1055,7 @@ fn render_interface_py(
             | ProjectedComMethodKind::BorrowedStgMediumInput { .. }
             | ProjectedComMethodKind::PreservedStgMediumInOut { .. }
             | ProjectedComMethodKind::CanonicalFormatEtc { .. } => {
-                emit_method_py(&mut methods_body, method, &iface_var, self_identity);
+                emit_method_py(&mut methods_body, method, &mut slots, self_identity);
             }
             ProjectedComMethodKind::CallerSuppliedDynamicIid {
                 iid_param_index,
@@ -461,7 +1066,7 @@ fn render_interface_py(
                     method,
                     *iid_param_index,
                     *output_param_index,
-                    &iface_var,
+                    &slots,
                     self_identity,
                 );
             }
@@ -475,7 +1080,7 @@ fn render_interface_py(
                     method,
                     *iid_param_index,
                     *output_param_index,
-                    &iface_var,
+                    &slots,
                     meta,
                     self_identity,
                 );
@@ -491,25 +1096,20 @@ fn render_interface_py(
                     *result_param_index,
                     *excep_info_param_index,
                     *arg_err_param_index,
-                    &iface_var,
+                    &slots,
                 );
             }
             ProjectedComMethodKind::EnumeratorNext { .. } => {
-                emit_enumerator_next_method_py(
-                    &mut methods_body,
-                    method,
-                    &iface_var,
-                    self_identity,
-                );
+                emit_enumerator_next_method_py(&mut methods_body, method, &slots, self_identity);
             }
             ProjectedComMethodKind::FlagSelectedString { .. } => {
-                emit_flag_selected_string_method_py(&mut methods_body, method, &iface_var);
+                emit_flag_selected_string_method_py(&mut methods_body, method, &slots);
             }
             ProjectedComMethodKind::ConditionalInterfaceOutput { .. } => {
                 emit_conditional_interface_output_method_py(
                     &mut methods_body,
                     method,
-                    &iface_var,
+                    &slots,
                     self_identity,
                 );
             }
@@ -517,7 +1117,7 @@ fn render_interface_py(
                 emit_audio_format_support_method_py(
                     &mut methods_body,
                     method,
-                    &iface_var,
+                    &slots,
                     self_identity,
                 );
             }
@@ -603,8 +1203,19 @@ fn render_interface_py(
         render_sink_specs_py(&mut sink_specs_block, meta);
     }
 
-    let full_code_probe =
-        format!("{reg_block}\n{sink_specs_block}\n{borrowed_body}\n{methods_body}");
+    let fallback_block = render_fallback_class_py(meta, &slots);
+    let slot_cap = meta
+        .methods
+        .iter()
+        .map(|method| method.semantic.vtable_index + 1)
+        .max()
+        .unwrap_or(0);
+    let has_slot_cache = !meta.methods.is_empty();
+    let has_fast_paths = !slots.fast_slots.is_empty();
+
+    let full_code_probe = format!(
+        "{reg_block}\n{fallback_block}\n{sink_specs_block}\n{borrowed_body}\n{methods_body}"
+    );
 
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
@@ -624,6 +1235,10 @@ fn render_interface_py(
         typing_imports.insert("Any");
         typing_imports.insert("Protocol");
         typing_imports.insert("TypeVar");
+    }
+    if has_fast_paths {
+        typing_imports.insert("Any");
+        typing_imports.insert("cast");
     }
     if full_code_probe.contains(": Any") || full_code_probe.contains("-> Any") {
         typing_imports.insert("Any");
@@ -659,6 +1274,9 @@ fn render_interface_py(
     let mut abi_imports = BTreeSet::from(["DynComValue"]);
     if needs_iface_registration {
         abi_imports.insert("DynComInterface");
+    }
+    if has_slot_cache {
+        abi_imports.insert("DynComMethodHandle");
     }
     if full_code_probe.contains("DynComMethodSig") {
         abi_imports.insert("DynComMethodSig");
@@ -860,8 +1478,33 @@ fn render_interface_py(
 
     if needs_iface_registration {
         out.push_str(&format!(
-            "{iface_var} = LazyComInterface(\n    lambda: (\n{reg_block}\n    )\n)\n\n"
+            "{cache_var} = LazyComInterface(\n    lambda: (\n{reg_block}\n    )\n)\n\n"
         ));
+    }
+
+    if has_slot_cache {
+        if has_fast_paths {
+            out.push_str(&fallback_block);
+        }
+        out.push_str(&format!(
+            "{slots_var}: list[DynComMethodHandle | None] = [None] * {slot_cap}\n\n\n"
+        ));
+        out.push_str(&format!(
+            "def {method_fn}(slot: int) -> DynComMethodHandle:\n"
+        ));
+        out.push_str(&format!("    _h = {slots_var}[slot]\n"));
+        out.push_str("    if _h is None:\n");
+        if has_fast_paths {
+            out.push_str(&format!("        _raw = {cache_var}.get().method(slot)\n"));
+            out.push_str(&format!(
+                "        _h = _raw if hasattr(_raw, 'invoke_scalar3') else cast(DynComMethodHandle, _Fallback_{}(slot, _raw))\n",
+                meta.name
+            ));
+        } else {
+            out.push_str(&format!("        _h = {cache_var}.get().method(slot)\n"));
+        }
+        out.push_str(&format!("        {slots_var}[slot] = _h\n"));
+        out.push_str("    return _h\n\n");
     }
 
     if meta.sink.is_some() {
@@ -924,7 +1567,7 @@ fn render_interface_py(
         );
         out.push_str("        \"\"\"Describe an apartment-bound COM interface implementation for composition with other generated interfaces.\"\"\"\n");
         out.push_str(&format!(
-            "        return create_com_implementation('{0}', '{1}', {iface_var}, _{0}_SINK_SPECS, handlers)\n\n",
+            "        return create_com_implementation('{0}', '{1}', {cache_var}, _{0}_SINK_SPECS, handlers)\n\n",
             meta.name,
             meta.iid.to_ascii_lowercase()
         ));
@@ -1301,13 +1944,13 @@ fn emit_docstring_py(out: &mut String, doc: &Option<String>) {
 fn emit_method_py(
     out: &mut String,
     method: &PyProjectedMethod,
-    iface_var: &str,
+    slots: &mut PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     emit_method_py_named(
         out,
         &method.semantic,
-        iface_var,
+        slots,
         &method.py_name,
         &method.doc,
         self_identity,
@@ -1317,7 +1960,7 @@ fn emit_method_py(
 fn emit_method_py_named(
     out: &mut String,
     method: &ProjectedComMethod,
-    iface_var: &str,
+    slots: &mut PySlotEmitter<'_>,
     py_name: &str,
     doc: &Option<String>,
     self_identity: (&str, &str),
@@ -1395,8 +2038,8 @@ fn emit_method_py_named(
         let pv = &names[surface_idx];
         out.push_str(&format!("        if {pv} is None:\n"));
         out.push_str(&format!(
-            "            _out = {iface_var}.method({}).invoke(self._obj, [DynComValue.from_data_pointer(None)])\n",
-            method.vtable_index
+            "            _out = {}.invoke(self._obj, [DynComValue.from_data_pointer(None)])\n",
+            slots.slot_expr(method.vtable_index)
         ));
         out.push_str("            assert _out is not None\n");
         out.push_str("            return _out.to_int()\n");
@@ -1408,15 +2051,7 @@ fn emit_method_py_named(
     }
 
     if let Some(plan) = &method.string_buffer {
-        emit_string_buffer_method_body(
-            out,
-            method,
-            plan,
-            &inputs,
-            &names,
-            iface_var,
-            self_identity,
-        );
+        emit_string_buffer_method_body(out, method, plan, &inputs, &names, slots, self_identity);
         return;
     }
     if let ProjectedComMethodKind::OwningCallerOutput {
@@ -1431,7 +2066,7 @@ fn emit_method_py_named(
             capacity_param_index,
             &inputs,
             &names,
-            iface_var,
+            slots,
             self_identity,
         );
         return;
@@ -1451,7 +2086,7 @@ fn emit_method_py_named(
             plan,
             &inputs,
             &names,
-            iface_var,
+            slots,
             self_identity,
         );
         return;
@@ -1465,15 +2100,44 @@ fn emit_method_py_named(
             }
         )
     }) {
-        emit_two_call_buffer_method_body(
-            out,
-            method,
-            plan,
-            &inputs,
-            &names,
-            iface_var,
-            self_identity,
-        );
+        emit_two_call_buffer_method_body(out, method, plan, &inputs, &names, slots, self_identity);
+        return;
+    }
+
+    if let Some(fast_plan) =
+        classify_py_fast_path(method, slots.has_context_effect(method.vtable_index))
+    {
+        let raw_args = inputs
+            .iter()
+            .zip(&names)
+            .map(|((_, param), name)| match &param.typ {
+                ComType::Enum {
+                    signed_bit_pattern_input: true,
+                    ..
+                } => format!("normalize_u32_flags({name})"),
+                _ => name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let handle_expr = slots.slot_expr(method.vtable_index);
+        let call_args = if raw_args.is_empty() {
+            "self._obj".to_string()
+        } else {
+            format!("self._obj, {}", raw_args.join(", "))
+        };
+        let call_expr = format!("{handle_expr}.{}({call_args})", fast_plan.method.py_name());
+        let has_output = fast_plan.output_kind.is_some();
+        let return_enum = fast_plan.return_enum_name.clone();
+        slots.fast_slots.insert(method.vtable_index, fast_plan);
+        if !has_output {
+            out.push_str(&format!("        {call_expr}\n"));
+            out.push_str("        return None\n");
+        } else if let Some(enum_name) = return_enum {
+            out.push_str(&format!(
+                "        return coerce_enum({enum_name}, {call_expr})\n"
+            ));
+        } else {
+            out.push_str(&format!("        return {call_expr}\n"));
+        }
         return;
     }
 
@@ -1657,7 +2321,7 @@ fn emit_method_py_named(
         })
         .collect::<Vec<_>>();
 
-    emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    emit_invocation_and_results(out, method, slots, &args, self_identity);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1667,7 +2331,7 @@ fn emit_string_buffer_method_body(
     plan: &StringBufferPlan,
     inputs: &[(usize, &ProjectedComParam)],
     names: &[String],
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let count_surface = inputs
@@ -1705,26 +2369,24 @@ fn emit_string_buffer_method_body(
             }
         })
         .collect::<Vec<_>>();
+    let slot_handle = slots.slot_expr(method.vtable_index);
     out.push_str(&format!(
         "        with DynComValue.alloc_buffer(_count{byte_scale}) as _buffer:\n"
     ));
     match method.results.len() {
         0 => out.push_str(&format!(
-            "            {iface_var}.method({}).invoke(self._obj, [{}])\n",
-            method.vtable_index,
+            "            {slot_handle}.invoke(self._obj, [{}])\n",
             args.join(", ")
         )),
         1 => {
             out.push_str(&format!(
-                "            _out = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-                method.vtable_index,
+                "            _out = {slot_handle}.invoke(self._obj, [{}])\n",
                 args.join(", ")
             ));
             out.push_str("            assert _out is not None\n");
         }
         _ => out.push_str(&format!(
-            "            _out = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-            method.vtable_index,
+            "            _out = {slot_handle}.invoke_all(self._obj, [{}])\n",
             args.join(", ")
         )),
     }
@@ -1762,7 +2424,7 @@ fn emit_owning_caller_output_method_body(
     capacity_param_index: usize,
     inputs: &[(usize, &ProjectedComParam)],
     names: &[String],
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let plan = method
@@ -1800,7 +2462,7 @@ fn emit_owning_caller_output_method_body(
             Some(wrap_param_arg_py(param, &names[surface]))
         })
         .collect::<Vec<_>>();
-    emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    emit_invocation_and_results(out, method, slots, &args, self_identity);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1810,7 +2472,7 @@ fn emit_fixed_capacity_buffer_method_body(
     plan: &TypedBufferPlan,
     inputs: &[(usize, &ProjectedComParam)],
     names: &[String],
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let ProjectedComMethodKind::FixedCapacityBytes { guid_param_index } = method.kind else {
@@ -1859,7 +2521,7 @@ fn emit_fixed_capacity_buffer_method_body(
             Some(wrap_param_arg_py(param, &names[surface]))
         })
         .collect::<Vec<_>>();
-    emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    emit_invocation_and_results(out, method, slots, &args, self_identity);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1869,7 +2531,7 @@ fn emit_two_call_buffer_method_body(
     plan: &TypedBufferPlan,
     inputs: &[(usize, &ProjectedComParam)],
     names: &[String],
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let TypedBufferRelation::CallerOutput {
@@ -1903,6 +2565,7 @@ fn emit_two_call_buffer_method_body(
             Some(wrap_param_arg_py(param, &names[surface]))
         })
         .collect::<Vec<_>>();
+    let slot_handle = slots.slot_expr(method.vtable_index);
     out.push_str("        _capacity = 0\n");
     out.push_str(&format!(
         "        for _attempt in range({}):\n",
@@ -1913,15 +2576,13 @@ fn emit_two_call_buffer_method_body(
         0 => unreachable!("two-call buffers always produce a result"),
         1 => {
             out.push_str(&format!(
-                "            _out = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-                method.vtable_index,
+                "            _out = {slot_handle}.invoke(self._obj, [{}])\n",
                 args.join(", ")
             ));
             out.push_str("            assert _out is not None\n");
         }
         _ => out.push_str(&format!(
-            "            _out = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-            method.vtable_index,
+            "            _out = {slot_handle}.invoke_all(self._obj, [{}])\n",
             args.join(", ")
         )),
     }
@@ -1969,23 +2630,22 @@ fn emit_two_call_buffer_method_body(
 fn emit_invocation_and_results(
     out: &mut String,
     method: &ProjectedComMethod,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     args: &[String],
     self_identity: (&str, &str),
 ) {
+    let slot_handle = slots.slot_expr(method.vtable_index);
     match method.results.len() {
         0 => {
             out.push_str(&format!(
-                "        {iface_var}.method({}).invoke(self._obj, [{}])\n",
-                method.vtable_index,
+                "        {slot_handle}.invoke(self._obj, [{}])\n",
                 args.join(", ")
             ));
             out.push_str("        return None\n");
         }
         1 => {
             out.push_str(&format!(
-                "        _out = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-                method.vtable_index,
+                "        _out = {slot_handle}.invoke(self._obj, [{}])\n",
                 args.join(", ")
             ));
             out.push_str("        assert _out is not None\n");
@@ -1996,8 +2656,7 @@ fn emit_invocation_and_results(
         }
         _ => {
             out.push_str(&format!(
-                "        _r = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-                method.vtable_index,
+                "        _r = {slot_handle}.invoke_all(self._obj, [{}])\n",
                 args.join(", ")
             ));
             let values = method
@@ -2016,7 +2675,7 @@ fn emit_invocation_and_results(
 fn emit_overload_group_py(
     out: &mut String,
     group: &[&PyProjectedMethod],
-    iface_var: &str,
+    slots: &mut PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     for method in group {
@@ -2027,7 +2686,7 @@ fn emit_overload_group_py(
         emit_method_py_named(
             out,
             &method.semantic,
-            iface_var,
+            slots,
             &overload.impl_name,
             &None,
             self_identity,
@@ -2109,7 +2768,11 @@ fn dispatch_shape_check_py(shape: PyDispatchShape, index: usize) -> String {
     }
 }
 
-fn emit_restricted_activation_py(out: &mut String, py_method: &PyProjectedMethod, iface_var: &str) {
+fn emit_restricted_activation_py(
+    out: &mut String,
+    py_method: &PyProjectedMethod,
+    slots: &PySlotEmitter<'_>,
+) {
     let method = &py_method.semantic;
     let ProjectedComMethodKind::RestrictedActivation {
         iid_param_index,
@@ -2152,8 +2815,8 @@ fn emit_restricted_activation_py(out: &mut String, py_method: &PyProjectedMethod
     ));
     out.push_str("            raise TypeError('Interface is outside the supported null-parameter activation contract')\n");
     out.push_str(&format!(
-        "        _raw = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-        method.vtable_index,
+        "        _raw = {}.invoke(self._obj, [{}])\n",
+        slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
     out.push_str("        if _raw is None or _raw.is_null():\n");
@@ -2171,7 +2834,7 @@ fn emit_dynamic_iid_method_py(
     py_method: &PyProjectedMethod,
     iid_param_index: usize,
     output_param_index: usize,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let method = &py_method.semantic;
@@ -2202,7 +2865,7 @@ fn emit_dynamic_iid_method_py(
     // `DynComType.owned_com_pointer()` already adopts the returned +1 COM
     // interface pointer into an apartment-bound `DynComValue`.
     let _ = output_param_index;
-    emit_invocation_and_results(out, method, iface_var, &args, self_identity);
+    emit_invocation_and_results(out, method, slots, &args, self_identity);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2211,7 +2874,7 @@ fn emit_synthesized_interop_method_py(
     py_method: &PyProjectedMethod,
     iid_param_index: usize,
     output_param_index: usize,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     meta: &PyProjectedInterface,
     self_identity: (&str, &str),
 ) {
@@ -2236,12 +2899,12 @@ fn emit_synthesized_interop_method_py(
         py_method.py_name
     ));
     emit_docstring_py(out, &py_method.doc);
+    let slot_handle = slots.slot_expr(method.vtable_index);
     match method.results.len() {
         0 => unreachable!("interop method always produces an adopted WinRT result"),
         1 => {
             out.push_str(&format!(
-                "        _raw = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-                method.vtable_index,
+                "        _raw = {slot_handle}.invoke(self._obj, [{}])\n",
                 args.join(", ")
             ));
             out.push_str("        assert _raw is not None\n");
@@ -2249,8 +2912,7 @@ fn emit_synthesized_interop_method_py(
         }
         _ => {
             out.push_str(&format!(
-                "        _r = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-                method.vtable_index,
+                "        _r = {slot_handle}.invoke_all(self._obj, [{}])\n",
                 args.join(", ")
             ));
             let values = method
@@ -2309,7 +2971,7 @@ fn emit_dispatch_invoke_method_py(
     result_param_index: usize,
     excep_info_param_index: usize,
     arg_err_param_index: usize,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
 ) {
     let method = &py_method.semantic;
     let inputs = input_params(method);
@@ -2375,8 +3037,8 @@ fn emit_dispatch_invoke_method_py(
         "IDispatch::Invoke optional result must project as Variant"
     );
     out.push_str(&format!(
-        "        with {iface_var}.method({}).invoke_dispatch(self._obj, [{}]) as _call:\n",
-        method.vtable_index,
+        "        with {}.invoke_dispatch(self._obj, [{}]) as _call:\n",
+        slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
     out.push_str("            if _call.hresult < 0:\n");
@@ -2387,7 +3049,7 @@ fn emit_dispatch_invoke_method_py(
 fn emit_enumerator_next_method_py(
     out: &mut String,
     py_method: &PyProjectedMethod,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let method = &py_method.semantic;
@@ -2429,8 +3091,8 @@ fn emit_enumerator_next_method_py(
         args.push("DynComValue.from_bool(True)".into());
     }
     out.push_str(&format!(
-        "        _out = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-        method.vtable_index,
+        "        _out = {}.invoke_all(self._obj, [{}])\n",
+        slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
     out.push_str(&format!(
@@ -2442,7 +3104,7 @@ fn emit_enumerator_next_method_py(
 fn emit_flag_selected_string_method_py(
     out: &mut String,
     py_method: &PyProjectedMethod,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
 ) {
     let method = &py_method.semantic;
     let ProjectedComMethodKind::FlagSelectedString {
@@ -2531,10 +3193,10 @@ fn emit_flag_selected_string_method_py(
         "DynComValue.from_u32(0)",
     );
     let string_args = build_args("_buffer", "DynComValue.from_u32(_count)");
+    let slot_handle = slots.slot_expr(method.vtable_index);
     out.push_str("        if _validate_only:\n");
     out.push_str(&format!(
-        "            _hr = {iface_var}.method({}).invoke(self._obj, [{}])\n",
-        method.vtable_index,
+        "            _hr = {slot_handle}.invoke(self._obj, [{}])\n",
         validate_args.join(", ")
     ));
     out.push_str("            assert _hr is not None\n");
@@ -2544,8 +3206,7 @@ fn emit_flag_selected_string_method_py(
     ));
     out.push_str("        with DynComValue.alloc_buffer(_count * 2) as _buffer:\n");
     out.push_str(&format!(
-        "            {iface_var}.method({}).invoke(self._obj, [{}])\n",
-        method.vtable_index,
+        "            {slot_handle}.invoke(self._obj, [{}])\n",
         string_args.join(", ")
     ));
     out.push_str("            return _buffer.read_utf16()\n");
@@ -2554,7 +3215,7 @@ fn emit_flag_selected_string_method_py(
 fn emit_conditional_interface_output_method_py(
     out: &mut String,
     py_method: &PyProjectedMethod,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let method = &py_method.semantic;
@@ -2641,8 +3302,8 @@ fn emit_conditional_interface_output_method_py(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        _results = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-        method.vtable_index,
+        "        _results = {}.invoke_all(self._obj, [{}])\n",
+        slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
     let result_index = |parameter_index: usize| {
@@ -2685,7 +3346,7 @@ fn emit_conditional_interface_output_method_py(
 fn emit_audio_format_support_method_py(
     out: &mut String,
     py_method: &PyProjectedMethod,
-    iface_var: &str,
+    slots: &PySlotEmitter<'_>,
     self_identity: (&str, &str),
 ) {
     let method = &py_method.semantic;
@@ -2741,8 +3402,8 @@ fn emit_audio_format_support_method_py(
         })
         .collect::<Vec<_>>();
     out.push_str(&format!(
-        "        _r = {iface_var}.method({}).invoke_all(self._obj, [{}])\n",
-        method.vtable_index,
+        "        _r = {}.invoke_all(self._obj, [{}])\n",
+        slots.slot_expr(method.vtable_index),
         args.join(", ")
     ));
     let status = unwrap_method_result_py(method, &method.results[0], "_r[0]", self_identity);

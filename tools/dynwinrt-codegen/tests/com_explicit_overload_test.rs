@@ -71,7 +71,9 @@ fn ambiguous_native_overloads_expose_exact_callable_slots() {
                 "{interface_name}: missing {name}"
             );
             assert!(
-                output.js.contains(&format!(".method({slot}).invoke")),
+                output
+                    .js
+                    .contains(&format!("_m{interface_name}({slot}).invoke")),
                 "{interface_name}: lost slot {slot}"
             );
             assert!(

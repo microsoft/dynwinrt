@@ -398,7 +398,7 @@ fn primitives_guid_structs_and_nullable_references_cross_native_vtables() {
         (table.hstring(), WinRTValue::HString("owned string".into())),
         (enum_type, WinRTValue::I32(3)),
         (holder.clone(), WinRTValue::Struct(holder_value)),
-        (table.object(), WinRTValue::Object(uri.cast().unwrap())),
+        (table.object(), WinRTValue::object(uri.cast().unwrap())),
         (table.object(), WinRTValue::Null),
     ];
     for (typ, value) in shapes {
@@ -485,7 +485,7 @@ fn pass_receive_and_fill_arrays_preserve_element_ownership() {
         ),
         (
             table.object(),
-            vec![WinRTValue::Object(object.cast().unwrap()), WinRTValue::Null],
+            vec![WinRTValue::object(object.cast().unwrap()), WinRTValue::Null],
         ),
         (record, vec![WinRTValue::Struct(record_value)]),
     ];
@@ -903,7 +903,7 @@ fn properties_and_event_accessors_bridge_native_delegate_values() {
     let current_handler = Arc::new(Mutex::new(None::<WinRTValue>));
     let callback_handler = current_handler.clone();
     let sender = MemoryBuffer::Create(24).unwrap().CreateReference().unwrap();
-    let callback_sender = WinRTValue::Object(sender.cast().unwrap());
+    let callback_sender = WinRTValue::object(sender.cast().unwrap());
     let owner = create(
         vec![
             reference,

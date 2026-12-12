@@ -99,7 +99,7 @@ pub use crate::roapi::{
     add_component_dll_directory, component_dll_directories, ro_get_activation_factory_2,
 };
 pub use crate::signature::{InterfaceSignature, MethodSignature};
-pub use crate::value::{ArrayOfIUnknownData, AsyncInfo, WinRTValue};
+pub use crate::value::{ArrayOfIUnknownData, AsyncInfo, ComObject, WinRTValue};
 pub use crate::winapp::{
     WinAppSdkBootstrapOptions, WinAppSdkContext, WinAppSdkGuard, WinAppSdkInitializeOptions,
     has_package_identity, initialize as initialize_winappsdk_with_options, initialize_winappsdk,

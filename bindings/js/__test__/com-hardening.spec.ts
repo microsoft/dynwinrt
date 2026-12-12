@@ -429,3 +429,35 @@ test('DynCom.createTestHwnd is absent from production /com/unsafe builds', (t) =
     t.is(typeof (DynCom as unknown as Record<string, unknown>).createTestHwnd, 'function')
   }
 })
+
+test.serial('COM structured error projection drops DynWinRtValue borrows before napi_create_error sets .code', (t) => {
+  const buf = DynCom.buffer(new Uint8Array(3))
+  const original = Object.getOwnPropertyDescriptor(Object.prototype, 'code')
+  let setterCalls = 0
+  try {
+    Object.defineProperty(Object.prototype, 'code', {
+      configurable: true,
+      set(this: Record<string, unknown>, value: unknown) {
+        setterCalls++
+        buf.release()
+        Object.defineProperty(this, 'code', {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        })
+      },
+    })
+    const err = t.throws(() => DynCom.bufferElementCount(buf, DynCom.u32Type())) as DynComError
+    t.is(setterCalls, 1)
+    t.is(typeof err.hresult, 'number')
+    t.true(buf.isNull())
+  } finally {
+    if (original) {
+      Object.defineProperty(Object.prototype, 'code', original)
+    } else {
+      delete (Object.prototype as Record<string, unknown>).code
+    }
+    buf.release()
+  }
+})
