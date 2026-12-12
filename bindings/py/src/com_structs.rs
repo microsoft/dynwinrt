@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::mem::size_of;
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicIsize, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
 };
 
 use pyo3::exceptions::{
@@ -473,6 +473,8 @@ fn write_scalar(
 
 fn read_single_struct_field<'py>(
     py: Python<'py>,
+    parent: Option<&Arc<NativeStructInner>>,
+    field_offset: usize,
     typ: &dynwinrt::com::NativeStructFieldType,
     slice: &[u8],
 ) -> PyResult<Py<PyAny>> {
@@ -488,11 +490,18 @@ fn read_single_struct_field<'py>(
             Ok(addr.into_pyobject(py)?.into_any().unbind())
         }
         NativeStructFieldType::Struct(nested) => {
-            let obj = DynComNativeStruct::from_layout_and_bytes(
-                Arc::clone(nested),
-                serialize_struct_layout_descriptor(nested),
-                slice,
-            )?;
+            let obj = match parent {
+                Some(parent_inner) => DynComNativeStruct::subview_of_struct(
+                    parent_inner,
+                    Arc::clone(nested),
+                    field_offset,
+                )?,
+                None => DynComNativeStruct::from_layout_and_bytes(
+                    Arc::clone(nested),
+                    serialize_struct_layout_descriptor(nested),
+                    slice,
+                )?,
+            };
             Ok(Py::new(py, obj)?.into_any())
         }
         NativeStructFieldType::Union(nested) => {
@@ -569,13 +578,20 @@ fn write_single_struct_field(
 
 fn read_struct_field_value<'py>(
     py: Python<'py>,
+    parent: Option<&Arc<NativeStructInner>>,
     field: &dynwinrt::com::NativeStructField,
     bytes: &[u8],
 ) -> PyResult<Py<PyAny>> {
     let (elem_size, _) = field.field_type().size_alignment();
     if field.count() == 1 {
         let start = field.offset();
-        read_single_struct_field(py, field.field_type(), &bytes[start..start + elem_size])
+        read_single_struct_field(
+            py,
+            parent,
+            start,
+            field.field_type(),
+            &bytes[start..start + elem_size],
+        )
     } else {
         let count = field.count() as usize;
         let mut items = Vec::with_capacity(count);
@@ -583,6 +599,8 @@ fn read_struct_field_value<'py>(
             let start = field.offset() + index * elem_size;
             items.push(read_single_struct_field(
                 py,
+                parent,
+                start,
                 field.field_type(),
                 &bytes[start..start + elem_size],
             )?);
@@ -702,33 +720,62 @@ fn resolve_struct_field<'a>(
 }
 
 // ======================================================================
-// DynComNativeStruct
+// DynComNativeStruct (owned or live bound sub-view)
 // ======================================================================
+
+enum NativeStructBacking {
+    Owned {
+        state: Mutex<Option<AlignedBytes>>,
+        /// Atomic RW invocation lease: 0 = idle, > 0 = shared read, -1 = exclusive write.
+        lease: AtomicIsize,
+    },
+    StructView {
+        /// Flattened directly to the root Owned NativeStructInner so depth is O(1).
+        root: Arc<NativeStructInner>,
+        base_offset: usize,
+        view_released: AtomicBool,
+    },
+    ArrayView {
+        root: Arc<NativeStructArrayInner>,
+        base_offset: usize,
+        view_released: AtomicBool,
+    },
+}
 
 pub(crate) struct NativeStructInner {
     pub(crate) layout: Arc<dynwinrt::com::NativeStructLayout>,
     pub(crate) descriptor: String,
-    state: Mutex<Option<AlignedBytes>>,
-    /// Atomic RW invocation lease: 0 = idle, > 0 = shared read, -1 = exclusive write.
-    lease: AtomicIsize,
+    backing: NativeStructBacking,
 }
 
-// Safety: all access to AlignedBytes is synchronized via `state` Mutex and
-// atomic RW invocation lease checks.
+// Safety: all access to AlignedBytes is synchronized via `state` Mutex,
+// `active_buffer_exports`, and atomic RW invocation lease checks.
 unsafe impl Send for NativeStructInner {}
 unsafe impl Sync for NativeStructInner {}
 
+enum NativeStructLeaseTarget {
+    Struct(Arc<NativeStructInner>),
+    Array(Arc<NativeStructArrayInner>),
+}
+
 pub(crate) struct NativeStructLease {
-    inner: Arc<NativeStructInner>,
+    target: NativeStructLeaseTarget,
     exclusive: bool,
 }
 
 impl Drop for NativeStructLease {
     fn drop(&mut self) {
+        let lease = match &self.target {
+            NativeStructLeaseTarget::Struct(root) => match &root.backing {
+                NativeStructBacking::Owned { lease, .. } => lease,
+                _ => unreachable!("NativeStructLease root is always Owned"),
+            },
+            NativeStructLeaseTarget::Array(root) => &root.lease,
+        };
         if self.exclusive {
-            self.inner.lease.store(0, Ordering::Release);
+            lease.store(0, Ordering::Release);
         } else {
-            self.inner.lease.fetch_sub(1, Ordering::AcqRel);
+            lease.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -740,150 +787,561 @@ fn released_struct_err(name: &str) -> PyErr {
 }
 
 impl NativeStructInner {
-    fn lock_state(&self) -> PyResult<MutexGuard<'_, Option<AlignedBytes>>> {
-        self.state
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("DynComNativeStruct state is poisoned"))
+    fn new_owned(
+        layout: Arc<dynwinrt::com::NativeStructLayout>,
+        descriptor: String,
+        aligned: AlignedBytes,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            layout,
+            descriptor,
+            backing: NativeStructBacking::Owned {
+                state: Mutex::new(Some(aligned)),
+                lease: AtomicIsize::new(0),
+            },
+        })
     }
 
-    fn ensure_readable(&self, op: &str) -> PyResult<()> {
-        if self.lease.load(Ordering::Acquire) < 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot {op} DynComNativeStruct `{}` while it is exclusively leased by an in-flight native COM invocation",
-                self.layout.name()
-            )));
+    fn is_released(&self) -> bool {
+        match &self.backing {
+            NativeStructBacking::Owned { state, .. } => state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none(),
+            NativeStructBacking::StructView {
+                root,
+                view_released,
+                ..
+            } => view_released.load(Ordering::Acquire) || root.is_released(),
+            NativeStructBacking::ArrayView {
+                root,
+                view_released,
+                ..
+            } => view_released.load(Ordering::Acquire) || root.is_released(),
         }
-        Ok(())
     }
 
-    fn ensure_writable(&self, op: &str) -> PyResult<()> {
-        if self.lease.load(Ordering::Acquire) != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot {op} DynComNativeStruct `{}` while a native COM invocation is in flight",
-                self.layout.name()
-            )));
+    #[cfg(test)]
+    fn lease_count(&self) -> isize {
+        match &self.backing {
+            NativeStructBacking::Owned { lease, .. } => lease.load(Ordering::Acquire),
+            NativeStructBacking::StructView { root, .. } => root.lease_count(),
+            NativeStructBacking::ArrayView { root, .. } => root.lease.load(Ordering::Acquire),
         }
-        Ok(())
+    }
+
+    fn lock_owned_state(&self) -> PyResult<(MutexGuard<'_, Option<AlignedBytes>>, &AtomicIsize)> {
+        match &self.backing {
+            NativeStructBacking::Owned { state, lease } => {
+                let guard = state
+                    .lock()
+                    .map_err(|_| PyRuntimeError::new_err("DynComNativeStruct state is poisoned"))?;
+                Ok((guard, lease))
+            }
+            _ => unreachable!("lock_owned_state called on non-owned NativeStructInner"),
+        }
+    }
+
+    fn with_readable_slice<R>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&[u8]) -> PyResult<R>,
+    ) -> PyResult<R> {
+        let len = self.layout.size();
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (guard, lease) = self.lock_owned_state()?;
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                if lease.load(Ordering::Acquire) < 0 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Cannot {op} DynComNativeStruct `{}` while it is exclusively leased by an in-flight native COM invocation",
+                        self.layout.name()
+                    )));
+                }
+                f(&storage.as_slice()[..len])
+            }
+            NativeStructBacking::StructView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let (guard, lease) = root.lock_owned_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                if lease.load(Ordering::Acquire) < 0 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Cannot {op} DynComNativeStruct `{}` while its backing struct is exclusively leased by an in-flight native COM invocation",
+                        self.layout.name()
+                    )));
+                }
+                let end = base_offset.checked_add(len).ok_or_else(|| {
+                    PyOverflowError::new_err("nested struct slice offset overflow")
+                })?;
+                let slice = storage.as_slice();
+                if end > slice.len() {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Nested DynComNativeStruct `{}` slice [{base_offset}..{end}) exceeds parent storage",
+                        self.layout.name()
+                    )));
+                }
+                f(&slice[*base_offset..end])
+            }
+            NativeStructBacking::ArrayView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let guard = root.lock_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                root.ensure_readable(op)?;
+                let end = base_offset.checked_add(len).ok_or_else(|| {
+                    PyOverflowError::new_err("array element slice offset overflow")
+                })?;
+                let slice = storage.as_slice();
+                if end > slice.len() {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "DynComNativeStruct `{}` element slice [{base_offset}..{end}) exceeds parent array storage",
+                        self.layout.name()
+                    )));
+                }
+                f(&slice[*base_offset..end])
+            }
+        }
+    }
+
+    fn with_writable_slice<R>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&mut [u8]) -> PyResult<R>,
+    ) -> PyResult<R> {
+        let len = self.layout.size();
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (mut guard, lease) = self.lock_owned_state()?;
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                if lease.load(Ordering::Acquire) != 0 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Cannot {op} DynComNativeStruct `{}` while a native COM invocation is in flight",
+                        self.layout.name()
+                    )));
+                }
+                f(&mut storage.as_mut_slice()[..len])
+            }
+            NativeStructBacking::StructView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let (mut guard, lease) = root.lock_owned_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                if lease.load(Ordering::Acquire) != 0 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Cannot {op} DynComNativeStruct `{}` while a native COM invocation is in flight",
+                        self.layout.name()
+                    )));
+                }
+                let end = base_offset.checked_add(len).ok_or_else(|| {
+                    PyOverflowError::new_err("nested struct slice offset overflow")
+                })?;
+                let slice = storage.as_mut_slice();
+                if end > slice.len() {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Nested DynComNativeStruct `{}` slice [{base_offset}..{end}) exceeds parent storage",
+                        self.layout.name()
+                    )));
+                }
+                f(&mut slice[*base_offset..end])
+            }
+            NativeStructBacking::ArrayView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let mut guard = root.lock_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                root.ensure_writable(op)?;
+                let end = base_offset.checked_add(len).ok_or_else(|| {
+                    PyOverflowError::new_err("array element slice offset overflow")
+                })?;
+                let slice = storage.as_mut_slice();
+                if end > slice.len() {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "DynComNativeStruct `{}` element slice [{base_offset}..{end}) exceeds parent array storage",
+                        self.layout.name()
+                    )));
+                }
+                f(&mut slice[*base_offset..end])
+            }
+        }
     }
 
     pub(crate) fn snapshot_bytes_checked(&self) -> PyResult<Vec<u8>> {
-        let guard = self.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.layout.name()))?;
-        self.ensure_readable("read")?;
-        Ok(storage.as_slice().to_vec())
+        self.with_readable_slice("read", |slice| Ok(slice.to_vec()))
     }
 
-    pub(crate) fn acquire_shared_lease(
-        self: &Arc<Self>,
-    ) -> PyResult<(dynwinrt::com::NativeStructValue, NativeStructLease)> {
-        let guard = self.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.layout.name()))?;
-        let mut current = self.lease.load(Ordering::Acquire);
+    fn acquire_shared_on_root(
+        lease: &AtomicIsize,
+        name: &str,
+        target: NativeStructLeaseTarget,
+    ) -> PyResult<NativeStructLease> {
+        let mut current = lease.load(Ordering::Acquire);
         loop {
             if current < 0 {
                 return Err(PyRuntimeError::new_err(format!(
-                    "DynComNativeStruct `{}` is exclusively leased by an in-flight native COM invocation",
-                    self.layout.name()
+                    "DynComNativeStruct `{name}` is exclusively leased by an in-flight native COM invocation"
                 )));
             }
             let next = current.checked_add(1).ok_or_else(|| {
                 PyRuntimeError::new_err("DynComNativeStruct invocation lease counter overflow")
             })?;
-            match self.lease.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match lease.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => break,
                 Err(observed) => current = observed,
             }
         }
-        let pin = NativeStructLease {
-            inner: Arc::clone(self),
+        Ok(NativeStructLease {
+            target,
             exclusive: false,
-        };
-        let value = dynwinrt::com::NativeStructValue::new(
-            Arc::clone(&self.layout),
-            storage.as_slice().to_vec(),
-        )
-        .map_err(map_dynwinrt_error)?;
-        Ok((value, pin))
+        })
+    }
+
+    fn acquire_exclusive_on_root(
+        lease: &AtomicIsize,
+        name: &str,
+        target: NativeStructLeaseTarget,
+    ) -> PyResult<NativeStructLease> {
+        if lease
+            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(PyRuntimeError::new_err(format!(
+                "Cannot exclusively borrow DynComNativeStruct `{name}` concurrently or alias it twice in the same COM invocation"
+            )));
+        }
+        Ok(NativeStructLease {
+            target,
+            exclusive: true,
+        })
+    }
+
+    pub(crate) fn acquire_shared_lease(
+        self: &Arc<Self>,
+    ) -> PyResult<(dynwinrt::com::NativeStructValue, NativeStructLease)> {
+        let len = self.layout.size();
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (guard, lease) = self.lock_owned_state()?;
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_shared_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(self)),
+                )?;
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[..len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
+            NativeStructBacking::StructView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let (guard, lease) = root.lock_owned_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_shared_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(root)),
+                )?;
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
+            NativeStructBacking::ArrayView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let guard = root.lock_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_shared_on_root(
+                    &root.lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Array(Arc::clone(root)),
+                )?;
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
+        }
     }
 
     pub(crate) fn acquire_exclusive_lease(
         self: &Arc<Self>,
     ) -> PyResult<(dynwinrt::com::NativeStructValue, NativeStructLease)> {
-        let guard = self.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.layout.name()))?;
-        if self
-            .lease
-            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot exclusively borrow DynComNativeStruct `{}` concurrently or alias it twice in the same COM invocation",
-                self.layout.name()
-            )));
+        let len = self.layout.size();
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (guard, lease) = self.lock_owned_state()?;
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_exclusive_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(self)),
+                )?;
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[..len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
+            NativeStructBacking::StructView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let (guard, lease) = root.lock_owned_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_exclusive_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(root)),
+                )?;
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
+            NativeStructBacking::ArrayView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let guard = root.lock_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_ref()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                root.ensure_no_buffer_exports("exclusively invoke on")?;
+                let pin = Self::acquire_exclusive_on_root(
+                    &root.lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Array(Arc::clone(root)),
+                )?;
+                if root.active_buffer_exports() > 0 {
+                    return Err(PyBufferError::new_err(format!(
+                        "Cannot exclusively invoke on DynComNativeStruct `{}` while an exported memoryview of its parent array is active",
+                        self.layout.name()
+                    )));
+                }
+                let value = dynwinrt::com::NativeStructValue::new(
+                    Arc::clone(&self.layout),
+                    storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                )
+                .map_err(map_dynwinrt_error)?;
+                Ok((value, pin))
+            }
         }
-        let pin = NativeStructLease {
-            inner: Arc::clone(self),
-            exclusive: true,
-        };
-        let value = dynwinrt::com::NativeStructValue::new(
-            Arc::clone(&self.layout),
-            storage.as_slice().to_vec(),
-        )
-        .map_err(map_dynwinrt_error)?;
-        Ok((value, pin))
     }
 
     pub(crate) fn acquire_exclusive_pointer(
         self: &Arc<Self>,
     ) -> PyResult<(*mut c_void, NativeStructLease)> {
-        let mut guard = self.lock_state()?;
-        let storage = guard
-            .as_mut()
-            .ok_or_else(|| released_struct_err(self.layout.name()))?;
-        if self
-            .lease
-            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(PyRuntimeError::new_err(format!(
-                "Cannot exclusively borrow DynComNativeStruct `{}` pointer concurrently or alias it twice in the same COM invocation",
-                self.layout.name()
-            )));
+        let len = self.layout.size();
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (mut guard, lease) = self.lock_owned_state()?;
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_exclusive_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(self)),
+                )?;
+                if !self.layout.size_field_offsets().is_empty() {
+                    dynwinrt::com::NativeStructValue::new(
+                        Arc::clone(&self.layout),
+                        storage.as_slice()[..len].to_vec(),
+                    )
+                    .map_err(map_dynwinrt_error)?;
+                }
+                let ptr = storage.as_mut_ptr().cast::<c_void>();
+                Ok((ptr, pin))
+            }
+            NativeStructBacking::StructView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let (mut guard, lease) = root.lock_owned_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                let pin = Self::acquire_exclusive_on_root(
+                    lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Struct(Arc::clone(root)),
+                )?;
+                if !self.layout.size_field_offsets().is_empty() {
+                    dynwinrt::com::NativeStructValue::new(
+                        Arc::clone(&self.layout),
+                        storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                    )
+                    .map_err(map_dynwinrt_error)?;
+                }
+                let ptr = unsafe { storage.as_mut_ptr().add(*base_offset) }.cast::<c_void>();
+                Ok((ptr, pin))
+            }
+            NativeStructBacking::ArrayView {
+                root,
+                base_offset,
+                view_released,
+            } => {
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let mut guard = root.lock_state()?;
+                if view_released.load(Ordering::Acquire) {
+                    return Err(released_struct_err(self.layout.name()));
+                }
+                let storage = guard
+                    .as_mut()
+                    .ok_or_else(|| released_struct_err(self.layout.name()))?;
+                root.ensure_no_buffer_exports("exclusively invoke on")?;
+                let pin = Self::acquire_exclusive_on_root(
+                    &root.lease,
+                    self.layout.name(),
+                    NativeStructLeaseTarget::Array(Arc::clone(root)),
+                )?;
+                if root.active_buffer_exports() > 0 {
+                    return Err(PyBufferError::new_err(format!(
+                        "Cannot exclusively invoke on DynComNativeStruct `{}` while an exported memoryview of its parent array is active",
+                        self.layout.name()
+                    )));
+                }
+                if !self.layout.size_field_offsets().is_empty() {
+                    dynwinrt::com::NativeStructValue::new(
+                        Arc::clone(&self.layout),
+                        storage.as_slice()[*base_offset..*base_offset + len].to_vec(),
+                    )
+                    .map_err(map_dynwinrt_error)?;
+                }
+                let ptr = unsafe { storage.as_mut_ptr().add(*base_offset) }.cast::<c_void>();
+                Ok((ptr, pin))
+            }
         }
-        let pin = NativeStructLease {
-            inner: Arc::clone(self),
-            exclusive: true,
-        };
-        if !self.layout.size_field_offsets().is_empty() {
-            dynwinrt::com::NativeStructValue::new(
-                Arc::clone(&self.layout),
-                storage.as_slice().to_vec(),
-            )
-            .map_err(map_dynwinrt_error)?;
-        }
-        let ptr = storage.as_mut_ptr().cast::<c_void>();
-        Ok((ptr, pin))
     }
 
     pub(crate) fn release(&self) -> PyResult<()> {
-        let mut guard = self.lock_state()?;
-        if guard.is_none() {
-            return Ok(());
+        match &self.backing {
+            NativeStructBacking::Owned { .. } => {
+                let (mut guard, lease) = self.lock_owned_state()?;
+                if guard.is_none() {
+                    return Ok(());
+                }
+                if lease.load(Ordering::Acquire) != 0 {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "Cannot release DynComNativeStruct `{}` while a native COM invocation is in flight",
+                        self.layout.name()
+                    )));
+                }
+                drop(guard.take());
+                Ok(())
+            }
+            NativeStructBacking::StructView { view_released, .. }
+            | NativeStructBacking::ArrayView { view_released, .. } => {
+                // Sub-views detach only themselves without destroying the parent storage.
+                view_released.store(true, Ordering::Release);
+                Ok(())
+            }
         }
-        self.ensure_writable("release")?;
-        drop(guard.take());
-        Ok(())
     }
 }
 
@@ -902,12 +1360,7 @@ impl DynComNativeStruct {
             .map_err(map_dynwinrt_error)?;
         let aligned = AlignedBytes::from_slice(validated.bytes())?;
         Ok(Self {
-            inner: Arc::new(NativeStructInner {
-                layout,
-                descriptor,
-                state: Mutex::new(Some(aligned)),
-                lease: AtomicIsize::new(0),
-            }),
+            inner: NativeStructInner::new_owned(layout, descriptor, aligned),
         })
     }
 
@@ -916,13 +1369,76 @@ impl DynComNativeStruct {
         let descriptor = serialize_struct_layout_descriptor(&layout);
         let aligned = AlignedBytes::from_slice(value.bytes())?;
         Ok(Self {
+            inner: NativeStructInner::new_owned(layout, descriptor, aligned),
+        })
+    }
+
+    fn subview_of_struct(
+        parent: &Arc<NativeStructInner>,
+        nested_layout: Arc<dynwinrt::com::NativeStructLayout>,
+        field_offset: usize,
+    ) -> PyResult<Self> {
+        // Verify parent is alive and readable before constructing the live sub-view.
+        parent.with_readable_slice("view", |slice| {
+            let end = field_offset
+                .checked_add(nested_layout.size())
+                .ok_or_else(|| PyOverflowError::new_err("nested struct offset overflow"))?;
+            if end > slice.len() {
+                return Err(PyRuntimeError::new_err(format!(
+                    "Nested struct `{}` range [{field_offset}..{end}) exceeds parent struct size {}",
+                    nested_layout.name(),
+                    slice.len()
+                )));
+            }
+            Ok(())
+        })?;
+        let descriptor = serialize_struct_layout_descriptor(&nested_layout);
+        let backing = match &parent.backing {
+            NativeStructBacking::Owned { .. } => NativeStructBacking::StructView {
+                root: Arc::clone(parent),
+                base_offset: field_offset,
+                view_released: AtomicBool::new(false),
+            },
+            NativeStructBacking::StructView {
+                root, base_offset, ..
+            } => NativeStructBacking::StructView {
+                root: Arc::clone(root),
+                base_offset: base_offset
+                    .checked_add(field_offset)
+                    .ok_or_else(|| PyOverflowError::new_err("nested struct offset overflow"))?,
+                view_released: AtomicBool::new(false),
+            },
+            NativeStructBacking::ArrayView {
+                root, base_offset, ..
+            } => NativeStructBacking::ArrayView {
+                root: Arc::clone(root),
+                base_offset: base_offset
+                    .checked_add(field_offset)
+                    .ok_or_else(|| PyOverflowError::new_err("nested struct offset overflow"))?,
+                view_released: AtomicBool::new(false),
+            },
+        };
+        Ok(Self {
             inner: Arc::new(NativeStructInner {
-                layout,
+                layout: nested_layout,
                 descriptor,
-                state: Mutex::new(Some(aligned)),
-                lease: AtomicIsize::new(0),
+                backing,
             }),
         })
+    }
+
+    fn subview_of_array(parent: &Arc<NativeStructArrayInner>, base_offset: usize) -> Self {
+        Self {
+            inner: Arc::new(NativeStructInner {
+                layout: Arc::clone(&parent.layout),
+                descriptor: parent.descriptor.clone(),
+                backing: NativeStructBacking::ArrayView {
+                    root: Arc::clone(parent),
+                    base_offset,
+                    view_released: AtomicBool::new(false),
+                },
+            }),
+        }
     }
 }
 
@@ -946,12 +1462,7 @@ impl DynComNativeStruct {
             }
         };
         Ok(Self {
-            inner: Arc::new(NativeStructInner {
-                layout,
-                descriptor: canonical,
-                state: Mutex::new(Some(aligned)),
-                lease: AtomicIsize::new(0),
-            }),
+            inner: NativeStructInner::new_owned(layout, canonical, aligned),
         })
     }
 
@@ -997,39 +1508,42 @@ impl DynComNativeStruct {
 
     #[getter]
     fn is_released(&self) -> bool {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_none()
+        self.inner.is_released()
     }
 
     fn get_field(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let spec = resolve_struct_field(&self.inner.layout, field)?;
-        let snapshot = {
-            let guard = self.inner.lock_state()?;
-            let storage = guard
-                .as_ref()
-                .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-            self.inner.ensure_readable("read")?;
-            storage.as_slice().to_vec()
+        let snapshot = self.inner.snapshot_bytes_checked()?;
+        read_struct_field_value(py, Some(&self.inner), spec, &snapshot)
+    }
+
+    fn get_nested_struct_view(&self, field: &Bound<'_, PyAny>) -> PyResult<DynComNativeStruct> {
+        let spec = resolve_struct_field(&self.inner.layout, field)?;
+        if spec.count() != 1 {
+            return Err(PyTypeError::new_err(format!(
+                "get_nested_struct_view() requires a single nested struct field, got `{}`[{}]",
+                spec.name(),
+                spec.count()
+            )));
+        }
+        let dynwinrt::com::NativeStructFieldType::Struct(nested) = spec.field_type() else {
+            return Err(PyTypeError::new_err(format!(
+                "get_nested_struct_view() requires a nested struct field, got `{}`",
+                spec.name()
+            )));
         };
-        read_struct_field_value(py, spec, &snapshot)
+        DynComNativeStruct::subview_of_struct(&self.inner, Arc::clone(nested), spec.offset())
     }
 
     fn set_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let spec = resolve_struct_field(&self.inner.layout, field)?;
-        // Stage and validate all Python coercions outside `self.inner.state` so
-        // custom `__index__` / sequence elements inspecting `self` never deadlock.
+        // Stage and validate all Python coercions outside `self.inner` locks so
+        // custom `__index__` / overlapping sub-view copies never deadlock.
         let staged = stage_struct_field_value(spec, value)?;
-        let mut guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_mut()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_writable("write")?;
-        storage.as_mut_slice()[spec.offset()..spec.offset() + staged.len()]
-            .copy_from_slice(&staged);
-        Ok(())
+        self.inner.with_writable_slice("write", |slice| {
+            slice[spec.offset()..spec.offset() + staged.len()].copy_from_slice(&staged);
+            Ok(())
+        })
     }
 
     fn __getitem__(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
@@ -1051,23 +1565,20 @@ impl DynComNativeStruct {
                 spec.name()
             )));
         }
-        let guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        let count = spec.count() as usize;
-        let slice = &storage.as_slice()[spec.offset()..spec.offset() + count * 2];
-        let mut units = Vec::with_capacity(count);
-        for chunk in slice.as_chunks::<2>().0 {
-            let unit = u16::from_ne_bytes(*chunk);
-            if unit == 0 {
-                break;
+        self.inner.with_readable_slice("read", |bytes| {
+            let count = spec.count() as usize;
+            let slice = &bytes[spec.offset()..spec.offset() + count * 2];
+            let mut units = Vec::with_capacity(count);
+            for chunk in slice.as_chunks::<2>().0 {
+                let unit = u16::from_ne_bytes(*chunk);
+                if unit == 0 {
+                    break;
+                }
+                units.push(unit);
             }
-            units.push(unit);
-        }
-        String::from_utf16(&units)
-            .map_err(|_| PyValueError::new_err("UTF-16 field contains invalid surrogate data"))
+            String::from_utf16(&units)
+                .map_err(|_| PyValueError::new_err("UTF-16 field contains invalid surrogate data"))
+        })
     }
 
     fn write_utf16_field(&self, field: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
@@ -1095,17 +1606,14 @@ impl DynComNativeStruct {
                 spec.name()
             )));
         }
-        let mut guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_mut()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_writable("write")?;
-        let dst = &mut storage.as_mut_slice()[spec.offset()..spec.offset() + capacity * 2];
-        dst.fill(0);
-        for (i, unit) in units.into_iter().enumerate() {
-            dst[i * 2..i * 2 + 2].copy_from_slice(&unit.to_ne_bytes());
-        }
-        Ok(())
+        self.inner.with_writable_slice("write", |bytes| {
+            let dst = &mut bytes[spec.offset()..spec.offset() + capacity * 2];
+            dst.fill(0);
+            for (i, unit) in units.iter().copied().enumerate() {
+                dst[i * 2..i * 2 + 2].copy_from_slice(&unit.to_ne_bytes());
+            }
+            Ok(())
+        })
     }
 
     fn read_ansi_field(&self, field: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1121,17 +1629,14 @@ impl DynComNativeStruct {
                 spec.name()
             )));
         }
-        let guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        let count = spec.count() as usize;
-        let slice = &storage.as_slice()[spec.offset()..spec.offset() + count];
-        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        std::str::from_utf8(&slice[..end])
-            .map(str::to_owned)
-            .map_err(|_| PyValueError::new_err("ANSI field does not contain valid UTF-8/ASCII"))
+        self.inner.with_readable_slice("read", |bytes| {
+            let count = spec.count() as usize;
+            let slice = &bytes[spec.offset()..spec.offset() + count];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            std::str::from_utf8(&slice[..end])
+                .map(str::to_owned)
+                .map_err(|_| PyValueError::new_err("ANSI field does not contain valid UTF-8/ASCII"))
+        })
     }
 
     fn write_ansi_field(&self, field: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
@@ -1165,36 +1670,28 @@ impl DynComNativeStruct {
                 spec.name()
             )));
         }
-        let mut guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_mut()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_writable("write")?;
-        let dst = &mut storage.as_mut_slice()[spec.offset()..spec.offset() + capacity];
-        dst.fill(0);
-        dst[..text.len()].copy_from_slice(text.as_bytes());
-        Ok(())
+        self.inner.with_writable_slice("write", |bytes| {
+            let dst = &mut bytes[spec.offset()..spec.offset() + capacity];
+            dst.fill(0);
+            dst[..text.len()].copy_from_slice(text.as_bytes());
+            Ok(())
+        })
     }
 
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let guard = self.inner.lock_state()?;
-        let storage = guard
-            .as_ref()
-            .ok_or_else(|| released_struct_err(self.inner.layout.name()))?;
-        self.inner.ensure_readable("read")?;
-        Ok(PyBytes::new(py, storage.as_slice()))
+        let bytes = self.inner.snapshot_bytes_checked()?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     fn clone(&self) -> PyResult<Self> {
         let bytes = self.inner.snapshot_bytes_checked()?;
         let aligned = AlignedBytes::from_slice(&bytes)?;
         Ok(Self {
-            inner: Arc::new(NativeStructInner {
-                layout: Arc::clone(&self.inner.layout),
-                descriptor: self.inner.descriptor.clone(),
-                state: Mutex::new(Some(aligned)),
-                lease: AtomicIsize::new(0),
-            }),
+            inner: NativeStructInner::new_owned(
+                Arc::clone(&self.inner.layout),
+                self.inner.descriptor.clone(),
+                aligned,
+            ),
         })
     }
 
@@ -1213,10 +1710,7 @@ impl DynComNativeStruct {
     fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
         {
             let borrowed = slf.borrow(py);
-            let guard = borrowed.inner.lock_state()?;
-            if guard.is_none() {
-                return Err(released_struct_err(borrowed.inner.layout.name()));
-            }
+            borrowed.inner.with_readable_slice("enter", |_| Ok(()))?;
         }
         Ok(slf)
     }
@@ -1440,6 +1934,13 @@ impl NativeStructArrayInner {
         self.state
             .lock()
             .map_err(|_| PyRuntimeError::new_err("DynComNativeStructArray state is poisoned"))
+    }
+
+    fn is_released(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_none()
     }
 
     fn active_buffer_exports(&self) -> usize {
@@ -1789,11 +2290,11 @@ impl DynComNativeStructArray {
 
     fn get(&self, index: &Bound<'_, PyAny>) -> PyResult<DynComNativeStruct> {
         let idx = extract_index(index, "index")?.extract::<isize>()?;
-        let elem_bytes = {
+        let start = {
             let guard = self.inner.lock_state()?;
-            let storage = guard
-                .as_ref()
-                .ok_or_else(|| released_struct_array_err(self.inner.layout.name()))?;
+            if guard.is_none() {
+                return Err(released_struct_array_err(self.inner.layout.name()));
+            }
             self.inner.ensure_readable("read")?;
             let len = self.inner.count as isize;
             let normalized = if idx < 0 { idx + len } else { idx };
@@ -1804,14 +2305,9 @@ impl DynComNativeStructArray {
                 )));
             }
             let elem_size = self.inner.layout.size();
-            let start = (normalized as usize) * elem_size;
-            storage.as_slice()[start..start + elem_size].to_vec()
+            (normalized as usize) * elem_size
         };
-        DynComNativeStruct::from_layout_and_bytes(
-            Arc::clone(&self.inner.layout),
-            self.inner.descriptor.clone(),
-            &elem_bytes,
-        )
+        Ok(DynComNativeStruct::subview_of_array(&self.inner, start))
     }
 
     fn set(&self, index: &Bound<'_, PyAny>, value: &DynComNativeStruct) -> PyResult<()> {
@@ -2372,7 +2868,7 @@ impl DynComNativeUnion {
             union_type_as_struct_type(spec.field_type()),
         )
         .map_err(map_dynwinrt_error)?;
-        read_struct_field_value(py, &synthetic, &snapshot)
+        read_struct_field_value(py, None, &synthetic, &snapshot)
     }
 
     fn set_field(&self, field: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -2613,7 +3109,7 @@ mod tests {
                 !cb_err.is_instance_of::<PyRuntimeError>(py),
                 "expected cbSize validation error, got: {cb_err}"
             );
-            assert_eq!(st.inner.lease.load(Ordering::Acquire), 0);
+            assert_eq!(st.inner.lease_count(), 0);
             st.inner.release().expect("release after failed validation");
 
             // 2) DynComNativeStructArray: same invariant for both exclusive pointer and shared input.
@@ -2675,6 +3171,89 @@ mod tests {
             arr.inner
                 .release()
                 .expect("release array after failed cbSize validation");
+        });
+    }
+
+    #[test]
+    fn live_subview_inherits_parent_lease_buffer_exports_and_detaches_safely() {
+        Python::initialize();
+        Python::attach(|py| {
+            let outer_all = format!(
+                "{{\"name\":\"Test.Outer\",\"x86\":{0},\"x64\":{0},\"arm64\":{0}}}",
+                r#"{"size":12,"alignment":4,"fields":[{"name":"tag","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"pt","offset":4,"count":1,"type":{"kind":"struct","name":"Test.Pt","layout":{"size":8,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}},{"name":"y","offset":4,"count":1,"type":{"kind":"i32"}}]}}}]}"#,
+            );
+            let desc = PyString::new(py, &outer_all);
+            let outer = DynComNativeStruct::new(desc.as_any(), None).expect("new outer");
+            let pt_key = PyString::new(py, "pt");
+            let x_key = PyString::new(py, "x");
+            let val42 = pyo3::types::PyInt::new(py, 42i32);
+            let view = outer
+                .get_nested_struct_view(pt_key.as_any())
+                .expect("nested view");
+            view.set_field(x_key.as_any(), val42.as_any())
+                .expect("mutate via live subview");
+            assert_eq!(
+                outer
+                    .get_nested_struct_view(pt_key.as_any())
+                    .unwrap()
+                    .get_field(py, x_key.as_any())
+                    .unwrap()
+                    .extract::<i32>(py)
+                    .unwrap(),
+                42
+            );
+
+            // Releasing the sub-view detaches only the sub-view, leaving parent alive.
+            view.release().expect("release subview");
+            assert!(view.is_released());
+            assert!(!outer.is_released());
+            assert!(view.get_field(py, x_key.as_any()).is_err());
+
+            // Array element sub-view respects parent PEP 3118 buffer exports.
+            let count = pyo3::types::PyInt::new(py, 2usize);
+            let arr = DynComNativeStructArray::new(desc.as_any(), count.as_any()).expect("arr");
+            let idx0 = pyo3::types::PyInt::new(py, 0usize);
+            let elem0 = arr.get(idx0.as_any()).expect("elem0");
+            let elem0_pt = elem0
+                .get_nested_struct_view(pt_key.as_any())
+                .expect("elem0.pt");
+            let (_ptr, _len, exports) = arr.inner.reserve_buffer_export().expect("export");
+            assert!(
+                elem0_pt
+                    .set_field(x_key.as_any(), val42.as_any())
+                    .unwrap_err()
+                    .is_instance_of::<PyBufferError>(py)
+            );
+            assert!(
+                elem0_pt
+                    .inner
+                    .acquire_exclusive_pointer()
+                    .err()
+                    .expect("exclusive pointer blocked while exported")
+                    .is_instance_of::<PyBufferError>(py)
+            );
+            exports.fetch_sub(1, Ordering::Release);
+            elem0_pt
+                .set_field(x_key.as_any(), val42.as_any())
+                .expect("write after export release");
+            assert_eq!(
+                arr.get(idx0.as_any())
+                    .unwrap()
+                    .get_nested_struct_view(pt_key.as_any())
+                    .unwrap()
+                    .get_field(py, x_key.as_any())
+                    .unwrap()
+                    .extract::<i32>(py)
+                    .unwrap(),
+                42
+            );
+
+            // Releasing the parent array invalidates all live sub-views immediately.
+            arr.release().expect("release arr");
+            assert!(elem0.is_released());
+            assert!(elem0_pt.is_released());
+            assert!(elem0_pt.get_field(py, x_key.as_any()).is_err());
+            outer.release().expect("release outer");
         });
     }
 }

@@ -7,12 +7,14 @@
 //! declarations for interfaces, coclasses, enums, native POD structs, and
 //! native POD unions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::ir::{
-    ActivationPlan, ComSinkReturnConvention, ComType, CopyArguments, CopyResult, NativePodLayout,
-    NativeUnionLayout, PointerAliasKind, ProjectedComEnum, ProjectedComMethod,
-    ProjectedComMethodKind, ProjectedEnumValue, ResultConversion, ResultSource, StringEncoding,
+    ActivationPlan, ComSinkReturnConvention, ComType, CopyArguments, CopyResult,
+    NativePodFieldSemantics, NativePodFieldType, NativePodLayout, NativePodScalar,
+    NativeUnionFieldType, NativeUnionLayout, PointerAliasKind, ProjectedComEnum,
+    ProjectedComMethod, ProjectedComMethodKind, ProjectedEnumValue, ResultConversion, ResultSource,
+    StringEncoding, is_known_branded_handle_name,
 };
 use super::layout::{com_runtime_relative_import, relative_module_import};
 use super::naming::{py_enum_member_name, py_unique_param_names, to_snake_case};
@@ -22,12 +24,13 @@ use super::overloads::{
 };
 use super::render::{
     GENERATED_HEADER, collect_enumerator_interfaces, collect_pointer_aliases,
-    collect_scalar_aliases, input_params, sort_overload_branches, surface_param_names,
+    collect_scalar_aliases, input_params, py_pod_field_name, sort_overload_branches,
+    surface_param_names,
 };
 use super::types::{
-    callback_output_type_pyi, callback_param_type_pyi, method_result_type_pyi,
-    native_pod_layout_py, native_union_layout_py, param_input_type_pyi, py_string_literal,
-    result_type_pyi, scalar_type_pyi,
+    callback_output_type_pyi, callback_param_type_pyi, handle_input_symbols_pyi,
+    handle_input_type_pyi, method_result_type_pyi, native_pod_layout_py, native_union_layout_py,
+    param_input_type_pyi, py_string_literal, result_type_pyi, scalar_type_pyi,
 };
 
 pub(super) fn render_native_completion_pyi(plan: &PyProjectedNativeCompletion) -> String {
@@ -107,49 +110,353 @@ pub(super) fn render_enum_pyi(en: &ProjectedComEnum, is_flags: bool) -> String {
     out
 }
 
+fn py_pod_scalar_types(scalar: NativePodScalar) -> (&'static str, &'static str) {
+    match scalar {
+        NativePodScalar::F32 | NativePodScalar::F64 => ("float", "float"),
+        NativePodScalar::I8
+        | NativePodScalar::U8
+        | NativePodScalar::I16
+        | NativePodScalar::U16
+        | NativePodScalar::I32
+        | NativePodScalar::U32
+        | NativePodScalar::I64
+        | NativePodScalar::U64
+        | NativePodScalar::NativeIsize
+        | NativePodScalar::NativeUsize => ("int", "SupportsIndex"),
+    }
+}
+
+fn py_pod_single_field_types(
+    typ: &NativePodFieldType,
+    semantics: &NativePodFieldSemantics,
+    handle_imports: &mut BTreeSet<String>,
+    nested_imports: &mut BTreeMap<(String, String), String>,
+    enum_imports: &mut BTreeMap<(String, String), String>,
+    needs_guid: &mut bool,
+) -> (String, String) {
+    match semantics {
+        NativePodFieldSemantics::Bool | NativePodFieldSemantics::Win32Bool => {
+            ("bool".into(), "bool".into())
+        }
+        NativePodFieldSemantics::Char16 => ("str".into(), "str".into()),
+        NativePodFieldSemantics::Guid => {
+            *needs_guid = true;
+            ("WinGUID".into(), "_GuidLike".into())
+        }
+        NativePodFieldSemantics::Pointer => ("int".into(), "SupportsIndex".into()),
+        NativePodFieldSemantics::Handle { name, .. } => {
+            if is_known_branded_handle_name(name) {
+                handle_imports.insert(name.clone());
+                for extra in handle_input_symbols_pyi(name) {
+                    handle_imports.insert((*extra).to_string());
+                }
+                (name.clone(), handle_input_type_pyi(name))
+            } else {
+                ("int".into(), "SupportsIndex".into())
+            }
+        }
+        NativePodFieldSemantics::Enum {
+            namespace, name, ..
+        } => {
+            enum_imports.insert((namespace.clone(), name.clone()), name.clone());
+            (name.clone(), format!("{name} | SupportsIndex"))
+        }
+        NativePodFieldSemantics::NestedStruct { namespace, name } => {
+            nested_imports.insert((namespace.clone(), name.clone()), name.clone());
+            (name.clone(), name.clone())
+        }
+        NativePodFieldSemantics::AnonymousNestedStruct => {
+            ("DynComNativeStruct".into(), "DynComNativeStruct".into())
+        }
+        NativePodFieldSemantics::Scalar => match typ {
+            NativePodFieldType::Scalar(scalar) => {
+                let (r, w) = py_pod_scalar_types(*scalar);
+                (r.into(), w.into())
+            }
+            NativePodFieldType::Guid => {
+                *needs_guid = true;
+                ("WinGUID".into(), "_GuidLike".into())
+            }
+            NativePodFieldType::Pointer => ("int".into(), "SupportsIndex".into()),
+            NativePodFieldType::Struct { .. } => {
+                ("DynComNativeStruct".into(), "DynComNativeStruct".into())
+            }
+        },
+    }
+}
+
 pub(super) fn render_native_pod_pyi(layout: &NativePodLayout) -> String {
     let layout_var = native_pod_layout_py(layout);
     let snake = to_snake_case(&layout.name);
+    let name = &layout.name;
+
+    let mut used = BTreeSet::new();
+    let mut handle_imports = BTreeSet::new();
+    let mut nested_imports = BTreeMap::<(String, String), String>::new();
+    let mut enum_imports = BTreeMap::<(String, String), String>::new();
+    let mut needs_guid = false;
+
+    let mut init_params = Vec::new();
+    let mut props_pyi = String::new();
+
+    for field in &layout.x64.fields {
+        let prop = py_pod_field_name(&field.name, &mut used);
+        let readonly = layout.is_size_of_layout_field(&field.name);
+        if readonly {
+            props_pyi.push_str(&format!(
+                "    @property\n    def {prop}(self) -> int: ...\n"
+            ));
+            continue;
+        }
+        let (elem_read, elem_write) = py_pod_single_field_types(
+            &field.typ,
+            &field.semantics,
+            &mut handle_imports,
+            &mut nested_imports,
+            &mut enum_imports,
+            &mut needs_guid,
+        );
+        if field.count == 1 {
+            init_params.push(format!("{prop}: {elem_write} = ..."));
+            props_pyi.push_str(&format!(
+                "    @property\n    def {prop}(self) -> {elem_read}: ...\n    @{prop}.setter\n    def {prop}(self, value: {elem_write}) -> None: ...\n"
+            ));
+        } else {
+            let is_u8_array = matches!(field.typ, NativePodFieldType::Scalar(NativePodScalar::U8));
+            let is_char16_array = matches!(field.semantics, NativePodFieldSemantics::Char16);
+            let (arr_read, arr_write) = if is_u8_array {
+                (
+                    "bytes".to_string(),
+                    "bytes | bytearray | memoryview | Sequence[SupportsIndex]".to_string(),
+                )
+            } else if is_char16_array {
+                (
+                    "tuple[int, ...]".to_string(),
+                    "Sequence[SupportsIndex]".to_string(),
+                )
+            } else {
+                (
+                    format!("tuple[{elem_read}, ...]"),
+                    format!("Sequence[{elem_write}]"),
+                )
+            };
+            init_params.push(format!("{prop}: {arr_write} = ..."));
+            props_pyi.push_str(&format!(
+                "    @property\n    def {prop}(self) -> {arr_read}: ...\n    @{prop}.setter\n    def {prop}(self, value: {arr_write}) -> None: ...\n"
+            ));
+            if is_char16_array {
+                let text_prop = py_pod_field_name(&format!("{prop}_text"), &mut used);
+                init_params.push(format!("{text_prop}: str = ..."));
+                props_pyi.push_str(&format!(
+                    "    @property\n    def {text_prop}(self) -> str: ...\n    @{text_prop}.setter\n    def {text_prop}(self, value: str) -> None: ...\n"
+                ));
+            }
+        }
+    }
+
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
     out.push_str("import sys\n");
-    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, SupportsIndex as _DynWinRtSupportsIndex, TypeAlias as _DynWinRtTypeAlias, overload as _dynwinrt_overload\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeStruct as _DynComNativeStruct, DynComNativeStructArray as _DynComNativeStructArray\n\n");
+    out.push_str("from collections.abc import Iterator as _DynWinRtIterator, Sequence as _DynWinRtSequence\n");
+    out.push_str("from types import TracebackType as _DynWinRtTracebackType\n");
+    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, Literal as _DynWinRtLiteral, SupportsIndex as _DynWinRtSupportsIndex, TypeAlias as _DynWinRtTypeAlias, final as _dynwinrt_final, overload as _dynwinrt_overload\n");
+    if needs_guid {
+        out.push_str("from uuid import UUID as _DynWinRtUUID\n");
+    }
+    out.push('\n');
+    if needs_guid {
+        out.push_str("from dynwinrt import WinGUID as _DynWinRtWinGUID\n");
+    }
+    let mut com_imports = BTreeSet::from([
+        "DynComNativeStruct as _DynComNativeStruct".to_string(),
+        "DynComNativeStructArray as _DynComNativeStructArray".to_string(),
+    ]);
+    for handle in handle_imports {
+        com_imports.insert(format!("{handle} as {handle}"));
+    }
+    out.push_str(&format!(
+        "from dynwinrt.com import {}\n",
+        com_imports.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+    for ((en_ns, en_name), local) in &enum_imports {
+        let rel = relative_module_import(&layout.namespace, en_ns, en_name);
+        out.push_str(&format!("from {rel} import {local} as {local}\n"));
+    }
+    for ((n_ns, n_name), local) in &nested_imports {
+        let rel = relative_module_import(&layout.namespace, n_ns, n_name);
+        out.push_str(&format!("from {rel} import {local} as {local}\n"));
+    }
+    out.push('\n');
     out.push_str("if sys.version_info >= (3, 12):\n");
     out.push_str("    from collections.abc import Buffer as _Buffer\n");
     out.push_str("else:\n");
     out.push_str("    _Buffer: _DynWinRtTypeAlias = _DynWinRtAny\n\n");
-    out.push_str(&format!("{layout_var}: _DynWinRtFinal[str]\n"));
+    if needs_guid {
+        out.push_str("_GuidLike: _DynWinRtTypeAlias = _DynWinRtWinGUID | _DynWinRtUUID | str\n\n");
+    }
+    out.push_str(&format!("{layout_var}: _DynWinRtFinal[str]\n\n"));
     out.push_str(&format!(
-        "{}: _DynWinRtTypeAlias = _DynComNativeStruct\n",
-        layout.name
+        "__all__ = [\"{name}\", \"{name}Array\", \"create_{snake}\", \"create_{snake}_array\"]\n\n"
     ));
+
+    let alias_types = |s: &str| {
+        s.replace("SupportsIndex", "_DynWinRtSupportsIndex")
+            .replace("Sequence[", "_DynWinRtSequence[")
+            .replace("WinGUID", "_DynWinRtWinGUID")
+            .replace("DynComNativeStruct", "_DynComNativeStruct")
+    };
+    let aliased_init_params: Vec<String> = init_params.iter().map(|p| alias_types(p)).collect();
+    let aliased_props_pyi = alias_types(&props_pyi);
+
+    out.push_str(&format!("@_dynwinrt_final\nclass {name}:\n"));
+    out.push_str("    __slots__ = (\"_struct\",)\n");
+    if aliased_init_params.is_empty() {
+        out.push_str("    def __init__(self) -> None: ...\n");
+    } else {
+        out.push_str(&format!(
+            "    def __init__(self, *, {}) -> None: ...\n",
+            aliased_init_params.join(", ")
+        ));
+    }
     out.push_str(&format!(
-        "{}Array: _DynWinRtTypeAlias = _DynComNativeStructArray\n\n",
-        layout.name
+        "    @classmethod\n\
+         \x20   def zeroed(cls) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_bytes(cls, data: _Buffer) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_native(cls, native: _DynComNativeStruct) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def _from_native(cls, native: _DynComNativeStruct) -> {name}: ...\n\
+         \x20   @property\n\
+         \x20   def native_struct(self) -> _DynComNativeStruct: ...\n\
+         \x20   @property\n\
+         \x20   def name(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def byte_size(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def alignment(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def field_count(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def field_names(self) -> tuple[str, ...]: ...\n\
+         \x20   @property\n\
+         \x20   def descriptor(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def is_released(self) -> bool: ...\n\
+         {aliased_props_pyi}\
+         \x20   def get_field(self, field: str | _DynWinRtSupportsIndex) -> _DynWinRtAny: ...\n\
+         \x20   def set_field(self, field: str | _DynWinRtSupportsIndex, value: _DynWinRtAny) -> None: ...\n\
+         \x20   def __getitem__(self, key: str | _DynWinRtSupportsIndex, /) -> _DynWinRtAny: ...\n\
+         \x20   def __setitem__(self, key: str | _DynWinRtSupportsIndex, value: _DynWinRtAny, /) -> None: ...\n\
+         \x20   def read_utf16_field(self, field: str | _DynWinRtSupportsIndex) -> str: ...\n\
+         \x20   def write_utf16_field(self, field: str | _DynWinRtSupportsIndex, text: str) -> None: ...\n\
+         \x20   def read_ansi_field(self, field: str | _DynWinRtSupportsIndex) -> str: ...\n\
+         \x20   def write_ansi_field(self, field: str | _DynWinRtSupportsIndex, text: str) -> None: ...\n\
+         \x20   def to_bytes(self) -> bytes: ...\n\
+         \x20   def clone(self) -> {name}: ...\n\
+         \x20   def copy(self) -> {name}: ...\n\
+         \x20   def __copy__(self) -> {name}: ...\n\
+         \x20   def release(self) -> None: ...\n\
+         \x20   def __enter__(self) -> {name}: ...\n\
+         \x20   def __exit__(\n\
+         \x20       self,\n\
+         \x20       exc_type: type[BaseException] | None,\n\
+         \x20       exc_value: BaseException | None,\n\
+         \x20       traceback: _DynWinRtTracebackType | None,\n\
+         \x20   ) -> _DynWinRtLiteral[False]: ...\n\n"
     ));
+
     out.push_str(&format!(
-        "__all__ = [\"{0}\", \"{0}Array\", \"create_{snake}\", \"create_{snake}_array\"]\n\n",
-        layout.name
+        "@_dynwinrt_final\nclass {name}Array:\n\
+         \x20   __slots__ = (\"_array\",)\n\
+         \x20   def __init__(self, count: _DynWinRtSupportsIndex) -> None: ...\n\
+         \x20   @classmethod\n\
+         \x20   def zeroed(cls, count: _DynWinRtSupportsIndex) -> {name}Array: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_bytes(cls, data: _Buffer) -> {name}Array: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_structs(cls, items: _DynWinRtSequence[{name}]) -> {name}Array: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_native(cls, native: _DynComNativeStructArray) -> {name}Array: ...\n\
+         \x20   @classmethod\n\
+         \x20   def _from_native(cls, native: _DynComNativeStructArray) -> {name}Array: ...\n\
+         \x20   @property\n\
+         \x20   def native_array(self) -> _DynComNativeStructArray: ...\n\
+         \x20   @property\n\
+         \x20   def name(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def element_size(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def alignment(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def byte_size(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def descriptor(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def is_released(self) -> bool: ...\n\
+         \x20   @property\n\
+         \x20   def active_buffer_exports(self) -> int: ...\n\
+         \x20   def __len__(self) -> int: ...\n\
+         \x20   def get(self, index: _DynWinRtSupportsIndex) -> {name}: ...\n\
+         \x20   def set(self, index: _DynWinRtSupportsIndex, value: {name}) -> None: ...\n\
+         \x20   def __getitem__(self, key: _DynWinRtSupportsIndex, /) -> {name}: ...\n\
+         \x20   def __setitem__(self, key: _DynWinRtSupportsIndex, value: {name}, /) -> None: ...\n\
+         \x20   def __iter__(self) -> _DynWinRtIterator[{name}]: ...\n\
+         \x20   def to_bytes(self) -> bytes: ...\n\
+         \x20   def clone(self) -> {name}Array: ...\n\
+         \x20   def copy(self) -> {name}Array: ...\n\
+         \x20   def __copy__(self) -> {name}Array: ...\n\
+         \x20   def release(self) -> None: ...\n\
+         \x20   def __enter__(self) -> {name}Array: ...\n\
+         \x20   def __exit__(\n\
+         \x20       self,\n\
+         \x20       exc_type: type[BaseException] | None,\n\
+         \x20       exc_value: BaseException | None,\n\
+         \x20       traceback: _DynWinRtTracebackType | None,\n\
+         \x20   ) -> _DynWinRtLiteral[False]: ...\n\n"
     ));
+
+    if aliased_init_params.is_empty() {
+        out.push_str(&format!(
+            "def create_{snake}(data: _Buffer | None = ...) -> {name}: ...\n"
+        ));
+    } else {
+        out.push_str(&format!(
+            "@_dynwinrt_overload\n\
+             def create_{snake}(data: _Buffer | None = None) -> {name}: ...\n\
+             @_dynwinrt_overload\n\
+             def create_{snake}(*, {}) -> {name}: ...\n",
+            aliased_init_params.join(", ")
+        ));
+    }
+    out.push_str("@_dynwinrt_overload\n");
     out.push_str(&format!(
-        "def create_{snake}(data: _Buffer | None = ...) -> _DynComNativeStruct: ...\n"
+        "def create_{snake}_array(count_or_data: _DynWinRtSupportsIndex) -> {name}Array: ...\n"
     ));
     out.push_str("@_dynwinrt_overload\n");
     out.push_str(&format!(
-        "def create_{snake}_array(count_or_data: _DynWinRtSupportsIndex) -> _DynComNativeStructArray: ...\n"
-    ));
-    out.push_str("@_dynwinrt_overload\n");
-    out.push_str(&format!(
-        "def create_{snake}_array(count_or_data: _Buffer) -> _DynComNativeStructArray: ...\n"
+        "def create_{snake}_array(count_or_data: _Buffer) -> {name}Array: ...\n"
     ));
     out
+}
+
+fn union_field_type_as_pod_py(typ: &NativeUnionFieldType) -> NativePodFieldType {
+    match typ {
+        NativeUnionFieldType::Scalar(s) => NativePodFieldType::Scalar(*s),
+        NativeUnionFieldType::Guid => NativePodFieldType::Guid,
+        NativeUnionFieldType::Pointer => NativePodFieldType::Pointer,
+        NativeUnionFieldType::Struct { name, layout } => NativePodFieldType::Struct {
+            name: name.clone(),
+            layout: layout.clone(),
+        },
+    }
 }
 
 pub(super) fn render_native_union_pyi(layout: &NativeUnionLayout) -> String {
     let layout_var = native_union_layout_py(layout);
     let snake = to_snake_case(&layout.name);
+    let name = &layout.name;
     let fields = layout
         .x64
         .fields
@@ -157,27 +464,150 @@ pub(super) fn render_native_union_pyi(layout: &NativeUnionLayout) -> String {
         .map(|field| py_string_literal(&field.name))
         .collect::<Vec<_>>()
         .join(", ");
+
+    let mut used = BTreeSet::new();
+    let mut handle_imports = BTreeSet::new();
+    let mut nested_imports = BTreeMap::<(String, String), String>::new();
+    let mut enum_imports = BTreeMap::<(String, String), String>::new();
+    let mut needs_guid = false;
+    let mut needs_struct_import = false;
+    let mut props_pyi = String::new();
+
+    for field in &layout.x64.fields {
+        let prop = py_pod_field_name(&field.name, &mut used);
+        let pod_typ = union_field_type_as_pod_py(&field.typ);
+        if matches!(
+            field.semantics,
+            NativePodFieldSemantics::AnonymousNestedStruct
+        ) {
+            needs_struct_import = true;
+        }
+        let (elem_read, elem_write) = py_pod_single_field_types(
+            &pod_typ,
+            &field.semantics,
+            &mut handle_imports,
+            &mut nested_imports,
+            &mut enum_imports,
+            &mut needs_guid,
+        );
+        if field.count == 1 {
+            props_pyi.push_str(&format!(
+                "    @property\n    def {prop}(self) -> {elem_read}: ...\n    @{prop}.setter\n    def {prop}(self, value: {elem_write}) -> None: ...\n"
+            ));
+        } else {
+            let is_u8_array =
+                matches!(field.typ, NativeUnionFieldType::Scalar(NativePodScalar::U8));
+            let (arr_read, arr_write) = if is_u8_array {
+                (
+                    "bytes".to_string(),
+                    "bytes | bytearray | memoryview | Sequence[SupportsIndex]".to_string(),
+                )
+            } else {
+                (
+                    format!("tuple[{elem_read}, ...]"),
+                    format!("Sequence[{elem_write}]"),
+                )
+            };
+            props_pyi.push_str(&format!(
+                "    @property\n    def {prop}(self) -> {arr_read}: ...\n    @{prop}.setter\n    def {prop}(self, value: {arr_write}) -> None: ...\n"
+            ));
+        }
+    }
+
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
     out.push_str("from __future__ import annotations\n\n");
     out.push_str("import sys\n");
-    out.push_str("from typing import Any as _DynWinRtAny, Final as _DynWinRtFinal, Literal as _DynWinRtLiteral, TypeAlias as _DynWinRtTypeAlias\n\n");
-    out.push_str("from dynwinrt.com import DynComNativeUnion as _DynComNativeUnion\n\n");
+    if props_pyi.contains("Sequence[") {
+        out.push_str("from collections.abc import Sequence\n");
+    }
+    out.push_str("from types import TracebackType\n");
+    let mut typing_imports = BTreeSet::from(["Any", "Final", "Literal", "TypeAlias", "final"]);
+    if props_pyi.contains("SupportsIndex") {
+        typing_imports.insert("SupportsIndex");
+    }
+    out.push_str(&format!(
+        "from typing import {}\n",
+        typing_imports.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+    if needs_guid {
+        out.push_str("from uuid import UUID\n");
+    }
+    out.push('\n');
+    if needs_guid {
+        out.push_str("from dynwinrt import WinGUID\n");
+    }
+    let mut com_imports = BTreeSet::from(["DynComNativeUnion".to_string()]);
+    if needs_struct_import {
+        com_imports.insert("DynComNativeStruct".to_string());
+    }
+    com_imports.extend(handle_imports);
+    out.push_str(&format!(
+        "from dynwinrt.com import {}\n",
+        com_imports.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+    for ((en_ns, en_name), local) in &enum_imports {
+        let rel = relative_module_import(&layout.namespace, en_ns, en_name);
+        out.push_str(&format!("from {rel} import {local} as {local}\n"));
+    }
+    for ((n_ns, n_name), local) in &nested_imports {
+        let rel = relative_module_import(&layout.namespace, n_ns, n_name);
+        out.push_str(&format!("from {rel} import {local} as {local}\n"));
+    }
+    out.push('\n');
     out.push_str("if sys.version_info >= (3, 12):\n");
     out.push_str("    from collections.abc import Buffer as _Buffer\n");
     out.push_str("else:\n");
-    out.push_str("    _Buffer: _DynWinRtTypeAlias = _DynWinRtAny\n\n");
-    out.push_str(&format!("{layout_var}: _DynWinRtFinal[str]\n"));
+    out.push_str("    _Buffer: TypeAlias = Any\n\n");
+    if needs_guid {
+        out.push_str("_GuidLike: TypeAlias = WinGUID | UUID | str\n\n");
+    }
+    out.push_str(&format!("{layout_var}: Final[str]\n\n"));
+    out.push_str(&format!("__all__ = [\"{name}\", \"create_{snake}\"]\n\n"));
     out.push_str(&format!(
-        "{}: _DynWinRtTypeAlias = _DynComNativeUnion\n\n",
-        layout.name
-    ));
-    out.push_str(&format!(
-        "__all__ = [\"{0}\", \"create_{snake}\"]\n\n",
-        layout.name
-    ));
-    out.push_str(&format!(
-        "def create_{snake}(active_field: _DynWinRtLiteral[{fields}], data: _Buffer | None = ...) -> _DynComNativeUnion: ...\n"
+        "@final\nclass {name}:\n\
+         \x20   __slots__ = (\"_union\",)\n\
+         \x20   def __init__(self, active_field: Literal[{fields}], data: _Buffer | None = ...) -> None: ...\n\
+         \x20   @classmethod\n\
+         \x20   def zeroed(cls, active_field: Literal[{fields}]) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_bytes(cls, active_field: Literal[{fields}], data: _Buffer) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def from_native(cls, native: DynComNativeUnion) -> {name}: ...\n\
+         \x20   @classmethod\n\
+         \x20   def _from_native(cls, native: DynComNativeUnion) -> {name}: ...\n\
+         \x20   @property\n\
+         \x20   def native_union(self) -> DynComNativeUnion: ...\n\
+         \x20   @property\n\
+         \x20   def name(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def active_field(self) -> str | None: ...\n\
+         \x20   @property\n\
+         \x20   def byte_size(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def alignment(self) -> int: ...\n\
+         \x20   @property\n\
+         \x20   def field_names(self) -> tuple[str, ...]: ...\n\
+         \x20   @property\n\
+         \x20   def descriptor(self) -> str: ...\n\
+         \x20   @property\n\
+         \x20   def is_released(self) -> bool: ...\n\
+         {props_pyi}\
+         \x20   def get_field(self, field: Literal[{fields}] | None = ...) -> Any: ...\n\
+         \x20   def set_field(self, field: Literal[{fields}], value: Any) -> None: ...\n\
+         \x20   def to_bytes(self) -> bytes: ...\n\
+         \x20   def clone(self) -> {name}: ...\n\
+         \x20   def copy(self) -> {name}: ...\n\
+         \x20   def __copy__(self) -> {name}: ...\n\
+         \x20   def release(self) -> None: ...\n\
+         \x20   def __enter__(self) -> {name}: ...\n\
+         \x20   def __exit__(\n\
+         \x20       self,\n\
+         \x20       exc_type: type[BaseException] | None,\n\
+         \x20       exc_value: BaseException | None,\n\
+         \x20       traceback: TracebackType | None,\n\
+         \x20   ) -> Literal[False]: ...\n\n\
+         def create_{snake}(active_field: Literal[{fields}], data: _Buffer | None = ...) -> {name}: ...\n"
     ));
     out
 }
@@ -531,14 +961,40 @@ pub(super) fn render_interface_pyi(
             scalar_type_pyi(*underlying)
         ));
     }
+    let mut branded_handle_imports = BTreeSet::new();
     for (name, kind) in &pointer_aliases {
-        let target = match kind {
-            PointerAliasKind::HandleValue => "SupportsIndex",
-            PointerAliasKind::DataPointer => "_Buffer",
+        match kind {
+            PointerAliasKind::HandleValue if is_known_branded_handle_name(name) => {
+                branded_handle_imports.insert(name.clone());
+                for extra in handle_input_symbols_pyi(name) {
+                    branded_handle_imports.insert((*extra).to_string());
+                }
+            }
+            PointerAliasKind::HandleValue => {
+                aliases_body.push_str(&format!("{name}: TypeAlias = SupportsIndex\n"));
+            }
+            PointerAliasKind::DataPointer => {
+                aliases_body.push_str(&format!("{name}: TypeAlias = _Buffer\n"));
+            }
             PointerAliasKind::StringPointer(StringEncoding::Wide)
-            | PointerAliasKind::StringPointer(StringEncoding::Ansi) => "str",
-        };
-        aliases_body.push_str(&format!("{name}: TypeAlias = {target}\n"));
+            | PointerAliasKind::StringPointer(StringEncoding::Ansi) => {
+                aliases_body.push_str(&format!("{name}: TypeAlias = str\n"));
+            }
+        }
+    }
+    for py_method in &meta.methods {
+        for result in &py_method.semantic.results {
+            if matches!(result.conversion, ResultConversion::OwnedHandle(_))
+                && let ComType::PointerAlias {
+                    name,
+                    kind: PointerAliasKind::HandleValue,
+                    ..
+                } = &result.typ
+                && is_known_branded_handle_name(name)
+            {
+                branded_handle_imports.insert(name.clone());
+            }
+        }
     }
 
     let probe = format!(
@@ -547,6 +1003,10 @@ pub(super) fn render_interface_pyi(
     let runtime_types: Vec<&'static str> = runtime_types
         .into_iter()
         .filter(|typ| probe.contains(typ))
+        .collect();
+    let branded_handle_imports: Vec<String> = branded_handle_imports
+        .into_iter()
+        .filter(|name| probe.contains(name.as_str()))
         .collect();
     let needs_buffer = probe.contains("_Buffer");
     let needs_guid_like = probe.contains("_GuidLike");
@@ -559,11 +1019,8 @@ pub(super) fn render_interface_pyi(
     let needs_typed_dict = probe.contains("TypedDict");
     let needs_protocol = needs_com_input || meta.sink.is_some();
     let needs_sink_result = probe.contains("ComSinkResult[");
-    let needs_type_alias = needs_buffer
-        || needs_guid_like
-        || needs_com_input
-        || !scalar_aliases.is_empty()
-        || !pointer_aliases.is_empty();
+    let needs_type_alias =
+        needs_buffer || needs_guid_like || needs_com_input || !aliases_body.is_empty();
 
     let mut out = String::new();
     out.push_str(GENERATED_HEADER);
@@ -617,10 +1074,17 @@ pub(super) fn render_interface_pyi(
     }
     out.push('\n');
     out.push_str("from dynwinrt import DynWinRTValue, WinGUID\n");
-    if !runtime_types.is_empty() {
+    let mut com_import_clauses = Vec::new();
+    for typ in &runtime_types {
+        com_import_clauses.push((*typ).to_string());
+    }
+    for handle in &branded_handle_imports {
+        com_import_clauses.push(format!("{handle} as {handle}"));
+    }
+    if !com_import_clauses.is_empty() {
         out.push_str(&format!(
             "from dynwinrt.com import {}\n",
-            runtime_types.join(", ")
+            com_import_clauses.join(", ")
         ));
     }
     out.push_str("from dynwinrt.com.abi import DynComValue\n");

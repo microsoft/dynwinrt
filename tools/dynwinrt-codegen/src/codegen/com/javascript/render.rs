@@ -10,10 +10,12 @@ use super::super::ir::ProjectedComEnumMember;
 use super::super::ir::{
     ActivationPlan, BufferCountUnit, ComEnumUnderlying, ComParamDirection, ComPrimitive,
     ComReturnConvention, ComSinkReturnConvention, ComType, CopyArguments, CopyResult,
-    NativePodLayout, NativeUnionLayout, PointerAliasKind, ProjectedComEnum, ProjectedComMethod,
-    ProjectedComMethodKind, ProjectedComParam, ProjectedComResult, ProjectedEnumValue,
-    ProjectedInterfaceRef, ResultConversion, ResultSource, SharedCountPlan, StringEncoding,
-    TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
+    NativePodFieldSemantics, NativePodFieldType, NativePodLayout, NativePodScalar,
+    NativeUnionFieldType, NativeUnionLayout, PointerAliasKind, ProjectedComEnum,
+    ProjectedComMethod, ProjectedComMethodKind, ProjectedComParam, ProjectedComResult,
+    ProjectedEnumValue, ProjectedInterfaceRef, ResultConversion, ResultSource, SharedCountPlan,
+    StringEncoding, TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
+    is_known_branded_handle_name,
 };
 use super::layout::{
     canonical_module_file_path, canonical_namespace_depth, com_runtime_helper_specifier,
@@ -28,9 +30,9 @@ use super::runtime::{COM_RUNTIME_FILE, render_com_runtime_js};
 #[cfg(test)]
 use super::types::type_dts;
 use super::types::{
-    abi_type_js, input_type_dts, native_pod_descriptor_js, native_pod_layout_js,
-    native_union_descriptor_js, native_union_layout_js, result_type_dts, safe_array_abi_type_js,
-    scalar_type_dts, unwrap_callback_arg_js, unwrap_result_js, wrap_arg_js,
+    abi_type_js, handle_input_type_dts, input_type_dts, native_pod_descriptor_js,
+    native_pod_layout_js, native_union_descriptor_js, native_union_layout_js, result_type_dts,
+    safe_array_abi_type_js, scalar_type_dts, unwrap_callback_arg_js, unwrap_result_js, wrap_arg_js,
 };
 use crate::codegen::winrt::javascript::render::javascript::commonjs::convert_to_cjs_with_eager;
 
@@ -136,7 +138,21 @@ fn render_projected_interface(meta: &JsProjectedInterface) -> Result<ComGenerate
             &format!("enum {}.{}", en.namespace, en.name),
         )?;
     }
-    for layout in &native_pods {
+    let all_native_pods = collect_transitive_native_pods(&native_pods, &native_unions);
+    for en in collect_pod_enums(&all_native_pods, &native_unions) {
+        let (enum_js, enum_dts) = render_enum_files(&en);
+        insert_shared_extra_file(
+            &mut extra_files,
+            canonical_module_file_path(&en.namespace, &en.name, "js")?,
+            enum_js,
+        )?;
+        insert_shared_extra_file(
+            &mut extra_files,
+            canonical_module_file_path(&en.namespace, &en.name, "d.ts")?,
+            enum_dts,
+        )?;
+    }
+    for layout in &all_native_pods {
         let (pod_js, pod_dts) = render_native_pod_files(layout);
         insert_shared_extra_file(
             &mut extra_files,
@@ -317,33 +333,593 @@ fn render_coclass_files(
     (com_esm_to_cjs(&js, namespace), dts)
 }
 
+fn collect_transitive_native_pods(
+    direct_pods: &[NativePodLayout],
+    unions: &[NativeUnionLayout],
+) -> Vec<NativePodLayout> {
+    fn visit(layout: &NativePodLayout, out: &mut BTreeMap<(String, String), NativePodLayout>) {
+        let key = (layout.namespace.clone(), layout.name.clone());
+        if out.contains_key(&key) {
+            return;
+        }
+        for nested in &layout.nested_pods {
+            visit(nested, out);
+        }
+        out.insert(key, layout.clone());
+    }
+    let mut out = BTreeMap::new();
+    for layout in direct_pods {
+        visit(layout, &mut out);
+    }
+    for union_layout in unions {
+        for nested in &union_layout.nested_pods {
+            visit(nested, &mut out);
+        }
+    }
+    out.into_values().collect()
+}
+
+fn collect_pod_enums(
+    pods: &[NativePodLayout],
+    unions: &[NativeUnionLayout],
+) -> Vec<ProjectedComEnum> {
+    let mut out = BTreeMap::new();
+    for pod in pods {
+        for (en, _) in &pod.referenced_enums {
+            out.entry((en.namespace.clone(), en.name.clone()))
+                .or_insert_with(|| en.clone());
+        }
+    }
+    for union_layout in unions {
+        for (en, _) in &union_layout.referenced_enums {
+            out.entry((en.namespace.clone(), en.name.clone()))
+                .or_insert_with(|| en.clone());
+        }
+    }
+    out.into_values().collect()
+}
+
+fn js_pod_field_name(raw: &str, used: &mut std::collections::BTreeSet<String>) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut candidate = if chars.first().is_some_and(|c| c.is_ascii_uppercase()) {
+        let mut upper_run = 0usize;
+        while upper_run < chars.len() && chars[upper_run].is_ascii_uppercase() {
+            upper_run += 1;
+        }
+        let lower_count = if upper_run == chars.len() {
+            upper_run
+        } else if upper_run > 1 {
+            upper_run - 1
+        } else {
+            1
+        };
+        let mut s = String::with_capacity(raw.len());
+        for (i, ch) in chars.iter().enumerate() {
+            if i < lower_count {
+                s.push(ch.to_ascii_lowercase());
+            } else {
+                s.push(*ch);
+            }
+        }
+        s
+    } else {
+        raw.to_string()
+    };
+    const RESERVED: &[&str] = &[
+        "nativeStruct",
+        "nativeUnion",
+        "nativeArray",
+        "length",
+        "byteSize",
+        "alignment",
+        "released",
+        "bytes",
+        "activeField",
+        "assertActiveField",
+        "clone",
+        "release",
+        "dispose",
+        "constructor",
+        "prototype",
+        "_struct",
+        "_union",
+        "_array",
+    ];
+    while RESERVED.contains(&candidate.as_str()) || used.contains(&candidate) {
+        candidate.push('_');
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+fn js_pod_scalar_dts(scalar: NativePodScalar) -> &'static str {
+    match scalar {
+        NativePodScalar::I8
+        | NativePodScalar::U8
+        | NativePodScalar::I16
+        | NativePodScalar::U16
+        | NativePodScalar::I32
+        | NativePodScalar::U32
+        | NativePodScalar::F32
+        | NativePodScalar::F64 => "number",
+        NativePodScalar::I64
+        | NativePodScalar::U64
+        | NativePodScalar::NativeIsize
+        | NativePodScalar::NativeUsize => "bigint",
+    }
+}
+
+fn js_pod_single_field_types(
+    typ: &NativePodFieldType,
+    semantics: &NativePodFieldSemantics,
+    public_imports: &mut std::collections::BTreeSet<String>,
+    nested_imports: &mut BTreeMap<(String, String), String>,
+    enum_imports: &mut BTreeMap<(String, String), String>,
+) -> (String, String) {
+    match semantics {
+        NativePodFieldSemantics::Bool | NativePodFieldSemantics::Win32Bool => {
+            ("boolean".into(), "boolean".into())
+        }
+        NativePodFieldSemantics::Char16 => ("number".into(), "number".into()),
+        NativePodFieldSemantics::Guid => ("string".into(), "string".into()),
+        NativePodFieldSemantics::Pointer => ("bigint".into(), "bigint | number".into()),
+        NativePodFieldSemantics::Handle { name, .. } => {
+            if is_known_branded_handle_name(name) {
+                public_imports.insert(name.clone());
+                let input = handle_input_type_dts(name);
+                match name.as_str() {
+                    "HWND" => {
+                        public_imports.insert("HwndInput".into());
+                    }
+                    "HGDIOBJ" => {
+                        public_imports.insert("HgdiobjInput".into());
+                    }
+                    "HMODULE" | "HINSTANCE" => {
+                        public_imports.insert("HmoduleInput".into());
+                    }
+                    _ => {
+                        public_imports.insert("DynComHandleInput".into());
+                    }
+                }
+                (name.clone(), input)
+            } else {
+                ("bigint".into(), "bigint | number".into())
+            }
+        }
+        NativePodFieldSemantics::Enum {
+            namespace,
+            name,
+            underlying,
+            is_flags,
+            ..
+        } => {
+            enum_imports.insert((namespace.clone(), name.clone()), name.clone());
+            if *is_flags {
+                let raw = match underlying {
+                    ComEnumUnderlying::I64 | ComEnumUnderlying::U64 => "bigint",
+                    _ => "number",
+                };
+                (format!("{name} | {raw}"), format!("{name} | {raw}"))
+            } else {
+                (name.clone(), name.clone())
+            }
+        }
+        NativePodFieldSemantics::NestedStruct { namespace, name } => {
+            nested_imports.insert((namespace.clone(), name.clone()), name.clone());
+            (name.clone(), name.clone())
+        }
+        NativePodFieldSemantics::AnonymousNestedStruct => {
+            ("DynComNativeStruct".into(), "DynComNativeStruct".into())
+        }
+        NativePodFieldSemantics::Scalar => match typ {
+            NativePodFieldType::Scalar(scalar) => {
+                let t = js_pod_scalar_dts(*scalar);
+                (t.into(), t.into())
+            }
+            NativePodFieldType::Guid => ("string".into(), "string".into()),
+            NativePodFieldType::Pointer => ("bigint".into(), "bigint | number".into()),
+            NativePodFieldType::Struct { .. } => {
+                ("DynComNativeStruct".into(), "DynComNativeStruct".into())
+            }
+        },
+    }
+}
+
 fn render_native_pod_files(layout: &NativePodLayout) -> (String, String) {
     let layout_var = native_pod_layout_js(layout);
     let descriptor = native_pod_descriptor_js(layout);
     let runtime_import = com_runtime_import_name_for_module(&layout.namespace);
     let public_import = com_public_import_name_for_module(&layout.namespace);
+    let helper_import = com_runtime_helper_specifier(&layout.namespace);
     let name = &layout.name;
     let namespace = &layout.namespace;
-    let js = format!(
-        "// Generated by dynwinrt-codegen — do not edit\n\
-         const {{ DynCom }} = require('{runtime_import}');\n\n\
-         const {layout_var} = {descriptor};\n\
-         function create{name}(bytes) {{ return DynCom.createNativeStruct({layout_var}, bytes); }}\n\
-         function create{name}Array(bytes) {{ return DynCom.createNativeStructArray({layout_var}, bytes); }}\n\
+
+    let mut used_names = std::collections::BTreeSet::new();
+    let mut public_imports = std::collections::BTreeSet::from([
+        "DynComNativeStruct".to_string(),
+        "DynComNativeStructArray".to_string(),
+    ]);
+    let mut nested_imports = BTreeMap::<(String, String), String>::new();
+    let mut enum_imports = BTreeMap::<(String, String), String>::new();
+
+    let mut init_checks_js = String::new();
+    let mut init_assigns_js = String::new();
+    let mut props_js = String::new();
+    let mut init_fields_dts = String::new();
+    let mut props_dts = String::new();
+
+    for (index, field) in layout.x64.fields.iter().enumerate() {
+        let prop = js_pod_field_name(&field.name, &mut used_names);
+        let readonly = layout.is_size_of_layout_field(&field.name);
+        let (elem_read_dts, elem_write_dts) = js_pod_single_field_types(
+            &field.typ,
+            &field.semantics,
+            &mut public_imports,
+            &mut nested_imports,
+            &mut enum_imports,
+        );
+
+        if readonly {
+            init_checks_js.push_str(&format!(
+                "            if (Object.prototype.hasOwnProperty.call(init, '{prop}') && init.{prop} !== undefined) throw new TypeError(\"{name}.{prop} is read-only (sizeOfLayout)\");\n"
+            ));
+            props_js.push_str(&format!(
+                "    get {prop}() {{ return this._struct.getField({index}); }}\n"
+            ));
+            props_dts.push_str(&format!("    readonly {prop}: {elem_read_dts};\n"));
+            continue;
+        }
+
+        if field.count == 1 {
+            init_assigns_js.push_str(&format!(
+                "            if (init.{prop} !== undefined) this.{prop} = init.{prop};\n"
+            ));
+            init_fields_dts.push_str(&format!("    readonly {prop}?: {elem_write_dts};\n"));
+            if elem_read_dts == elem_write_dts {
+                props_dts.push_str(&format!("    {prop}: {elem_read_dts};\n"));
+            } else {
+                props_dts.push_str(&format!(
+                    "    get {prop}(): {elem_read_dts};\n    set {prop}(value: {elem_write_dts});\n"
+                ));
+            }
+            match &field.semantics {
+                NativePodFieldSemantics::Bool | NativePodFieldSemantics::Win32Bool => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._struct.getField({index}) !== 0; }}\n\
+                         \x20   set {prop}(value) {{ if (typeof value !== 'boolean') throw new TypeError('{name}.{prop} must be a boolean'); this._struct.setField({index}, value ? 1 : 0); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Enum {
+                    signed_bit_pattern_input: true,
+                    ..
+                } => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._struct.getField({index}); }}\n\
+                         \x20   set {prop}(value) {{ if (typeof value !== 'number' || value % 1 !== 0 || value < -2147483648 || value > 4294967295) throw new TypeError('Expected a 32-bit flags value'); this._struct.setField({index}, value < 0 ? value + 4294967296 : value); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Handle { name: hname, .. } if hname == "HWND" => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._struct.getField({index}); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, DynCom.handleValue(value)); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::NestedStruct { name: nested, .. } => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return {nested}._fromNative(this._struct.getNestedStructView({index})); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, _unwrapNativeStruct(value)); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::AnonymousNestedStruct => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._struct.getNestedStructView({index}); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, _unwrapNativeStruct(value)); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Scalar
+                | NativePodFieldSemantics::Char16
+                | NativePodFieldSemantics::Enum {
+                    signed_bit_pattern_input: false,
+                    ..
+                }
+                | NativePodFieldSemantics::Handle { .. }
+                | NativePodFieldSemantics::Pointer
+                | NativePodFieldSemantics::Guid => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._struct.getField({index}); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, value); }}\n"
+                    ));
+                }
+            }
+        } else {
+            // Fixed-length array field.
+            let is_u8_array = matches!(field.typ, NativePodFieldType::Scalar(NativePodScalar::U8));
+            let format_arr = |elem: &str| {
+                if elem.contains('|') || elem.contains(' ') {
+                    format!("readonly ({elem})[]")
+                } else {
+                    format!("readonly {elem}[]")
+                }
+            };
+            let read_arr_dts = format_arr(&elem_read_dts);
+            let write_arr_dts = if is_u8_array {
+                "readonly number[] | Buffer | Uint8Array".to_string()
+            } else {
+                format_arr(&elem_write_dts)
+            };
+            init_assigns_js.push_str(&format!(
+                "            if (init.{prop} !== undefined) this.{prop} = init.{prop};\n"
+            ));
+            init_fields_dts.push_str(&format!("    readonly {prop}?: {write_arr_dts};\n"));
+            if read_arr_dts == write_arr_dts {
+                props_dts.push_str(&format!("    {prop}: {read_arr_dts};\n"));
+            } else {
+                props_dts.push_str(&format!(
+                    "    get {prop}(): {read_arr_dts};\n    set {prop}(value: {write_arr_dts});\n"
+                ));
+            }
+            match &field.semantics {
+                NativePodFieldSemantics::NestedStruct { name: nested, .. } => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return Object.freeze(this._struct.getField({index}).map((v) => {nested}._fromNative(v))); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, Array.from(value, _unwrapNativeStruct)); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Bool | NativePodFieldSemantics::Win32Bool => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return Object.freeze(this._struct.getField({index}).map((v) => v !== 0)); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, Array.from(value, (v) => {{ if (typeof v !== 'boolean') throw new TypeError('{name}.{prop} elements must be booleans'); return v ? 1 : 0; }})); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Handle { name: hname, .. } if hname == "HWND" => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return Object.freeze(this._struct.getField({index})); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, Array.from(value, (v) => DynCom.handleValue(v))); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::Scalar
+                | NativePodFieldSemantics::Char16
+                | NativePodFieldSemantics::Enum { .. }
+                | NativePodFieldSemantics::Handle { .. }
+                | NativePodFieldSemantics::Pointer
+                | NativePodFieldSemantics::Guid
+                | NativePodFieldSemantics::AnonymousNestedStruct => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return Object.freeze(this._struct.getField({index})); }}\n\
+                         \x20   set {prop}(value) {{ this._struct.setField({index}, value); }}\n"
+                    ));
+                }
+            }
+            if matches!(field.semantics, NativePodFieldSemantics::Char16) {
+                let text_prop = js_pod_field_name(&format!("{prop}Text"), &mut used_names);
+                init_assigns_js.push_str(&format!(
+                    "            if (init.{text_prop} !== undefined) this.{text_prop} = init.{text_prop};\n"
+                ));
+                init_fields_dts.push_str(&format!("    readonly {text_prop}?: string;\n"));
+                props_dts.push_str(&format!("    {text_prop}: string;\n"));
+                props_js.push_str(&format!(
+                    "    get {text_prop}() {{ return this._struct.readUtf16Field({index}); }}\n\
+                     \x20   set {text_prop}(value) {{ this._struct.writeUtf16Field({index}, value); }}\n"
+                ));
+            }
+        }
+    }
+
+    let mut js = String::new();
+    js.push_str("// Generated by dynwinrt-codegen — do not edit\n");
+    js.push_str(&format!(
+        "const {{ DynCom }} = require('{runtime_import}');\n"
+    ));
+    js.push_str(&format!(
+        "const {{ _registerDisposable, _unwrapNativeStruct }} = require('{helper_import}');\n"
+    ));
+    for ((nested_ns, nested_name), local) in &nested_imports {
+        let spec = relative_module_specifier(namespace, name, nested_ns, nested_name);
+        js.push_str(&format!("const {{ {local} }} = require('{spec}');\n"));
+    }
+    js.push('\n');
+    js.push_str(&format!("const {layout_var} = {descriptor};\n"));
+    js.push_str(&format!(
+        "let _metrics_{name};\n\
+         function _getMetrics_{name}() {{\n\
+         \x20   if (_metrics_{name} === undefined) {{\n\
+         \x20       const s = DynCom.createNativeStruct({layout_var});\n\
+         \x20       try {{ _metrics_{name} = [s.byteSize, s.alignment]; }} finally {{ s.release(); }}\n\
+         \x20   }}\n\
+         \x20   return _metrics_{name};\n\
+         }}\n\n"
+    ));
+    js.push_str(&format!("class {name} {{\n"));
+    js.push_str("    _struct;\n");
+    js.push_str("    constructor(init) {\n");
+    js.push_str(&format!(
+        "        this._struct = DynCom.createNativeStruct({layout_var});\n"
+    ));
+    js.push_str("        if (init !== undefined) {\n");
+    js.push_str(&format!(
+        "            if (init === null || typeof init !== 'object' || Array.isArray(init)) {{\n\
+         \x20               this._struct.release();\n\
+         \x20               throw new TypeError('{name} initializer must be a plain object');\n\
+         \x20           }}\n"
+    ));
+    js.push_str("            try {\n");
+    js.push_str(&init_checks_js);
+    js.push_str(&init_assigns_js);
+    js.push_str("            } catch (error) {\n");
+    js.push_str("                this._struct.release();\n");
+    js.push_str("                throw error;\n");
+    js.push_str("            }\n");
+    js.push_str("        }\n");
+    js.push_str("    }\n");
+    js.push_str(&format!(
+        "    static get byteSize() {{ return _getMetrics_{name}()[0]; }}\n\
+         \x20   static get alignment() {{ return _getMetrics_{name}()[1]; }}\n\
+         \x20   static zeroed() {{ return new {name}(); }}\n\
+         \x20   static fromBytes(bytes) {{ return {name}._fromNative(DynCom.createNativeStruct({layout_var}, bytes)); }}\n\
+         \x20   static _fromNative(native) {{\n\
+         \x20       const instance = Object.create({name}.prototype);\n\
+         \x20       instance._struct = native;\n\
+         \x20       return instance;\n\
+         \x20   }}\n\
+         \x20   get nativeStruct() {{ return this._struct; }}\n\
+         \x20   get length() {{ return this._struct.length; }}\n\
+         \x20   get byteSize() {{ return this._struct.byteSize; }}\n\
+         \x20   get alignment() {{ return this._struct.alignment; }}\n\
+         \x20   get released() {{ return this._struct.released; }}\n\
+         \x20   get bytes() {{ return this._struct.bytes; }}\n"
+    ));
+    js.push_str(&props_js);
+    js.push_str(&format!(
+        "    clone() {{ return {name}._fromNative(this._struct.clone()); }}\n\
+         \x20   release() {{ this._struct.release(); }}\n\
+         \x20   dispose() {{ this._struct.dispose(); }}\n\
+         }}\n\
+         _registerDisposable({name});\n\n"
+    ));
+    js.push_str(&format!(
+        "function create{name}(initOrBytes) {{\n\
+         \x20   if (initOrBytes === undefined) return new {name}();\n\
+         \x20   if (Buffer.isBuffer(initOrBytes) || initOrBytes instanceof Uint8Array) return {name}.fromBytes(initOrBytes);\n\
+         \x20   return new {name}(initOrBytes);\n\
+         }}\n\n"
+    ));
+    js.push_str(&format!(
+        "class {name}Array {{\n\
+         \x20   _array;\n\
+         \x20   constructor(count) {{\n\
+         \x20       if (typeof count !== 'number') throw new TypeError('{name}Array count must be a non-negative integer');\n\
+         \x20       this._array = DynCom.createNativeStructArray({layout_var}, count);\n\
+         \x20   }}\n\
+         \x20   static fromBytes(bytes) {{ return {name}Array._fromNative(DynCom.createNativeStructArray({layout_var}, bytes)); }}\n\
+         \x20   static from(items) {{\n\
+         \x20       const list = Array.from(items);\n\
+         \x20       const arr = new {name}Array(list.length);\n\
+         \x20       try {{\n\
+         \x20           for (let i = 0; i < list.length; i += 1) arr.set(i, list[i]);\n\
+         \x20           return arr;\n\
+         \x20       }} catch (error) {{\n\
+         \x20           arr.release();\n\
+         \x20           throw error;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   static _fromNative(native) {{\n\
+         \x20       const instance = Object.create({name}Array.prototype);\n\
+         \x20       instance._array = native;\n\
+         \x20       return instance;\n\
+         \x20   }}\n\
+         \x20   get nativeArray() {{ return this._array; }}\n\
+         \x20   get count() {{ return this._array.count; }}\n\
+         \x20   get length() {{ return this._array.length; }}\n\
+         \x20   get byteSize() {{ return this._array.byteSize; }}\n\
+         \x20   get elementSize() {{ return this._array.elementSize; }}\n\
+         \x20   get alignment() {{ return this._array.alignment; }}\n\
+         \x20   get released() {{ return this._array.released; }}\n\
+         \x20   get bytes() {{ return this._array.bytes; }}\n\
+         \x20   at(index) {{ return {name}._fromNative(this._array.at(index)); }}\n\
+         \x20   set(index, value) {{ this._array.set(index, _unwrapNativeStruct(value)); }}\n\
+         \x20   *[Symbol.iterator]() {{\n\
+         \x20       const n = this._array.count;\n\
+         \x20       for (let i = 0; i < n; i += 1) yield this.at(i);\n\
+         \x20   }}\n\
+         \x20   clone() {{ return {name}Array._fromNative(this._array.clone()); }}\n\
+         \x20   release() {{ this._array.release(); }}\n\
+         \x20   dispose() {{ this._array.dispose(); }}\n\
+         }}\n\
+         _registerDisposable({name}Array);\n\n\
+         function create{name}Array(countOrBytes) {{\n\
+         \x20   if (typeof countOrBytes === 'number') return new {name}Array(countOrBytes);\n\
+         \x20   return {name}Array.fromBytes(countOrBytes);\n\
+         }}\n\n\
          exports.{layout_var} = {layout_var};\n\
+         exports.{name} = {name};\n\
          exports.create{name} = create{name};\n\
+         exports.{name}Array = {name}Array;\n\
          exports.create{name}Array = create{name}Array;\n"
+    ));
+
+    let mut dts = String::new();
+    dts.push_str("// Generated by dynwinrt-codegen — do not edit\n");
+    dts.push_str(&format!(
+        "import type {{ {} }} from '{public_import}';\n",
+        public_imports.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+    for ((en_ns, en_name), local) in &enum_imports {
+        let spec = relative_module_specifier(namespace, name, en_ns, en_name);
+        dts.push_str(&format!("import type {{ {local} }} from '{spec}';\n"));
+    }
+    for ((nested_ns, nested_name), local) in &nested_imports {
+        let spec = relative_module_specifier(namespace, name, nested_ns, nested_name);
+        dts.push_str(&format!("import type {{ {local} }} from '{spec}';\n"));
+    }
+    dts.push_str(
+        "\ntype _PodDisposable = SymbolConstructor extends {\n\
+         \x20   readonly dispose: infer DisposeSymbol extends symbol;\n\
+         }\n\
+         \x20   ? { [K in DisposeSymbol]: () => void }\n\
+         \x20   : {};\n\
+         declare const _PodDisposableBase: abstract new () => _PodDisposable;\n\n",
     );
-    let dts = format!(
-        "// Generated by dynwinrt-codegen — do not edit\n\
-         import type {{ DynComNativeStruct, DynComNativeStructArray }} from '{public_import}';\n\n\
-         /** Validated native POD bytes ({namespace}-specific size selected at runtime). */\n\
-         export type {name} = DynComNativeStruct & {{ readonly __dynComNativeStructLayout: '{namespace}.{name}' }};\n\
-         export declare function create{name}(bytes?: Buffer): {name};\n\
-         export type {name}Array = DynComNativeStructArray & {{ readonly __dynComNativeStructArrayLayout: '{namespace}.{name}' }};\n\
-         export declare function create{name}Array(bytes: Buffer): {name}Array;\n"
-    );
+    dts.push_str(&format!(
+        "export interface {name}Init {{\n{init_fields_dts}}}\n\n"
+    ));
+    dts.push_str(&format!(
+        "/** Validated native POD struct `{namespace}.{name}` with target-architecture field accessors. */\n\
+         export declare class {name} extends _PodDisposableBase {{\n\
+         \x20   private readonly __dynComNativeStructLayout: '{namespace}.{name}';\n\
+         \x20   constructor(init?: {name}Init);\n\
+         \x20   static readonly byteSize: number;\n\
+         \x20   static readonly alignment: number;\n\
+         \x20   static zeroed(): {name};\n\
+         \x20   static fromBytes(bytes: Buffer | Uint8Array): {name};\n\
+         \x20   /** @internal */ static _fromNative(native: DynComNativeStruct): {name};\n\
+         \x20   readonly nativeStruct: DynComNativeStruct;\n\
+         \x20   readonly length: number;\n\
+         \x20   readonly byteSize: number;\n\
+         \x20   readonly alignment: number;\n\
+         \x20   readonly released: boolean;\n\
+         \x20   readonly bytes: Buffer;\n\
+         {props_dts}\
+         \x20   clone(): {name};\n\
+         \x20   release(): void;\n\
+         \x20   dispose(): void;\n\
+         }}\n\n\
+         export declare function create{name}(initOrBytes?: Buffer | Uint8Array | {name}Init): {name};\n\n\
+         export declare class {name}Array extends _PodDisposableBase implements Iterable<{name}> {{\n\
+         \x20   private readonly __dynComNativeStructArrayLayout: '{namespace}.{name}';\n\
+         \x20   constructor(count: number);\n\
+         \x20   static fromBytes(bytes: Buffer | Uint8Array): {name}Array;\n\
+         \x20   static from(items: readonly {name}[]): {name}Array;\n\
+         \x20   /** @internal */ static _fromNative(native: DynComNativeStructArray): {name}Array;\n\
+         \x20   readonly nativeArray: DynComNativeStructArray;\n\
+         \x20   readonly count: number;\n\
+         \x20   readonly length: number;\n\
+         \x20   readonly byteSize: number;\n\
+         \x20   readonly elementSize: number;\n\
+         \x20   readonly alignment: number;\n\
+         \x20   readonly released: boolean;\n\
+         \x20   readonly bytes: Buffer;\n\
+         \x20   at(index: number): {name};\n\
+         \x20   set(index: number, value: {name}): void;\n\
+         \x20   [Symbol.iterator](): IterableIterator<{name}>;\n\
+         \x20   clone(): {name}Array;\n\
+         \x20   release(): void;\n\
+         \x20   dispose(): void;\n\
+         }}\n\n\
+         export declare function create{name}Array(countOrBytes: number | Buffer | Uint8Array): {name}Array;\n"
+    ));
     (js, dts)
+}
+
+fn union_field_type_as_pod(typ: &NativeUnionFieldType) -> NativePodFieldType {
+    match typ {
+        NativeUnionFieldType::Scalar(s) => NativePodFieldType::Scalar(*s),
+        NativeUnionFieldType::Guid => NativePodFieldType::Guid,
+        NativeUnionFieldType::Pointer => NativePodFieldType::Pointer,
+        NativeUnionFieldType::Struct { name, layout } => NativePodFieldType::Struct {
+            name: name.clone(),
+            layout: layout.clone(),
+        },
+    }
 }
 
 fn render_native_union_files(layout: &NativeUnionLayout) -> (String, String) {
@@ -351,30 +927,209 @@ fn render_native_union_files(layout: &NativeUnionLayout) -> (String, String) {
     let descriptor = native_union_descriptor_js(layout);
     let runtime_import = com_runtime_import_name_for_module(&layout.namespace);
     let public_import = com_public_import_name_for_module(&layout.namespace);
+    let helper_import = com_runtime_helper_specifier(&layout.namespace);
     let name = &layout.name;
     let namespace = &layout.namespace;
-    let fields = layout
+    let fields_union = layout
         .x64
         .fields
         .iter()
         .map(|field| format!("'{}'", field.name))
         .collect::<Vec<_>>()
         .join(" | ");
-    let js = format!(
-        "// Generated by dynwinrt-codegen — do not edit\n\
-         const {{ DynCom }} = require('{runtime_import}');\n\n\
-         const {layout_var} = {descriptor};\n\
-         function create{name}(activeField, bytes) {{ return DynCom.createNativeUnion({layout_var}, activeField, bytes); }}\n\
+    let first_field = layout
+        .x64
+        .fields
+        .first()
+        .map(|f| f.name.as_str())
+        .unwrap_or("");
+
+    let mut used_names = std::collections::BTreeSet::new();
+    let mut public_imports = std::collections::BTreeSet::from(["DynComNativeUnion".to_string()]);
+    let mut nested_imports = BTreeMap::<(String, String), String>::new();
+    let mut enum_imports = BTreeMap::<(String, String), String>::new();
+    let mut props_js = String::new();
+    let mut props_dts = String::new();
+
+    for field in &layout.x64.fields {
+        let prop = js_pod_field_name(&field.name, &mut used_names);
+        let pod_typ = union_field_type_as_pod(&field.typ);
+        let (elem_read_dts, elem_write_dts) = js_pod_single_field_types(
+            &pod_typ,
+            &field.semantics,
+            &mut public_imports,
+            &mut nested_imports,
+            &mut enum_imports,
+        );
+        let raw_name = &field.name;
+        if field.count == 1 {
+            if elem_read_dts == elem_write_dts {
+                props_dts.push_str(&format!("    {prop}: {elem_read_dts};\n"));
+            } else {
+                props_dts.push_str(&format!(
+                    "    get {prop}(): {elem_read_dts};\n    set {prop}(value: {elem_write_dts});\n"
+                ));
+            }
+            match &field.semantics {
+                NativePodFieldSemantics::Bool | NativePodFieldSemantics::Win32Bool => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._union.getField('{raw_name}') !== 0; }}\n\
+                         \x20   set {prop}(value) {{ if (typeof value !== 'boolean') throw new TypeError('{name}.{prop} must be a boolean'); this._union.setField('{raw_name}', value ? 1 : 0); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::NestedStruct { name: nested, .. } => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return {nested}._fromNative(this._union.getField('{raw_name}')); }}\n\
+                         \x20   set {prop}(value) {{ this._union.setField('{raw_name}', _unwrapNativeStruct(value)); }}\n"
+                    ));
+                }
+                NativePodFieldSemantics::AnonymousNestedStruct => {
+                    public_imports.insert("DynComNativeStruct".into());
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._union.getField('{raw_name}'); }}\n\
+                         \x20   set {prop}(value) {{ this._union.setField('{raw_name}', _unwrapNativeStruct(value)); }}\n"
+                    ));
+                }
+                _ => {
+                    props_js.push_str(&format!(
+                        "    get {prop}() {{ return this._union.getField('{raw_name}'); }}\n\
+                         \x20   set {prop}(value) {{ this._union.setField('{raw_name}', value); }}\n"
+                    ));
+                }
+            }
+        } else {
+            let is_u8_array =
+                matches!(field.typ, NativeUnionFieldType::Scalar(NativePodScalar::U8));
+            let format_arr = |elem: &str| {
+                if elem.contains('|') || elem.contains(' ') {
+                    format!("readonly ({elem})[]")
+                } else {
+                    format!("readonly {elem}[]")
+                }
+            };
+            let read_arr_dts = format_arr(&elem_read_dts);
+            let write_arr_dts = if is_u8_array {
+                "readonly number[] | Buffer | Uint8Array".to_string()
+            } else {
+                format_arr(&elem_write_dts)
+            };
+            if read_arr_dts == write_arr_dts {
+                props_dts.push_str(&format!("    {prop}: {read_arr_dts};\n"));
+            } else {
+                props_dts.push_str(&format!(
+                    "    get {prop}(): {read_arr_dts};\n    set {prop}(value: {write_arr_dts});\n"
+                ));
+            }
+            props_js.push_str(&format!(
+                "    get {prop}() {{ return Object.freeze(this._union.getField('{raw_name}')); }}\n\
+                 \x20   set {prop}(value) {{ this._union.setField('{raw_name}', value); }}\n"
+            ));
+        }
+    }
+
+    let mut js = String::new();
+    js.push_str("// Generated by dynwinrt-codegen — do not edit\n");
+    js.push_str(&format!(
+        "const {{ DynCom }} = require('{runtime_import}');\n"
+    ));
+    js.push_str(&format!(
+        "const {{ _registerDisposable, _unwrapNativeStruct }} = require('{helper_import}');\n"
+    ));
+    for ((nested_ns, nested_name), local) in &nested_imports {
+        let spec = relative_module_specifier(namespace, name, nested_ns, nested_name);
+        js.push_str(&format!("const {{ {local} }} = require('{spec}');\n"));
+    }
+    js.push('\n');
+    js.push_str(&format!("const {layout_var} = {descriptor};\n"));
+    js.push_str(&format!(
+        "let _metrics_{name};\n\
+         function _getMetrics_{name}() {{\n\
+         \x20   if (_metrics_{name} === undefined) {{\n\
+         \x20       const u = DynCom.createNativeUnion({layout_var}, '{first_field}');\n\
+         \x20       try {{ _metrics_{name} = [u.byteSize, u.alignment]; }} finally {{ u.release(); }}\n\
+         \x20   }}\n\
+         \x20   return _metrics_{name};\n\
+         }}\n\n\
+         class {name} {{\n\
+         \x20   _union;\n\
+         \x20   constructor(activeField, bytes) {{\n\
+         \x20       this._union = DynCom.createNativeUnion({layout_var}, activeField, bytes);\n\
+         \x20   }}\n\
+         \x20   static get byteSize() {{ return _getMetrics_{name}()[0]; }}\n\
+         \x20   static get alignment() {{ return _getMetrics_{name}()[1]; }}\n\
+         \x20   static fromBytes(activeField, bytes) {{ return new {name}(activeField, bytes); }}\n\
+         \x20   static _fromNative(native) {{\n\
+         \x20       const instance = Object.create({name}.prototype);\n\
+         \x20       instance._union = native;\n\
+         \x20       return instance;\n\
+         \x20   }}\n\
+         \x20   get nativeUnion() {{ return this._union; }}\n\
+         \x20   get activeField() {{ return this._union.activeField; }}\n\
+         \x20   get length() {{ return this._union.length; }}\n\
+         \x20   get byteSize() {{ return this._union.byteSize; }}\n\
+         \x20   get alignment() {{ return this._union.alignment; }}\n\
+         \x20   get released() {{ return this._union.released; }}\n\
+         \x20   get bytes() {{ return this._union.bytes; }}\n\
+         \x20   assertActiveField(field) {{ this._union.assertActiveField(field); }}\n\
+         {props_js}\
+         \x20   clone() {{ return {name}._fromNative(this._union.clone()); }}\n\
+         \x20   release() {{ this._union.release(); }}\n\
+         \x20   dispose() {{ this._union.dispose(); }}\n\
+         }}\n\
+         _registerDisposable({name});\n\n\
+         function create{name}(activeField, bytes) {{ return new {name}(activeField, bytes); }}\n\
          exports.{layout_var} = {layout_var};\n\
+         exports.{name} = {name};\n\
          exports.create{name} = create{name};\n"
+    ));
+
+    let mut dts = String::new();
+    dts.push_str("// Generated by dynwinrt-codegen — do not edit\n");
+    dts.push_str(&format!(
+        "import type {{ {} }} from '{public_import}';\n",
+        public_imports.into_iter().collect::<Vec<_>>().join(", ")
+    ));
+    for ((en_ns, en_name), local) in &enum_imports {
+        let spec = relative_module_specifier(namespace, name, en_ns, en_name);
+        dts.push_str(&format!("import type {{ {local} }} from '{spec}';\n"));
+    }
+    for ((nested_ns, nested_name), local) in &nested_imports {
+        let spec = relative_module_specifier(namespace, name, nested_ns, nested_name);
+        dts.push_str(&format!("import type {{ {local} }} from '{spec}';\n"));
+    }
+    dts.push_str(
+        "\ntype _PodDisposable = SymbolConstructor extends {\n\
+         \x20   readonly dispose: infer DisposeSymbol extends symbol;\n\
+         }\n\
+         \x20   ? { [K in DisposeSymbol]: () => void }\n\
+         \x20   : {};\n\
+         declare const _PodDisposableBase: abstract new () => _PodDisposable;\n\n",
     );
-    let dts = format!(
-        "// Generated by dynwinrt-codegen — do not edit\n\
-         import type {{ DynComNativeUnion }} from '{public_import}';\n\n\
-         /** Validated native POD union bytes. Construction requires the exact active field. */\n\
-         export type {name} = DynComNativeUnion & {{ readonly __dynComNativeUnionLayout: '{namespace}.{name}' }};\n\
-         export declare function create{name}(activeField: {fields}, bytes?: Buffer): {name};\n"
-    );
+    dts.push_str(&format!("export type {name}Field = {fields_union};\n\n"));
+    dts.push_str(&format!(
+        "/** Validated native POD union `{namespace}.{name}`. Reading enforces active-field discipline. */\n\
+         export declare class {name} extends _PodDisposableBase {{\n\
+         \x20   private readonly __dynComNativeUnionLayout: '{namespace}.{name}';\n\
+         \x20   constructor(activeField: {name}Field, bytes?: Buffer | Uint8Array);\n\
+         \x20   static readonly byteSize: number;\n\
+         \x20   static readonly alignment: number;\n\
+         \x20   static fromBytes(activeField: {name}Field, bytes: Buffer | Uint8Array): {name};\n\
+         \x20   /** @internal */ static _fromNative(native: DynComNativeUnion): {name};\n\
+         \x20   readonly nativeUnion: DynComNativeUnion;\n\
+         \x20   readonly activeField: {name}Field | '';\n\
+         \x20   readonly length: number;\n\
+         \x20   readonly byteSize: number;\n\
+         \x20   readonly alignment: number;\n\
+         \x20   readonly released: boolean;\n\
+         \x20   readonly bytes: Buffer;\n\
+         \x20   assertActiveField(field: {name}Field): void;\n\
+         {props_dts}\
+         \x20   clone(): {name};\n\
+         \x20   release(): void;\n\
+         \x20   dispose(): void;\n\
+         }}\n\n\
+         export declare function create{name}(activeField: {name}Field, bytes?: Buffer | Uint8Array): {name};\n"
+    ));
     (js, dts)
 }
 
@@ -434,6 +1189,44 @@ fn render_js(
         helper_imports.push("_normalizeStringBufferCount");
         helper_imports.push("_decodeWideString");
     }
+    if meta.methods.iter().any(|method| {
+        method.semantic.params.iter().any(|param| {
+            matches!(
+                &param.typ,
+                ComType::NativePod { .. } | ComType::NativePodPointer { .. }
+            ) && (param.surface_input || (meta.sink.is_some() && param.surface_result))
+        })
+    }) {
+        helper_imports.push("_unwrapNativeStruct");
+    }
+    if !native_pod_arrays.is_empty() {
+        helper_imports.push("_unwrapNativeStructArray");
+    }
+    if !native_unions.is_empty() {
+        helper_imports.push("_unwrapNativeUnion");
+    }
+    if meta.methods.iter().any(|method| {
+        method.semantic.params.iter().any(|param| {
+            matches!(
+                &param.typ,
+                ComType::PointerAlias {
+                    name,
+                    kind: PointerAliasKind::HandleValue,
+                    ..
+                } if name != "HWND"
+            ) && (param.surface_input || (meta.sink.is_some() && param.surface_result))
+        }) || (meta.sink.is_some()
+            && matches!(
+                &method.semantic.return_convention,
+                ComReturnConvention::Direct(ComType::PointerAlias {
+                    name,
+                    kind: PointerAliasKind::HandleValue,
+                    ..
+                }) if name != "HWND"
+            ))
+    }) {
+        helper_imports.push("_nonHwndHandleValue");
+    }
     if meta.sink.is_some() {
         helper_imports.push("_createImplementation");
         helper_imports.push("_implementCom");
@@ -453,9 +1246,11 @@ fn render_js(
             relative_module_specifier(&meta.namespace, &meta.name, &layout.namespace, &layout.name);
         let mut symbols = vec![
             native_pod_layout_js(layout),
+            layout.name.clone(),
             format!("create{}", layout.name),
         ];
         if native_pod_arrays.contains(&(layout.namespace.clone(), layout.name.clone())) {
+            symbols.push(format!("{}Array", layout.name));
             symbols.push(format!("create{}Array", layout.name));
         }
         out.push_str(&format!(
@@ -2622,18 +3417,89 @@ fn render_dts(
             layout.name
         ));
     }
+    let public_import = com_public_import_name_for_module(&meta.namespace);
+    let pointer_aliases = collect_pointer_aliases(meta);
+    let mut branded_handles = std::collections::BTreeSet::new();
+    let mut handle_input_types = std::collections::BTreeSet::new();
+    for (name, kind) in &pointer_aliases {
+        if *kind == PointerAliasKind::HandleValue && is_known_branded_handle_name(name) {
+            branded_handles.insert(name.clone());
+        }
+    }
+    for js_method in &meta.methods {
+        for param in js_method.semantic.params.iter().filter(|p| p.surface_input) {
+            if let ComType::PointerAlias {
+                name,
+                kind: PointerAliasKind::HandleValue,
+                ..
+            } = &param.typ
+                && is_known_branded_handle_name(name)
+            {
+                match name.as_str() {
+                    "HWND" => {
+                        handle_input_types.insert("HwndInput".to_string());
+                    }
+                    "HGDIOBJ" => {
+                        handle_input_types.insert("HgdiobjInput".to_string());
+                    }
+                    "HMODULE" | "HINSTANCE" => {
+                        handle_input_types.insert("HmoduleInput".to_string());
+                    }
+                    _ => {
+                        handle_input_types.insert("DynComHandleInput".to_string());
+                    }
+                }
+            }
+        }
+    }
     if meta.sink.is_some() || needs_bridge_import(meta) {
         out.push_str(&format!(
-            "import type {{ DynWinRtValue }} from '{}';\n",
-            com_public_import_name_for_module(&meta.namespace)
+            "import type {{ DynWinRtValue }} from '{public_import}';\n",
         ));
     }
     let runtime_types = collect_runtime_types(meta);
     if !runtime_types.is_empty() {
         out.push_str(&format!(
-            "import type {{ {} }} from '{}';\n",
+            "import type {{ {} }} from '{public_import}';\n",
             runtime_types.join(", "),
-            com_public_import_name_for_module(&meta.namespace)
+        ));
+    }
+    let mut imported_handle_symbols = std::collections::BTreeSet::new();
+    for handle in &branded_handles {
+        // Import branded handle type locally only if used in a result or sink callback signature
+        // (forward inputs use HwndInput / HgdiobjInput / HmoduleInput / DynComHandleInput).
+        let used_as_output_or_sink = meta.sink.is_some()
+            || meta.methods.iter().any(|js_method| {
+                js_method.semantic.results.iter().any(|r| {
+                    matches!(
+                        &r.typ,
+                        ComType::PointerAlias {
+                            name,
+                            kind: PointerAliasKind::HandleValue,
+                            ..
+                        } if name == handle
+                    ) && !matches!(r.conversion, ResultConversion::OwnedHandle(_))
+                }) || matches!(
+                    &js_method.semantic.return_convention,
+                    ComReturnConvention::Direct(ComType::PointerAlias {
+                        name,
+                        kind: PointerAliasKind::HandleValue,
+                        ..
+                    }) if name == handle
+                )
+            });
+        if used_as_output_or_sink {
+            imported_handle_symbols.insert(handle.clone());
+        }
+    }
+    imported_handle_symbols.extend(handle_input_types.iter().cloned());
+    if !imported_handle_symbols.is_empty() {
+        out.push_str(&format!(
+            "import type {{ {} }} from '{public_import}';\n",
+            imported_handle_symbols
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", "),
         ));
     }
     out.push('\n');
@@ -2675,14 +3541,34 @@ fn render_dts(
     if !collect_scalar_aliases(meta).is_empty() {
         out.push('\n');
     }
-    for (name, kind) in collect_pointer_aliases(meta) {
+    if !branded_handles.is_empty() {
+        out.push_str(&format!(
+            "export type {{ {} }} from '{public_import}';\n",
+            branded_handles.into_iter().collect::<Vec<_>>().join(", "),
+        ));
+    }
+    let mut emitted_non_branded_pointer_alias = false;
+    for (name, kind) in &pointer_aliases {
         match kind {
-            PointerAliasKind::HandleValue => out.push_str(&format!("/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */\nexport type {name} = bigint | number;\n")),
-            PointerAliasKind::DataPointer => out.push_str(&format!("/** Retained native data storage. The backing-store address is passed for the duration of the call; arbitrary numeric addresses require the explicit unsafe runtime. */\nexport type {name} = Buffer | Uint8Array;\n")),
+            PointerAliasKind::HandleValue => {
+                if !is_known_branded_handle_name(name) {
+                    emitted_non_branded_pointer_alias = true;
+                    out.push_str(&format!("/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */\nexport type {name} = bigint | number;\n"));
+                }
+            }
+            PointerAliasKind::DataPointer => {
+                emitted_non_branded_pointer_alias = true;
+                out.push_str(&format!("/** Retained native data storage. The backing-store address is passed for the duration of the call; arbitrary numeric addresses require the explicit unsafe runtime. */\nexport type {name} = Buffer | Uint8Array;\n"));
+            }
             PointerAliasKind::StringPointer(encoding) => {
+                emitted_non_branded_pointer_alias = true;
                 let description = match encoding {
-                    StringEncoding::Wide => "Pass a JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding UTF-16LE bytes including the NUL terminator. Arbitrary numeric addresses require the explicit unsafe runtime.",
-                    StringEncoding::Ansi => "Pass an ASCII JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding explicitly ANSI-encoded bytes including the NUL terminator. Non-ASCII text must use pre-encoded bytes; arbitrary numeric addresses require the explicit unsafe runtime.",
+                    StringEncoding::Wide => {
+                        "Pass a JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding UTF-16LE bytes including the NUL terminator. Arbitrary numeric addresses require the explicit unsafe runtime."
+                    }
+                    StringEncoding::Ansi => {
+                        "Pass an ASCII JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding explicitly ANSI-encoded bytes including the NUL terminator. Non-ASCII text must use pre-encoded bytes; arbitrary numeric addresses require the explicit unsafe runtime."
+                    }
                 };
                 out.push_str(&format!(
                     "/** Win32 NUL-terminated string pointer. {description} */\nexport type {name} = string | Buffer | Uint8Array;\n"
@@ -2690,7 +3576,7 @@ fn render_dts(
             }
         }
     }
-    if !collect_pointer_aliases(meta).is_empty() {
+    if emitted_non_branded_pointer_alias || !pointer_aliases.is_empty() {
         out.push('\n');
     }
     if let Some(sink) = &meta.sink {
@@ -2724,7 +3610,7 @@ fn render_dts(
             out.push_str(&format!(
                 "    {}: ({}) => {};\n",
                 sink_method.handler_name,
-                dts_params(method).join(", "),
+                dts_callback_params(method).join(", "),
                 return_type
             ));
         }
@@ -2989,6 +3875,33 @@ fn dts_dynamic_iid_params(method: &ProjectedComMethod, iid_param_index: usize) -
                     param_input_type_dts(param)
                 }
             )
+        })
+        .collect()
+}
+
+fn dts_callback_params(method: &ProjectedComMethod) -> Vec<String> {
+    method
+        .params
+        .iter()
+        .enumerate()
+        .filter(|(_, param)| param.surface_input)
+        .enumerate()
+        .map(|(surface, (_, param))| {
+            let name = js_param_name(&param.name, surface);
+            let base = match &param.typ {
+                ComType::PointerAlias {
+                    name,
+                    kind: PointerAliasKind::HandleValue,
+                    ..
+                } if is_known_branded_handle_name(name) => name.clone(),
+                _ => input_type_dts(&param.typ),
+            };
+            let typ = if param.nullable && base != "null" {
+                format!("{base} | null")
+            } else {
+                base
+            };
+            format!("{name}: {typ}")
         })
         .collect()
 }

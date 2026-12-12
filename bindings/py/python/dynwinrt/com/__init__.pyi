@@ -5,7 +5,8 @@ import asyncio
 import sys
 from collections.abc import Mapping, Sequence
 from types import TracebackType
-from typing import Any, ClassVar, Final, Literal, SupportsIndex, TypeAlias, TypeVar, final
+from typing import Any, ClassVar, Final, Generic, Literal, NewType, SupportsIndex, TypeAlias, TypeVar, final
+from typing_extensions import TypeVar as _DefaultTypeVar
 from uuid import UUID
 
 from dynwinrt import DynWinRTValue, WinGUID
@@ -22,10 +23,82 @@ else:
     _Buffer: TypeAlias = Any
 
 _T = TypeVar("_T")
+_HandleT_co = _DefaultTypeVar("_HandleT_co", bound=int, covariant=True, default=int)
 _GuidLike: TypeAlias = WinGUID | UUID | str
 _DescriptorLike: TypeAlias = str | Mapping[str, Any]
 
+HANDLE = NewType("HANDLE", int)
+HWND = NewType("HWND", int)
+HACCEL = NewType("HACCEL", int)
+HBITMAP = NewType("HBITMAP", int)
+HBRUSH = NewType("HBRUSH", int)
+HCURSOR = NewType("HCURSOR", int)
+HDC = NewType("HDC", int)
+HDESK = NewType("HDESK", int)
+HDWP = NewType("HDWP", int)
+HENHMETAFILE = NewType("HENHMETAFILE", int)
+HFILE = NewType("HFILE", int)
+HFONT = NewType("HFONT", int)
+HGDIOBJ = NewType("HGDIOBJ", int)
+HGLOBAL = NewType("HGLOBAL", int)
+HHOOK = NewType("HHOOK", int)
+HICON = NewType("HICON", int)
+HIMAGELIST = NewType("HIMAGELIST", int)
+HINSTANCE = NewType("HINSTANCE", int)
+HKEY = NewType("HKEY", int)
+HKL = NewType("HKL", int)
+HLOCAL = NewType("HLOCAL", int)
+HMENU = NewType("HMENU", int)
+HMETAFILE = NewType("HMETAFILE", int)
+HMODULE = NewType("HMODULE", int)
+HMONITOR = NewType("HMONITOR", int)
+HPALETTE = NewType("HPALETTE", int)
+HPEN = NewType("HPEN", int)
+HRAWINPUT = NewType("HRAWINPUT", int)
+HRGN = NewType("HRGN", int)
+HRSRC = NewType("HRSRC", int)
+HTHEME = NewType("HTHEME", int)
+HWINSTA = NewType("HWINSTA", int)
+SC_HANDLE = NewType("SC_HANDLE", int)
+SERVICE_STATUS_HANDLE = NewType("SERVICE_STATUS_HANDLE", int)
+DPI_AWARENESS_CONTEXT = NewType("DPI_AWARENESS_CONTEXT", int)
+
 __all__ = [
+    "HANDLE",
+    "HWND",
+    "HACCEL",
+    "HBITMAP",
+    "HBRUSH",
+    "HCURSOR",
+    "HDC",
+    "HDESK",
+    "HDWP",
+    "HENHMETAFILE",
+    "HFILE",
+    "HFONT",
+    "HGDIOBJ",
+    "HGLOBAL",
+    "HHOOK",
+    "HICON",
+    "HIMAGELIST",
+    "HINSTANCE",
+    "HKEY",
+    "HKL",
+    "HLOCAL",
+    "HMENU",
+    "HMETAFILE",
+    "HMODULE",
+    "HMONITOR",
+    "HPALETTE",
+    "HPEN",
+    "HRAWINPUT",
+    "HRGN",
+    "HRSRC",
+    "HTHEME",
+    "HWINSTA",
+    "SC_HANDLE",
+    "SERVICE_STATUS_HANDLE",
+    "DPI_AWARENESS_CONTEXT",
     "COINIT_MULTITHREADED",
     "COINIT_APARTMENTTHREADED",
     "CLSCTX_INPROC_SERVER",
@@ -119,6 +192,7 @@ class DynComNativeStruct:
     @property
     def is_released(self) -> bool: ...
     def get_field(self, field: str | SupportsIndex) -> Any: ...
+    def get_nested_struct_view(self, field: str | SupportsIndex) -> DynComNativeStruct: ...
     def set_field(self, field: str | SupportsIndex, value: Any) -> None: ...
     def __getitem__(self, key: str | SupportsIndex, /) -> Any: ...
     def __setitem__(self, key: str | SupportsIndex, value: Any, /) -> None: ...
@@ -247,15 +321,15 @@ class DynComNativeUnion:
 
 
 @final
-class DynComOwnedHandle:
+class DynComOwnedHandle(Generic[_HandleT_co]):
     @property
-    def value(self) -> int: ...
+    def value(self) -> _HandleT_co: ...
     @property
     def cleanup_kind(self) -> str: ...
     @property
     def is_released(self) -> bool: ...
     def release(self) -> None: ...
-    def __enter__(self) -> DynComOwnedHandle: ...
+    def __enter__(self) -> DynComOwnedHandle[_HandleT_co]: ...
     def __exit__(
         self,
         exc_type: type[BaseException] | None,

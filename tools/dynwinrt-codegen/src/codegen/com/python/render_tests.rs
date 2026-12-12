@@ -6,14 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::super::super::ir::{
     ActivationPlan, BufferCountUnit, ComEnumUnderlying, ComParamDirection, ComPrimitive,
     ComReturnConvention, ComScalarRepr, ComType, CopyArguments, CopyResult,
-    NativePodArchitectureLayout, NativePodField, NativePodFieldType, NativePodInitializer,
-    NativePodLayout, NativePodScalar, NativeUnionArchitectureLayout, NativeUnionField,
-    NativeUnionFieldType, NativeUnionLayout, OwnedHandleCleanup, PointerAliasKind,
-    ProjectedBorrowedCopy, ProjectedBorrowedOperation, ProjectedBorrowedStorage, ProjectedComEnum,
-    ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod, ProjectedComMethodKind,
-    ProjectedComParam, ProjectedComResult, ProjectedEnumValue, ResultConversion, ResultSource,
-    SafeArrayElement, SharedCountPlan, StringBufferPlan, StringEncoding, TypedBufferPlan,
-    TypedBufferRelation, TypedBufferSizing,
+    NativePodArchitectureLayout, NativePodField, NativePodFieldSemantics, NativePodFieldType,
+    NativePodInitializer, NativePodLayout, NativePodScalar, NativeUnionArchitectureLayout,
+    NativeUnionField, NativeUnionFieldType, NativeUnionLayout, OwnedHandleCleanup,
+    PointerAliasKind, ProjectedBorrowedCopy, ProjectedBorrowedOperation, ProjectedBorrowedStorage,
+    ProjectedComEnum, ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod,
+    ProjectedComMethodKind, ProjectedComParam, ProjectedComResult, ProjectedEnumValue,
+    ResultConversion, ResultSource, SafeArrayElement, SharedCountPlan, StringBufferPlan,
+    StringEncoding, TypedBufferPlan, TypedBufferRelation, TypedBufferSizing,
 };
 use super::super::overloads::finalize_py_interface;
 use super::render_py_com_interface;
@@ -171,6 +171,8 @@ m_root.DynWinRTValue = _FakeWinRTValue
 m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = object
+m_com.DynComNativeStructArray = object
+m_com.DynComNativeUnion = object
 m_com.DynComOwnedHandle = object
 m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
@@ -518,12 +520,14 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
                 offset: 0,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::U32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativePodField {
                 name: "val".into(),
                 offset: 4,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
         ],
     };
@@ -536,6 +540,8 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
         x86: pod_arch.clone(),
         x64: pod_arch.clone(),
         arm64: pod_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
     let union_arch = NativeUnionArchitectureLayout {
         size: 8,
@@ -545,11 +551,13 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
                 name: "asInt".into(),
                 count: 1,
                 typ: NativeUnionFieldType::Scalar(NativePodScalar::I64),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativeUnionField {
                 name: "asPtr".into(),
                 count: 1,
                 typ: NativeUnionFieldType::Pointer,
+                semantics: NativePodFieldSemantics::Pointer,
             },
         ],
     };
@@ -559,6 +567,8 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
         x86: union_arch.clone(),
         x64: union_arch.clone(),
         arm64: union_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
 
     let mut iface = base_interface(
@@ -940,7 +950,7 @@ fn semantic_hresult_and_special_method_kinds_render_exhaustively() {
     assert!(
         rendered
             .pyi
-            .contains("def take_bitmap(self) -> tuple[int, DynComOwnedHandle]: ...")
+            .contains("def take_bitmap(self) -> tuple[int, DynComOwnedHandle[HBITMAP]]: ...")
     );
     assert!(rendered.pyi.contains("def get_canonical_format_etc(self, in_fmt: DynComFormatEtc) -> tuple[int, DynComFormatEtc]: ..."));
     assert!(
@@ -1162,6 +1172,8 @@ m_root.DynWinRTValue = _FakeWinRTValue
 m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = object
+m_com.DynComNativeStructArray = object
+m_com.DynComNativeUnion = object
 m_com.DynComOwnedHandle = object
 m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
@@ -1267,12 +1279,14 @@ fn native_pod_create_array_accepts_supports_index_and_rejects_bool_at_runtime() 
                 offset: 0,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativePodField {
                 name: "y".into(),
                 offset: 4,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
         ],
     };
@@ -1283,6 +1297,8 @@ fn native_pod_create_array_accepts_supports_index_and_rejects_bool_at_runtime() 
         x86: pod_arch.clone(),
         x64: pod_arch.clone(),
         arm64: pod_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
     let pod_py = super::render_native_pod_py(&pod_layout);
     assert!(
@@ -1371,12 +1387,14 @@ fn shared_count_parallel_with_native_pod_input_uses_len_and_unpacks_pod_output()
                 offset: 0,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativePodField {
                 name: "y".into(),
                 offset: 4,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
         ],
     };
@@ -1387,6 +1405,8 @@ fn shared_count_parallel_with_native_pod_input_uses_len_and_unpacks_pod_output()
         x86: pod_arch.clone(),
         x64: pod_arch.clone(),
         arm64: pod_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
 
     let make_parallel = |name: &str, slot: usize, nullable_input: bool| ProjectedComMethod {
@@ -1510,7 +1530,7 @@ fn shared_count_parallel_with_native_pod_input_uses_len_and_unpacks_pod_output()
     assert!(
         rendered
             .py
-            .contains("unpack_native_struct_list(_out, NATIVE_LAYOUT_MyPod)"),
+            .contains("unpack_native_struct_list(_out, NATIVE_LAYOUT_MyPod, MyPod)"),
         "NativePod PlainArray output must unpack via unpack_native_struct_list:\n{}",
         rendered.py
     );
@@ -1548,6 +1568,7 @@ class _FakeGuid:
 class _FakeWinRTValue: pass
 class _FakeStruct:
     def __init__(self, idx): self.idx = idx
+    def clone(self): return _FakeStruct(self.idx)
 class _FakeStructArray:
     def __init__(self, desc, count):
         self._items = [_FakeStruct(i) for i in range(count)]
@@ -1602,6 +1623,7 @@ m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = _FakeStruct
 m_com.DynComNativeStructArray = _FakeStructArray
+m_com.DynComNativeUnion = object
 m_com.DynComOwnedHandle = object
 m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
@@ -1622,10 +1644,10 @@ sys.modules['dynwinrt'] = m_root
 sys.modules['dynwinrt.com'] = m_com
 sys.modules['dynwinrt.com.abi'] = m_abi
 
-from com.tests.com.i_pod_parallel import IPodParallel, create_my_pod_array
+from com.tests.com.i_pod_parallel import IPodParallel, MyPod, create_my_pod_array
 obj = IPodParallel._from_com_native(_FakeValue('obj'))
 res = obj.transform_pods(create_my_pod_array(3))
-assert len(res) == 3 and all(isinstance(x, _FakeStruct) for x in res)
+assert len(res) == 3 and all(isinstance(x, MyPod) and isinstance(x.native_struct, _FakeStruct) for x in res)
 res_none = obj.transform_optional_pods(None)
 assert res_none == []
 assert recorded == [(3, 'NativeStructArray', 3), (4, 'NullBuffer', 0)], f'unexpected: {recorded}'
@@ -1732,12 +1754,14 @@ fn shared_count_parallel_with_param_named_len_does_not_shadow_builtin_len() {
                 offset: 0,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativePodField {
                 name: "y".into(),
                 offset: 4,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
         ],
     };
@@ -1748,6 +1772,8 @@ fn shared_count_parallel_with_param_named_len_does_not_shadow_builtin_len() {
         x86: pod_arch.clone(),
         x64: pod_arch.clone(),
         arm64: pod_arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
 
     let iface = base_interface(
@@ -1886,6 +1912,7 @@ class _FakeGuid:
 class _FakeWinRTValue: pass
 class _FakeStruct:
     def __init__(self, idx): self.idx = idx
+    def clone(self): return _FakeStruct(self.idx)
 class _FakeStructArray:
     def __init__(self, desc, count):
         self._items = [_FakeStruct(i) for i in range(count)]
@@ -1931,6 +1958,7 @@ m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = _FakeStruct
 m_com.DynComNativeStructArray = _FakeStructArray
+m_com.DynComNativeUnion = object
 m_com.DynComOwnedHandle = object
 m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v
@@ -1983,12 +2011,14 @@ fn native_pod_named_operator_or_supports_index_does_not_shadow_imports() {
                 offset: 0,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativePodField {
                 name: "b".into(),
                 offset: 4,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
             },
         ],
     };
@@ -2011,6 +2041,8 @@ fn native_pod_named_operator_or_supports_index_does_not_shadow_imports() {
             x86: pod_arch.clone(),
             x64: pod_arch.clone(),
             arm64: pod_arch.clone(),
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         };
         let py = super::render_native_pod_py(&layout);
         let pyi = super::super::stubs::render_native_pod_pyi(&layout);
@@ -2057,8 +2089,10 @@ import pod_supports_index
 
 assert len(pod_operator.create_operator_array(IndexOnly(3))) == 3
 assert len(pod_supports_index.create_supports_index_array(IndexOnly(5))) == 5
-assert pod_operator.operator is _FakeStruct
-assert pod_supports_index.SupportsIndex is _FakeStruct
+assert isinstance(pod_operator.create_operator(), pod_operator.operator)
+assert isinstance(pod_operator.create_operator().native_struct, _FakeStruct)
+assert isinstance(pod_supports_index.create_supports_index(), pod_supports_index.SupportsIndex)
+assert isinstance(pod_supports_index.create_supports_index().native_struct, _FakeStruct)
 "#;
     let output = std::process::Command::new("python")
         .env("PYTHONPATH", &tmp)
@@ -2447,6 +2481,8 @@ m_root.DynWinRTValue = _FakeWinRTValue
 m_com = types.ModuleType('dynwinrt.com')
 m_com.DynComAllocation = object
 m_com.DynComNativeStruct = object
+m_com.DynComNativeStructArray = object
+m_com.DynComNativeUnion = object
 m_com.DynComOwnedHandle = object
 m_com.DynComSinkHandle = object
 m_com.from_winrt = lambda v: v

@@ -15,7 +15,7 @@ use super::super::ir::{
     NativePodScalar, NativeUnionArchitectureLayout, NativeUnionFieldType, NativeUnionLayout,
     OwnedHandleCleanup, PointerAliasKind, ProjectedComMethod, ProjectedComParam,
     ProjectedComResult, ProjectedInterfaceRef, ResultConversion, ResultSource, SafeArrayElement,
-    StringEncoding,
+    StringEncoding, is_known_branded_handle_name,
 };
 
 pub(super) fn abi_type_py(typ: &ComType) -> String {
@@ -287,9 +287,11 @@ pub(super) fn wrap_arg_py(typ: &ComType, variable: &str) -> String {
             }
         },
         ComType::NativePod { .. } | ComType::NativePodPointer { .. } => {
-            format!("DynComValue.from_native_struct({variable})")
+            format!("DynComValue.from_native_struct(unwrap_native_struct({variable}))")
         }
-        ComType::NativeUnionPointer { .. } => format!("DynComValue.from_native_union({variable})"),
+        ComType::NativeUnionPointer { .. } => {
+            format!("DynComValue.from_native_union(unwrap_native_union({variable}))")
+        }
         ComType::Bstr => format!("DynComValue.from_bstr({variable})"),
         ComType::Variant | ComType::VariantByValue => {
             format!("DynComValue.from_variant({variable})")
@@ -310,7 +312,9 @@ pub(super) fn wrap_arg_py(typ: &ComType, variable: &str) -> String {
         },
         ComType::TypedBuffer { element } => match element.as_ref() {
             ComType::NativePod { .. } => {
-                format!("DynComValue.from_native_struct_array({variable})")
+                format!(
+                    "DynComValue.from_native_struct_array(unwrap_native_struct_array({variable}))"
+                )
             }
             other => match input_buffer_element_size_expr(other) {
                 Some(elem_size) => {
@@ -478,7 +482,8 @@ pub(super) fn unwrap_result_py(
         ResultConversion::Buffer => match &result.typ {
             ComType::TypedBuffer { element } => match element.as_ref() {
                 ComType::NativePod { layout } => format!(
-                    "{expression}.to_native_struct_array({})",
+                    "{}Array.from_native({expression}.to_native_struct_array({}))",
+                    layout.name,
                     native_pod_layout_py(layout)
                 ),
                 ComType::Primitive(_)
@@ -599,8 +604,11 @@ pub(super) fn unwrap_method_result_py(
     self_identity: (&str, &str),
 ) -> String {
     match nullable_result_param(method, result).map(|param| &param.typ) {
-        Some(ComType::NativePodPointer { .. }) => {
-            format!("(None if {expression}.is_null() else {expression}.to_native_struct())")
+        Some(ComType::NativePodPointer { layout }) => {
+            format!(
+                "(None if {expression}.is_null() else {}.from_native({expression}.to_native_struct()))",
+                layout.name
+            )
         }
         Some(ComType::SafeArray { .. }) => {
             format!("{expression}.take_nullable_safe_array()")
@@ -681,8 +689,11 @@ pub(super) fn unwrap_value_py(typ: &ComType, expression: &str) -> String {
             }
         },
         ComType::Bstr => unreachable!("BSTR outputs require the BSTR result conversion"),
-        ComType::NativePod { .. } | ComType::NativePodPointer { .. } => {
-            format!("{expression}.to_native_struct()")
+        ComType::NativePod { layout } | ComType::NativePodPointer { layout } => {
+            format!(
+                "{}.from_native({expression}.to_native_struct())",
+                layout.name
+            )
         }
         ComType::NativeUnionPointer { .. } => {
             unreachable!("native union outputs require an active-field contract")
@@ -727,8 +738,9 @@ fn unwrap_array_result_py(
         ComType::Variant => format!("{expression}.take_variant_list()"),
         ComType::Guid => format!("unpack_guid_array({expression})"),
         ComType::NativePod { layout } => format!(
-            "unpack_native_struct_list({expression}, {})",
-            native_pod_layout_py(layout)
+            "unpack_native_struct_list({expression}, {}, {})",
+            native_pod_layout_py(layout),
+            layout.name
         ),
         ComType::ManagedInterface { .. } => format!("{expression}.take_com_list()"),
         ComType::Primitive(ComPrimitive::Bool) => format!("unpack_bool_array({expression})"),
@@ -852,6 +864,24 @@ pub(super) fn input_buffer_element_size_expr(element: &ComType) -> Option<&'stat
     }
 }
 
+pub(super) fn handle_input_type_pyi(name: &str) -> String {
+    match name {
+        "HGDIOBJ" => "HGDIOBJ | HBITMAP | HBRUSH | HFONT | HPEN | HRGN | HPALETTE".into(),
+        "HMODULE" | "HINSTANCE" => "HMODULE | HINSTANCE".into(),
+        _ => name.into(),
+    }
+}
+
+pub(super) fn handle_input_symbols_pyi(name: &str) -> &'static [&'static str] {
+    match name {
+        "HGDIOBJ" => &[
+            "HGDIOBJ", "HBITMAP", "HBRUSH", "HFONT", "HPEN", "HRGN", "HPALETTE",
+        ],
+        "HMODULE" | "HINSTANCE" => &["HMODULE", "HINSTANCE"],
+        _ => &[],
+    }
+}
+
 pub(super) fn input_type_pyi(typ: &ComType) -> String {
     match typ {
         ComType::Primitive(primitive) => match primitive {
@@ -898,7 +928,7 @@ pub(super) fn input_type_pyi(typ: &ComType) -> String {
         | ComType::ConsumedAllocatorPointer
         | ComType::InspectedAllocatorPointer => "DynComAllocation".into(),
         ComType::PointerAlias { name, kind, .. } => match kind {
-            PointerAliasKind::HandleValue => name.clone(),
+            PointerAliasKind::HandleValue => handle_input_type_pyi(name),
             PointerAliasKind::DataPointer => name.clone(),
             PointerAliasKind::StringPointer(_) => name.clone(),
         },
@@ -1001,7 +1031,8 @@ pub(super) fn output_type_pyi(typ: &ComType) -> String {
         ComType::AllocatorPointer
         | ComType::ConsumedAllocatorPointer
         | ComType::InspectedAllocatorPointer => "DynComAllocation".into(),
-        ComType::PointerAlias { kind, .. } => match kind {
+        ComType::PointerAlias { name, kind, .. } => match kind {
+            PointerAliasKind::HandleValue if is_known_branded_handle_name(name) => name.clone(),
             PointerAliasKind::HandleValue | PointerAliasKind::DataPointer => "int".into(),
             PointerAliasKind::StringPointer(_) => "int".into(),
         },
@@ -1071,9 +1102,14 @@ pub(super) fn result_type_pyi(result: &ProjectedComResult) -> String {
         ResultConversion::Value | ResultConversion::BorrowedHandle | ResultConversion::HString => {
             output_type_pyi(&result.typ)
         }
-        ResultConversion::OwnedHandle(OwnedHandleCleanup::DeleteObject) => {
-            "DynComOwnedHandle".into()
-        }
+        ResultConversion::OwnedHandle(OwnedHandleCleanup::DeleteObject) => match &result.typ {
+            ComType::PointerAlias {
+                name,
+                kind: PointerAliasKind::HandleValue,
+                ..
+            } if is_known_branded_handle_name(name) => format!("DynComOwnedHandle[{name}]"),
+            _ => "DynComOwnedHandle[int]".into(),
+        },
         ResultConversion::Buffer => match &result.typ {
             ComType::TypedBuffer { element } => match element.as_ref() {
                 ComType::NativePod { layout } => format!("{}Array", layout.name),
@@ -1215,13 +1251,22 @@ pub(super) fn unwrap_callback_arg_py(param: &ProjectedComParam, expression: &str
                 format!("copy_callback_guid({expression})")
             }
         }
-        ComType::NativePod { .. } => format!("{expression}.to_native_struct()"),
-        ComType::NativePodPointer { .. } => {
-            format!("(None if {expression}.is_null() else {expression}.to_native_struct())")
+        ComType::NativePod { layout } => {
+            format!(
+                "{}.from_native({expression}.to_native_struct())",
+                layout.name
+            )
+        }
+        ComType::NativePodPointer { layout } => {
+            format!(
+                "(None if {expression}.is_null() else {}.from_native({expression}.to_native_struct()))",
+                layout.name
+            )
         }
         ComType::TypedBuffer { element } => match element.as_ref() {
             ComType::NativePod { layout } => format!(
-                "{expression}.to_native_struct_array({})",
+                "{}Array.from_native({expression}.to_native_struct_array({}))",
+                layout.name,
                 native_pod_layout_py(layout)
             ),
             ComType::Primitive(_)
@@ -1403,6 +1448,11 @@ pub(super) fn callback_param_type_pyi(param: &ProjectedComParam) -> String {
             kind: PointerAliasKind::StringPointer(_),
             ..
         } => "str | None".into(),
+        ComType::PointerAlias {
+            name,
+            kind: PointerAliasKind::HandleValue,
+            ..
+        } if is_known_branded_handle_name(name) => name.clone(),
         ComType::PointerAlias {
             kind: PointerAliasKind::HandleValue | PointerAliasKind::DataPointer,
             ..
@@ -1813,7 +1863,7 @@ fn native_pod_scalar_name(scalar: NativePodScalar) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codegen::com::ir::{NativePodField, NativeUnionField};
+    use crate::codegen::com::ir::{NativePodField, NativePodFieldSemantics, NativeUnionField};
 
     fn sample_pod_layout() -> NativePodLayout {
         let arch = NativePodArchitectureLayout {
@@ -1825,12 +1875,14 @@ mod tests {
                     offset: 0,
                     count: 1,
                     typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
                 NativePodField {
                     name: "y".into(),
                     offset: 4,
                     count: 1,
                     typ: NativePodFieldType::Scalar(NativePodScalar::I32),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
             ],
         };
@@ -1841,6 +1893,8 @@ mod tests {
             x86: arch.clone(),
             x64: arch.clone(),
             arm64: arch,
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         }
     }
 
@@ -1853,11 +1907,13 @@ mod tests {
                     name: "u".into(),
                     count: 1,
                     typ: NativeUnionFieldType::Scalar(NativePodScalar::U64),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
                 NativeUnionField {
                     name: "p".into(),
                     count: 1,
                     typ: NativeUnionFieldType::Pointer,
+                    semantics: NativePodFieldSemantics::Pointer,
                 },
             ],
         };
@@ -1867,6 +1923,8 @@ mod tests {
             x86: arch.clone(),
             x64: arch.clone(),
             arm64: arch,
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         }
     }
 

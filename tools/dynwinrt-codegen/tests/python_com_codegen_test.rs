@@ -256,7 +256,7 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
         r#"from __future__ import annotations
 
 from dynwinrt import DynWinRTValue, WinGUID
-from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation
+from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
     IClassFactory,
@@ -270,8 +270,10 @@ from com import (
     IShellLinkW,
     ISystemMediaTransportControlsInterop,
     ITaskbarList3,
+    RECT,
     TBPFLAG,
     TaskbarList,
+    WIN32_FIND_DATAW,
     create_rect,
     create_rect_array,
     create_win32_find_dataw,
@@ -294,14 +296,17 @@ def check_positive(
     enum_str: IEnumString,
     init_win: IInitializeWithWindow,
 ) -> None:
+    hwnd = HWND(1)
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         tb.hr_init()
-        tb.set_progress_value(1, 50, 100)
-        tb.set_progress_state(1, TBPFLAG.TBPF_NORMAL | TBPFLAG.TBPF_PAUSED)
-        rect = create_rect()
+        tb.set_progress_value(hwnd, 50, 100)
+        tb.set_progress_state(hwnd, TBPFLAG.TBPF_NORMAL | TBPFLAG.TBPF_PAUSED)
+        rect: RECT = create_rect(left=1, top=2, right=3, bottom=4)
+        rect.left = 10
         rects = create_rect_array(_IndexCount())
-        tb.set_thumbnail_clip(1, rect)
-        tb.set_thumbnail_clip(1, None)
+        rects[0].right = 42
+        tb.set_thumbnail_clip(hwnd, rect)
+        tb.set_thumbnail_clip(hwnd, None)
         as3: ITaskbarList3 = tb.as_interface(ITaskbarList3)
         maybe4: ITaskbarList4 | None = tb.try_as(ITaskbarList4)
         ok: bool = tb.supports(ITaskbarList3)
@@ -310,7 +315,9 @@ def check_positive(
     with IShellLinkW.from_value(raw) as link:
         link.set_description("hello")
         desc: str = link.get_description()
-        fd = create_win32_find_dataw()
+        fd: WIN32_FIND_DATAW = create_win32_find_dataw()
+        fd.ft_creation_time.dw_low_date_time = 7
+        fd.c_file_name_text = "sample.txt"
         path, out_fd = link.get_path(260, fd, 0)
         path2, out_fd2 = link.get_path(260, None, 0)
         _ = (desc, path, out_fd, path2, out_fd2)
@@ -341,14 +348,14 @@ def check_positive(
     _ = (hr_w, written, hr_r, data)
 
     items: list[str] = enum_str.next(4)
-    init_win.initialize(1234)
+    init_win.initialize(HWND(1234))
     _ = items
 
     with IDataTransferManagerInterop.create() as dtm:
-        mgr: DynWinRTValue = dtm.get_for_window(1234)
+        mgr: DynWinRTValue = dtm.get_for_window(HWND(1234))
         _ = mgr
     with ISystemMediaTransportControlsInterop.create() as smtc:
-        ctrl: DynWinRTValue = smtc.get_for_window(1234)
+        ctrl: DynWinRTValue = smtc.get_for_window(HWND(1234))
         _ = ctrl
 "#,
     )
@@ -359,7 +366,8 @@ def check_positive(
         &negative_mypy,
         r#"from __future__ import annotations
 
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList
+from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
 
 
 def check_negative(
@@ -367,8 +375,14 @@ def check_negative(
     link: IShellLinkW,
     stream: ISequentialStream,
     init_win: IInitializeWithWindow,
+    hicon: HICON,
+    hbitmap: HBITMAP,
+    fd: WIN32_FIND_DATAW,
 ) -> None:
     tb.set_progress_value("not_hwnd", 1, 2)  # type: ignore[arg-type]
+    tb.set_progress_value(hicon, 1, 2)  # type: ignore[arg-type]
+    tb.set_progress_value(hbitmap, 1, 2)  # type: ignore[arg-type]
+    tb.set_thumbnail_clip(HWND(1), fd)  # type: ignore[arg-type]
     link.set_description(123)  # type: ignore[arg-type]
     stream.read("not_int")  # type: ignore[arg-type]
     init_win.initialize(None)  # type: ignore[arg-type]
@@ -381,7 +395,8 @@ def check_negative(
         &negative_pyright,
         r#"from __future__ import annotations
 
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList
+from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
 
 
 def check_negative(
@@ -389,8 +404,14 @@ def check_negative(
     link: IShellLinkW,
     stream: ISequentialStream,
     init_win: IInitializeWithWindow,
+    hicon: HICON,
+    hbitmap: HBITMAP,
+    fd: WIN32_FIND_DATAW,
 ) -> None:
     tb.set_progress_value("not_hwnd", 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_progress_value(hicon, 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_progress_value(hbitmap, 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_thumbnail_clip(HWND(1), fd)  # pyright: ignore[reportArgumentType]
     link.set_description(123)  # pyright: ignore[reportArgumentType]
     stream.read("not_int")  # pyright: ignore[reportArgumentType]
     init_win.initialize(None)  # pyright: ignore[reportArgumentType]
