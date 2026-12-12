@@ -338,6 +338,10 @@ impl RawAllocation {
       .map_err(map_raw_error)
   }
 
+  fn storage_probe(&self) -> dynwinrt::com::raw::RawStorageProbe {
+    self.0.storage_probe()
+  }
+
   fn checked_offset(&self, offset: usize, width: usize) -> napi::Result<()> {
     self.0.checked_offset(offset, width).map_err(map_raw_error)
   }
@@ -1446,6 +1450,7 @@ impl DynComRawUnionLayout {
 native_class! {
   pub struct DynComRawMemoryInvalidator {
     allocation: Weak<RawAllocation>,
+    storage_probe: dynwinrt::com::raw::RawStorageProbe,
   }
 }
 
@@ -1455,13 +1460,17 @@ impl DynComRawMemoryInvalidator {
   pub fn invalidate(&self) -> napi::Result<()> {
     if let Some(allocation) = self.allocation.upgrade() {
       allocation.invalidate_external_if_unleased()?;
+    } else if self.storage_probe.is_live() {
+      return Err(napi::Error::from_reason(
+        "Raw COM external memory is still leased by an active native call",
+      ));
     }
     Ok(())
   }
 
   #[napi]
   pub fn is_dead(&self) -> bool {
-    self.allocation.strong_count() == 0
+    self.allocation.strong_count() == 0 && !self.storage_probe.is_live()
   }
 }
 
@@ -1572,6 +1581,7 @@ impl DynComRawMemory {
   pub fn create_invalidator(&self) -> DynComRawMemoryInvalidator {
     DynComRawMemoryInvalidator {
       allocation: Arc::downgrade(&self.allocation),
+      storage_probe: self.allocation.storage_probe(),
     }
   }
 
@@ -6823,6 +6833,24 @@ mod tests {
     drop(derived_ptr2);
     assert!(invalidator2.is_dead());
     invalidator2.invalidate().unwrap();
+
+    // Even when EVERY Arc<RawAllocation> owner (view, derived pointer, and DynWinRTValue arg)
+    // is dropped while a RawInvocationLease still pins Arc<RawAllocationStorage>, the
+    // invalidator detects the live storage probe and refuses invalidation until the lease drops.
+    let memory3 = DynComRawMemory::from_unsafe_pointer(&ext_ptr, number(64), number(8)).unwrap();
+    let invalidator3 = memory3.create_invalidator();
+    let derived_ptr3 = memory3.pointer(None).unwrap();
+    let derived_val3 = derived_ptr3.to_value().unwrap();
+    let leases3 = crate::com_value::collect_invocation_leases(&[&derived_val3]).unwrap();
+    drop(derived_val3);
+    drop(derived_ptr3);
+    drop(memory3);
+    assert!(invalidator3.allocation.upgrade().is_none());
+    assert!(!invalidator3.is_dead());
+    assert!(invalidator3.invalidate().is_err());
+    drop(leases3);
+    invalidator3.invalidate().unwrap();
+    assert!(invalidator3.is_dead());
 
     drop(derived_val);
     drop(derived_ptr);

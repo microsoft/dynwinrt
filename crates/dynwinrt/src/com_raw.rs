@@ -224,6 +224,18 @@ pub struct RawInvocationLease {
     _storage: Arc<RawAllocationStorage>,
 }
 
+/// Weak probe observing whether a [`RawAllocationStorage`] is still kept alive
+/// by an allocation or active [`RawInvocationLease`] even after every
+/// `Arc<RawAllocation>` handle has been dropped.
+#[derive(Clone, Debug)]
+pub struct RawStorageProbe(Weak<RawAllocationStorage>);
+
+impl RawStorageProbe {
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
 /// Thread-checked aligned native allocation, bounded external view, or bounded
 /// subview slice.
 pub struct RawAllocation {
@@ -249,6 +261,7 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<RawAllocationStorage>();
     assert_send_sync::<RawInvocationLease>();
+    assert_send_sync::<RawStorageProbe>();
     assert_send_sync::<RawAllocation>();
 };
 
@@ -725,6 +738,10 @@ impl RawAllocation {
         drop(backing);
         drop(removed);
         Ok(())
+    }
+
+    pub fn storage_probe(&self) -> RawStorageProbe {
+        RawStorageProbe(self.storage_probe.clone())
     }
 
     pub fn released(&self) -> Result<bool, RawError> {
@@ -2250,6 +2267,24 @@ mod tests {
         );
         drop(slice_lease);
         ext.invalidate_external_if_unleased(false).unwrap();
+
+        // Storage probe remains live while a RawInvocationLease outlives every Arc<RawAllocation>.
+        let ext_leased = unsafe {
+            RawAllocation::external(
+                stack_buf.as_mut_ptr().expose_provenance(),
+                size_of_val(&stack_buf),
+                align_of::<u64>(),
+                "test",
+            )
+        }
+        .unwrap();
+        let probe = ext_leased.storage_probe();
+        assert!(probe.is_live());
+        let lease = ext_leased.acquire_invocation_lease().unwrap();
+        drop(ext_leased);
+        assert!(probe.is_live());
+        drop(lease);
+        assert!(!probe.is_live());
 
         // Cross-thread check respects `allow_cross_thread`.
         let ext2 = unsafe {

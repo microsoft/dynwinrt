@@ -179,25 +179,26 @@ The outbound ABI can be executed, but metadata does not prove one or more of:
 - nested pointer lifetime; or
 - externally supplied pointee storage.
 
-Stage 2 emits these methods only with closed high-level strategy arguments.
-Missing facts are never filled with a guessed default.
+Stage 2 emits these methods only with direct validated inputs and strongly typed
+required trailing option objects. Missing facts are never filled with a guessed
+default.
 
 Examples:
 
-```text
-UnsafeOutput.comOwned(iid)
-UnsafeOutput.coTaskMem(layout)
-UnsafeOutput.borrowedPointer(size)
-UnsafeInterfaceReplacement.consumesOld(value)
-UnsafeInterfaceReplacement.preservesOld(value)
-UnsafePointee.required(memoryOrPointer)
-UnsafePointee.nullable(memoryOrPointer)
+```ts
+// Direct pointee / counted-buffer inputs + required trailing output options
+ctx.bindValue(descriptorMemory);
+using owned = ctx.getValueByName(nameMemory, { ownership: 'coTaskMem' });
+const projected = ctx.getValueByName(nameMemory, { ownership: 'com', as: IAudioClient });
+using bitmap = extractImage.extract({ cleanup: 'deleteObject' });
+using replaced = encoder.createNewFrame(frameSlot, { owner: propBagOwner, mode: 'consumesOld' });
 ```
 
 Each parameter requirement is derived independently from the shared classifier.
-If a semantic fact cannot be elevated safely, that individual parameter or
-method requires `UnsafeRawCall`; IID, slot, signature, registration, and native
-argument ordering remain generated.
+Every portable manual-contract parameter resolves to a closed strategy plan
+(pointee, counted buffer, pointer output, handle output, or interface
+replacement); IID, slot, signature, registration, and native argument ordering
+remain generated.
 
 ### Raw runtime blocked
 
@@ -240,13 +241,17 @@ export declare class IWinMLEvaluationContextUnsafe {
   /**
    * @unsafe Metadata-complete outbound ABI.
    */
-  bindValue(descriptor: UnsafePointee): void;
-  getValueByName(
+  bindValue(descriptor: DynComRawMemory | DynComRawPointer): void;
+  getValueByName<
+    const O extends PointerOutputOption<'com' | 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'borrowed' | 'raw'>
+  >(
     name: DynComRawMemory | DynComRawPointer,
-    descriptor: UnsafePointerOutput,
-  ): UnsafeOwnedPointer;
+    options: O,
+  ): PointerOutputResult<O>;
 
   release(): void;
+  dispose(): void;
+  [Symbol.dispose](): void;
 }
 ```
 
@@ -278,47 +283,71 @@ does not silently adopt or clean up caller-owned raw slots.
 ## Generated strategy runtime
 
 Every unsafe package contains shared, byte-identical `runtime.js` and
-`runtime.d.ts`. The unsafe CJS/ESM/declaration barrels export:
+`runtime.d.ts` (importing `@microsoft/dynwinrt/com/unsafe`). The unsafe
+CJS/ESM/declaration barrels export only the v2 result owners and option/result
+types (all legacy v1 strategy wrapper classes such as `UnsafePointee`,
+`UnsafeCountedBuffer`, `UnsafeRawCall`, `UnsafePointerOutput`,
+`UnsafeHandleOutput`, and `UnsafeInterfaceReplacement` are removed):
 
-- `UnsafePointee.required/nullable(memoryOrPointer)` for explicit external
-  storage and owner retention;
-- `UnsafePointerOutput.unclassified`, `borrowed`, `comOwned`, `coTaskMem`,
-  `bstr`, `localAlloc`, `globalAlloc`, and `rawResponsibility`;
-- `UnsafeHandleOutput.borrowed`, `closeHandle`, `destroyIcon`, `deleteObject`,
-  and `rawResponsibility`;
-- `UnsafeInterfaceReplacement.consumesOld`, `preservesOld`, and `unchanged`;
-- `UnsafeCountedBuffer.required/nullable`;
-- `UnsafeRawCall.value` for a raw parameter and
-  `UnsafeRawCall.acknowledge` for a method-level fallback; and
-- `UnsafeOwnedPointer` / `UnsafeInterfaceReplacementResult` result owners.
+- `UnsafeOwnedPointer` — owns CoTaskMem, BSTR, LocalAlloc, GlobalAlloc, and
+  SAFEARRAY pointer outputs, exposes `.pointer`, `.ownership`, `.released`,
+  `.view(size, alignment)`, `.release()`, `.dispose()`, and `[Symbol.dispose]()`;
+- `UnsafeOwnedHandle` — dedicated owner for Win32 handle outputs
+  (`closeHandle`, `destroyIcon`, `deleteObject`, `regCloseKey`, `deleteDC`,
+  `destroyMenu`), exposes `.pointer`, `.value`, `.cleanup`, `.released`,
+  `.release()`, `.dispose()`, and `[Symbol.dispose]()` with **no `.view()`** so
+  kernel handles cannot be dereferenced as memory;
+- `UnsafeInterfaceReplacementResult` — owns the surviving `previous` and
+  `current` `DynComRawOwnedComPointer` handles from an inline interface
+  replacement and implements `.release()`, `.dispose()`, and `[Symbol.dispose]()`;
+- `PointerOutputOption<Allowed>`, `DirectPointerOutputOption<Allowed>`,
+  `HandleOutputOption<Allowed>`, `DirectHandleOutputOption<Allowed>`,
+  `PointerOutputResult<O>`, `HandleOutputResult<O>`,
+  `InterfaceReplacementOption`, and `UnsafeFailureOutput` TypeScript types.
 
-All constructors are private and every mode has a named factory. There are no
-user-provided string modes or allocator defaults.
+Every generated `*Unsafe` companion class also implements `release()`,
+`dispose()`, and `[Symbol.dispose]()` for deterministic `using` cleanup.
 
-Strategy state is held only in module-private `WeakMap`s. Instances, public
-prototypes, and constructors are frozen; factories always construct the exact
-base class rather than `new this`. Generated calls use private branded
+All result owner constructors are private, and there are no guessed allocator
+or handle-cleanup defaults. Single pointer/handle outputs (parameter or direct
+native return) take a required trailing options object strictly constrained by
+the method's allowed ownership or cleanup modes (`{ ownership: ... }` or
+`{ cleanup: ... }`, plus optional `slot` / `nullable` and COM `iid` or
+`as: SafeClass`), with distributive `PointerOutputResult<O>` /
+`HandleOutputResult<O>` inference for both literal options and widened union
+variables. Multi-output methods accept `{ outputs: { [paramName]: Option } }`
+and return a frozen named result object. Inline `InOut IFoo**` interface
+replacements accept `{ owner, mode: 'consumesOld' | 'preservesOld' | 'unchanged', iid?, slot? }`
+(defaulting `iid` to the exact metadata IID).
+
+Strategy state is held only in module-private `WeakMap`s. Result owner
+instances, public prototypes, and constructors are frozen. Runtime option
+parsing performs a single-read snapshot over own keys on plain objects
+(`Object.prototype` or `null`), rejecting prototype pollution, non-plain
+objects, unrecognized keys, throwing getters, missing options, and disallowed
+modes before native dispatch. Generated calls use private branded
 prepare/span/finish/failure helpers that are not exported through public
-barrels or declarations. Subclasses, proxies, plain objects, prototype swaps,
-field mutation, and method overrides therefore fail before native dispatch.
-Preparation returns an empty frozen opaque record; a second private `WeakMap`
-associates that record with the real state. Internal CommonJS helper properties
-are non-writable and non-configurable, and companions capture those verified
-functions at module load. Production runtime output contains no finalizer or
-owner test hooks; tests request a separate test-only rendering.
+barrels or declarations. Preparation returns an empty frozen opaque record; a
+second private `WeakMap` associates that record with the real state. Internal
+CommonJS helper properties are non-writable and non-configurable, and
+companions capture those verified functions at module load. Production runtime
+output contains no finalizer or owner test hooks; tests request a separate
+test-only rendering.
 
-Required pointee/count/output/replacement strategies resolve their native
-pointer before invocation and reject literal null, `DynComRawPointer.null()`,
+Required pointee/count/output/replacement parameters resolve their native
+pointer before invocation and reject literal `null`, `DynComRawPointer.null()`,
 zero addresses, released storage, undersized pointer slots, and misaligned
-pointer slots. Nullable factories intentionally admit a null pointer.
+pointer slots. Parameters admit `null` only when metadata proves `Optional`.
 
-Every generated pointee requirement records its native `in`, `out`, or
-`inout` direction, metadata nullability, and target-specific pointee
-size/alignment when the layout is known. An input-only `UnsafePointee` retains
-the existing bounded-memory or raw-pointer contract. A writable pointee
-requires live bounded `DynComRawMemory`; known layouts enforce minimum size
-and alignment, while an unknown layout uses the caller's complete bounded
-memory range as its explicit writable span.
+Every generated pointee or counted-buffer requirement records its native `in`,
+`out`, or `inout` direction, metadata nullability, optional `NativeArrayInfo`
+`CountConst` element count (`fixedElementCount`), and target-specific pointee
+size/alignment when the layout is known. `In` pointee parameters accept
+`DynComRawMemory | DynComRawPointer` directly. Writable `Out`/`InOut` pointee
+and counted-buffer parameters require live bounded `DynComRawMemory`; known
+layouts enforce minimum size (`N * sizeof(T)` for `CountConst = N`) and
+alignment, while an unknown layout uses the caller's complete bounded memory
+range as its explicit writable span.
 
 Preparation also returns exact writable native spans using checked `bigint`
 address arithmetic. Generated invocation rejects duplicate or overlapping
@@ -328,80 +357,101 @@ bounded views. Ordinary writable raw/count slots in a manual method receive
 private preparation records too, so they participate in the same overlap
 graph without changing their public declaration.
 
-Pointer and handle output strategies zero and prepare an exact pointer-sized
-slot, validate required/null results, and consume once. A COM-owned strategy
-requires a native `WinGuid` at factory creation. Result extraction first uses
-QueryInterface without consuming the output slot, then clears the slot and
-releases its original transferred `+1` without repeating the IID conversion.
+Pointer and handle output options zero and prepare an exact pointer-sized
+slot, validate required/null results, and consume once. A COM-owned output
+requires either a native `WinGuid` (`iid`) or a registered generated safe COM
+projection constructor (`as: SafeClass`, which resolves the exact IID via
+`__comProjectionIid` and projects via `projectAs`). Result extraction first
+uses `borrowComPointer` (QueryInterface) without consuming the output slot,
+then clears the slot and immediately releases the callee-transferred `+1`
+before invoking `projectAs` so a throwing projection cannot leak COM references.
 An IID mismatch therefore leaves the original output available for exact
-transaction cleanup. CoTaskMem, BSTR, Local, Global, CloseHandle, DestroyIcon,
-and DeleteObject results return an `UnsafeOwnedPointer` whose idempotent
-`release()` uses only the selected cleanup. Raw/borrowed results remain
-unowned.
+transaction cleanup. CoTaskMem, BSTR, LocalAlloc, GlobalAlloc, and SAFEARRAY
+results return an `UnsafeOwnedPointer`; `closeHandle`, `destroyIcon`,
+`deleteObject`, `regCloseKey`, `deleteDC`, and `destroyMenu` results return an
+`UnsafeOwnedHandle`. Raw and borrowed results return an unowned
+`DynComRawPointer`.
 
 Generated methods wrap invocation in a cleanup boundary. If native HRESULT
-handling throws after writing a dirty output, every prepared output strategy
-runs its selected failure cleanup in reverse order before the original error is
+handling throws after writing a dirty output, every prepared output runs its
+selected failure cleanup in reverse order before the original error is
 rethrown. If cleanup also fails, an `AggregateError` contains both failures.
-Strategy type mismatch and reuse fail before native dispatch.
+Option/mode mismatches and invalid inputs fail before native dispatch.
 
-The raw runtime tracks dispatch at the core call boundary immediately after
-all target and argument validation and immediately before the native executor.
+The raw runtime tracks dispatch via single-use `DynComRawTransferDispatch` and
+`TransferReceipt`-bound `__transferForDispatch` / `__rollbackTransfer` /
+`__invokeAllTrackedTransfer` at the core call boundary immediately after all
+target and argument validation and immediately before the native executor.
 Generated code does not infer dispatch from a JavaScript call attempt. This
-distinguishes a pre-dispatch validation failure, which may roll back a
-consumes-old activation, from an HRESULT or conversion failure after native
-code ran.
+distinguishes a pre-dispatch validation failure, which rolls back a
+`consumesOld` transfer on the caller's exact `DynComRawOwnedComPointer` in
+place, from an HRESULT or conversion failure after native code ran.
 
 Invocation and result extraction are one transaction. Direct conversion and
-every strategy finish occur under the same rollback boundary. A first, middle,
+every output finish occur under the same rollback boundary. A first, middle,
 or last extraction failure cleans all unfinished dirty outputs and releases
 already extracted managed COM values, owned pointers/handles, and replacement
-results in reverse order. Raw extracted pointers remain caller-owned and are
-attached to the thrown error rather than silently released.
+results in reverse order. Raw/borrowed extracted pointers remain caller-owned
+and are attached to the thrown error rather than silently released.
 
-`unclassified`, `borrowed`, and `rawResponsibility` preserve dirty failure
-pointers. The thrown error receives frozen `unsafeOutputs` metadata and the
-strategy exposes one-shot `takeFailurePointer()`; taking twice fails. Automatic
-cleanup modes continue to clean dirty failure output.
+`raw` and `borrowed` dirty failure pointers—as well as any dirty output whose
+automatic cleanup throws in `failOutput` or multi-output `__releaseExtracted`
+(where `ownedFinalizer` is disarmed on handoff to prevent double-free)—are
+attached to the thrown error (and `AggregateError` when present) as a frozen
+`unsafeOutputs` array of `UnsafeFailureOutput` objects exposing `parameter`,
+`mode`, `address`, `claimed`, and one-shot `take(): DynComRawPointer` (with no
+reusable `.pointer` property; calling `take()` twice throws). Automatic cleanup
+modes clean dirty failure output automatically when cleanup succeeds.
 
-`UnsafeOwnedPointer` uses private cleanup state plus `FinalizationRegistry` as
-a fallback for abandoned CoTaskMem, BSTR, Local, Global, HANDLE, HICON, and GDI
-owners. Explicit `release()` unregisters only after successful cleanup; failure
-keeps the owner retryable. Finalizers cannot throw, so a cleanup failure there
-is conservatively leaked rather than retried with unknown partial effects.
-Managed COM values continue to use their existing apartment-aware native
-owners and are never registered with this finalizer.
+`UnsafeOwnedPointer` and `UnsafeOwnedHandle` use private cleanup state plus
+`FinalizationRegistry` as a fallback for abandoned native owners. Explicit
+`release()` unregisters only after successful cleanup; failure keeps the owner
+retryable. Finalizers cannot throw, so a cleanup failure there is conservatively
+leaked rather than retried with unknown partial effects.
+`UnsafeOwnedPointer.view(size, alignment)` anchors the owning
+`UnsafeOwnedPointer` in a module-private `WeakMap` while views remain reachable
+and registers a `DynComRawMemoryInvalidator` (`Weak<RawAllocation>` +
+`RawStorageProbe`) on the owner; a `closing` guard blocks re-entrant
+`view()`/`pointer`/`release()` calls while `release()` or finalization
+invalidates every view and derived `view().pointer(0)` allocation via
+`RawAllocation::invalidate_external_if_unleased` before freeing native memory
+(refusing invalidation if any active `RawInvocationLease` still pins the
+backing storage). Managed COM values continue to use their existing
+apartment-aware native owners and are never registered with this finalizer.
 
-Interface replacement strategies use existing
-`DynComRawOwnedComPointer.transferTo`/`assumeTransferred` primitives. The
-caller explicitly asserts consumes-old, preserves-old, or unchanged behavior;
-the result owns exactly the surviving old/new references and releases each at
-most once. A generated parameter uses this strategy only when its own
-classifier reason is exactly `missing_interface_replacement_contract` and its
-ABI shape is an InOut `IFoo**`. Exact method evidence may suppress that reason
-only when it records the old/new ownership semantics. Ordinary `IFoo*`, typed
-Out parameters, deeper pointers, and interface parameters on methods manual
-for unrelated reasons retain their native pointer depth.
-Consumes-old transfer is the last activation phase. If a later pre-dispatch
-check fails, activated replacements roll back in reverse order, re-adopt the
-slot reference, and remain retryable; callee-consumed reconciliation begins
-only after the core dispatch marker is set.
-Preserves-old and unchanged calls retain a private independent `+1` through
+Inline interface replacement uses receipt-bound
+`__transferForDispatch` / `__rollbackTransfer` and
+`DynComRawOwnedComPointer.assumeTransferred`. The caller explicitly asserts
+`consumesOld`, `preservesOld`, or `unchanged` behavior; the result owns exactly
+the surviving old/new references and releases each at most once. A generated
+parameter uses this contract only when its own classifier reason is exactly
+`missing_interface_replacement_contract` and its ABI shape is an InOut
+`IFoo**`. Exact method evidence may suppress that reason only when it records
+the old/new ownership semantics. Ordinary `IFoo*`, typed Out parameters, deeper
+pointers, and interface parameters on methods manual for unrelated reasons
+retain their native pointer depth.
+`consumesOld` transfer is the last activation phase. If a later pre-dispatch
+check fails, activated replacements roll back in reverse order in place on the
+caller's original `DynComRawOwnedComPointer`, zero the slot, and remain
+retryable; callee-consumed reconciliation begins only after the core dispatch
+marker is set, and `finishReplacement` always QI-verifies non-null
+`consumesOld` outputs even across heap address reuse.
+`preservesOld` and `unchanged` calls retain a private independent `+1` through
 native dispatch. Reentrant JavaScript release therefore becomes logically
 visible without allowing the native method to observe a freed object; if the
 original owner was released, the retained reference moves into the successful
 replacement result.
 
 The same `DynComRawOwnedComPointer` object cannot back two prepared replacement
-strategies in any mode. Validation rejects consumes/consumes,
-preserves/unchanged, and mixed aliases before any slot write or owner transfer.
-Callers must create one independent `+1` owner per native slot with
+slots in any mode. Validation rejects consumes/consumes, preserves/unchanged,
+and mixed aliases before any slot write or owner transfer. Callers must create
+one independent `+1` owner per native slot with
 `DynComRawOwnedComPointer.addRef` or `queryInterface`.
 
-`UnsafeCountedBuffer` is likewise selected only when that exact parameter has
-`missing_count_relation`. A method-level or unassigned count reason requires
-`UnsafeRawCall.acknowledge()` and never changes an unrelated pointer
-parameter.
+Counted-buffer validation (including `CountConst = N` minimum byte size and
+alignment enforcement) is likewise selected only when that exact parameter has
+a counted-buffer or `missing_count_relation` contract, without altering
+unrelated pointer parameters.
 
 `IWbemServices` was promoted out of this unsafe layer after its seven
 mode-selected methods acquired exact conditional-output contracts. The safe
@@ -473,10 +523,10 @@ Generation emits `generated/com/unsafe/support.json`:
 
 ```json
 {
-  "schemaVersion": 12,
+  "schemaVersion": 14,
   "interfaces": [
     {
-      "schemaVersion": 12,
+      "schemaVersion": 14,
       "metadata": {
         "setSha256": "...",
         "files": ["..."],
@@ -626,7 +676,7 @@ trailing dots/spaces, and Windows device names (`CON`, `PRN`, `AUX`, `NUL`,
 `CLOCK$`, `CONIN$`, `CONOUT$`, `COM1`-`COM9`, and `LPT1`-`LPT9`), including
 device names with extensions.
 
-Retained schema-12 `modulePath` is never trusted. Codegen rederives it from the
+Retained schema-14 `modulePath` is never trusted. Codegen rederives it from the
 validated qualified interface identity and exact `<Interface>Unsafe` class
 name, requires an exact match, and then checks the case-insensitive path key.
 Case-only namespaces or type names therefore fail instead of aliasing on
@@ -735,8 +785,9 @@ Stage 2 is implemented:
   arguments;
 - parameter requirements come from the same per-target classifier analysis;
 - runtime-blocked methods remain omitted;
-- support schema 12 records every parameter index/name, strategy type, exact
-  reason, native direction/nullability, and known target pointee layouts; and
+- support schema 14 records every parameter index/name, strategy type, exact
+  reason, native direction/nullability, `fixedElementCount` (`CountConst`),
+  allowed ownership/cleanup modes, and known target pointee layouts; and
 - a raw pointer is never substituted for missing ownership.
 
 For official 71.0.14-preview metadata, **1,427 of 1,431** x64 manual-contract interfaces
