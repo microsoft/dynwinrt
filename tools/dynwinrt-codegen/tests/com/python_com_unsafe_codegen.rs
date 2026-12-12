@@ -281,6 +281,7 @@ from dynwinrt.com.unsafe import (
 from com import IMalloc
 from com.unsafe import (
     DynComUnsafeError,
+    DynComUnsafeExceptionGroup,
     HandleOutput,
     ICOMAdminCatalogUnsafe,
     ID2D1GdiInteropRenderTargetUnsafe,
@@ -298,6 +299,7 @@ from com.unsafe import (
     InterfaceReplacement,
     PointerOutput,
     UnsafeInterfaceReplacementResult,
+    UnsafeOwnedMemoryView,
     UnsafeOwnedPointer,
 )
 
@@ -316,6 +318,12 @@ def check_positive(
         ctx.bind_value(mem)
         p_raw: DynComRawPointer = ctx.get_value_by_name(mem, ownership="raw")
         p_owned: UnsafeOwnedPointer = ctx.get_value_by_name(mem, ownership="co_task_mem")
+        with p_owned.view(64, 8) as owned_view:
+            _ov: UnsafeOwnedMemoryView = owned_view
+            _ov_sub: UnsafeOwnedMemoryView = owned_view.slice(0, 16, 8)
+            _ov_bytes: bytes = owned_view.read_bytes(0, 16)
+            ctx.bind_value(owned_view)
+            _ = (_ov, _ov_sub, _ov_bytes)
         p_opt: UnsafeOwnedPointer | None = ctx.get_value_by_name(
             mem, ownership="co_task_mem", nullable=True
         )
@@ -405,8 +413,16 @@ def check_positive(
     except DynComUnsafeError as exc:
         _outs = exc.unsafe_outputs
         for item in _outs:
+            _addr: int = item.address
+            _is_null: bool = item.is_null
+            _claimed: bool = item.claimed
             _taken: DynComRawPointer = item.take()
-            _ = _taken
+            _ = (_addr, _is_null, _claimed, _taken)
+    try:
+        raise DynComUnsafeExceptionGroup("fail", [RuntimeError("a")], unsafe_outputs=())
+    except DynComUnsafeExceptionGroup as eg:
+        _eg_outs = eg.unsafe_outputs
+        _ = _eg_outs
     _ = _ho
 "#,
     )
@@ -423,6 +439,7 @@ from com.unsafe import (
     ID3DBlobUnsafe,
     IStillImageWUnsafe,
     IXmlReaderUnsafe,
+    UnsafeFailureOutput,
 )
 
 
@@ -433,12 +450,14 @@ def check_negative(
     sti: IStillImageWUnsafe,
     mem: DynComRawMemory,
     ptr: DynComRawPointer,
+    fail_out: UnsafeFailureOutput,
 ) -> None:
     reader.get_value(mem, ownership="co_task_mem")  # type: ignore[call-overload]
     gdi.get_dc(0, cleanup="DeleteDC")  # type: ignore[call-overload]
     blob.get_buffer_pointer(ownership="borrowed", slot=mem)  # type: ignore[call-overload]
     sti.get_sti_launch_information(ptr, mem, mem)  # type: ignore[arg-type]
     ID3DBlobUnsafe()  # type: ignore[call-arg]
+    _ = fail_out.pointer  # type: ignore[attr-defined]
 "#,
     )
     .expect("write mypy negative consumer");
@@ -454,6 +473,7 @@ from com.unsafe import (
     ID3DBlobUnsafe,
     IStillImageWUnsafe,
     IXmlReaderUnsafe,
+    UnsafeFailureOutput,
 )
 
 
@@ -464,12 +484,14 @@ def check_negative(
     sti: IStillImageWUnsafe,
     mem: DynComRawMemory,
     ptr: DynComRawPointer,
+    fail_out: UnsafeFailureOutput,
 ) -> None:
     reader.get_value(mem, ownership="co_task_mem")  # pyright: ignore[reportArgumentType]
     gdi.get_dc(0, cleanup="DeleteDC")  # pyright: ignore[reportArgumentType]
     blob.get_buffer_pointer(ownership="borrowed", slot=mem)  # pyright: ignore[reportCallIssue]
     sti.get_sti_launch_information(ptr, mem, mem)  # pyright: ignore[reportArgumentType]
     ID3DBlobUnsafe()  # pyright: ignore[reportCallIssue]
+    fail_out.pointer  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 "#,
     )
     .expect("write pyright negative consumer");
@@ -717,12 +739,14 @@ fn report_only_stale_cleanup_no_pyi_and_emit_wheel_include_unsafe_and_support_js
     );
 
     let python = common::resolve_python();
+    let expected_schema = com::UNSAFE_SUPPORT_SCHEMA_VERSION.to_string();
     let wheel_check = Command::new(&python)
         .args([
             "-c",
             r#"
 import glob, json, sys, zipfile
 root = sys.argv[1]
+expected_schema = int(sys.argv[2])
 wheels = glob.glob(f"{root}/dist/*.whl")
 assert len(wheels) == 1, wheels
 with zipfile.ZipFile(wheels[0]) as zf:
@@ -746,10 +770,11 @@ with zipfile.ZipFile(wheels[0]) as zf:
     record = zf.read(rec_name).decode()
     assert f"{pkg}/com/unsafe/support.json" in record
     support = json.loads(zf.read(f"{pkg}/com/unsafe/support.json").decode())
-    assert support["schemaVersion"] == 13
+    assert support["schemaVersion"] == expected_schema
 print("wheel-ok")
 "#,
             wheel_dir.to_str().unwrap(),
+            &expected_schema,
         ])
         .output()
         .expect("inspect wheel zip");

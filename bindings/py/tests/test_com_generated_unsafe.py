@@ -45,7 +45,7 @@ from dynwinrt.com import (
     ComApartment,
     DynComOwnedHandle,
 )
-from dynwinrt.com.abi import DynComValue, co_get_malloc
+from dynwinrt.com.abi import DynComValue
 from dynwinrt.com.unsafe import (
     DynComRawMemory,
     DynComRawOwnedComPointer,
@@ -104,6 +104,14 @@ def _resolve_win32_winmd() -> Path | None:
 
 
 def _resolve_codegen_bin() -> Path:
+    env_bin = os.environ.get("DYNWINRT_CODEGEN")
+    if env_bin:
+        cand = Path(env_bin)
+        if not cand.is_file():
+            raise FileNotFoundError(
+                f"DYNWINRT_CODEGEN points to a missing executable: {env_bin!r}"
+            )
+        return cand
     for profile in ("debug", "release"):
         cand = REPO_ROOT / "target" / profile / "dynwinrt-codegen.exe"
         if cand.is_file():
@@ -179,7 +187,309 @@ QI_FN = ctypes.WINFUNCTYPE(
 )
 ADDREF_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
 RELEASE_FN = ctypes.WINFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)
-STUB_FN = ctypes.WINFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+
+
+class _D2DSizeU(ctypes.Structure):
+    _fields_ = [("width", ctypes.c_uint32), ("height", ctypes.c_uint32)]
+
+
+class _D2DPoint2F(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_float), ("y", ctypes.c_float)]
+
+
+def _wf(restype: Any, *argtypes: Any) -> Any:
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+
+
+_IMALLOC_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_void_p, ctypes.c_size_t),  # 3 Alloc
+    _wf(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t),  # 4 Realloc
+    _wf(None, ctypes.c_void_p),  # 5 Free
+    _wf(ctypes.c_size_t, ctypes.c_void_p),  # 6 GetSize
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 7 DidAlloc
+    _wf(None),  # 8 HeapMinimize
+)
+
+_IHOST_MALLOC_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),  # 3 Alloc
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ),  # 4 DebugAlloc
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 5 Free
+)
+
+_IXML_READER_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 3 SetInput
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_void_p),  # 4 GetProperty
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_ssize_t),  # 5 SetProperty
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 6 Read
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 7 GetNodeType
+    _wf(ctypes.c_int32),  # 8 MoveToFirstAttribute
+    _wf(ctypes.c_int32),  # 9 MoveToNextAttribute
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 10 MoveToAttributeByName
+    _wf(ctypes.c_int32),  # 11 MoveToElement
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 12 GetQualifiedName
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 13 GetNamespaceUri
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 14 GetLocalName
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 15 GetPrefix
+    _wf(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_uint32)),  # 16 GetValue
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p),  # 17 ReadValueChunk
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 18 GetBaseUri
+    _wf(ctypes.c_int32),  # 19 IsDefault
+    _wf(ctypes.c_int32),  # 20 IsEmptyElement
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 21 GetLineNumber
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 22 GetLinePosition
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 23 GetAttributeCount
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 24 GetDepth
+    _wf(ctypes.c_int32),  # 25 IsEOF
+)
+
+_ID2D1_GDI_INTEROP_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),  # 3 GetDC
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 4 ReleaseDC
+)
+
+_IEXTRACT_IMAGE_PROTOS: tuple[Any, ...] = (
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+    ),  # 3 GetLocation
+    _wf(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)),  # 4 Extract
+)
+
+_IDXGI_OBJECT_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p),  # 3 SetPrivateData
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 4 SetPrivateDataInterface
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 5 GetPrivateData
+    _wf(ctypes.c_int32, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)),  # 6 GetParent
+)
+
+_IDWRITE_FONT_FACE_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32),  # 3 GetType
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 4 GetFiles
+    _wf(ctypes.c_uint32),  # 5 GetIndex
+    _wf(ctypes.c_int32),  # 6 GetSimulations
+    _wf(ctypes.c_int32),  # 7 IsSymbolFont
+    _wf(None, ctypes.c_void_p),  # 8 GetMetrics
+    _wf(ctypes.c_uint16),  # 9 GetGlyphCount
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int32),  # 10 GetDesignGlyphMetrics
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p),  # 11 GetGlyphIndices
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int32),
+    ),  # 12 TryGetFontTable
+    _wf(None, ctypes.c_void_p),  # 13 ReleaseFontTable
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+    ),  # 14 GetGlyphRunOutline
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ),  # 15 GetRecommendedRenderingMode
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ),  # 16 GetGdiCompatibleMetrics
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_float,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+    ),  # 17 GetGdiCompatibleGlyphMetrics
+)
+
+_ID3D_BLOB_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_void_p),  # 3 GetBufferPointer
+    _wf(ctypes.c_size_t),  # 4 GetBufferSize
+)
+
+_ID2D1_HWND_RENDER_TARGET_PROTOS: tuple[Any, ...] = (
+    _wf(None, ctypes.c_void_p),  # 3 GetFactory
+    _wf(ctypes.c_int32, _D2DSizeU, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 4 CreateBitmap
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 5 CreateBitmapFromWicBitmap
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 6 CreateSharedBitmap
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 7 CreateBitmapBrush
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 8 CreateSolidColorBrush
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p),  # 9 CreateGradientStopCollection
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 10 CreateLinearGradientBrush
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 11 CreateRadialGradientBrush
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p),  # 12 CreateCompatibleRenderTarget
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 13 CreateLayer
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 14 CreateMesh
+    _wf(None, _D2DPoint2F, _D2DPoint2F, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p),  # 15 DrawLine
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p),  # 16 DrawRectangle
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 17 FillRectangle
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p),  # 18 DrawRoundedRectangle
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 19 FillRoundedRectangle
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p),  # 20 DrawEllipse
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 21 FillEllipse
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_void_p),  # 22 DrawGeometry
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 23 FillGeometry
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 24 FillMesh
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 25 FillOpacityMask
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_int32, ctypes.c_void_p),  # 26 DrawBitmap
+    _wf(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32),  # 27 DrawText
+    _wf(None, _D2DPoint2F, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32),  # 28 DrawTextLayout
+    _wf(None, _D2DPoint2F, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int32),  # 29 DrawGlyphRun
+    _wf(None, ctypes.c_void_p),  # 30 SetTransform
+    _wf(None, ctypes.c_void_p),  # 31 GetTransform
+    _wf(None, ctypes.c_int32),  # 32 SetAntialiasMode
+    _wf(ctypes.c_int32),  # 33 GetAntialiasMode
+    _wf(None, ctypes.c_int32),  # 34 SetTextAntialiasMode
+    _wf(ctypes.c_int32),  # 35 GetTextAntialiasMode
+    _wf(None, ctypes.c_void_p),  # 36 SetTextRenderingParams
+    _wf(None, ctypes.c_void_p),  # 37 GetTextRenderingParams
+    _wf(None, ctypes.c_uint64, ctypes.c_uint64),  # 38 SetTags
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 39 GetTags
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 40 PushLayer
+    _wf(None),  # 41 PopLayer
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 42 Flush
+    _wf(None, ctypes.c_void_p),  # 43 SaveDrawingState
+    _wf(None, ctypes.c_void_p),  # 44 RestoreDrawingState
+    _wf(None, ctypes.c_void_p, ctypes.c_int32),  # 45 PushAxisAlignedClip
+    _wf(None),  # 46 PopAxisAlignedClip
+    _wf(None, ctypes.c_void_p),  # 47 Clear
+    _wf(None),  # 48 BeginDraw
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 49 EndDraw
+    _wf(ctypes.c_uint64),  # 50 GetPixelFormat (8-byte D2D1_PIXEL_FORMAT in RAX/EDX:EAX; ctypes disallows Structure callback restype)
+    _wf(None, ctypes.c_float, ctypes.c_float),  # 51 SetDpi
+    _wf(None, ctypes.c_void_p, ctypes.c_void_p),  # 52 GetDpi
+    _wf(ctypes.c_uint64),  # 53 GetSize (8-byte D2D_SIZE_F in RAX/EDX:EAX)
+    _wf(ctypes.c_uint64),  # 54 GetPixelSize (8-byte D2D_SIZE_U in RAX/EDX:EAX)
+    _wf(ctypes.c_uint32),  # 55 GetMaximumBitmapSize
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 56 IsSupported
+    _wf(ctypes.c_int32),  # 57 CheckWindowState
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 58 Resize
+    _wf(ctypes.c_void_p),  # 59 GetHwnd
+)
+
+_IPROPERTY_BAG2_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 3 Read
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 4 Write
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 5 CountProperties
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 6 GetPropertyInfo
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 7 LoadObject
+)
+
+_IWIC_BITMAP_ENCODER_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32),  # 3 Initialize
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 4 GetContainerFormat
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 5 GetEncoderInfo
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_void_p),  # 6 SetColorContexts
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 7 SetPalette
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 8 SetThumbnail
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 9 SetPreview
+    _wf(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)),  # 10 CreateNewFrame
+    _wf(ctypes.c_int32),  # 11 Commit
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 12 GetMetadataQueryWriter
+)
+
+_ISDO_MACHINE2_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 3 GetTypeInfoCount
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p),  # 4 GetTypeInfo
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p),  # 5 GetIDsOfNames
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_uint16,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ),  # 6 Invoke
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 7 Attach
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 8 GetDictionarySDO
+    _wf(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 9 GetServiceSDO
+    _wf(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 10 GetUserSDO
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 11 GetOSType
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 12 GetDomainType
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 13 IsDirectoryAvailable
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 14 GetAttachedComputer
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 15 GetSDOSchema
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 16 GetTemplatesSDO
+    _wf(ctypes.c_int32),  # 17 EnableTemplates
+    _wf(
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int16,
+    ),  # 18 SyncConfigAgainstTemplates
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 19 ImportRemoteTemplates
+    _wf(ctypes.c_int32),  # 20 Reload
+)
+
+_ISTILL_IMAGE_W_PROTOS: tuple[Any, ...] = (
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32),  # 3 Initialize
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 4 GetDeviceList
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 5 GetDeviceInfo
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p),  # 6 CreateDevice
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 7 GetDeviceValue
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32),  # 8 SetDeviceValue
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p),  # 9 GetSTILaunchInformation
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 10 RegisterLaunchApplication
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 11 UnregisterLaunchApplication
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32),  # 12 EnableHwNotifications
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p),  # 13 GetHwNotificationState
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 14 RefreshDeviceBus
+    _wf(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p),  # 15 LaunchApplicationForDevice
+    _wf(ctypes.c_int32, ctypes.c_void_p),  # 16 SetupDeviceParameters
+    _wf(ctypes.c_int32, ctypes.c_uint32, ctypes.c_void_p),  # 17 WriteToErrorLog
+)
+
+
+def _make_not_impl_stub(proto: Any) -> Any:
+    """Create a default unimplemented vtable stub with its exact ABI prototype."""
+    restype = proto._restype_
+    if restype is None:
+        def stub(*_args: Any) -> None:
+            return None
+    elif restype is ctypes.c_int32:
+        def stub(*_args: Any) -> int:
+            return E_NOTIMPL
+    elif isinstance(restype, type) and issubclass(restype, ctypes.Structure):
+        def stub(*_args: Any) -> Any:
+            return restype()
+    else:
+        def stub(*_args: Any) -> int:
+            return 0
+    return proto(stub)
 
 
 def _to_uuid(value: Any) -> uuid.UUID:
@@ -192,13 +502,13 @@ def _to_uuid(value: Any) -> uuid.UUID:
 
 
 class _FullVtableComObject:
-    """Truthful COM object backed by a full-length vtable with exact ABI slots
-    and canonical IUnknown reference counting."""
+    """Truthful COM object backed by a full-length vtable with exact ABI prototypes
+    for every slot (including unused slots) and canonical IUnknown refcounting."""
 
     def __init__(
         self,
         iid_value: Any,
-        total_slots: int,
+        slot_prototypes: tuple[Any, ...],
         slot_impls: dict[int, Any],
         extra_iids: tuple[Any, ...] = (),
     ) -> None:
@@ -208,6 +518,10 @@ class _FullVtableComObject:
         }
         self.refcount = 1
         self._callbacks: list[Any] = []
+        total_slots = 3 + len(slot_prototypes)
+        for slot in slot_impls:
+            if not (3 <= slot < total_slots):
+                raise ValueError(f"slot {slot} out of range 3..{total_slots - 1}")
 
         def qi(
             this: int,
@@ -232,23 +546,23 @@ class _FullVtableComObject:
             self.refcount -= 1
             return self.refcount
 
-        def not_impl(_this: int) -> int:
-            return E_NOTIMPL
-
         qi_cb = QI_FN(qi)
         addref_cb = ADDREF_FN(addref)
         release_cb = RELEASE_FN(release)
-        not_impl_cb = STUB_FN(not_impl)
-        self._callbacks.extend([qi_cb, addref_cb, release_cb, not_impl_cb])
+        self._callbacks.extend([qi_cb, addref_cb, release_cb])
 
         vtbl_array = (ctypes.c_void_p * total_slots)()
         vtbl_array[0] = ctypes.cast(qi_cb, ctypes.c_void_p).value
         vtbl_array[1] = ctypes.cast(addref_cb, ctypes.c_void_p).value
         vtbl_array[2] = ctypes.cast(release_cb, ctypes.c_void_p).value
-        for slot in range(3, total_slots):
-            cb = slot_impls.get(slot, not_impl_cb)
-            if cb is not not_impl_cb:
-                self._callbacks.append(cb)
+        for offset, proto in enumerate(slot_prototypes):
+            slot = 3 + offset
+            if slot in slot_impls:
+                impl = slot_impls[slot]
+                cb = impl if isinstance(impl, proto) else proto(impl)
+            else:
+                cb = _make_not_impl_stub(proto)
+            self._callbacks.append(cb)
             vtbl_array[slot] = ctypes.cast(cb, ctypes.c_void_p).value
 
         self._vtbl = vtbl_array
@@ -349,10 +663,12 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
         "PointerOutput",
         "HandleOutput",
         "InterfaceReplacement",
+        "UnsafeOwnedMemoryView",
         "UnsafeOwnedPointer",
         "UnsafeInterfaceReplacementResult",
         "UnsafeFailureOutput",
         "DynComUnsafeError",
+        "DynComUnsafeExceptionGroup",
         "IHostMallocUnsafe",
         "ID3DBlobUnsafe",
         "IDWriteFontFaceUnsafe",
@@ -363,9 +679,16 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
     with pytest.raises(AttributeError):
         _ = getattr(cu, "NonExistentUnsafeSymbol")
 
-    # `.support` is deeply frozen and readable without disk access.
+    # `.support` is deeply frozen, matches support.json schemaVersion dynamically,
+    # and is readable without disk access.
+    support_doc = json.loads(
+        (generated_unsafe_pkg / "com" / "unsafe" / "support.json").read_text(encoding="utf-8")
+    )
+    expected_schema = support_doc["schemaVersion"]
+    assert isinstance(expected_schema, int) and expected_schema >= 13
+
     sup = cu.ID3DBlobUnsafe.support
-    assert sup["schemaVersion"] == 13
+    assert sup["schemaVersion"] == expected_schema
     assert sup["interfaceName"] == "Windows.Win32.Graphics.Direct3D.ID3DBlob"
     assert isinstance(sup["methods"], tuple)
     with pytest.raises(TypeError):
@@ -378,6 +701,23 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
         cu.PointerOutput()  # type: ignore[call-arg]
     with pytest.raises(TypeError):
         cu.HandleOutput()  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        cu.UnsafeOwnedMemoryView()  # type: ignore[call-arg]
+
+
+def test_resolve_codegen_bin_honors_env_and_fails_if_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    fake_exe = tmp_path / "custom-dynwinrt-codegen.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setenv("DYNWINRT_CODEGEN", str(fake_exe))
+    assert _resolve_codegen_bin() == fake_exe
+
+    missing_exe = tmp_path / "does-not-exist-codegen.exe"
+    monkeypatch.setenv("DYNWINRT_CODEGEN", str(missing_exe))
+    with pytest.raises(FileNotFoundError, match="DYNWINRT_CODEGEN"):
+        _resolve_codegen_bin()
 
 
 def test_unsafe_owned_pointer_retryable_release_and_weakref_finalizer(
@@ -434,6 +774,303 @@ def test_unsafe_owned_pointer_retryable_release_and_weakref_finalizer(
     assert gc_calls[0] == 2
 
 
+def test_unsafe_owned_memory_view_gc_anchoring_invalidation_and_dispatch_lease(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+    from com.unsafe import (
+        IHostMallocUnsafe,
+        IStillImageWUnsafe,
+        UnsafeOwnedMemoryView,
+    )
+
+    # (a) GC anchoring: `v = owned.view(...); sub = v.slice(...); del owned; gc.collect()`
+    #     keeps the native allocation live until BOTH `v` and `sub` are dropped!
+    freed = [0]
+    raw_block = ole32.CoTaskMemAlloc(64)
+    assert raw_block
+    ctypes.memmove(raw_block, b"ANCHORED_VIEW_OK", 16)
+
+    def tracked_free(ptr: DynComRawPointer) -> None:
+        freed[0] += 1
+        ole32.CoTaskMemFree(ptr.address)
+
+    owned: Any = rt.UnsafeOwnedPointer(
+        rt._TOKEN,
+        DynComRawPointer.from_address(raw_block),
+        "co_task_mem",
+        tracked_free,
+    )
+    view = owned.view(64, 8)
+    assert isinstance(view, UnsafeOwnedMemoryView)
+    sub = view.slice(0, 16, 8)
+    assert isinstance(sub, UnsafeOwnedMemoryView)
+
+    del owned
+    gc.collect()
+    assert freed[0] == 0, "owner finalizer must NOT run while a view is still reachable"
+    assert not view.is_released
+    assert not sub.is_released
+    assert view.read_bytes(0, 16) == b"ANCHORED_VIEW_OK"
+    assert sub.read_bytes(0, 16) == b"ANCHORED_VIEW_OK"
+
+    del view
+    gc.collect()
+    assert freed[0] == 0, "owner finalizer must NOT run while a sliced view is still reachable"
+    assert sub.read_bytes(0, 16) == b"ANCHORED_VIEW_OK"
+
+    del sub
+    gc.collect()
+    assert freed[0] == 1, "owner finalizer must run once all views and owner are dropped"
+
+    # (a2) Detached `ptr = owned.view(64, 8).pointer(0); del owned; gc.collect()`
+    #      must STILL invalidate `ptr`'s underlying Arc<RawAllocation> BEFORE native free!
+    detached_freed = [0]
+    raw_block_det = ole32.CoTaskMemAlloc(64)
+    assert raw_block_det
+    detached_ptr_box: list[DynComRawPointer] = []
+
+    def detached_free(ptr: DynComRawPointer) -> None:
+        # `ptr` derived from `owned.view(...).pointer(0)` must ALREADY be invalidated
+        # before the native allocation is freed!
+        with pytest.raises(RuntimeError):
+            _ = detached_ptr_box[0].address
+        detached_freed[0] += 1
+        ole32.CoTaskMemFree(ptr.address)
+
+    owned_det: Any = rt.UnsafeOwnedPointer(
+        rt._TOKEN,
+        DynComRawPointer.from_address(raw_block_det),
+        "co_task_mem",
+        detached_free,
+    )
+    detached_ptr = owned_det.view(64, 8).pointer(0)
+    detached_ptr_box.append(detached_ptr)
+    assert detached_ptr.address == raw_block_det
+    del owned_det
+    gc.collect()
+    assert detached_freed[0] == 1
+    with pytest.raises(RuntimeError):
+        _ = detached_ptr.address
+    with pytest.raises(RuntimeError):
+        _ = detached_ptr.to_value()
+
+    # (b) Explicit `owned.release()` invalidates all derived views, slices, AND derived pointers BEFORE native free!
+    raw_block2 = ole32.CoTaskMemAlloc(32)
+    assert raw_block2
+    ctypes.memmove(raw_block2, b"INVALIDATE_TEST!", 16)
+    free_order: list[str] = []
+
+    def ordered_free(ptr: DynComRawPointer) -> None:
+        assert v2.is_released and sub2.is_released, "views must be invalidated BEFORE native free"
+        with pytest.raises(RuntimeError):
+            _ = p2.address
+        free_order.append("freed")
+        ole32.CoTaskMemFree(ptr.address)
+
+    owned2 = rt.UnsafeOwnedPointer(
+        rt._TOKEN,
+        DynComRawPointer.from_address(raw_block2),
+        "co_task_mem",
+        ordered_free,
+    )
+    v2 = owned2.view(32, 8)
+    sub2 = v2.slice(0, 16, 8)
+    p2 = v2.pointer(0)
+    assert v2.read_bytes(0, 16) == b"INVALIDATE_TEST!"
+    assert p2.address == raw_block2
+    owned2.release()
+    assert free_order == ["freed"]
+    assert v2.is_released
+    assert sub2.is_released
+    with pytest.raises(RuntimeError):
+        v2.read_bytes(0, 16)
+    with pytest.raises(RuntimeError):
+        sub2.read_bytes(0, 16)
+    with pytest.raises(RuntimeError):
+        _ = p2.address
+
+    # (c) `with owned.view(...) as v:` releases view deterministically while leaving `owned` live.
+    raw_block3 = ole32.CoTaskMemAlloc(16)
+    assert raw_block3
+    ctypes.memmove(raw_block3, b"WITH_VIEW_OK1234", 16)
+    with rt.UnsafeOwnedPointer(
+        rt._TOKEN,
+        DynComRawPointer.from_address(raw_block3),
+        "co_task_mem",
+        lambda p: ole32.CoTaskMemFree(p.address),
+    ) as owned3:
+        with owned3.view(16, 8) as scoped_view:
+            assert scoped_view.read_bytes(0, 16) == b"WITH_VIEW_OK1234"
+            assert not scoped_view.is_released
+        assert scoped_view.is_released
+        assert not owned3.released
+        # Inline ergonomic pattern works directly inside `with owned:`!
+        assert owned3.view(16, 8).read_bytes(0, 16) == b"WITH_VIEW_OK1234"
+
+    # (d) Passing an `UnsafeOwnedMemoryView` into a generated `*Unsafe` call pins the owner
+    #     across dispatch (re-entrant `owned.release()` AND `view.release()` fail closed mid-call!).
+    def worker() -> None:
+        reentrant_owner_err: list[Exception] = []
+        reentrant_view_err: list[Exception] = []
+        active_owned: list[Any] = []
+        active_view: list[Any] = []
+
+        def on_launch(_this: int, p_dev: int, p_evt_code: Any, p_evt_name: int) -> int:
+            try:
+                active_owned[0].release()
+            except RuntimeError as exc:
+                reentrant_owner_err.append(exc)
+            try:
+                active_view[0].release()
+            except RuntimeError as exc:
+                reentrant_view_err.append(exc)
+            dev_utf16 = "ViewDev\0".encode("utf-16-le")
+            evt_utf16 = "ViewEvt\0".encode("utf-16-le")
+            ctypes.memmove(p_dev, dev_utf16, len(dev_utf16))
+            ctypes.memmove(p_evt_name, evt_utf16, len(evt_utf16))
+            if p_evt_code:
+                p_evt_code[0] = 77
+            return S_OK
+
+        def on_alloc(_this: int, cb: int, _crit: int, pp_mem: Any) -> int:
+            p = ole32.CoTaskMemAlloc(cb)
+            assert p
+            ctypes.memset(p, 0, cb)
+            pp_mem[0] = p
+            return S_OK
+
+        hm_fixture = _FullVtableComObject(
+            str(IHostMallocUnsafe.IID),
+            _IHOST_MALLOC_PROTOS,
+            {3: on_alloc},
+        )
+        sti_fixture = _FullVtableComObject(
+            str(IStillImageWUnsafe.IID),
+            _ISTILL_IMAGE_W_PROTOS,
+            {9: on_launch},
+        )
+        hm_raw = hm_fixture.adopt_as_com_value()
+        sti_raw = sti_fixture.adopt_as_com_value()
+        try:
+            with (
+                IHostMallocUnsafe.from_value(hm_raw) as hm,
+                IStillImageWUnsafe.from_value(sti_raw) as sti,
+                hm.alloc(256, 0, ownership="co_task_mem") as dev_owned,
+                hm.alloc(256, 0, ownership="co_task_mem") as evt_owned,
+                DynComRawMemory.allocate(4, 4) as code_mem,
+            ):
+                dev_view = dev_owned.view(256, 2)
+                evt_view = evt_owned.view(256, 2)
+                active_owned.append(dev_owned)
+                active_view.append(dev_view)
+                sti.get_sti_launch_information(dev_view, code_mem, evt_view)
+                assert len(reentrant_owner_err) == 1
+                assert len(reentrant_view_err) == 1
+                assert code_mem.read_u32(0) == 77
+                assert dev_view.read_bytes(0, 16).decode("utf-16-le") == "ViewDev\0"
+                assert evt_view.read_bytes(0, 16).decode("utf-16-le") == "ViewEvt\0"
+                dev_view.release()
+                evt_view.release()
+        finally:
+            sti_raw.release()
+            hm_raw.release()
+
+    _run_in_sta(worker)
+
+
+def test_unsafe_failure_output_no_pointer_and_concurrent_take(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+
+    failure_out = rt.UnsafeFailureOutput(
+        rt._TOKEN,
+        "ppMem",
+        "raw",
+        DynComRawPointer.from_address(0x12345678),
+    )
+    assert not hasattr(failure_out, "pointer"), "UnsafeFailureOutput must not expose .pointer"
+    assert failure_out.parameter == "ppMem"
+    assert failure_out.mode == "raw"
+    assert failure_out.address == 0x12345678
+    assert not failure_out.is_null
+    assert not failure_out.claimed
+
+    # 8 concurrent threads race on `.take()` -> exactly ONE winner!
+    n_threads = 8
+    barrier = threading.Barrier(n_threads)
+    winners: list[DynComRawPointer] = []
+    losers: list[RuntimeError] = []
+    lock = threading.Lock()
+
+    def racer() -> None:
+        barrier.wait()
+        try:
+            ptr = failure_out.take()
+            with lock:
+                winners.append(ptr)
+        except RuntimeError as exc:
+            with lock:
+                losers.append(exc)
+
+    threads = [threading.Thread(target=racer) for _ in range(n_threads)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+        assert not t.is_alive()
+
+    assert len(winners) == 1
+    assert winners[0].address == 0x12345678
+    assert len(losers) == n_threads - 1
+    assert failure_out.claimed
+    assert failure_out.address == 0x12345678
+
+
+def test_release_extracted_preserves_failure_output_and_detaches_finalizer(
+    generated_unsafe_pkg: Path,
+) -> None:
+    import com.unsafe._runtime as rt
+
+    cleanup_calls = [0]
+    raw_block = ole32.CoTaskMemAlloc(32)
+    assert raw_block
+
+    def failing_cleanup(_ptr: DynComRawPointer) -> None:
+        cleanup_calls[0] += 1
+        raise OSError("simulated cleanup failure")
+
+    owned = rt.UnsafeOwnedPointer(
+        rt._TOKEN,
+        DynComRawPointer.from_address(raw_block),
+        "co_task_mem",
+        failing_cleanup,
+    )
+    recovered: list[Any] = []
+    with pytest.raises(OSError, match="simulated cleanup failure"):
+        rt.release_extracted(None, owned, recovered)
+
+    assert cleanup_calls[0] == 1
+    assert len(recovered) == 1
+    rec = recovered[0]
+    assert rec.mode == "co_task_mem"
+    assert rec.address == raw_block
+    assert not rec.claimed
+    assert not hasattr(rec, "pointer")
+
+    # Dropping the discarded UnsafeOwnedPointer must NOT invoke failing_cleanup a second time
+    # because ownership was handed off to `UnsafeFailureOutput`!
+    del owned
+    gc.collect()
+    assert cleanup_calls[0] == 1
+
+    taken = rec.take()
+    assert taken.address == raw_block
+    assert rec.claimed
+    ole32.CoTaskMemFree(taken.address)
+
+
 # ======================================================================
 # 2. Single output (raw, co_task_mem, nullable, slot, weakref.finalize,
 #    failure dirty output .take() & DynComUnsafeError winerror)
@@ -454,15 +1091,6 @@ def test_host_malloc_single_output_owned_pointer_and_failure_outputs(
         freed_addrs: list[int] = []
         mode = ["ok_cotaskmem"]
         dirty_block = [0]
-
-        ALLOC_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_int32,
-            ctypes.POINTER(ctypes.c_void_p),
-        )
-        FREE_FN = ctypes.WINFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
 
         def on_alloc(_this: int, cb: int, _crit: int, pp_mem: Any) -> int:
             alloc_calls[0] += 1
@@ -497,8 +1125,8 @@ def test_host_malloc_single_output_owned_pointer_and_failure_outputs(
         # IHostMalloc has 6 slots: QI(0), AddRef(1), Release(2), Alloc(3), DebugAlloc(4), Free(5)
         fixture = _FullVtableComObject(
             str(IHostMallocUnsafe.IID),
-            6,
-            {3: ALLOC_FN(on_alloc), 5: FREE_FN(on_free)},
+            _IHOST_MALLOC_PROTOS,
+            {3: on_alloc, 5: on_free},
         )
         raw_val = fixture.adopt_as_com_value()
         try:
@@ -508,9 +1136,7 @@ def test_host_malloc_single_output_owned_pointer_and_failure_outputs(
                     assert isinstance(owned, UnsafeOwnedPointer)
                     assert owned.ownership == "co_task_mem"
                     assert not owned.released
-                    view = owned.view(8, 1)
-                    assert view.read_bytes(0, 8) == b"DYNWINRT"
-                    view.release()
+                    assert owned.view(8, 1).read_bytes(0, 8) == b"DYNWINRT"
                 assert owned.released
                 owned.release()  # idempotent
                 with pytest.raises(RuntimeError):
@@ -551,11 +1177,15 @@ def test_host_malloc_single_output_owned_pointer_and_failure_outputs(
                 assert err.winerror == E_OUTOFMEMORY
                 assert len(err.unsafe_outputs) == 1
                 dirty = err.unsafe_outputs[0]
+                assert not hasattr(dirty, "pointer")
                 assert dirty.parameter == "ppMem"
                 assert dirty.mode == "raw"
-                assert dirty.pointer.address == dirty_block[0]
+                assert dirty.address == dirty_block[0]
+                assert not dirty.is_null
+                assert not dirty.claimed
                 taken = dirty.take()
                 assert taken.address == dirty_block[0]
+                assert dirty.claimed
                 # Single-use claim: second `.take()` fails closed!
                 with pytest.raises(RuntimeError, match="already been taken"):
                     dirty.take()
@@ -585,6 +1215,8 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
     generated_unsafe_pkg: Path,
 ) -> None:
     from com.unsafe import (
+        DynComUnsafeError,
+        DynComUnsafeExceptionGroup,
         ID2D1GdiInteropRenderTargetUnsafe,
         IExtractImageUnsafe,
         IXmlReaderUnsafe,
@@ -594,12 +1226,6 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
         # --- (a) IXmlReader::GetValue (PCWSTR* -> only ["borrowed", "raw"]) ---
         xml_calls = [0]
         sample_wstr = ctypes.create_unicode_buffer("hello-xml")
-        GET_VAL_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_uint32),
-        )
 
         def on_get_value(_this: int, ppwsz: Any, pcwch: Any) -> int:
             xml_calls[0] += 1
@@ -616,8 +1242,8 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
         )
         xml_fixture = _FullVtableComObject(
             str(IXmlReaderUnsafe.IID),
-            27,
-            {get_val_slot: GET_VAL_FN(on_get_value)},
+            _IXML_READER_PROTOS,
+            {get_val_slot: on_get_value},
         )
         xml_raw = xml_fixture.adopt_as_com_value()
         try:
@@ -648,9 +1274,6 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
 
         # --- (b) ID2D1GdiInteropRenderTarget::GetDC (HDC* -> only ["borrowed", "raw"]) ---
         gdi_calls = [0]
-        GET_DC_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p)
-        )
 
         def on_get_dc(_this: int, _mode: int, phdc: Any) -> int:
             gdi_calls[0] += 1
@@ -659,8 +1282,8 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
 
         gdi_fixture = _FullVtableComObject(
             str(ID2D1GdiInteropRenderTargetUnsafe.IID),
-            5,
-            {3: GET_DC_FN(on_get_dc)},
+            _ID2D1_GDI_INTEROP_PROTOS,
+            {3: on_get_dc},
         )
         gdi_raw = gdi_fixture.adopt_as_com_value()
         try:
@@ -685,9 +1308,6 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
         # --- (c) IExtractImage::Extract (HBITMAP* -> DeleteObject owned handle + ExceptionGroup) ---
         ext_calls = [0]
         ext_mode = ["ok_bitmap"]
-        EXTRACT_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
-        )
 
         def on_extract(_this: int, phbmp: Any) -> int:
             ext_calls[0] += 1
@@ -696,14 +1316,14 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
                 assert hbmp
                 phbmp[0] = hbmp
                 return S_OK
-            # Dirty bogus handle + HRESULT failure -> DeleteObject fails -> ExceptionGroup!
+            # Dirty bogus handle + HRESULT failure -> DeleteObject fails -> DynComUnsafeExceptionGroup!
             phbmp[0] = 0xDEADBEEF
             return E_FAIL
 
         ext_fixture = _FullVtableComObject(
             str(IExtractImageUnsafe.IID),
-            5,
-            {4: EXTRACT_FN(on_extract)},
+            _IEXTRACT_IMAGE_PROTOS,
+            {4: on_extract},
         )
         ext_raw = ext_fixture.adopt_as_com_value()
         try:
@@ -722,13 +1342,30 @@ def test_allowed_modes_handle_cleanup_and_exception_group(
                 assert gdi32.GetObjectW(raw_hbmp, 64, bmp_buf) == 0
                 assert gdi32.DeleteObject(raw_hbmp) == 0
 
-                # Native call fails AND dirty handle cleanup fails -> ExceptionGroup!
+                # Native call fails AND dirty handle cleanup fails -> DynComUnsafeExceptionGroup
+                # preserving take-once UnsafeFailureOutput for retry!
                 ext_mode[0] = "fail_bogus_handle"
-                with pytest.raises(ExceptionGroup) as eg_info:
+                with pytest.raises(DynComUnsafeExceptionGroup) as eg_info:
                     ext.extract(cleanup="DeleteObject")
-                assert len(eg_info.value.exceptions) == 2
-                assert isinstance(eg_info.value.exceptions[0], OSError)
-                assert eg_info.value.exceptions[0].winerror == E_FAIL
+                eg = eg_info.value
+                assert isinstance(eg, ExceptionGroup)
+                assert len(eg.exceptions) == 2
+                assert isinstance(eg.exceptions[0], DynComUnsafeError)
+                assert eg.exceptions[0].winerror == E_FAIL
+                assert len(eg.unsafe_outputs) == 1
+                assert eg.exceptions[0].unsafe_outputs == eg.unsafe_outputs
+                rec = eg.unsafe_outputs[0]
+                assert not hasattr(rec, "pointer")
+                assert rec.parameter == "phBmpThumbnail"
+                assert rec.mode == "DeleteObject"
+                assert rec.address == 0xDEADBEEF
+                assert not rec.is_null
+                assert not rec.claimed
+                recovered_ptr = rec.take()
+                assert recovered_ptr.address == 0xDEADBEEF
+                assert rec.claimed
+                with pytest.raises(RuntimeError, match="already been taken"):
+                    rec.take()
         finally:
             ext_raw.release()
 
@@ -747,40 +1384,62 @@ def test_dxgi_object_as_type_projection_and_refcounts(
     from com.unsafe import IDXGIObjectUnsafe
 
     def worker() -> None:
-        # Obtain a real Windows IMalloc object to return from IDXGIObject::GetParent!
-        real_malloc = co_get_malloc()
-        malloc_owner = DynComRawOwnedComPointer.add_ref(real_malloc)
-        malloc_addr = malloc_owner.address
-        base_rc = _iunknown_refcount(malloc_addr)
+        # Truthful refcount-tracking IMalloc COM object backed by real CoTaskMemAlloc/Free
+        # so we can verify exact +1 callee ownership transfer & refcount conservation!
+        alloc_sizes: dict[int, int] = {}
+
+        def malloc_alloc(_this: int, cb: int) -> int:
+            ptr = ole32.CoTaskMemAlloc(cb)
+            if ptr:
+                alloc_sizes[ptr] = cb
+            return ptr or 0
+
+        def malloc_free(_this: int, pv: int) -> None:
+            if pv:
+                alloc_sizes.pop(pv, None)
+                ole32.CoTaskMemFree(pv)
+
+        def malloc_get_size(_this: int, pv: int) -> int:
+            return alloc_sizes.get(pv, 0)
+
+        def malloc_did_alloc(_this: int, pv: int) -> int:
+            return 1 if pv in alloc_sizes else 0
+
+        parent_malloc = _FullVtableComObject(
+            str(IMalloc.IID),
+            _IMALLOC_PROTOS,
+            {
+                3: malloc_alloc,
+                5: malloc_free,
+                6: malloc_get_size,
+                7: malloc_did_alloc,
+            },
+        )
+        bogus_obj = _FullVtableComObject(str(uuid.uuid4()), (), {})
 
         dxgi_calls = [0]
-        return_bad_iid = [False]
-        bogus_obj = _FullVtableComObject(str(uuid.uuid4()), 3, {})
-
-        GET_PARENT_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.POINTER(_GUID),
-            ctypes.POINTER(ctypes.c_void_p),
-        )
+        behavior = ["ok_parent"]
 
         def on_get_parent(_this: int, _riid: Any, pp_parent: Any) -> int:
             dxgi_calls[0] += 1
-            if return_bad_iid[0]:
+            if behavior[0] == "bad_iid":
                 bogus_obj.refcount += 1
                 pp_parent[0] = bogus_obj.address
                 return S_OK
-            # AddRef real_malloc for caller +1 ownership
-            extra = DynComRawOwnedComPointer.add_ref(real_malloc)
-            raw_ptr = extra.detach()
-            pp_parent[0] = raw_ptr.address
+            if behavior[0] == "fail_dirty":
+                parent_malloc.refcount += 1
+                pp_parent[0] = parent_malloc.address
+                return E_FAIL
+            # Genuine COM +1 AddRef transferred into the output slot!
+            parent_malloc.refcount += 1
+            pp_parent[0] = parent_malloc.address
             return S_OK
 
         # IDXGIObject has 7 slots (QI, AddRef, Release, SetPrivateData, SetPrivateDataInterface, GetPrivateData, GetParent)
         dxgi_fixture = _FullVtableComObject(
             str(IDXGIObjectUnsafe.IID),
-            7,
-            {6: GET_PARENT_FN(on_get_parent)},
+            _IDXGI_OBJECT_PROTOS,
+            {6: on_get_parent},
         )
         dxgi_raw = dxgi_fixture.adopt_as_com_value()
         try:
@@ -788,37 +1447,50 @@ def test_dxgi_object_as_type_projection_and_refcounts(
                 IDXGIObjectUnsafe.from_value(dxgi_raw) as dxgi,
                 DynComRawMemory.allocate(16, 4) as iid_mem,
             ):
+                assert parent_malloc.refcount == 1
                 # Non-registered as_type fails closed BEFORE dispatch!
                 with pytest.raises(TypeError):
                     dxgi.get_parent(iid_mem, ownership="com", as_type=object)  # type: ignore[arg-type]
                 assert dxgi_calls[0] == 0
+                assert parent_malloc.refcount == 1
 
-                # Valid as_type=IMalloc projects directly to safe IMalloc!
+                # Valid as_type=IMalloc projects directly to safe IMalloc with exact +1 refcount!
                 with dxgi.get_parent(iid_mem, ownership="com", as_type=IMalloc) as parent:
                     assert isinstance(parent, IMalloc)
+                    assert parent_malloc.refcount == 2
                     alloc = parent.alloc(32)
                     assert alloc is not None
-                    assert parent.get_size(alloc) >= 32
+                    assert parent.get_size(alloc) == 32
                     parent.free(alloc)
-                assert _iunknown_refcount(malloc_addr) == base_rc
+                assert parent_malloc.refcount == 1
+                assert _iunknown_refcount(parent_malloc.address) == 1
 
                 # Valid iid= returns DynComValue with exact refcount conservation!
                 with dxgi.get_parent(iid_mem, ownership="com", iid=IMalloc.IID) as raw_parent:
                     assert isinstance(raw_parent, DynComValue)
                     assert not raw_parent.is_null()
-                assert _iunknown_refcount(malloc_addr) == base_rc
+                    assert parent_malloc.refcount == 2
+                assert parent_malloc.refcount == 1
 
                 # Returning an object failing QI releases the callee's +1 (zero leak!)
-                return_bad_iid[0] = True
+                behavior[0] = "bad_iid"
                 assert bogus_obj.refcount == 1
                 with pytest.raises(OSError) as qi_exc:
                     dxgi.get_parent(iid_mem, ownership="com", as_type=IMalloc)
                 assert qi_exc.value.winerror == E_NOINTERFACE
                 assert bogus_obj.refcount == 1
+
+                # Failure HRESULT with dirty COM pointer written -> auto-released (zero leak!)
+                behavior[0] = "fail_dirty"
+                with pytest.raises(OSError) as fail_exc:
+                    dxgi.get_parent(iid_mem, ownership="com", as_type=IMalloc)
+                assert fail_exc.value.winerror == E_FAIL
+                assert parent_malloc.refcount == 1
         finally:
             dxgi_raw.release()
-            malloc_owner.release()
-            real_malloc.release()
+        assert dxgi_fixture.refcount == 1
+        assert parent_malloc.refcount == 1
+        assert not alloc_sizes
 
     _run_in_sta(worker)
 
@@ -833,6 +1505,7 @@ def test_font_face_multi_output_namedtuple_and_span_overlap(
 ) -> None:
     from com.unsafe import (
         DynComUnsafeError,
+        DynComUnsafeExceptionGroup,
         IDWriteFontFaceUnsafe,
         PointerOutput,
         UnsafeOwnedPointer,
@@ -842,16 +1515,6 @@ def test_font_face_multi_output_namedtuple_and_span_overlap(
         ff_calls = [0]
         null_second = [False]
         table_bytes = (ctypes.c_ubyte * 16)(*range(16))
-
-        TRY_GET_FONT_TABLE_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_int32),
-        )
 
         def on_try_get_font_table(
             _this: int,
@@ -880,8 +1543,8 @@ def test_font_face_multi_output_namedtuple_and_span_overlap(
         )
         ff_fixture = _FullVtableComObject(
             str(IDWriteFontFaceUnsafe.IID),
-            18,
-            {slot: TRY_GET_FONT_TABLE_FN(on_try_get_font_table)},
+            _IDWRITE_FONT_FACE_PROTOS,
+            {slot: on_try_get_font_table},
         )
         ff_raw = ff_fixture.adopt_as_com_value()
         try:
@@ -936,6 +1599,36 @@ def test_font_face_multi_output_namedtuple_and_span_overlap(
                     exc_info.value.unsafe_outputs[0].take().address
                     == ctypes.addressof(table_bytes)
                 )
+
+                # Multi-output post-extraction rollback where releasing already-extracted
+                # output #1 (`local_alloc` on non-LocalAlloc address) ALSO fails ->
+                # DynComUnsafeExceptionGroup preserves take-once UnsafeFailureOutput for output #1!
+                with pytest.raises(DynComUnsafeExceptionGroup) as eg_info:
+                    ff.try_get_font_table(
+                        0x68656164,
+                        size_mem,
+                        exists_mem,
+                        table_data=PointerOutput.local_alloc(),
+                        table_context=PointerOutput.co_task_mem(nullable=False),
+                    )
+                eg = eg_info.value
+                assert isinstance(eg, ExceptionGroup)
+                assert len(eg.exceptions) == 2
+                assert isinstance(eg.exceptions[0], DynComUnsafeError)
+                assert len(eg.unsafe_outputs) == 1
+                assert eg.exceptions[0].unsafe_outputs == eg.unsafe_outputs
+                rec = eg.unsafe_outputs[0]
+                assert not hasattr(rec, "pointer")
+                assert rec.parameter == "tableData"
+                assert rec.mode == "local_alloc"
+                assert rec.address == ctypes.addressof(table_bytes)
+                assert not rec.is_null
+                assert not rec.claimed
+                assert rec.take().address == ctypes.addressof(table_bytes)
+                assert rec.claimed
+                with pytest.raises(RuntimeError, match="already been taken"):
+                    rec.take()
+                gc.collect()
         finally:
             ff_raw.release()
 
@@ -954,8 +1647,6 @@ def test_direct_return_pointer_and_handle(generated_unsafe_pkg: Path) -> None:
         # (a) ID3DBlob: GetBufferPointer (slot 3) -> void*, GetBufferSize (slot 4) -> usize
         payload = (ctypes.c_ubyte * 12)(*b"HELLO_D3DBLB")
         blob_calls = [0]
-        GET_PTR_FN = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
-        GET_SZ_FN = ctypes.WINFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p)
 
         def on_get_ptr(_this: int) -> int:
             blob_calls[0] += 1
@@ -966,8 +1657,8 @@ def test_direct_return_pointer_and_handle(generated_unsafe_pkg: Path) -> None:
 
         blob_fixture = _FullVtableComObject(
             str(ID3DBlobUnsafe.IID),
-            5,
-            {3: GET_PTR_FN(on_get_ptr), 4: GET_SZ_FN(on_get_size)},
+            _ID3D_BLOB_PROTOS,
+            {3: on_get_ptr, 4: on_get_size},
         )
         blob_raw = blob_fixture.adopt_as_com_value()
         try:
@@ -988,7 +1679,6 @@ def test_direct_return_pointer_and_handle(generated_unsafe_pkg: Path) -> None:
 
         # (b) ID2D1HwndRenderTarget: GetHwnd -> HWND
         hwnd_calls = [0]
-        GET_HWND_FN = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
 
         def on_get_hwnd(_this: int) -> int:
             hwnd_calls[0] += 1
@@ -1001,8 +1691,8 @@ def test_direct_return_pointer_and_handle(generated_unsafe_pkg: Path) -> None:
         )
         hwnd_fixture = _FullVtableComObject(
             str(ID2D1HwndRenderTargetUnsafe.IID),
-            hwnd_slot + 2,
-            {hwnd_slot: GET_HWND_FN(on_get_hwnd)},
+            _ID2D1_HWND_RENDER_TARGET_PROTOS,
+            {hwnd_slot: on_get_hwnd},
         )
         hwnd_raw = hwnd_fixture.adopt_as_com_value()
         try:
@@ -1041,17 +1731,11 @@ def test_interface_replacement_rollback_and_post_entry(
         # 22F55882-280B-11D0-A8A9-00A0C90C2004
         IID_IPROPERTY_BAG2 = "22F55882-280B-11D0-A8A9-00A0C90C2004"
 
-        prop_old = _FullVtableComObject(IID_IPROPERTY_BAG2, 8, {})
-        prop_new = _FullVtableComObject(IID_IPROPERTY_BAG2, 8, {})
+        prop_old = _FullVtableComObject(IID_IPROPERTY_BAG2, _IPROPERTY_BAG2_PROTOS, {})
+        prop_new = _FullVtableComObject(IID_IPROPERTY_BAG2, _IPROPERTY_BAG2_PROTOS, {})
 
         enc_calls = [0]
         enc_behavior = ["replace_consumes"]
-        CREATE_FRAME_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-        )
 
         def on_create_new_frame(
             _this: int,
@@ -1088,8 +1772,8 @@ def test_interface_replacement_rollback_and_post_entry(
         )
         enc_fixture = _FullVtableComObject(
             str(IWICBitmapEncoderUnsafe.IID),
-            create_slot + 3,
-            {create_slot: CREATE_FRAME_FN(on_create_new_frame)},
+            _IWIC_BITMAP_ENCODER_PROTOS,
+            {create_slot: on_create_new_frame},
         )
         enc_raw = enc_fixture.adopt_as_com_value()
         try:
@@ -1172,14 +1856,6 @@ def test_interface_replacement_rollback_and_post_entry(
             for m in ISdoMachine2Unsafe.support["methods"]
             if m["name"] == "SyncConfigAgainstTemplates"
         )
-        SYNC_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.POINTER(ctypes.c_void_p),
-            ctypes.c_int16,
-        )
 
         def on_sync(
             _this: int,
@@ -1193,8 +1869,8 @@ def test_interface_replacement_rollback_and_post_entry(
 
         sdo_fixture = _FullVtableComObject(
             str(ISdoMachine2Unsafe.IID),
-            sync_slot + 4,
-            {sync_slot: SYNC_FN(on_sync)},
+            _ISDO_MACHINE2_PROTOS,
+            {sync_slot: on_sync},
         )
         sdo_raw = sdo_fixture.adopt_as_com_value()
         try:
@@ -1241,13 +1917,6 @@ def test_still_image_counted_buffer_fixed_length_and_bounded_memory(
 
     def worker() -> None:
         sti_calls = [0]
-        LAUNCH_FN = ctypes.WINFUNCTYPE(
-            ctypes.c_int32,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-            ctypes.c_void_p,
-        )
 
         def on_launch(
             _this: int,
@@ -1271,8 +1940,8 @@ def test_still_image_counted_buffer_fixed_length_and_bounded_memory(
         )
         sti_fixture = _FullVtableComObject(
             str(IStillImageWUnsafe.IID),
-            16,
-            {launch_slot: LAUNCH_FN(on_launch)},
+            _ISTILL_IMAGE_W_PROTOS,
+            {launch_slot: on_launch},
         )
         sti_raw = sti_fixture.adopt_as_com_value()
         try:
@@ -1344,6 +2013,12 @@ def test_emitted_wheel_installs_imports_and_exposes_support_json(
     with zipfile.ZipFile(wheel_path) as zf:
         zf.extractall(site_dir)
 
+    support_doc = json.loads(
+        (generated_unsafe_pkg / "com" / "unsafe" / "support.json").read_text(encoding="utf-8")
+    )
+    expected_schema = support_doc["schemaVersion"]
+    assert isinstance(expected_schema, int) and expected_schema >= 13
+
     probe = f"""
 import importlib.resources
 import json
@@ -1358,14 +2033,14 @@ assert "IMalloc" in safe_com.__all__
 assert "unsafe" not in safe_com.__all__
 assert not any("Unsafe" in n for n in safe_com.__all__)
 
-assert unsafe_com.ID3DBlobUnsafe.support["schemaVersion"] == 13
+assert unsafe_com.ID3DBlobUnsafe.support["schemaVersion"] == {expected_schema!r}
 res_text = (
     importlib.resources.files("{pkg_name}.com.unsafe")
     .joinpath("support.json")
     .read_text(encoding="utf-8")
 )
 doc = json.loads(res_text)
-assert doc["schemaVersion"] == 13
+assert doc["schemaVersion"] == {expected_schema!r}
 assert any(
     i["interfaceName"] == "Windows.Win32.Graphics.Direct3D.ID3DBlob"
     for i in doc["interfaces"]
