@@ -195,6 +195,15 @@ pub(crate) enum FunctionEffect {
         #[serde(deserialize_with = "string_enum")]
         cleanup: Cleanup,
     },
+    BorrowedResourceInput {
+        parameter: usize,
+        #[serde(deserialize_with = "string_enum")]
+        cleanup: Cleanup,
+    },
+    ReturnStatus {
+        #[serde(deserialize_with = "string_enum")]
+        status: StatusMeaning,
+    },
     MutableString {
         parameter: usize,
     },
@@ -231,9 +240,12 @@ impl FunctionEffect {
                 format!("buffer:{parameter}")
             }
             Self::OwnedReturn { .. } | Self::BorrowedReturn {} => "return".into(),
-            Self::OwnedOutput { parameter, .. } | Self::ConsumedInput { parameter, .. } => {
+            Self::OwnedOutput { parameter, .. }
+            | Self::ConsumedInput { parameter, .. }
+            | Self::BorrowedResourceInput { parameter, .. } => {
                 format!("ownership:{parameter}")
             }
+            Self::ReturnStatus { .. } => "return-status".into(),
             Self::MutableString { parameter } => format!("mutable-string:{parameter}"),
             Self::CallContract { .. } => "call-contract".into(),
             Self::ResultContract { contract } => match contract.target {
@@ -394,12 +406,39 @@ pub(crate) struct FunctionEntry {
     evidence: Vec<Citation>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub(crate) enum HandleCleanupPolicy {
+    Authoritative {
+        #[serde(deserialize_with = "string_enum")]
+        cleanup: Cleanup,
+    },
+    InputOnly {
+        #[serde(deserialize_with = "string_enum")]
+        cleanup: Cleanup,
+    },
+}
+
+impl HandleCleanupPolicy {
+    pub const fn cleanup(self) -> Cleanup {
+        match self {
+            Self::Authoritative { cleanup } | Self::InputOnly { cleanup } => cleanup,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TypeEntry {
     pub id: String,
     pub selector: TypeSelector,
     pub meaning: Option<TypeMeaning>,
+    #[serde(
+        default,
+        rename = "handleCleanup",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub handle_cleanup: Option<HandleCleanupPolicy>,
     #[serde(deserialize_with = "optional_string_enum")]
     pub status: Option<StatusMeaning>,
     pub aggregate: Option<AggregateContract>,
@@ -550,6 +589,28 @@ impl FunctionPolicy<'_> {
         })
     }
 
+    pub fn borrowed_resource_input(&self, index: usize) -> Option<Cleanup> {
+        self.effects().find_map(|effect| match effect {
+            FunctionEffect::BorrowedResourceInput { parameter, cleanup } if *parameter == index => {
+                Some(*cleanup)
+            }
+            _ => None,
+        })
+    }
+
+    pub fn return_status(&self) -> Option<crate::win32_metadata::RawStatusSemantics> {
+        use crate::win32_metadata::RawStatusSemantics;
+        self.effects().find_map(|effect| match effect {
+            FunctionEffect::ReturnStatus {
+                status: StatusMeaning::Zero,
+            } => Some(RawStatusSemantics::ZeroIsSuccess),
+            FunctionEffect::ReturnStatus {
+                status: StatusMeaning::SignedNonnegative,
+            } => Some(RawStatusSemantics::SignedNonNegativeIsSuccess),
+            _ => None,
+        })
+    }
+
     pub fn mutable_string(&self, index: usize) -> bool {
         self.effects().any(|effect|matches!(effect,FunctionEffect::MutableString { parameter } if *parameter == index))
     }
@@ -638,6 +699,8 @@ impl FunctionPolicy<'_> {
                 | FunctionEffect::BorrowedReturn {}
                 | FunctionEffect::OwnedOutput { .. }
                 | FunctionEffect::ConsumedInput { .. }
+                | FunctionEffect::BorrowedResourceInput { .. }
+                | FunctionEffect::ReturnStatus { .. }
                 | FunctionEffect::MutableString { .. }
                 | FunctionEffect::CallContract { .. }
                 | FunctionEffect::ResultContract { .. }
@@ -892,6 +955,7 @@ impl Registry {
                     FunctionEffect::UnsupportedCountUnit { parameter }
                     | FunctionEffect::OwnedOutput { parameter, .. }
                     | FunctionEffect::ConsumedInput { parameter, .. }
+                    | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter } => vec![*parameter],
                     FunctionEffect::OverlappedIo {
                         file_parameter,
@@ -927,6 +991,9 @@ impl Registry {
                     } | FunctionEffect::ConsumedInput {
                         cleanup: Cleanup::None,
                         ..
+                    } | FunctionEffect::BorrowedResourceInput {
+                        cleanup: Cleanup::None,
+                        ..
                     }
                 ) {
                     return Err(format!(
@@ -957,6 +1024,16 @@ impl Registry {
                     "win32.contract-evidence: invalid type {}",
                     entry.id
                 ));
+            }
+            if let Some(handle_cleanup) = entry.handle_cleanup {
+                if !matches!(entry.meaning, Some(TypeMeaning::Handle {}))
+                    || !handle_cleanup.cleanup().owns_resource()
+                {
+                    return Err(format!(
+                        "win32.contract-conflict: handle cleanup {}",
+                        entry.id
+                    ));
+                }
             }
             if let Some(aggregate) = &entry.aggregate {
                 if entry.meaning.is_some()
@@ -1132,6 +1209,15 @@ impl Registry {
         self.types.get(&(namespace.to_string(), name.to_string()))
     }
 
+    pub fn handle_cleanup_policy(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<HandleCleanupPolicy> {
+        self.type_entry(namespace, name)
+            .and_then(|entry| entry.handle_cleanup)
+    }
+
     pub fn function_entry(&self, raw: &RawFunction) -> Option<&FunctionEntry> {
         self.functions.get(&(
             raw.namespace.clone(),
@@ -1181,9 +1267,10 @@ impl Registry {
                                 )
                         })
                     }
-                    FunctionEffect::ConsumedInput { parameter, .. } => {
+                    FunctionEffect::ConsumedInput { parameter, .. }
+                    | FunctionEffect::BorrowedResourceInput { parameter, .. } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {
-                            p.direction == RawDirection::In
+                            p.direction != RawDirection::Out
                                 && p.typ.pointer_depth == 0
                                 && matches!(
                                     p.typ.base,
@@ -1193,6 +1280,30 @@ impl Registry {
                                     }
                                 )
                         })
+                    }
+                    FunctionEffect::ReturnStatus { status } => {
+                        use crate::win32_metadata::RawStatusSemantics;
+                        raw.return_status == RawStatusSemantics::None
+                            && raw.return_type.pointer_depth == 0
+                            && match status {
+                                StatusMeaning::Zero => matches!(
+                                    raw.return_type.base,
+                                    RawBaseType::Scalar(
+                                        RawScalar::I8
+                                            | RawScalar::U8
+                                            | RawScalar::I16
+                                            | RawScalar::U16
+                                            | RawScalar::I32
+                                            | RawScalar::U32
+                                            | RawScalar::NativeIsize
+                                            | RawScalar::NativeUsize
+                                    )
+                                ),
+                                StatusMeaning::SignedNonnegative => matches!(
+                                    raw.return_type.base,
+                                    RawBaseType::Scalar(RawScalar::I32)
+                                ),
+                            }
                     }
                     FunctionEffect::MutableString { parameter } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {

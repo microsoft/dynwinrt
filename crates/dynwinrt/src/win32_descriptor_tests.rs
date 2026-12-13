@@ -563,3 +563,22 @@ fn function_spec_parser_lowers_aggregates_pointees_and_scalar_delivery_flag() {
         .unwrap()
     );
 }
+
+#[test]
+fn descriptor_parser_recognizes_all_expanded_cleanup_kinds() {
+    for (name, expected) in [
+        ("closeSocket", Cleanup::CloseSocket),
+        ("findClose", Cleanup::FindClose),
+        ("destroyWindow", Cleanup::DestroyWindow),
+        ("destroyIcon", Cleanup::DestroyIcon),
+        ("deleteObject", Cleanup::DeleteObject),
+        ("deleteDC", Cleanup::DeleteDC),
+        ("certCloseStore", Cleanup::CertCloseStore),
+        ("unmapViewOfFile", Cleanup::UnmapViewOfFile),
+        ("netApiBufferFree", Cleanup::NetApiBufferFree),
+    ] {
+        assert_eq!(parse_cleanup(name).unwrap(), expected);
+        assert_eq!(parse_cleanup(&name.to_ascii_lowercase()).unwrap(), expected);
+    }
+    assert!(parse_cleanup("unknownCleanup").is_err());
+}

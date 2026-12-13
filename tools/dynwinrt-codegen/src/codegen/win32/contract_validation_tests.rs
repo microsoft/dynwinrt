@@ -110,6 +110,26 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
                 )
             },
         ),
+        (
+            json!({"kind":"borrowed-resource-input","parameter":0,"cleanup":"find-close"}),
+            |e| {
+                matches!(
+                    e,
+                    FunctionEffect::BorrowedResourceInput {
+                        parameter: 0,
+                        cleanup: Cleanup::FindClose
+                    }
+                )
+            },
+        ),
+        (json!({"kind":"return-status","status":"zero"}), |e| {
+            matches!(
+                e,
+                FunctionEffect::ReturnStatus {
+                    status: StatusMeaning::Zero
+                }
+            )
+        }),
         (json!({"kind":"mutable-string","parameter":1}), |e| {
             matches!(e, FunctionEffect::MutableString { parameter: 1 })
         }),
@@ -428,6 +448,20 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
                 cleanup: Cleanup::CloseHandle,
             },
         ],
+        vec![
+            FunctionEffect::ConsumedInput {
+                parameter: 0,
+                cleanup: Cleanup::FindClose,
+            },
+            FunctionEffect::BorrowedResourceInput {
+                parameter: 0,
+                cleanup: Cleanup::FindClose,
+            },
+        ],
+        vec![FunctionEffect::BorrowedResourceInput {
+            parameter: 0,
+            cleanup: Cleanup::None,
+        }],
         vec![FunctionEffect::OwnedReturn {
             cleanup: Cleanup::None,
         }],
@@ -471,6 +505,18 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
         |e| e.selector.name = "../Unsafe".into(),
         |e| e.selector.source_fingerprint = "not a digest".into(),
         |e| e.meaning = Some(TypeMeaning::Handle {}),
+        |e| {
+            e.handle_cleanup = Some(HandleCleanupPolicy::Authoritative {
+                cleanup: Cleanup::CertCloseStore,
+            })
+        },
+        |e| {
+            e.aggregate = None;
+            e.meaning = Some(TypeMeaning::Handle {});
+            e.handle_cleanup = Some(HandleCleanupPolicy::InputOnly {
+                cleanup: Cleanup::None,
+            });
+        },
         |e| {
             let a = e.aggregate.as_mut().unwrap();
             a.fields.push(a.fields[0].clone());

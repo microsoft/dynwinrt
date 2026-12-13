@@ -134,6 +134,15 @@ pub fn parse_cleanup(value: &str) -> Result<Cleanup> {
         "closeservicehandle" => Ok(Cleanup::CloseServiceHandle),
         "cotaskmemfree" => Ok(Cleanup::CoTaskMemFree),
         "credfree" => Ok(Cleanup::CredFree),
+        "closesocket" => Ok(Cleanup::CloseSocket),
+        "findclose" => Ok(Cleanup::FindClose),
+        "destroywindow" => Ok(Cleanup::DestroyWindow),
+        "destroyicon" => Ok(Cleanup::DestroyIcon),
+        "deleteobject" => Ok(Cleanup::DeleteObject),
+        "deletedc" => Ok(Cleanup::DeleteDC),
+        "certclosestore" => Ok(Cleanup::CertCloseStore),
+        "unmapviewoffile" => Ok(Cleanup::UnmapViewOfFile),
+        "netapibufferfree" => Ok(Cleanup::NetApiBufferFree),
         _ => Err(invalid_argument(&format!(
             "Unsupported flat Win32 cleanup `{value}`"
         ))),

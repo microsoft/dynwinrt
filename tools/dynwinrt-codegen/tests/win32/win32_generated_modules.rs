@@ -141,7 +141,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
     );
     assert_eq!(
         (complete_functions, eligible_functions, namespace_count),
-        (9_262, 18_321, 182),
+        (9_291, 18_321, 182),
         "the pinned Win32Metadata complete-export census must not regress"
     );
     eprintln!(
@@ -245,7 +245,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 11104, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 11139, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -277,19 +277,28 @@ const { pathToFileURL } = require('node:url');
         scratch.0.join("consumer.ts"),
         format!(
             r#"
-import type {{ DynWin32Resource }} from '@microsoft/dynwinrt/win32'
+import type {{ DynWin32Resource, DynWin32SubsystemContext }} from '@microsoft/dynwinrt/win32'
 import {{ Apis as Registry, regOpenKey, regOpenKeyEx, regGetValue, regQueryValueEx }} from {registry:?}
 import {{ REG_SAM_FLAGS }} from {access:?}
 import {{ REG_ROUTINE_FLAGS }} from {routine:?}
 import {{ REG_VALUE_TYPE }} from {value_type:?}
 import {{ FILE_FLAGS_AND_ATTRIBUTES }} from {file_flags:?}
-import {{ setFileAttributes }} from {files:?}
-import {{ createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId, waitForMultipleObjects }} from {threading:?}
-import {{ virtualQuery, heapSetInformation }} from {memory:?}
+import {{ setFileAttributes, createWIN32_FIND_DATAW, findFirstFileW, findNextFileW, findClose }} from {files:?}
+import {{ createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId, waitForMultipleObjects, openProcessToken }} from {threading:?}
+import {{ TOKEN_ACCESS_MASK }} from {token_access:?}
+import {{ virtualQuery, heapSetInformation, createFileMappingW, mapViewOfFile, unmapViewOfFile }} from {memory:?}
 import {{ HEAP_INFORMATION_CLASS }} from {heap_class:?}
-import {{ enumDisplaySettingsW, createDEVMODEW }} from {gdi:?}
+import {{ PAGE_PROTECTION_FLAGS }} from {page_protect:?}
+import {{ FILE_MAP }} from {file_map:?}
+import {{ enumDisplaySettingsW, createDEVMODEW, createCompatibleDC, deleteDC, createCompatibleBitmap, createBitmap, deleteObject }} from {gdi:?}
 import {{ ENUM_DISPLAY_SETTINGS_MODE }} from {display_mode:?}
 import {{ wlanSetProfileEapUserData, createEAP_METHOD_TYPE }} from {wifi:?}
+import {{ socket, accept, wsaSocketW, closesocket }} from {winsock:?}
+import {{ WINSOCK_SOCKET_TYPE }} from {socket_type:?}
+import {{ certOpenSystemStoreW, certCloseStore }} from {crypto:?}
+import {{ createWindowExW, destroyWindow, copyIcon, destroyIcon }} from {windowing:?}
+import {{ WINDOW_EX_STYLE }} from {window_ex_style:?}
+import {{ WINDOW_STYLE }} from {window_style:?}
 
 const access: REG_SAM_FLAGS = REG_SAM_FLAGS.KEY_QUERY_VALUE | REG_SAM_FLAGS.KEY_SET_VALUE
 const flags: REG_ROUTINE_FLAGS = REG_ROUTINE_FLAGS.RRF_RT_REG_DWORD | REG_ROUTINE_FLAGS.RRF_ZEROONFAILURE
@@ -303,6 +312,7 @@ const getCount: number | null = get.dataSize
 const queryCount: number | null = query.dataSize
 const borrowed: ReturnType<typeof regOpenKey>['key'] = 0x80000001n
 declare const managed: DynWin32Resource
+declare const winsockContext: DynWin32SubsystemContext
 const alias: DynWin32Resource | bigint | null = regOpenKey(managed, '').key
 if (alias !== null && typeof alias !== 'bigint') alias.close()
 const ordinary: REG_VALUE_TYPE = REG_VALUE_TYPE.REG_DWORD
@@ -320,6 +330,52 @@ const displayOk: boolean = enumDisplaySettingsW(null, ENUM_DISPLAY_SETTINGS_MODE
 const eapType = createEAP_METHOD_TYPE()
 const eapStatus: number = wlanSetProfileEapUserData(0n, new Uint8Array(16), 'profile', eapType, 1, null)
 
+const sockRes = socket(winsockContext, 2, WINSOCK_SOCKET_TYPE.SOCK_STREAM, 6)
+const sock: DynWin32Resource | null = sockRes.result
+if (sock) {{
+  const accepted: DynWin32Resource | null = accept(winsockContext, sock, null).result
+  if (accepted) closesocket(winsockContext, accepted)
+  const closeStatus: number = closesocket(winsockContext, sock).status
+  void closeStatus
+}}
+const wsaSock: DynWin32Resource | null = wsaSocketW(winsockContext, 2, 1, 6, null, 0, 0).result
+void wsaSock
+
+const findData = createWIN32_FIND_DATAW()
+const findHandle: DynWin32Resource | null = findFirstFileW('C:\\*', findData).result
+if (findHandle) {{
+  const hasMore: boolean = findNextFileW(findHandle, findData).result
+  const findClosed: boolean = findClose(findHandle).result
+  void [hasMore, findClosed]
+}}
+
+const tokenOut = openProcessToken(-1n, TOKEN_ACCESS_MASK.TOKEN_QUERY)
+const tokenHandle: DynWin32Resource | null = tokenOut.tokenHandle
+void tokenHandle
+
+const dc: DynWin32Resource | null = createCompatibleDC(null)
+if (dc) {{
+  const bmp: DynWin32Resource | null = createCompatibleBitmap(dc, 8, 8)
+  if (bmp) deleteObject(bmp)
+  deleteDC(dc)
+}}
+const rawBmp: DynWin32Resource | null = createBitmap(2, 2, 1, 1)
+if (rawBmp) deleteObject(rawBmp)
+
+const mapping: DynWin32Resource | null = createFileMappingW(-1n, null, PAGE_PROTECTION_FLAGS.PAGE_READWRITE, 0, 4096, null).result
+if (mapping) {{
+  const view: DynWin32Resource | null = mapViewOfFile(mapping, FILE_MAP.FILE_MAP_READ, 0, 0, 4096n).result
+  if (view) unmapViewOfFile(view)
+}}
+
+const store: DynWin32Resource | null = certOpenSystemStoreW(0n, 'MY').result
+if (store) certCloseStore(store, 0)
+
+const hwnd: DynWin32Resource | null = createWindowExW(WINDOW_EX_STYLE.WS_EX_LEFT, 'STATIC', 'title', WINDOW_STYLE.WS_OVERLAPPED, 0, 0, 0, 0, null, null, null).result
+if (hwnd) destroyWindow(hwnd)
+const iconCopy: DynWin32Resource | null = copyIcon(0n).result
+if (iconCopy) destroyIcon(iconCopy)
+
 // @ts-expect-error native unavailable output remains nullable
 const invalidGetCount: number = get.dataSize
 // @ts-expect-error taking an absent native field resource remains nullable
@@ -334,6 +390,22 @@ const invalidFlags: REG_SAM_FLAGS = 'read'
 waitForMultipleObjects(null, false, 0)
 // @ts-expect-error VirtualQuery returns SIZE_T as bigint, not number
 const invalidVqBytes: number = virtualQuery(new Uint8Array(48)).result
+// @ts-expect-error closesocket requires a managed DynWin32Resource, not a raw bigint
+closesocket(winsockContext, 1n)
+// @ts-expect-error findClose requires a managed DynWin32Resource, not a raw bigint
+findClose(1n)
+// @ts-expect-error deleteDC requires a managed DynWin32Resource, not a raw bigint
+deleteDC(1n)
+// @ts-expect-error deleteObject requires a managed DynWin32Resource, not a raw bigint
+deleteObject(1n)
+// @ts-expect-error unmapViewOfFile requires a managed DynWin32Resource, not a raw bigint
+unmapViewOfFile(1n)
+// @ts-expect-error certCloseStore requires a non-null managed DynWin32Resource
+certCloseStore(null, 0)
+// @ts-expect-error destroyWindow requires a managed DynWin32Resource, not a raw bigint
+destroyWindow(1n)
+// @ts-expect-error destroyIcon requires a managed DynWin32Resource, not a raw bigint
+destroyIcon(1n)
 "#,
             registry = module("Windows.Win32.System.Registry", "Apis"),
             access = module("Windows.Win32.System.Registry", "REG_SAM_FLAGS"),
@@ -342,11 +414,20 @@ const invalidVqBytes: number = virtualQuery(new Uint8Array(48)).result
             file_flags = module("Windows.Win32.Storage.FileSystem", "FILE_FLAGS_AND_ATTRIBUTES"),
             files = module("Windows.Win32.Storage.FileSystem", "Apis"),
             threading = module("Windows.Win32.System.Threading", "Apis"),
+            token_access = module("Windows.Win32.System.Threading", "TOKEN_ACCESS_MASK"),
             memory = module("Windows.Win32.System.Memory", "Apis"),
             heap_class = module("Windows.Win32.System.Memory", "HEAP_INFORMATION_CLASS"),
+            page_protect = module("Windows.Win32.System.Memory", "PAGE_PROTECTION_FLAGS"),
+            file_map = module("Windows.Win32.System.Memory", "FILE_MAP"),
             gdi = module("Windows.Win32.Graphics.Gdi", "Apis"),
             display_mode = module("Windows.Win32.Graphics.Gdi", "ENUM_DISPLAY_SETTINGS_MODE"),
             wifi = module("Windows.Win32.NetworkManagement.WiFi", "Apis"),
+            winsock = module("Windows.Win32.Networking.WinSock", "Apis"),
+            socket_type = module("Windows.Win32.Networking.WinSock", "WINSOCK_SOCKET_TYPE"),
+            crypto = module("Windows.Win32.Security.Cryptography", "Apis"),
+            windowing = module("Windows.Win32.UI.WindowsAndMessaging", "Apis"),
+            window_ex_style = module("Windows.Win32.UI.WindowsAndMessaging", "WINDOW_EX_STYLE"),
+            window_style = module("Windows.Win32.UI.WindowsAndMessaging", "WINDOW_STYLE"),
         ),
     )
     .unwrap();

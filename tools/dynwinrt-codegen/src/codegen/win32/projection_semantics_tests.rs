@@ -296,6 +296,15 @@ fn allocator_owned_pointer_returns_use_exact_cleanup_and_nonnull_success() {
         ("GlobalFree", Cleanup::GlobalFree),
         ("CoTaskMemFree", Cleanup::CoTaskMemFree),
         ("CredFree", Cleanup::CredFree),
+        ("closesocket", Cleanup::CloseSocket),
+        ("FindClose", Cleanup::FindClose),
+        ("DestroyWindow", Cleanup::DestroyWindow),
+        ("DestroyIcon", Cleanup::DestroyIcon),
+        ("DeleteObject", Cleanup::DeleteObject),
+        ("DeleteDC", Cleanup::DeleteDC),
+        ("CertCloseStore", Cleanup::CertCloseStore),
+        ("UnmapViewOfFile", Cleanup::UnmapViewOfFile),
+        ("NetApiBufferFree", Cleanup::NetApiBufferFree),
     ] {
         let mut function = synthetic_function("AllocateData");
         function.return_type = RawType {

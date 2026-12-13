@@ -259,17 +259,45 @@ pub(super) fn validate_function_with_policy(
                     ));
                 }
             }
-            let resource_cleanup = handle_resource_cleanup(&parameter.typ);
-            if cleanup != Cleanup::None && resource_cleanup != Cleanup::None && cleanup != resource_cleanup {
-                return Err(format!("ownership evidence conflicts with native cleanup for `{}`",parameter.name));
+            let mut resource_cleanup = handle_resource_cleanup(&parameter.typ);
+            if cleanup != Cleanup::None
+                && matches!(&typ, ValueType::Handle { .. })
+                && !compatible_handle_cleanup(&parameter.typ, cleanup)
+            {
+                return Err(format!(
+                    "ownership evidence conflicts with native cleanup for `{}`",
+                    parameter.name
+                ));
+            }
+            if let Some(expected) = policy.borrowed_resource_input(parameter_index) {
+                if parameter.direction == RawDirection::Out
+                    || parameter.typ.pointer_depth != 0
+                    || !matches!(typ, ValueType::Handle { .. })
+                    || !compatible_handle_cleanup(&parameter.typ, expected)
+                {
+                    return Err(format!(
+                        "resource input evidence conflicts with native handle `{}`",
+                        parameter.name
+                    ));
+                }
+                resource_cleanup = expected;
             }
             let consumes_resource = if let Some(expected) = policy.consumed_input(parameter_index) {
-                if parameter.direction != RawDirection::In || parameter.typ.pointer_depth != 0
-                    || !matches!(typ,ValueType::Handle { .. }) || expected != resource_cleanup {
-                    return Err(format!("consuming evidence conflicts with native handle `{}`",parameter.name));
+                if parameter.direction == RawDirection::Out
+                    || parameter.typ.pointer_depth != 0
+                    || !matches!(typ, ValueType::Handle { .. })
+                    || !compatible_handle_cleanup(&parameter.typ, expected)
+                {
+                    return Err(format!(
+                        "consuming evidence conflicts with native handle `{}`",
+                        parameter.name
+                    ));
                 }
+                resource_cleanup = expected;
                 true
-            } else { false };
+            } else {
+                false
+            };
             let supported_double_null = matches!(
                 (&typ, parameter.direction),
                 (ValueType::StringPointer(_), RawDirection::In)
@@ -284,7 +312,8 @@ pub(super) fn validate_function_with_policy(
             Ok(ParameterContract {
                 name: parameter.name.clone(),
                 native_name: raw_native_name(&parameter.typ),
-                nullable: (parameter.nullable || reserved_pointer)
+                nullable: !consumes_resource
+                    && (parameter.nullable || reserved_pointer)
                     && matches!(
                         &typ,
                         ValueType::Handle { .. }
@@ -338,7 +367,8 @@ pub(super) fn validate_function_with_policy(
         ));
     }
     let enums = enum_definitions(raw)?;
-    let success_rule = match raw.return_status {
+    let return_status = policy.return_status().unwrap_or(raw.return_status);
+    let success_rule = match return_status {
         RawStatusSemantics::ZeroIsSuccess => SuccessRule::ReturnZero,
         RawStatusSemantics::SignedNonNegativeIsSuccess => SuccessRule::SignedNonNegative,
         RawStatusSemantics::None
@@ -370,7 +400,7 @@ pub(super) fn validate_function_with_policy(
         return_pointer_depth: raw.return_type.pointer_depth,
         return_constness: map_constness(raw.return_type.constness),
         return_cleanup,
-        return_is_status: raw.return_status != RawStatusSemantics::None,
+        return_is_status: return_status != RawStatusSemantics::None,
         success_rule,
         capture_last_error: raw.supports_last_error,
         calling_convention,
@@ -696,19 +726,21 @@ fn map_return(
     if let RawBaseType::Named {
         namespace,
         name,
-        kind: RawNamedKind::Handle { cleanup },
+        kind: RawNamedKind::Handle { .. },
     } = &raw.base
         && raw.pointer_depth == 0
     {
         let cleanup = if let Some(cleanup) = function.return_free_with.as_deref() {
             parse_cleanup(cleanup)?
-        } else if cleanup.is_none() || policy.borrowed_return() {
+        } else if policy.borrowed_return() {
             Cleanup::None
-        } else if let Some(cleanup) = policy.owned_return() {
-            if handle_resource_cleanup(raw) != cleanup {
+        } else if let Some(owned) = policy.owned_return() {
+            if !compatible_handle_cleanup(raw, owned) {
                 return Err("owned return evidence conflicts with native handle cleanup".into());
             }
-            cleanup
+            owned
+        } else if !handle_requires_return_ownership(raw) {
+            Cleanup::None
         } else {
             return Err(format!(
                 "direct handle return `{name}` has no verified ownership and success-sentinel contract"
@@ -1446,7 +1478,7 @@ fn native_field_type(
                     FieldContract::OwnedHandle { cleanup } => cleanup,
                     _ => Cleanup::None,
                 };
-                if cleanup != Cleanup::None && cleanup != handle_resource_cleanup(raw) {
+                if cleanup != Cleanup::None && !compatible_handle_cleanup(raw, cleanup) {
                     return Err("owned field evidence conflicts with native cleanup".into());
                 }
                 return Ok((NativeFieldType::Handle { cleanup }, width, width));
@@ -1615,16 +1647,68 @@ fn align_up(value: usize, alignment: usize) -> Result<usize, String> {
 
 fn handle_resource_cleanup(raw: &RawType) -> Cleanup {
     let RawBaseType::Named {
+        namespace,
+        name,
         kind: RawNamedKind::Handle { cleanup },
-        ..
     } = &raw.base
     else {
         return Cleanup::None;
     };
-    cleanup
+    if let Some(parsed) = cleanup
         .as_deref()
         .and_then(|cleanup| parse_cleanup(cleanup).ok())
+    {
+        return parsed;
+    }
+    Registry::builtin()
+        .ok()
+        .and_then(|registry| registry.handle_cleanup_policy(namespace, name))
+        .map(crate::win32_contracts::HandleCleanupPolicy::cleanup)
         .unwrap_or(Cleanup::None)
+}
+
+fn handle_requires_return_ownership(raw: &RawType) -> bool {
+    let RawBaseType::Named {
+        namespace,
+        name,
+        kind: RawNamedKind::Handle { cleanup },
+    } = &raw.base
+    else {
+        return false;
+    };
+    if cleanup.is_some() {
+        return true;
+    }
+    Registry::builtin().ok().is_some_and(|registry| {
+        matches!(
+            registry.handle_cleanup_policy(namespace, name),
+            Some(crate::win32_contracts::HandleCleanupPolicy::Authoritative { .. })
+        )
+    })
+}
+
+fn compatible_handle_cleanup(raw: &RawType, requested: Cleanup) -> bool {
+    let RawBaseType::Named {
+        namespace,
+        name,
+        kind: RawNamedKind::Handle { cleanup: raii_free },
+    } = &raw.base
+    else {
+        return false;
+    };
+    if let Some(raii) = raii_free.as_deref() {
+        if let Ok(parsed) = parse_cleanup(raii) {
+            if parsed == requested {
+                return true;
+            }
+            return namespace == "Windows.Win32.Foundation"
+                && name == "HANDLE"
+                && requested == Cleanup::FindClose;
+        }
+        return false;
+    }
+    let native = handle_resource_cleanup(raw);
+    native == Cleanup::None || native == requested
 }
 
 fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), String> {
@@ -1903,6 +1987,15 @@ fn parse_cleanup(value: &str) -> Result<Cleanup, String> {
         "CloseServiceHandle" => Ok(Cleanup::CloseServiceHandle),
         "CoTaskMemFree" => Ok(Cleanup::CoTaskMemFree),
         "CredFree" => Ok(Cleanup::CredFree),
+        "closesocket" => Ok(Cleanup::CloseSocket),
+        "FindClose" => Ok(Cleanup::FindClose),
+        "DestroyWindow" => Ok(Cleanup::DestroyWindow),
+        "DestroyIcon" => Ok(Cleanup::DestroyIcon),
+        "DeleteObject" => Ok(Cleanup::DeleteObject),
+        "DeleteDC" => Ok(Cleanup::DeleteDC),
+        "CertCloseStore" => Ok(Cleanup::CertCloseStore),
+        "UnmapViewOfFile" => Ok(Cleanup::UnmapViewOfFile),
+        "NetApiBufferFree" => Ok(Cleanup::NetApiBufferFree),
         other => Err(format!("unsupported native cleanup `{other}`")),
     }
 }

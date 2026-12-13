@@ -7,12 +7,15 @@ use core::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread::ThreadId;
 
 use windows::Win32::Foundation::HANDLE;
 use windows_core::HRESULT;
 
 use super::{Cleanup, invalid_argument};
 use crate::result::{Error, Result};
+
+const RPC_E_WRONG_THREAD: HRESULT = HRESULT(0x8001010Eu32 as i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceAccess {
@@ -162,6 +165,7 @@ impl FileCapability {
 pub struct OwnedResource {
     control: ResourceControl,
     cleanup: Cleanup,
+    owner_thread: Option<ThreadId>,
     capabilities: ResourceCapabilities,
 }
 
@@ -249,7 +253,7 @@ impl OwnedResourceLease<'_> {
 
 impl OwnedResource {
     pub(super) fn new(value: usize, cleanup: Cleanup) -> Self {
-        debug_assert!(value != 0);
+        debug_assert!(!cleanup.is_invalid_sentinel(value));
         debug_assert!(cleanup.owns_resource());
         Self {
             control: ResourceControl {
@@ -258,6 +262,9 @@ impl OwnedResource {
                 active: AtomicUsize::new(0),
             },
             cleanup,
+            owner_thread: cleanup
+                .is_thread_affine()
+                .then(|| std::thread::current().id()),
             capabilities: ResourceCapabilities::default(),
         }
     }
@@ -265,9 +272,9 @@ impl OwnedResource {
     /// Adopts a native resource whose exact ownership and cleanup were
     /// validated by the flat Win32 semantic projection.
     pub unsafe fn adopt(value: usize, cleanup: Cleanup) -> Result<Arc<Self>> {
-        if value == 0 || !cleanup.owns_resource() {
+        if !cleanup.owns_resource() || cleanup.is_invalid_sentinel(value) {
             return Err(invalid_argument(
-                "owned Win32 resource requires a nonzero value and cleanup",
+                "owned Win32 resource requires a valid non-sentinel value and cleanup",
             ));
         }
         Ok(Arc::new(Self::new(value, cleanup)))
@@ -287,6 +294,25 @@ impl OwnedResource {
 
     pub fn cleanup(&self) -> Cleanup {
         self.cleanup
+    }
+
+    pub fn owner_thread(&self) -> Option<ThreadId> {
+        self.owner_thread
+    }
+
+    fn ensure_owner_thread(&self, action: &str) -> windows_core::Result<()> {
+        if let Some(owner) = self.owner_thread
+            && owner != std::thread::current().id()
+        {
+            return Err(windows_core::Error::new(
+                RPC_E_WRONG_THREAD,
+                format!(
+                    "cannot {action} thread-affine Win32 resource ({:?}) from a different OS thread",
+                    self.cleanup
+                ),
+            ));
+        }
+        Ok(())
     }
 
     pub fn file_capability(&self) -> &FileCapability {
@@ -318,6 +344,10 @@ impl OwnedResource {
         &self,
         access: ResourceAccess,
     ) -> Result<OwnedResourceCallGuard<'_>> {
+        if access == ResourceAccess::Consume {
+            self.ensure_owner_thread("consume")
+                .map_err(Error::WindowsError)?;
+        }
         Ok(OwnedResourceCallGuard {
             owner: self,
             value: self.control.lock(access)?,
@@ -355,12 +385,16 @@ impl OwnedResource {
     }
 
     fn close_locked(&self, value: &mut usize) -> windows_core::Result<()> {
+        if *value == 0 {
+            return Ok(());
+        }
         if self.has_async_leases() {
             return Err(windows_core::Error::new(
                 HRESULT(0x800700AAu32 as i32),
                 "cannot close a Win32 resource while asynchronous I/O is pending",
             ));
         }
+        self.ensure_owner_thread("close")?;
         unsafe { self.cleanup.run(*value) }?;
         *value = 0;
         Ok(())
@@ -384,6 +418,18 @@ impl Drop for OwnedResource {
             .value
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
+        if value == 0 {
+            return;
+        }
+        if let Some(owner) = self.owner_thread
+            && owner != std::thread::current().id()
+        {
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] thread-affine Win32 resource cleanup ({:?}) skipped on non-owner OS thread",
+                self.cleanup
+            );
+            return;
+        }
         if let Err(error) = unsafe { self.cleanup.run(value) } {
             crate::diagnostics::stderr_ln!(
                 "[dynwinrt] Win32 resource cleanup failed ({:?}): {error}",

@@ -7,18 +7,21 @@
 //! types do not participate in flat export planning.
 
 use core::ffi::c_void;
+use std::ffi::CStr;
 #[cfg(not(all(windows, target_pointer_width = "32")))]
 use std::ffi::CString;
-use std::sync::Arc;
 #[cfg(all(test, not(all(windows, target_pointer_width = "32"))))]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use libffi::middle::Type as FfiType;
 use libffi::middle::{Arg, Cif, Ret, arg};
 use windows::Win32::Foundation::{
-    CloseHandle, FreeLibrary, GetLastError, HANDLE, HLOCAL, HMODULE, LocalFree,
+    CloseHandle, FreeLibrary, GetLastError, HANDLE, HLOCAL, HMODULE, LocalFree, SetLastError,
 };
 use windows::Win32::Security::Credentials::CredFree;
+use windows::Win32::Storage::FileSystem::FindClose;
+use windows::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
 use windows::Win32::System::Registry::{HKEY, RegCloseKey};
 use windows::Win32::System::Services::{CloseServiceHandle, SC_HANDLE};
 use windows_core::HRESULT;
@@ -58,8 +61,9 @@ pub use result_cleanup::{CallError, CleanupFailure};
 #[doc(hidden)]
 #[path = "win32_module.rs"]
 pub mod module;
+use module::SystemModule;
 #[cfg(not(all(windows, target_pointer_width = "32")))]
-use module::{SystemModule, is_bare_system_module_name};
+use module::is_bare_system_module_name;
 
 #[path = "win32_io.rs"]
 pub mod io;
@@ -70,6 +74,7 @@ pub mod subsystem;
 #[path = "win32_descriptor.rs"]
 pub mod descriptor;
 
+const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
 #[cfg(all(windows, target_pointer_width = "32"))]
 const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
@@ -263,15 +268,178 @@ pub enum Cleanup {
     CloseServiceHandle,
     CoTaskMemFree,
     CredFree,
+    CloseSocket,
+    FindClose,
+    DestroyWindow,
+    DestroyIcon,
+    DeleteObject,
+    DeleteDC,
+    CertCloseStore,
+    UnmapViewOfFile,
+    NetApiBufferFree,
+}
+
+#[derive(Clone, Copy)]
+struct WinsockCleanupApi {
+    closesocket: unsafe extern "system" fn(usize) -> i32,
+    wsa_get_last_error: unsafe extern "system" fn() -> i32,
+}
+
+type BoolHandleCleanupFn = unsafe extern "system" fn(*mut c_void) -> i32;
+type CertCloseStoreFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+type NetApiBufferFreeFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+fn to_windows_error(error: Error) -> windows_core::Error {
+    match error {
+        Error::WindowsError(err) => err,
+        other => windows_core::Error::new(E_FAIL, other.message()),
+    }
+}
+
+fn win32_failure(fallback: &str) -> windows_core::Error {
+    let code = unsafe { GetLastError().0 };
+    if code != 0 {
+        windows_core::Error::from_hresult(hresult_from_win32(code))
+    } else {
+        windows_core::Error::new(E_FAIL, fallback)
+    }
+}
+
+fn resolve_cached<T: Copy>(
+    cache: &OnceLock<T>,
+    load: impl FnOnce() -> windows_core::Result<T>,
+) -> windows_core::Result<T> {
+    if let Some(value) = cache.get() {
+        return Ok(*value);
+    }
+    let saved_last_error = unsafe { GetLastError() };
+    let loaded = load()?;
+    let published = *cache.get_or_init(|| loaded);
+    unsafe { SetLastError(saved_last_error) };
+    Ok(published)
+}
+
+fn resolve_single_export<T: Copy>(
+    cache: &OnceLock<T>,
+    dll: &str,
+    export: &CStr,
+    cast: unsafe fn(*mut c_void) -> T,
+) -> windows_core::Result<T> {
+    resolve_cached(cache, || {
+        let module = unsafe { SystemModule::cached(dll) }.map_err(to_windows_error)?;
+        let address = module.export(export).map_err(to_windows_error)?;
+        Ok(unsafe { cast(address) })
+    })
+}
+
+fn resolve_winsock_cleanup() -> windows_core::Result<WinsockCleanupApi> {
+    static API: OnceLock<WinsockCleanupApi> = OnceLock::new();
+    resolve_cached(&API, || {
+        let module = unsafe { SystemModule::cached("ws2_32.dll") }.map_err(to_windows_error)?;
+        let closesocket = module.export(c"closesocket").map_err(to_windows_error)?;
+        let wsa_get_last_error = module
+            .export(c"WSAGetLastError")
+            .map_err(to_windows_error)?;
+        Ok(WinsockCleanupApi {
+            closesocket: unsafe { std::mem::transmute(closesocket) },
+            wsa_get_last_error: unsafe { std::mem::transmute(wsa_get_last_error) },
+        })
+    })
+}
+
+fn resolve_destroy_window() -> windows_core::Result<BoolHandleCleanupFn> {
+    static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
+    resolve_single_export(&API, "user32.dll", c"DestroyWindow", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_destroy_icon() -> windows_core::Result<BoolHandleCleanupFn> {
+    static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
+    resolve_single_export(&API, "user32.dll", c"DestroyIcon", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_delete_object() -> windows_core::Result<BoolHandleCleanupFn> {
+    static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
+    resolve_single_export(&API, "gdi32.dll", c"DeleteObject", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_delete_dc() -> windows_core::Result<BoolHandleCleanupFn> {
+    static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
+    resolve_single_export(&API, "gdi32.dll", c"DeleteDC", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_cert_close_store() -> windows_core::Result<CertCloseStoreFn> {
+    static API: OnceLock<CertCloseStoreFn> = OnceLock::new();
+    resolve_single_export(&API, "crypt32.dll", c"CertCloseStore", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_net_api_buffer_free() -> windows_core::Result<NetApiBufferFreeFn> {
+    static API: OnceLock<NetApiBufferFreeFn> = OnceLock::new();
+    resolve_single_export(&API, "netapi32.dll", c"NetApiBufferFree", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
 }
 
 impl Cleanup {
-    fn owns_resource(self) -> bool {
-        self != Self::None
+    pub const fn owns_resource(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns whether `value` is a documented invalid handle/sentinel for this
+    /// cleanup kind (`0` for all cleanups; `INVALID_HANDLE_VALUE` / `INVALID_SOCKET`
+    /// = `usize::MAX` for `CloseHandle`, `CloseSocket`, and `FindClose`).
+    pub const fn is_invalid_sentinel(self, value: usize) -> bool {
+        if value == 0 {
+            return true;
+        }
+        matches!(
+            self,
+            Self::CloseHandle | Self::CloseSocket | Self::FindClose
+        ) && value == usize::MAX
+    }
+
+    /// Returns whether this cleanup requires execution on the OS thread that
+    /// created or adopted the resource.
+    pub const fn is_thread_affine(self) -> bool {
+        matches!(self, Self::DestroyWindow)
+    }
+
+    /// Lazily resolves any optional System32 DLL export required by this
+    /// cleanup contract via [`SystemModule`].
+    pub fn resolve(self) -> windows_core::Result<()> {
+        match self {
+            Self::CloseSocket => resolve_winsock_cleanup().map(|_| ()),
+            Self::DestroyWindow => resolve_destroy_window().map(|_| ()),
+            Self::DestroyIcon => resolve_destroy_icon().map(|_| ()),
+            Self::DeleteObject => resolve_delete_object().map(|_| ()),
+            Self::DeleteDC => resolve_delete_dc().map(|_| ()),
+            Self::CertCloseStore => resolve_cert_close_store().map(|_| ()),
+            Self::NetApiBufferFree => resolve_net_api_buffer_free().map(|_| ()),
+            Self::None
+            | Self::CloseHandle
+            | Self::RegCloseKey
+            | Self::LocalFree
+            | Self::GlobalFree
+            | Self::FreeLibrary
+            | Self::CloseServiceHandle
+            | Self::CoTaskMemFree
+            | Self::CredFree
+            | Self::FindClose
+            | Self::UnmapViewOfFile => Ok(()),
+        }
     }
 
     unsafe fn run(self, value: usize) -> windows_core::Result<()> {
-        if value == 0 || self == Self::None {
+        if self == Self::None || self.is_invalid_sentinel(value) {
             return Ok(());
         }
         let result = match self {
@@ -292,9 +460,7 @@ impl Cleanup {
                 if remaining.is_invalid() {
                     Ok(())
                 } else {
-                    Err(windows_core::Error::from_hresult(hresult_from_win32(
-                        unsafe { GetLastError().0 },
-                    )))
+                    Err(win32_failure("LocalFree failed for an owned HLOCAL"))
                 }
             }
             Self::GlobalFree => {
@@ -302,9 +468,7 @@ impl Cleanup {
                 if remaining.is_null() {
                     Ok(())
                 } else {
-                    Err(windows_core::Error::from_hresult(hresult_from_win32(
-                        unsafe { GetLastError().0 },
-                    )))
+                    Err(win32_failure("GlobalFree failed for an owned HGLOBAL"))
                 }
             }
             Self::FreeLibrary => unsafe { FreeLibrary(HMODULE(value as *mut c_void)) },
@@ -321,6 +485,97 @@ impl Cleanup {
                 unsafe { CredFree(value as *const c_void) };
                 Ok(())
             }
+            Self::CloseSocket => resolve_winsock_cleanup().and_then(|api| {
+                if unsafe { (api.closesocket)(value) } == 0 {
+                    Ok(())
+                } else {
+                    let code = unsafe { (api.wsa_get_last_error)() };
+                    if code != 0 {
+                        Err(windows_core::Error::from_hresult(hresult_from_win32(
+                            code as u32,
+                        )))
+                    } else {
+                        Err(windows_core::Error::new(
+                            E_FAIL,
+                            "closesocket failed for an owned SOCKET",
+                        ))
+                    }
+                }
+            }),
+            Self::FindClose => unsafe { FindClose(HANDLE(value as *mut c_void)) }.map_err(|err| {
+                if err.code().0 == 0 {
+                    windows_core::Error::new(E_FAIL, "FindClose failed for an owned search HANDLE")
+                } else {
+                    err
+                }
+            }),
+            Self::DestroyWindow => resolve_destroy_window().and_then(|destroy| {
+                if unsafe { destroy(value as *mut c_void) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure("DestroyWindow failed for an owned HWND"))
+                }
+            }),
+            Self::DestroyIcon => resolve_destroy_icon().and_then(|destroy| {
+                if unsafe { destroy(value as *mut c_void) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure("DestroyIcon failed for an owned HICON"))
+                }
+            }),
+            Self::DeleteObject => resolve_delete_object().and_then(|delete| {
+                if unsafe { delete(value as *mut c_void) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure("DeleteObject failed for an owned GDI object"))
+                }
+            }),
+            Self::DeleteDC => resolve_delete_dc().and_then(|delete| {
+                if unsafe { delete(value as *mut c_void) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure("DeleteDC failed for an owned HDC"))
+                }
+            }),
+            Self::CertCloseStore => resolve_cert_close_store().and_then(|close| {
+                if unsafe { close(value as *mut c_void, 0) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure(
+                        "CertCloseStore failed for an owned HCERTSTORE",
+                    ))
+                }
+            }),
+            Self::UnmapViewOfFile => unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: value as *mut c_void,
+                })
+            }
+            .map_err(|err| {
+                if err.code().0 == 0 {
+                    windows_core::Error::new(
+                        E_FAIL,
+                        "UnmapViewOfFile failed for an owned mapped view",
+                    )
+                } else {
+                    err
+                }
+            }),
+            Self::NetApiBufferFree => resolve_net_api_buffer_free().and_then(|free| {
+                let status = unsafe { free(value as *mut c_void) };
+                if status == 0 {
+                    Ok(())
+                } else if status <= u32::from(u16::MAX) {
+                    Err(windows_core::Error::from_hresult(hresult_from_win32(
+                        status,
+                    )))
+                } else {
+                    Err(windows_core::Error::new(
+                        E_FAIL,
+                        format!("NetApiBufferFree failed with status {status}"),
+                    ))
+                }
+            }),
         };
         #[cfg(test)]
         outcome_tests::record_cleanup(self, value, result.is_ok());
@@ -753,6 +1008,20 @@ impl CallPlan {
             }
             let legacy_surface = contract::LegacySurface::new(&spec, &contract);
             let contract = contract::resolve_with_pointees(&spec, &contract, &pointees)?;
+            spec.return_cleanup.resolve()?;
+            for parameter in &spec.parameters {
+                parameter.cleanup.resolve()?;
+            }
+            for layout in pointees.iter().flatten() {
+                for field in layout.fields() {
+                    field.cleanup.resolve()?;
+                }
+            }
+            for result in &contract.results {
+                for policy in result.policies() {
+                    result_cleanup(*policy).resolve()?;
+                }
+            }
             let module = unsafe { SystemModule::cached(&spec.dll) }?;
             let entry = CString::new(spec.entry_point.as_str())
                 .map_err(|_| invalid_argument("invalid export name"))?;

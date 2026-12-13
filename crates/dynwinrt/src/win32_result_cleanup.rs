@@ -119,10 +119,11 @@ impl ResultOwners {
         let AbiValue::Pointer(pointer) = value else {
             unreachable!("validated owned result is pointer-shaped");
         };
-        if pointer.is_null() {
+        let bits = *pointer as usize;
+        if cleanup.is_invalid_sentinel(bits) {
             return;
         }
-        let resource = Arc::new(OwnedResource::new(*pointer as usize, *cleanup));
+        let resource = Arc::new(OwnedResource::new(bits, *cleanup));
         self.owned.push(OwnedResult {
             target,
             resource,

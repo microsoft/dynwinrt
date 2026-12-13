@@ -270,6 +270,607 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.gdi.apis.createbitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreateBitmap",
+        "name": "CreateBitmap",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "B1B600479475ECD80F9825B85E9A83E247AD5F212B74B8E53D05B55A1E973B82"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createbitmap"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.createcompatiblebitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreateCompatibleBitmap",
+        "name": "CreateCompatibleBitmap",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "E04D6A4B87F5373684EC6B6D72E95D848B6B4FF3C94D5B6DE4F525D2C722DA4A"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createcompatiblebitmap"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.createcompatibledc.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreateCompatibleDC",
+        "name": "CreateCompatibleDC",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "17F6393603740F7222307D9FA43E23CF0CD5AD045997FF5DEC7428C9D18B0871"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-dc"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "delete-dc"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createcompatibledc"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.createpen.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreatePen",
+        "name": "CreatePen",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "6AAA4D6879062D463A75165BB553CBFE82FA084750F607D953D387EE5CFDB8DD"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createpen"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.createrectrgn.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreateRectRgn",
+        "name": "CreateRectRgn",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "3273235F2F387F5DF1A8D4BE7C9046A3941C381812895A188BA0D8C50A2344A5"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createrectrgn"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.createsolidbrush.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "CreateSolidBrush",
+        "name": "CreateSolidBrush",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "C0000D7DBC990B11031A77B540E7060DD54B62DBB6AD7F7093301972B04EDAF8"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-createsolidbrush"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.deletedc.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "DeleteDC",
+        "name": "DeleteDC",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "E8C46958B4E43409AA3423000EC863E6DF3C951C34159F740DBCCA34B727DEF4"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "delete-dc"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-deletedc"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdi.apis.deleteobject.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "GDI32.dll",
+        "entryPoint": "DeleteObject",
+        "name": "DeleteObject",
+        "namespace": "Windows.Win32.Graphics.Gdi",
+        "sourceFingerprint": "5513EBCFAF10CD2778FEA41B0416532599BBD7AA323B77521DDCE95FFAA7648E"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "delete-object"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-deleteobject"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.accept.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "accept",
+        "name": "accept",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "1416EF84076CFF42A9A946B6B713D4B3D05F9F0F2267C2250FE9C4DBDA794BDA"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-accept"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.closesocket.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "closesocket",
+        "name": "closesocket",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "E8CB70D64F001D41048217C65E50B93D9E8176DB8887FFC3808578D56EF05E25"
+      },
+      "contracts": [
+        {
+          "kind": "return-status",
+          "status": "zero"
+        },
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "close-socket"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock/nf-winsock-closesocket"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.socket.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "socket",
+        "name": "socket",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "7E1BE4BC544AAB7B61ADAA25D4CC1930D6339E9E48A3E49843C5D4711B0BCEC9"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-socket"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.wsasocketa.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "WSASocketA",
+        "name": "WSASocketA",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "CDAD69DBE9358E64EBC1C931D85B72A9E4AFFC394577969A2C5470EDA3B36DBE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.wsasocketw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "WSASocketW",
+        "name": "WSASocketW",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "B70A0F5E50D343156FEF028D25E47642D8F36524B6BC0ECCA85D82FC8AA764F2"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.certclosestore.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CertCloseStore",
+        "name": "CertCloseStore",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "5675048D26E77A982AF15CC9BDA7CBD4548B79D095A1B0CD8CA4282F2A383560"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "cert-close-store"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certclosestore"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.certduplicatestore.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CertDuplicateStore",
+        "name": "CertDuplicateStore",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "754276E599E95D0D75060A54CEA2A3C870AABDF4CB87BF4F5A3BA80223AC51D3"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "cert-close-store"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certduplicatestore"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.certopensystemstorea.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CertOpenSystemStoreA",
+        "name": "CertOpenSystemStoreA",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "3BF26E9997FFD2C08C18385E29E81E41815C79BA4CB6D488D1ACE179CCFFB98F"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "cert-close-store"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certopensystemstorea"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.certopensystemstorew.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CertOpenSystemStoreW",
+        "name": "CertOpenSystemStoreW",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "533217C86B5C221DA728B00B23E2DB6F4045C6D6CFFD0835C1F2B82AA9A7F8A9"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "cert-close-store"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certopensystemstorew"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.storage.filesystem.apis.createfilea.v1",
       "selector": {
         "architectures": 7,
@@ -289,13 +890,20 @@
         {
           "kind": "result-contract",
           "contract": {
-            "target": { "kind": "return" },
+            "target": {
+              "kind": "return"
+            },
             "onSuccess": {
               "kind": "defined",
-              "ownership": { "kind": "owned", "cleanup": "close-handle" },
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-handle"
+              },
               "delivery": "deliver"
             },
-            "onFailure": { "kind": "undefined" },
+            "onFailure": {
+              "kind": "undefined"
+            },
             "overrides": []
           }
         }
@@ -327,13 +935,20 @@
         {
           "kind": "result-contract",
           "contract": {
-            "target": { "kind": "return" },
+            "target": {
+              "kind": "return"
+            },
             "onSuccess": {
               "kind": "defined",
-              "ownership": { "kind": "owned", "cleanup": "close-handle" },
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-handle"
+              },
               "delivery": "deliver"
             },
-            "onFailure": { "kind": "undefined" },
+            "onFailure": {
+              "kind": "undefined"
+            },
             "overrides": []
           }
         }
@@ -342,6 +957,194 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.storage.filesystem.apis.findclose.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "FindClose",
+        "name": "FindClose",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "D989946C4154C2B3E70E9292455C37A79780314F9A27AA10AFC710D9FC0F300D"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "find-close"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findclose"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "fileapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.storage.filesystem.apis.findfirstfilea.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "FindFirstFileA",
+        "name": "FindFirstFileA",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "50344F6F09A47E73EB8EA95EB62876FC19496D90FAFFB1AE36008CB6CF9E3806"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "find-close"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "find-close"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilea"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "fileapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.storage.filesystem.apis.findfirstfilew.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "FindFirstFileW",
+        "name": "FindFirstFileW",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "8DCD474F735371F58FD0D35E3720D05B30DA9A421EF567DECB95BBB03EFE36C3"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "find-close"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "find-close"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "fileapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.storage.filesystem.apis.findnextfilea.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "FindNextFileA",
+        "name": "FindNextFileA",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "70F358D3566C90F1057E4DEF3F4C7AF55EA8E2FCFC9D9486E718D856AB7DC099"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-resource-input",
+          "parameter": 0,
+          "cleanup": "find-close"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findnextfilea"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "fileapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.storage.filesystem.apis.findnextfilew.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "FindNextFileW",
+        "name": "FindNextFileW",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "344B930F70096EB2ABED1DC19FC5872DCA76D0AB0C20D6C190D873892FC0DD63"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-resource-input",
+          "parameter": 0,
+          "cleanup": "find-close"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findnextfilew"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "fileapi.h"
         }
       ]
     },
@@ -687,6 +1490,64 @@
       ]
     },
     {
+      "id": "windows.win32.system.memory.apis.createfilemappinga.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "CreateFileMappingA",
+        "name": "CreateFileMappingA",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "B8B139C9EFED60DE81D9197A000F852B5B3975F23E39EF1420FD790893F59D76"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-createfilemappinga"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winbase.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.createfilemappingw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "CreateFileMappingW",
+        "name": "CreateFileMappingW",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "D6CAB70F00C132C102B5D956C4EF627A53FDD705ADBD399F9566AE9848A1FC81"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.system.memory.apis.globalalloc.v1",
       "selector": {
         "architectures": 7,
@@ -733,6 +1594,182 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-localalloc"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.mapviewoffile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "MapViewOfFile",
+        "name": "MapViewOfFile",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "B982F1861811EFAA95A312A138153F485231F125ECE6D2DB49E1B4810EEE8CDC"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "unmap-view-of-file"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.mapviewoffilefromapp.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "MapViewOfFileFromApp",
+        "name": "MapViewOfFileFromApp",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "EFA9147043269062F9147366149E18AC59183A033B838B51603EA3480CF092E2"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "unmap-view-of-file"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffilefromapp"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.openfilemappinga.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "OpenFileMappingA",
+        "name": "OpenFileMappingA",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "333E4BB39E9B071F2328FF2B97EE1E730B8865A211707686273176AB4EB34CC3"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-openfilemappinga"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winbase.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.openfilemappingw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "OpenFileMappingW",
+        "name": "OpenFileMappingW",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "EE8EA5EF776206280D7247B25C2A87AB70B31A4A7C8A1543237803C269C92AE6"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-openfilemappingw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.unmapviewoffile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "UnmapViewOfFile",
+        "name": "UnmapViewOfFile",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "3DB06187FB67A73750B53409968973B1789566E653B30462FDEA59EC4E37A60F"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "unmap-view-of-file"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.memory.apis.unmapviewoffileex.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "UnmapViewOfFileEx",
+        "name": "UnmapViewOfFileEx",
+        "namespace": "Windows.Win32.System.Memory",
+        "sourceFingerprint": "19E8ACF76613A2A12C1DEC67D2D871F361C0EDB77CFE65CFAECAAB3A1D9B5608"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "unmap-view-of-file"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffileex"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
         }
       ]
     },
@@ -2500,6 +3537,36 @@
       ]
     },
     {
+      "id": "windows.win32.system.threading.apis.openprocesstoken.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "OpenProcessToken",
+        "name": "OpenProcessToken",
+        "namespace": "Windows.Win32.System.Threading",
+        "sourceFingerprint": "2CC1B8C95EBEE10A38C1C6EE09FCE2C3212F2AF7AAB82D337E9E2772E8A2D5EA"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocesstoken"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "processthreadsapi.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.system.threading.apis.opensemaphorew.v1",
       "selector": {
         "architectures": 7,
@@ -2546,6 +3613,36 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openthread"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.threading.apis.openthreadtoken.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "OpenThreadToken",
+        "name": "OpenThreadToken",
+        "namespace": "Windows.Win32.System.Threading",
+        "sourceFingerprint": "9BB4420E8BDACCAED3ABF2FB703F7A38F028907294C0D939F8A4DA217A7AE64F"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "close-handle"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openthreadtoken"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "processthreadsapi.h"
         }
       ]
     },
@@ -2700,6 +3797,193 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.copyicon.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CopyIcon",
+        "name": "CopyIcon",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "8BFEDE1401B9DD292571B7914480575E84D9F6E21558D614A886D0EFBAF03DDB"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "destroy-icon"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-copyicon"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexa.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CreateWindowExA",
+        "name": "CreateWindowExA",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "5FD1DF68FF7F6B9B3E82DB8896016555CDC7250556DD355F40DA20BA578E911C"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "destroy-window"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "destroy-window"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CreateWindowExW",
+        "name": "CreateWindowExW",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "D6C7960C921056D6E54E9D6E4597EB8A2A67A631CDEA457CFACCCD8D7693729E"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "destroy-window"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "destroy-window"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.destroyicon.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "DestroyIcon",
+        "name": "DestroyIcon",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "DAF7386F0078F1ED85F5B7FF2A632636012BA570AFCCEA645A55573F203251BD"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "destroy-icon"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroyicon"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.destroywindow.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "DestroyWindow",
+        "name": "DestroyWindow",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "E717DC15F7824E236B1284347D00D4153A7F534772E8036EF9798721C127C860"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "destroy-window"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroywindow"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
         }
       ]
     }
