@@ -1,7 +1,17 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
-"""Safe user-facing Flat Win32 runtime surface for ``dynwinrt``."""
+"""Safe user-facing Flat Win32 runtime surface for ``dynwinrt``.
+
+Safe byte-buffer helpers accept only exact built-in ``bytes``, ``bytearray``,
+or nested ``memoryview`` chains backed by exact ``bytes``/``bytearray``.
+Writable outputs are staged into owned 8-byte-aligned native buffers during
+GIL-released Win32 calls and copied back inside the root ``bytearray`` critical
+section. Concurrent Python mutations through sibling ``memoryview`` aliases on
+the same ``bytearray`` while a Win32 call is in flight are unsynchronized in
+CPython itself (standard CPython ``bytearray``/``memoryview`` semantics) and
+must be avoided by callers.
+"""
 
 from __future__ import annotations
 

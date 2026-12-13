@@ -1715,10 +1715,97 @@ def test_nested_memoryview_peeling_and_writable_staging_copyback():
                 server.close()
 
 
-def test_third_party_pep3118_exporter_rejected_on_safe_paths():
+def test_overlapping_writable_buffers_rejected_before_dispatch():
+    get_system_times = win32_abi.bind(
+        {
+            "dll": "kernel32.dll",
+            "entry_point": "GetSystemTimes",
+            "parameters": [
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+            ],
+            "return_type": "bool32",
+            "success_rule": "returnNonZero",
+            "capture_last_error": True,
+        }
+    )
+
+    # Disjoint slices of the same bytearray succeed and populate all 3 FILETIMEs
+    buf = bytearray(24)
+    with memoryview(buf) as mv:
+        s0, s1, s2 = mv[0:8], mv[8:16], mv[16:24]
+        res = get_system_times.invoke(
+            [
+                DynWin32.writable_data_pointer(s0),
+                DynWin32.writable_data_pointer(s1),
+                DynWin32.writable_data_pointer(s2),
+            ]
+        )
+        assert res.succeeded is True
+        idle = int.from_bytes(buf[0:8], "little")
+        kernel = int.from_bytes(buf[8:16], "little")
+        user = int.from_bytes(buf[16:24], "little")
+        assert idle > 0 and kernel > 0 and user > 0
+
+        # Overlapping slices fail closed with ValueError BEFORE touching native code
+        sentinel = bytes([0xCC] * 24)
+        buf[:] = sentinel
+        overlap0, overlap1, disjoint2 = mv[0:8], mv[4:12], mv[16:24]
+        with pytest.raises(
+            ValueError,
+            match="overlapping writable buffers are not allowed in a single Win32 call",
+        ):
+            get_system_times.invoke(
+                [
+                    DynWin32.writable_data_pointer(overlap0),
+                    DynWin32.writable_data_pointer(overlap1),
+                    DynWin32.writable_data_pointer(disjoint2),
+                ]
+            )
+        assert bytes(buf) == sentinel
+
+        # Identical bytearray passed twice as writable output also fails closed
+        with pytest.raises(
+            ValueError,
+            match="overlapping writable buffers are not allowed in a single Win32 call",
+        ):
+            get_system_times.invoke(
+                [
+                    DynWin32.writable_data_pointer(s0),
+                    DynWin32.writable_data_pointer(s0),
+                    DynWin32.null_pointer(),
+                ]
+            )
+        assert bytes(buf) == sentinel
+
+        # Writable buffer overlapping an unsafe raw_pointer on the same bytes fails closed
+        with pytest.raises(
+            ValueError,
+            match="overlapping writable buffers are not allowed in a single Win32 call",
+        ):
+            get_system_times.invoke(
+                [
+                    DynWin32.writable_data_pointer(s0),
+                    DynWin32Unsafe.raw_pointer(mv[4:12]),
+                    DynWin32.null_pointer(),
+                ]
+            )
+        assert bytes(buf) == sentinel
+
+
+def test_third_party_pep3118_exporter_and_subclasses_rejected_on_safe_paths():
+    class SubBytes(bytes):
+        pass
+
+    class SubByteArray(bytearray):
+        pass
+
     exporters: list[object] = [
         array.array("B", [1, 2, 3, 4, 5, 6, 7, 8]),
         ctypes.create_string_buffer(16),
+        SubBytes(b"0123456789abcdef"),
+        SubByteArray(16),
     ]
     if sys.version_info >= (3, 12):
 
@@ -1729,7 +1816,16 @@ def test_third_party_pep3118_exporter_rejected_on_safe_paths():
             def __buffer__(self, flags: int) -> memoryview:
                 return memoryview(self._buf)
 
+        class SpoofingByteArray(bytearray):
+            def __init__(self) -> None:
+                super().__init__(16)
+                self._other = bytearray(b"X" * 32)
+
+            def __buffer__(self, flags: int) -> memoryview:
+                return memoryview(self._other)
+
         exporters.append(CustomExporter())
+        exporters.append(SpoofingByteArray())
 
     create_event = _bind_create_event(owned=True)
     ev = DynWin32.to_resource(
@@ -1764,7 +1860,7 @@ def test_third_party_pep3118_exporter_rejected_on_safe_paths():
                 DynWin32.begin_write_file(ev, exporter)  # type: ignore[arg-type]
             with pytest.raises(TypeError):
                 DynWin32NativeStruct(POINT_DESCRIPTOR, exporter)  # type: ignore[arg-type]
-            # Even wrapped in nested memoryviews, third-party root is still rejected
+            # Even wrapped in nested memoryviews, non-exact/third-party roots are rejected
             with memoryview(exporter) as mv1:  # type: ignore[arg-type]
                 with memoryview(mv1) as mv2:
                     with pytest.raises(TypeError):
@@ -1774,35 +1870,34 @@ def test_third_party_pep3118_exporter_rejected_on_safe_paths():
 
 
 def test_gc_breaks_carrier_cycles_for_value_and_overlapped_op():
+    # 1. DynWin32.writable_data_pointer exposes its exact bytearray via tp_traverse
+    ba_safe = bytearray(32)
+    safe_val = DynWin32.writable_data_pointer(ba_safe)
+    assert any(ref is ba_safe for ref in gc.get_referents(safe_val))
+    del safe_val, ba_safe
+
+    # 2. bytearray subclass holding its own DynWin32Unsafe.raw_pointer carrier collects cleanly
     class CyclicByteArray(bytearray):
         carrier: object
 
-    # 1. bytearray subclass holding its own DynWin32.writable_data_pointer carrier
-    ba1 = CyclicByteArray(32)
-    ba1.carrier = DynWin32.writable_data_pointer(ba1)
-    ref1 = weakref.ref(ba1)
-    del ba1
+    ba_unsafe = CyclicByteArray(32)
+    ba_unsafe.carrier = DynWin32Unsafe.raw_pointer(ba_unsafe)
+    assert any(ref is ba_unsafe for ref in gc.get_referents(ba_unsafe.carrier))
+    ref_unsafe = weakref.ref(ba_unsafe)
+    del ba_unsafe
     gc.collect()
-    assert ref1() is None
+    assert ref_unsafe() is None
 
-    # 2. bytearray subclass holding its own DynWin32Unsafe.raw_pointer carrier
-    ba2 = CyclicByteArray(32)
-    ba2.carrier = DynWin32Unsafe.raw_pointer(ba2)
-    ref2 = weakref.ref(ba2)
-    del ba2
-    gc.collect()
-    assert ref2() is None
-
-    # 3. bytearray subclass holding its own unstarted DynWin32OverlappedOperation
+    # 3. DynWin32OverlappedOperation exposes its target buffer via tp_traverse and
+    #    releases its async lease cleanly when GC'd
     server, client = _create_connected_overlapped_pipe_pair()
     try:
-        ba3 = CyclicByteArray(32)
-        ba3.carrier = DynWin32.begin_read_file(server, ba3)
+        ba_io = bytearray(32)
+        op = DynWin32.begin_read_file(server, ba_io)
         assert server.busy is True
-        ref3 = weakref.ref(ba3)
-        del ba3
+        assert any(ref is ba_io for ref in gc.get_referents(op))
+        del op, ba_io
         gc.collect()
-        assert ref3() is None
         assert server.busy is False
     finally:
         client.close()
@@ -1827,13 +1922,19 @@ def test_unclosed_event_loop_dropped_after_overlapped_completion_is_gc_collected
         assert len(getattr(loop, "_ready")) >= 1
 
         # Drop the unclosed loop and future without running or closing the loop.
+        # `call_soon_threadsafe` appends to `loop._ready` before `_write_to_self()`
+        # returns on the relay thread, so give the relay frame a bounded window
+        # to finish unwinding before asserting GC collection.
         loop_ref = weakref.ref(loop)
         fut_ref = weakref.ref(fut)
         del fut, read_op, rx, loop
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ResourceWarning)
-            for _ in range(3):
+            gc_deadline = time.monotonic() + 3.0
+            while (loop_ref() is not None or server.busy) and time.monotonic() < gc_deadline:
                 gc.collect()
+                if loop_ref() is not None or server.busy:
+                    time.sleep(0.01)
 
         assert loop_ref() is None, "Unclosed asyncio event loop was retained by IOCP callback"
         assert fut_ref() is None

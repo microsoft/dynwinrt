@@ -12,13 +12,27 @@
 //! All `#[pyclass]` types are `frozen` and safe under free-threaded CPython
 //! (`gil_used = false`), and all native Win32 calls, handle cleanups, and
 //! subsystem transitions run under `py.detach(...)` (releasing the GIL).
+//!
+//! ## Buffer concurrency semantics
+//!
+//! Safe byte-buffer inputs require exact built-in `bytes`, `bytearray`, or
+//! nested `memoryview` chains backed by exact `bytes`/`bytearray` (rejecting
+//! subclasses and third-party PEP 3118 exporters). Writable outputs are staged
+//! into owned 8-byte-aligned native buffers during `py.detach(...)` so native
+//! Win32 code never writes directly into Python memory, and copies to/from
+//! mutable Python buffers run inside the root `bytearray` critical section via
+//! `AtomicU8` (`Ordering::Relaxed`). Concurrent Python mutations through
+//! sibling `memoryview` aliases on the same `bytearray` during an active Win32
+//! call are unsynchronized in CPython itself (matching standard CPython
+//! `bytearray`/`memoryview` and `file.readinto` semantics); callers must not
+//! mutate aliased views while a Win32 call on that buffer is in flight.
 
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit, size_of};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dynwinrt::win32::descriptor::{
@@ -73,22 +87,24 @@ pub(crate) struct AlignedSnapshot {
 }
 
 impl AlignedSnapshot {
-    fn from_slice(src: &[u8]) -> PyResult<Self> {
-        let word_len = src.len().div_ceil(size_of::<u64>()).max(1);
+    fn zeroed(byte_len: usize) -> PyResult<Self> {
+        let word_len = byte_len.div_ceil(size_of::<u64>()).max(1);
         let mut words = Vec::new();
         words
             .try_reserve_exact(word_len)
             .map_err(|_| PyMemoryError::new_err("Unable to allocate Win32 buffer snapshot"))?;
         words.resize(word_len, 0u64);
+        Ok(Self { words, byte_len })
+    }
+
+    fn from_slice(src: &[u8]) -> PyResult<Self> {
+        let mut out = Self::zeroed(src.len())?;
         if !src.is_empty() {
             unsafe {
-                ptr::copy_nonoverlapping(src.as_ptr(), words.as_mut_ptr().cast::<u8>(), src.len());
+                ptr::copy_nonoverlapping(src.as_ptr(), out.as_mut_byte_ptr(), src.len());
             }
         }
-        Ok(Self {
-            words,
-            byte_len: src.len(),
-        })
+        Ok(out)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -105,6 +121,47 @@ impl AlignedSnapshot {
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut c_void {
         self.words.as_mut_ptr().cast::<c_void>()
+    }
+
+    fn as_mut_byte_ptr(&mut self) -> *mut u8 {
+        self.words.as_mut_ptr().cast::<u8>()
+    }
+}
+
+/// Copies `len` bytes from a pinned Python buffer into an owned 8-byte-aligned
+/// `AlignedSnapshot` using relaxed `AtomicU8` loads so Rust never constructs a
+/// `&[u8]` slice over potentially aliased mutable Python memory (e.g. sibling
+/// `memoryview` aliases on free-threaded CPython).
+///
+/// # Safety
+///
+/// `src` must point to at least `len` readable bytes kept pinned by an active
+/// `PyBufferGuard` for the duration of this call.
+unsafe fn copy_from_python_buffer_atomic(src: *const u8, len: usize) -> PyResult<AlignedSnapshot> {
+    let mut dst = AlignedSnapshot::zeroed(len)?;
+    if len > 0 {
+        let dst_ptr = dst.as_mut_byte_ptr();
+        for i in 0..len {
+            let byte = unsafe { (&*src.add(i).cast::<AtomicU8>()).load(Ordering::Relaxed) };
+            unsafe { dst_ptr.add(i).write(byte) };
+        }
+    }
+    Ok(dst)
+}
+
+/// Copies `src` into a pinned writable Python buffer using relaxed `AtomicU8`
+/// stores so Rust never constructs a `&mut [u8]` slice over potentially aliased
+/// mutable Python memory.
+///
+/// # Safety
+///
+/// `dst` must point to at least `src.len()` writable bytes kept pinned by an
+/// active `PyBufferGuard` for the duration of this call.
+unsafe fn copy_into_python_buffer_atomic(dst: *mut u8, src: &[u8]) {
+    for (i, &byte) in src.iter().enumerate() {
+        unsafe {
+            (&*dst.add(i).cast::<AtomicU8>()).store(byte, Ordering::Relaxed);
+        }
     }
 }
 
@@ -199,9 +256,10 @@ impl Drop for PyBufferGuard<'_> {
     }
 }
 
-/// Peels nested `memoryview` chains all the way down to the root backing object
-/// and requires a synchronized built-in backing (`bytes` or `bytearray`; strictly
-/// `bytearray` when `require_writable_backing` is true). Rejects arbitrary
+/// Peels nested exact `memoryview` chains all the way down to the root backing
+/// object and requires an exact built-in backing (`bytes` or `bytearray`;
+/// strictly exact `bytearray` when `require_writable_backing` is true).
+/// Rejects subclasses (which may override `__buffer__`) and arbitrary
 /// third-party PEP 3118 exporters with `TypeError` on safe buffer paths.
 fn resolve_safe_buffer_root<'py>(
     obj: &Bound<'py, PyAny>,
@@ -210,7 +268,7 @@ fn resolve_safe_buffer_root<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let mut current = obj.clone();
     let mut depth = 0usize;
-    while current.is_instance_of::<PyMemoryView>() {
+    while current.is_exact_instance_of::<PyMemoryView>() {
         depth += 1;
         if depth > MAX_MEMORYVIEW_NESTING {
             return Err(PyValueError::new_err(format!(
@@ -227,21 +285,21 @@ fn resolve_safe_buffer_root<'py>(
     }
 
     if require_writable_backing {
-        if current.is_instance_of::<PyByteArray>() {
+        if current.is_exact_instance_of::<PyByteArray>() {
             return Ok(current);
         }
         return Err(PyTypeError::new_err(format!(
-            "{name}: expected bytearray or a writable memoryview backed by bytearray, not {}",
+            "{name}: expected exact bytearray or a writable memoryview backed by exact bytearray (subclasses and third-party exporters are unsupported on safe Win32 paths), not {}",
             current.get_type().name()?
         )));
     }
 
-    if current.is_instance_of::<PyBytes>() || current.is_instance_of::<PyByteArray>() {
+    if current.is_exact_instance_of::<PyBytes>() || current.is_exact_instance_of::<PyByteArray>() {
         return Ok(current);
     }
 
     Err(PyTypeError::new_err(format!(
-        "{name}: expected bytes, bytearray, or a memoryview backed by bytes/bytearray (arbitrary third-party buffer exporters are unsupported on safe Win32 paths), not {}",
+        "{name}: expected exact bytes, bytearray, or a memoryview backed by exact bytes/bytearray (subclasses and third-party exporters are unsupported on safe Win32 paths), not {}",
         current.get_type().name()?
     )))
 }
@@ -258,10 +316,10 @@ fn with_buffer_root_critical_section<R>(
     }
 }
 
-/// Safely snapshots a read-only 1D contiguous built-in byte buffer (`bytes`,
-/// `bytearray`, or nested `memoryview` backed by `bytes`/`bytearray`) inside a
-/// free-threaded critical section on the root backing object into an 8-byte
-/// aligned owned Rust buffer.
+/// Safely snapshots a read-only 1D contiguous exact built-in byte buffer
+/// (`bytes`, `bytearray`, or nested `memoryview` backed by `bytes`/`bytearray`)
+/// inside a free-threaded critical section on the root backing object into an
+/// 8-byte-aligned owned Rust buffer.
 pub(crate) fn snapshot_readonly_buffer(
     _py: Python<'_>,
     obj: &Bound<'_, PyAny>,
@@ -281,19 +339,14 @@ pub(crate) fn snapshot_readonly_buffer(
     let root = resolve_safe_buffer_root(obj, name, false)?;
     let guard = PyBufferGuard::acquire(obj, ffi::PyBUF_ND | ffi::PyBUF_STRIDES, name)?;
     let len = guard.validate_1d_contiguous_bytes(name, max_bytes, false)?;
-    with_buffer_root_critical_section(obj, &root, || {
-        let slice = if len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(guard.buf_ptr().cast::<u8>(), len) }
-        };
-        AlignedSnapshot::from_slice(slice)
+    with_buffer_root_critical_section(obj, &root, || unsafe {
+        copy_from_python_buffer_atomic(guard.buf_ptr().cast::<u8>(), len)
     })
 }
 
-/// Validates a writable 1D contiguous byte buffer (`bytearray` or nested
-/// writable `memoryview` backed by `bytearray`) eagerly at value construction
-/// time and returns its measured byte length.
+/// Validates a writable 1D contiguous byte buffer (exact `bytearray` or nested
+/// writable `memoryview` backed by exact `bytearray`) eagerly at value
+/// construction time and returns its measured byte length.
 pub(crate) fn validate_writable_buffer(
     obj: &Bound<'_, PyAny>,
     name: &str,
@@ -328,6 +381,17 @@ struct StagedWritableCommit<'py> {
 }
 
 impl StagedWritableCommit<'_> {
+    fn physical_range(&self) -> PyResult<Option<(usize, usize)>> {
+        if self.staged_len == 0 {
+            return Ok(None);
+        }
+        let start = self.guard.buf_ptr() as usize;
+        let end = start.checked_add(self.staged_len).ok_or_else(|| {
+            PyBufferError::new_err("writable_data_pointer(): buffer address range overflow")
+        })?;
+        Ok(Some((start, end)))
+    }
+
     fn commit_from(&self, snapshot: &AlignedSnapshot) -> PyResult<()> {
         with_buffer_root_critical_section(&self.target, &self.root, || {
             let current_len = self.guard.len();
@@ -339,10 +403,9 @@ impl StagedWritableCommit<'_> {
             }
             if self.staged_len > 0 {
                 unsafe {
-                    ptr::copy_nonoverlapping(
-                        snapshot.as_bytes().as_ptr(),
+                    copy_into_python_buffer_atomic(
                         self.guard.buf_ptr().cast::<u8>(),
-                        self.staged_len,
+                        snapshot.as_bytes(),
                     );
                 }
             }
@@ -351,10 +414,10 @@ impl StagedWritableCommit<'_> {
     }
 }
 
-/// Acquires ONE locked `PyBuffer` export on a synchronized writable buffer,
-/// checks that it did not shrink below `expected_len`, and snapshots its bytes
-/// inside the root `bytearray` critical section into an 8-byte-aligned owned
-/// native staging buffer.
+/// Acquires ONE locked `PyBuffer` export on a synchronized exact-`bytearray`
+/// writable buffer, checks that it did not shrink below `expected_len`, and
+/// snapshots its bytes inside the root `bytearray` critical section into an
+/// 8-byte-aligned owned native staging buffer using relaxed `AtomicU8` loads.
 fn stage_writable_buffer<'py>(
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -379,12 +442,7 @@ fn stage_writable_buffer<'py>(
                 "{name}: writable buffer length changed concurrently during staging"
             )));
         }
-        let slice = if staged_len == 0 {
-            &[]
-        } else {
-            unsafe { std::slice::from_raw_parts(guard.buf_ptr().cast::<u8>(), staged_len) }
-        };
-        AlignedSnapshot::from_slice(slice)
+        unsafe { copy_from_python_buffer_atomic(guard.buf_ptr().cast::<u8>(), staged_len) }
     })?;
     Ok((
         snapshot,
@@ -400,15 +458,20 @@ fn stage_writable_buffer<'py>(
 fn pin_any_buffer<'py>(
     obj: &Bound<'py, PyAny>,
     name: &str,
-) -> PyResult<(*mut c_void, PyBufferGuard<'py>)> {
+) -> PyResult<(*mut c_void, usize, PyBufferGuard<'py>)> {
     let guard = PyBufferGuard::acquire(obj, ffi::PyBUF_ND | ffi::PyBUF_STRIDES, name)?;
-    let _len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, false)?;
-    Ok((guard.buf_ptr(), guard))
+    let len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, false)?;
+    Ok((guard.buf_ptr(), len, guard))
+}
+
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 
 /// Copies completed OVERLAPPED read bytes into a caller-provided writable
-/// Python buffer (`bytearray` or nested writable `memoryview` backed by
-/// `bytearray`) inside a free-threaded critical section on the root backing.
+/// Python buffer (exact `bytearray` or nested writable `memoryview` backed by
+/// exact `bytearray`) inside a free-threaded critical section on the root
+/// backing using relaxed `AtomicU8` stores.
 pub(crate) fn copy_into_writable_buffer(
     _py: Python<'_>,
     target: &Bound<'_, PyAny>,
@@ -437,7 +500,7 @@ pub(crate) fn copy_into_writable_buffer(
         }
         if !src.is_empty() {
             unsafe {
-                ptr::copy_nonoverlapping(src.as_ptr(), guard.buf_ptr().cast::<u8>(), src.len());
+                copy_into_python_buffer_atomic(guard.buf_ptr().cast::<u8>(), src);
             }
         }
         Ok(())
@@ -2500,6 +2563,8 @@ impl DynWin32Function {
         // call leases BEFORE dropping all PyRef borrows and detaching.
         let mut staged_outputs: Vec<(usize, AlignedSnapshot)> = Vec::new();
         let mut staged_commits: Vec<StagedWritableCommit<'_>> = Vec::new();
+        let mut writable_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut unsafe_ranges: Vec<(usize, usize)> = Vec::new();
         let mut pinned_unsafe_buffers: Vec<PyBufferGuard<'_>> = Vec::new();
         let mut retained_bytes: Vec<Arc<Win32OwnedBytes>> = Vec::new();
         let mut retained_slots: Vec<Arc<usize>> = Vec::new();
@@ -2567,6 +2632,20 @@ impl DynWin32Function {
                         "writable_data_pointer()",
                         expected_len,
                     )?;
+                    if let Some(range) = commit.physical_range()? {
+                        if writable_ranges
+                            .iter()
+                            .any(|&other| ranges_overlap(range, other))
+                            || unsafe_ranges
+                                .iter()
+                                .any(|&other| ranges_overlap(range, other))
+                        {
+                            return Err(PyValueError::new_err(
+                                "overlapping writable buffers are not allowed in a single Win32 call",
+                            ));
+                        }
+                        writable_ranges.push(range);
+                    }
                     staged_outputs.push((index, snapshot));
                     staged_commits.push(commit);
                     // Pointer is populated inside `py.detach` after the staging
@@ -2574,7 +2653,23 @@ impl DynWin32Function {
                     values.push(dynwinrt::win32::Value::Pointer(ptr::null_mut()));
                 }
                 ExtractedOwner::UnsafeBuffer(buffer) => {
-                    let (ptr, guard) = pin_any_buffer(buffer.bind(py), "raw_pointer()")?;
+                    let (ptr, len, guard) = pin_any_buffer(buffer.bind(py), "raw_pointer()")?;
+                    if len > 0 {
+                        let start = ptr as usize;
+                        let end = start.checked_add(len).ok_or_else(|| {
+                            PyBufferError::new_err("raw_pointer(): buffer address range overflow")
+                        })?;
+                        let range = (start, end);
+                        if writable_ranges
+                            .iter()
+                            .any(|&other| ranges_overlap(range, other))
+                        {
+                            return Err(PyValueError::new_err(
+                                "overlapping writable buffers are not allowed in a single Win32 call",
+                            ));
+                        }
+                        unsafe_ranges.push(range);
+                    }
                     pinned_unsafe_buffers.push(guard);
                     values.push(dynwinrt::win32::Value::Pointer(ptr));
                 }
@@ -3762,7 +3857,7 @@ impl DynWin32Unsafe {
                 )?;
                 return Ok(guard.buf_ptr() as usize);
             }
-            let (ptr, _guard) = pin_any_buffer(bound, "DynWin32Unsafe.pointer_address()")?;
+            let (ptr, _len, _guard) = pin_any_buffer(bound, "DynWin32Unsafe.pointer_address()")?;
             return Ok(ptr as usize);
         }
         match &*value.value {
