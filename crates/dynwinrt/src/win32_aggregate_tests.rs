@@ -1036,3 +1036,119 @@ fn untyped_pointer_dispatch_fails_closed_while_raw_cleanup_is_pending() {
         assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
     }
 }
+
+#[test]
+fn thread_affine_cleanups_are_rejected_as_owned_aggregate_output_fields() {
+    let width = size_of::<usize>();
+    // 1. NativeAggregatePointerLayout::new rejects Cleanup::DestroyWindow directly.
+    let layout_err = NativeAggregatePointerLayout::new(
+        "OwnedHwndAggregate".into(),
+        width,
+        width,
+        vec![AggregateResultField {
+            name: "hwnd".into(),
+            offset: 0,
+            typ: Type::Handle,
+            cleanup: Cleanup::DestroyWindow,
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        layout_err
+            .message()
+            .contains("thread-affine callback-capable cleanups"),
+        "{}",
+        layout_err.message()
+    );
+
+    // 2. CallPlan::new_with_contract_and_pointees rejects DestroyWindow on an AggregateField
+    //    ResultContract across on_success, on_failure, and overrides!
+    let plain_layout = NativeAggregatePointerLayout::new(
+        "PlainHwndAggregate".into(),
+        width,
+        width,
+        vec![AggregateResultField {
+            name: "hwnd".into(),
+            offset: 0,
+            typ: Type::Handle,
+            cleanup: Cleanup::None,
+        }],
+    )
+    .unwrap();
+    let owned_hwnd = ResultPolicy::delivered(ResultOwnership::Owned {
+        cleanup: dynwinrt_win32_contracts::Cleanup::DestroyWindow,
+    });
+    let borrowed = ResultPolicy::delivered(ResultOwnership::Borrowed {});
+    for (label, field_contract) in [
+        (
+            "on_success",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: owned_hwnd,
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            },
+        ),
+        (
+            "on_failure",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: borrowed,
+                on_failure: owned_hwnd,
+                overrides: Vec::new(),
+            },
+        ),
+        (
+            "overrides",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: borrowed,
+                on_failure: ResultPolicy::Undefined {},
+                overrides: vec![ResultOverride {
+                    when: Condition {
+                        succeeded: Some(true),
+                        return_value: None,
+                        inputs: Vec::new(),
+                    },
+                    policy: owned_hwnd,
+                }],
+            },
+        ),
+    ] {
+        let contract = CallContract::current(
+            vec![
+                ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    on_failure: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    overrides: Vec::new(),
+                },
+                field_contract,
+            ],
+            Vec::new(),
+        );
+        let err = unsafe {
+            CallPlan::new_with_contract_and_pointees(
+                spec(),
+                contract,
+                vec![Some(Arc::clone(&plain_layout))],
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.message()
+                .contains("thread-affine callback-capable cleanups"),
+            "{label}: unexpected error `{}`",
+            err.message()
+        );
+    }
+}

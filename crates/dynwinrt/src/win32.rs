@@ -1121,6 +1121,17 @@ impl CallPlan {
                     "Aggregate pointee contracts require matching physical pointer inputs",
                 ));
             }
+            for result in &contract.results {
+                if matches!(result.target, ResultTarget::AggregateField { .. })
+                    && result
+                        .policies()
+                        .any(|policy| result_cleanup(*policy).is_thread_affine())
+                {
+                    return Err(invalid_argument(
+                        "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                    ));
+                }
+            }
             let legacy_surface = contract::LegacySurface::new(&spec, &contract);
             let contract = contract::resolve_with_pointees(&spec, &contract, &pointees)?;
             spec.return_cleanup.resolve()?;
@@ -1129,10 +1140,24 @@ impl CallPlan {
             }
             for layout in pointees.iter().flatten() {
                 for field in layout.fields() {
+                    if field.cleanup.is_thread_affine() {
+                        return Err(invalid_argument(
+                            "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                        ));
+                    }
                     field.cleanup.resolve()?;
                 }
             }
             for result in &contract.results {
+                if matches!(result.target, ResultTarget::AggregateField { .. })
+                    && result
+                        .policies()
+                        .any(|policy| result_cleanup(*policy).is_thread_affine())
+                {
+                    return Err(invalid_argument(
+                        "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                    ));
+                }
                 for policy in result.policies() {
                     result_cleanup(*policy).resolve()?;
                 }

@@ -69,6 +69,11 @@ impl NativeAggregatePointerLayout {
                     "Owned string outputs cannot be aggregate result fields",
                 ));
             }
+            if field.cleanup.is_thread_affine() {
+                return Err(invalid_argument(
+                    "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                ));
+            }
             let length = field_size(field.typ);
             let end = field
                 .offset
@@ -350,12 +355,15 @@ impl NativeAggregateBuffer {
     /// Writes a borrowed native handle field and atomically retains (or clears)
     /// its managed [`OwnedResource`] owner so [`super::CallPlan::invoke`] holds
     /// a synchronized `ResourceAccess::Borrow` lease for the entire native call.
+    ///
+    /// Returns any previously retained resource so callers holding an outer
+    /// lock can drop it strictly after releasing that lock as well.
     pub fn write_borrowed_handle(
         &self,
         offset: usize,
         bits: usize,
         owner: Option<Arc<OwnedResource>>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<OwnedResource>>> {
         let width = size_of::<usize>();
         self.check_range(offset, width)?;
         let previous = {
@@ -387,8 +395,7 @@ impl NativeAggregateBuffer {
             }
             previous
         };
-        drop(previous);
-        Ok(())
+        Ok(previous)
     }
 
     /// Copies a length-coupled owned native byte buffer out of `ptr_index` /

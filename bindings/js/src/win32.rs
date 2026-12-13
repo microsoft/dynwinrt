@@ -231,6 +231,16 @@ fn prune_output_field_owners(
 }
 
 impl NativeAggregateStorage {
+  fn try_lock_state(&self) -> napi::Result<std::sync::MutexGuard<'_, NativeAggregateState>> {
+    match self.state.try_lock() {
+      Ok(guard) => Ok(guard),
+      Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+      Err(std::sync::TryLockError::WouldBlock) => {
+        Err(napi::Error::from_reason("native aggregate is busy"))
+      }
+    }
+  }
+
   fn sync_prepared_owners(&self, state: &mut NativeAggregateState) {
     let current = self.backing.prepare_epoch();
     if state.synced_prepare_epoch != current {
@@ -304,7 +314,7 @@ impl NativeAggregateStorage {
     field: &str,
     value: u16,
   ) -> napi::Result<()> {
-    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let _state = self.try_lock_state()?;
     descriptor
       .write_u16(&self.backing, field, value)
       .map_err(map_win32_error)
@@ -316,7 +326,7 @@ impl NativeAggregateStorage {
     field: &str,
     value: i32,
   ) -> napi::Result<()> {
-    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let _state = self.try_lock_state()?;
     descriptor
       .write_i32(&self.backing, field, value)
       .map_err(map_win32_error)
@@ -328,7 +338,7 @@ impl NativeAggregateStorage {
     field: &str,
     value: u32,
   ) -> napi::Result<()> {
-    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let _state = self.try_lock_state()?;
     descriptor
       .write_u32(&self.backing, field, value)
       .map_err(map_win32_error)
@@ -341,10 +351,16 @@ impl NativeAggregateStorage {
     bits: usize,
     owner: Option<Arc<dynwinrt::win32::OwnedResource>>,
   ) -> napi::Result<()> {
-    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-    descriptor
-      .write_borrowed_handle(&self.backing, field, bits, owner)
-      .map_err(map_win32_error)
+    let previous = {
+      let _state = self.try_lock_state()?;
+      descriptor
+        .write_borrowed_handle(&self.backing, field, bits, owner)
+        .map_err(map_win32_error)?
+    };
+    // Drop any displaced managed resource strictly after releasing `self.state`
+    // so synchronous cleanup callbacks (e.g. HWND WM_DESTROY) cannot deadlock.
+    drop(previous);
+    Ok(())
   }
 
   fn write_counted_buffer(
@@ -356,7 +372,7 @@ impl NativeAggregateStorage {
     length: u32,
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = self.try_lock_state()?;
     self.sync_prepared_owners(&mut state);
     let (_, offset) = descriptor
       .write_counted_buffer_bits(&self.backing, pointer_field, length_field, bits, length)
@@ -374,7 +390,7 @@ impl NativeAggregateStorage {
     field: &str,
     value: bool,
   ) -> napi::Result<()> {
-    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let _state = self.try_lock_state()?;
     descriptor
       .write_bool32(&self.backing, field, value)
       .map_err(map_win32_error)
@@ -388,7 +404,7 @@ impl NativeAggregateStorage {
     bits: usize,
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = self.try_lock_state()?;
     self.sync_prepared_owners(&mut state);
     descriptor
       .write_pointer_bits_at(&self.backing, index, bits)
@@ -407,7 +423,7 @@ impl NativeAggregateStorage {
     bytes: &[u8],
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = self.try_lock_state()?;
     self.sync_prepared_owners(&mut state);
     self.backing.write(offset, bytes).map_err(map_win32_error)?;
     state.owners.remove(&offset);
@@ -427,10 +443,11 @@ impl NativeAggregateStorage {
   }
 
   fn prepare_call(&self) -> napi::Result<()> {
-    // Run `backing.prepare()` outside `self.state`, then prune any stale JS
-    // pointee owners overlapping cleared output fields once `prepare_epoch` advances.
+    // Reject synchronous reentrancy before entering `backing.prepare()`, then
+    // run `backing.prepare()` outside `self.state` and prune stale JS owners.
+    drop(self.try_lock_state()?);
     let result = self.backing.prepare().map_err(map_win32_error);
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let mut state = self.try_lock_state()?;
     self.sync_prepared_owners(&mut state);
     result
   }
@@ -1324,18 +1341,10 @@ impl DynWin32Function {
         "the same native aggregate cannot occupy multiple parameters in one call",
       ));
     }
-    let mut aggregate_guards = aggregates
-      .iter()
-      .map(|owner| {
-        (
-          *owner,
-          owner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-        )
-      })
-      .collect::<Vec<_>>();
+    let mut aggregate_guards = Vec::with_capacity(aggregates.len());
+    for owner in &aggregates {
+      aggregate_guards.push((*owner, owner.try_lock_state()?));
+    }
     for (owner, state) in &mut aggregate_guards {
       owner.sync_prepared_owners(state);
       for retained in state.owners.values() {
@@ -3478,5 +3487,148 @@ mod tests {
     );
     assert!(validate_handle_bigint_parts(true, &[(1u64 << 63) + 1], 8, "test").is_err());
     assert!(validate_handle_bigint_parts(true, &[0, 1], 8, "test").is_err());
+  }
+
+  #[test]
+  fn native_aggregate_storage_fails_fast_on_reentrancy_and_drops_replaced_handles_outside_lock() {
+    use core::ffi::c_void;
+    use std::cell::{Cell, RefCell};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WNDCLASSEXW};
+
+    let ptr_size = std::mem::size_of::<usize>();
+    let desc_json = format!(
+      r#"{{"name":"Tests.JsReentry","kind":"struct","outputFields":[],"x86":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hwnd","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"none"}}}}]}},"x64":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hwnd","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"none"}}}}]}},"arm64":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hwnd","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"none"}}}}]}}}}"#,
+      s = ptr_size * 2,
+      a = ptr_size,
+    );
+    let descriptor = AggregateDescriptor::parse(&desc_json).unwrap();
+    let storage = Rc::new(NativeAggregateStorage::from_descriptor(&descriptor, None).unwrap());
+
+    // 1. Holding `state` causes reentrant storage methods to fail fast with "native aggregate is busy".
+    {
+      let _held = storage.try_lock_state().unwrap();
+      for err in [
+        storage.try_lock_state().err().unwrap(),
+        storage.write_u32(&descriptor, "flag", 1).unwrap_err(),
+        storage
+          .write_borrowed_handle(&descriptor, "hwnd", 0, None)
+          .unwrap_err(),
+        storage.prepare_call().unwrap_err(),
+      ] {
+        assert!(
+          err.reason.contains("native aggregate is busy"),
+          "unexpected error: {}",
+          err.reason
+        );
+      }
+    }
+
+    // 2. Replacing a sole-owner retained HWND via `write_borrowed_handle` drops the
+    //    previous `OwnedResource` strictly AFTER releasing JS `self.state` (and `backing.state`).
+    thread_local! {
+      static ACTIVE_STORAGE: RefCell<Option<(Rc<NativeAggregateStorage>, Arc<AggregateDescriptor>)>> =
+        const { RefCell::new(None) };
+      static WM_DESTROY_RAN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "system" fn wnd_proc(
+      hwnd: *mut c_void,
+      msg: u32,
+      wparam: usize,
+      lparam: isize,
+    ) -> isize {
+      if msg == WM_DESTROY {
+        ACTIVE_STORAGE.with(|slot| {
+          if let Some((storage, descriptor)) = slot.borrow().as_ref() {
+            // Must succeed without "native aggregate is busy" or deadlock!
+            storage.write_u32(descriptor, "flag", 77).unwrap();
+            WM_DESTROY_RAN.set(true);
+          }
+        });
+      }
+      let module = unsafe { dynwinrt::win32::module::SystemModule::cached("user32.dll") }.unwrap();
+      let def_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize =
+        unsafe { std::mem::transmute(module.export(c"DefWindowProcW").unwrap()) };
+      unsafe { def_proc(hwnd, msg, wparam, lparam) }
+    }
+
+    let user32 = unsafe { dynwinrt::win32::module::SystemModule::cached("user32.dll") }.unwrap();
+    type RegisterClassExWFn = unsafe extern "system" fn(*const WNDCLASSEXW) -> u16;
+    type UnregisterClassWFn = unsafe extern "system" fn(*const u16, *mut c_void) -> i32;
+    type CreateWindowExWFn = unsafe extern "system" fn(
+      u32,
+      *const u16,
+      *const u16,
+      u32,
+      i32,
+      i32,
+      i32,
+      i32,
+      *mut c_void,
+      *mut c_void,
+      *mut c_void,
+      *const c_void,
+    ) -> *mut c_void;
+    let register: RegisterClassExWFn =
+      unsafe { std::mem::transmute(user32.export(c"RegisterClassExW").unwrap()) };
+    let unregister: UnregisterClassWFn =
+      unsafe { std::mem::transmute(user32.export(c"UnregisterClassW").unwrap()) };
+    let create: CreateWindowExWFn =
+      unsafe { std::mem::transmute(user32.export(c"CreateWindowExW").unwrap()) };
+
+    let class_name: Vec<u16> = format!(
+      "DynWinRtJsAggDrop_{}_{:?}",
+      std::process::id(),
+      std::thread::current().id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let wc = WNDCLASSEXW {
+      cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+      lpfnWndProc: Some(unsafe { std::mem::transmute(wnd_proc as *const ()) }),
+      lpszClassName: PCWSTR(class_name.as_ptr()),
+      ..Default::default()
+    };
+    assert_ne!(unsafe { register(&wc) }, 0, "RegisterClassExW failed");
+
+    let hwnd = unsafe {
+      create(
+        0,
+        class_name.as_ptr(),
+        w!("js-agg-drop").as_ptr(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        (-3isize) as *mut c_void,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null(),
+      )
+    };
+    assert!(!hwnd.is_null());
+    let resource = unsafe {
+      dynwinrt::win32::OwnedResource::adopt(hwnd as usize, dynwinrt::win32::Cleanup::DestroyWindow)
+    }
+    .unwrap();
+    WM_DESTROY_RAN.set(false);
+    ACTIVE_STORAGE.with(|slot| {
+      *slot.borrow_mut() = Some((Rc::clone(&storage), Arc::clone(&descriptor)));
+    });
+
+    storage
+      .write_borrowed_handle(&descriptor, "hwnd", resource.raw(), Some(resource))
+      .unwrap();
+    storage
+      .write_borrowed_handle(&descriptor, "hwnd", 0, None)
+      .unwrap();
+
+    ACTIVE_STORAGE.with(|slot| *slot.borrow_mut() = None);
+    unsafe { unregister(class_name.as_ptr(), std::ptr::null_mut()) };
+    assert!(WM_DESTROY_RAN.get(), "WM_DESTROY callback did not run");
+    assert_eq!(u32::from_le_bytes(storage.read_field::<4>(0).unwrap()), 77);
   }
 }
