@@ -36,7 +36,7 @@ enum ResourceActivity {
 
 #[derive(Debug)]
 struct ResourceState {
-    value: usize,
+    value: Option<usize>,
     activity: ResourceActivity,
     borrow_threads: Vec<ThreadId>,
     subsystem_retention: Option<SubsystemRetention>,
@@ -54,7 +54,7 @@ impl ResourceControl {
     fn new(value: usize, subsystem_retention: Option<SubsystemRetention>) -> Self {
         Self {
             state: Mutex::new(ResourceState {
-                value,
+                value: Some(value),
                 activity: ResourceActivity::Idle,
                 borrow_threads: Vec::new(),
                 subsystem_retention,
@@ -65,17 +65,16 @@ impl ResourceControl {
         }
     }
 
-    fn acquire_borrow(&self) -> Result<usize> {
+    fn acquire_borrow(&self, thread_affine: bool) -> Result<usize> {
         let current = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
             match state.activity {
                 ResourceActivity::Idle => {
-                    let raw = state.value;
-                    if raw == 0 {
+                    let Some(raw) = state.value else {
                         drop(state);
                         return Err(invalid_argument("cannot lease a closed Win32 resource"));
-                    }
+                    };
                     if state.borrow_threads.try_reserve(1).is_err() {
                         drop(state);
                         return Err(super::out_of_memory("Win32 resource borrow tracking"));
@@ -85,11 +84,10 @@ impl ResourceControl {
                     return Ok(raw);
                 }
                 ResourceActivity::Borrowed { count } => {
-                    let raw = state.value;
-                    if raw == 0 {
+                    let Some(raw) = state.value else {
                         drop(state);
                         return Err(invalid_argument("cannot lease a closed Win32 resource"));
-                    }
+                    };
                     let Some(next) = count.checked_add(1) else {
                         drop(state);
                         return Err(invalid_argument("Win32 resource borrow count overflow"));
@@ -102,16 +100,18 @@ impl ResourceControl {
                     state.borrow_threads.push(current);
                     return Ok(raw);
                 }
-                ResourceActivity::Closing { thread } if thread == current => {
+                ResourceActivity::Closing { thread } if thread == current || thread_affine => {
                     drop(state);
                     return Err(invalid_argument(
-                        "cannot lease a Win32 resource while cleanup is in progress on this thread",
+                        "cannot lease a Win32 resource while cleanup is in progress",
                     ));
                 }
-                ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                ResourceActivity::ExclusiveCall { thread }
+                    if thread == current || thread_affine =>
+                {
                     drop(state);
                     return Err(invalid_argument(
-                        "cannot reentrantly borrow a Win32 resource during an exclusive native call on this thread",
+                        "cannot borrow a Win32 resource during an exclusive native call",
                     ));
                 }
                 ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
@@ -143,7 +143,7 @@ impl ResourceControl {
         }
     }
 
-    fn acquire_call(&self, access: ResourceAccess) -> Result<usize> {
+    fn acquire_call(&self, access: ResourceAccess, thread_affine: bool) -> Result<Option<usize>> {
         let current = std::thread::current().id();
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         loop {
@@ -171,16 +171,18 @@ impl ResourceControl {
                         state.borrow_threads.push(current);
                         return Ok(state.value);
                     }
-                    ResourceActivity::Closing { thread } if thread == current => {
+                    ResourceActivity::Closing { thread } if thread == current || thread_affine => {
                         drop(state);
                         return Err(invalid_argument(
-                            "cannot borrow a Win32 resource while cleanup is in progress on this thread",
+                            "cannot borrow a Win32 resource while cleanup is in progress",
                         ));
                     }
-                    ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                    ResourceActivity::ExclusiveCall { thread }
+                        if thread == current || thread_affine =>
+                    {
                         drop(state);
                         return Err(invalid_argument(
-                            "cannot reentrantly borrow a Win32 resource during an exclusive native call on this thread",
+                            "cannot borrow a Win32 resource during an exclusive native call",
                         ));
                     }
                     ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
@@ -216,16 +218,20 @@ impl ResourceControl {
                                 "cannot exclusively access a Win32 resource while this thread holds a borrow lease",
                             ));
                         }
-                        ResourceActivity::Closing { thread } if thread == current => {
+                        ResourceActivity::Closing { thread }
+                            if thread == current || thread_affine =>
+                        {
                             drop(state);
                             return Err(invalid_argument(
-                                "cannot access a Win32 resource while cleanup is in progress on this thread",
+                                "cannot access a Win32 resource while cleanup is in progress",
                             ));
                         }
-                        ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                        ResourceActivity::ExclusiveCall { thread }
+                            if thread == current || thread_affine =>
+                        {
                             drop(state);
                             return Err(invalid_argument(
-                                "cannot reentrantly access a Win32 resource during an exclusive native call on this thread",
+                                "cannot access a Win32 resource during an exclusive native call",
                             ));
                         }
                         ResourceActivity::Borrowed { .. }
@@ -374,13 +380,18 @@ pub(super) struct OwnedResourceCallGuard<'a> {
     owner: &'a OwnedResource,
     access: ResourceAccess,
     owner_thread: ThreadId,
-    value: usize,
+    value: Option<usize>,
     _not_send: PhantomData<MutexGuard<'a, ()>>,
 }
 
 impl OwnedResourceCallGuard<'_> {
-    pub(super) fn raw(&self) -> usize {
+    pub(super) fn raw_value(&self) -> Option<usize> {
         self.value
+    }
+
+    #[cfg(test)]
+    pub(super) fn raw(&self) -> usize {
+        self.value.unwrap_or(0)
     }
 
     pub(super) fn mark_consumed(&mut self) {
@@ -392,19 +403,18 @@ impl OwnedResourceCallGuard<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.value = 0;
+            state.value = None;
             state.subsystem_retention.take()
         };
-        self.value = 0;
+        self.value = None;
         drop(retention);
     }
 
     pub(super) fn close(&mut self) -> windows_core::Result<()> {
         debug_assert_eq!(self.access, ResourceAccess::Consume);
-        let raw = self.value;
-        if raw == 0 {
+        let Some(raw) = self.value else {
             return Ok(());
-        }
+        };
         if self.owner.has_async_leases() {
             return Err(windows_core::Error::new(
                 ERROR_BUSY_HR,
@@ -547,7 +557,10 @@ impl OwnedResource {
         Ok(Arc::new(Self::try_new(value, cleanup)?))
     }
 
-    pub fn raw(&self) -> usize {
+    /// Returns the live native handle/address value, or `None` once closed.
+    /// Unlike [`Self::raw`], this distinguishes a closed resource (`None`) from
+    /// a valid zero-valued descriptor such as Winsock `SOCKET(0)` (`Some(0)`).
+    pub fn raw_value(&self) -> Option<usize> {
         self.control
             .state
             .lock()
@@ -555,8 +568,12 @@ impl OwnedResource {
             .value
     }
 
+    pub fn raw(&self) -> usize {
+        self.raw_value().unwrap_or(0)
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.raw() == 0
+        self.raw_value().is_none()
     }
 
     pub fn cleanup(&self) -> Cleanup {
@@ -600,7 +617,7 @@ impl OwnedResource {
                 "managed Win32 resource cleanup kind does not match",
             ));
         }
-        let value = self.control.acquire_borrow()?;
+        let value = self.control.acquire_borrow(self.owner_thread.is_some())?;
         Ok(OwnedResourceLease {
             owner: self,
             owner_thread: std::thread::current().id(),
@@ -617,7 +634,9 @@ impl OwnedResource {
             self.ensure_owner_thread("consume")
                 .map_err(Error::WindowsError)?;
         }
-        let value = self.control.acquire_call(access)?;
+        let value = self
+            .control
+            .acquire_call(access, self.owner_thread.is_some())?;
         Ok(OwnedResourceCallGuard {
             owner: self,
             access,
@@ -637,6 +656,7 @@ impl OwnedResource {
             ));
         }
         let current = std::thread::current().id();
+        let thread_affine = self.owner_thread.is_some();
         let mut state = self
             .control
             .state
@@ -645,11 +665,10 @@ impl OwnedResource {
         loop {
             match state.activity {
                 ResourceActivity::Idle | ResourceActivity::Borrowed { .. } => {
-                    let raw = state.value;
-                    if raw == 0 {
+                    let Some(raw) = state.value else {
                         drop(state);
                         return Err(invalid_argument("cannot lease a closed Win32 resource"));
-                    }
+                    };
                     self.control.retained.fetch_add(1, Ordering::AcqRel);
                     return Ok(OwnedResourceAsyncLease {
                         resource: Arc::clone(self),
@@ -657,16 +676,18 @@ impl OwnedResource {
                         active: false,
                     });
                 }
-                ResourceActivity::Closing { thread } if thread == current => {
+                ResourceActivity::Closing { thread } if thread == current || thread_affine => {
                     drop(state);
                     return Err(invalid_argument(
-                        "cannot acquire an async lease while cleanup is in progress on this thread",
+                        "cannot acquire an async lease while cleanup is in progress",
                     ));
                 }
-                ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                ResourceActivity::ExclusiveCall { thread }
+                    if thread == current || thread_affine =>
+                {
                     drop(state);
                     return Err(invalid_argument(
-                        "cannot acquire an async lease during an exclusive native call on this thread",
+                        "cannot acquire an async lease during an exclusive native call",
                     ));
                 }
                 ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
@@ -682,6 +703,9 @@ impl OwnedResource {
 
     pub fn close(&self) -> windows_core::Result<()> {
         let current = std::thread::current().id();
+        // Enforce owner-thread affinity FIRST, before inspecting or waiting on
+        // `Closing`, so a synchronous callback (e.g. WM_DESTROY) waiting on a
+        // helper thread that calls close() never deadlocks on `state_changed`.
         let raw = {
             let mut state = self
                 .control
@@ -689,8 +713,12 @@ impl OwnedResource {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             loop {
-                if state.value == 0 {
+                let Some(raw) = state.value else {
                     return Ok(());
+                };
+                if self.owner_thread.is_some_and(|owner| owner != current) {
+                    drop(state);
+                    return self.ensure_owner_thread("close");
                 }
                 match state.activity {
                     ResourceActivity::Idle => {
@@ -701,12 +729,8 @@ impl OwnedResource {
                                 "cannot close a Win32 resource while asynchronous I/O is pending",
                             ));
                         }
-                        if self.owner_thread.is_some_and(|owner| owner != current) {
-                            drop(state);
-                            return self.ensure_owner_thread("close");
-                        }
                         state.activity = ResourceActivity::Closing { thread: current };
-                        break state.value;
+                        break raw;
                     }
                     ResourceActivity::Borrowed { .. }
                         if state.borrow_threads.contains(&current) =>
@@ -717,18 +741,22 @@ impl OwnedResource {
                             "cannot close a Win32 resource while this thread holds an active borrow lease",
                         ));
                     }
-                    ResourceActivity::Closing { thread } if thread == current => {
+                    ResourceActivity::Closing { thread }
+                        if thread == current || self.owner_thread.is_some() =>
+                    {
                         drop(state);
                         return Err(windows_core::Error::new(
                             ERROR_BUSY_HR,
                             "cannot reentrantly close a Win32 resource while cleanup is in progress",
                         ));
                     }
-                    ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                    ResourceActivity::ExclusiveCall { thread }
+                        if thread == current || self.owner_thread.is_some() =>
+                    {
                         drop(state);
                         return Err(windows_core::Error::new(
                             ERROR_BUSY_HR,
-                            "cannot close a Win32 resource during an exclusive native call on this thread",
+                            "cannot close a Win32 resource during an exclusive native call",
                         ));
                     }
                     ResourceActivity::Borrowed { .. }
@@ -760,7 +788,7 @@ impl OwnedResource {
             guard.armed = false;
             state.activity = ResourceActivity::Idle;
             let retention = if result.is_ok() {
-                state.value = 0;
+                state.value = None;
                 state.subsystem_retention.take()
             } else {
                 None
@@ -792,9 +820,9 @@ impl Drop for OwnedResource {
             .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        let value = state.value;
+        let value = state.value.take();
         let retention = state.subsystem_retention.take();
-        if value != 0 {
+        if let Some(value) = value {
             if let Some(owner) = self.owner_thread
                 && owner != std::thread::current().id()
             {

@@ -395,16 +395,15 @@ impl Cleanup {
     }
 
     /// Returns whether `value` is a documented invalid handle/sentinel for this
-    /// cleanup kind (`0` for all cleanups; `INVALID_HANDLE_VALUE` / `INVALID_SOCKET`
-    /// = `usize::MAX` for `CloseHandle`, `CloseSocket`, and `FindClose`).
+    /// cleanup kind (`INVALID_SOCKET` = `usize::MAX` only for `CloseSocket`,
+    /// where descriptor `0` is valid per Winsock docs; `0` and `usize::MAX`
+    /// for `CloseHandle` and `FindClose`; `0` for all other cleanups).
     pub const fn is_invalid_sentinel(self, value: usize) -> bool {
-        if value == 0 {
-            return true;
+        match self {
+            Self::CloseSocket => value == usize::MAX,
+            Self::CloseHandle | Self::FindClose => value == 0 || value == usize::MAX,
+            _ => value == 0,
         }
-        matches!(
-            self,
-            Self::CloseHandle | Self::CloseSocket | Self::FindClose
-        ) && value == usize::MAX
     }
 
     /// Returns whether this cleanup requires execution on the OS thread that
@@ -697,6 +696,7 @@ pub enum SuccessRule {
     HResultSucceeded,
     SignedNonNegative,
     ReturnValidHandle,
+    ReturnValidSocket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1604,7 +1604,7 @@ impl CallPlan {
                     let resource_bits = resource_guard_by_arg
                         .get(index)
                         .and_then(|slot| *slot)
-                        .map(|guard_index| resource_guards[guard_index].raw());
+                        .map(|guard_index| resource_guards[guard_index].raw_value());
                     let aggregate_pointer = aggregate_by_arg
                         .get(index)
                         .and_then(|slot| *slot)
@@ -1663,7 +1663,7 @@ impl CallPlan {
                     let resource_bits = resource_guard_by_arg
                         .get(input_index)
                         .and_then(|slot| *slot)
-                        .map(|guard_index| resource_guards[guard_index].raw());
+                        .map(|guard_index| resource_guards[guard_index].raw_value());
                     let aggregate_pointer = aggregate_by_arg
                         .get(input_index)
                         .and_then(|slot| *slot)
@@ -2166,7 +2166,7 @@ impl CallPlan {
                     unsafe { cleanup.run(bits) }.map_err(Error::WindowsError)?;
                     return Ok(Value::Discarded);
                 }
-                if bits == 0 {
+                if bits == 0 && cleanup.is_invalid_sentinel(0) {
                     Value::Handle(0)
                 } else {
                     Value::Resource(unsafe { OwnedResource::adopt(bits, cleanup) }?)
@@ -2482,7 +2482,9 @@ fn validate_spec(spec: &CallPlanSpec) -> Result<()> {
     }
     if matches!(
         spec.success_rule,
-        SuccessRule::ReturnValidHandle | SuccessRule::ReturnNonNull
+        SuccessRule::ReturnValidHandle
+            | SuccessRule::ReturnValidSocket
+            | SuccessRule::ReturnNonNull
     ) && !spec.return_type.is_some_and(Type::is_pointer_like)
     {
         return Err(invalid_argument(
@@ -2546,7 +2548,7 @@ fn value_to_abi(
     value: &Value,
     nullable: bool,
     resource_cleanup: Cleanup,
-    resource_bits: Option<usize>,
+    resource_bits: Option<Option<usize>>,
     aggregate_pointer: Option<*mut c_void>,
 ) -> Result<AbiValue> {
     let mismatch = || invalid_argument(&format!("flat Win32 argument does not match {typ:?}"));
@@ -2581,14 +2583,11 @@ fn value_to_abi(
                     "managed Win32 resource cleanup kind does not match the handle parameter",
                 ));
             }
-            let raw = resource_bits.ok_or_else(|| {
-                invalid_argument("managed Win32 resource has no active call lease")
-            })?;
-            if raw == 0 {
-                return Err(invalid_argument(
-                    "cannot pass a closed flat Win32 resource handle",
-                ));
-            }
+            let raw = resource_bits
+                .ok_or_else(|| invalid_argument("managed Win32 resource has no active call lease"))?
+                .ok_or_else(|| {
+                    invalid_argument("cannot pass a closed flat Win32 resource handle")
+                })?;
             AbiValue::Pointer(raw as *mut c_void)
         }
         (Type::Pointer | Type::FunctionPointer | Type::Handle, Value::Null) if nullable => {
@@ -2685,6 +2684,12 @@ fn success_matches(rule: SuccessRule, value: Option<&AbiValue>) -> Result<bool> 
             }
             _ => Err(invalid_argument(
                 "valid-handle success rule requires a pointer return",
+            )),
+        },
+        SuccessRule::ReturnValidSocket => match value {
+            Some(AbiValue::Pointer(value)) => Ok((*value as usize) != usize::MAX),
+            _ => Err(invalid_argument(
+                "valid-socket success rule requires a pointer return",
             )),
         },
     }

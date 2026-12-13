@@ -318,6 +318,25 @@ fn every_cleanup_variant_round_trips_exact_kebab_case_wire_names() {
         assert_eq!(decoded, cleanup);
         assert_eq!(cleanup.owns_resource(), cleanup != Cleanup::None);
     }
+}
+
+#[test]
+fn return_valid_socket_accepts_zero_and_rejects_only_invalid_socket() {
+    let mut shape = registry_shape();
+    shape.return_type = Some(NativeType::Handle);
+    shape.return_cleanup = Cleanup::CloseSocket;
+    shape.success_rule = SuccessRule::ReturnValidSocket;
+
+    shape.pointer_width = 64;
+    assert!(shape.succeeds(0));
+    assert!(shape.succeeds(42));
+    assert!(shape.succeeds(u64::from(u32::MAX)));
+    assert!(!shape.succeeds(u64::MAX));
+
+    shape.pointer_width = 32;
+    assert!(shape.succeeds(0));
+    assert!(shape.succeeds(42));
+    assert!(!shape.succeeds(u64::from(u32::MAX)));
     assert!(serde_json::from_str::<Cleanup>("\"delete-d-c\"").is_err());
     let schema = schema();
     let variants = schema["$defs"]["Cleanup"]["enum"]

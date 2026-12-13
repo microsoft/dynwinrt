@@ -158,6 +158,7 @@ pub fn parse_success_rule(value: &str) -> Result<SuccessRule> {
         "hresult" | "hresultsucceeded" => Ok(SuccessRule::HResultSucceeded),
         "signednonnegative" | "nonnegative" => Ok(SuccessRule::SignedNonNegative),
         "validhandle" | "returnvalidhandle" => Ok(SuccessRule::ReturnValidHandle),
+        "validsocket" | "returnvalidsocket" => Ok(SuccessRule::ReturnValidSocket),
         _ => Err(invalid_argument(&format!(
             "Unsupported flat Win32 success rule `{value}`"
         ))),

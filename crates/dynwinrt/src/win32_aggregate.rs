@@ -399,12 +399,11 @@ impl NativeAggregateBuffer {
                 let AbiValue::Pointer(pointer) = raw else {
                     unreachable!("validated owned field");
                 };
-                if pointer.is_null() {
+                let bits = pointer as usize;
+                if bits == 0 && field.cleanup.is_invalid_sentinel(0) {
                     Value::Handle(0)
                 } else {
-                    Value::Resource(unsafe {
-                        super::OwnedResource::adopt(pointer as usize, field.cleanup)
-                    }?)
+                    Value::Resource(unsafe { super::OwnedResource::adopt(bits, field.cleanup) }?)
                 }
             } else {
                 super::decode_plain_value(field.typ, raw)?

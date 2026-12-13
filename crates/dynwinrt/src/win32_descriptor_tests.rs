@@ -581,4 +581,12 @@ fn descriptor_parser_recognizes_all_expanded_cleanup_kinds() {
         assert_eq!(parse_cleanup(&name.to_ascii_lowercase()).unwrap(), expected);
     }
     assert!(parse_cleanup("unknownCleanup").is_err());
+    assert_eq!(
+        parse_success_rule("validSocket").unwrap(),
+        SuccessRule::ReturnValidSocket
+    );
+    assert_eq!(
+        parse_success_rule("returnValidSocket").unwrap(),
+        SuccessRule::ReturnValidSocket
+    );
 }

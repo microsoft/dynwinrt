@@ -191,6 +191,7 @@ fn every_success_rule_classifies_native_results_without_erasing_them() {
         SuccessRule::ReturnNonZero,
         SuccessRule::ReturnNonNull,
         SuccessRule::ReturnValidHandle,
+        SuccessRule::ReturnValidSocket,
     ] {
         let plan = policy(
             super::tests::fake_plan(
@@ -210,6 +211,7 @@ fn every_success_rule_classifies_native_results_without_erasing_them() {
                 SuccessRule::ReturnZero => input == 0,
                 SuccessRule::ReturnNonZero | SuccessRule::ReturnNonNull => input != 0,
                 SuccessRule::ReturnValidHandle => input != 0 && input != usize::MAX,
+                SuccessRule::ReturnValidSocket => input != usize::MAX,
                 _ => unreachable!(),
             };
             assert_eq!(result.succeeded, expected, "{rule:?}, {input}");
@@ -791,7 +793,12 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
             );
         }
         reset();
-        unsafe { cleanup_owned_resource(0, kind) }.unwrap();
+        let sentinel = if kind == Cleanup::CloseSocket {
+            usize::MAX
+        } else {
+            0
+        };
+        unsafe { cleanup_owned_resource(sentinel, kind) }.unwrap();
         assert!(cleanups().is_empty());
     }
     let mut value = 123u32;
@@ -802,11 +809,7 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
 
 #[test]
 fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
-    for kind in [
-        Cleanup::CloseHandle,
-        Cleanup::CloseSocket,
-        Cleanup::FindClose,
-    ] {
+    for kind in [Cleanup::CloseHandle, Cleanup::FindClose] {
         assert!(kind.is_invalid_sentinel(0));
         assert!(kind.is_invalid_sentinel(usize::MAX));
         assert!(unsafe { OwnedResource::adopt(0, kind) }.is_err());
@@ -815,6 +818,14 @@ fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
         unsafe { cleanup_owned_resource(usize::MAX, kind) }.unwrap();
         assert!(cleanups().is_empty());
     }
+    // Winsock: 0 is a valid socket descriptor; only INVALID_SOCKET (usize::MAX) is invalid.
+    assert!(!Cleanup::CloseSocket.is_invalid_sentinel(0));
+    assert!(Cleanup::CloseSocket.is_invalid_sentinel(usize::MAX));
+    assert!(unsafe { OwnedResource::adopt(usize::MAX, Cleanup::CloseSocket) }.is_err());
+    reset();
+    unsafe { cleanup_owned_resource(usize::MAX, Cleanup::CloseSocket) }.unwrap();
+    assert!(cleanups().is_empty());
+
     for kind in [
         Cleanup::DestroyWindow,
         Cleanup::DestroyIcon,
@@ -833,18 +844,21 @@ fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
         extern "system" fn invalid_sentinel() -> *mut c_void {
             usize::MAX as *mut c_void
         }
-        for (kind, protocol_kind) in [
+        for (kind, protocol_kind, success_rule) in [
             (
                 Cleanup::CloseSocket,
                 dynwinrt_win32_contracts::Cleanup::CloseSocket,
+                SuccessRule::ReturnValidSocket,
             ),
             (
                 Cleanup::FindClose,
                 dynwinrt_win32_contracts::Cleanup::FindClose,
+                SuccessRule::ReturnValidHandle,
             ),
             (
                 Cleanup::CloseHandle,
                 dynwinrt_win32_contracts::Cleanup::CloseHandle,
+                SuccessRule::ReturnValidHandle,
             ),
         ] {
             // A buggy contract claiming Defined { Owned, Deliver } on INVALID_SOCKET /
@@ -881,15 +895,15 @@ fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
             assert!(err.message().contains("non-sentinel"), "{}", err.message());
             assert!(cleanups().is_empty());
 
-            // ReturnValidHandle treats INVALID_SOCKET / INVALID_HANDLE_VALUE as failure
-            // and leaves an Undefined failure return as Value::Unavailable.
+            // ReturnValidSocket / ReturnValidHandle treats INVALID_SOCKET /
+            // INVALID_HANDLE_VALUE as failure and leaves Undefined as Value::Unavailable.
             let valid_spec = CallPlanSpec {
                 dll: "kernel32.dll".into(),
                 entry_point: "GetLastError".into(),
                 parameters: Vec::new(),
                 return_type: Some(Type::Handle),
                 return_cleanup: kind,
-                success_rule: SuccessRule::ReturnValidHandle,
+                success_rule,
                 capture_last_error: false,
                 calling_convention: CallingConvention::System,
                 parameter_aggregates: Vec::new(),
@@ -918,6 +932,131 @@ fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
             assert!(cleanups().is_empty());
         }
     }
+}
+
+#[test]
+fn winsock_zero_descriptor_is_valid_owned_resource_and_runs_cleanup() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let context =
+        subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+
+    // Direct adoption of socket descriptor 0 succeeds and is distinguished from closed (None).
+    let zero_socket = unsafe { OwnedResource::adopt(0, Cleanup::CloseSocket) }.unwrap();
+    assert!(!zero_socket.is_closed());
+    assert_eq!(zero_socket.raw_value(), Some(0));
+    assert_eq!(zero_socket.raw(), 0);
+    {
+        let lease = zero_socket.lease(Cleanup::CloseSocket).unwrap();
+        assert_eq!(lease.raw(), 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        extern "system" fn accept_socket(sock: *mut c_void) -> u32 {
+            DISPATCHES.set(DISPATCHES.get() + 1);
+            if sock.is_null() { 0xCAFE } else { 0 }
+        }
+        let mut borrow_param = Parameter::input(Type::Handle, false);
+        borrow_param.resource_cleanup = Cleanup::CloseSocket;
+        let borrow_plan = super::tests::fake_plan(
+            accept_socket as *const () as usize,
+            vec![borrow_param],
+            Some(Type::U32),
+            vec![None],
+            None,
+        );
+        reset();
+        let outcome =
+            unsafe { borrow_plan.invoke(&[Value::Resource(Arc::clone(&zero_socket))]) }.unwrap();
+        assert!(matches!(outcome.return_value, Some(Value::U32(0xCAFE))));
+        assert_eq!(DISPATCHES.get(), 1);
+
+        // ReturnValidSocket returning 0 adopts descriptor 0 as a live OwnedResource.
+        extern "system" fn return_zero_socket() -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        let return_spec = CallPlanSpec {
+            dll: "kernel32.dll".into(),
+            entry_point: "GetLastError".into(),
+            parameters: Vec::new(),
+            return_type: Some(Type::Handle),
+            return_cleanup: Cleanup::CloseSocket,
+            success_rule: SuccessRule::ReturnValidSocket,
+            capture_last_error: false,
+            calling_convention: CallingConvention::System,
+            parameter_aggregates: Vec::new(),
+            return_aggregate: None,
+        };
+        let return_contract = CallContract::current(
+            vec![ResultContract {
+                target: ResultTarget::Return {},
+                on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                    cleanup: dynwinrt_win32_contracts::Cleanup::CloseSocket,
+                }),
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        let mut return_plan = Arc::try_unwrap(
+            unsafe { CallPlan::new_with_contract(return_spec, return_contract) }.unwrap(),
+        )
+        .unwrap();
+        return_plan.function = return_zero_socket as *const () as usize;
+        let returned = unsafe { return_plan.invoke(&[]) }.unwrap();
+        assert!(returned.succeeded);
+        let adopted = returned
+            .return_value
+            .as_ref()
+            .unwrap()
+            .resource()
+            .expect("socket 0 must be adopted as a live OwnedResource");
+        assert!(!adopted.is_closed());
+        assert_eq!(adopted.raw_value(), Some(0));
+        assert_eq!(adopted.raw(), 0);
+        // Consuming socket 0 through a contract marks it closed (None) and prevents reuse.
+        extern "system" fn consume_zero_socket(sock: *mut c_void) -> i32 {
+            if sock.is_null() { 0 } else { -1 }
+        }
+        let mut consume_param = Parameter::input(Type::Handle, false);
+        consume_param.consumes_resource = true;
+        consume_param.resource_cleanup = Cleanup::CloseSocket;
+        let consume_plan = policy(
+            super::tests::fake_plan(
+                consume_zero_socket as *const () as usize,
+                vec![consume_param],
+                Some(Type::I32),
+                vec![None],
+                None,
+            ),
+            SuccessRule::ReturnZero,
+            Cleanup::None,
+        );
+        let consumed =
+            unsafe { consume_plan.invoke(&[Value::Resource(Arc::clone(adopted))]) }.unwrap();
+        assert!(consumed.succeeded);
+        assert!(adopted.is_closed());
+        assert_eq!(adopted.raw_value(), None);
+        assert!(
+            unsafe { consume_plan.invoke(&[Value::Resource(Arc::clone(adopted))]) }
+                .unwrap_err()
+                .message()
+                .contains("closed")
+        );
+    }
+
+    // Calling close() on socket descriptor 0 dispatches closesocket(0) rather
+    // than treating 0 as already closed.
+    reset();
+    let _ = zero_socket.close();
+    let recorded = cleanups();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].kind, Cleanup::CloseSocket);
+    assert_eq!(recorded[0].value, 0);
+    drop(zero_socket);
+    context.close().unwrap();
 }
 
 #[test]
@@ -1086,6 +1225,20 @@ fn destroy_window_close_releases_lock_before_synchronous_wm_destroy_callback() {
                     let reentrant_close = resource.close().unwrap_err();
                     assert_eq!(reentrant_close.code(), HRESULT(0x800700AAu32 as i32));
                     assert!(resource.lease(Cleanup::DestroyWindow).is_err());
+
+                    // Joining a worker thread that attempts close()/lease()/async_lease()
+                    // while DestroyWindow is Closing must fail fast without deadlocking:
+                    // close() must return RPC_E_WRONG_THREAD immediately.
+                    let foreign = Arc::clone(resource);
+                    std::thread::spawn(move || {
+                        let wrong_thread = foreign.close().unwrap_err();
+                        assert_eq!(wrong_thread.code(), HRESULT(0x8001010Eu32 as i32));
+                        assert!(foreign.lease(Cleanup::DestroyWindow).is_err());
+                        assert!(foreign.async_lease(Cleanup::DestroyWindow).is_err());
+                    })
+                    .join()
+                    .unwrap();
+
                     WM_DESTROY_OBSERVED.set(true);
                 }
             });
@@ -1487,6 +1640,7 @@ fn invalid_plan_contracts_fail_before_module_loading_or_native_dispatch() {
         },
         |spec| spec.success_rule = SuccessRule::HResultSucceeded,
         |spec| spec.success_rule = SuccessRule::ReturnValidHandle,
+        |spec| spec.success_rule = SuccessRule::ReturnValidSocket,
         |spec| {
             spec.return_type = Some(Type::F64);
             spec.success_rule = SuccessRule::ReturnNonZero;

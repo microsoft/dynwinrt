@@ -1537,6 +1537,7 @@ fn success_name(success: super::ir::SuccessRule) -> &'static str {
         super::ir::SuccessRule::HResultSucceeded => "hresult",
         super::ir::SuccessRule::SignedNonNegative => "nonnegative",
         super::ir::SuccessRule::ReturnValidHandle => "validHandle",
+        super::ir::SuccessRule::ReturnValidSocket => "validSocket",
     }
 }
 

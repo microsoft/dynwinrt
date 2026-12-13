@@ -122,6 +122,7 @@ pub(super) fn shape_with_pointees(
             SuccessRule::HResultSucceeded => protocol::SuccessRule::HResultSucceeded,
             SuccessRule::SignedNonNegative => protocol::SuccessRule::SignedNonNegative,
             SuccessRule::ReturnValidHandle => protocol::SuccessRule::ReturnValidHandle,
+            SuccessRule::ReturnValidSocket => protocol::SuccessRule::ReturnValidSocket,
         },
     }
 }

@@ -858,6 +858,99 @@ fn same_thread_queries_and_self_close_do_not_deadlock_while_lease_is_held() {
 }
 
 #[test]
+fn failed_final_retention_cleanup_releases_lease_and_retries_on_next_context() {
+    let _serial = MOCK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = mock_registry();
+    let fixture = MockFixture::new(SubsystemKind::Winsock);
+
+    let first =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    let retention =
+        SubsystemRetention::acquire_active_in(Arc::clone(&registry), SubsystemKind::Winsock)
+            .unwrap();
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 2);
+
+    // Explicit context close drops to 1 (still retained by the open socket).
+    first.close().unwrap();
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 1);
+    assert_eq!(fixture.events(), [Event::Startup(0x0202, 0)]);
+
+    // Simulate WSACleanup failure when the last socket retention drops.
+    fixture.update(|state| state.shutdown_status = -1);
+    drop(retention);
+
+    // No phantom lease remains; pending_teardown records that OS Winsock is still live.
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+    assert!(!registry.is_active(SubsystemKind::Winsock));
+    assert!(registry.winsock.lock_state().inner.pending_teardown);
+    assert!(
+        SubsystemRetention::acquire_active_in(Arc::clone(&registry), SubsystemKind::Winsock)
+            .is_err()
+    );
+    assert_eq!(
+        fixture.events(),
+        [
+            Event::Startup(0x0202, 0),
+            Event::Shutdown(0),
+            Event::LastError,
+        ]
+    );
+
+    // Subsequent context initialization reuses the already-initialized OS subsystem
+    // without calling WSAStartup a second time, and its close retries WSACleanup cleanly.
+    fixture.update(|state| state.shutdown_status = 0);
+    let second =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 1);
+    assert!(!registry.winsock.lock_state().inner.pending_teardown);
+    assert_eq!(
+        fixture.events(),
+        [
+            Event::Startup(0x0202, 0),
+            Event::Shutdown(0),
+            Event::LastError,
+        ]
+    );
+
+    second.close().unwrap();
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+    assert!(!registry.is_active(SubsystemKind::Winsock));
+    assert!(!registry.winsock.lock_state().inner.pending_teardown);
+    assert_eq!(
+        fixture.events(),
+        [
+            Event::Startup(0x0202, 0),
+            Event::Shutdown(0),
+            Event::LastError,
+            Event::Shutdown(0),
+        ]
+    );
+
+    // After clean teardown, the next initialization performs a fresh WSAStartup/WSACleanup cycle.
+    let third =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    third.close().unwrap();
+    assert_eq!(
+        &fixture.events()[4..],
+        [Event::Startup(0x0202, 0), Event::Shutdown(0)]
+    );
+
+    // Dropping a SubsystemContext directly on failed WSACleanup also avoids a phantom lease.
+    let fourth =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    fixture.update(|state| state.shutdown_status = -1);
+    drop(fourth);
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+    assert!(registry.winsock.lock_state().inner.pending_teardown);
+    fixture.update(|state| state.shutdown_status = 0);
+    let fifth =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    fifth.close().unwrap();
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+    assert!(!registry.winsock.lock_state().inner.pending_teardown);
+}
+
+#[test]
 fn synchronous_reentrant_close_during_shutdown_fails_closed_instead_of_deadlocking() {
     static REENTRANT_CLOSE_SERIAL: Mutex<()> = Mutex::new(());
     static CLOSING_CTX: Mutex<Option<Arc<SubsystemContext>>> = Mutex::new(None);

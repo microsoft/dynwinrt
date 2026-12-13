@@ -1083,8 +1083,8 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
     };
 
     // WinSock: socket/accept/WSASocketW inherit Subsystem::Winsock, return owned
-    // CloseSocket resources with ReturnValidHandle (rejecting INVALID_SOCKET), and
-    // closesocket uses ReturnZero status + ConsumedInput(CloseSocket).
+    // CloseSocket resources with ReturnValidSocket (accepting valid socket 0 and
+    // rejecting INVALID_SOCKET), and closesocket uses ReturnZero + ConsumedInput(CloseSocket).
     for name in ["socket", "accept", "WSASocketA", "WSASocketW"] {
         let raw = metadata_function(&path, "Windows.Win32.Networking.WinSock", name);
         let projected = project_one(raw);
@@ -1096,7 +1096,7 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
         );
         assert_eq!(
             projected.runtime.success_rule,
-            SuccessRule::ReturnValidHandle,
+            SuccessRule::ReturnValidSocket,
             "{name}"
         );
     }

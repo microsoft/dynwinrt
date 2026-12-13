@@ -377,6 +377,12 @@ pub(super) fn validate_function_with_policy(
             SuccessRule::ReturnNonZero
         }
         RawStatusSemantics::None
+            if return_cleanup == Cleanup::CloseSocket
+                && matches!(&return_type, Some(ValueType::Handle { .. })) =>
+        {
+            SuccessRule::ReturnValidSocket
+        }
+        RawStatusSemantics::None
             if return_cleanup != Cleanup::None
                 && matches!(&return_type, Some(ValueType::Handle { .. })) =>
         {
