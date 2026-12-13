@@ -1303,22 +1303,6 @@ impl CallPlan {
         self.owned_result_capacity != 0
     }
 
-    /// Returns the declared output aggregate pointee layout for `input_index`,
-    /// if that input argument receives native aggregate result fields.
-    pub fn input_pointee_layout(
-        &self,
-        input_index: usize,
-    ) -> Option<&Arc<NativeAggregatePointerLayout>> {
-        self.parameters
-            .iter()
-            .zip(&self.parameter_pointees)
-            .find_map(|(parameter, layout)| {
-                (parameter.input_index == Some(input_index))
-                    .then_some(layout.as_ref())
-                    .flatten()
-            })
-    }
-
     #[cfg(all(test, not(all(windows, target_pointer_width = "32"))))]
     pub(crate) fn recompute_fast_flags(&mut self) {
         self.has_resources = self.parameters.iter().any(|parameter| {
@@ -1615,6 +1599,9 @@ impl CallPlan {
             }
         }
 
+        // Declared before `aggregate_guards` so any retired retained/owned
+        // resources drop strictly after every aggregate mutex is released.
+        let mut retired_aggregate_resources: Vec<Arc<OwnedResource>> = Vec::new();
         let mut aggregate_by_arg = Vec::new();
         let mut aggregate_guards = Vec::new();
         if any_arg_aggregate_ptr || self.has_aggregates {
@@ -1968,15 +1955,27 @@ impl CallPlan {
                     .input_index
                     .expect("validated aggregate input");
                 if let Some(guard) = aggregate_by_arg[input] {
-                    aggregate_guards[guard].prepare_with_owned_cleanup(layout, |resource| {
-                        let identity = Arc::as_ptr(resource) as usize;
-                        let index = resources
-                            .binary_search_by_key(&identity, |entry| {
-                                Arc::as_ptr(&entry.resource) as usize
-                            })
-                            .expect("registered aggregate result owner");
-                        resource_guards[index].close()
-                    })?;
+                    let mut prepared_any = false;
+                    let prep = aggregate_guards[guard].prepare_with_owned_cleanup(
+                        layout,
+                        &mut retired_aggregate_resources,
+                        &mut prepared_any,
+                        |resource| {
+                            let identity = Arc::as_ptr(resource) as usize;
+                            let index = resources
+                                .binary_search_by_key(&identity, |entry| {
+                                    Arc::as_ptr(&entry.resource) as usize
+                                })
+                                .expect("registered aggregate result owner");
+                            resource_guards[index].close()
+                        },
+                    );
+                    if (prepared_any || prep.is_ok())
+                        && let Value::AggregatePointer(buffer) = &args[input]
+                    {
+                        buffer.bump_prepare_epoch();
+                    }
+                    prep?;
                 }
             }
         }

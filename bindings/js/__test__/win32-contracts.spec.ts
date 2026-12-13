@@ -1744,16 +1744,34 @@ test('Win32 builder handle leases, counted buffers, and owned string outputs enf
   const cipherBytes2 = abi.DynWin32.takeNativeStructBytes(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', 'localFree')
   t.true(Buffer.isBuffer(cipherBytes2) && cipherBytes2.length > 0)
   // After extraction, writing a new counted buffer succeeds cleanly.
+  const preDetachBacking = new Uint8Array(new ArrayBuffer(8))
   t.notThrows(() =>
     abi.DynWin32.setNativeStructCountedBuffer(
       reusedOutBlob,
       outBlobDesc,
       'pbData',
       'cbData',
-      Buffer.from('after-take'),
+      preDetachBacking,
       true,
     ),
   )
+  // Detaching the input buffer BEFORE invoking, then calling standalone
+  // prepareNativeStructCall(), must prune the stale JS owner so reuse succeeds!
+  structuredClone(preDetachBacking.buffer, { transfer: [preDetachBacking.buffer] })
+  t.is(preDetachBacking.buffer.byteLength, 0)
+  DynWin32.prepareNativeStructCall(reusedOutBlob, outBlobDesc)
+  const enc3 = cryptProtect.invoke([
+    DynWin32.nativeStruct(plainBlob, outBlobDesc, false),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.u32(1),
+    DynWin32.nativeStruct(reusedOutBlob, outBlobDesc, false),
+  ])
+  t.true(enc3.succeeded)
+  const cipherBytes3 = abi.DynWin32.takeNativeStructBytes(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', 'localFree')
+  t.true(Buffer.isBuffer(cipherBytes3) && cipherBytes3.length > 0)
 
   // OwnedWideString output via StringFromCLSID (CoTaskMemFree) decodes and frees immediately.
   const stringFromClsid = DynWin32Function.bind({

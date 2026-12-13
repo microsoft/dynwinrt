@@ -215,14 +215,36 @@ struct NativeAggregateStorage {
 
 struct NativeAggregateState {
   owners: BTreeMap<usize, Rc<RetainedNativePointer>>,
+  synced_prepare_epoch: u64,
+}
+
+fn prune_output_field_owners(
+  owners: &mut BTreeMap<usize, Rc<RetainedNativePointer>>,
+  layout: &dynwinrt::win32::NativeAggregatePointerLayout,
+) {
+  let ptr_width = std::mem::size_of::<usize>();
+  owners.retain(|&slot_offset, _| {
+    !layout.fields().iter().any(|field| {
+      slot_offset < field.offset + field.byte_len() && field.offset < slot_offset + ptr_width
+    })
+  });
 }
 
 impl NativeAggregateStorage {
+  fn sync_prepared_owners(&self, state: &mut NativeAggregateState) {
+    let current = self.backing.prepare_epoch();
+    if state.synced_prepare_epoch != current {
+      prune_output_field_owners(&mut state.owners, self.backing.layout());
+      state.synced_prepare_epoch = current;
+    }
+  }
+
   fn from_descriptor(descriptor: &AggregateDescriptor, bytes: Option<&[u8]>) -> napi::Result<Self> {
     let backing = descriptor.create_buffer(bytes).map_err(map_win32_error)?;
     Ok(Self {
       state: std::sync::Mutex::new(NativeAggregateState {
         owners: BTreeMap::new(),
+        synced_prepare_epoch: 0,
       }),
       backing,
       byte_length: descriptor.size(),
@@ -258,6 +280,7 @@ impl NativeAggregateStorage {
     Ok(Self {
       state: std::sync::Mutex::new(NativeAggregateState {
         owners: BTreeMap::new(),
+        synced_prepare_epoch: 0,
       }),
       backing,
       byte_length,
@@ -334,6 +357,7 @@ impl NativeAggregateStorage {
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    self.sync_prepared_owners(&mut state);
     let (_, offset) = descriptor
       .write_counted_buffer_bits(&self.backing, pointer_field, length_field, bits, length)
       .map_err(map_win32_error)?;
@@ -365,6 +389,7 @@ impl NativeAggregateStorage {
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    self.sync_prepared_owners(&mut state);
     descriptor
       .write_pointer_bits_at(&self.backing, index, bits)
       .map_err(map_win32_error)?;
@@ -383,6 +408,7 @@ impl NativeAggregateStorage {
     owner: Option<Rc<RetainedNativePointer>>,
   ) -> napi::Result<()> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    self.sync_prepared_owners(&mut state);
     self.backing.write(offset, bytes).map_err(map_win32_error)?;
     state.owners.remove(&offset);
     if let Some(owner) = owner {
@@ -401,7 +427,12 @@ impl NativeAggregateStorage {
   }
 
   fn prepare_call(&self) -> napi::Result<()> {
-    self.backing.prepare().map_err(map_win32_error)
+    // Run `backing.prepare()` outside `self.state`, then prune any stale JS
+    // pointee owners overlapping cleared output fields once `prepare_epoch` advances.
+    let result = self.backing.prepare().map_err(map_win32_error);
+    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    self.sync_prepared_owners(&mut state);
+    result
   }
 
   #[cfg(test)]
@@ -1006,6 +1037,7 @@ impl DynWin32NativeStruct {
         let storage = NativeAggregateStorage {
           state: std::sync::Mutex::new(NativeAggregateState {
             owners: BTreeMap::new(),
+            synced_prepare_epoch: 0,
           }),
           backing,
           byte_length: layout.size,
@@ -1296,7 +1328,7 @@ impl DynWin32Function {
       .iter()
       .map(|owner| {
         (
-          Rc::as_ptr(owner),
+          *owner,
           owner
             .state
             .lock()
@@ -1304,27 +1336,12 @@ impl DynWin32Function {
         )
       })
       .collect::<Vec<_>>();
-    for (_, state) in &aggregate_guards {
-      for owner in state.owners.values() {
-        owner.validate()?;
+    for (owner, state) in &mut aggregate_guards {
+      owner.sync_prepared_owners(state);
+      for retained in state.owners.values() {
+        retained.validate()?;
       }
     }
-    let output_pointee_epochs = args
-      .iter()
-      .enumerate()
-      .filter_map(|(index, value)| {
-        let layout = self.plan.input_pointee_layout(index)?;
-        let Some(Win32PointerOwner::Aggregate(owner)) = &value.pointer_owner else {
-          return None;
-        };
-        Some((
-          Rc::as_ptr(owner),
-          owner,
-          owner.backing.prepare_epoch(),
-          layout,
-        ))
-      })
-      .collect::<Vec<_>>();
     let mut leased_inputs = args
       .iter()
       .enumerate()
@@ -1387,24 +1404,12 @@ impl DynWin32Function {
       .collect::<Vec<_>>();
     validate_inputs()?;
     let call_result = self.dispatch_plan(env, &values);
-    // Clear any stale JS pointee owners overlapping output fields that were
+    drop(_leased_guards);
+    // Prune any stale JS pointee owners overlapping output fields that were
     // zeroed/overwritten during native prepare() + dispatch so detaching a
     // previously-assigned input buffer never causes false validation failures.
-    let ptr_width = std::mem::size_of::<usize>();
-    for (owner_ptr, owner, before_epoch, layout) in output_pointee_epochs {
-      if owner.backing.prepare_epoch() != before_epoch {
-        if let Some((_, state)) = aggregate_guards
-          .iter_mut()
-          .find(|(ptr, _)| *ptr == owner_ptr)
-        {
-          state.owners.retain(|&slot_offset, _| {
-            !layout.fields().iter().any(|field| {
-              slot_offset < field.offset + field.byte_len()
-                && field.offset < slot_offset + ptr_width
-            })
-          });
-        }
-      }
+    for (owner, state) in &mut aggregate_guards {
+      owner.sync_prepared_owners(state);
     }
     call_result
   }

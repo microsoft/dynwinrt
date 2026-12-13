@@ -6,7 +6,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{
@@ -112,6 +115,7 @@ impl NativeAggregatePointerLayout {
 pub struct NativeAggregateBuffer {
     layout: Arc<NativeAggregatePointerLayout>,
     state: Mutex<AggregateBufferState>,
+    prepare_epoch: AtomicU64,
 }
 
 /// Exclusive lock token over a [`NativeAggregateBuffer`]'s backing storage.
@@ -153,7 +157,6 @@ pub(super) struct AggregateBufferState {
     pub(super) retained_resources: BTreeMap<usize, Arc<OwnedResource>>,
     pub(super) succeeded: Option<bool>,
     pub(super) native_recorded: bool,
-    pub(super) prepare_epoch: u64,
 }
 
 impl NativeAggregateBuffer {
@@ -187,13 +190,17 @@ impl NativeAggregateBuffer {
                 retained_resources: BTreeMap::new(),
                 succeeded: None,
                 native_recorded: false,
-                prepare_epoch: 0,
             }),
+            prepare_epoch: AtomicU64::new(0),
         }))
     }
 
     pub fn prepare_epoch(&self) -> u64 {
-        self.lock().prepare_epoch
+        self.prepare_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_prepare_epoch(&self) {
+        self.prepare_epoch.fetch_add(1, Ordering::Release);
     }
 
     pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
@@ -351,32 +358,36 @@ impl NativeAggregateBuffer {
     ) -> Result<()> {
         let width = size_of::<usize>();
         self.check_range(offset, width)?;
-        let mut state = self.lock();
-        self.check_writable_range(&state, offset, width, Some(offset))?;
-        if let Some(ref resource) = owner {
-            let Some(live) = resource.raw_value() else {
-                return Err(invalid_argument(
-                    "Cannot store a closed Win32 resource in a native aggregate handle field",
-                ));
-            };
-            if live != bits {
-                return Err(invalid_argument(
-                    "Borrowed handle bits do not match the managed Win32 resource",
-                ));
+        let previous = {
+            let mut state = self.lock();
+            self.check_writable_range(&state, offset, width, Some(offset))?;
+            if let Some(ref resource) = owner {
+                let Some(live) = resource.raw_value() else {
+                    return Err(invalid_argument(
+                        "Cannot store a closed Win32 resource in a native aggregate handle field",
+                    ));
+                };
+                if live != bits {
+                    return Err(invalid_argument(
+                        "Borrowed handle bits do not match the managed Win32 resource",
+                    ));
+                }
             }
-        }
-        let bytes = bits.to_le_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                state.words.as_mut_ptr().cast::<u8>().add(offset),
-                width,
-            );
-        }
-        state.retained_resources.remove(&offset);
-        if let Some(resource) = owner {
-            state.retained_resources.insert(offset, resource);
-        }
+            let bytes = bits.to_le_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    state.words.as_mut_ptr().cast::<u8>().add(offset),
+                    width,
+                );
+            }
+            let previous = state.retained_resources.remove(&offset);
+            if let Some(resource) = owner {
+                state.retained_resources.insert(offset, resource);
+            }
+            previous
+        };
+        drop(previous);
         Ok(())
     }
 
@@ -521,7 +532,26 @@ impl NativeAggregateBuffer {
     }
 
     pub fn prepare(&self) -> Result<()> {
-        self.lock().prepare(&self.layout)
+        let mut retired = Vec::new();
+        let (result, prepared_any) = {
+            let mut state = self.lock();
+            let mut prepared_any = false;
+            let result = state.prepare_with_owned_cleanup(
+                &self.layout,
+                &mut retired,
+                &mut prepared_any,
+                |resource| resource.close(),
+            );
+            (result, prepared_any)
+        };
+        if prepared_any || result.is_ok() {
+            self.bump_prepare_epoch();
+        }
+        // Drop any removed retained/owned Arc<OwnedResource> strictly outside
+        // `self.state` so synchronous Drop cleanups (such as HWND WM_DESTROY)
+        // cannot deadlock if they re-read this aggregate.
+        drop(retired);
+        result
     }
 
     pub fn require_success(&self) -> Result<()> {
@@ -724,17 +754,14 @@ impl AggregateBufferState {
         }
     }
 
-    pub(super) fn prepare(&mut self, layout: &NativeAggregatePointerLayout) -> Result<()> {
-        self.prepare_with_owned_cleanup(layout, |resource| resource.close())
-    }
-
     pub(super) fn prepare_with_owned_cleanup(
         &mut self,
         layout: &NativeAggregatePointerLayout,
+        retired: &mut Vec<Arc<OwnedResource>>,
+        prepared_any: &mut bool,
         mut close: impl FnMut(&Arc<OwnedResource>) -> windows_core::Result<()>,
     ) -> Result<()> {
         let mut first_error = self.cleanup_raw(layout).err();
-        let mut prepared_any = false;
         for (index, field) in layout.fields.iter().enumerate() {
             if let Some(resource) = self.owned_resource(index) {
                 if let Err(error) = close(resource) {
@@ -745,22 +772,27 @@ impl AggregateBufferState {
             if self.raw_cleanup[index].owns_resource() {
                 continue;
             }
-            self.results[index] = None;
+            if let Some(Value::Resource(resource)) = self.results[index].take() {
+                retired.push(resource);
+            }
             let start = field.offset;
             let end = start + field_size(field.typ);
-            self.retained_resources
-                .retain(|&slot, _| !(slot < end && start < slot + size_of::<usize>()));
+            let stale_slots: Vec<usize> = self
+                .retained_resources
+                .keys()
+                .copied()
+                .filter(|&slot| slot < end && start < slot + size_of::<usize>())
+                .collect();
+            for slot in stale_slots {
+                if let Some(resource) = self.retained_resources.remove(&slot) {
+                    retired.push(resource);
+                }
+            }
             self.zero(field);
-            prepared_any = true;
-        }
-        if prepared_any {
-            self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
+            *prepared_any = true;
         }
         if let Some(error) = first_error {
             return Err(error);
-        }
-        if !prepared_any {
-            self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
         }
         self.policies.fill(ResultPolicy::Undefined {});
         self.succeeded = Some(false);
