@@ -98,6 +98,8 @@ pub enum Type {
     Pointer,
     FunctionPointer,
     Handle,
+    OwnedWideString,
+    OwnedAnsiString,
 }
 
 #[derive(Debug, Clone)]
@@ -225,13 +227,28 @@ impl Type {
             Self::U64 => AbiType::U64,
             Self::F32 => AbiType::F32,
             Self::F64 => AbiType::F64,
-            Self::Pointer | Self::FunctionPointer | Self::Handle => AbiType::Ptr,
+            Self::Pointer
+            | Self::FunctionPointer
+            | Self::Handle
+            | Self::OwnedWideString
+            | Self::OwnedAnsiString => AbiType::Ptr,
         }
+    }
+
+    pub const fn is_owned_string(self) -> bool {
+        matches!(self, Self::OwnedWideString | Self::OwnedAnsiString)
     }
 
     #[cfg(not(all(windows, target_pointer_width = "32")))]
     fn is_pointer_like(self) -> bool {
-        matches!(self, Self::Pointer | Self::FunctionPointer | Self::Handle)
+        matches!(
+            self,
+            Self::Pointer
+                | Self::FunctionPointer
+                | Self::Handle
+                | Self::OwnedWideString
+                | Self::OwnedAnsiString
+        )
     }
 
     fn default_abi_value(self) -> AbiValue {
@@ -277,6 +294,21 @@ pub enum Cleanup {
     CertCloseStore,
     UnmapViewOfFile,
     NetApiBufferFree,
+    GdipDeleteGraphics,
+    GdipDisposeImage,
+    GdipDeletePen,
+    GdipDeleteBrush,
+    GdipDeletePath,
+    GdipDeletePathIter,
+    GdipDeleteMatrix,
+    GdipDeleteRegion,
+    GdipDeleteFont,
+    GdipDeleteFontFamily,
+    GdipDeleteStringFormat,
+    GdipDisposeImageAttributes,
+    GdipDeleteCustomLineCap,
+    GdipDeleteCachedBitmap,
+    GdipDeleteEffect,
 }
 
 #[derive(Clone, Copy)]
@@ -288,6 +320,7 @@ struct WinsockCleanupApi {
 type BoolHandleCleanupFn = unsafe extern "system" fn(*mut c_void) -> i32;
 type CertCloseStoreFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
 type NetApiBufferFreeFn = unsafe extern "system" fn(*mut c_void) -> u32;
+type GdiPlusCleanupFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
 fn to_windows_error(error: Error) -> windows_core::Error {
     match error {
@@ -389,9 +422,75 @@ fn resolve_net_api_buffer_free() -> windows_core::Result<NetApiBufferFreeFn> {
     })
 }
 
+fn resolve_gdiplus_cleanup(
+    cleanup: Cleanup,
+) -> windows_core::Result<(GdiPlusCleanupFn, &'static str)> {
+    macro_rules! gdiplus_export {
+        ($export:literal, $cstr:expr) => {{
+            static API: OnceLock<GdiPlusCleanupFn> = OnceLock::new();
+            resolve_single_export(&API, "gdiplus.dll", $cstr, |ptr| unsafe {
+                std::mem::transmute(ptr)
+            })
+            .map(|func| (func, $export))
+        }};
+    }
+    match cleanup {
+        Cleanup::GdipDeleteGraphics => gdiplus_export!("GdipDeleteGraphics", c"GdipDeleteGraphics"),
+        Cleanup::GdipDisposeImage => gdiplus_export!("GdipDisposeImage", c"GdipDisposeImage"),
+        Cleanup::GdipDeletePen => gdiplus_export!("GdipDeletePen", c"GdipDeletePen"),
+        Cleanup::GdipDeleteBrush => gdiplus_export!("GdipDeleteBrush", c"GdipDeleteBrush"),
+        Cleanup::GdipDeletePath => gdiplus_export!("GdipDeletePath", c"GdipDeletePath"),
+        Cleanup::GdipDeletePathIter => gdiplus_export!("GdipDeletePathIter", c"GdipDeletePathIter"),
+        Cleanup::GdipDeleteMatrix => gdiplus_export!("GdipDeleteMatrix", c"GdipDeleteMatrix"),
+        Cleanup::GdipDeleteRegion => gdiplus_export!("GdipDeleteRegion", c"GdipDeleteRegion"),
+        Cleanup::GdipDeleteFont => gdiplus_export!("GdipDeleteFont", c"GdipDeleteFont"),
+        Cleanup::GdipDeleteFontFamily => {
+            gdiplus_export!("GdipDeleteFontFamily", c"GdipDeleteFontFamily")
+        }
+        Cleanup::GdipDeleteStringFormat => {
+            gdiplus_export!("GdipDeleteStringFormat", c"GdipDeleteStringFormat")
+        }
+        Cleanup::GdipDisposeImageAttributes => {
+            gdiplus_export!("GdipDisposeImageAttributes", c"GdipDisposeImageAttributes")
+        }
+        Cleanup::GdipDeleteCustomLineCap => {
+            gdiplus_export!("GdipDeleteCustomLineCap", c"GdipDeleteCustomLineCap")
+        }
+        Cleanup::GdipDeleteCachedBitmap => {
+            gdiplus_export!("GdipDeleteCachedBitmap", c"GdipDeleteCachedBitmap")
+        }
+        Cleanup::GdipDeleteEffect => gdiplus_export!("GdipDeleteEffect", c"GdipDeleteEffect"),
+        _ => Err(windows_core::Error::new(
+            E_INVALIDARG,
+            "cleanup is not a GDI+ object destructor",
+        )),
+    }
+}
+
 impl Cleanup {
     pub const fn owns_resource(self) -> bool {
         !matches!(self, Self::None)
+    }
+
+    pub const fn requires_gdiplus_subsystem(self) -> bool {
+        matches!(
+            self,
+            Self::GdipDeleteGraphics
+                | Self::GdipDisposeImage
+                | Self::GdipDeletePen
+                | Self::GdipDeleteBrush
+                | Self::GdipDeletePath
+                | Self::GdipDeletePathIter
+                | Self::GdipDeleteMatrix
+                | Self::GdipDeleteRegion
+                | Self::GdipDeleteFont
+                | Self::GdipDeleteFontFamily
+                | Self::GdipDeleteStringFormat
+                | Self::GdipDisposeImageAttributes
+                | Self::GdipDeleteCustomLineCap
+                | Self::GdipDeleteCachedBitmap
+                | Self::GdipDeleteEffect
+        )
     }
 
     /// Returns whether `value` is a documented invalid handle/sentinel for this
@@ -423,6 +522,7 @@ impl Cleanup {
             Self::DeleteDC => resolve_delete_dc().map(|_| ()),
             Self::CertCloseStore => resolve_cert_close_store().map(|_| ()),
             Self::NetApiBufferFree => resolve_net_api_buffer_free().map(|_| ()),
+            c if c.requires_gdiplus_subsystem() => resolve_gdiplus_cleanup(c).map(|_| ()),
             Self::None
             | Self::CloseHandle
             | Self::RegCloseKey
@@ -434,6 +534,7 @@ impl Cleanup {
             | Self::CredFree
             | Self::FindClose
             | Self::UnmapViewOfFile => Ok(()),
+            _ => unreachable!("handled by requires_gdiplus_subsystem"),
         }
     }
 
@@ -575,6 +676,19 @@ impl Cleanup {
                     ))
                 }
             }),
+            gdiplus if gdiplus.requires_gdiplus_subsystem() => resolve_gdiplus_cleanup(gdiplus)
+                .and_then(|(delete, label)| {
+                    let status = unsafe { delete(value as *mut c_void) };
+                    if status == 0 {
+                        Ok(())
+                    } else {
+                        Err(windows_core::Error::new(
+                            E_FAIL,
+                            format!("{label} failed with GDI+ status {status}"),
+                        ))
+                    }
+                }),
+            _ => unreachable!("handled by requires_gdiplus_subsystem"),
         };
         #[cfg(test)]
         outcome_tests::record_cleanup(self, value, result.is_ok());
@@ -622,6 +736,7 @@ pub enum Value {
         layout: Arc<NativeAggregateLayout>,
         bytes: Vec<u8>,
     },
+    String(String),
     Null,
     Unavailable,
     Discarded,
@@ -1021,6 +1136,24 @@ impl CallPlan {
                 for policy in result.policies() {
                     result_cleanup(*policy).resolve()?;
                 }
+                if let ResultTarget::Parameter { index } = result.target
+                    && spec.parameters[index].typ.is_owned_string()
+                {
+                    let expected = spec.parameters[index].cleanup;
+                    for policy in result.policies() {
+                        if let ResultPolicy::Defined { ownership, .. } = policy {
+                            match ownership {
+                                ResultOwnership::Owned { cleanup }
+                                    if Cleanup::from(*cleanup) == expected => {}
+                                _ => {
+                                    return Err(invalid_argument(
+                                        "Owned Win32 string outputs require matching owned cleanup policies",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let module = unsafe { SystemModule::cached(&spec.dll) }?;
             let entry = CString::new(spec.entry_point.as_str())
@@ -1101,9 +1234,14 @@ impl CallPlan {
                 .iter()
                 .filter(|result| {
                     !matches!(result.target, ResultTarget::AggregateField { .. })
-                        && result
+                        && (result
                             .policies()
                             .any(|policy| result_cleanup(*policy).owns_resource())
+                            || matches!(
+                                result.target,
+                                ResultTarget::Parameter { index }
+                                    if parameters[index].spec.typ.is_owned_string()
+                            ))
                 })
                 .count();
             let direct_plan = build_direct_win32_plan(
@@ -1195,9 +1333,14 @@ impl CallPlan {
             .iter()
             .filter(|result| {
                 !matches!(result.target, ResultTarget::AggregateField { .. })
-                    && result
+                    && (result
                         .policies()
                         .any(|policy| result_cleanup(*policy).owns_resource())
+                        || matches!(
+                            result.target,
+                            ResultTarget::Parameter { index }
+                                if self.parameters[index].spec.typ.is_owned_string()
+                        ))
             })
             .count();
         self.direct_plan = build_direct_win32_plan(
@@ -1515,25 +1658,74 @@ impl CallPlan {
             }
         }
 
-        // Lock aggregate storage first, then one ordered set of input and retiring owners.
-        let mut resources = Vec::new();
+        // Lock aggregate storage first, then one identity-ordered set of input,
+        // aggregate-borrowed, and retiring owners so concurrent closes cannot
+        // race native calls and duplicate borrows (e.g. stdout + stderr pipe)
+        // share a single Borrow lease cleanly.
+        struct PlannedResourceLock {
+            arg_index: Option<usize>,
+            resource: Arc<OwnedResource>,
+            access: ResourceAccess,
+        }
+        let mut resources: Vec<PlannedResourceLock> = Vec::new();
         let mut resource_guard_by_arg = Vec::new();
         let mut resource_guards = Vec::new();
         if !input_resources.is_empty() || !aggregate_guards.is_empty() {
-            resources = input_resources
-                .iter()
-                .map(|(index, resource)| (Some(*index), Arc::clone(resource)))
-                .collect::<Vec<_>>();
-            if self.has_aggregates {
-                for (index, layout) in self.parameter_pointees.iter().enumerate() {
-                    if layout.is_none() {
-                        continue;
+            for &(arg_index, resource) in &input_resources {
+                let consumes_resource = self.parameters.iter().any(|parameter| {
+                    parameter.input_index == Some(arg_index) && parameter.spec.consumes_resource
+                });
+                let changes_completion_modes =
+                    self.parameters
+                        .iter()
+                        .enumerate()
+                        .any(|(index, parameter)| {
+                            parameter.input_index == Some(arg_index)
+                                && self.contract.changes_resource(index)
+                        });
+                let access = if consumes_resource {
+                    ResourceAccess::Consume
+                } else if changes_completion_modes {
+                    ResourceAccess::MutateState("file completion modes")
+                } else {
+                    ResourceAccess::Borrow
+                };
+                resources.push(PlannedResourceLock {
+                    arg_index: Some(arg_index),
+                    resource: Arc::clone(resource),
+                    access,
+                });
+            }
+            if !aggregate_guards.is_empty() {
+                let mut pointee_guard_flags = vec![false; aggregate_guards.len()];
+                if self.has_aggregates {
+                    for (index, layout) in self.parameter_pointees.iter().enumerate() {
+                        if layout.is_none() {
+                            continue;
+                        }
+                        let input = self.parameters[index]
+                            .input_index
+                            .expect("validated aggregate input");
+                        if let Some(guard) = aggregate_by_arg[input] {
+                            pointee_guard_flags[guard] = true;
+                        }
                     }
-                    let input = self.parameters[index]
-                        .input_index
-                        .expect("validated aggregate input");
-                    if let Some(guard) = aggregate_by_arg[input] {
-                        for resource in aggregate_guards[guard].owned_resources() {
+                }
+                for (guard_index, guard) in aggregate_guards.iter().enumerate() {
+                    for (_, resource) in guard.retained_resources() {
+                        resources.push(PlannedResourceLock {
+                            arg_index: None,
+                            resource: Arc::clone(resource),
+                            access: ResourceAccess::Borrow,
+                        });
+                    }
+                    let owned_access = if pointee_guard_flags[guard_index] {
+                        ResourceAccess::Consume
+                    } else {
+                        ResourceAccess::Borrow
+                    };
+                    for resource in guard.owned_resources() {
+                        if owned_access == ResourceAccess::Consume {
                             let identity = Arc::as_ptr(resource) as usize;
                             if input_resources
                                 .binary_search_by_key(&identity, |(_, owner)| {
@@ -1545,47 +1737,72 @@ impl CallPlan {
                                     "Cannot retire an aggregate output owner used as an input in the same call; take the field before reusing the output buffer",
                                 ));
                             }
-                            resources.push((None, Arc::clone(resource)));
                         }
+                        resources.push(PlannedResourceLock {
+                            arg_index: None,
+                            resource: Arc::clone(resource),
+                            access: owned_access,
+                        });
                     }
                 }
             }
             if !resources.is_empty() {
-                resources.sort_by_key(|(_, resource)| Arc::as_ptr(resource) as usize);
-                resources.dedup_by(|first, second| Arc::ptr_eq(&first.1, &second.1));
+                resources.sort_by_key(|entry| Arc::as_ptr(&entry.resource) as usize);
+                let mut merged: Vec<PlannedResourceLock> = Vec::with_capacity(resources.len());
+                for entry in resources {
+                    if let Some(last) = merged.last_mut()
+                        && Arc::ptr_eq(&last.resource, &entry.resource)
+                    {
+                        if last.access == ResourceAccess::Borrow
+                            && entry.access == ResourceAccess::Borrow
+                        {
+                            last.arg_index = last.arg_index.or(entry.arg_index);
+                            continue;
+                        }
+                        if last.access == ResourceAccess::Consume
+                            && entry.access == ResourceAccess::Consume
+                            && last.arg_index.is_none()
+                            && entry.arg_index.is_none()
+                        {
+                            continue;
+                        }
+                        return Err(invalid_argument(
+                            "Cannot retire or exclusively access a managed Win32 resource that is also borrowed in the same call",
+                        ));
+                    }
+                    merged.push(entry);
+                }
+                resources = merged;
                 resource_guard_by_arg = vec![None; args.len()];
                 resource_guards = Vec::with_capacity(resources.len());
-                for (arg_index, resource) in &resources {
-                    let access = if let Some(arg_index) = *arg_index {
-                        let consumes_resource = self.parameters.iter().any(|parameter| {
-                            parameter.input_index == Some(arg_index)
-                                && parameter.spec.consumes_resource
-                        });
-                        let changes_completion_modes =
-                            self.parameters
-                                .iter()
-                                .enumerate()
-                                .any(|(index, parameter)| {
-                                    parameter.input_index == Some(arg_index)
-                                        && self.contract.changes_resource(index)
-                                });
-                        if consumes_resource {
-                            ResourceAccess::Consume
-                        } else if changes_completion_modes {
-                            ResourceAccess::MutateState("file completion modes")
-                        } else {
-                            ResourceAccess::Borrow
-                        }
-                    } else {
-                        ResourceAccess::Consume
-                    };
-                    let guard = resource.lock_for_call(access)?;
+                for entry in &resources {
+                    let guard = entry.resource.lock_for_call(entry.access)?;
                     #[cfg(test)]
-                    outcome_tests::record_call_lock(Arc::as_ptr(resource) as usize);
-                    if let Some(arg_index) = *arg_index {
+                    outcome_tests::record_call_lock(Arc::as_ptr(&entry.resource) as usize);
+                    if let Some(arg_index) = entry.arg_index {
                         resource_guard_by_arg[arg_index] = Some(resource_guards.len());
                     }
                     resource_guards.push(guard);
+                }
+                for guard in &aggregate_guards {
+                    for (offset, resource) in guard.retained_resources() {
+                        let identity = Arc::as_ptr(resource) as usize;
+                        let idx = resources
+                            .binary_search_by_key(&identity, |entry| {
+                                Arc::as_ptr(&entry.resource) as usize
+                            })
+                            .expect("registered retained aggregate resource");
+                        let live = resource_guards[idx].raw_value().ok_or_else(|| {
+                            invalid_argument(
+                                "cannot pass a closed flat Win32 resource handle in a native aggregate field",
+                            )
+                        })?;
+                        if guard.read_usize_at(offset) != live {
+                            return Err(invalid_argument(
+                                "native aggregate retained handle bytes disagree with managed Win32 resource",
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1748,8 +1965,8 @@ impl CallPlan {
                     aggregate_guards[guard].prepare_with_owned_cleanup(layout, |resource| {
                         let identity = Arc::as_ptr(resource) as usize;
                         let index = resources
-                            .binary_search_by_key(&identity, |(_, owner)| {
-                                Arc::as_ptr(owner) as usize
+                            .binary_search_by_key(&identity, |entry| {
+                                Arc::as_ptr(&entry.resource) as usize
                             })
                             .expect("registered aggregate result owner");
                         resource_guards[index].close()
@@ -1970,6 +2187,9 @@ impl CallPlan {
             let cleanup = output_storage.cleanup.as_mut_slice();
             for (index, parameter) in self.parameters.iter().enumerate() {
                 if let Some(output) = parameter.output_index {
+                    if parameter.spec.typ.is_owned_string() && cleanup[output] == Cleanup::None {
+                        cleanup[output] = parameter.spec.cleanup;
+                    }
                     unsafe {
                         result_owners.capture(
                             ResultTarget::Parameter { index },
@@ -2085,6 +2305,28 @@ impl CallPlan {
             let Some(output_index) = parameter.output_index else {
                 continue;
             };
+            if parameter.spec.typ.is_owned_string() {
+                #[cfg(test)]
+                outcome_tests::check_result_decode(ResultTarget::Parameter {
+                    index: _parameter_index,
+                })?;
+                #[cfg(test)]
+                outcome_tests::record_output_decode(output_index);
+                let _ = std::mem::replace(
+                    &mut output_values_mut[output_index],
+                    parameter.spec.typ.default_abi_value(),
+                );
+                let decoded = result_owners.decode_owned_string(
+                    ResultTarget::Parameter {
+                        index: _parameter_index,
+                    },
+                    parameter.spec.typ,
+                    parameter.spec.nullable,
+                    output_policies_slice[output_index],
+                )?;
+                outputs.push(decoded);
+                continue;
+            }
             if matches!(
                 output_policies_slice[output_index],
                 ResultPolicy::Undefined {}
@@ -2451,6 +2693,11 @@ fn validate_spec(spec: &CallPlanSpec) -> Result<()> {
             "flat Win32 entry point must be a non-empty NUL-free export name",
         ));
     }
+    if spec.return_type.is_some_and(Type::is_owned_string) {
+        return Err(invalid_argument(
+            "owned string types are supported only on Out parameters",
+        ));
+    }
     if spec.return_cleanup.owns_resource() && !spec.return_type.is_some_and(Type::is_pointer_like) {
         return Err(invalid_argument(
             "owned flat Win32 returns must be pointer or handle values",
@@ -2510,6 +2757,20 @@ fn validate_spec(spec: &CallPlanSpec) -> Result<()> {
             return Err(invalid_argument(
                 "by-value native aggregates require direct pointer-typed input plans",
             ));
+        }
+        if parameter.typ.is_owned_string() {
+            if parameter.direction != Direction::Out
+                || !matches!(
+                    parameter.cleanup,
+                    Cleanup::CoTaskMemFree | Cleanup::LocalFree
+                )
+                || parameter.consumes_resource
+                || parameter.resource_cleanup != Cleanup::None
+            {
+                return Err(invalid_argument(
+                    "owned Win32 string parameters must be Out parameters with CoTaskMemFree or LocalFree cleanup",
+                ));
+            }
         }
         if parameter.nullable && !parameter.typ.is_pointer_like() {
             return Err(invalid_argument(

@@ -480,7 +480,10 @@ if ("win32" -in $Lang) {
         "Windows.Win32.Graphics.GdiPlus",
         "Windows.Win32.Media.MediaFoundation",
         "Windows.Win32.System.Pipes",
-        "Windows.Win32.Storage.FileSystem"
+        "Windows.Win32.Storage.FileSystem",
+        "Windows.Win32.UI.Shell",
+        "Windows.Win32.Security.Cryptography",
+        "Windows.Win32.Security.Authorization"
     ) | ForEach-Object { "$_.Apis" }
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `

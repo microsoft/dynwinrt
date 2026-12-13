@@ -524,6 +524,3138 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonebitmaparea.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneBitmapArea",
+        "name": "GdipCloneBitmapArea",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "AA517C651D66F88E0A05C6A834D625AC697E2A1E099F4751FCA1AFF62559C489"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonebitmapareai.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneBitmapAreaI",
+        "name": "GdipCloneBitmapAreaI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "34E70D812A2928634222355A927BAA76461D678F8C3CAD3BBC324D0E23C75D98"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonebrush.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneBrush",
+        "name": "GdipCloneBrush",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "8EC532FA098F2E603BDDAF6748FE8104B95370EA7582A407D76E764137FD8EF9"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonecustomlinecap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneCustomLineCap",
+        "name": "GdipCloneCustomLineCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "52FE881C036E8EDB0C85B78179DA96A33436623ED70F527AB3DC1D663780DFCE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonefont.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneFont",
+        "name": "GdipCloneFont",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7A6BAB8BD54260AAC2CC3CB28CA406C30CFE51C95C9562A9B49B2D38E852487D"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonefontfamily.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneFontFamily",
+        "name": "GdipCloneFontFamily",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "65892A55FE9582DC5D6872BEC32537DEABD6B6240510D17C999116EAD9A9562E"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcloneimage.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneImage",
+        "name": "GdipCloneImage",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6437BB2A586E1A5913DA219480F51FCCE439924EA91770DC03AB4A9564EF0233"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcloneimageattributes.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneImageAttributes",
+        "name": "GdipCloneImageAttributes",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D51DC58FA7DEF23A28370318520BE78569DB83150377C0997011FEF07717F0E8"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image-attributes"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonematrix.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneMatrix",
+        "name": "GdipCloneMatrix",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "864A2B50170F92852DF2C8609F8F372BEF8C4D82D78A60F24128C8F2AAEE48C1"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonepath.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipClonePath",
+        "name": "GdipClonePath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "9D83C1BBF84F5785A6F87C991395E647F6DDD3014C81F6CD0A7955F382ED7ABF"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-path"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonepen.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipClonePen",
+        "name": "GdipClonePen",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "C16F2318EF6078C2573A66FD298AF9AB7049331F29610AED9279FFEBCD998147"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-pen"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcloneregion.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneRegion",
+        "name": "GdipCloneRegion",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "275B0272ACDDE14913B91DDAB138B2FC7A22C2B639F0033E980D987DB5AC10BD"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipclonestringformat.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCloneStringFormat",
+        "name": "GdipCloneStringFormat",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "8A820CB26E086086FC308134434A50248A2D6B68274404EDA7C3E1F15CB7DABA"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-string-format"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateadjustablearrowcap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateAdjustableArrowCap",
+        "name": "GdipCreateAdjustableArrowCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "68B3C82C629B7A41306223DB738B3665BD0878899065565E478872F9C4866EE0"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromfile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromFile",
+        "name": "GdipCreateBitmapFromFile",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "E08AD5C3DE148DF4DEEB433C1301D9CD15756281FCDC4C1931994135B458EAEF"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromfileicm.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromFileICM",
+        "name": "GdipCreateBitmapFromFileICM",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "16E42980ECC2AEF8FD730D7B15E23D90FEFCC62E8E94A0077B22CEF841BE3011"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromgraphics.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromGraphics",
+        "name": "GdipCreateBitmapFromGraphics",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "12EBF912A48ADA4CD0BA1C1F6330B019E1AAB3360102653D604715924D3ECF7F"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromhbitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromHBITMAP",
+        "name": "GdipCreateBitmapFromHBITMAP",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "8102353EC33F968A41FB2D1AB05CFB657B1000FB5F8E1AB76EFB614C8B66A50F"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromhicon.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromHICON",
+        "name": "GdipCreateBitmapFromHICON",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "82AAD005AA5BE65E657C5E5BB837FBB576AD4B898239C5BFEF4787D9365579AA"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromresource.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromResource",
+        "name": "GdipCreateBitmapFromResource",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "855EB4011D0B93F345FB03B22199ADF0F96ADB414BBE2D3333F94A6621287594"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromscan0.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromScan0",
+        "name": "GdipCreateBitmapFromScan0",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "3C76CD74D635C13E5E43422E00FC491859C798C5990133E44B3CD383718B9365"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 5,
+          "cleanup": "gdip-dispose-image"
+        },
+        {
+          "kind": "null-pointer-only",
+          "parameter": 4
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromstream.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromStream",
+        "name": "GdipCreateBitmapFromStream",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B0364CD288B32D622493CE93FF6D8F8EA322126AED2F49AA1B8582CA1ED78769"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatebitmapfromstreamicm.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateBitmapFromStreamICM",
+        "name": "GdipCreateBitmapFromStreamICM",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "AB55B57B9CB51E2F8265656D98AF44A33DE81C887D7E8A2A0223CC4BC6EAE40C"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatecachedbitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateCachedBitmap",
+        "name": "GdipCreateCachedBitmap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6F9CB5412414EBB4EB593FF691096B6CEAE98BA9679A90ACF2C319644C5EC80B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-cached-bitmap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatecustomlinecap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateCustomLineCap",
+        "name": "GdipCreateCustomLineCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D573F37A3B23561F9E9C54C508ADB3C5A3D6D63D74504D01DCE76B0E740C54DA"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 4,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateeffect.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateEffect",
+        "name": "GdipCreateEffect",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "3B3F9E60968FD791FCC3044E9BC66CF0FAC701AC41ACBBCC1CAB8ADE8F64AD6C"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-effect"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefont.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFont",
+        "name": "GdipCreateFont",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6A80839D048E7119518DE2A93620C11762E567582E3733B97C889C0D8678A745"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 4,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefontfamilyfromname.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFontFamilyFromName",
+        "name": "GdipCreateFontFamilyFromName",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "297427524B16FFAFCF60D03B25B7906F746036759A9CBFCBB723DC7610CCF654"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefontfromdc.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFontFromDC",
+        "name": "GdipCreateFontFromDC",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7AE273DF9227F1ECAC507700448B4EC68EF76B74288C527C13136D1EEE0E3CC8"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefontfromlogfonta.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFontFromLogfontA",
+        "name": "GdipCreateFontFromLogfontA",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "72FCC4C3BAD88786C8116D055C0F47FE1CD85745003EB0A8768FD83423005B49"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefontfromlogfontw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFontFromLogfontW",
+        "name": "GdipCreateFontFromLogfontW",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "1C647B1553EC096C4E659F5EE3F5919C87C9B13EC7D65AF3A9B209DFB7B5F94A"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefromhdc.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFromHDC",
+        "name": "GdipCreateFromHDC",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "E67492FCB44062ED3767F643D2F6C084731133C13E2FE0CC1BC623474D404C31"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefromhdc2.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFromHDC2",
+        "name": "GdipCreateFromHDC2",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6F6B6BE4726A7671E9AA90DBE302B50C38C7F01E8FE7860BC8771BA2BC75210E"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefromhwnd.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFromHWND",
+        "name": "GdipCreateFromHWND",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B7D08756DB0454730074178B465CD05D5CDA5A64ED48ACC69D6F0C09325B71DE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatefromhwndicm.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateFromHWNDICM",
+        "name": "GdipCreateFromHWNDICM",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "95B845B4D9E02AB889839D506EA34D8A470BBBCCB7EE4014C45FA0BAB32BC6A9"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatehatchbrush.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateHatchBrush",
+        "name": "GdipCreateHatchBrush",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6A56C1E7E56B6765AC533DA807987286502AA57C87F37121E713DC18A930A673"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateimageattributes.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateImageAttributes",
+        "name": "GdipCreateImageAttributes",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D8DA9A81FB912AD1CEEC064A38E09FFC3372C39566D4A92A83293F98ED21E6E1"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-dispose-image-attributes"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrush.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrush",
+        "name": "GdipCreateLineBrush",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "02B997B22477C1417E0AC4C6E1303084EC35484C1159FA56C4232D7C0795BF16"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 5,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrushfromrect.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrushFromRect",
+        "name": "GdipCreateLineBrushFromRect",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6414D7B95A49CEB8EF68F590492767DEA258FC6B270A27211B9BB9B44AC21B62"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 5,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrushfromrecti.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrushFromRectI",
+        "name": "GdipCreateLineBrushFromRectI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "2DF95B6CE34539A596FC272F99BB35C84386D98833F4955453D586087D18C941"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 5,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrushfromrectwithangle.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrushFromRectWithAngle",
+        "name": "GdipCreateLineBrushFromRectWithAngle",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "068A836CBD0787526A932054A890FF4FE3CC36B44637F75ACB107311F9AF3FC3"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrushfromrectwithanglei.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrushFromRectWithAngleI",
+        "name": "GdipCreateLineBrushFromRectWithAngleI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "21E9A72FB34F7244E3580F086F29507AB70A97F82EB3535F222F63603B5F2F14"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatelinebrushi.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateLineBrushI",
+        "name": "GdipCreateLineBrushI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "30FD5888FC4D9B0CD0C797E7FE95AD541970F3A7BA8364914CB3EBD2C79CE0A5"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 5,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatematrix.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMatrix",
+        "name": "GdipCreateMatrix",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D1E2E510F5DCE10878A793C07B2E13E36EA1A33EACB3B28E91EA6E6F76799A8A"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatematrix2.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMatrix2",
+        "name": "GdipCreateMatrix2",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "4F2D26102BC4B1B1800B62D2D7074BDEF0396E8502AF81363536D365D52B77D9"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatematrix3.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMatrix3",
+        "name": "GdipCreateMatrix3",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "08EBAC0708739480CD19D96D38F2F34AC38E16E535067AF4C044C2DC435FAA50"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatematrix3i.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMatrix3I",
+        "name": "GdipCreateMatrix3I",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B1CDDF5F289B301AA9165E486C38F3ABF405DC856BB2F46318444F2FC0CC1FAC"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatemetafilefromfile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMetafileFromFile",
+        "name": "GdipCreateMetafileFromFile",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D68E75D07E8BDE7325BCB2EA99C53BF0ACCC52B20C29BA4673944B1CA2F65736"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatemetafilefromstream.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateMetafileFromStream",
+        "name": "GdipCreateMetafileFromStream",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "933B63DEA8FFC5D626CC393D7127AD2CB3D5EEB1AF7E40AC82551A405463E023"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepath.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePath",
+        "name": "GdipCreatePath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7CFB6BB7E0C1CEB21879316C3636F35AACE777EA763867AB0DA15346434F0220"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-path"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepath2.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePath2",
+        "name": "GdipCreatePath2",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "9C001E9D72D13713DC6E092D20935BFD4675EA0FB0E81D9F54972142D6307696"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 4,
+          "cleanup": "gdip-delete-path"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepath2i.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePath2I",
+        "name": "GdipCreatePath2I",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "0A277D44B69BDEAC591AE2FF7137389D49EAE997825C8A3A3A9207F8F949FDDB"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 4,
+          "cleanup": "gdip-delete-path"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepathgradient.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePathGradient",
+        "name": "GdipCreatePathGradient",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "F0088AFCCD43FDCBFD7628D5D44864344E58B0DF47539C786B06C01CFE53E1D8"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepathgradientfrompath.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePathGradientFromPath",
+        "name": "GdipCreatePathGradientFromPath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "3787F0CFBBE9392BDBA98B32616C4BCB71CAA262C19F25205B65527E99B17F81"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepathgradienti.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePathGradientI",
+        "name": "GdipCreatePathGradientI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D89CE8D59999425D344F7421AC98F772C82C7704B865A63A933928CF61055FB7"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepathiter.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePathIter",
+        "name": "GdipCreatePathIter",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7AC246661660D58DC36C407F33EEEFE2FB6ACB69C004245BE50EAA7F2118C4DE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-path-iter"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepen1.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePen1",
+        "name": "GdipCreatePen1",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "CD35B8F36D7C66859EC037FF447A31018FB9D59642EF27FEB21282B96C468C3B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-pen"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatepen2.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreatePen2",
+        "name": "GdipCreatePen2",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "FFD7D236933624A1B16E5919499FE14503FF2EB9783C3E595F5DDA4C67C9BB17"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "gdip-delete-pen"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregion.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegion",
+        "name": "GdipCreateRegion",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "117B369DE27E6BE0D345E72F0F1BD2DE55F8E0D28E4573F3528177E306B31805"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregionhrgn.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegionHrgn",
+        "name": "GdipCreateRegionHrgn",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "41EB17BA9AED74A7DEA2DCAAD2413F5F4F24B9212078C338FB5137AB466C4DEC"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregionpath.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegionPath",
+        "name": "GdipCreateRegionPath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "682C8A6323D8B3F9DDDBF8BA5CA5FC26139B34EA0F27547CF39A919FCF965C03"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregionrect.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegionRect",
+        "name": "GdipCreateRegionRect",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "CC5D20DDF6783173BEBEC3EBF9A11C4C7FA6015DBC4FB84D993E63399F6B3A5D"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregionrecti.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegionRectI",
+        "name": "GdipCreateRegionRectI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7BA8AED0379769E7257FFAE7F8A579C5F98A9A97574A1D9F8BB5A73DE937629B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreateregionrgndata.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateRegionRgnData",
+        "name": "GdipCreateRegionRgnData",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "0A6791AF5608F0F9C4EE6D5615F4FAE9936880D44E1EC6C87C41434002519241"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatesolidfill.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateSolidFill",
+        "name": "GdipCreateSolidFill",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "3B648F9645FC09F3B4526365DC01494247C41BAFD3517F645D2B8B55F19FAC31"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatestringformat.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateStringFormat",
+        "name": "GdipCreateStringFormat",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D0D45D342CC85C3A1DCB27123B4CE995C4FAF92D380310ABEFC7FD37A3BEA5E5"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-string-format"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatetexture.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateTexture",
+        "name": "GdipCreateTexture",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B0E0AFFCA759EA1E3F70D7E9D0205CADC27211B609F08C92384C6E80272A9362"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 2,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatetexture2.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateTexture2",
+        "name": "GdipCreateTexture2",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "A653F25327EEF633E380738224A26062AB5E372E55421F6028168E2389F1A458"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatetexture2i.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateTexture2I",
+        "name": "GdipCreateTexture2I",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "4B7727F3D763B01C57E75028EC30C967DFF826F65D88FE4EB0C01EC80E00FD46"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatetextureia.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateTextureIA",
+        "name": "GdipCreateTextureIA",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "0783667F227F6326AC79523B3D77C8CF5AF9A00D3CF80DE4031B71C770FE53A7"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipcreatetextureiai.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipCreateTextureIAI",
+        "name": "GdipCreateTextureIAI",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "75BCDC4406585B7F738E48D5E3E08A1DD00A786D4A7B4F501226FF6685F16AC5"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 6,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletebrush.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteBrush",
+        "name": "GdipDeleteBrush",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "BF2B73AFD96C4968524C4EDD4CACA251ECD134DD6F11B71D2E5ED50E277313A4"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletecachedbitmap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteCachedBitmap",
+        "name": "GdipDeleteCachedBitmap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "CB680E47CE0465009FC5C8C1428E7C0A5AFB6820E5BD8AA064D9E0142935AA44"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-cached-bitmap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletecustomlinecap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteCustomLineCap",
+        "name": "GdipDeleteCustomLineCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "49E77C942ADC7055A663E754A888F62CBA4182EA3BA4F17FC96E6C6DDD8F0563"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeleteeffect.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteEffect",
+        "name": "GdipDeleteEffect",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D2A982B507A4AA7C52E9C869901265F8D12CA00F3A8B861D265A09C02920DCED"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-effect"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletefont.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteFont",
+        "name": "GdipDeleteFont",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "20F0755A831D6DA4110CB613C7898F38289A112AC11B402FD6166B6D55C60294"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-font"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletefontfamily.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteFontFamily",
+        "name": "GdipDeleteFontFamily",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "163032666191241275AD5D9B524294CFE0F7320F85A56FC7E3C8F0CD4877B2E6"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletegraphics.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteGraphics",
+        "name": "GdipDeleteGraphics",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D29B97574559142D7DAEF816A620EE18C38184FD8AF9DE5EEC45AAC1D61717A3"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletematrix.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteMatrix",
+        "name": "GdipDeleteMatrix",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "4EEB33C9744113D55F7F0D04FC5C41F419CD4226274F5AE49AABD1E5DAD19A78"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-matrix"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletepath.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeletePath",
+        "name": "GdipDeletePath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "0E66F14C3E2212CF582DE1A67E17CBC6ED3666AE2CF1D10B437CB094EF2EF242"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-path"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletepathiter.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeletePathIter",
+        "name": "GdipDeletePathIter",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "5784F4B64AB6DBBEB4A4A085ED9915DA6C2E455802CA7DCA0215B4B33B45668F"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-path-iter"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletepen.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeletePen",
+        "name": "GdipDeletePen",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "9520D9E4C0885FD6C3F3A66E00CFFBFD57E2562E7686C2EB3B324D5C8D8F05CC"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-pen"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeleteregion.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteRegion",
+        "name": "GdipDeleteRegion",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D327571B7B21312EEF01A30B806F644092114407928695C96CA887787E4A0B2E"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-region"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdeletestringformat.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDeleteStringFormat",
+        "name": "GdipDeleteStringFormat",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "53E94F0B0F71D1D26C2CD3997E50B8C1C13430B683EFE383CB3D68DAD50CD36A"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-delete-string-format"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdisposeimage.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDisposeImage",
+        "name": "GdipDisposeImage",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B1462F595584109AAFCB15AFD9D3DB7CABBDDA9E7CEBDD51E81C2030865E83EA"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipdisposeimageattributes.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipDisposeImageAttributes",
+        "name": "GdipDisposeImageAttributes",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "A76AF97496FB54F59F916DE3AF1D0E007867FBA9ECD7208628E495E655CEC27A"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "gdip-dispose-image-attributes"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetfamily.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetFamily",
+        "name": "GdipGetFamily",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "62A7A3FC8160E28A01A04E179FC4D9DD70223C4DBD26AAB07C734166862BEA53"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetgenericfontfamilymonospace.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetGenericFontFamilyMonospace",
+        "name": "GdipGetGenericFontFamilyMonospace",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D1F3061FD41E5C1B7807DBA0B69D50FCD68CEE2426CF707796C03542536515D4"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetgenericfontfamilysansserif.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetGenericFontFamilySansSerif",
+        "name": "GdipGetGenericFontFamilySansSerif",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "E24189C9FFCE520DB263650213AA519D660559591D22906C96A7896B5FC0D8A1"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetgenericfontfamilyserif.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetGenericFontFamilySerif",
+        "name": "GdipGetGenericFontFamilySerif",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "626ECC294C6B649C891233E5908122166045D1A860B576B968682FD3B7A9C529"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-font-family"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetimagegraphicscontext.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetImageGraphicsContext",
+        "name": "GdipGetImageGraphicsContext",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6A44B7C9F83DF50A195C7AE0A5803EB450291172DD019A0BC51484B5552AAD8A"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-graphics"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetpenbrushfill.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetPenBrushFill",
+        "name": "GdipGetPenBrushFill",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "9049B6343C96B9589088BF80A4584A4738D123C5E89276C53830FD6A4A4C710E"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-brush"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetpencustomendcap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetPenCustomEndCap",
+        "name": "GdipGetPenCustomEndCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "F048E921909249B63B4108BD33E019002E7E8F552B8C88A34BB6A2438C52F709"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgetpencustomstartcap.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetPenCustomStartCap",
+        "name": "GdipGetPenCustomStartCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "902A0D3B4BB4D7428DC506DF5CE530FC3079B39613E87F30670D87E29FD6A5C3"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-delete-custom-line-cap"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipgettextureimage.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipGetTextureImage",
+        "name": "GdipGetTextureImage",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6C21302A5730455EF63391702A7147449AC9855D45F05D7EEC02C95172DB742B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdiploadimagefromfile.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipLoadImageFromFile",
+        "name": "GdipLoadImageFromFile",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "680B114F2CAC6272F4CBAD89D88480BC91200F5A47D74830263EE3105C165473"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdiploadimagefromfileicm.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipLoadImageFromFileICM",
+        "name": "GdipLoadImageFromFileICM",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "5A17247DF6972B9E900AD8DAC3A9F2FC1AE49844F6DA3F846E6BA1A73D6D3950"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdiploadimagefromstream.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipLoadImageFromStream",
+        "name": "GdipLoadImageFromStream",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "F5C0B91202EA2A13FEDD059C2E3B2D5AF13B8561CB70F8882BF6D604A56AB851"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdiploadimagefromstreamicm.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipLoadImageFromStreamICM",
+        "name": "GdipLoadImageFromStreamICM",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "8CE7E1686FA3EBC715897988D209807267480C29747C83D68A6687D0D6DE7F8C"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "gdip-dispose-image"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipstringformatgetgenericdefault.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipStringFormatGetGenericDefault",
+        "name": "GdipStringFormatGetGenericDefault",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "71F89C2051B775A20EDED7220D5EC46537B2252B1F266B76E53AC15FE9A18E43"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-string-format"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.apis.gdipstringformatgetgenerictypographic.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "gdiplus.dll",
+        "entryPoint": "GdipStringFormatGetGenericTypographic",
+        "name": "GdipStringFormatGetGenericTypographic",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "563DF45DED13165D753F2AA1C3C2DD2ADF9DE4E0CC4FE32C3A4788FD3A2BB98B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 0,
+          "cleanup": "gdip-delete-string-format"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.wsasocketa.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "WSASocketA",
+        "name": "WSASocketA",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "CDAD69DBE9358E64EBC1C931D85B72A9E4AFFC394577969A2C5470EDA3B36DBE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.apis.wsasocketw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "WS2_32.dll",
+        "entryPoint": "WSASocketW",
+        "name": "WSASocketW",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "B70A0F5E50D343156FEF028D25E47642D8F36524B6BC0ECCA85D82FC8AA764F2"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-socket"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-socket"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.networking.winsock.apis.accept.v1",
       "selector": {
         "architectures": 7,
@@ -656,100 +3788,122 @@
       ]
     },
     {
-      "id": "windows.win32.networking.winsock.apis.wsasocketa.v1",
+      "id": "windows.win32.security.authorization.apis.convertsecuritydescriptortostringsecuritydescriptora.v1",
       "selector": {
         "architectures": 7,
         "callingConvention": "system",
         "container": "Apis",
-        "dll": "WS2_32.dll",
-        "entryPoint": "WSASocketA",
-        "name": "WSASocketA",
-        "namespace": "Windows.Win32.Networking.WinSock",
-        "sourceFingerprint": "CDAD69DBE9358E64EBC1C931D85B72A9E4AFFC394577969A2C5470EDA3B36DBE"
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "ConvertSecurityDescriptorToStringSecurityDescriptorA",
+        "name": "ConvertSecurityDescriptorToStringSecurityDescriptorA",
+        "namespace": "Windows.Win32.Security.Authorization",
+        "sourceFingerprint": "2ACB441270668A983D5B1E3714DDB27B354D2C0C4666CBE62B9D86BD07EBF290"
       },
       "contracts": [
         {
-          "kind": "owned-return",
-          "cleanup": "close-socket"
-        },
-        {
-          "kind": "result-contract",
-          "contract": {
-            "target": {
-              "kind": "return"
-            },
-            "onSuccess": {
-              "kind": "defined",
-              "ownership": {
-                "kind": "owned",
-                "cleanup": "close-socket"
-              },
-              "delivery": "deliver"
-            },
-            "onFailure": {
-              "kind": "undefined"
-            },
-            "overrides": []
-          }
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "local-free"
         }
       ],
       "evidence": [
         {
           "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketa"
+          "url": "https://learn.microsoft.com/windows/win32/api/sddl/nf-sddl-convertsecuritydescriptortostringsecuritydescriptora"
         },
         {
           "kind": "sdk-header",
-          "file": "winsock2.h"
+          "file": "sddl.h"
         }
       ]
     },
     {
-      "id": "windows.win32.networking.winsock.apis.wsasocketw.v1",
+      "id": "windows.win32.security.authorization.apis.convertsecuritydescriptortostringsecuritydescriptorw.v1",
       "selector": {
         "architectures": 7,
         "callingConvention": "system",
         "container": "Apis",
-        "dll": "WS2_32.dll",
-        "entryPoint": "WSASocketW",
-        "name": "WSASocketW",
-        "namespace": "Windows.Win32.Networking.WinSock",
-        "sourceFingerprint": "B70A0F5E50D343156FEF028D25E47642D8F36524B6BC0ECCA85D82FC8AA764F2"
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+        "name": "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+        "namespace": "Windows.Win32.Security.Authorization",
+        "sourceFingerprint": "F14A7DE7D8B32C5D459D543D534349EABE42028DF512C135BC6F6EB37BBEF6DB"
       },
       "contracts": [
         {
-          "kind": "owned-return",
-          "cleanup": "close-socket"
-        },
-        {
-          "kind": "result-contract",
-          "contract": {
-            "target": {
-              "kind": "return"
-            },
-            "onSuccess": {
-              "kind": "defined",
-              "ownership": {
-                "kind": "owned",
-                "cleanup": "close-socket"
-              },
-              "delivery": "deliver"
-            },
-            "onFailure": {
-              "kind": "undefined"
-            },
-            "overrides": []
-          }
+          "kind": "owned-output",
+          "parameter": 3,
+          "cleanup": "local-free"
         }
       ],
       "evidence": [
         {
           "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winsock2/nf-winsock2-wsasocketw"
+          "url": "https://learn.microsoft.com/windows/win32/api/sddl/nf-sddl-convertsecuritydescriptortostringsecuritydescriptorw"
         },
         {
           "kind": "sdk-header",
-          "file": "winsock2.h"
+          "file": "sddl.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.authorization.apis.convertsidtostringsida.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "ConvertSidToStringSidA",
+        "name": "ConvertSidToStringSidA",
+        "namespace": "Windows.Win32.Security.Authorization",
+        "sourceFingerprint": "91A2E0F364A0C33DDD4A2BA1117E4EA9EE16F63A1EAEF785FBA8B94E770090BE"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "local-free"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/sddl/nf-sddl-convertsidtostringsida"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "sddl.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.authorization.apis.convertsidtostringsidw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "ADVAPI32.dll",
+        "entryPoint": "ConvertSidToStringSidW",
+        "name": "ConvertSidToStringSidW",
+        "namespace": "Windows.Win32.Security.Authorization",
+        "sourceFingerprint": "A144F31E7639ADE9935A9DEF11BD828BDDE91FFACD931E27A295D884D0FB2564"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "local-free"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/sddl/nf-sddl-convertsidtostringsidw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "sddl.h"
         }
       ]
     },
@@ -866,6 +4020,147 @@
         {
           "kind": "sdk-header",
           "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.cryptprotectdata.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CryptProtectData",
+        "name": "CryptProtectData",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "796BBC17B2289EEF6E9D22385C21235E3DF32D4D846A7201D63ED03652E4C56A"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 6,
+              "field": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "value"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 6,
+              "field": 1
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "local-free"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "dpapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.apis.cryptunprotectdata.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "CRYPT32.dll",
+        "entryPoint": "CryptUnprotectData",
+        "name": "CryptUnprotectData",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "B452C8A726DED5F18FB824D8AE1D0DC647F459787F9FF7E739D861A6F03A91E8"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "local-free"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 6,
+              "field": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "value"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 6,
+              "field": 1
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "local-free"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/dpapi/nf-dpapi-cryptunprotectdata"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "dpapi.h"
         }
       ]
     },
@@ -1237,6 +4532,96 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-writefile"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.progidfromclsid.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "ProgIDFromCLSID",
+        "name": "ProgIDFromCLSID",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "5AAB5DB2CF0CB3C6C37F197E2CC47163B9819F51C4D06BCEBD938DD557930C64"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "co-task-mem-free"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-progidfromclsid"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "combaseapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.stringfromclsid.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "StringFromCLSID",
+        "name": "StringFromCLSID",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "FEE77F168266109408B76FD10C3632972067451B7A751A28AE90EFAEAAF51D5B"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "co-task-mem-free"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-stringfromclsid"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "combaseapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.com.apis.stringfromiid.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "OLE32.dll",
+        "entryPoint": "StringFromIID",
+        "name": "StringFromIID",
+        "namespace": "Windows.Win32.System.Com",
+        "sourceFingerprint": "273A5424A245F0BAAD77DEDBCDE96FAB068D58F3CC36836A0C583E236C780CAC"
+      },
+      "contracts": [
+        {
+          "kind": "owned-output",
+          "parameter": 1,
+          "cleanup": "co-task-mem-free"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-stringfromiid"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "combaseapi.h"
         }
       ]
     },
@@ -3796,6 +7181,100 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-opensemaphorew"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.apis.shellexecuteexa.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHELL32.dll",
+        "entryPoint": "ShellExecuteExA",
+        "name": "ShellExecuteExA",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "A68DD8EEB68E60175F557FA3C3B12DDDCF99FBD44445A85391698BDCA06ADEE4"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 0,
+              "field": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-handle"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.apis.shellexecuteexw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHELL32.dll",
+        "entryPoint": "ShellExecuteExW",
+        "name": "ShellExecuteExW",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "A38FBC2018DB516D552E5345C91130E0FF3F1AB1C498039AF5B12BD6A5C99511"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "aggregate-field",
+              "parameter": 0,
+              "field": 0
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-handle"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
         }
       ]
     },

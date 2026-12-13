@@ -315,14 +315,70 @@ fn native_builders_encode_size_retention_and_native_owned_result_fields() {
         ]
     );
     assert!(security.outputs.is_empty());
-    for (native, name) in [
-        ("STARTUPINFOA", "StartupInfoA"),
-        ("STARTUPINFOW", "StartupInfoW"),
+    for (native, name, encoding) in [
+        ("STARTUPINFOA", "StartupInfoA", StringEncoding::Ansi),
+        ("STARTUPINFOW", "StartupInfoW", StringEncoding::Wide),
     ] {
         let builder = builders.iter().find(|b| b.layout_name == native).unwrap();
         assert_eq!(builder.js_name, name);
         assert_eq!(builder.size_field.as_deref(), Some("cb"));
-        assert!(builder.fields.is_empty() && builder.outputs.is_empty());
+        assert_eq!(
+            builder.fields,
+            vec![
+                ProjectedNativeBuilderField {
+                    native_name: "lpTitle".into(),
+                    surface_name: "title".into(),
+                    kind: NativeBuilderFieldKind::String {
+                        encoding,
+                        nullable: true,
+                    },
+                    optional: true,
+                },
+                ProjectedNativeBuilderField {
+                    native_name: "dwFlags".into(),
+                    surface_name: "flags".into(),
+                    kind: NativeBuilderFieldKind::U32,
+                    optional: true,
+                },
+                ProjectedNativeBuilderField {
+                    native_name: "wShowWindow".into(),
+                    surface_name: "showWindow".into(),
+                    kind: NativeBuilderFieldKind::U16,
+                    optional: true,
+                },
+                ProjectedNativeBuilderField {
+                    native_name: "hStdInput".into(),
+                    surface_name: "stdInput".into(),
+                    kind: NativeBuilderFieldKind::BorrowedHandle {
+                        handle_name: Some("HANDLE".into()),
+                        cleanup: Cleanup::CloseHandle,
+                        nullable: true,
+                    },
+                    optional: true,
+                },
+                ProjectedNativeBuilderField {
+                    native_name: "hStdOutput".into(),
+                    surface_name: "stdOutput".into(),
+                    kind: NativeBuilderFieldKind::BorrowedHandle {
+                        handle_name: Some("HANDLE".into()),
+                        cleanup: Cleanup::CloseHandle,
+                        nullable: true,
+                    },
+                    optional: true,
+                },
+                ProjectedNativeBuilderField {
+                    native_name: "hStdError".into(),
+                    surface_name: "stdError".into(),
+                    kind: NativeBuilderFieldKind::BorrowedHandle {
+                        handle_name: Some("HANDLE".into()),
+                        cleanup: Cleanup::CloseHandle,
+                        nullable: true,
+                    },
+                    optional: true,
+                },
+            ]
+        );
+        assert!(builder.outputs.is_empty());
     }
     let process = builders
         .iter()

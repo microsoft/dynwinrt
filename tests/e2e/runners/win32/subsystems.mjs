@@ -54,7 +54,23 @@ try {
 }
 const [
   { initializeWinsock, wsaGetLastError, wsaSetLastError },
-  { gdipGetImageDecodersSize, initializeGdiPlus },
+  {
+    gdipAddPathLine,
+    gdipCreateBitmapFromScan0,
+    gdipCreateMatrix,
+    gdipCreatePath,
+    gdipCreateSolidFill,
+    gdipDeleteBrush,
+    gdipDeletePath,
+    gdipGetImageDecodersSize,
+    gdipGetImageGraphicsContext,
+    gdipGetImageHeight,
+    gdipGetImageWidth,
+    gdipGetPointCount,
+    gdipGetSolidFillColor,
+    gdipIsMatrixIdentity,
+    initializeGdiPlus,
+  },
   { initializeMediaFoundation, mfGetTimerPeriodicity },
   winrt,
   com,
@@ -75,11 +91,59 @@ assert.throws(() => wsaSetLastError(winsock, 0), /context is closed/);
 const gdiplus = initializeGdiPlus();
 assert.equal(gdiplus.subsystem, "gdiplus");
 const decoders = gdipGetImageDecodersSize(gdiplus);
-assert.equal(decoders.result, 0);
+assert.equal(decoders.status, 0);
 assert(decoders.numDecoders > 0);
 assert(decoders.size > 0);
+
+// Live GDI+ opaque marker-struct pointer handles: Matrix, Path, SolidFill, Bitmap + Graphics
+const matrixCall = gdipCreateMatrix(gdiplus);
+assert.equal(matrixCall.status, 0);
+assert(matrixCall.matrix);
+{
+  using matrix = matrixCall.matrix;
+  const isIdentity = gdipIsMatrixIdentity(gdiplus, matrix, false);
+  assert.equal(isIdentity.status, 0);
+  assert.equal(isIdentity.value, true);
+}
+assert.equal(matrixCall.matrix.closed, true);
+
+const pathCall = gdipCreatePath(gdiplus, 0);
+assert.equal(pathCall.status, 0);
+assert(pathCall.path);
+assert.equal(gdipAddPathLine(gdiplus, pathCall.path, 0, 0, 10, 20).status, 0);
+const points = gdipGetPointCount(gdiplus, pathCall.path, 0);
+assert.equal(points.status, 0);
+assert.equal(points.count, 2);
+assert.equal(gdipDeletePath(gdiplus, pathCall.path).status, 0);
+assert.equal(pathCall.path.closed, true);
+
+const fillCall = gdipCreateSolidFill(gdiplus, 0xff112233);
+assert.equal(fillCall.status, 0);
+assert(fillCall.brush);
+const fillColor = gdipGetSolidFillColor(gdiplus, fillCall.brush, 0);
+assert.equal(fillColor.status, 0);
+assert.equal(fillColor.color, 0xff112233);
+assert.equal(gdipDeleteBrush(gdiplus, fillCall.brush).status, 0);
+assert.equal(fillCall.brush.closed, true);
+
+// Subsystem retention check: close gdiplus context while Bitmap & Graphics are live,
+// then verify Graphics and Bitmap close cleanly (GdiplusShutdown waits for them!).
+const bitmapCall = gdipCreateBitmapFromScan0(gdiplus, 16, 8, 64, 0x0026200a);
+assert.equal(bitmapCall.status, 0);
+assert(bitmapCall.bitmap);
+assert.equal(gdipGetImageWidth(gdiplus, bitmapCall.bitmap, 0).width, 16);
+assert.equal(gdipGetImageHeight(gdiplus, bitmapCall.bitmap, 0).height, 8);
+const gfxCall = gdipGetImageGraphicsContext(gdiplus, bitmapCall.bitmap);
+assert.equal(gfxCall.status, 0);
+assert(gfxCall.graphics);
+
 gdiplus.close();
 assert.throws(() => gdipGetImageDecodersSize(gdiplus), /context is closed/);
+gfxCall.graphics.close();
+assert.equal(gfxCall.graphics.closed, true);
+bitmapCall.bitmap.close();
+assert.equal(bitmapCall.bitmap.closed, true);
+console.log("PASS live GDI+ opaque handles, subclass inputs, and subsystem retention");
 
 let mediaFoundation;
 try {

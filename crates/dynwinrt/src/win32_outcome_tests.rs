@@ -532,8 +532,17 @@ fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
 }
 
 struct TestResourceContext {
+    _dependent_resources: Vec<Arc<OwnedResource>>,
     _subsystem: Option<subsystem::SubsystemContext>,
     _winsock_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for TestResourceContext {
+    fn drop(&mut self) {
+        while let Some(dep) = self._dependent_resources.pop() {
+            drop(dep);
+        }
+    }
 }
 
 fn allocated_resource_with_context(
@@ -614,6 +623,7 @@ fn allocated_resource_with_context(
             let s = unsafe { socket_fn(2, 1, 6) };
             assert_ne!(s, usize::MAX);
             context = Some(TestResourceContext {
+                _dependent_resources: Vec::new(),
                 _subsystem: Some(ws),
                 _winsock_lock: Some(lock),
             });
@@ -742,7 +752,194 @@ fn allocated_resource_with_context(
             assert!(!buffer.is_null());
             buffer as usize
         }
+        gdiplus if gdiplus.requires_gdiplus_subsystem() => {
+            let subsystem =
+                subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::GdiPlus).unwrap();
+            let module = unsafe { SystemModule::cached("gdiplus.dll") }.unwrap();
+            let mut deps = Vec::new();
+            let mut out = std::ptr::null_mut::<c_void>();
+            let create_bitmap = || -> *mut c_void {
+                type Fn = unsafe extern "system" fn(
+                    i32,
+                    i32,
+                    i32,
+                    i32,
+                    *const u8,
+                    *mut *mut c_void,
+                ) -> i32;
+                let f: Fn = unsafe {
+                    std::mem::transmute(module.export(c"GdipCreateBitmapFromScan0").unwrap())
+                };
+                let mut bmp = std::ptr::null_mut();
+                assert_eq!(
+                    unsafe { f(4, 4, 16, 0x0026_200A, std::ptr::null(), &mut bmp) },
+                    0
+                );
+                assert!(!bmp.is_null());
+                bmp
+            };
+            let status = match gdiplus {
+                Cleanup::GdipDeleteMatrix => {
+                    type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+                    let f: Fn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreateMatrix").unwrap()) };
+                    unsafe { f(&mut out) }
+                }
+                Cleanup::GdipDeletePath => {
+                    type Fn = unsafe extern "system" fn(i32, *mut *mut c_void) -> i32;
+                    let f: Fn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreatePath").unwrap()) };
+                    unsafe { f(0, &mut out) }
+                }
+                Cleanup::GdipDeletePathIter => {
+                    type Fn = unsafe extern "system" fn(*mut *mut c_void, *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreatePathIter").unwrap())
+                    };
+                    unsafe { f(&mut out, std::ptr::null_mut()) }
+                }
+                Cleanup::GdipDeleteRegion => {
+                    type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+                    let f: Fn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreateRegion").unwrap()) };
+                    unsafe { f(&mut out) }
+                }
+                Cleanup::GdipDeleteBrush => {
+                    type Fn = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreateSolidFill").unwrap())
+                    };
+                    unsafe { f(0xFF00_00FF, &mut out) }
+                }
+                Cleanup::GdipDeletePen => {
+                    type Fn = unsafe extern "system" fn(u32, f32, i32, *mut *mut c_void) -> i32;
+                    let f: Fn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreatePen1").unwrap()) };
+                    unsafe { f(0xFF00_00FF, 1.0, 0, &mut out) }
+                }
+                Cleanup::GdipDisposeImage => {
+                    out = create_bitmap();
+                    0
+                }
+                Cleanup::GdipDisposeImageAttributes => {
+                    type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreateImageAttributes").unwrap())
+                    };
+                    unsafe { f(&mut out) }
+                }
+                Cleanup::GdipDeleteGraphics => {
+                    let bmp = create_bitmap();
+                    deps.push(
+                        unsafe { OwnedResource::adopt(bmp as usize, Cleanup::GdipDisposeImage) }
+                            .unwrap(),
+                    );
+                    type Fn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipGetImageGraphicsContext").unwrap())
+                    };
+                    unsafe { f(bmp, &mut out) }
+                }
+                Cleanup::GdipDeleteFontFamily => {
+                    type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(
+                            module.export(c"GdipGetGenericFontFamilySansSerif").unwrap(),
+                        )
+                    };
+                    unsafe { f(&mut out) }
+                }
+                Cleanup::GdipDeleteFont => {
+                    type FamFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+                    let get_fam: FamFn = unsafe {
+                        std::mem::transmute(
+                            module.export(c"GdipGetGenericFontFamilySansSerif").unwrap(),
+                        )
+                    };
+                    let mut fam = std::ptr::null_mut();
+                    assert_eq!(unsafe { get_fam(&mut fam) }, 0);
+                    deps.push(
+                        unsafe {
+                            OwnedResource::adopt(fam as usize, Cleanup::GdipDeleteFontFamily)
+                        }
+                        .unwrap(),
+                    );
+                    type FontFn = unsafe extern "system" fn(
+                        *mut c_void,
+                        f32,
+                        i32,
+                        i32,
+                        *mut *mut c_void,
+                    ) -> i32;
+                    let create_font: FontFn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreateFont").unwrap()) };
+                    unsafe { create_font(fam, 12.0, 0, 0, &mut out) }
+                }
+                Cleanup::GdipDeleteStringFormat => {
+                    type Fn = unsafe extern "system" fn(i32, u16, *mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreateStringFormat").unwrap())
+                    };
+                    unsafe { f(0, 0, &mut out) }
+                }
+                Cleanup::GdipDeleteCustomLineCap => {
+                    type Fn = unsafe extern "system" fn(f32, f32, i32, *mut *mut c_void) -> i32;
+                    let f: Fn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreateAdjustableArrowCap").unwrap())
+                    };
+                    unsafe { f(4.0, 4.0, 1, &mut out) }
+                }
+                Cleanup::GdipDeleteCachedBitmap => {
+                    let bmp = create_bitmap();
+                    deps.push(
+                        unsafe { OwnedResource::adopt(bmp as usize, Cleanup::GdipDisposeImage) }
+                            .unwrap(),
+                    );
+                    type GfxFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+                    let get_gfx: GfxFn = unsafe {
+                        std::mem::transmute(module.export(c"GdipGetImageGraphicsContext").unwrap())
+                    };
+                    let mut gfx = std::ptr::null_mut();
+                    assert_eq!(unsafe { get_gfx(bmp, &mut gfx) }, 0);
+                    deps.push(
+                        unsafe { OwnedResource::adopt(gfx as usize, Cleanup::GdipDeleteGraphics) }
+                            .unwrap(),
+                    );
+                    type CachedFn = unsafe extern "system" fn(
+                        *mut c_void,
+                        *mut c_void,
+                        *mut *mut c_void,
+                    ) -> i32;
+                    let create_cached: CachedFn = unsafe {
+                        std::mem::transmute(module.export(c"GdipCreateCachedBitmap").unwrap())
+                    };
+                    unsafe { create_cached(bmp, gfx, &mut out) }
+                }
+                Cleanup::GdipDeleteEffect => {
+                    let blur_guid =
+                        windows_core::GUID::from_u128(0x633C80A4_1843_482B_9EF2_BE2834C5FDD4);
+                    type Fn =
+                        unsafe extern "system" fn(windows_core::GUID, *mut *mut c_void) -> i32;
+                    let f: Fn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreateEffect").unwrap()) };
+                    unsafe { f(blur_guid, &mut out) }
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                status, 0,
+                "failed to create test GDI+ resource for {gdiplus:?}"
+            );
+            assert!(!out.is_null());
+            context = Some(TestResourceContext {
+                _dependent_resources: deps,
+                _subsystem: Some(subsystem),
+                _winsock_lock: None,
+            });
+            out as usize
+        }
         Cleanup::None => panic!("test resource must have a real cleanup"),
+        _ => unreachable!(),
     };
     assert_ne!(raw, 0);
     (unsafe { OwnedResource::adopt(raw, kind) }.unwrap(), context)
@@ -768,6 +965,21 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
         Cleanup::CertCloseStore,
         Cleanup::UnmapViewOfFile,
         Cleanup::NetApiBufferFree,
+        Cleanup::GdipDeleteGraphics,
+        Cleanup::GdipDisposeImage,
+        Cleanup::GdipDeletePen,
+        Cleanup::GdipDeleteBrush,
+        Cleanup::GdipDeletePath,
+        Cleanup::GdipDeletePathIter,
+        Cleanup::GdipDeleteMatrix,
+        Cleanup::GdipDeleteRegion,
+        Cleanup::GdipDeleteFont,
+        Cleanup::GdipDeleteFontFamily,
+        Cleanup::GdipDeleteStringFormat,
+        Cleanup::GdipDisposeImageAttributes,
+        Cleanup::GdipDeleteCustomLineCap,
+        Cleanup::GdipDeleteCachedBitmap,
+        Cleanup::GdipDeleteEffect,
     ] {
         for explicit in [false, true] {
             let (resource, _context) = allocated_resource_with_context(kind);
@@ -1439,6 +1651,468 @@ fn protected_handle_close_failure_can_be_retried_without_losing_ownership() {
             },
         ]
     );
+}
+
+#[test]
+fn gdiplus_resource_retains_subsystem_until_closed_after_context_close() {
+    // Adopting a GDI+ resource without an active GDI+ subsystem fails closed.
+    let before = subsystem::lease_count(subsystem::SubsystemKind::GdiPlus);
+    if before == 0 {
+        assert!(
+            unsafe { OwnedResource::adopt(0x1234, Cleanup::GdipDeletePath) }
+                .unwrap_err()
+                .message()
+                .contains("GDI+")
+        );
+    }
+
+    let context =
+        subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::GdiPlus).unwrap();
+    let module = unsafe { SystemModule::cached("gdiplus.dll") }.unwrap();
+    type CreatePathFn = unsafe extern "system" fn(i32, *mut *mut c_void) -> i32;
+    let create_path: CreatePathFn =
+        unsafe { std::mem::transmute(module.export(c"GdipCreatePath").unwrap()) };
+    let mut raw_ptr = std::ptr::null_mut();
+    assert_eq!(unsafe { create_path(0, &mut raw_ptr) }, 0);
+    assert!(!raw_ptr.is_null());
+    let raw = raw_ptr as usize;
+
+    let path = unsafe { OwnedResource::adopt(raw, Cleanup::GdipDeletePath) }.unwrap();
+    let with_both = subsystem::lease_count(subsystem::SubsystemKind::GdiPlus);
+    assert!(with_both >= 2);
+
+    // Closing SubsystemContext while the owned GDI+ object is alive keeps GDI+ active.
+    context.close().unwrap();
+    assert!(context.closed());
+    assert!(subsystem::is_active(subsystem::SubsystemKind::GdiPlus));
+    assert!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus) >= 1);
+
+    // Closing the GDI+ resource executes GdipDeletePath while GDI+ is still retained,
+    // then drops the final retention lease.
+    reset();
+    path.close().unwrap();
+    assert!(path.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::GdipDeletePath,
+            value: raw,
+            succeeded: true,
+        }]
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn owned_string_outputs_decode_and_free_immediately_including_null_and_failure_cleanup() {
+    use windows::Win32::System::Com::CoTaskMemAlloc;
+    use windows::Win32::System::Memory::{LMEM_FIXED, LocalAlloc};
+
+    unsafe extern "system" fn produce_cotask_wide(out: *mut *mut u16) -> i32 {
+        let text: Vec<u16> = "C:\\Windows\\System32\0".encode_utf16().collect();
+        let bytes = text.len() * 2;
+        let ptr = unsafe { CoTaskMemAlloc(bytes) }.cast::<u16>();
+        assert!(!ptr.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
+        unsafe { *out = ptr };
+        0
+    }
+
+    unsafe extern "system" fn produce_local_ansi(out: *mut *mut u8) -> i32 {
+        let text = b"S-1-5-18\0";
+        let ptr = unsafe { LocalAlloc(LMEM_FIXED, text.len()) }.unwrap().0 as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
+        unsafe { *out = ptr };
+        1
+    }
+
+    unsafe extern "system" fn produce_null(out: *mut *mut u16) -> i32 {
+        unsafe { *out = std::ptr::null_mut() };
+        1
+    }
+
+    unsafe extern "system" fn produce_invalid_utf16(out: *mut *mut u16) -> i32 {
+        let bad = [0xD800u16, 0x0041u16, 0u16];
+        let ptr = unsafe { LocalAlloc(LMEM_FIXED, bad.len() * 2) }.unwrap().0 as *mut u16;
+        unsafe { std::ptr::copy_nonoverlapping(bad.as_ptr(), ptr, bad.len()) };
+        unsafe { *out = ptr };
+        1
+    }
+
+    unsafe extern "system" fn fail_with_dirty_local_wide(out: *mut *mut u16) -> i32 {
+        let text: Vec<u16> = "dirty-on-failure\0".encode_utf16().collect();
+        let ptr = unsafe { LocalAlloc(LMEM_FIXED, text.len() * 2) }.unwrap().0 as *mut u16;
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), ptr, text.len()) };
+        unsafe { *out = ptr };
+        0 // FALSE -> failure
+    }
+
+    let make_plan = |func: usize,
+                     typ: Type,
+                     cleanup: Cleanup,
+                     nullable: bool,
+                     success_rule: SuccessRule,
+                     on_failure: ResultPolicy| {
+        let mut p = Parameter::output(typ, cleanup);
+        p.nullable = nullable;
+        let contract = CallContract::current(
+            vec![
+                ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    on_failure: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    overrides: Vec::new(),
+                },
+                ResultContract {
+                    target: ResultTarget::Parameter { index: 0 },
+                    on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                        cleanup: cleanup.into(),
+                    }),
+                    on_failure,
+                    overrides: Vec::new(),
+                },
+            ],
+            Vec::new(),
+        );
+        let mut plan = Arc::try_unwrap(
+            unsafe {
+                CallPlan::new_with_contract(
+                    CallPlanSpec {
+                        dll: "kernel32.dll".into(),
+                        entry_point: "GetLastError".into(),
+                        parameters: vec![p],
+                        return_type: Some(Type::I32),
+                        return_cleanup: Cleanup::None,
+                        success_rule,
+                        capture_last_error: false,
+                        calling_convention: CallingConvention::System,
+                        parameter_aggregates: vec![None],
+                        return_aggregate: None,
+                    },
+                    contract,
+                )
+            }
+            .unwrap(),
+        )
+        .unwrap();
+        plan.function = func;
+        plan.recompute_fast_flags();
+        Arc::new(plan)
+    };
+
+    // 1. CoTaskMemFree wide string -> decoded + immediately freed once.
+    let plan = make_plan(
+        produce_cotask_wide as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::CoTaskMemFree,
+        false,
+        SuccessRule::ReturnZero,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::CoTaskMemFree,
+        }),
+    );
+    reset();
+    let result = unsafe { plan.invoke(&[]) }.unwrap();
+    assert!(result.succeeded);
+    assert!(matches!(&result.outputs[0], Value::String(s) if s == "C:\\Windows\\System32"));
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::CoTaskMemFree);
+    assert!(calls[0].succeeded);
+
+    // 2. LocalFree ANSI string -> decoded + immediately freed once.
+    let plan = make_plan(
+        produce_local_ansi as *const () as usize,
+        Type::OwnedAnsiString,
+        Cleanup::LocalFree,
+        false,
+        SuccessRule::ReturnNonZero,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+    );
+    reset();
+    let result = unsafe { plan.invoke(&[]) }.unwrap();
+    assert!(matches!(&result.outputs[0], Value::String(s) if s == "S-1-5-18"));
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
+
+    // 3. Nullable NULL -> Value::Null; non-nullable NULL -> fails closed.
+    let nullable_plan = make_plan(
+        produce_null as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        true,
+        SuccessRule::ReturnNonZero,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+    );
+    let result = unsafe { nullable_plan.invoke(&[]) }.unwrap();
+    assert!(matches!(result.outputs[0], Value::Null));
+
+    let required_plan = make_plan(
+        produce_null as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        false,
+        SuccessRule::ReturnNonZero,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+    );
+    assert!(unsafe { required_plan.invoke(&[]) }.is_err());
+
+    // 4. Decode failure (ill-formed UTF-16) still immediately frees native pointer!
+    let bad_plan = make_plan(
+        produce_invalid_utf16 as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        false,
+        SuccessRule::ReturnNonZero,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+    );
+    reset();
+    let err = unsafe { bad_plan.invoke(&[]) }.unwrap_err();
+    assert!(err.message().contains("UTF-16"));
+    assert!(err.cleanup_failures().is_empty());
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
+    assert!(calls[0].succeeded);
+
+    // 5. Dirty non-null pointer written on native failure is still cleaned up!
+    for failure_policy in [
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+        }),
+        ResultPolicy::Undefined {},
+    ] {
+        let dirty_plan = make_plan(
+            fail_with_dirty_local_wide as *const () as usize,
+            Type::OwnedWideString,
+            Cleanup::LocalFree,
+            true,
+            SuccessRule::ReturnNonZero,
+            failure_policy,
+        );
+        reset();
+        let result = unsafe { dirty_plan.invoke(&[]) }.unwrap();
+        assert!(!result.succeeded);
+        assert!(matches!(
+            result.outputs[0],
+            Value::Discarded | Value::Unavailable
+        ));
+        let calls = cleanups();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, Cleanup::LocalFree);
+        assert!(calls[0].succeeded);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn aggregate_retained_handles_and_owned_bytes_enforce_borrow_leases_and_single_cleanup() {
+    use windows::Win32::System::Memory::{LMEM_FIXED, LocalAlloc};
+
+    // 1. Aggregate with two borrowed handle fields sharing the same OwnedResource
+    //    (e.g. STARTUPINFOW hStdOutput + hStdError = same pipe write handle).
+    let two_handle_desc = r#"{"name":"TestStartup","kind":"struct","outputFields":[],"x64":{"size":16,"alignment":8,"fields":[{"name":"hOut","offset":0,"count":1,"type":{"kind":"handle","cleanup":"none"}},{"name":"hErr","offset":8,"count":1,"type":{"kind":"handle","cleanup":"none"}}]}}"#;
+    let parsed = descriptor::AggregateDescriptor::parse(two_handle_desc).unwrap();
+    let agg = parsed.create_buffer(None).unwrap();
+    let event = allocated_resource(Cleanup::CloseHandle);
+    let raw = event.raw();
+    parsed
+        .write_borrowed_handle(&agg, "hOut", raw, Some(Arc::clone(&event)))
+        .unwrap();
+    parsed
+        .write_borrowed_handle(&agg, "hErr", raw, Some(Arc::clone(&event)))
+        .unwrap();
+    // Raw writes overlapping a retained borrowed handle slot fail closed.
+    assert!(agg.write(0, &0usize.to_le_bytes()).is_err());
+
+    unsafe extern "system" fn read_two_handles(ptr: *const usize) -> i32 {
+        let a = unsafe { *ptr };
+        let b = unsafe { *ptr.add(1) };
+        i32::from(a != 0 && a == b)
+    }
+
+    let mut plan = Arc::try_unwrap(
+        unsafe {
+            CallPlan::new(CallPlanSpec {
+                dll: "kernel32.dll".into(),
+                entry_point: "GetLastError".into(),
+                parameters: vec![Parameter::input(Type::Pointer, false)],
+                return_type: Some(Type::Bool32),
+                return_cleanup: Cleanup::None,
+                success_rule: SuccessRule::ReturnNonZero,
+                capture_last_error: false,
+                calling_convention: CallingConvention::System,
+                parameter_aggregates: vec![None],
+                return_aggregate: None,
+            })
+        }
+        .unwrap(),
+    )
+    .unwrap();
+    plan.function = read_two_handles as *const () as usize;
+    plan.recompute_fast_flags();
+    let plan = Arc::new(plan);
+
+    let res = unsafe { plan.invoke(&[Value::AggregatePointer(Arc::clone(&agg))]) }.unwrap();
+    assert!(matches!(res.return_value, Some(Value::Bool(true))));
+
+    // Simultaneous borrow (via aggregate) + consume (direct arg) fails closed before dispatch.
+    let mut consume_param = Parameter::input(Type::Handle, false);
+    consume_param.consumes_resource = true;
+    consume_param.resource_cleanup = Cleanup::CloseHandle;
+    let conflict_plan = unsafe {
+        CallPlan::new(CallPlanSpec {
+            dll: "kernel32.dll".into(),
+            entry_point: "GetLastError".into(),
+            parameters: vec![Parameter::input(Type::Pointer, false), consume_param],
+            return_type: Some(Type::U32),
+            return_cleanup: Cleanup::None,
+            success_rule: SuccessRule::Always,
+            capture_last_error: false,
+            calling_convention: CallingConvention::System,
+            parameter_aggregates: vec![None, None],
+            return_aggregate: None,
+        })
+    }
+    .unwrap();
+    let conflict = unsafe {
+        conflict_plan.invoke(&[
+            Value::AggregatePointer(Arc::clone(&agg)),
+            Value::Resource(Arc::clone(&event)),
+        ])
+    }
+    .unwrap_err();
+    assert!(
+        conflict.message().contains("borrowed"),
+        "{}",
+        conflict.message()
+    );
+
+    // Closing the borrowed handle before invoking fails closed before dispatch!
+    event.close().unwrap();
+    let closed_err =
+        unsafe { plan.invoke(&[Value::AggregatePointer(Arc::clone(&agg))]) }.unwrap_err();
+    assert!(
+        closed_err.message().contains("closed"),
+        "{}",
+        closed_err.message()
+    );
+
+    // 2. Owned byte buffer output field (CRYPT_INTEGER_BLOB-shaped: cbData + pbData LocalFree).
+    let blob_desc = r#"{"name":"TestBlob","kind":"struct","outputFields":["cbData","pbData"],"x64":{"size":16,"alignment":8,"fields":[{"name":"cbData","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"pbData","offset":8,"count":1,"type":{"kind":"pointer","cleanup":"localFree"}}]}}"#;
+    let blob_parsed = descriptor::AggregateDescriptor::parse(blob_desc).unwrap();
+
+    #[repr(C)]
+    struct TestBlob {
+        cb: u32,
+        pb: *mut u8,
+    }
+    unsafe extern "system" fn fill_blob(out: *mut TestBlob) -> i32 {
+        let payload = b"dpapi-payload-123";
+        let mem = unsafe { LocalAlloc(LMEM_FIXED, payload.len()) }.unwrap().0 as *mut u8;
+        unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), mem, payload.len()) };
+        unsafe {
+            (*out).cb = payload.len() as u32;
+            (*out).pb = mem;
+        }
+        1
+    }
+
+    let blob_contract = CallContract::current(
+        vec![
+            ResultContract {
+                target: ResultTarget::Return {},
+                on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                on_failure: ResultPolicy::delivered(ResultOwnership::Value {}),
+                overrides: Vec::new(),
+            },
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            },
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 1,
+                },
+                on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                    cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
+                }),
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            },
+        ],
+        Vec::new(),
+    );
+    let mut blob_plan = Arc::try_unwrap(
+        unsafe {
+            CallPlan::new_with_contract_and_pointees(
+                CallPlanSpec {
+                    dll: "kernel32.dll".into(),
+                    entry_point: "GetLastError".into(),
+                    parameters: vec![Parameter::input(Type::Pointer, false)],
+                    return_type: Some(Type::Bool32),
+                    return_cleanup: Cleanup::None,
+                    success_rule: SuccessRule::ReturnNonZero,
+                    capture_last_error: false,
+                    calling_convention: CallingConvention::System,
+                    parameter_aggregates: vec![None],
+                    return_aggregate: None,
+                },
+                blob_contract,
+                vec![Some(Arc::clone(blob_parsed.pointer_layout()))],
+            )
+        }
+        .unwrap(),
+    )
+    .unwrap();
+    blob_plan.function = fill_blob as *const () as usize;
+    blob_plan.recompute_fast_flags();
+    let blob_plan = Arc::new(blob_plan);
+
+    let blob = blob_parsed.create_buffer(None).unwrap();
+    reset();
+    let call = unsafe { blob_plan.invoke(&[Value::AggregatePointer(Arc::clone(&blob))]) }.unwrap();
+    assert!(call.succeeded);
+    let extracted = blob_parsed
+        .take_result_owned_bytes(&blob, "pbData", "cbData", "localFree")
+        .unwrap()
+        .expect("owned bytes");
+    assert_eq!(extracted, b"dpapi-payload-123");
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
+    // Second take returns None (fields zeroed, no double-free).
+    assert_eq!(
+        blob_parsed
+            .take_result_owned_bytes(&blob, "pbData", "cbData", "localFree")
+            .unwrap(),
+        None
+    );
+
+    // Dropping an untaken blob automatically frees pbData via LocalFree once.
+    let untaken = blob_parsed.create_buffer(None).unwrap();
+    reset();
+    unsafe { blob_plan.invoke(&[Value::AggregatePointer(Arc::clone(&untaken))]) }.unwrap();
+    assert!(cleanups().is_empty());
+    drop(untaken);
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
 }
 
 #[test]

@@ -1299,6 +1299,153 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
     );
 }
 
+#[test]
+fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_closed_contracts() {
+    let Some(path) = metadata() else {
+        return;
+    };
+
+    // 1. DPAPI CryptProtectData / CryptUnprotectData unlock via explicit aggregate result contracts
+    //    plus OwnedStringOut(LocalFree) on CryptUnprotectData.ppszDataDescr.
+    let protect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CryptProtectData",
+    ));
+    let protect_out = protect.runtime.parameters[6]
+        .pointee_aggregate
+        .as_ref()
+        .expect("pDataOut pointee descriptor");
+    assert_eq!(protect_out.output_fields, vec!["cbData", "pbData"]);
+    assert!(protect_out.require_explicit_output_contract);
+
+    let unprotect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CryptUnprotectData",
+    ));
+    assert_eq!(
+        unprotect.runtime.parameters[1].abi,
+        AbiType::OwnedWideString
+    );
+    assert_eq!(unprotect.runtime.parameters[1].cleanup, Cleanup::LocalFree);
+    assert!(unprotect.runtime.parameters[1].nullable);
+
+    // Uncontracted [Out]/[InOut] CRYPT_INTEGER_BLOB callers remain fail-closed!
+    let pfx_export = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "PFXExportCertStore",
+    );
+    let err = crate::codegen::win32::validate_function(&pfx_export).unwrap_err();
+    assert!(
+        err.contains("explicit function-level result ownership contract"),
+        "PFXExportCertStore: unexpected error `{err}`"
+    );
+    let ctl_find = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CertFindSubjectInSortedCTL",
+    );
+    assert!(crate::codegen::win32::validate_function(&ctl_find).is_err());
+
+    // 2. SHELLEXECUTEINFOW layout matches exact Windows SDK sizes (x64/arm64=112, x86=60).
+    let shell_exec = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.Shell",
+        "ShellExecuteExW",
+    ));
+    let sei_layout = shell_exec.runtime.parameters[0]
+        .pointee_aggregate
+        .as_ref()
+        .expect("SHELLEXECUTEINFOW pointee");
+    assert_eq!(sei_layout.x64.size, 112);
+    assert_eq!(sei_layout.arm64.size, 112);
+    assert_eq!(sei_layout.x86.size, 60);
+    assert_eq!(sei_layout.output_fields, vec!["hProcess"]);
+
+    // 3. SHGetKnownFolderPath unlocks purely from WinMD [FreeWith("CoTaskMemFree")]!
+    let known_folder = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.Shell",
+        "SHGetKnownFolderPath",
+    ));
+    assert_eq!(
+        known_folder.runtime.parameters[3].abi,
+        AbiType::OwnedWideString
+    );
+    assert_eq!(
+        known_folder.runtime.parameters[3].cleanup,
+        Cleanup::CoTaskMemFree
+    );
+
+    // ConvertSidToStringSidW unlocks via pinned LocalFree contract.
+    let sid_str = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Authorization",
+        "ConvertSidToStringSidW",
+    ));
+    assert_eq!(sid_str.runtime.parameters[1].abi, AbiType::OwnedWideString);
+    assert_eq!(sid_str.runtime.parameters[1].cleanup, Cleanup::LocalFree);
+
+    // 4. WSABUF builder works for single-pointer APIs; WSABUF[] raw byte buffers remain fail-closed!
+    let wsa_disconnect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Networking.WinSock",
+        "WSASendDisconnect",
+    ));
+    assert_eq!(wsa_disconnect.runtime.parameters.len(), 2);
+
+    // 5. GDI+ opaque marker-struct pointer handles:
+    //    - GdipCreateBitmapFromScan0 hides unsafe retained `scan0` pointer as NullPointerOnly.
+    let create_bmp = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipCreateBitmapFromScan0",
+    ));
+    assert_eq!(create_bmp.parameters.len(), 4);
+    assert_eq!(
+        create_bmp.runtime.parameters[5].cleanup,
+        Cleanup::GdipDisposeImage
+    );
+    assert_eq!(create_bmp.runtime.success_rule, SuccessRule::ReturnZero);
+
+    //    - GdipDeletePath consumes a managed GpPath resource.
+    let delete_path = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipDeletePath",
+    ));
+    assert!(delete_path.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        delete_path.runtime.parameters[0].resource_cleanup,
+        Cleanup::GdipDeletePath
+    );
+
+    //    - Uncontracted GDI+ T** outputs & array T** remain fail-closed!
+    for name in [
+        "GdipBitmapCreateApplyEffect",
+        "GdipMeasureCharacterRanges",
+        "GdipDeletePrivateFontCollection",
+        "GdipNewPrivateFontCollection",
+    ] {
+        let raw = metadata_function(&path, "Windows.Win32.Graphics.GdiPlus", name);
+        assert!(
+            crate::codegen::win32::validate_function(&raw).is_err(),
+            "{name} must remain fail-closed"
+        );
+    }
+
+    // 6. CREDENTIALW / CredReadW remain fail-closed (nested-pointer struct ownership unmodeled).
+    for name in ["CredReadW", "CredWriteW", "CredFree"] {
+        let raw = metadata_function(&path, "Windows.Win32.Security.Credentials", name);
+        assert!(
+            crate::codegen::win32::validate_function(&raw).is_err(),
+            "{name} must remain fail-closed"
+        );
+    }
+}
+
 fn slot(
     abi: AbiType,
     direction: Direction,

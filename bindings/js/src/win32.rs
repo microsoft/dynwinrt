@@ -275,6 +275,30 @@ impl NativeAggregateStorage {
     self.backing.bytes().map_err(map_win32_error)
   }
 
+  fn write_u16(
+    &self,
+    descriptor: &AggregateDescriptor,
+    field: &str,
+    value: u16,
+  ) -> napi::Result<()> {
+    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    descriptor
+      .write_u16(&self.backing, field, value)
+      .map_err(map_win32_error)
+  }
+
+  fn write_i32(
+    &self,
+    descriptor: &AggregateDescriptor,
+    field: &str,
+    value: i32,
+  ) -> napi::Result<()> {
+    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    descriptor
+      .write_i32(&self.backing, field, value)
+      .map_err(map_win32_error)
+  }
+
   fn write_u32(
     &self,
     descriptor: &AggregateDescriptor,
@@ -285,6 +309,39 @@ impl NativeAggregateStorage {
     descriptor
       .write_u32(&self.backing, field, value)
       .map_err(map_win32_error)
+  }
+
+  fn write_borrowed_handle(
+    &self,
+    descriptor: &AggregateDescriptor,
+    field: &str,
+    bits: usize,
+    owner: Option<Arc<dynwinrt::win32::OwnedResource>>,
+  ) -> napi::Result<()> {
+    let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    descriptor
+      .write_borrowed_handle(&self.backing, field, bits, owner)
+      .map_err(map_win32_error)
+  }
+
+  fn write_counted_buffer(
+    &self,
+    descriptor: &AggregateDescriptor,
+    pointer_field: &str,
+    length_field: &str,
+    bits: usize,
+    length: u32,
+    owner: Option<Rc<RetainedNativePointer>>,
+  ) -> napi::Result<()> {
+    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    let (_, offset) = descriptor
+      .write_counted_buffer_bits(&self.backing, pointer_field, length_field, bits, length)
+      .map_err(map_win32_error)?;
+    state.owners.remove(&offset);
+    if let Some(owner) = owner {
+      state.owners.insert(offset, owner);
+    }
+    Ok(())
   }
 
   fn write_bool32(
@@ -1867,6 +1924,30 @@ impl DynWin32 {
   }
 
   #[napi]
+  pub fn set_native_struct_u16(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "string")] field: specification::Name,
+    input: f64,
+  ) -> napi::Result<()> {
+    check_integer(input, 0.0, u16::MAX as f64, "native u16 field")?;
+    let root = validate_root_native_struct(value, &descriptor)?;
+    value.storage.write_u16(root, &field, input as u16)
+  }
+
+  #[napi]
+  pub fn set_native_struct_i32(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "string")] field: specification::Name,
+    input: f64,
+  ) -> napi::Result<()> {
+    check_integer(input, i32::MIN as f64, i32::MAX as f64, "native i32 field")?;
+    let root = validate_root_native_struct(value, &descriptor)?;
+    value.storage.write_i32(root, &field, input as i32)
+  }
+
+  #[napi]
   pub fn set_native_struct_u32(
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
@@ -1876,6 +1957,104 @@ impl DynWin32 {
     check_integer(input, 0.0, u32::MAX as f64, "native u32 field")?;
     let root = validate_root_native_struct(value, &descriptor)?;
     value.storage.write_u32(root, &field, input as u32)
+  }
+
+  #[napi]
+  pub fn set_native_struct_handle(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "string")] field: specification::Name,
+    #[napi(ts_arg_type = "bigint | number | DynWin32Resource | null | undefined")] input: Unknown,
+    #[napi(ts_arg_type = "string | null | undefined")] expected_cleanup: Option<
+      specification::Name,
+    >,
+    nullable: Option<bool>,
+  ) -> napi::Result<()> {
+    let root = validate_root_native_struct(value, &descriptor)?;
+    let expected_cleanup = match expected_cleanup {
+      Some(name) => descriptor::parse_cleanup(&name).map_err(map_win32_error)?,
+      None => dynwinrt::win32::Cleanup::None,
+    };
+    let handle = handle_value(input, nullable.unwrap_or(true))?;
+    match handle.value {
+      dynwinrt::win32::Value::Null => value.storage.write_borrowed_handle(root, &field, 0, None),
+      dynwinrt::win32::Value::Handle(bits) => value
+        .storage
+        .write_borrowed_handle(root, &field, bits, None),
+      dynwinrt::win32::Value::Resource(resource) => {
+        if expected_cleanup != dynwinrt::win32::Cleanup::None
+          && resource.cleanup() != expected_cleanup
+        {
+          return Err(napi::Error::from_reason(
+            "Managed Win32 resource cleanup does not match native struct handle field",
+          ));
+        }
+        let Some(live) = resource.raw_value() else {
+          return Err(napi::Error::from_reason(
+            "Cannot store a closed flat Win32 resource in a native struct handle field",
+          ));
+        };
+        value
+          .storage
+          .write_borrowed_handle(root, &field, live, Some(resource))
+      }
+      _ => Err(napi::Error::from_reason(
+        "native struct handle field value is not a handle or managed resource",
+      )),
+    }
+  }
+
+  #[napi]
+  pub fn set_native_struct_counted_buffer(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "string")] pointer_field: specification::Name,
+    #[napi(ts_arg_type = "string")] length_field: specification::Name,
+    #[napi(ts_arg_type = "Buffer | Uint8Array | null | undefined")] buffer: Unknown,
+    nullable: Option<bool>,
+  ) -> napi::Result<()> {
+    let root = validate_root_native_struct(value, &descriptor)?;
+    let nullable = nullable.unwrap_or(true);
+    let env = buffer.value().env;
+    let raw = buffer.raw();
+    let mut value_type = napi::sys::ValueType::napi_undefined;
+    unsafe { napi::sys::napi_typeof(env, raw, &mut value_type) };
+    if matches!(
+      value_type,
+      napi::sys::ValueType::napi_null | napi::sys::ValueType::napi_undefined
+    ) {
+      if !nullable {
+        return Err(napi::Error::from_reason(
+          "non-nullable native struct counted buffer requires Buffer or Uint8Array storage",
+        ));
+      }
+      return value
+        .storage
+        .write_counted_buffer(root, &pointer_field, &length_field, 0, 0, None);
+    }
+    let byte_length = storage::length(&buffer)?;
+    let length_u32 = u32::try_from(byte_length).map_err(|_| {
+      napi::Error::from_reason("native struct counted buffer length exceeds u32::MAX")
+    })?;
+    let pointer = pointer_value(storage::data_pointer(buffer, nullable)?)?;
+    reject_required_null_pointer(&pointer, nullable)?;
+    pointer.validate()?;
+    let (bits, owner) = match (&pointer.value, &pointer.pointer_owner) {
+      (dynwinrt::win32::Value::Pointer(ptr), Some(Win32PointerOwner::Native(owner)))
+        if owner.has_storage() =>
+      {
+        (*ptr as usize, Some(Rc::clone(owner)))
+      }
+      (dynwinrt::win32::Value::Pointer(ptr), _) if ptr.is_null() && nullable => (0usize, None),
+      _ => {
+        return Err(napi::Error::from_reason(
+          "native struct counted buffer requires retained Buffer or Uint8Array storage",
+        ));
+      }
+    };
+    value
+      .storage
+      .write_counted_buffer(root, &pointer_field, &length_field, bits, length_u32, owner)
   }
 
   #[napi]
@@ -1947,6 +2126,26 @@ impl DynWin32 {
     root
       .take_result_resource(&value.storage.backing, &field, &cleanup)
       .map(|resource| resource.map(DynWin32Resource))
+      .map_err(map_win32_error)
+  }
+
+  #[napi]
+  pub fn take_native_struct_bytes(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "string")] pointer_field: specification::Name,
+    #[napi(ts_arg_type = "string")] length_field: specification::Name,
+    #[napi(ts_arg_type = "string")] cleanup: specification::Name,
+  ) -> napi::Result<Option<Buffer>> {
+    let root = validate_root_native_struct(value, &descriptor)?;
+    root
+      .take_result_owned_bytes(
+        &value.storage.backing,
+        &pointer_field,
+        &length_field,
+        &cleanup,
+      )
+      .map(|bytes| bytes.map(Buffer::from))
       .map_err(map_win32_error)
   }
 
@@ -2139,6 +2338,17 @@ impl DynWin32 {
   }
 
   #[napi]
+  pub fn to_string_value(value: &DynWin32Value) -> napi::Result<Option<String>> {
+    match &value.value {
+      dynwinrt::win32::Value::String(text) => Ok(Some(text.clone())),
+      dynwinrt::win32::Value::Null
+      | dynwinrt::win32::Value::Discarded
+      | dynwinrt::win32::Value::Unavailable => Ok(None),
+      _ => Err(napi::Error::from_reason("Win32 value is not a string")),
+    }
+  }
+
+  #[napi]
   pub fn is_unavailable(value: &DynWin32Value) -> bool {
     matches!(
       value.value,
@@ -2216,7 +2426,7 @@ fn create_js_array<'env>(env: napi::Env, items: Vec<Unknown<'env>>) -> napi::Res
 
 fn validate_readable_pod_field(field: &FieldDescriptor) -> napi::Result<()> {
   match &field.kind {
-    FieldKind::Pointer => Err(napi::Error::from_reason(format!(
+    FieldKind::Pointer { .. } => Err(napi::Error::from_reason(format!(
       "pointer field `{}` cannot be read via safe POD field accessors",
       field.name
     ))),
@@ -2240,7 +2450,7 @@ fn validate_readable_pod_field(field: &FieldDescriptor) -> napi::Result<()> {
 
 fn validate_writable_pod_field(field: &FieldDescriptor) -> napi::Result<()> {
   match &field.kind {
-    FieldKind::Pointer => Err(napi::Error::from_reason(format!(
+    FieldKind::Pointer { .. } => Err(napi::Error::from_reason(format!(
       "pointer field `{}` requires setNativeStructPointer() with retained storage",
       field.name
     ))),
@@ -2326,7 +2536,7 @@ fn read_single_field_value<'env>(
       )?;
       to_unknown(env, subview)
     }
-    FieldKind::Pointer | FieldKind::Handle { .. } => Err(napi::Error::from_reason(
+    FieldKind::Pointer { .. } | FieldKind::Handle { .. } => Err(napi::Error::from_reason(
       "native field is not readable via safe POD field accessors",
     )),
   }
@@ -2536,7 +2746,7 @@ fn stage_single_field(
       let src = nested.snapshot_bytes()?;
       dst.copy_from_slice(&src);
     }
-    FieldKind::Pointer | FieldKind::Handle { .. } => {
+    FieldKind::Pointer { .. } | FieldKind::Handle { .. } => {
       return Err(napi::Error::from_reason(format!(
         "native field `{name}` is not writable via safe POD field accessors"
       )));

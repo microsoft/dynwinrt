@@ -34,6 +34,27 @@ import {
   readFileAsync,
   writeFileAsync,
 } from "../e2e_generated/win32/win32/windows/win32/storage/file-system/Apis.js";
+import { createStartupInfoW } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
+import {
+  createCryptIntegerBlob,
+  cryptProtectData,
+  cryptUnprotectData,
+  takeCryptIntegerBlobData,
+} from "../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
+import {
+  shGetKnownFolderPath,
+  createShellExecuteInfoW,
+  shellExecuteExW,
+  takeShellExecuteInfoWProcess,
+} from "../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
+import {
+  initializeGdiPlus,
+  gdipCreateBitmapFromScan0,
+  gdipGetImageWidth,
+  gdipDisposeImage,
+  gdipCreatePath,
+  gdipDeletePath,
+} from "../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
 
 const ticks: number = getTickCount();
 const ticks64: bigint = getTickCount64();
@@ -80,6 +101,38 @@ function asyncIo(file: DynWin32Resource<'HANDLE'>, bytes: Buffer, signal: AbortS
 }
 void asyncIo;
 
+function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
+  const si = createStartupInfoW({
+    flags: 0x100,
+    showWindow: 0,
+    title: "pipe",
+    stdOutput: pipeWrite,
+    stdError: pipeWrite,
+  });
+  const plain = createCryptIntegerBlob({ data: Buffer.from("a") });
+  const cipher = createCryptIntegerBlob();
+  const ok: boolean = cryptProtectData(plain, "d", null, null, 0, cipher).result;
+  const bytes: Buffer | null = takeCryptIntegerBlobData(cipher);
+  const unp = cryptUnprotectData(plain, null, null, 0, cipher);
+  const desc: string | null = unp.dataDescr;
+  const kf = shGetKnownFolderPath(Buffer.alloc(16), 0, null);
+  const folderPath: string | null = kf.path;
+  const sei = createShellExecuteInfoW({ verb: "open", file: "cmd.exe", show: 0 });
+  const seiOk: boolean = shellExecuteExW(sei).result;
+  const seiProc: DynWin32Resource<'HANDLE'> | null = takeShellExecuteInfoWProcess(sei);
+  const gdip = initializeGdiPlus();
+  const bmp = gdipCreateBitmapFromScan0(gdip, 8, 8, 32, 0x0026200a);
+  if (bmp.bitmap) {
+    const w: number | null = gdipGetImageWidth(gdip, bmp.bitmap, 0).width;
+    gdipDisposeImage(gdip, bmp.bitmap);
+    void w;
+  }
+  const pathObj = gdipCreatePath(gdip, 0);
+  if (pathObj.path) gdipDeletePath(gdip, pathObj.path);
+  void [si, ok, bytes, desc, folderPath, seiOk, seiProc];
+}
+void w9_7bChecks;
+
 // @ts-expect-error raw handles cannot be consumed as managed resources
 regCloseKey(rawMachine);
 // @ts-expect-error branded HKEY constant cannot be consumed as managed resource
@@ -92,3 +145,7 @@ regQueryValueExW(rawMachine, null, 123n);
 ptInRect(point, point);
 // @ts-expect-error RECT must be rejected where POINT is expected
 ptInRect(rect, rect);
+// @ts-expect-error STARTUPINFOW stdOutput rejects mismatched HKEY brand
+createStartupInfoW({ stdOutput: HKEY_LOCAL_MACHINE });
+// @ts-expect-error GdipDeletePath rejects raw bigint handle
+gdipDeletePath(initializeGdiPlus(), 1n);

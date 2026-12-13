@@ -373,6 +373,7 @@ fn direct_nested_pod_layouts(parent: &NativeLayout) -> Vec<NativeLayout> {
                 && *x64_bv
                 && *arm64_bv
                 && !matches!(x64_nested.size, 3 | 5 | 6 | 7),
+            require_explicit_output_contract: false,
             output_fields: Vec::new(),
             x86: (**x86_nested).clone(),
             x64: (**x64_nested).clone(),
@@ -388,7 +389,7 @@ fn direct_nested_pod_layouts(parent: &NativeLayout) -> Vec<NativeLayout> {
 pub(super) fn layout_contains_pointers(layout: &NativeLayout) -> bool {
     fn fields_have_pointers(fields: &[NativeField]) -> bool {
         fields.iter().any(|field| match &field.typ {
-            NativeFieldType::Pointer | NativeFieldType::Handle { .. } => true,
+            NativeFieldType::Pointer { .. } | NativeFieldType::Handle { .. } => true,
             NativeFieldType::Struct { layout, .. } | NativeFieldType::Union { layout, .. } => {
                 fields_have_pointers(&layout.fields)
             }
@@ -770,9 +771,14 @@ fn project_native_builder(
         BuilderKind::StartupInfoAnsi => "StartupInfoA",
         BuilderKind::StartupInfoWide => "StartupInfoW",
         BuilderKind::ProcessInformation => "ProcessInformation",
+        BuilderKind::CryptIntegerBlob => "CryptIntegerBlob",
+        BuilderKind::CryptProtectPromptStruct => "CryptProtectPromptStruct",
+        BuilderKind::WsaBuf => "WsaBuf",
+        BuilderKind::ShellExecuteInfoAnsi => "ShellExecuteInfoA",
+        BuilderKind::ShellExecuteInfoWide => "ShellExecuteInfoW",
     };
     let surface_name = |name: &str| {
-        for prefix in ["lp", "dw", "b", "h"] {
+        for prefix in ["lp", "dw", "pb", "sz", "w", "b", "h", "f", "n"] {
             if let Some(rest) = name.strip_prefix(prefix)
                 && rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
             {
@@ -787,21 +793,94 @@ fn project_native_builder(
     for field in &contract.fields {
         let native_name = field.name.clone();
         let surface_name = surface_name(&field.name);
-        match field.contract {
+        match &field.contract {
             FieldContract::RetainedPointer { nullable, optional } => {
                 fields.push(ProjectedNativeBuilderField {
                     native_name,
                     surface_name,
-                    kind: NativeBuilderFieldKind::DataPointer { nullable },
-                    optional,
+                    kind: NativeBuilderFieldKind::DataPointer {
+                        nullable: *nullable,
+                    },
+                    optional: *optional,
                 })
             }
+            FieldContract::RetainedString {
+                encoding,
+                nullable,
+                optional,
+            } => fields.push(ProjectedNativeBuilderField {
+                native_name,
+                surface_name,
+                kind: NativeBuilderFieldKind::String {
+                    encoding: match encoding {
+                        crate::win32_contracts::Encoding::Utf16 => StringEncoding::Wide,
+                        crate::win32_contracts::Encoding::Ansi => StringEncoding::Ansi,
+                    },
+                    nullable: *nullable,
+                },
+                optional: *optional,
+            }),
+            FieldContract::RetainedCountedBuffer {
+                length_field,
+                nullable,
+                optional,
+            } => fields.push(ProjectedNativeBuilderField {
+                native_name,
+                surface_name,
+                kind: NativeBuilderFieldKind::CountedBuffer {
+                    length_field: length_field.clone(),
+                    nullable: *nullable,
+                },
+                optional: *optional,
+            }),
             FieldContract::BooleanInput { optional } => fields.push(ProjectedNativeBuilderField {
                 native_name,
                 surface_name,
                 kind: NativeBuilderFieldKind::Boolean,
-                optional,
+                optional: *optional,
             }),
+            FieldContract::U16Input { optional } => fields.push(ProjectedNativeBuilderField {
+                native_name,
+                surface_name,
+                kind: NativeBuilderFieldKind::U16,
+                optional: *optional,
+            }),
+            FieldContract::I32Input { optional } => fields.push(ProjectedNativeBuilderField {
+                native_name,
+                surface_name,
+                kind: NativeBuilderFieldKind::I32,
+                optional: *optional,
+            }),
+            FieldContract::U32Input { optional } => fields.push(ProjectedNativeBuilderField {
+                native_name,
+                surface_name,
+                kind: NativeBuilderFieldKind::U32,
+                optional: *optional,
+            }),
+            FieldContract::BorrowedHandle {} => {
+                let raw_field = raw_fields.and_then(|map| map.get(&native_name));
+                let handle_name = raw_field.and_then(|t| match &t.base {
+                    RawBaseType::Named {
+                        name,
+                        kind: RawNamedKind::Handle { .. },
+                        ..
+                    } if t.pointer_depth == 0 => Some(name.clone()),
+                    _ => None,
+                });
+                let cleanup = raw_field
+                    .map(model::handle_resource_cleanup)
+                    .unwrap_or(Cleanup::None);
+                fields.push(ProjectedNativeBuilderField {
+                    native_name,
+                    surface_name,
+                    kind: NativeBuilderFieldKind::BorrowedHandle {
+                        handle_name,
+                        cleanup,
+                        nullable: true,
+                    },
+                    optional: true,
+                });
+            }
             FieldContract::OwnedHandle { cleanup } => {
                 let handle_name = raw_fields
                     .and_then(|map| map.get(&native_name))
@@ -817,8 +896,32 @@ fn project_native_builder(
                     native_name,
                     surface_name,
                     kind: NativeOutputFieldKind::Resource {
-                        cleanup,
+                        cleanup: *cleanup,
                         handle_name,
+                    },
+                });
+            }
+            FieldContract::OwnedBytesPointer {
+                length_field,
+                cleanup,
+                input_nullable,
+                input_optional,
+            } => {
+                fields.push(ProjectedNativeBuilderField {
+                    native_name: native_name.clone(),
+                    surface_name: surface_name.clone(),
+                    kind: NativeBuilderFieldKind::CountedBuffer {
+                        length_field: length_field.clone(),
+                        nullable: *input_nullable,
+                    },
+                    optional: *input_optional,
+                });
+                outputs.push(ProjectedNativeOutputField {
+                    native_name,
+                    surface_name,
+                    kind: NativeOutputFieldKind::OwnedBytes {
+                        length_field: length_field.clone(),
+                        cleanup: *cleanup,
                     },
                 });
             }
@@ -827,7 +930,9 @@ fn project_native_builder(
                 surface_name,
                 kind: NativeOutputFieldKind::U32,
             }),
-            FieldContract::NullPointer {} | FieldContract::BorrowedHandle {} => {}
+            FieldContract::NullPointer {}
+            | FieldContract::ZeroedPointerUnion {}
+            | FieldContract::NullHandle {} => {}
         }
     }
     Some(ProjectedNativeBuilder {
@@ -877,7 +982,8 @@ fn collect_claimed_exports(
         for field in &builder.outputs {
             let prefix = match field.kind {
                 NativeOutputFieldKind::U32 => "get",
-                NativeOutputFieldKind::Resource { .. } => "take",
+                NativeOutputFieldKind::Resource { .. }
+                | NativeOutputFieldKind::OwnedBytes { .. } => "take",
             };
             let mut chars = field.surface_name.chars();
             let upper = chars
@@ -976,7 +1082,9 @@ fn field_types_compatible(left: &NativeFieldType, right: &NativeFieldType) -> bo
     match (left, right) {
         (NativeFieldType::Scalar(a), NativeFieldType::Scalar(b)) => a == b,
         (NativeFieldType::Guid, NativeFieldType::Guid) => true,
-        (NativeFieldType::Pointer, NativeFieldType::Pointer) => true,
+        (NativeFieldType::Pointer { cleanup: a }, NativeFieldType::Pointer { cleanup: b }) => {
+            a == b
+        }
         (NativeFieldType::Handle { cleanup: a }, NativeFieldType::Handle { cleanup: b }) => a == b,
         (NativeFieldType::Struct { name: a, .. }, NativeFieldType::Struct { name: b, .. }) => {
             a == b
@@ -988,7 +1096,7 @@ fn field_types_compatible(left: &NativeFieldType, right: &NativeFieldType) -> bo
 
 fn nested_layout_contains_pointers(layout: &NativeArchitectureLayout) -> bool {
     layout.fields.iter().any(|field| match &field.typ {
-        NativeFieldType::Pointer | NativeFieldType::Handle { .. } => true,
+        NativeFieldType::Pointer { .. } | NativeFieldType::Handle { .. } => true,
         NativeFieldType::Struct { layout, .. } | NativeFieldType::Union { layout, .. } => {
             nested_layout_contains_pointers(layout)
         }
@@ -1045,7 +1153,7 @@ fn project_pod_structs(
                 continue;
             }
             match &field.typ {
-                NativeFieldType::Pointer => continue,
+                NativeFieldType::Pointer { .. } => continue,
                 NativeFieldType::Handle { cleanup } if *cleanup != Cleanup::None => continue,
                 NativeFieldType::Struct { layout: nested, .. }
                 | NativeFieldType::Union { layout: nested, .. }
@@ -1122,7 +1230,7 @@ fn project_pod_structs(
                     }
                     _ => PodFieldSemantics::Scalar,
                 },
-                NativeFieldType::Pointer => continue,
+                NativeFieldType::Pointer { .. } => continue,
             };
             let readonly = size_field.as_deref() == Some(field.name.as_str());
             let js_name = js_pod_field_name(&field.name, &mut used_names);
@@ -1562,6 +1670,19 @@ pub(super) fn project_function(contract: &FunctionContract) -> Result<ProjectedF
             }
         }
     }
+    for (index, parameter) in contract.parameters.iter().enumerate() {
+        if matches!(parameter.typ, ValueType::OwnedStringOut(_))
+            && let Some(result) = runtime
+                .call_contract
+                .results
+                .iter_mut()
+                .find(|result| result.target == ResultTarget::Parameter { index })
+        {
+            result.on_failure = ResultPolicy::discarded(ResultOwnership::Owned {
+                cleanup: parameter.cleanup,
+            });
+        }
+    }
     for evidence in &contract.result_contracts {
         let result = runtime.call_contract.results.iter_mut()
             .find(|result| result.target == evidence.target)
@@ -1700,6 +1821,7 @@ fn input_surface_type(typ: &ValueType) -> SurfaceType {
         ValueType::NullPointer => unreachable!("null-only pointer is hidden"),
         ValueType::ComInterface { name, .. } => SurfaceType::ComInterface(name.clone()),
         ValueType::StringPointerPointer(encoding) => SurfaceType::String(*encoding),
+        ValueType::OwnedStringOut(_) => SurfaceType::OwnedString { nullable: false },
     }
 }
 
@@ -1739,6 +1861,9 @@ fn output_surface_type(parameter: &super::ir::ParameterContract) -> SurfaceType 
         ValueType::NullPointer => unreachable!("null-only pointer has no output"),
         ValueType::ComInterface { name, .. } => SurfaceType::ComInterface(name.clone()),
         ValueType::StringPointerPointer(encoding) => SurfaceType::String(*encoding),
+        ValueType::OwnedStringOut(_) => SurfaceType::OwnedString {
+            nullable: parameter.nullable,
+        },
     }
 }
 
@@ -1754,6 +1879,9 @@ fn project_result(
     value_surface: SurfaceType,
     result: &ResultContract,
 ) -> (SurfaceType, Conversion) {
+    if matches!(typ, ValueType::OwnedStringOut(_)) {
+        return (value_surface, Conversion::OwnedString);
+    }
     let delivered = || {
         result.policies().filter_map(|policy| match policy {
             ResultPolicy::Defined {
@@ -1850,6 +1978,9 @@ fn input_conversion(
         ValueType::StringPointerPointer(_) => {
             unreachable!("string pointer slots use a dedicated expression")
         }
+        ValueType::OwnedStringOut(_) => {
+            unreachable!("owned string outputs have no surface input")
+        }
     }
 }
 
@@ -1881,6 +2012,7 @@ fn return_conversion(typ: &ValueType) -> Conversion {
         ValueType::StringPointerPointer(_) => {
             unreachable!("string pointer slot returns require ownership projection")
         }
+        ValueType::OwnedStringOut(_) => Conversion::OwnedString,
     }
 }
 
@@ -1940,6 +2072,23 @@ fn unique_name(mut name: String, used: &mut BTreeSet<String>) -> String {
 }
 
 fn output_name(parameter: &super::ir::ParameterContract) -> String {
+    if matches!(parameter.typ, ValueType::OwnedStringOut(_)) {
+        for prefix in ["lplpsz", "ppsz", "lpsz", "psz"] {
+            if let Some(rest) = parameter.name.strip_prefix(prefix) {
+                if rest.is_empty() {
+                    return "value".into();
+                }
+                if rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    let candidate = lower_first(rest);
+                    return safe_identifier(if candidate.eq_ignore_ascii_case("result") {
+                        "value".into()
+                    } else {
+                        candidate
+                    });
+                }
+            }
+        }
+    }
     if let ValueType::Handle { name, .. } = &parameter.typ
         && parameter.name.to_ascii_lowercase().ends_with("result")
     {
