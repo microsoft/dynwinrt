@@ -1630,3 +1630,83 @@ test('Win32 direct scalar fast paths bypass call-result allocation while enforci
   }
   t.is(typeof typecheck, 'function')
 })
+
+test('Win32 cached aggregate descriptors reject unknown fields and Win64 irregular by-value sizes', (t) => {
+  const base = JSON.parse(pointDescriptor())
+  for (const mutate of [
+    (d: any) => {
+      d.unknownKey = true
+    },
+    (d: any) => {
+      d.packed = true
+    },
+    (d: any) => {
+      d.x64.pack = 1
+    },
+    (d: any) => {
+      d.x64.fields[0].bitWidth = 8
+    },
+    (d: any) => {
+      d.x64.fields[0].type.extra = 1
+    },
+  ]) {
+    const invalid = structuredClone(base)
+    mutate(invalid)
+    t.throws(() => DynWin32.createNativeStruct(JSON.stringify(invalid)), { message: /unknown|unsupported ABI marker/i })
+  }
+
+  if (process.arch === 'x64') {
+    for (const size of [3, 5, 6, 7]) {
+      const layout = {
+        size,
+        alignment: 1,
+        fields: [{ name: 'bytes', offset: 0, count: size, type: { kind: 'u8' } }],
+      }
+      const descriptor = JSON.stringify({
+        name: `Tests.Irregular${size}`,
+        kind: 'struct',
+        x86: layout,
+        x64: layout,
+        arm64: layout,
+      })
+      const instance = DynWin32.createNativeStruct(descriptor)
+      t.is(instance.length, size)
+      t.throws(() => DynWin32.nativeStructValue(instance, descriptor), { message: /Win64/ })
+      t.throws(
+        () =>
+          DynWin32Function.bind({
+            dll: 'kernel32.dll',
+            entryPoint: 'GetTickCount',
+            parameters: [{ type: 'pointer', direction: 'in', aggregateDescriptor: descriptor }],
+            returnType: 'u32',
+          }),
+        { message: /Win64/ },
+      )
+    }
+  }
+
+  // Repeated struct creation and field reads/writes reuse the cached descriptor cleanly.
+  const layout = {
+    size: 8,
+    alignment: 4,
+    fields: [
+      { name: 'a', offset: 0, count: 1, type: { kind: 'u32' } },
+      { name: 'b', offset: 4, count: 1, type: { kind: 'i32' } },
+    ],
+  }
+  const cachedDesc = JSON.stringify({
+    name: 'Tests.CachedFields',
+    kind: 'struct',
+    x86: layout,
+    x64: layout,
+    arm64: layout,
+  })
+  for (let index = 0; index < 8; index++) {
+    const s = DynWin32.createNativeStruct(cachedDesc)
+    DynWin32.setNativeStructU32(s, cachedDesc, 'a', 100 + index)
+    DynWin32.setNativeStructBool32(s, cachedDesc, 'b', index % 2 === 0)
+    DynWin32.markNativeStructCallResult(s, cachedDesc, true)
+    t.is(DynWin32.getNativeStructU32(s, cachedDesc, 'a'), 100 + index)
+    t.is(s.bytes.readInt32LE(4), index % 2 === 0 ? 1 : 0)
+  }
+})

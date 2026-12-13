@@ -64,6 +64,12 @@ use module::{SystemModule, is_bare_system_module_name};
 #[path = "win32_io.rs"]
 pub mod io;
 
+#[path = "win32_subsystem.rs"]
+pub mod subsystem;
+
+#[path = "win32_descriptor.rs"]
+pub mod descriptor;
+
 const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
 #[cfg(all(windows, target_pointer_width = "32"))]
 const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
@@ -96,6 +102,13 @@ pub struct NativeAggregateLayout {
     alignment: usize,
     ffi_type: FfiType,
 }
+
+// Safety: `NativeAggregateLayout` owns an immutable libffi `ffi_type` graph
+// validated against a prepared probe CIF before publication. All operations
+// (`PartialEq`, `Debug`, and `libffi_type()` deep-cloning via `ffi_type_clone`)
+// treat the graph as strictly read-only.
+unsafe impl Send for NativeAggregateLayout {}
+unsafe impl Sync for NativeAggregateLayout {}
 
 impl PartialEq for NativeAggregateLayout {
     fn eq(&self, other: &Self) -> bool {
