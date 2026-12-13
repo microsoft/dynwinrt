@@ -318,6 +318,10 @@ def test_native_struct_fields_initializers_clone_and_lifecycle():
     with pytest.raises(RuntimeError):
         pod.to_bytes()
 
+    # Shared core 1 MiB descriptor DoS cap rejects oversized JSON before parsing
+    with pytest.raises(ValueError, match="limit"):
+        DynComNativeStruct(" " * (1024 * 1024 + 1))
+
 
 def test_ishell_link_get_path_populates_win32_find_dataw(tmp_path: Path):
     target_file = tmp_path / "dynwinrt_w7_2_target.txt"
@@ -586,7 +590,26 @@ def test_owned_handle_win32_resources_and_failure_retention():
         assert h_reg.cleanup_kind == "RegCloseKey"
     assert h_reg.is_released
 
-    # 5. Thread-affine HMENU / DestroyMenu rejects cross-thread access & release
+    # 5. HICON / DestroyIcon
+    user32.CreateIcon.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_ubyte,
+        ctypes.c_ubyte,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    user32.CreateIcon.restype = ctypes.c_void_p
+    and_mask = (ctypes.c_ubyte * 32)(*([0xFF] * 32))
+    xor_mask = (ctypes.c_ubyte * 32)(*([0x00] * 32))
+    hicon = user32.CreateIcon(None, 16, 16, 1, 1, and_mask, xor_mask)
+    assert hicon
+    with adopt_owned_handle(hicon, "DestroyIcon") as h_icon:
+        assert h_icon.cleanup_kind == "DestroyIcon"
+    assert h_icon.is_released
+
+    # 6. Thread-affine HMENU / DestroyMenu rejects cross-thread access & release
     user32.CreatePopupMenu.argtypes = []
     user32.CreatePopupMenu.restype = ctypes.c_void_p
     hmenu = user32.CreatePopupMenu()
@@ -1317,17 +1340,18 @@ def test_native_struct_array_enforces_size_of_layout_in_from_structs_set_and_poi
     good = DynComNativeStruct(SIZED_POD_DESCRIPTOR)
     good["flags"] = 42
 
-    bad = DynComNativeStruct(SIZED_POD_DESCRIPTOR)
-    bad["cbSize"] = 999  # Corrupt sizeOfLayout field
+    # 1. set_field / __setitem__ fail closed when mutating a sizeOfLayout field != layout.size()
+    with pytest.raises(ValueError, match="sizeOfLayout"):
+        good["cbSize"] = 999
+    with pytest.raises(ValueError, match="sizeOfLayout"):
+        good.set_field("cbSize", 8)
+    assert good["cbSize"] == 16
+    # Writing back the exact layout size remains permitted (e.g. repairing native-corrupted bytes)
+    good["cbSize"] = 16
+    assert good["cbSize"] == 16
 
-    # 1. from_structs() rejects invalid cbSize
-    with pytest.raises(OSError, match="size field"):
-        DynComNativeStructArray.from_structs(SIZED_POD_DESCRIPTOR, [good, bad])
-
-    # 2. arr[i] = bad rejects invalid cbSize and leaves existing array intact
+    # 2. Valid structs succeed in from_structs() and arr[i] = ...
     with DynComNativeStructArray.from_structs(SIZED_POD_DESCRIPTOR, [good, good]) as arr:
-        with pytest.raises(OSError, match="size field"):
-            arr[1] = bad
         assert arr[0]["cbSize"] == 16 and arr[0]["flags"] == 42
         assert arr[1]["cbSize"] == 16 and arr[1]["flags"] == 42
 
@@ -1536,23 +1560,31 @@ def test_native_struct_array_pointer_invalid_cbsize_and_reusable_after_error():
                 assert call_count[0] == 1
                 assert readbuf_count[0] == 0
 
+                # Defense in depth: from_structs(), arr2[i] = corrupted_subview, and
+                # single DynComNativeStruct pointer MUST all reject native-corrupted cbSize
+                # and release their leases cleanly.
+                corrupted = arr[1]
+                assert corrupted["cbSize"] == 999
+                with pytest.raises(OSError, match="size field"):
+                    DynComNativeStructArray.from_structs(desc, [arr[0], corrupted])
+                with DynComNativeStructArray(desc, 2) as arr2:
+                    with pytest.raises(OSError, match="size field"):
+                        arr2[1] = corrupted
+                with DynComValue.from_native_struct_pointer(corrupted) as sptr:
+                    with pytest.raises(OSError, match="size field"):
+                        m_ptr.invoke(receiver, [sptr])
+                assert call_count[0] == 1
+
                 # Both failed acquisitions must have released their leases so `arr`
-                # can be repaired via `set()` and reused cleanly.
+                # can be repaired either via `set()` or writing back exact layout.size().
+                corrupted["cbSize"] = 8
+                assert arr[1]["cbSize"] == 8
                 with DynComNativeStruct(desc) as repaired:
+                    with pytest.raises(ValueError, match="sizeOfLayout"):
+                        repaired["cbSize"] = 999
                     repaired["val"] = 77
                     arr[1] = repaired
                 assert arr[1]["cbSize"] == 8
                 assert arr[1]["val"] == 77
-
-                # Also verify single DynComNativeStruct pointer rejects corrupted cbSize
-                # and releases its lease cleanly.
-                with DynComNativeStruct(desc) as single:
-                    single["cbSize"] = 999
-                    with DynComValue.from_native_struct_pointer(single) as sptr:
-                        with pytest.raises(OSError, match="size field"):
-                            m_ptr.invoke(receiver, [sptr])
-                    assert call_count[0] == 1
-                    single["cbSize"] = 8
-                    assert single["cbSize"] == 8
 
     _run_in_thread(worker)

@@ -36,6 +36,8 @@ const IID_ITHUMBNAIL_PROVIDER: GUID = GUID::from_u128(0xe357fccd_a995_4576_b01f_
 const IID_IDATA_OBJECT: GUID = GUID::from_u128(0x0000010e_0000_0000_c000_000000000046);
 const IID_IAUDIO_CLIENT: GUID = GUID::from_u128(0x1cb9ad4c_dbfa_4c32_b178_c2f568a703b2);
 const IID_IWINML_EVALUATION_CONTEXT: GUID = GUID::from_u128(0x95848f9e_583d_4054_af12_916387cd8426);
+const IID_IWIC_BITMAP_ENCODER: GUID = GUID::from_u128(0x00000103_a8f2_4877_ba0a_fd2b6645fb94);
+const IID_IPROPERTY_BAG_2: GUID = GUID::from_u128(0x22f55882_280b_11d0_a8a9_00a0c90c2004);
 const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
 const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
@@ -2580,4 +2582,410 @@ pub fn create_generated_native_cleanup_resource(kind: u32) -> napi::Result<BigIn
   }
   .map_err(|error| napi::Error::from_reason(error.message()))?;
   Ok(BigInt::from(address as u64))
+}
+
+// ======================================================================
+// Truthful full-SDK-vtable IWICBitmapEncoder + IPropertyBag2 replacement fixture
+// ======================================================================
+
+static WIC_ENCODER_CURRENT_REF_COUNT: AtomicU32 = AtomicU32::new(0);
+static WIC_CREATE_NEW_FRAME_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIC_REPLACEMENT_MODE: AtomicI32 = AtomicI32::new(0);
+static WIC_LAST_RECEIVED_OPTIONS_ADDR: AtomicUsize = AtomicUsize::new(0);
+static WIC_OLD_BAG_CURRENT_REF_COUNT: AtomicU32 = AtomicU32::new(0);
+static WIC_OLD_BAG_RELEASE_CALLS: AtomicU32 = AtomicU32::new(0);
+static WIC_NEW_BAG_CURRENT_REF_COUNT: AtomicU32 = AtomicU32::new(0);
+static WIC_NEW_BAG_RELEASE_CALLS: AtomicU32 = AtomicU32::new(0);
+
+#[repr(C)]
+struct GeneratedPropertyBag2Vtbl {
+  base__: IUnknown_Vtbl,
+  read: unsafe extern "system" fn(
+    *mut c_void,
+    u32,
+    *const c_void,
+    *mut c_void,
+    *mut c_void,
+    *mut HRESULT,
+  ) -> HRESULT,
+  write: unsafe extern "system" fn(*mut c_void, u32, *const c_void, *const c_void) -> HRESULT,
+  count_properties: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+  get_property_info:
+    unsafe extern "system" fn(*mut c_void, u32, u32, *mut c_void, *mut u32) -> HRESULT,
+  load_object:
+    unsafe extern "system" fn(*mut c_void, PCWSTR, u32, *mut c_void, *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct GeneratedPropertyBag2Fake {
+  vtable: *const GeneratedPropertyBag2Vtbl,
+  references: AtomicU32,
+  is_replacement: bool,
+}
+
+unsafe extern "system" fn prop_bag2_query_interface(
+  this: *mut c_void,
+  iid: *const GUID,
+  result: *mut *mut c_void,
+) -> HRESULT {
+  if iid.is_null() || result.is_null() {
+    return E_POINTER;
+  }
+  unsafe {
+    *result = std::ptr::null_mut();
+    if *iid != IUnknown::IID && *iid != IID_IPROPERTY_BAG_2 {
+      return E_NOINTERFACE;
+    }
+    *result = this;
+    prop_bag2_add_ref(this);
+  }
+  HRESULT(0)
+}
+
+unsafe extern "system" fn prop_bag2_add_ref(this: *mut c_void) -> u32 {
+  let object = unsafe { &*this.cast::<GeneratedPropertyBag2Fake>() };
+  let count = object.references.fetch_add(1, Ordering::SeqCst) + 1;
+  if object.is_replacement {
+    WIC_NEW_BAG_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  } else {
+    WIC_OLD_BAG_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  }
+  count
+}
+
+unsafe extern "system" fn prop_bag2_release(this: *mut c_void) -> u32 {
+  let object = unsafe { &*this.cast::<GeneratedPropertyBag2Fake>() };
+  let is_replacement = object.is_replacement;
+  let count = object.references.fetch_sub(1, Ordering::SeqCst) - 1;
+  if is_replacement {
+    WIC_NEW_BAG_RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+    WIC_NEW_BAG_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  } else {
+    WIC_OLD_BAG_RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+    WIC_OLD_BAG_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  }
+  if count == 0 {
+    unsafe {
+      drop(Box::from_raw(this.cast::<GeneratedPropertyBag2Fake>()));
+    }
+  }
+  count
+}
+
+unsafe extern "system" fn prop_bag2_read(
+  _this: *mut c_void,
+  _cproperties: u32,
+  _ppropbag: *const c_void,
+  _perrlog: *mut c_void,
+  _pvarvalue: *mut c_void,
+  _phrerror: *mut HRESULT,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn prop_bag2_write(
+  _this: *mut c_void,
+  _cproperties: u32,
+  _ppropbag: *const c_void,
+  _pvarvalue: *const c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn prop_bag2_count_properties(
+  _this: *mut c_void,
+  _pcproperties: *mut u32,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn prop_bag2_get_property_info(
+  _this: *mut c_void,
+  _iproperty: u32,
+  _cproperties: u32,
+  _ppropbag: *mut c_void,
+  _pcproperties: *mut u32,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn prop_bag2_load_object(
+  _this: *mut c_void,
+  _pstrname: PCWSTR,
+  _dwhint: u32,
+  _punkobject: *mut c_void,
+  _perrlog: *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+static PROP_BAG2_VTABLE: GeneratedPropertyBag2Vtbl = GeneratedPropertyBag2Vtbl {
+  base__: IUnknown_Vtbl {
+    QueryInterface: prop_bag2_query_interface,
+    AddRef: prop_bag2_add_ref,
+    Release: prop_bag2_release,
+  },
+  read: prop_bag2_read,
+  write: prop_bag2_write,
+  count_properties: prop_bag2_count_properties,
+  get_property_info: prop_bag2_get_property_info,
+  load_object: prop_bag2_load_object,
+};
+
+fn allocate_prop_bag2_raw(is_replacement: bool) -> *mut c_void {
+  if is_replacement {
+    WIC_NEW_BAG_CURRENT_REF_COUNT.store(1, Ordering::SeqCst);
+  } else {
+    WIC_OLD_BAG_CURRENT_REF_COUNT.store(1, Ordering::SeqCst);
+  }
+  let object = Box::new(GeneratedPropertyBag2Fake {
+    vtable: &PROP_BAG2_VTABLE,
+    references: AtomicU32::new(1),
+    is_replacement,
+  });
+  Box::into_raw(object).cast()
+}
+
+#[repr(C)]
+struct GeneratedWicBitmapEncoderVtbl {
+  base__: IUnknown_Vtbl,
+  initialize: unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> HRESULT,
+  get_container_format: unsafe extern "system" fn(*mut c_void, *mut GUID) -> HRESULT,
+  get_encoder_info: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+  set_color_contexts: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) -> HRESULT,
+  set_palette: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+  set_thumbnail: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+  set_preview: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+  create_new_frame:
+    unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void) -> HRESULT,
+  commit: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+  get_metadata_query_writer: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
+}
+
+#[repr(C)]
+struct GeneratedWicBitmapEncoderFake {
+  vtable: *const GeneratedWicBitmapEncoderVtbl,
+  references: AtomicU32,
+}
+
+unsafe extern "system" fn wic_encoder_query_interface(
+  this: *mut c_void,
+  iid: *const GUID,
+  result: *mut *mut c_void,
+) -> HRESULT {
+  if iid.is_null() || result.is_null() {
+    return E_POINTER;
+  }
+  unsafe {
+    *result = std::ptr::null_mut();
+    if *iid != IUnknown::IID && *iid != IID_IWIC_BITMAP_ENCODER {
+      return E_NOINTERFACE;
+    }
+    *result = this;
+    wic_encoder_add_ref(this);
+  }
+  HRESULT(0)
+}
+
+unsafe extern "system" fn wic_encoder_add_ref(this: *mut c_void) -> u32 {
+  let object = unsafe { &*this.cast::<GeneratedWicBitmapEncoderFake>() };
+  let count = object.references.fetch_add(1, Ordering::SeqCst) + 1;
+  WIC_ENCODER_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  count
+}
+
+unsafe extern "system" fn wic_encoder_release(this: *mut c_void) -> u32 {
+  let object = unsafe { &*this.cast::<GeneratedWicBitmapEncoderFake>() };
+  let count = object.references.fetch_sub(1, Ordering::SeqCst) - 1;
+  WIC_ENCODER_CURRENT_REF_COUNT.store(count, Ordering::SeqCst);
+  if count == 0 {
+    unsafe {
+      drop(Box::from_raw(this.cast::<GeneratedWicBitmapEncoderFake>()));
+    }
+  }
+  count
+}
+
+unsafe extern "system" fn wic_encoder_initialize(
+  _this: *mut c_void,
+  _stream: *mut c_void,
+  _cache_option: i32,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_get_container_format(
+  _this: *mut c_void,
+  _guid: *mut GUID,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_get_encoder_info(
+  _this: *mut c_void,
+  _info: *mut *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_set_color_contexts(
+  _this: *mut c_void,
+  _count: u32,
+  _contexts: *const *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_set_palette(
+  _this: *mut c_void,
+  _palette: *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_set_thumbnail(
+  _this: *mut c_void,
+  _thumbnail: *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_set_preview(
+  _this: *mut c_void,
+  _preview: *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_create_new_frame(
+  _this: *mut c_void,
+  pp_frame_encode: *mut *mut c_void,
+  pp_encoder_options: *mut *mut c_void,
+) -> HRESULT {
+  if pp_frame_encode.is_null() || pp_encoder_options.is_null() {
+    return E_POINTER;
+  }
+  WIC_CREATE_NEW_FRAME_CALLS.fetch_add(1, Ordering::SeqCst);
+  let old_ptr = unsafe { *pp_encoder_options };
+  WIC_LAST_RECEIVED_OPTIONS_ADDR.store(old_ptr as usize, Ordering::SeqCst);
+  if old_ptr.is_null() {
+    return E_POINTER;
+  }
+  let mode = WIC_REPLACEMENT_MODE.load(Ordering::SeqCst);
+  match mode {
+    // 0: consumesOld replace (S_OK) — allocates new +1 IPropertyBag2, releases caller's transferred +1, and writes replacement.
+    0 => {
+      let replacement = allocate_prop_bag2_raw(true);
+      drop(unsafe { IUnknown::from_raw(old_ptr) });
+      unsafe { *pp_encoder_options = replacement };
+      HRESULT(0)
+    }
+    // 1: consumesOld fail after releasing old and writing dirty replacement +1 (E_FAIL).
+    1 => {
+      let replacement = allocate_prop_bag2_raw(true);
+      drop(unsafe { IUnknown::from_raw(old_ptr) });
+      unsafe { *pp_encoder_options = replacement };
+      HRESULT(0x80004005u32 as i32)
+    }
+    // 2: preservesOld replace (S_OK) — does NOT release old, writes new +1 IPropertyBag2.
+    2 => {
+      let replacement = allocate_prop_bag2_raw(true);
+      unsafe { *pp_encoder_options = replacement };
+      HRESULT(0)
+    }
+    // 3: unchanged (S_OK) — leaves *pp_encoder_options untouched.
+    3 => HRESULT(0),
+    _ => HRESULT(0x80070057u32 as i32),
+  }
+}
+
+unsafe extern "system" fn wic_encoder_commit(_this: *mut c_void) -> HRESULT {
+  E_NOTIMPL
+}
+
+unsafe extern "system" fn wic_encoder_get_metadata_query_writer(
+  _this: *mut c_void,
+  _writer: *mut *mut c_void,
+) -> HRESULT {
+  E_NOTIMPL
+}
+
+static WIC_ENCODER_VTABLE: GeneratedWicBitmapEncoderVtbl = GeneratedWicBitmapEncoderVtbl {
+  base__: IUnknown_Vtbl {
+    QueryInterface: wic_encoder_query_interface,
+    AddRef: wic_encoder_add_ref,
+    Release: wic_encoder_release,
+  },
+  initialize: wic_encoder_initialize,
+  get_container_format: wic_encoder_get_container_format,
+  get_encoder_info: wic_encoder_get_encoder_info,
+  set_color_contexts: wic_encoder_set_color_contexts,
+  set_palette: wic_encoder_set_palette,
+  set_thumbnail: wic_encoder_set_thumbnail,
+  set_preview: wic_encoder_set_preview,
+  create_new_frame: wic_encoder_create_new_frame,
+  commit: wic_encoder_commit,
+  get_metadata_query_writer: wic_encoder_get_metadata_query_writer,
+};
+
+#[napi(object)]
+pub struct GeneratedWicEncoderStats {
+  pub encoder_ref_count: u32,
+  pub create_new_frame_calls: u32,
+  pub last_received_options_addr: BigInt,
+  pub old_bag_ref_count: u32,
+  pub old_bag_release_calls: u32,
+  pub new_bag_ref_count: u32,
+  pub new_bag_release_calls: u32,
+}
+
+#[napi]
+pub fn create_generated_wic_bitmap_encoder_fake() -> napi::Result<DynWinRTValue> {
+  WIC_ENCODER_CURRENT_REF_COUNT.store(1, Ordering::SeqCst);
+  WIC_CREATE_NEW_FRAME_CALLS.store(0, Ordering::SeqCst);
+  WIC_REPLACEMENT_MODE.store(0, Ordering::SeqCst);
+  WIC_LAST_RECEIVED_OPTIONS_ADDR.store(0, Ordering::SeqCst);
+  WIC_OLD_BAG_CURRENT_REF_COUNT.store(0, Ordering::SeqCst);
+  WIC_OLD_BAG_RELEASE_CALLS.store(0, Ordering::SeqCst);
+  WIC_NEW_BAG_CURRENT_REF_COUNT.store(0, Ordering::SeqCst);
+  WIC_NEW_BAG_RELEASE_CALLS.store(0, Ordering::SeqCst);
+  let object = Box::new(GeneratedWicBitmapEncoderFake {
+    vtable: &WIC_ENCODER_VTABLE,
+    references: AtomicU32::new(1),
+  });
+  let unknown = unsafe { IUnknown::from_raw(Box::into_raw(object).cast()) };
+  crate::com::apartment_bound_com_object(unknown)
+}
+
+#[napi]
+pub fn create_generated_property_bag2_fake() -> napi::Result<DynWinRTValue> {
+  let raw = allocate_prop_bag2_raw(false);
+  let unknown = unsafe { IUnknown::from_raw(raw) };
+  crate::com::apartment_bound_com_object(unknown)
+}
+
+#[napi]
+pub fn set_generated_wic_encoder_replacement_mode(mode: i32) -> napi::Result<()> {
+  if !(0..=3).contains(&mode) {
+    return Err(napi::Error::from_reason(
+      "generated WIC encoder replacement mode must be between 0 and 3",
+    ));
+  }
+  WIC_REPLACEMENT_MODE.store(mode, Ordering::SeqCst);
+  Ok(())
+}
+
+#[napi]
+pub fn generated_wic_encoder_stats() -> GeneratedWicEncoderStats {
+  GeneratedWicEncoderStats {
+    encoder_ref_count: WIC_ENCODER_CURRENT_REF_COUNT.load(Ordering::SeqCst),
+    create_new_frame_calls: WIC_CREATE_NEW_FRAME_CALLS.load(Ordering::SeqCst),
+    last_received_options_addr: BigInt::from(
+      WIC_LAST_RECEIVED_OPTIONS_ADDR.load(Ordering::SeqCst) as u64
+    ),
+    old_bag_ref_count: WIC_OLD_BAG_CURRENT_REF_COUNT.load(Ordering::SeqCst),
+    old_bag_release_calls: WIC_OLD_BAG_RELEASE_CALLS.load(Ordering::SeqCst),
+    new_bag_ref_count: WIC_NEW_BAG_CURRENT_REF_COUNT.load(Ordering::SeqCst),
+    new_bag_release_calls: WIC_NEW_BAG_RELEASE_CALLS.load(Ordering::SeqCst),
+  }
 }

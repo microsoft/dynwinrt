@@ -362,8 +362,9 @@ print("cross-namespace-import-ok")
         &positive_file,
         r#"from __future__ import annotations
 
+import sys
 from dynwinrt import DynWinRTValue, WinGUID
-from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation
+from dynwinrt.com import CLSCTX_INPROC_SERVER, DynComAllocation, HWND
 from dynwinrt.com.abi import DynComValue
 from com import (
     IClassFactory,
@@ -377,8 +378,10 @@ from com import (
     IShellLinkW,
     ISystemMediaTransportControlsInterop,
     ITaskbarList3,
+    RECT,
     TBPFLAG,
     TaskbarList,
+    WIN32_FIND_DATAW,
     create_rect,
     create_rect_array,
     create_win32_find_dataw,
@@ -401,14 +404,22 @@ def check_positive(
     enum_str: IEnumString,
     init_win: IInitializeWithWindow,
 ) -> None:
+    hwnd = HWND(1)
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         tb.hr_init()
-        tb.set_progress_value(1, 50, 100)
-        tb.set_progress_state(1, TBPFLAG.TBPF_NORMAL | TBPFLAG.TBPF_PAUSED)
-        rect = create_rect()
+        tb.set_progress_value(hwnd, 50, 100)
+        tb.set_progress_state(hwnd, TBPFLAG.TBPF_NORMAL | TBPFLAG.TBPF_PAUSED)
+        rect: RECT = create_rect(left=1, top=2, right=3, bottom=4)
+        rect.left = 10
         rects = create_rect_array(_IndexCount())
-        tb.set_thumbnail_clip(1, rect)
-        tb.set_thumbnail_clip(1, None)
+        rects[0].right = 42
+        native_mv: memoryview = memoryview(rects.native_array)
+        native_mv.release()
+        if sys.version_info >= (3, 12):
+            rect_mv: memoryview = memoryview(rects)
+            rect_mv.release()
+        tb.set_thumbnail_clip(hwnd, rect)
+        tb.set_thumbnail_clip(hwnd, None)
         as3: ITaskbarList3 = tb.as_interface(ITaskbarList3)
         maybe4: ITaskbarList4 | None = tb.try_as(ITaskbarList4)
         ok: bool = tb.supports(ITaskbarList3)
@@ -417,7 +428,9 @@ def check_positive(
     with IShellLinkW.from_value(raw) as link:
         link.set_description("hello")
         desc: str = link.get_description()
-        fd = create_win32_find_dataw()
+        fd: WIN32_FIND_DATAW = create_win32_find_dataw()
+        fd.ft_creation_time.dw_low_date_time = 7
+        fd.c_file_name_text = "sample.txt"
         path, out_fd = link.get_path(260, fd, 0)
         path2, out_fd2 = link.get_path(260, None, 0)
         _ = (desc, path, out_fd, path2, out_fd2)
@@ -448,14 +461,14 @@ def check_positive(
     _ = (hr_w, written, hr_r, data)
 
     items: list[str] = enum_str.next(4)
-    init_win.initialize(1234)
+    init_win.initialize(HWND(1234))
     _ = items
 
     with IDataTransferManagerInterop.create() as dtm:
-        mgr: DynWinRTValue = dtm.get_for_window(1234)
+        mgr: DynWinRTValue = dtm.get_for_window(HWND(1234))
         _ = mgr
     with ISystemMediaTransportControlsInterop.create() as smtc:
-        ctrl: DynWinRTValue = smtc.get_for_window(1234)
+        ctrl: DynWinRTValue = smtc.get_for_window(HWND(1234))
         _ = ctrl
 "#,
     )
@@ -466,7 +479,8 @@ def check_positive(
         &negative_mypy,
         r#"from __future__ import annotations
 
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList
+from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
 
 
 def check_negative(
@@ -474,8 +488,14 @@ def check_negative(
     link: IShellLinkW,
     stream: ISequentialStream,
     init_win: IInitializeWithWindow,
+    hicon: HICON,
+    hbitmap: HBITMAP,
+    fd: WIN32_FIND_DATAW,
 ) -> None:
     tb.set_progress_value("not_hwnd", 1, 2)  # type: ignore[arg-type]
+    tb.set_progress_value(hicon, 1, 2)  # type: ignore[arg-type]
+    tb.set_progress_value(hbitmap, 1, 2)  # type: ignore[arg-type]
+    tb.set_thumbnail_clip(HWND(1), fd)  # type: ignore[arg-type]
     link.set_description(123)  # type: ignore[arg-type]
     stream.read("not_int")  # type: ignore[arg-type]
     init_win.initialize(None)  # type: ignore[arg-type]
@@ -488,7 +508,8 @@ def check_negative(
         &negative_pyright,
         r#"from __future__ import annotations
 
-from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList
+from dynwinrt.com import HBITMAP, HICON, HWND
+from com import IInitializeWithWindow, ISequentialStream, IShellLinkW, TaskbarList, WIN32_FIND_DATAW
 
 
 def check_negative(
@@ -496,8 +517,14 @@ def check_negative(
     link: IShellLinkW,
     stream: ISequentialStream,
     init_win: IInitializeWithWindow,
+    hicon: HICON,
+    hbitmap: HBITMAP,
+    fd: WIN32_FIND_DATAW,
 ) -> None:
     tb.set_progress_value("not_hwnd", 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_progress_value(hicon, 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_progress_value(hbitmap, 1, 2)  # pyright: ignore[reportArgumentType]
+    tb.set_thumbnail_clip(HWND(1), fd)  # pyright: ignore[reportArgumentType]
     link.set_description(123)  # pyright: ignore[reportArgumentType]
     stream.read("not_int")  # pyright: ignore[reportArgumentType]
     init_win.initialize(None)  # pyright: ignore[reportArgumentType]
@@ -528,6 +555,48 @@ def check_negative(
             "mypy --strict failed:\nstdout:\n{}\nstderr:\n{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
+        );
+
+        let py311_buffer = tmp.path().join("consumer_py311_buffer_mypy.py");
+        fs::write(
+            &py311_buffer,
+            r#"from __future__ import annotations
+
+from com import create_rect_array
+
+
+def check_py311_buffer() -> None:
+    rects = create_rect_array(1)
+    native_mv: memoryview = memoryview(rects.native_array)
+    native_mv.release()
+    _bad = memoryview(rects)  # type: ignore[arg-type]
+    _ = _bad
+"#,
+        )
+        .expect("write py311 buffer mypy check");
+        let py311_result = Command::new(&python)
+            .env("MYPYPATH", &mypy_path)
+            .args([
+                "-m",
+                "mypy",
+                "--strict",
+                "--python-version",
+                "3.11",
+                "--warn-unused-ignores",
+                "--no-incremental",
+                "--cache-dir",
+                tmp.path().join("mypy_cache_311").to_str().unwrap(),
+                out_dir.join("com").to_str().unwrap(),
+                positive_file.to_str().unwrap(),
+                py311_buffer.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run mypy --strict --python-version 3.11");
+        assert!(
+            py311_result.status.success(),
+            "mypy --strict --python-version 3.11 failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&py311_result.stdout),
+            String::from_utf8_lossy(&py311_result.stderr)
         );
     }
 
@@ -655,7 +724,8 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
             .is_file()
     );
 
-    // 3. Unsupported safe interface (ITypeInfo) fails closed without falling back to *Unsafe.
+    // 3. Report-only interface (MFASYNCRESULT) fails closed with non-zero exit code
+    //    and persists only its support.json report without emitting a callable class.
     let fail_out = tmp.path().join("unsupported");
     let unsupported = Command::new(codegen_bin())
         .args([
@@ -663,25 +733,29 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
             "--winmd",
             winmd.to_str().unwrap(),
             "--namespace",
-            "Windows.Win32.System.Com",
+            "Windows.Win32.Media.MediaFoundation",
             "--class-name",
-            "ITypeInfo",
+            "MFASYNCRESULT",
             "--lang",
             "py",
             "--output",
             fail_out.to_str().unwrap(),
         ])
         .output()
-        .expect("run unsupported interface");
+        .expect("run report-only interface");
     assert!(!unsupported.status.success());
     let stderr = String::from_utf8_lossy(&unsupported.stderr);
     assert!(
-        stderr.contains("*Unsafe") && stderr.contains("ITypeInfo"),
-        "expected clear fail-closed message for ITypeInfo:\n{stderr}"
+        stderr.contains("emitted a support report but no callable class")
+            && stderr.contains("MFASYNCRESULT"),
+        "expected clear report-only fail-closed message for MFASYNCRESULT:\n{stderr}"
     );
+    assert!(fail_out.join("com/unsafe/support.json").is_file());
     assert!(
-        !fail_out.exists(),
-        "failed batch must not leave partial output"
+        !fail_out
+            .join("com/unsafe/windows/win32/media/media_foundation/mfasyn_cresult_unsafe.py")
+            .exists(),
+        "report-only interface must not emit a callable Python class"
     );
 
     // 4. Flat Win32 stays rejected for --lang py.
@@ -3141,8 +3215,26 @@ fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_
     assert!(wic_bmp_py.contains("def read_locked_bgra8_copy("));
     assert!(wic_bmp_py.contains("def lock("));
 
-    // 3. Verify IMF2DBuffer / IMF2DBuffer2 still fail closed.
+    // 3. Verify IMF2DBuffer / IMF2DBuffer2 still fail closed for SAFE Python COM
+    //    (CLI emits only under com/unsafe/, never safe com/windows/ or com/__init__.py).
+    let mf_session = com_metadata::ComMetadataSession::open(win32_winmd.to_str().unwrap())
+        .expect("open Win32 metadata session");
     for blocked in ["IMF2DBuffer", "IMF2DBuffer2"] {
+        let meta = com_metadata::parse_com_interface_with_com_session(
+            &mf_session,
+            "Windows.Win32.Media.MediaFoundation",
+            blocked,
+        )
+        .expect("parse MF buffer interface");
+        assert!(
+            com::generate_py_com_interface_files_with_session(
+                &meta,
+                win32_winmd.to_str().unwrap(),
+                &mf_session,
+            )
+            .is_err(),
+            "{blocked} must still fail closed for safe Python COM"
+        );
         let blocked_out = tmp.path().join(format!("blocked_{blocked}"));
         let res = Command::new(codegen_bin())
             .args([
@@ -3159,11 +3251,22 @@ fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_
                 blocked_out.to_str().unwrap(),
             ])
             .output()
-            .expect("run blocked MF buffer");
+            .expect("run unsafe fallback for MF buffer");
         assert!(
-            !res.status.success(),
-            "{blocked} must fail closed for Python COM"
+            res.status.success(),
+            "{blocked} unsafe fallback failed:\n{}",
+            String::from_utf8_lossy(&res.stderr)
         );
+        assert!(
+            !blocked_out.join("com/windows").exists(),
+            "{blocked} must not emit into safe com/windows/"
+        );
+        let safe_init = fs::read_to_string(blocked_out.join("com/__init__.py")).unwrap();
+        assert!(
+            !safe_init.contains(blocked),
+            "safe com/__init__.py must never export {blocked}"
+        );
+        assert!(blocked_out.join("com/unsafe/support.json").is_file());
     }
 
     // 4. Strict mypy + pyright positive & negative verification of all Phase 3 surfaces.

@@ -94,11 +94,16 @@ generation with real runtime coverage.
 | WinRT interop        | `IDataTransferManagerInterop`, `ISystemMediaTransportControlsInterop` | HWND plus REFIID bridges and owned WinRT interface output.                                                                                                              |
 | JavaScript COM sinks | `IFileDialogEvents`, `IDropTarget`                                    | Generated JavaScript implementations, real `Advise`/`Unadvise`, static and libffi callbacks, POD/InOut arguments, multiple interfaces, and canonical IUnknown identity. |
 
-The live Classic COM suite currently contains 17 runners and is available with:
+The live Classic COM suite currently contains **19 JS runners** (`-Lang com`)
+and **14 Python runners** (`-Lang com-py`) — including Wave 8 cross-language
+parity for POD named fields/live sub-views/readonly `cbStruct`, branded Win32
+handles (`HWND`/`HICON`/`HBITMAP`), `using`/`with` disposal (including
+`DynComDispatchInvokeResult`), and live stock-Windows `*Unsafe` v2 companions
+(`IWICBitmapLockUnsafe`, `IWICBitmapEncoderUnsafe`):
 
 ```powershell
 $env:DYNWINRT_WIN32_WINMD = "C:\path\to\Windows.Win32.winmd"
-.\tests\e2e\e2e_test.ps1 -Lang com
+.\tests\e2e\e2e_test.ps1 -Lang com,com-py
 ```
 
 ## Native contracts supported by the safe generator
@@ -156,7 +161,7 @@ implementation, aggregation, or custom marshaling.
 | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | Non-HGLOBAL/device-specific clipboard and drag-and-drop    | `DVTARGETDEVICE` and the remaining `STGMEDIUM` alternatives have distinct layout and release rules. | Opaque aligned storage and explicit type-specific cleanup until each semantic alternative exists. |
 | DXGI/D3D `GetPrivateData`                                  | The same payload may be bytes or an AddRef'd interface pointer.                                      | Caller-selected byte storage or pointer slot with explicit adoption.                              |
-| Generic typed interface `InOut`                            | Replacing an interface pointer requires explicit old/new reference transfer.                         | `UnsafeInterfaceReplacement` with one independent `+1` owner per slot.                            |
+| Generic typed interface `InOut`                            | Replacing an interface pointer requires explicit old/new reference transfer.                         | Inline `InterfaceReplacement` (`{ owner, mode }` in JS / `InterfaceReplacement(owner, mode=...)` in Python) with one independent `+1` owner per slot and pre-dispatch in-place rollback. |
 | Advanced Automation                                        | BYREF VARIANTs, additional alternatives, replacement arrays, and nested ownership are incomplete.    | Raw storage can expose ABI reach; safe support still requires dedicated value and cleanup models. |
 | Custom allocators and resource handles                     | The runtime lacks the exact cleanup operation.                                                       | Raw pointer plus explicit cleanup primitive where one exists.                                     |
 | Cross-apartment callbacks                                  | JavaScript is tied to its V8 owner thread while COM callbacks can be synchronous on foreign threads. | Not solved by raw ABI; requires marshaling and dispatch architecture.                             |
@@ -185,19 +190,22 @@ Failure = inspect the diagnostic, then decide whether the missing fact belongs
 
 ## Unsafe layers
 
-`@microsoft/dynwinrt/com/unsafe` remains the preferred manual layer when the
-caller knows the contract and dynwinrt already has a matching semantic type:
+Both JavaScript (`@microsoft/dynwinrt/com`, `/com/abi`, `/com/unsafe` +
+permanent `/com/unsafe/raw` compatibility alias) and Python (`dynwinrt.com`,
+`dynwinrt.com.abi`, `dynwinrt.com.unsafe`) share the same 3-layer boundary
+backed by `crates/dynwinrt/src/com_raw.rs` and the unified 6-cleanup
+`OwnedHandleCleanup`. Safe generated modules import only Tier 1 and Tier 2
+(`/com/abi` / `dynwinrt.com.abi`).
 
-- COM-owned interface output;
-- BSTR output;
-- CoTaskMem output;
-- borrowed handle or pointer;
-- scalar/POD InOut; or
-- authoritative counted buffers.
-
-`@microsoft/dynwinrt/com/unsafe/raw` is the lower layer for aligned native
-memory, pointer slots, opaque records, and caller-managed replacement. It does
-not infer ownership or call cleanup automatically. Phase 1A is complete:
+Tier 3 (`@microsoft/dynwinrt/com/unsafe` and `dynwinrt.com.unsafe`) hosts both
+manual semantic unsafe helpers and raw ABI primitives (`DynComRaw`,
+`DynComRawCleanup` with 14 standard cleanups, `DynComRawMemory`,
+`DynComRawPointer`, `DynComRawOwnedComPointer`, `DynComRawStructLayout`,
+`DynComRawUnionLayout`). Raw primitives do not infer ownership or call cleanup
+automatically. Python Phase 4 integrates `DynComRawOwnedComPointer` with
+`ForeignComDropQueue`, `ComApartment` drain, `DynComRawApartmentGuard`,
+`OwnedComStorage::Raw*` leases, free-threaded `gil_used = false` safety, and
+transactional `adopt_owned_handle`. Phase 1A is complete:
 nonzero zero-initialized aligned allocations, checked native-endian primitive
 and pointer-width access, owner-retaining in-allocation pointers, unowned
 external pointers, borrowed conversion into the existing COM invocation path,
@@ -255,38 +263,49 @@ absent from complete safe generation. Phase 1 is complete for the documented
 x64/i686 in-process current-apartment outbound subset, with explicit aggregate
 and ARM64 gates.
 
-### Generated unsafe companions: Stage 1
+### Generated `*Unsafe` v2 companions (JS & Python)
 
-The ordinary `generate` command now reuses the exact capability-census method
-classifier after complete safe projection fails. When at least one method is
-`raw_metadata_complete` on x64, i686, and ARM64, it emits a nonconstructible
-`<Interface>Unsafe` companion under `generated/com/unsafe/` with natural method
-names, exact hidden IID/slot/signature wiring, and explicit
-`DynComRawMemory | DynComRawPointer` storage arguments. There is no new CLI
-flag.
+The ordinary `generate` command (`--lang js` and `--lang py`) reuses the exact
+capability-census method classifier after complete safe projection fails.
+Both targets consume the shared language-neutral IR in
+`codegen/com/unsafe_ir/{mod,plan}.rs` and emit isolated `<Interface>Unsafe`
+companions under `generated/com/unsafe/` plus deterministic
+`generated/com/unsafe/support.json` (**`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`**,
+alongside JS **`COM_MANIFEST_VERSION = 8`** and Python **`COM_PY_MANIFEST_VERSION = 2`**).
+Safe barrels (`generated/com/index.*` and `generated/com/__init__.*`) and Tier-1
+surfaces never export `*Unsafe` symbols.
 
-Only metadata-complete methods are executable in Stage 1.
-`raw_manual_contract` and `raw_runtime_blocked` methods are omitted from the
-class but retained with target status, reasons, declaring IID, absolute slot,
-and signature fingerprint in deterministic `support.json`. Safe-complete
-interfaces retain their byte-identical safe output and receive no duplicate
-unsafe class. Safe barrels and the npm root, `/com`, and `/com/unsafe` surfaces
-never export generated unsafe symbols.
+Wave 8 v2 replaces legacy v1 wrapper classes (`UnsafePointee`,
+`UnsafeCountedBuffer`, `UnsafePointerOutput`, `UnsafeHandleOutput`,
+`UnsafeInterfaceReplacement`, `UnsafeRawCall`) with direct pointee and
+`CountConst` counted-buffer inputs, required trailing options (JS
+`{ ownership }` / `{ cleanup }` / `{ outputs }`) or keyword-only arguments and
+`PointerOutput`/`HandleOutput` + `NamedTuple` (Python), inline
+`InterfaceReplacement` with pre-dispatch in-place rollback, anchored
+lease-checked `UnsafeOwnedPointer.view()`, dedicated JS `UnsafeOwnedHandle` vs
+unified Python `DynComOwnedHandle`, one-shot `UnsafeFailureOutput.take()` (and
+Python `UnsafeFailedHandle.take()`), `Symbol.dispose`/`using` & `with`
+disposal, and Python PEP 562 lazy `com.unsafe` indexing + PEP 517 wheel
+`support.json` packaging. Classifier fixes for `effective_pointer_depth >= 2`
+(`PWSTR*`/`LPVOID*` outputs), 1-field handle structs (`nested_pointer_lifetime`),
+and direct pointer/handle returns eliminate all unmodeled raw fallbacks across
+pinned Win32Metadata 71.0.14-preview (`unmodeledManualContract` / legacy
+`UnsafeRawCall` = 0).
 
-Pointer-width inputs and direct results remain exact `bigint` values:
+Pointer-width inputs and direct results remain exact `bigint` values in JS (`int` in Python):
 `NativeIsize` uses I32 on i686 and I64 on 64-bit targets; `NativeUsize` uses
 U32 on i686 and U64 on 64-bit targets. Empty/zero interface IIDs, unsupported roots, and
 non-addressable identities block every method before companion selection.
 `MFASYNCRESULT` therefore produces no callable class.
 
 When an interface has no executable method, generation transactionally commits
-a schema-12 report containing every blocked/manual method and exact reasons,
-emits no class `.js`/`.d.ts`, and then exits nonzero. The metadata record is a
+a schema-14 report containing every blocked/manual method and exact reasons,
+emits no class module, and then exits nonzero. The metadata record is a
 sorted, deduplicated set of every loaded emission/reference/sibling winmd, with
 per-file hashes, a set hash, and an optional exact defining file; it contains no
 local paths. Concurrent incremental COM generation is serialized by a
-crash-safe OS file lock shared by WinRT-only, COM-only, mixed, report-only, and
-Python writers. The complete output root is staged and replaced as one
+crash-safe OS file lock shared by WinRT-only, COM-only, mixed, report-only,
+and Python writers. The complete output root is staged and replaced as one
 transaction, covering cleanup, manifest/support, barrels, package files, and
 the `com` subtree. Pre-publication failure restores the previous root
 byte-for-byte. Successful publication is the commit point; later backup
@@ -302,8 +321,9 @@ pre-publication rollback. No-follow residue cleanup removes only the links,
 never an external target. Case aliases, managed/staged/manifest ownership
 conflicts, transaction-residue names, and unsupported reparse tags fail closed.
 
-Safe and unsafe modules use the canonical lowercase/kebab namespace layout, for
-example `com/windows/win32/ui/shell/ITaskbarList3.js` and
+Safe and unsafe modules use the canonical lowercase/kebab (JS) or snake_case
+(Python) namespace layout, for example
+`com/windows/win32/ui/shell/ITaskbarList3.js` and
 `com/unsafe/windows/win32/ai/machine-learning/win-ml/IWinMLEvaluationContextUnsafe.js`.
 The short class name remains `IWinMLEvaluationContextUnsafe`. A short barrel
 export is emitted only when globally unique; ambiguous names are available only
@@ -317,65 +337,21 @@ ownership additionally requires the staged file to exist and exactly match the
 planned bytes before overwrite.
 
 CI also generates real official safe `IWbemServices`, `IDataObject`, and
-`IAudioClient` wrappers plus an `IWinMLEvaluationContextUnsafe` companion. The
-WMI test object uses the official `IWbemServices_Vtbl` through slot 25 and
+`IAudioClient` wrappers plus `*Unsafe` companions (including live stock-Windows
+`IWICBitmapLockUnsafe` and `IWICBitmapEncoderUnsafe` in both JS and Python E2E).
+The WMI test object uses the official `IWbemServices_Vtbl` through slot 25 and
 ABI-correct `IWbemClassObject` and `IWbemCallResult` tear-offs with one
-canonical IUnknown and shared reference counting. The test hooks also validate
-conditional output selection, data/audio storage cleanup, raw pointer-slot
-mutation, CJS, ESM, and declarations without requiring live WMI or audio
-hardware.
+canonical IUnknown and shared reference counting.
 
 Generated companions are outbound only. They do not infer output ownership,
 provide callbacks or `implement()`, solve acquisition or apartment transfer, or
 make raw storage safe.
 
-Stage 2 is now implemented for portable `raw_manual_contract` methods. Shared
-generated `runtime.js`/`.d.ts` provides closed pointee, pointer-output, handle,
-interface-replacement, counted-buffer, owned-pointer, and raw-fallback
-strategies. Generated methods validate strategy types before dispatch, clean
-dirty HRESULT failure outputs according to the selected strategy, and report
-exact per-parameter requirements in support schema 12.
-
-Strategy capabilities are unforgeable frozen objects backed by private
-WeakMaps. Private generated helpers perform prepare, writable-span overlap
-validation, transactional finish/rollback, dirty-output cleanup, and extracted
-owner release. Raw-responsibility failure pointers remain one-shot retrievable
-and are attached to the error. Owned native cleanup results have a
-FinalizationRegistry fallback; finalizer cleanup failure leaks conservatively
-because finalizers cannot throw.
-
-Preparation records are frozen and opaque; real records live in a second
-private WeakMap, internal helper exports are immutable, and production output
-contains no test hooks. Native `WinGuid` validation happens before COM output
-or replacement slot mutation. The core marks actual native dispatch only
-after fallible target/argument validation, allowing consumes-old activation to
-roll back and remain retryable on pre-dispatch failure. Replacement selection requires the exact parameter-local
-`missing_interface_replacement_contract` reason and InOut `IFoo**` depth;
-exact method evidence can suppress it only by recording old/new ownership.
-Replacement owners cannot alias across prepared slots in any mode.
-Writable `UnsafePointee` requirements carry direction, nullability, and
-per-target layout when known; they require bounded memory and join output,
-replacement, counted-buffer, and ordinary writable count slots in one overlap
-graph. Counted-buffer selection similarly requires that parameter's own
-`missing_count_relation`.
-
-`IWbemServices::OpenNamespace` is now covered by exact direction and ownership
-evidence. Microsoft Learn and the Windows SDK `WbemCli.h`/`WbemIdl.idl`
-declaration identify both pointer-to-interface parameters as `[out]`, not
-InOut. A stored full-method fingerprint covers all five parameters, return and
-HRESULT semantics, and absence of competing exact contracts. Generated options
-hide `pCtx`, require exactly one empty output slot, enforce exact `lFlags` 0
-versus 16 (`WBEM_FLAG_RETURN_IMMEDIATELY`), adopt the requested non-null `+1`, and
-release dirty failure output. Generic interface InOut parameters remain manual
-replacement contracts.
-
-**1,427 of 1,431** x64 manual-contract interfaces now have at least one portable
-executable generated high-level method. **1,426** have an executable manual
-method, one retains only metadata-complete methods, and four have no portable
-executable method because every candidate is blocked on another generated
-target. Across the portable generated surface there are **6,046 executable
-manual methods**, **0 remaining portable manual-classified methods omitted**,
-and **1,161 runtime-blocked methods** still omitted.
+`IWbemServices::OpenNamespace` is covered by exact direction and ownership
+evidence (`[out]`, not InOut) on the safe surface: generated options hide
+`pCtx`, enforce exact `lFlags` 0 vs 16 (`WBEM_FLAG_RETURN_IMMEDIATELY`), adopt
+the requested non-null `+1`, and release dirty failure output. Generic
+interface InOut parameters remain manual `InterfaceReplacement` contracts.
 
 ### Safe contract evidence census
 
@@ -461,18 +437,18 @@ classifies the 2,208 safe-incomplete interfaces as:
 
 | Target | Metadata-complete | Manual contract | Runtime-blocked |
 | ------ | ----------------: | --------------: | --------------: |
-| x64    |               388 |           1,431 |             389 |
-| i686   |               387 |           1,408 |             413 |
-| ARM64  |               388 |           1,431 |             389 |
+| x64    |               393 |           1,426 |             389 |
+| i686   |               392 |           1,403 |             413 |
+| ARM64  |               393 |           1,426 |             389 |
 
-Including safe-complete interfaces, x64 and ARM64 have 6,109
-metadata-complete, 1,431 manual, and 389 blocked interfaces. i686 has 6,108
-metadata-complete, 1,408 manual, and 413 blocked interfaces.
+Including safe-complete interfaces, x64 and ARM64 have 6,114
+metadata-complete, 1,426 manual, and 389 blocked interfaces. i686 has 6,113
+metadata-complete, 1,403 manual, and 413 blocked interfaces.
 
-These all-interface raw totals are unchanged by PR4: all 24 promotions come
-from the safe-incomplete raw-metadata-complete bucket. Manual/runtime-blocked
-classifications and the measured Stage 2 executable-method totals are
-unchanged.
+Wave 8's classifier fix for 1-field Win32 handle structs (preventing spurious
+`nested_pointer_lifetime` flags) moved 5 safe-incomplete interfaces from
+`raw_manual_contract` to `raw_metadata_complete` on every target (x64/ARM64
+388→393, i686 387→392) without altering safe-complete totals (5,721 / 7,929).
 
 Pointer-shaped types are analyzed recursively. A missing pointee layout for an
 external input pointer is manual-contract; the same missing layout for a
@@ -554,18 +530,14 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 
 ### Now
 
-- Preserve safe generation and the 70% complete-interface target.
-- Maintain completed Phase 1A allocation/provenance/lease invariants.
-- Validate the first Phase 1B bounded-view and recursive-struct block without
-  adding a safe-codegen fallback.
-- Keep safe and raw capability census artifacts reproducible and separately
-  versioned.
+- Preserve safe generation and the 70%+ complete-interface baseline across both JS and Python (`5,721 / 7,929`).
+- Maintain the unified 3-layer COM boundary (`com` / `com/abi` / `com/unsafe`), shared Rust `com_raw` invariants, and cross-language E2E parity (`-Lang com,com-py`).
+- Keep safe and raw capability census artifacts byte-identical and separately versioned.
 
 ### Next
 
-- Add higher-level owning `STGMEDIUM`, audio-format, handle, and
-  interface-replacement values over the completed raw primitives.
-- Expand authoritative array and allocator contracts.
+- Execute the C union ABI oracle on native ARM64 hardware to evaluate lifting the ARM64 by-value union runtime gate.
+- Expand authoritative array, allocator, and higher-level semantic ownership contracts where Windows SDK evidence proves them.
 
 ### Later
 
@@ -577,11 +549,13 @@ as ABI support. The legacy `com-census --json` output remains unchanged.
 ## Copyable user-facing statement
 
 > dynwinrt supports the Classic COM interface portion of Windows.Win32
-> metadata. With Win32Metadata 71.0.14-preview, 5,721 of 7,929 addressable COM
-> interfaces pass complete safe generation. Safe symbols never fall back to an
-> unsafe implementation; ordinary generation may instead emit an explicitly
-> named `*Unsafe` outbound companion containing only metadata-complete methods.
-> Experts may use the semantic unsafe layer for known ownership plans or the
-> isolated raw unsafe layer for caller-managed native memory and pointers. Raw
-> declarations guarantee only ABI execution and can
-> corrupt memory or terminate the process when used incorrectly.
+> metadata for both JavaScript/TypeScript and Python. With Win32Metadata
+> 71.0.14-preview, 5,721 of 7,929 addressable COM interfaces pass complete safe
+> generation. Safe symbols never fall back to an unsafe implementation;
+> ordinary generation may instead emit an explicitly named `*Unsafe` outbound
+> companion under `generated/com/unsafe/` with required explicit ownership,
+> cleanup, or replacement options. Experts may also use the isolated
+> `@microsoft/dynwinrt/com/unsafe` (JS) or `dynwinrt.com.unsafe` (Python) layer
+> for caller-managed native memory, pointers, and layouts. Raw declarations
+> guarantee only ABI execution and can corrupt memory or terminate the process
+> when used incorrectly.

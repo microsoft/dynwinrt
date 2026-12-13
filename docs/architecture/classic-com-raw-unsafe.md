@@ -1,18 +1,20 @@
 # Classic COM Raw Unsafe Design
 
-This document defines the phase-one raw Classic COM ABI layer implemented at
-`@microsoft/dynwinrt/com/unsafe/raw`.
+This document defines the raw Classic COM ABI layer shared across JavaScript
+(`@microsoft/dynwinrt/com/unsafe`, with permanent `@microsoft/dynwinrt/com/unsafe/raw`
+re-export alias) and Python (`dynwinrt.com.unsafe`, Phase 4), backed by the
+shared pure-Rust core in `crates/dynwinrt/src/com_raw.rs`.
 
 ## Motivation
 
 The safe Classic COM generator validates complete interface inheritance, ABI
 layout, parameter relationships, ownership, and cleanup before emitting an
-ordinary JavaScript API. The existing `/com/unsafe` entry point lets experts
-manually declare signatures while still selecting known dynwinrt ownership
-models such as COM `Release`, BSTR, and CoTaskMem.
+ordinary JavaScript or Python API. The semantic unsafe helpers let experts
+manually declare signatures while selecting known dynwinrt ownership models
+such as COM `Release`, BSTR, and CoTaskMem.
 
-Some Windows.Win32 COM methods cannot use either layer because JavaScript has
-no general representation for aligned native memory, pointer slots, pointer
+Some Windows.Win32 COM methods cannot use safe generation because JS and Python
+have no general representation for aligned native memory, pointer slots, pointer
 arithmetic, opaque records, or caller-managed replacement semantics. The raw
 layer fills that gap. Its responsibility is equivalent to a windows-rs
 `unsafe fn`: faithfully execute a caller-declared ABI while assigning all
@@ -20,24 +22,65 @@ native semantic and lifetime responsibility to the caller.
 
 ## Public layering
 
-```text
-@microsoft/dynwinrt
-  WinRT-only public API
+Both JS and Python expose the same three Classic COM tiers while keeping the
+WinRT root untouched:
 
-@microsoft/dynwinrt/com
-  Safe COM initialization and managed value types
+```text
+@microsoft/dynwinrt                /  dynwinrt
+  WinRT-only public API (zero Classic COM symbols)
+
+@microsoft/dynwinrt/com            /  dynwinrt.com          (Tier 1: Safe COM)
+  COM initialization, projectAs/project_as, branded handles, managed POD/Automation/OLE/sink values
+
+@microsoft/dynwinrt/com/abi        /  dynwinrt.com.abi      (Tier 2: Safe Codegen ABI)
+  Validated ABI declarations & plumbing imported exclusively by safe generated COM modules
 
 generated/com
-  Complete metadata-validated COM projections
+  Complete metadata-validated COM projections (imports Tier 1 & Tier 2 only; never Tier 3)
 
-@microsoft/dynwinrt/com/unsafe
-  Manual signatures with known semantic ownership plans
+@microsoft/dynwinrt/com/unsafe     /  dynwinrt.com.unsafe   (Tier 3: Strictly Unsafe)
+  Manual semantic unsafe + aligned native memory, raw pointers, pointer slots, aggregate layouts,
+  standard cleanups, and raw vtable calls (JS retains /com/unsafe/raw as a permanent alias)
 
-@microsoft/dynwinrt/com/unsafe/raw
-  Aligned native memory, raw pointers, pointer slots, and raw vtable calls
+generated/com/unsafe
+  Isolated *Unsafe v2 outbound companions (schemaVersion 14; imports Tier 3 only)
 ```
 
-Safe generation must never fall back to either unsafe layer.
+Safe generation must never fall back to or import Tier 3.
+
+## Shared pure-Rust core (`crates/dynwinrt/src/com_raw.rs`)
+
+Wave 8 consolidates all memory, descriptor, and cleanup invariants into
+`crates/dynwinrt/src/com_raw.rs` (`dynwinrt::com::raw`, never exposed on the
+WinRT public surface) and unifies `OwnedHandleCleanup` in
+`crates/dynwinrt/src/com.rs` across all 6 Win32 handle cleanups
+(`DeleteObject`, `CloseHandle`, `RegCloseKey`, `DestroyIcon`, `DestroyMenu`,
+`DeleteDC` — all resolved lazily via `dynwinrt::system_helpers` with zero
+static `gdi32.dll`/`user32.dll` PE imports):
+
+- **`RawAllocation` / `RawAllocationStorage` / `RawInvocationLease`**:
+  thread-checked zero-initialized `allocate`, `allocate_array`, bounded
+  `external` views, and derived subview `slice`s; logical `release()` vs
+  physical `Arc` invocation leases preventing UAF during reentrant callbacks.
+- **`RawStorageProbe` & `invalidate_external_if_unleased`**:
+  root allocations expose `storage_probe() -> RawStorageProbe` (derived slices
+  carry an empty probe) observing whether physical storage is still pinned by
+  any owner or active `RawInvocationLease`. `invalidate_external_if_unleased`
+  invalidates an external view (such as an `UnsafeOwnedPointer.view(...)`) only
+  when no active lease pins it through the view, a derived slice, or a derived
+  pointer, preventing UAF on owner release/finalization.
+- **Canonical aggregate descriptor parser & strict by-value validator**:
+  shared DoS bounds (1 MiB size, depth 32, 65,536 expanded fields/libffi
+  elements), exact key allowlists, recursive natural C-POD checks, Win64
+  3/5/6/7-byte CIF gate, and ARM64 union gate — guaranteeing byte-identical
+  rejection semantics across JS and Python.
+- **14 standard native cleanups**:
+  `co_task_mem_free`, `local_free`, `global_free`, `sys_free_string`,
+  `safe_array_destroy`, `variant_clear`, `prop_variant_clear`,
+  `release_stg_medium`, `close_handle`, `reg_close_key`, `delete_object`,
+  `destroy_icon`, `destroy_menu`, and `delete_dc` returning
+  `windows_core::Result<()>` so explicit cleanup failures preserve pointers for
+  caller retry.
 
 ## Phase 1A: complete foundation
 
@@ -554,6 +597,9 @@ DLL invocation:
 | `closeHandle(pointer)`                       | Consumes a handle value only after successful BOOL result; failure is thrown.                                                      |
 | `destroyIcon(pointer)`                       | Consumes an HICON only on success; failure is thrown.                                                                              |
 | `deleteObject(pointer)`                      | Consumes a GDI object only on success; failure is thrown.                                                                          |
+| `regCloseKey(pointer)`                       | Consumes an HKEY only on `ERROR_SUCCESS`; failure is thrown.                                                                       |
+| `destroyMenu(pointer)`                       | Consumes an HMENU only on success; failure is thrown.                                                                              |
+| `deleteDC(pointer)`                          | Consumes an HDC only on success; failure is thrown.                                                                                |
 
 Pointer cleanup arguments are resource pointer/handle values, not addresses of
 pointer slots. Aggregate cleanup arguments are addresses inside bounded
@@ -561,6 +607,43 @@ memory. Owner-backed memory pointers, retained COM pointers, and already
 consumed pointers are rejected by pointer cleanup functions. These wrappers
 prevent repeat cleanup through the same pointer object but cannot detect
 duplicated or forged bits.
+
+## Python Phase 4 Raw Runtime (`bindings/py/src/com_raw.rs`)
+
+Python exposes the matching raw ABI surface exclusively on `dynwinrt.com.unsafe`
+(`dynwinrt`, `dynwinrt.com`, and `dynwinrt.com.abi` never expose raw types):
+
+- **Public exports**: `DynComRaw`, `DynComRawCleanup` (all 14 snake_case
+  cleanups, including `variant_clear_in` / `prop_variant_clear_in` /
+  `release_stg_medium_in`), `DynComRawMemory` (with `allocate`, `allocate_array`,
+  `slice`, `from_unsafe_address`, `from_unsafe_pointer`, `is_released`,
+  `__enter__`/`__exit__`), `DynComRawPointer`, `DynComRawOwnedComPointer`,
+  `DynComRawStructLayout`, `DynComRawUnionLayout`, `adopt_owned_handle`,
+  `adopt_owned_com_pointer`, and `borrow_com_pointer`.
+- **Free-threaded CPython (`gil_used = false`) safety**: every `#[pyclass]` is
+  `frozen`, interior state is guarded by `Mutex`/`Atomic*` (including
+  `AtomicU8` in `DynComRawDispatchState` and `Mutex<RawPointerKind>` in
+  `DynComRawPointer` to prevent concurrent double-adoption), no lock is held
+  across Python or native COM calls (`detach_native` releases the GIL for
+  dispatch and cleanups), and buffer inputs snapshot via `snapshot_bytes_like`
+  under PyO3 critical sections.
+- **`DynComRawApartmentGuard`**: internal apartment-identity guard capturing
+  `ComOwner` (thread ID, `ApartmentCategory`, `sta_epoch`) plus
+  `CoGetContextToken()`. An uninitialized apartment, exited/recycled thread,
+  missing token, or apartment exit/re-entry fails `matches_current()`, protecting
+  apartment-sensitive cleanups such as `SafeArrayDestroy` of COM-bearing
+  SAFEARRAYs during rollback or `weakref.finalize`.
+- **`ForeignComDropQueue`, `ComApartment` drain, & `OwnedComStorage` leases**:
+  `DynComRawOwnedComPointer` integrates with `ForeignComDropQueue` (cross-thread
+  drops enqueue back to the owner thread rather than releasing cross-apartment)
+  and `drain_com_apartment_raw_com_ptrs` during `ComApartment.__exit__` before
+  `CoUninitialize()`. `OwnedComStorage` adds `RawMemory`, `RawCom`, and
+  `DetachedCom` invocation leases so reentrant `release()` cannot cause UAF.
+- **Transactional `adopt_owned_handle`** (`bindings/py/src/com_resources.rs`):
+  validates non-zero handle bits, parses and resolves the cleanup helper via
+  `system_helpers`, allocates an unarmed `Py<DynComOwnedHandle>`, and arms the
+  native handle bits infallibly only after `Py::new` succeeds — guaranteeing a
+  failed Python allocation never leaks or prematurely closes the caller's handle.
 
 ## Safety boundary
 

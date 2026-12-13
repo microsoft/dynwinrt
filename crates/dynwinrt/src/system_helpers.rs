@@ -167,6 +167,16 @@ pub unsafe fn destroy_icon(icon: HICON) -> Result<()> {
     unsafe { destroy(icon).ok() }
 }
 
+/// # Safety
+/// `icon` must satisfy the SDK DestroyIcon ownership requirements, and
+/// `resolve_destroy_icon()` must have succeeded earlier in this process.
+pub unsafe fn destroy_icon_prepared(icon: HICON) -> Result<()> {
+    let destroy = DESTROY_ICON
+        .get()
+        .expect("HICON output ownership requires pre-dispatch cleanup admission");
+    unsafe { destroy(icon).ok() }
+}
+
 pub fn resolve_destroy_menu() -> Result<()> {
     let _ = resolve(
         &DESTROY_MENU,
@@ -189,6 +199,16 @@ pub unsafe fn destroy_menu(menu: HMENU) -> Result<()> {
     unsafe { destroy(menu).ok() }
 }
 
+/// # Safety
+/// `menu` must satisfy the SDK DestroyMenu ownership requirements, and
+/// `resolve_destroy_menu()` must have succeeded earlier in this process.
+pub unsafe fn destroy_menu_prepared(menu: HMENU) -> Result<()> {
+    let destroy = DESTROY_MENU
+        .get()
+        .expect("HMENU output ownership requires pre-dispatch cleanup admission");
+    unsafe { destroy(menu).ok() }
+}
+
 pub fn resolve_delete_dc() -> Result<()> {
     let _ = resolve(
         &DELETE_DC,
@@ -208,6 +228,16 @@ pub unsafe fn delete_dc(dc: HDC) -> Result<()> {
         || load(w!("gdi32.dll")),
         |module| Ok(export!(module, "gdi32.dll", "DeleteDC", DeleteDcFn)),
     )?;
+    unsafe { delete(dc).ok() }
+}
+
+/// # Safety
+/// `dc` must satisfy the SDK DeleteDC ownership requirements, and
+/// `resolve_delete_dc()` must have succeeded earlier in this process.
+pub unsafe fn delete_dc_prepared(dc: HDC) -> Result<()> {
+    let delete = DELETE_DC
+        .get()
+        .expect("HDC output ownership requires pre-dispatch cleanup admission");
     unsafe { delete(dc).ok() }
 }
 

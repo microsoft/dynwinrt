@@ -15,7 +15,7 @@ use dynwinrt_codegen::codegen::typescript;
 use crate::output_tx::OutputView;
 
 pub(crate) const COM_MANIFEST_FILE: &str = ".dynwinrt-com-manifest.json";
-pub(crate) const COM_MANIFEST_VERSION: u32 = 6;
+pub(crate) const COM_MANIFEST_VERSION: u32 = 8;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ComGenerationManifest {
@@ -641,4 +641,183 @@ pub(crate) fn collect_com_cjs_exports(content: &str) -> BTreeSet<String> {
             .then_some(name)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_com_dir(label: &str) -> PathBuf {
+        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "dynwinrt-com-output-js-{label}-{}-{id}-{nonce}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn v6_manifest_fails_closed_and_preserves_existing_files() {
+        let com_dir = temp_com_dir("v6-reject");
+        let runtime_path = com_dir.join("_com_runtime.js");
+        let iface_dir = com_dir.join("windows/win32/ui/shell");
+        fs::create_dir_all(&iface_dir).unwrap();
+        let iface_path = iface_dir.join("ITaskbarList.js");
+
+        let runtime_before = "const { DynCom, __registerComProjection } = require(\"@microsoft/dynwinrt/com/unsafe\");\n";
+        let iface_before = "const { DynCom } = require('@microsoft/dynwinrt/com/unsafe');\n";
+        fs::write(&runtime_path, runtime_before).unwrap();
+        fs::write(&iface_path, iface_before).unwrap();
+
+        let v6_manifest = ComGenerationManifest {
+            version: 6,
+            roots: BTreeMap::from([(
+                "Windows.Win32.UI.Shell.ITaskbarList".into(),
+                BTreeSet::from([
+                    "_com_runtime.js".into(),
+                    "windows/win32/ui/shell/ITaskbarList.js".into(),
+                ]),
+            )]),
+        };
+        let manifest_path = com_dir.join(COM_MANIFEST_FILE);
+        let manifest_before = format!("{}\n", serde_json::to_string_pretty(&v6_manifest).unwrap());
+        fs::write(&manifest_path, &manifest_before).unwrap();
+
+        let updated_roots = BTreeMap::from([(
+            "Windows.Win32.UI.Shell.IShellLinkW".into(),
+            BTreeSet::from([
+                "_com_runtime.js".into(),
+                "windows/win32/ui/shell/IShellLinkW.js".into(),
+            ]),
+        )]);
+        let planned_files = BTreeMap::from([
+            (
+                "_com_runtime.js".into(),
+                "const { DynCom, __registerComProjection } = require(\"@microsoft/dynwinrt/com/abi\");\n"
+                    .into(),
+            ),
+            (
+                "windows/win32/ui/shell/IShellLinkW.js".into(),
+                "const { DynCom } = require('@microsoft/dynwinrt/com/abi');\n".into(),
+            ),
+        ]);
+
+        let prepare_err =
+            prepare_com_generation_manifest(&com_dir, &updated_roots, &planned_files).unwrap_err();
+        assert!(
+            prepare_err.contains("Unsupported COM generation manifest version 6")
+                && prepare_err.contains("delete and regenerate"),
+            "unexpected prepare error: {prepare_err}"
+        );
+
+        let has_err = has_com_output(&com_dir).unwrap_err();
+        assert!(
+            has_err.contains("Unsupported COM generation manifest version 6")
+                && has_err.contains("delete and regenerate"),
+            "unexpected has_com_output error: {has_err}"
+        );
+
+        // Existing files and manifest must remain completely untouched after fail-closed rejection.
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest_before);
+        assert_eq!(fs::read_to_string(&runtime_path).unwrap(), runtime_before);
+        assert_eq!(fs::read_to_string(&iface_path).unwrap(), iface_before);
+        assert!(!iface_dir.join("IShellLinkW.js").exists());
+
+        fs::remove_dir_all(&com_dir).unwrap();
+    }
+
+    #[test]
+    fn v7_manifest_fails_closed_and_preserves_existing_files() {
+        let com_dir = temp_com_dir("v7-reject");
+        let pod_dir = com_dir.join("windows/win32/foundation");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let rect_path = pod_dir.join("RECT.js");
+        let rect_before = "exports.createRECT = function createRECT() {};\n";
+        fs::write(&rect_path, rect_before).unwrap();
+
+        let v7_manifest = ComGenerationManifest {
+            version: 7,
+            roots: BTreeMap::from([(
+                "Windows.Win32.UI.Shell.ITaskbarList3".into(),
+                BTreeSet::from(["windows/win32/foundation/RECT.js".into()]),
+            )]),
+        };
+        let manifest_path = com_dir.join(COM_MANIFEST_FILE);
+        let manifest_before = format!("{}\n", serde_json::to_string_pretty(&v7_manifest).unwrap());
+        fs::write(&manifest_path, &manifest_before).unwrap();
+
+        let updated_roots = BTreeMap::from([(
+            "Windows.Win32.UI.Shell.IShellLinkW".into(),
+            BTreeSet::from(["windows/win32/ui/shell/IShellLinkW.js".into()]),
+        )]);
+        let planned_files = BTreeMap::from([(
+            "windows/win32/ui/shell/IShellLinkW.js".into(),
+            "exports.IShellLinkW = class {};\n".into(),
+        )]);
+
+        let prepare_err =
+            prepare_com_generation_manifest(&com_dir, &updated_roots, &planned_files).unwrap_err();
+        assert!(
+            prepare_err.contains("Unsupported COM generation manifest version 7")
+                && prepare_err.contains("delete and regenerate"),
+            "unexpected prepare error: {prepare_err}"
+        );
+
+        let has_err = has_com_output(&com_dir).unwrap_err();
+        assert!(
+            has_err.contains("Unsupported COM generation manifest version 7")
+                && has_err.contains("delete and regenerate"),
+            "unexpected has_com_output error: {has_err}"
+        );
+
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest_before);
+        assert_eq!(fs::read_to_string(&rect_path).unwrap(), rect_before);
+
+        fs::remove_dir_all(&com_dir).unwrap();
+    }
+
+    #[test]
+    fn v8_manifest_accepts_incremental_update_with_shared_runtime() {
+        let com_dir = temp_com_dir("v8-accept");
+        let runtime_content = "const { DynCom, __registerComProjection } = require(\"@microsoft/dynwinrt/com/abi\");\n";
+        fs::write(com_dir.join("_com_runtime.js"), runtime_content).unwrap();
+
+        let v8_manifest = ComGenerationManifest {
+            version: COM_MANIFEST_VERSION,
+            roots: BTreeMap::from([(
+                "Windows.Win32.UI.Shell.ITaskbarList".into(),
+                BTreeSet::from(["_com_runtime.js".into()]),
+            )]),
+        };
+        assert_eq!(COM_MANIFEST_VERSION, 8);
+        fs::write(
+            com_dir.join(COM_MANIFEST_FILE),
+            format!("{}\n", serde_json::to_string_pretty(&v8_manifest).unwrap()),
+        )
+        .unwrap();
+
+        assert!(has_com_output(&com_dir).unwrap());
+        let updated_roots = BTreeMap::from([(
+            "Windows.Win32.UI.Shell.IShellLinkW".into(),
+            BTreeSet::from(["_com_runtime.js".into()]),
+        )]);
+        let planned_files = BTreeMap::from([("_com_runtime.js".into(), runtime_content.into())]);
+        let update =
+            prepare_com_generation_manifest(&com_dir, &updated_roots, &planned_files).unwrap();
+        assert_eq!(update.manifest.version, 8);
+        assert_eq!(update.manifest.roots.len(), 2);
+
+        fs::remove_dir_all(&com_dir).unwrap();
+    }
 }

@@ -96,6 +96,17 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       implemented with contract, runtime, and end-to-end regression coverage.
       See [Win32 architecture and tests](../architecture/flat-win32-contracts.md).
 
+- [x] **Wave 8 Classic COM unified DX & Python Phase 4**.
+      Unified 3-layer Classic COM boundary across JS (`@microsoft/dynwinrt/com`,
+      `/com/abi`, `/com/unsafe` + `/com/unsafe/raw` alias) and Python
+      (`dynwinrt.com`, `dynwinrt.com.abi`, `dynwinrt.com.unsafe`), shared pure-Rust
+      `crates/dynwinrt/src/com_raw.rs` + 6-cleanup `OwnedHandleCleanup`, typed
+      POD wrappers with live nested/array sub-views and readonly `cbStruct`,
+      branded Win32 handle types, JS & Python `*Unsafe` v2 companions
+      (`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`, zero unmodeled raw fallbacks),
+      and cross-language live stock-Windows E2E parity (`-Lang com,com-py`).
+      See [Classic COM usage guide](../guides/windows/classic-com-usage.md).
+
 - [ ] **Struct auto-marshaling**. Users still need `DynWinRtStruct.create()` + `setF64(...)` per field. Codegen generates `_packXxx` helpers for known structs already; the gap is user-defined / ad-hoc structs. Consider generic `pack(schema, obj)`.
 
 - [x] **Python `IReference<T>` as struct field**. Generated structs read native
