@@ -345,6 +345,7 @@ dependencies = [
  "libffi-sys",
  "paste",
  "serde",
+ "serde_json",
  "tokio",
  "windows",
  "windows-collections",

@@ -36,6 +36,7 @@ HEAVY = {
     "build-bindings-x64",
     "build-js-test-hooks",
     "build-arm64",
+    "build-python-arm64",
     "e2e-runtime",
     "e2e-python-codegen",
     "e2e-native",
@@ -328,6 +329,7 @@ class WorkflowTests(unittest.TestCase):
             "build-bindings-x64",
             "build-js-test-hooks",
             "build-arm64",
+            "build-python-arm64",
         ):
             self.assertEqual(set(JOBS[parallel]["needs"]), {"changes"})
         self.assertEqual(set(JOBS["test-census"]["needs"]), {"changes", "build-codegen-x64"})
@@ -342,8 +344,9 @@ class WorkflowTests(unittest.TestCase):
                 "test-census",
                 "test-native-collections",
                 "build-arm64",
+                "build-python-arm64",
             }))
-        self.assertEqual(set(JOBS["e2e-arm64"]["needs"]), {"changes", "build-arm64"})
+        self.assertEqual(set(JOBS["e2e-arm64"]["needs"]), {"changes", "build-arm64", "build-python-arm64"})
         self.assertTrue(self.ancestors("e2e-arm64").isdisjoint({
             "test",
             "test-rust-core",
@@ -356,14 +359,112 @@ class WorkflowTests(unittest.TestCase):
             "build-js-test-hooks",
         }))
         for final in ("dynwinrt", "dynwinrt-codegen"):
-            self.assertTrue({"test", "test-native-collections", "e2e", "build-arm64", "e2e-arm64"} <= self.ancestors(final))
+            self.assertTrue(
+                {"test", "test-native-collections", "e2e", "build-arm64", "build-python-arm64", "e2e-arm64"}
+                <= self.ancestors(final)
+            )
         self.assertEqual(set(JOBS["ci-success"]["needs"]), set(JOBS) - {"ci-success"})
+
+    def test_build_python_arm64_produces_verified_native_arm64_wheel(self):
+        job = JOBS["build-python-arm64"]
+        self.assertEqual(job["runs-on"], "windows-11-arm")
+        self.assertEqual(job["if"], "needs.changes.outputs.docs_only == 'false'")
+        self.assertEqual(set(job["needs"]), {"changes"})
+        for config in (job, *job["steps"]):
+            self.assertNotIn("continue-on-error", config)
+
+        steps = job["steps"]
+        host_guard, = [
+            step for step in steps
+            if step.get("name") == "Verify native ARM64 host"
+        ]
+        self.assertEqual(host_guard["shell"], "pwsh")
+        self.assertIn("OSArchitecture", host_guard["run"])
+        self.assertIn("Arm64", host_guard["run"])
+        with tempfile.TemporaryDirectory(prefix="dynwinrt-ci-arm64-py-build-host-") as directory:
+            guard_script = Path(directory) / "guard.ps1"
+            guard_script.write_text(host_guard["run"], encoding="utf-8")
+            harness = Path(directory) / "check.ps1"
+            harness.write_text(
+                "param([string]$Step)\n"
+                "$ErrorActionPreference = 'Stop'\n"
+                "$isArm64 = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq 'Arm64'\n"
+                "$passed = $true\n"
+                "try { & $Step } catch { $passed = $false }\n"
+                "if ($passed -ne $isArm64) { throw 'Native ARM64 Python build host guard did not match host architecture' }\n",
+                encoding="utf-8",
+            )
+            result = powershell(harness, guard_script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        toolchain, = [
+            step for step in steps
+            if step.get("uses", "").startswith("dtolnay/rust-toolchain@")
+        ]
+        self.assertEqual(toolchain["with"]["targets"], "aarch64-pc-windows-msvc")
+
+        rust_cache, = [
+            step for step in steps
+            if step.get("uses", "").startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(rust_cache["with"]["shared-key"], "rust-release-arm64-python")
+
+        python_step, = [
+            step for step in steps
+            if step.get("uses", "").startswith("actions/setup-python@")
+        ]
+        self.assertEqual(python_step["with"]["python-version"], "3.12")
+        self.assertEqual(python_step["with"]["architecture"], "arm64")
+        self.assertEqual(python_step["with"]["cache"], "pip")
+
+        python_guard, = [
+            step for step in steps
+            if step.get("name") == "Verify native ARM64 Python runtime"
+        ]
+        self.assertEqual(python_guard["shell"], "pwsh")
+        self.assertIn("platform.machine().lower() in ('arm64', 'aarch64')", python_guard["run"])
+        self.assertIn("struct.calcsize('P') == 8", python_guard["run"])
+        self.assertIn("sys.version_info[:2] == (3, 12)", python_guard["run"])
+
+        build_step, = [
+            step for step in steps
+            if step.get("name") == "Build production ARM64 Python binding"
+        ]
+        self.assertEqual(build_step["working-directory"], "bindings/py")
+        self.assertEqual(build_step["shell"], "pwsh")
+        self.assertIn('python -m pip install "maturin>=1.11,<2" --quiet', build_step["run"])
+        self.assertIn(
+            "python -m maturin build --release --locked --quiet --interpreter python --target aarch64-pc-windows-msvc",
+            build_step["run"],
+        )
+        self.assertIn(r"--out ..\..\artifacts\python-arm64\payload", build_step["run"])
+        self.assertIn("$wheels.Count -ne 1", build_step["run"])
+        self.assertIn(r"..\..\eng\ci\artifact.ps1 -Mode Write -Path ..\..\artifacts\python-arm64", build_step["run"])
+        self.assertIn("-Kind python -Architecture arm64 -Profile release -PythonAbi cp312", build_step["run"])
+
+        upload, = [
+            step for step in steps
+            if step.get("uses", "").startswith("actions/upload-artifact@")
+        ]
+        self.assertEqual(upload["with"]["name"], "ci-python-arm64")
+        self.assertEqual(upload["with"]["path"], r"artifacts\python-arm64")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertEqual(upload["with"]["retention-days"], 7)
+
+        for gate in ("e2e", "ci-success"):
+            self.assertIn("build-python-arm64", JOBS[gate]["needs"])
+            gate_step, = [
+                step for step in JOBS[gate]["steps"]
+                if "assert-success.ps1" in step.get("run", "")
+            ]
+            self.assertIn("build-python-arm64", gate_step["env"]["REQUIRED_JOBS"].split(","))
+            self.assertIn("build-python-arm64", gate_step["env"]["DOCS_SKIPPABLE_JOBS"].split(","))
 
     def test_e2e_arm64_executes_prebuilt_artifacts_on_native_arm64_host(self):
         job = JOBS["e2e-arm64"]
         self.assertEqual(job["runs-on"], "windows-11-arm")
         self.assertEqual(job["if"], "needs.changes.outputs.docs_only == 'false'")
-        self.assertEqual(set(job["needs"]), {"changes", "build-arm64"})
+        self.assertEqual(set(job["needs"]), {"changes", "build-arm64", "build-python-arm64"})
         for config in (job, *job["steps"]):
             self.assertNotIn("continue-on-error", config)
 
@@ -408,12 +509,29 @@ class WorkflowTests(unittest.TestCase):
         ]
         self.assertIn("process.arch !== 'arm64'", node_guard["run"])
 
+        python_step, = [
+            step for step in steps
+            if step.get("uses", "").startswith("actions/setup-python@")
+        ]
+        self.assertEqual(python_step["with"]["python-version"], "3.12")
+        self.assertEqual(python_step["with"]["architecture"], "arm64")
+        self.assertEqual(python_step["with"]["cache"], "pip")
+
+        python_guard, = [
+            step for step in steps
+            if step.get("name") == "Verify native ARM64 Python runtime"
+        ]
+        self.assertEqual(python_guard["shell"], "pwsh")
+        self.assertIn("platform.machine().lower() in ('arm64', 'aarch64')", python_guard["run"])
+        self.assertIn("struct.calcsize('P') == 8", python_guard["run"])
+        self.assertIn("sys.version_info[:2] == (3, 12)", python_guard["run"])
+
         downloads = [
             step["with"]["name"]
             for step in steps
             if step.get("uses", "").startswith("actions/download-artifact@")
         ]
-        self.assertCountEqual(downloads, ["ci-codegen-arm64", "ci-js-arm64"])
+        self.assertCountEqual(downloads, ["ci-codegen-arm64", "ci-js-arm64", "ci-python-arm64"])
 
         verify_step, = [
             step for step in steps
@@ -427,14 +545,53 @@ class WorkflowTests(unittest.TestCase):
             r".\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\js-arm64 -Kind js -Architecture arm64",
             verify_step["run"],
         )
+        self.assertIn(
+            r".\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\python-arm64 -Kind python -Architecture arm64 -Profile release -PythonAbi cp312",
+            verify_step["run"],
+        )
         self.assertIn(r"Copy-Item artifacts\js-arm64\payload bindings\js\dist -Recurse", verify_step["run"])
         self.assertIn(r"node bindings\js\scripts\verify-runtime-artifact.mjs bindings\js\dist", verify_step["run"])
+
+        pyright_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Configure pyright for E2E type checks"
+        )
+        py_test_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Test Python binding"
+        )
+        e2e_index = next(
+            index for index, step in enumerate(steps)
+            if step.get("name") == "Run ARM64 E2E tests"
+        )
+        self.assertLess(pyright_index, py_test_index)
+        self.assertLess(py_test_index, e2e_index)
+        pyright_run = steps[pyright_index]["run"]
+        self.assertIn('"DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV', pyright_run)
+        self.assertIn('"DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV', pyright_run)
+
+        py_install, = [
+            step for step in steps
+            if step.get("name") == "Install prebuilt Python binding"
+        ]
+        self.assertIn(r"python -m venv bindings\py\.venv", py_install["run"])
+        self.assertIn('pytest "mypy>=1.13,<2" "coverage>=7.15,<8"', py_install["run"])
+        self.assertIn(r"artifacts\python-arm64\payload", py_install["run"])
+        self.assertIn("--no-deps --no-index", py_install["run"])
+
+        py_test = steps[py_test_index]
+        self.assertEqual(py_test["shell"], "pwsh")
+        self.assertIn(r".\bindings\py\.venv\Scripts\python.exe -m pytest bindings\py\tests -q", py_test["run"])
+        self.assertIn(
+            r".\bindings\py\.venv\Scripts\python.exe bindings\py\tests\run_stubtest.py dynwinrt --allowlist bindings\py\stubtest_allowlist.txt --ignore-disjoint-bases",
+            py_test["run"],
+        )
 
         self.assertIn("npm ci --no-audit --no-fund", commands)
         self.assertIn("npm test", commands)
         self.assertIn("npm run test:collection-factories", commands)
         self.assertIn(
-            r".\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32",
+            r".\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py",
             commands,
         )
 
@@ -1991,20 +2148,22 @@ class ReleasePipelineTests(unittest.TestCase):
 
 class NativeImportGateTests(unittest.TestCase):
     def test_prebuilt_python_gate_uses_node_and_installed_no_hooks_extension(self):
-        steps = JOBS["e2e-runtime"]["steps"]
-        node = next(index for index, step in enumerate(steps)
-                    if step.get("uses", "").startswith("actions/setup-node@"))
-        gate = next(index for index, step in enumerate(steps)
-                    if step.get("name") == "Check prebuilt Python native imports")
-        install = next(index for index, step in enumerate(steps)
-                       if step.get("name") == "Install prebuilt Python binding")
-        self.assertLess(node, gate)
-        self.assertLess(install, gate)
-        self.assertEqual(steps[node]["with"]["node-version"], 24)
-        self.assertIn(r"site-packages\dynwinrt", steps[gate]["run"])
-        self.assertIn("-Filter *.pyd", steps[gate]["run"])
-        self.assertIn(r"bindings\js\scripts\check-ui-helper-imports.mjs", steps[gate]["run"])
-        self.assertNotIn("test-hooks", steps[gate]["run"])
+        for job_name in ("e2e-runtime", "e2e-arm64"):
+            with self.subTest(job=job_name):
+                steps = JOBS[job_name]["steps"]
+                node = next(index for index, step in enumerate(steps)
+                            if step.get("uses", "").startswith("actions/setup-node@"))
+                gate = next(index for index, step in enumerate(steps)
+                            if step.get("name") == "Check prebuilt Python native imports")
+                install = next(index for index, step in enumerate(steps)
+                               if step.get("name") == "Install prebuilt Python binding")
+                self.assertLess(node, gate)
+                self.assertLess(install, gate)
+                self.assertEqual(steps[node]["with"]["node-version"], 24)
+                self.assertIn(r"site-packages\dynwinrt", steps[gate]["run"])
+                self.assertIn("-Filter *.pyd", steps[gate]["run"])
+                self.assertIn(r"bindings\js\scripts\check-ui-helper-imports.mjs", steps[gate]["run"])
+                self.assertNotIn("test-hooks", steps[gate]["run"])
 
     def test_shipping_runtime_wheels_use_the_same_gate_without_rebuilding(self):
         workflow = yaml.safe_load(
@@ -2101,6 +2260,21 @@ class ArtifactTests(unittest.TestCase):
         self.invoke("Verify", python, "python", "x64", *args)
         wheel.rename(wheel.with_name(wheel.name.replace("cp312", "cp313")))
         self.invoke("Verify", python, "python", "x64", *args, ok=False)
+
+        python_arm64 = self.root / "python-arm64"
+        (python_arm64 / "payload").mkdir(parents=True)
+        arm64_wheel = python_arm64 / "payload" / f"dynwinrt-{version}-cp312-cp312-win_arm64.whl"
+        arm64_wheel.write_bytes(b"arm64 wheel fixture; pip performs wheel validation during consumption")
+        arm64_args = ("-Profile", "release", "-PythonAbi", "cp312")
+        self.invoke("Write", python_arm64, "python", "arm64", *arm64_args)
+        self.invoke("Verify", python_arm64, "python", "arm64", *arm64_args)
+        self.invoke("Verify", python_arm64, "python", "arm64", "-Profile", "dev", "-PythonAbi", "cp312", ok=False)
+        self.invoke("Verify", python_arm64, "python", "x64", *arm64_args, ok=False)
+        wrong_platform = self.root / "python-arm64-wrong-platform"
+        (wrong_platform / "payload").mkdir(parents=True)
+        (wrong_platform / "payload" / f"dynwinrt-{version}-cp312-cp312-win_amd64.whl").write_bytes(b"wrong platform")
+        self.invoke("Write", wrong_platform, "python", "arm64", *arm64_args, ok=False)
+
         codegen = self.payload("codegen", kind="codegen")
         self.invoke("Write", codegen, "codegen")
         self.invoke("Verify", codegen, "codegen")

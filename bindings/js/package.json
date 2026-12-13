@@ -29,6 +29,12 @@
       "require": "./dist/com.js",
       "default": "./dist/com.js"
     },
+    "./com/abi": {
+      "types": "./dist/com-abi.d.ts",
+      "import": "./dist/com-abi.js",
+      "require": "./dist/com-abi.js",
+      "default": "./dist/com-abi.js"
+    },
     "./com/unsafe": {
       "types": "./dist/com-unsafe.d.ts",
       "import": "./dist/com-unsafe.js",
@@ -65,6 +71,9 @@
       ],
       "com": [
         "dist/com.d.ts"
+      ],
+      "com/abi": [
+        "dist/com-abi.d.ts"
       ],
       "com/unsafe": [
         "dist/com-unsafe.d.ts"

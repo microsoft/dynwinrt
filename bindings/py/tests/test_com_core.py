@@ -213,7 +213,23 @@ def test_winrt_root_has_zero_com_leakage():
         assert safe_only_name not in unsafe_all
 
     # `dynwinrt.com.unsafe` holds strictly unsafe primitives only.
-    assert unsafe_all == {"adopt_owned_handle"}
+    assert unsafe_all == {
+        "DynComRaw",
+        "DynComRawCleanup",
+        "DynComRawMemory",
+        "DynComRawPointer",
+        "DynComRawOwnedComPointer",
+        "DynComRawStructLayout",
+        "DynComRawUnionLayout",
+        "adopt_owned_handle",
+        "adopt_owned_com_pointer",
+        "borrow_com_pointer",
+    }
+    assert root_all.isdisjoint(unsafe_all)
+    assert native_all.isdisjoint(unsafe_all)
+    assert com_all.isdisjoint(unsafe_all)
+    assert abi_all.isdisjoint(unsafe_all)
+    assert "DynComRawDispatchState" not in unsafe_all
 
     # `dynwinrt.com` runtime and stub files must never import `dynwinrt.com.unsafe`.
     com_pkg_dir = Path(com.__file__).resolve().parent

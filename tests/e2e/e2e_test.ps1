@@ -321,7 +321,7 @@ foreach ($l in @($Lang | Where-Object { $_ -in @("py", "ts") })) {
 
 if ("com" -in $Lang) {
     Write-Host "`n--- Generate (Classic COM) ---" -ForegroundColor Yellow
-    $comRuntimeImport = "../../../../../../bindings/js/dist/com-unsafe.js"
+    $comRuntimeImport = "../../../../../../bindings/js/dist/com.js"
     $winrtRuntimeImport = "../../../../../bindings/js/dist/winrt.js"
 
     & $codegenCommand @codegenArguments generate `
@@ -359,7 +359,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.Graphics.Imaging `
-        --class-name IWICImagingFactory `
+        --class-name "IWICImagingFactory,IWICBitmap,IWICStream,IWICBitmapLock,IWICBitmapEncoder" `
         --output $comWicDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM WIC generation failed"; exit 1 }
@@ -382,7 +382,7 @@ if ("com" -in $Lang) {
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --namespace Windows.Win32.System.Com `
-        --class-name "IMalloc,IClassFactory,IErrorInfo" `
+        --class-name "IMalloc,IClassFactory,IErrorInfo,IBindCtx" `
         --output $comInfrastructureDir `
         --import-name $comRuntimeImport
     if ($LASTEXITCODE -ne 0) { Write-Error "Classic COM infrastructure generation failed"; exit 1 }
@@ -422,6 +422,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.FileOperation",
         "Windows.Win32.UI.Shell.FileOpenDialog",
         "Windows.Win32.UI.Shell.IFileDialogEvents",
+        "Windows.Win32.UI.Shell.IShellItem2",
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IStream",
@@ -430,11 +431,16 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.System.Com.IMalloc",
         "Windows.Win32.System.Com.IClassFactory",
         "Windows.Win32.System.Com.IErrorInfo",
+        "Windows.Win32.System.Com.IBindCtx",
         "Windows.Win32.System.Com.IEnumString",
         "Windows.Win32.UI.Shell.PropertiesSystem.IPropertyStore",
         "Windows.Win32.System.WinRT.ISystemMediaTransportControlsInterop",
         "Windows.Win32.Graphics.Imaging.IWICImagingFactory",
         "Windows.Win32.Graphics.Imaging.IWICBitmap",
+        "Windows.Win32.Graphics.Imaging.IWICStream",
+        "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
+        "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
+        "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
         "Windows.Win32.System.Ole.IDropTarget",
         "Windows.Win32.Media.Audio.IAudioClient",
@@ -549,6 +555,19 @@ if ("ts" -in $Lang) {
 }
 
 if ("com" -in $Lang) {
+    Write-Host "`n--- Classic COM JS 3-layer boundary check ---" -ForegroundColor Yellow
+    $jsUnsafeBoundaryViolations = Get-ChildItem -Path $comBindingsDir -Recurse -File -Include *.js,*.mjs,*.d.ts |
+        Where-Object {
+            $_.FullName -notlike "*\com\unsafe\*" -and
+            $_.FullName -notlike "$comSmtcDir\*"
+        } |
+        Select-String -Pattern "com-unsafe|com/unsafe" -SimpleMatch:$false
+    if ($jsUnsafeBoundaryViolations) {
+        $jsUnsafeBoundaryViolations | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
+        Write-Error "Safe generated JS COM files must import /com or /com/abi and never /com/unsafe"
+        exit 1
+    }
+
     Write-Host "`n--- Classic COM E2E ---" -ForegroundColor Yellow
     $comRunners = @(
         "pointer-reject-object.mjs",
@@ -567,7 +586,9 @@ if ("com" -in $Lang) {
         "automation-dispatch.mjs",
         "com-infrastructure.mjs",
         "dtm.mjs",
-        "smtc.mjs"
+        "smtc.mjs",
+        "wave8-pod-handles-disposal.mjs",
+        "wave8-unsafe-companion.mjs"
     )
     $comPassed = 0
     $comFailed = 0
@@ -592,7 +613,9 @@ if ("com-py" -in $Lang) {
     Write-Host "`n--- Generated Python Classic COM name & unsafe-boundary check ---" -ForegroundColor Yellow
     & $pythonExe (Join-Path $PSScriptRoot "check_generated_python.py") (Join-Path $comPyBindingsDir "com")
     if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python Classic COM name check failed"; exit 1 }
+    $comPyUnsafeDir = Join-Path $comPyBindingsDir "com\unsafe"
     $unsafeViolations = Get-ChildItem -Path (Join-Path $comPyBindingsDir "com") -Recurse -File -Include *.py,*.pyi |
+        Where-Object { $_.FullName -notlike "$comPyUnsafeDir\*" } |
         Select-String -Pattern "com\.unsafe" -SimpleMatch:$false
     if ($unsafeViolations) {
         $unsafeViolations | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
@@ -621,7 +644,9 @@ if ("com-py" -in $Lang) {
         "sinks.py",
         "audio_completion.py",
         "com_infrastructure.py",
-        "winrt_interop.py"
+        "winrt_interop.py",
+        "wave8_pod_handles_disposal.py",
+        "wave8_unsafe_companion.py"
     )
     $comPyPassed = 0
     $comPyFailed = 0

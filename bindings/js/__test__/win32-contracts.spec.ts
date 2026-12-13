@@ -90,7 +90,7 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWinRtValue',
     ].sort(),
   )
-  for (const facade of ['winrt', 'com', 'com-unsafe', 'com-unsafe-raw']) {
+  for (const facade of ['winrt', 'com', 'com-abi', 'com-unsafe', 'com-unsafe-raw']) {
     t.false(Object.keys(require(`../dist/${facade}.js`)).some((name) => /win32/i.test(name)))
   }
   t.false('createNativeStruct' in safe.DynWin32)

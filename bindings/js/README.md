@@ -591,27 +591,44 @@ strict and reject negative, fractional, non-finite, or out-of-range values.
 
 ### Classic COM
 
-Classic COM is a preview under active development. It uses a separate subpath
-from the same package, keeping the WinRT root API unchanged:
+Classic COM is a preview under active development. It keeps the WinRT root API
+unchanged and uses three isolated subpaths:
+
+- **`@microsoft/dynwinrt/com`** (Tier 1 safe): `initializeCom` /
+  `enterComApartment` / `coUninitialize`, `projectAs`, `getErrorInfo`, branded
+  Win32 handle types (`DynComHandle<Tag>`, `HWND`/`HICON`/`HBITMAP`/...,
+  `asHwnd`/`asHandle`, `HwndInput` accepting Electron `Buffer` on `HWND` only),
+  and managed POD/Automation/OLE/handle/sink/dispatch-result types.
+- **`@microsoft/dynwinrt/com/abi`** (Tier 2 codegen ABI): validated dynamic ABI
+  plumbing (`DynCom`, `DynComType`, `DynComMethodSig`, `DynComInterface`,
+  `DynComMethodHandle`, `DynComBorrowedCopyPlan`) imported internally by safe
+  generated COM modules. Never exposes raw memory or manual ownership adoption.
+- **`@microsoft/dynwinrt/com/unsafe`** (Tier 3 strictly unsafe; permanent
+  `/com/unsafe/raw` re-export alias): `DynComUnsafe`, `DynComUnsafeInterface`,
+  and aligned raw primitives (`DynComRaw`, `DynComRawCleanup`,
+  `DynComRawMemory`, `DynComRawPointer`, `DynComRawOwnedComPointer`,
+  `DynComRawStructLayout`, `DynComRawUnionLayout`).
 
 ```js
-const { initializeCom } = require('@microsoft/dynwinrt/com');
+const { initializeCom, projectAs } = require('@microsoft/dynwinrt/com');
 initializeCom(1); // MTA
 ```
 
-COM interface values returned by activation, `QueryInterface`, or typed
-interface out-parameters own one reference and release it when their
-`DynWinRtValue` is released or collected. Manual interface registration,
-native signatures, and raw pointer ownership are isolated under
-`@microsoft/dynwinrt/com/unsafe`. `adoptOwnedComPointer()` there consumes one
-explicit caller-supplied `+1` reference; Buffer backing addresses are not
-accepted. Win32 handles are not COM references and require their own
-type-specific cleanup function.
+Generated safe COM bindings emit typed POD wrapper classes with named field
+accessors, live nested/array sub-views, and read-only `cbStruct` enforcement,
+and implement `release()`, `dispose()`, and `[Symbol.dispose]()` (`using`).
+When complete safe projection fails, codegen automatically emits an isolated
+`*Unsafe` v2 companion under `generated/com/unsafe/` with direct pointee and
+`CountConst` inputs, required `{ ownership }` / `{ cleanup }` / `{ outputs }`
+options, anchored `UnsafeOwnedPointer.view()`, dedicated `UnsafeOwnedHandle`,
+inline `InterfaceReplacement` with pre-dispatch rollback, and one-shot
+`UnsafeFailureOutput.take()`. `COM_MANIFEST_VERSION = 8` and
+`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`.
 
 See the repository's
-[Classic COM JavaScript usage guide](../../docs/guides/windows/classic-com-usage.md) for
-codegen, current coverage and limitations, GUID/IID/CLSID, lifetime, Automation,
-and `/com/unsafe` examples.
+[Classic COM usage guide](../../docs/guides/windows/classic-com-usage.md) for
+codegen, coverage, POD/handle branding, `using` disposal, Automation, and
+`*Unsafe` v2 examples.
 
 ### Flat Win32 DLL exports
 

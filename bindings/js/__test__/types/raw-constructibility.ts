@@ -45,6 +45,15 @@ const transferOwner = DynComRawOwnedComPointer.addRef(callValue)
 transferOwner.transferTo(memory)
 const assumedPointer = DynComRawOwnedComPointer.assumeTransferred(memory.readPointer(0))
 DynComRawCleanup.coTaskMemFree(external)
+DynComRawCleanup.regCloseKey(external)
+DynComRawCleanup.destroyMenu(external)
+DynComRawCleanup.deleteDC(external)
+// @ts-expect-error Raw handle cleanups require DynComRawPointer, not raw bigint.
+DynComRawCleanup.regCloseKey(0n)
+// @ts-expect-error Raw handle cleanups require DynComRawPointer, not raw bigint.
+DynComRawCleanup.destroyMenu(0n)
+// @ts-expect-error Raw handle cleanups require DynComRawPointer, not raw bigint.
+DynComRawCleanup.deleteDC(0n)
 void [
   pointerSize,
   memory,

@@ -159,6 +159,7 @@ pub struct RawStringPointerArray {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawArrayRelation {
     pub count_param_index: Option<usize>,
+    pub count_const: Option<usize>,
     pub actual_length_param_index: Option<usize>,
     pub unit: RawCountUnit,
     pub two_call: bool,
@@ -1562,14 +1563,19 @@ fn parse_methods(
                 );
                 let raw_direction = raw_param_direction(param.flags());
                 let metadata_array =
-                    native_array_count_param(&param).map(|count_param_index| RawArrayRelation {
-                        count_param_index,
-                        actual_length_param_index: None,
-                        unit: RawCountUnit::Elements,
-                        two_call: false,
-                        projected_capacity: false,
-                        constness: None,
-                        evidence: vec![RawEvidence::MetadataAttribute("NativeArrayInfoAttribute")],
+                    native_array_info(&param).map(|(count_param_index, count_const)| {
+                        RawArrayRelation {
+                            count_param_index,
+                            count_const,
+                            actual_length_param_index: None,
+                            unit: RawCountUnit::Elements,
+                            two_call: false,
+                            projected_capacity: false,
+                            constness: None,
+                            evidence: vec![RawEvidence::MetadataAttribute(
+                                "NativeArrayInfoAttribute",
+                            )],
+                        }
                     });
                 let native_array = known_array_contract_override(
                     declaring_namespace,
@@ -1761,12 +1767,35 @@ fn parse_methods(
         .unzip()
 }
 
+struct CanonicalArrayRelation<'a>(&'a RawArrayRelation);
+
+impl std::fmt::Debug for CanonicalArrayRelation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("RawArrayRelation");
+        s.field("count_param_index", &self.0.count_param_index);
+        if let Some(count_const) = self.0.count_const {
+            s.field("count_const", &count_const);
+        }
+        s.field(
+            "actual_length_param_index",
+            &self.0.actual_length_param_index,
+        )
+        .field("unit", &self.0.unit)
+        .field("two_call", &self.0.two_call)
+        .field("projected_capacity", &self.0.projected_capacity)
+        .field("constness", &self.0.constness)
+        .field("evidence", &self.0.evidence)
+        .finish()
+    }
+}
+
 pub(crate) fn canonical_raw_method(method: &RawComMethod) -> String {
     let params = method
         .params
         .iter()
         .enumerate()
         .map(|(index, param)| {
+            let native_array = param.native_array.as_ref().map(CanonicalArrayRelation);
             format!(
                 "{index}:name={}:type={:?}:direction={:?}:optional={}:const_attribute={}:array={:?}:string_array={:?}:free={:?}:safe_array={:?}:exact_interface_output={:?}",
                 param.name,
@@ -1774,7 +1803,7 @@ pub(crate) fn canonical_raw_method(method: &RawComMethod) -> String {
                 param.direction,
                 param.optional,
                 param.const_attribute,
-                param.native_array,
+                native_array,
                 param.string_pointer_array,
                 param.free_with,
                 param.safe_array_evidence,
@@ -2902,6 +2931,7 @@ fn apply_exact_method_contract(
             let Some(relation) = raw.params[buffer].native_array.as_mut() else {
                 raw.params[buffer].native_array = Some(RawArrayRelation {
                     count_param_index: Some(capacity),
+                    count_const: None,
                     actual_length_param_index: None,
                     unit: RawCountUnit::Elements,
                     two_call: false,
@@ -3858,6 +3888,7 @@ fn known_array_contract_override(
     {
         return Some(RawArrayRelation {
             count_param_index: Some(0),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -3991,6 +4022,7 @@ fn known_array_contract_override(
     ));
     Some(RawArrayRelation {
         count_param_index: Some(count),
+        count_const: None,
         actual_length_param_index: actual,
         unit,
         two_call,
@@ -5065,20 +5097,22 @@ pub fn is_native_usize(typ: &TypeMeta) -> bool {
     )
 }
 
-fn native_array_count_param(param: &reader::MethodParam) -> Option<Option<usize>> {
+fn native_array_info(param: &reader::MethodParam) -> Option<(Option<usize>, Option<usize>)> {
     let attribute = param.find_attribute("NativeArrayInfoAttribute")?;
-    let count = attribute
-        .value()
-        .into_iter()
-        .find(|(name, _)| name == "CountParamIndex")
-        .and_then(|(_, value)| match value {
-            windows_metadata::Value::I16(value) if value >= 0 => Some(value as usize),
-            windows_metadata::Value::U16(value) => Some(value as usize),
-            windows_metadata::Value::I32(value) if value >= 0 => Some(value as usize),
-            windows_metadata::Value::U32(value) => usize::try_from(value).ok(),
-            _ => None,
-        });
-    Some(count)
+    let values = attribute.value();
+    let parse_usize = |key: &str| {
+        values
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| match value {
+                windows_metadata::Value::I16(value) if *value >= 0 => Some(*value as usize),
+                windows_metadata::Value::U16(value) => Some(*value as usize),
+                windows_metadata::Value::I32(value) if *value >= 0 => Some(*value as usize),
+                windows_metadata::Value::U32(value) => usize::try_from(*value).ok(),
+                _ => None,
+            })
+    };
+    Some((parse_usize("CountParamIndex"), parse_usize("CountConst")))
 }
 
 fn classify_raw_string_pointer_array(
@@ -5905,6 +5939,7 @@ mod tests {
         assert_open_namespace_override_rejects_drift(|method| {
             method.params[0].native_array = Some(RawArrayRelation {
                 count_param_index: Some(1),
+                count_const: None,
                 actual_length_param_index: None,
                 unit: RawCountUnit::Elements,
                 two_call: false,

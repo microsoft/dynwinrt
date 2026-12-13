@@ -16,18 +16,29 @@ from dynwinrt.com import (
     DynComCapturePacketCopy,
     DynComDispatchParams,
     DynComFormatEtc,
+    DynComOwnedHandle,
     DynComPropVariant,
     DynComSinkHandle,
     DynComStatStg,
     DynComStgMedium,
     DynComVariant,
+    HBITMAP,
+    HICON,
+    HWND,
     from_capsule,
     get_error_info,
     project_as,
     to_capsule,
 )
 from dynwinrt.com.abi import DynComValue
+from dynwinrt.com.unsafe import (
+    DynComRawMemory,
+    DynComRawOwnedComPointer,
+    DynComRawPointer,
+)
 from com import (
+    BIND_OPTS,
+    BIND_OPTSArray,
     FDE_OVERWRITE_RESPONSE,
     FDE_SHAREVIOLATION_RESPONSE,
     FILEOPENDIALOGOPTIONS,
@@ -38,6 +49,7 @@ from com import (
     IAudioClient,
     IAudioEndpointVolume,
     IAudioRenderClient,
+    IBindCtx,
     IClassFactory,
     ICreateErrorInfo,
     IDataObject,
@@ -63,12 +75,19 @@ from com import (
     ITaskbarList4,
     IWICBitmap,
     IWICImagingFactory,
+    IWICStream,
     POINTL,
+    PROPERTYKEY,
+    RECT,
+    RECTArray,
     SHOW_WINDOW_CMD,
     STREAM_SEEK,
     TBPFLAG,
+    THUMBBUTTON,
     TaskbarList,
     WICBitmapCreateCacheOption,
+    WICRect,
+    WIN32_FIND_DATAW,
     activate_audio_interface_async,
     create_pointl,
     create_propertykey,
@@ -76,9 +95,18 @@ from com import (
     create_thumbbutton_array,
     create_win32_find_dataw,
 )
+from com.unsafe import (
+    ID3DX11FFTUnsafe,
+    IShellItem2Unsafe,
+    IWICBitmapEncoderUnsafe,
+    IWICBitmapLockUnsafe,
+    InterfaceReplacement,
+    UnsafeInterfaceReplacementResult,
+    UnsafeOwnedPointer,
+)
 
 
-def check_taskbar_and_dialogs(hwnd: int) -> None:
+def check_taskbar_and_dialogs(hwnd: HWND) -> None:
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         assert_type(tb.supports(ITaskbarList3), bool)
         assert_type(tb.try_as(ITaskbarList4), ITaskbarList4 | None)
@@ -175,7 +203,7 @@ def check_dispatch_wic_infra_interop(
     ei: IErrorInfo,
     enum_str: IEnumString,
     init_win: IInitializeWithWindow,
-    hwnd: int,
+    hwnd: HWND,
 ) -> None:
     ids: list[int] = dispatch.get_ids_of_names(
         "00000000-0000-0000-0000-000000000000", ["loadXML"], 0
@@ -314,3 +342,82 @@ async def check_phase3_sinks_borrowed_and_completion(
     )
     vol: IAudioEndpointVolume = await fut_vol
     _ = (client, vol)
+
+
+def check_wave8_pod_handles_and_unsafe(
+    raw_lock: DynComValue,
+    raw_shell_item2: DynComValue,
+    raw_encoder: DynComValue,
+    raw_stream: DynComValue,
+    raw_fft: DynComValue,
+    raw_input_uav: DynComValue,
+    raw_output_uav: DynComValue,
+    bind_ctx: IBindCtx,
+    owned_bmp: DynComOwnedHandle[HBITMAP],
+) -> None:
+    with RECT(left=1, top=2, right=3, bottom=4) as rect:
+        assert_type(rect.left, int)
+        rect.right = 10
+        assert_type(rect.native_struct.byte_size, int)
+    with RECTArray(2) as rects:
+        assert_type(rects[0], RECT)
+    with BIND_OPTS(grf_flags=1) as opts:
+        assert_type(opts.cb_struct, int)
+        bind_ctx.set_bind_options(opts)
+    with BIND_OPTSArray(1) as opts_arr:
+        assert_type(opts_arr[0].cb_struct, int)
+    with WIN32_FIND_DATAW() as fd:
+        assert_type(fd.ft_creation_time.dw_low_date_time, int)
+        assert_type(fd.c_file_name_text, str)
+    with PROPERTYKEY(fmtid="9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3", pid=5) as pkey:
+        assert_type(pkey.pid, int)
+    with THUMBBUTTON(h_icon=HICON(0)) as btn:
+        assert_type(btn.h_icon, HICON)
+    assert_type(owned_bmp.value, HBITMAP)
+    with WICRect(x=0, y=0, width=4, height=2) as wic_rect:
+        assert_type(wic_rect.width, int)
+
+    # IWICBitmapLock::GetDataPointer returns a lock-owned borrowed pixel pointer.
+    with IWICBitmapLockUnsafe.from_value(raw_lock) as lock_unsafe:
+        with DynComRawMemory.allocate(4, 4) as cb_mem:
+            borrowed = lock_unsafe.get_data_pointer(cb_mem, ownership="borrowed")
+            assert_type(borrowed, DynComRawPointer)
+
+    # IShellItem2::GetString returns a CoTaskMem-allocated PWSTR; GetPropertyStore returns COM +1.
+    with (
+        IShellItem2Unsafe.from_value(raw_shell_item2) as item2_unsafe,
+        DynComRawMemory.allocate(20, 4) as pkey_mem,
+        DynComRawMemory.allocate(16, 4) as iid_mem,
+    ):
+        owned_str = item2_unsafe.get_string(pkey_mem, ownership="co_task_mem")
+        assert_type(owned_str, UnsafeOwnedPointer)
+        owned_str.release()
+        prop_store = item2_unsafe.get_property_store(
+            0,
+            iid_mem,
+            ownership="com",
+            as_type=IPropertyStore,
+        )
+        assert_type(prop_store, IPropertyStore)
+        prop_store.release()
+
+    # IWICBitmapEncoderUnsafe metadata-complete outbound methods.
+    with (
+        IWICBitmapEncoderUnsafe.from_value(raw_encoder) as enc_unsafe,
+        IWICStream.from_value(raw_stream) as stream,
+    ):
+        enc_unsafe.initialize(stream, 2)
+        enc_unsafe.commit()
+
+    # ID3DX11FFT::ForwardTransform accepts a caller-supplied ID3D11UnorderedAccessView* in
+    # *ppOutputBuffer and leaves the slot unchanged (genuine InOut IFoo** replacement contract).
+    with (
+        ID3DX11FFTUnsafe.from_value(raw_fft) as fft_unsafe,
+        DynComRawOwnedComPointer.add_ref(raw_output_uav) as uav_owner,
+    ):
+        rep = fft_unsafe.forward_transform(
+            raw_input_uav,
+            InterfaceReplacement(uav_owner, mode="unchanged"),
+        )
+        assert_type(rep, UnsafeInterfaceReplacementResult)
+        rep.release()

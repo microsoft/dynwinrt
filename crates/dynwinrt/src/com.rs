@@ -42,6 +42,8 @@ pub mod completion;
 #[cfg(test)]
 #[path = "com_gdi_cleanup_tests.rs"]
 mod gdi_cleanup_tests;
+#[path = "com_raw.rs"]
+pub mod raw;
 pub use automation::{
     DispatchParamsValue, ExcepInfoValue, PropVariantData, PropVariantType, PropVariantValue,
     PropVariantVector, PropVariantVectorType, SafeArrayBound, SafeArrayElementType,
@@ -74,9 +76,153 @@ impl InterfaceBase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OwnedHandleCleanup {
     DeleteObject,
+    CloseHandle,
+    RegCloseKey,
+    DestroyIcon,
+    DestroyMenu,
+    DeleteDC,
+}
+
+impl OwnedHandleCleanup {
+    /// Parse an exact Win32 cleanup contract identifier.
+    ///
+    /// Only exact names are accepted; unknown identifiers return `None`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "DeleteObject" => Some(Self::DeleteObject),
+            "CloseHandle" => Some(Self::CloseHandle),
+            "RegCloseKey" => Some(Self::RegCloseKey),
+            "DestroyIcon" => Some(Self::DestroyIcon),
+            "DestroyMenu" => Some(Self::DestroyMenu),
+            "DeleteDC" => Some(Self::DeleteDC),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeleteObject => "DeleteObject",
+            Self::CloseHandle => "CloseHandle",
+            Self::RegCloseKey => "RegCloseKey",
+            Self::DestroyIcon => "DestroyIcon",
+            Self::DestroyMenu => "DestroyMenu",
+            Self::DeleteDC => "DeleteDC",
+        }
+    }
+
+    /// Returns whether this handle cleanup is thread-affine by default under
+    /// Win32 rules (`HMENU` must be destroyed on the creating UI thread).
+    pub const fn default_thread_affine(self) -> bool {
+        matches!(self, Self::DestroyMenu)
+    }
+
+    /// Lazily resolve any dynamically loaded `gdi32.dll` / `user32.dll` helper
+    /// required by this cleanup contract before adopting or dispatching work.
+    pub fn resolve_helper(self) -> windows_core::Result<()> {
+        match self {
+            Self::DeleteObject => crate::system_helpers::GdiObjectDeleter::resolve().map(|_| ()),
+            Self::DestroyIcon => crate::system_helpers::resolve_destroy_icon(),
+            Self::DestroyMenu => crate::system_helpers::resolve_destroy_menu(),
+            Self::DeleteDC => crate::system_helpers::resolve_delete_dc(),
+            Self::CloseHandle | Self::RegCloseKey => Ok(()),
+        }
+    }
+
+    /// Execute the resource-specific Win32 cleanup function on `address`.
+    ///
+    /// Returns `Err` without consuming caller ownership when cleanup fails so
+    /// callers can retain the handle and provenance for retry.
+    ///
+    /// # Safety
+    /// `address` must represent an owned native handle matching this cleanup
+    /// contract (or an intentionally invalid/null handle value when probing
+    /// Win32 failure reporting) on a thread permitted to destroy it.
+    pub unsafe fn cleanup_address(self, address: usize) -> windows_core::Result<()> {
+        use windows::Win32::{
+            Foundation::{CloseHandle, E_FAIL, HANDLE},
+            Graphics::Gdi::{HDC, HGDIOBJ},
+            System::Registry::{HKEY, RegCloseKey},
+            UI::WindowsAndMessaging::{HICON, HMENU},
+        };
+
+        let ptr = std::ptr::with_exposed_provenance_mut::<c_void>(address);
+        let fallback = |err: windows_core::Error, message: &str| {
+            if err.code().0 == 0 {
+                windows_core::Error::new(E_FAIL, message)
+            } else {
+                err
+            }
+        };
+
+        match self {
+            Self::DeleteObject => {
+                let deleter = crate::system_helpers::GdiObjectDeleter::resolve()?;
+                let ok = unsafe { deleter.delete(HGDIOBJ(ptr)) }.as_bool();
+                if ok {
+                    Ok(())
+                } else {
+                    Err(windows_core::Error::new(
+                        E_FAIL,
+                        "DeleteObject failed for an owned GDI handle",
+                    ))
+                }
+            }
+            Self::CloseHandle => unsafe { CloseHandle(HANDLE(ptr)) }
+                .map_err(|err| fallback(err, "CloseHandle failed for an owned HANDLE")),
+            Self::RegCloseKey => {
+                let err = unsafe { RegCloseKey(HKEY(ptr)) };
+                if err.is_ok() {
+                    Ok(())
+                } else {
+                    Err(windows_core::Error::from_hresult(err.to_hresult()))
+                }
+            }
+            Self::DestroyIcon => unsafe { crate::system_helpers::destroy_icon(HICON(ptr)) }
+                .map_err(|err| fallback(err, "DestroyIcon failed for an owned HICON")),
+            Self::DestroyMenu => unsafe { crate::system_helpers::destroy_menu(HMENU(ptr)) }
+                .map_err(|err| fallback(err, "DestroyMenu failed for an owned HMENU")),
+            Self::DeleteDC => unsafe { crate::system_helpers::delete_dc(HDC(ptr)) }
+                .map_err(|err| fallback(err, "DeleteDC failed for an owned HDC")),
+        }
+    }
+
+    /// Best-effort cleanup using pre-dispatch resolved helpers, never loading
+    /// DLLs or performing export lookups on the failure-cleanup path.
+    pub(crate) unsafe fn cleanup_prepared_ptr(self, ptr: *mut c_void) {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            Graphics::Gdi::{HDC, HGDIOBJ},
+            System::Registry::{HKEY, RegCloseKey},
+            UI::WindowsAndMessaging::{HICON, HMENU},
+        };
+
+        let ptr = std::ptr::with_exposed_provenance_mut::<c_void>(ptr.addr());
+        match self {
+            Self::DeleteObject => {
+                let _ = unsafe {
+                    crate::system_helpers::GdiObjectDeleter::prepared().delete(HGDIOBJ(ptr))
+                };
+            }
+            Self::CloseHandle => {
+                let _ = unsafe { CloseHandle(HANDLE(ptr)) };
+            }
+            Self::RegCloseKey => {
+                let _ = unsafe { RegCloseKey(HKEY(ptr)) };
+            }
+            Self::DestroyIcon => {
+                let _ = unsafe { crate::system_helpers::destroy_icon_prepared(HICON(ptr)) };
+            }
+            Self::DestroyMenu => {
+                let _ = unsafe { crate::system_helpers::destroy_menu_prepared(HMENU(ptr)) };
+            }
+            Self::DeleteDC => {
+                let _ = unsafe { crate::system_helpers::delete_dc_prepared(HDC(ptr)) };
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2832,9 +2978,7 @@ impl Type {
             PointerOutputKind::Com => OutputCleanup::ComRelease,
             PointerOutputKind::CoTaskMem => OutputCleanup::CoTaskMemFree,
             PointerOutputKind::Bstr => OutputCleanup::BstrFree,
-            PointerOutputKind::OwnedHandle(OwnedHandleCleanup::DeleteObject) => {
-                OutputCleanup::DeleteObject
-            }
+            PointerOutputKind::OwnedHandle(cleanup) => OutputCleanup::OwnedHandle(cleanup),
             PointerOutputKind::None | PointerOutputKind::Unclassified => {
                 self.abi.default_output_cleanup()
             }
@@ -16526,7 +16670,7 @@ mod tests {
             ),
             (
                 Type::owned_handle_output(OwnedHandleCleanup::DeleteObject),
-                OutputCleanup::DeleteObject,
+                OutputCleanup::OwnedHandle(OwnedHandleCleanup::DeleteObject),
                 PointerOutputKind::OwnedHandle(OwnedHandleCleanup::DeleteObject),
             ),
         ];

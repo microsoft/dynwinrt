@@ -253,7 +253,7 @@ for (const facade of ['win32', 'win32-unsafe']) {
   assert.match(text, /export type \{ DynWin32CleanupFailure, DynWin32ResultTarget \}/)
   assert.doesNotMatch(text, /\bwin32TestCleanupFailure\b/)
 }
-for (const facade of ['winrt', 'com', 'com-unsafe', 'com-unsafe-raw']) {
+for (const facade of ['winrt', 'com', 'com-abi', 'com-unsafe', 'com-unsafe-raw']) {
   assert.doesNotMatch(
     readFileSync(join(dist, `${facade}.d.ts`), 'utf8'),
     /DynWin32|win32CallError|win32TestCleanupFailure/,
