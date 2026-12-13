@@ -13,12 +13,13 @@ use miniz_oxide::deflate::compress_to_vec;
 use sha2::{Digest, Sha256};
 
 use dynwinrt_codegen::codegen::package::{
-    PYTHON_COM_ROOT_INIT_PY, PYTHON_COM_ROOT_INIT_PYI, PythonDistributionMetadata,
-    normalize_pep440_version,
+    PythonDistributionMetadata, normalize_pep440_version, render_python_native_root_init_py,
+    render_python_native_root_init_pyi,
 };
 
 use crate::com_output_py::COM_PY_MANIFEST_FILE;
 use crate::output_tx::OutputView;
+use crate::win32_output_py::WIN32_PY_MANIFEST_FILE;
 
 pub(crate) fn is_safe_wheel_filename(name: &str) -> bool {
     !name.is_empty()
@@ -106,6 +107,9 @@ pub(crate) fn emit_wheel(
         if metadata.include_com_package {
             check_mixed_com_collision(project_root, &package_rel, &metadata.import_name)?;
         }
+        if metadata.include_win32_package {
+            check_mixed_win32_collision(project_root, &package_rel, &metadata.import_name)?;
+        }
         collect_package_files(
             project_root,
             &package_rel,
@@ -173,29 +177,107 @@ pub(crate) fn emit_wheel(
             &mut files,
             &mut seen_ci,
         )?;
-        if !metadata.has_winrt_package {
+    }
+
+    if metadata.include_win32_package {
+        let win32_rel = PathBuf::from("win32");
+        let win32_meta = project_root.symlink_metadata(&win32_rel).map_err(|error| {
+            format!(
+                "Cannot emit wheel: generated Win32 package directory '{}' cannot be inspected: {error}",
+                project_root.display_path(&win32_rel).display()
+            )
+        })?;
+        if super::is_link_or_reparse_point(&win32_meta) {
+            return Err(format!(
+                "Refusing to emit wheel from linked directory '{}'",
+                project_root.display_path(&win32_rel).display()
+            ));
+        }
+        if !win32_meta.is_dir() {
+            return Err(format!(
+                "Cannot emit wheel: generated Win32 package directory '{}' does not exist",
+                project_root.display_path(&win32_rel).display()
+            ));
+        }
+        for (required_name, role) in [
+            (WIN32_PY_MANIFEST_FILE, "Win32 generation manifest"),
+            ("__init__.py", "Win32 package entrypoint"),
+        ] {
+            let req_rel = win32_rel.join(required_name);
+            let req_meta = project_root.symlink_metadata(&req_rel).map_err(|error| {
+                format!(
+                    "Cannot emit wheel: {role} '{}' cannot be inspected: {error}",
+                    project_root.display_path(&req_rel).display()
+                )
+            })?;
+            if super::is_link_or_reparse_point(&req_meta) {
+                return Err(format!(
+                    "Refusing to emit wheel from linked {role} '{}'",
+                    project_root.display_path(&req_rel).display()
+                ));
+            }
+            if !req_meta.is_file() {
+                return Err(format!(
+                    "Cannot emit wheel: {role} '{}' is not a regular file",
+                    project_root.display_path(&req_rel).display()
+                ));
+            }
+        }
+        let win32_prefix = format!("{}/win32", metadata.import_name);
+        collect_package_files(
+            project_root,
+            &win32_rel,
+            &win32_rel,
+            &win32_prefix,
+            &[WIN32_PY_MANIFEST_FILE],
+            &[],
+            &mut files,
+            &mut seen_ci,
+        )?;
+    }
+
+    if !metadata.has_winrt_package
+        && (metadata.include_com_package || metadata.include_win32_package)
+    {
+        let root_init_py = render_python_native_root_init_py(
+            metadata.include_com_package,
+            metadata.include_win32_package,
+        );
+        insert_wheel_file(
+            &mut files,
+            &mut seen_ci,
+            format!("{}/__init__.py", metadata.import_name),
+            root_init_py.into_bytes(),
+        )?;
+        let com_prefix = format!("{}/com", metadata.import_name);
+        let win32_prefix = format!("{}/win32", metadata.import_name);
+        let has_pyi = (metadata.include_com_package
+            && files.contains_key(&format!("{com_prefix}/__init__.pyi")))
+            || (metadata.include_win32_package
+                && files.contains_key(&format!("{win32_prefix}/__init__.pyi")));
+        if has_pyi {
+            let root_init_pyi = render_python_native_root_init_pyi(
+                metadata.include_com_package,
+                metadata.include_win32_package,
+            );
             insert_wheel_file(
                 &mut files,
                 &mut seen_ci,
-                format!("{}/__init__.py", metadata.import_name),
-                PYTHON_COM_ROOT_INIT_PY.as_bytes().to_vec(),
+                format!("{}/__init__.pyi", metadata.import_name),
+                root_init_pyi.into_bytes(),
             )?;
-            if files.contains_key(&format!("{com_prefix}/__init__.pyi")) {
-                insert_wheel_file(
-                    &mut files,
-                    &mut seen_ci,
-                    format!("{}/__init__.pyi", metadata.import_name),
-                    PYTHON_COM_ROOT_INIT_PYI.as_bytes().to_vec(),
-                )?;
-            }
-            if files.contains_key(&format!("{com_prefix}/py.typed")) {
-                insert_wheel_file(
-                    &mut files,
-                    &mut seen_ci,
-                    format!("{}/py.typed", metadata.import_name),
-                    Vec::new(),
-                )?;
-            }
+        }
+        let has_py_typed = (metadata.include_com_package
+            && files.contains_key(&format!("{com_prefix}/py.typed")))
+            || (metadata.include_win32_package
+                && files.contains_key(&format!("{win32_prefix}/py.typed")));
+        if has_py_typed {
+            insert_wheel_file(
+                &mut files,
+                &mut seen_ci,
+                format!("{}/py.typed", metadata.import_name),
+                Vec::new(),
+            )?;
         }
     }
 
@@ -337,6 +419,31 @@ pub(crate) fn check_mixed_com_collision(
             return Err(format!(
                 "Cannot package mixed WinRT + Classic COM bindings: WinRT package '{}' already \
                  contains '{}', which collides with the packaged '{import_name}.com' subpackage",
+                project_root.display_path(package_rel).display(),
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_mixed_win32_collision(
+    project_root: &OutputView<'_>,
+    package_rel: &Path,
+    import_name: &str,
+) -> Result<(), String> {
+    if !project_root.is_dir(package_rel) {
+        return Ok(());
+    }
+    for entry in project_root.read_dir(package_rel)? {
+        let name = entry.file_name.to_string_lossy();
+        if name.eq_ignore_ascii_case("win32")
+            || name.eq_ignore_ascii_case("win32.py")
+            || name.eq_ignore_ascii_case("win32.pyi")
+        {
+            return Err(format!(
+                "Cannot package mixed WinRT + Flat Win32 bindings: WinRT package '{}' already \
+                 contains '{}', which collides with the packaged '{import_name}.win32' subpackage",
                 project_root.display_path(package_rel).display(),
                 name
             ));

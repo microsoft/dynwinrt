@@ -6,10 +6,50 @@ import sys
 from collections.abc import Generator, Mapping, Sequence
 from enum import StrEnum
 from types import TracebackType
-from typing import Any, Literal, SupportsIndex, TypeAlias, final
+from typing import Any, Generic, Literal, SupportsIndex, TypeAlias, final
+from typing_extensions import TypeVar as _DefaultTypeVar
 from uuid import UUID
 
 from dynwinrt import DynWinRTValue, WinGUID
+from dynwinrt._handles import (
+    DPI_AWARENESS_CONTEXT as DPI_AWARENESS_CONTEXT,
+    HACCEL as HACCEL,
+    HANDLE as HANDLE,
+    HBITMAP as HBITMAP,
+    HBRUSH as HBRUSH,
+    HCERTSTORE as HCERTSTORE,
+    HCURSOR as HCURSOR,
+    HDC as HDC,
+    HDESK as HDESK,
+    HDWP as HDWP,
+    HENHMETAFILE as HENHMETAFILE,
+    HFILE as HFILE,
+    HFONT as HFONT,
+    HGDIOBJ as HGDIOBJ,
+    HGLOBAL as HGLOBAL,
+    HHOOK as HHOOK,
+    HICON as HICON,
+    HIMAGELIST as HIMAGELIST,
+    HINSTANCE as HINSTANCE,
+    HKEY as HKEY,
+    HKL as HKL,
+    HLOCAL as HLOCAL,
+    HMENU as HMENU,
+    HMETAFILE as HMETAFILE,
+    HMODULE as HMODULE,
+    HMONITOR as HMONITOR,
+    HPALETTE as HPALETTE,
+    HPEN as HPEN,
+    HRAWINPUT as HRAWINPUT,
+    HRGN as HRGN,
+    HRSRC as HRSRC,
+    HTHEME as HTHEME,
+    HWINSTA as HWINSTA,
+    HWND as HWND,
+    SC_HANDLE as SC_HANDLE,
+    SERVICE_STATUS_HANDLE as SERVICE_STATUS_HANDLE,
+    SOCKET as SOCKET,
+)
 from dynwinrt.com.abi import DynComValue
 
 if sys.version_info >= (3, 12):
@@ -17,12 +57,52 @@ if sys.version_info >= (3, 12):
 else:
     _Buffer: TypeAlias = Any
 
+_HandleT_co = _DefaultTypeVar("_HandleT_co", bound=int, covariant=True, default=int)
+_LayoutT_co = _DefaultTypeVar("_LayoutT_co", bound=str, covariant=True, default=str)
+_ImmutableBuffer: TypeAlias = bytes | memoryview
 _WritableBuffer: TypeAlias = bytearray | memoryview
 _GuidLike: TypeAlias = WinGUID | UUID | str
 _DescriptorLike: TypeAlias = str | Mapping[str, Any]
 _FieldKey: TypeAlias = str | SupportsIndex
 
 __all__ = [
+    "HANDLE",
+    "HWND",
+    "HACCEL",
+    "HBITMAP",
+    "HBRUSH",
+    "HCERTSTORE",
+    "HCURSOR",
+    "HDC",
+    "HDESK",
+    "HDWP",
+    "HENHMETAFILE",
+    "HFILE",
+    "HFONT",
+    "HGDIOBJ",
+    "HGLOBAL",
+    "HHOOK",
+    "HICON",
+    "HIMAGELIST",
+    "HINSTANCE",
+    "HKEY",
+    "HKL",
+    "HLOCAL",
+    "HMENU",
+    "HMETAFILE",
+    "HMODULE",
+    "HMONITOR",
+    "HPALETTE",
+    "HPEN",
+    "HRAWINPUT",
+    "HRGN",
+    "HRSRC",
+    "HTHEME",
+    "HWINSTA",
+    "SC_HANDLE",
+    "SERVICE_STATUS_HANDLE",
+    "DPI_AWARENESS_CONTEXT",
+    "SOCKET",
     "Win32Subsystem",
     "DynWin32",
     "DynWin32Resource",
@@ -46,9 +126,9 @@ class Win32Subsystem(StrEnum):
 
 
 @final
-class DynWin32Resource:
+class DynWin32Resource(Generic[_HandleT_co]):
     @property
-    def value(self) -> int: ...
+    def value(self) -> _HandleT_co: ...
     @property
     def closed(self) -> bool: ...
     @property
@@ -59,7 +139,7 @@ class DynWin32Resource:
     def cleanup(self) -> str: ...
     def close(self) -> None: ...
     def __bool__(self) -> bool: ...
-    def __enter__(self) -> DynWin32Resource: ...
+    def __enter__(self) -> DynWin32Resource[_HandleT_co]: ...
     def __exit__(
         self,
         _exc_type: type[BaseException] | None,
@@ -70,12 +150,12 @@ class DynWin32Resource:
 
 
 @final
-class DynWin32NativeStruct:
+class DynWin32NativeStruct(Generic[_LayoutT_co]):
     def __new__(
         cls,
         descriptor: _DescriptorLike,
         data: _Buffer | None = ...,
-    ) -> DynWin32NativeStruct: ...
+    ) -> DynWin32NativeStruct[Any]: ...
     @property
     def name(self) -> str: ...
     @property
@@ -92,6 +172,7 @@ class DynWin32NativeStruct:
     def field_names(self) -> tuple[str, ...]: ...
     def field_index(self, name: str) -> int: ...
     def get_field(self, field: _FieldKey) -> Any: ...
+    def get_nested_view(self, field: _FieldKey) -> DynWin32NativeStruct[Any]: ...
     def set_field(self, field: _FieldKey, value: Any) -> None: ...
     def set_bool32_field(self, field: _FieldKey, value: bool) -> None: ...
     def set_pointer_field(
@@ -99,21 +180,43 @@ class DynWin32NativeStruct:
         field: _FieldKey,
         pointer: DynWin32Value | None,
     ) -> None: ...
+    def set_handle_field(
+        self,
+        field: _FieldKey,
+        value: SupportsIndex | DynWin32Resource[Any] | None,
+        cleanup: str | None = ...,
+        nullable: bool = ...,
+    ) -> None: ...
+    def set_counted_buffer_field(
+        self,
+        pointer_field: _FieldKey,
+        length_field: _FieldKey,
+        data: _ImmutableBuffer | None,
+        nullable: bool = ...,
+    ) -> None: ...
     def get_result_u32(self, field: _FieldKey) -> int: ...
     def take_result_resource(
         self,
         field: _FieldKey,
         cleanup: str,
-    ) -> DynWin32Resource | None: ...
+    ) -> DynWin32Resource[Any] | None: ...
+    def take_result_bytes(
+        self,
+        pointer_field: _FieldKey,
+        length_field: _FieldKey,
+        cleanup: str,
+    ) -> bytes | None: ...
     def prepare_call(self) -> None: ...
     def read_utf16_field(self, field: _FieldKey) -> str: ...
     def write_utf16_field(self, field: _FieldKey, text: str) -> None: ...
+    def read_ansi_field(self, field: _FieldKey) -> str: ...
+    def write_ansi_field(self, field: _FieldKey, text: str) -> None: ...
     def to_bytes(self) -> bytes: ...
-    def clone(self) -> DynWin32NativeStruct: ...
+    def clone(self) -> DynWin32NativeStruct[_LayoutT_co]: ...
     def __getitem__(self, field: _FieldKey, /) -> Any: ...
     def __setitem__(self, field: _FieldKey, value: Any, /) -> None: ...
     def __len__(self) -> int: ...
-    def __enter__(self) -> DynWin32NativeStruct: ...
+    def __enter__(self) -> DynWin32NativeStruct[_LayoutT_co]: ...
     def __exit__(
         self,
         _exc_type: type[BaseException] | None,
@@ -245,12 +348,12 @@ class DynWin32:
     def f64(value: float | int) -> DynWin32Value: ...
     @staticmethod
     def handle(
-        value: SupportsIndex | DynWin32Resource | None,
+        value: SupportsIndex | DynWin32Resource[Any] | None,
         nullable: bool = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def resource(
-        value: DynWin32Resource,
+        value: DynWin32Resource[Any],
         cleanup: str,
     ) -> DynWin32Value: ...
     @staticmethod
@@ -328,13 +431,13 @@ class DynWin32:
     ) -> DynWin32Value: ...
     @staticmethod
     def begin_read_file(
-        file: DynWin32Resource,
+        file: DynWin32Resource[Any],
         buffer: _WritableBuffer,
         offset: SupportsIndex | None = ...,
     ) -> DynWin32OverlappedOperation: ...
     @staticmethod
     def begin_write_file(
-        file: DynWin32Resource,
+        file: DynWin32Resource[Any],
         buffer: _Buffer,
         offset: SupportsIndex | None = ...,
     ) -> DynWin32OverlappedOperation: ...
@@ -347,11 +450,11 @@ class DynWin32:
     @staticmethod
     def to_string_value(value: DynWin32Value) -> str | None: ...
     @staticmethod
-    def to_resource(value: DynWin32Value) -> DynWin32Resource | None: ...
+    def to_resource(value: DynWin32Value) -> DynWin32Resource[Any] | None: ...
     @staticmethod
     def to_resource_or_handle(
         value: DynWin32Value,
-    ) -> DynWin32Resource | int | None: ...
+    ) -> DynWin32Resource[Any] | int | None: ...
     @staticmethod
     def is_unavailable(value: DynWin32Value) -> bool: ...
 

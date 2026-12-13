@@ -1,7 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::BTreeMap;
+//! Language-neutral Flat Win32 semantic ABI, call-contract, aggregate-layout,
+//! POD-struct, builder, and lowered-function IR shared by JavaScript and Python
+//! projections.
 
 pub use dynwinrt_win32_contracts::{
     CallContract, Cleanup, Condition, Delivery, Direction, InputPredicate, OutputAction,
@@ -28,6 +30,28 @@ pub enum AbiType {
     Handle,
     OwnedWideString,
     OwnedAnsiString,
+}
+
+impl AbiType {
+    pub fn native_type(self) -> dynwinrt_win32_contracts::NativeType {
+        use dynwinrt_win32_contracts::NativeType;
+        match self {
+            Self::Bool32 => NativeType::Bool32,
+            Self::I8 => NativeType::I8,
+            Self::U8 => NativeType::U8,
+            Self::I16 => NativeType::I16,
+            Self::U16 => NativeType::U16,
+            Self::I32 => NativeType::I32,
+            Self::U32 => NativeType::U32,
+            Self::I64 => NativeType::I64,
+            Self::U64 => NativeType::U64,
+            Self::F32 => NativeType::F32,
+            Self::F64 => NativeType::F64,
+            Self::Pointer | Self::OwnedWideString | Self::OwnedAnsiString => NativeType::Pointer,
+            Self::FunctionPointer => NativeType::FunctionPointer,
+            Self::Handle => NativeType::Handle,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +141,28 @@ pub enum NativeScalar {
     NativeUsize,
 }
 
+impl NativeScalar {
+    fn native_type(self, pointer_width: u8) -> dynwinrt_win32_contracts::NativeType {
+        use dynwinrt_win32_contracts::NativeType;
+        match self {
+            Self::I8 => NativeType::I8,
+            Self::U8 => NativeType::U8,
+            Self::I16 => NativeType::I16,
+            Self::U16 => NativeType::U16,
+            Self::I32 => NativeType::I32,
+            Self::U32 => NativeType::U32,
+            Self::I64 => NativeType::I64,
+            Self::U64 => NativeType::U64,
+            Self::F32 => NativeType::F32,
+            Self::F64 => NativeType::F64,
+            Self::NativeIsize if pointer_width == 32 => NativeType::I32,
+            Self::NativeIsize => NativeType::I64,
+            Self::NativeUsize if pointer_width == 32 => NativeType::U32,
+            Self::NativeUsize => NativeType::U64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeAggregateKind {
     Struct,
@@ -174,7 +220,10 @@ pub struct NativeLayout {
 }
 
 impl NativeLayout {
-    fn result_fields(&self, pointer_width: u8) -> Vec<dynwinrt_win32_contracts::ResultFieldShape> {
+    pub(crate) fn result_fields(
+        &self,
+        pointer_width: u8,
+    ) -> Vec<dynwinrt_win32_contracts::ResultFieldShape> {
         use dynwinrt_win32_contracts::{NativeType, ResultFieldShape};
         let layout = if pointer_width == 32 {
             &self.x86
@@ -204,28 +253,6 @@ impl NativeLayout {
                 ResultFieldShape { typ, cleanup }
             })
             .collect()
-    }
-}
-
-impl NativeScalar {
-    fn native_type(self, pointer_width: u8) -> dynwinrt_win32_contracts::NativeType {
-        use dynwinrt_win32_contracts::NativeType;
-        match self {
-            Self::I8 => NativeType::I8,
-            Self::U8 => NativeType::U8,
-            Self::I16 => NativeType::I16,
-            Self::U16 => NativeType::U16,
-            Self::I32 => NativeType::I32,
-            Self::U32 => NativeType::U32,
-            Self::I64 => NativeType::I64,
-            Self::U64 => NativeType::U64,
-            Self::F32 => NativeType::F32,
-            Self::F64 => NativeType::F64,
-            Self::NativeIsize if pointer_width == 32 => NativeType::I32,
-            Self::NativeIsize => NativeType::I64,
-            Self::NativeUsize if pointer_width == 32 => NativeType::U32,
-            Self::NativeUsize => NativeType::U64,
-        }
     }
 }
 
@@ -264,6 +291,15 @@ pub enum ValueType {
     },
     StringPointerPointer(StringEncoding),
     OwnedStringOut(StringEncoding),
+}
+
+impl ValueType {
+    pub fn handle_name(&self) -> Option<String> {
+        match self {
+            Self::Handle { name, .. } => Some(name.clone()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,108 +352,6 @@ pub struct FunctionContract {
     pub enums: Vec<EnumDefinition>,
     pub call_contract: CallContract,
     pub result_contracts: Vec<ResultContract>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SurfaceType {
-    Boolean,
-    Number,
-    BigInt,
-    Enum(String),
-    Handle(String),
-    Buffer,
-    String(StringEncoding),
-    OwnedString { nullable: bool },
-    MultiString(StringEncoding),
-    ManagedResource(Option<String>),
-    Resource(Option<String>),
-    ResourceOrHandle(Option<String>),
-    NativeStruct(String),
-    NativeUnion(String),
-    ComInterface(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SurfaceParameter {
-    pub name: String,
-    pub typ: SurfaceType,
-    pub nullable: bool,
-    pub minimum_bytes: Option<usize>,
-    pub alignment: Option<usize>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputExpression {
-    Surface {
-        parameter_index: usize,
-        conversion: Conversion,
-    },
-    BufferLength {
-        parameter_index: usize,
-        divisor: usize,
-        abi: AbiType,
-    },
-    NullPointer,
-    Zero(AbiType),
-    NativeAggregate {
-        parameter_index: usize,
-        layout: NativeLayout,
-        nullable: bool,
-        by_value: bool,
-    },
-    ScalarPointer {
-        parameter_index: usize,
-        scalar: Scalar,
-        nullable: bool,
-    },
-    ComInterface {
-        parameter_index: usize,
-        iid: String,
-    },
-    StringPointerPointer {
-        parameter_index: usize,
-        encoding: StringEncoding,
-        nullable: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Conversion {
-    Boolean8,
-    Boolean,
-    I8,
-    U8,
-    I16,
-    U16,
-    I32,
-    U32,
-    U32Flags,
-    I64,
-    U64,
-    F32,
-    F64,
-    Handle,
-    DataPointer,
-    WideString,
-    AnsiString,
-    WideMultiString,
-    AnsiMultiString,
-    ResourceInput(Cleanup),
-    Number,
-    BigInt,
-    Resource,
-    ResourceOrHandle,
-    OwnedString,
-    NativeAggregate,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedOutput {
-    pub name: String,
-    pub output_index: usize,
-    pub typ: SurfaceType,
-    pub conversion: Conversion,
-    pub may_be_unavailable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -480,77 +414,17 @@ impl RuntimePlan {
     }
 }
 
-impl AbiType {
-    pub fn native_type(self) -> dynwinrt_win32_contracts::NativeType {
-        use dynwinrt_win32_contracts::NativeType;
-        match self {
-            Self::Bool32 => NativeType::Bool32,
-            Self::I8 => NativeType::I8,
-            Self::U8 => NativeType::U8,
-            Self::I16 => NativeType::I16,
-            Self::U16 => NativeType::U16,
-            Self::I32 => NativeType::I32,
-            Self::U32 => NativeType::U32,
-            Self::I64 => NativeType::I64,
-            Self::U64 => NativeType::U64,
-            Self::F32 => NativeType::F32,
-            Self::F64 => NativeType::F64,
-            Self::Pointer | Self::OwnedWideString | Self::OwnedAnsiString => NativeType::Pointer,
-            Self::FunctionPointer => NativeType::FunctionPointer,
-            Self::Handle => NativeType::Handle,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AsyncIoKind {
+    Read,
+    Write,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReturnShape {
-    Void,
-    Direct {
-        typ: SurfaceType,
-        conversion: Conversion,
-        may_be_unavailable: bool,
-    },
-    Object {
-        status: bool,
-        return_value: Option<(SurfaceType, Conversion)>,
-        return_may_be_unavailable: bool,
-        outputs: Vec<ProjectedOutput>,
-        last_error: bool,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedFunction {
+pub struct LoweredAsyncFunction {
     pub metadata_name: String,
-    pub js_name: String,
-    pub unicode_alias: Option<String>,
-    pub parameters: Vec<SurfaceParameter>,
-    pub inputs: Vec<InputExpression>,
-    pub runtime: RuntimePlan,
-    pub return_shape: ReturnShape,
-    pub subsystem: Option<Subsystem>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectedConstantValue {
-    Boolean(bool),
-    Integer(i128),
-    Float32Bits(u32),
-    Float64Bits(u64),
-    SignedBigInt(i64),
-    UnsignedBigInt(u64),
-    String(String),
-    BrandedHandle {
-        handle_name: String,
-        signed: Option<i64>,
-        unsigned: Option<u64>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedConstant {
-    pub name: String,
-    pub value: ProjectedConstantValue,
+    pub kind: AsyncIoKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -581,64 +455,14 @@ pub enum PodFieldSemantics {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedPodField {
+pub struct LoweredPodField {
     pub native_name: String,
-    pub js_name: String,
-    pub text_js_name: Option<String>,
     pub key: PodFieldKey,
     pub count: u32,
     pub typ: NativeFieldType,
     pub semantics: PodFieldSemantics,
     pub readonly: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedPodStruct {
-    pub symbol: String,
-    pub namespace: String,
-    pub name: String,
-    pub size_field: Option<String>,
-    pub fields: Vec<ProjectedPodField>,
-    pub emit_size_const: bool,
-    pub emit_alignment_const: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedApis {
-    pub namespace: String,
-    pub class_name: String,
-    pub functions: Vec<ProjectedFunction>,
-    pub enums: Vec<EnumDefinition>,
-    pub constants: Vec<ProjectedConstant>,
-    pub native_layouts: BTreeMap<String, NativeLayout>,
-    pub pod_structs: BTreeMap<String, ProjectedPodStruct>,
-    pub native_builders: Vec<ProjectedNativeBuilder>,
-    pub async_functions: Vec<ProjectedAsyncFunction>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AsyncIoKind {
-    Read,
-    Write,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedAsyncFunction {
-    pub js_name: String,
-    pub kind: AsyncIoKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedNativeBuilder {
-    pub layout_namespace: String,
-    pub layout_name: String,
-    pub js_name: String,
-    pub size_field: Option<String>,
-    pub fields: Vec<ProjectedNativeBuilderField>,
-    pub outputs: Vec<ProjectedNativeOutputField>,
-    pub emit_size_const: bool,
-    pub emit_alignment_const: bool,
+    pub has_utf16_text: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,14 +492,6 @@ pub enum NativeBuilderFieldKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedNativeBuilderField {
-    pub native_name: String,
-    pub surface_name: String,
-    pub kind: NativeBuilderFieldKind,
-    pub optional: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeOutputFieldKind {
     U32,
     Resource {
@@ -689,10 +505,138 @@ pub enum NativeOutputFieldKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectedNativeOutputField {
+pub struct LoweredNativeBuilderField {
     pub native_name: String,
-    pub surface_name: String,
+    pub stripped_name: String,
+    pub kind: NativeBuilderFieldKind,
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredNativeOutputField {
+    pub native_name: String,
+    pub stripped_name: String,
     pub kind: NativeOutputFieldKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredNativeBuilder {
+    pub layout_namespace: String,
+    pub layout_name: String,
+    pub canonical_name: String,
+    pub size_field: Option<String>,
+    pub fields: Vec<LoweredNativeBuilderField>,
+    pub outputs: Vec<LoweredNativeOutputField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredParameter {
+    pub native_parameter_index: usize,
+    pub raw_name: String,
+    pub typ: ValueType,
+    pub direction: Direction,
+    pub constness: Constness,
+    pub nullable: bool,
+    pub consumes_resource: bool,
+    pub resource_cleanup: Cleanup,
+    pub null_null_terminated: bool,
+    pub minimum_bytes: Option<usize>,
+    pub alignment: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoweredInput {
+    Surface {
+        surface_index: usize,
+        native_parameter_index: usize,
+    },
+    BufferLength {
+        surface_index: usize,
+        divisor: usize,
+        abi: AbiType,
+    },
+    NullPointer,
+    Zero(AbiType),
+    NativeAggregate {
+        surface_index: usize,
+        layout: NativeLayout,
+        nullable: bool,
+        by_value: bool,
+    },
+    ScalarPointer {
+        surface_index: usize,
+        scalar: Scalar,
+        nullable: bool,
+    },
+    ComInterface {
+        surface_index: usize,
+        iid: String,
+    },
+    StringPointerPointer {
+        surface_index: usize,
+        encoding: StringEncoding,
+        nullable: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoweredResultDelivery {
+    Value,
+    Resource { handle_name: Option<String> },
+    ResourceOrHandle { handle_name: Option<String> },
+    OwnedString { nullable: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredOutput {
+    pub native_parameter_index: usize,
+    pub raw_name: String,
+    pub typ: ValueType,
+    pub nullable: bool,
+    pub output_index: usize,
+    pub delivery: LoweredResultDelivery,
+    pub may_be_unavailable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredReturn {
+    pub typ: ValueType,
+    pub delivery: LoweredResultDelivery,
+    pub may_be_unavailable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoweredFunction {
+    pub contract: FunctionContract,
+    pub parameters: Vec<LoweredParameter>,
+    pub inputs: Vec<LoweredInput>,
+    pub runtime: RuntimePlan,
+    pub outputs: Vec<LoweredOutput>,
+    pub return_value: Option<LoweredReturn>,
+    pub return_may_be_unavailable: bool,
+}
+
+impl LoweredFunction {
+    pub fn native_layouts(&self) -> Vec<&NativeLayout> {
+        let mut layouts = Vec::new();
+        for input in &self.inputs {
+            if let LoweredInput::NativeAggregate { layout, .. } = input {
+                layouts.push(layout);
+            }
+        }
+        for parameter in &self.runtime.parameters {
+            if let Some(layout) = &parameter.aggregate {
+                layouts.push(layout);
+            }
+            if let Some(layout) = &parameter.pointee_aggregate {
+                layouts.push(layout);
+            }
+        }
+        if let Some(layout) = &self.runtime.return_aggregate {
+            layouts.push(layout);
+        }
+        layouts
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -702,13 +646,10 @@ pub struct OmittedFunction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectionResult {
-    pub projected: ProjectedApis,
-    pub omitted: Vec<OmittedFunction>,
-}
-
-impl ProjectionResult {
-    pub fn complete_count(&self) -> usize {
-        self.projected.functions.len() + self.projected.async_functions.len()
-    }
+pub struct LoweredApis {
+    pub namespace: String,
+    pub class_name: String,
+    pub functions: Vec<LoweredFunction>,
+    pub async_functions: Vec<LoweredAsyncFunction>,
+    pub omitted: Vec<(String, String)>,
 }

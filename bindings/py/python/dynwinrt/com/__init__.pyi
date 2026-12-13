@@ -27,41 +27,43 @@ _HandleT_co = _DefaultTypeVar("_HandleT_co", bound=int, covariant=True, default=
 _GuidLike: TypeAlias = WinGUID | UUID | str
 _DescriptorLike: TypeAlias = str | Mapping[str, Any]
 
-HANDLE = NewType("HANDLE", int)
-HWND = NewType("HWND", int)
-HACCEL = NewType("HACCEL", int)
-HBITMAP = NewType("HBITMAP", int)
-HBRUSH = NewType("HBRUSH", int)
-HCURSOR = NewType("HCURSOR", int)
-HDC = NewType("HDC", int)
-HDESK = NewType("HDESK", int)
-HDWP = NewType("HDWP", int)
-HENHMETAFILE = NewType("HENHMETAFILE", int)
-HFILE = NewType("HFILE", int)
-HFONT = NewType("HFONT", int)
-HGDIOBJ = NewType("HGDIOBJ", int)
-HGLOBAL = NewType("HGLOBAL", int)
-HHOOK = NewType("HHOOK", int)
-HICON = NewType("HICON", int)
-HIMAGELIST = NewType("HIMAGELIST", int)
-HINSTANCE = NewType("HINSTANCE", int)
-HKEY = NewType("HKEY", int)
-HKL = NewType("HKL", int)
-HLOCAL = NewType("HLOCAL", int)
-HMENU = NewType("HMENU", int)
-HMETAFILE = NewType("HMETAFILE", int)
-HMODULE = NewType("HMODULE", int)
-HMONITOR = NewType("HMONITOR", int)
-HPALETTE = NewType("HPALETTE", int)
-HPEN = NewType("HPEN", int)
-HRAWINPUT = NewType("HRAWINPUT", int)
-HRGN = NewType("HRGN", int)
-HRSRC = NewType("HRSRC", int)
-HTHEME = NewType("HTHEME", int)
-HWINSTA = NewType("HWINSTA", int)
-SC_HANDLE = NewType("SC_HANDLE", int)
-SERVICE_STATUS_HANDLE = NewType("SERVICE_STATUS_HANDLE", int)
-DPI_AWARENESS_CONTEXT = NewType("DPI_AWARENESS_CONTEXT", int)
+from .._handles import (
+    DPI_AWARENESS_CONTEXT as DPI_AWARENESS_CONTEXT,
+    HACCEL as HACCEL,
+    HANDLE as HANDLE,
+    HBITMAP as HBITMAP,
+    HBRUSH as HBRUSH,
+    HCURSOR as HCURSOR,
+    HDC as HDC,
+    HDESK as HDESK,
+    HDWP as HDWP,
+    HENHMETAFILE as HENHMETAFILE,
+    HFILE as HFILE,
+    HFONT as HFONT,
+    HGDIOBJ as HGDIOBJ,
+    HGLOBAL as HGLOBAL,
+    HHOOK as HHOOK,
+    HICON as HICON,
+    HIMAGELIST as HIMAGELIST,
+    HINSTANCE as HINSTANCE,
+    HKEY as HKEY,
+    HKL as HKL,
+    HLOCAL as HLOCAL,
+    HMENU as HMENU,
+    HMETAFILE as HMETAFILE,
+    HMODULE as HMODULE,
+    HMONITOR as HMONITOR,
+    HPALETTE as HPALETTE,
+    HPEN as HPEN,
+    HRAWINPUT as HRAWINPUT,
+    HRGN as HRGN,
+    HRSRC as HRSRC,
+    HTHEME as HTHEME,
+    HWINSTA as HWINSTA,
+    HWND as HWND,
+    SC_HANDLE as SC_HANDLE,
+    SERVICE_STATUS_HANDLE as SERVICE_STATUS_HANDLE,
+)
 
 __all__ = [
     "HANDLE",
