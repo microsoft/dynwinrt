@@ -139,8 +139,44 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_840, 18_321, 182, 71_626, 526),
+        (9_814, 18_321, 182, 71_626, 526),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
+    );
+    let gdiplus_dts = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.Graphics.GdiPlus", "Apis").unwrap())
+            .with_extension("d.ts"),
+    )
+    .unwrap();
+    for withheld in [
+        "gdipCreateFromHDC",
+        "gdipCreateFromHDC2",
+        "gdipCreateFromHWND",
+        "gdipCreateFromHWNDICM",
+        "gdipGetImageGraphicsContext",
+        "gdipCreateBitmapFromHBITMAP",
+        "gdipCreateCachedBitmap",
+        "gdipCreateBitmapFromStream",
+        "gdipGetGenericFontFamilySansSerif",
+        "gdipStringFormatGetGenericDefault",
+        "gdipCreateMatrix3",
+    ] {
+        assert!(
+            !gdiplus_dts.contains(&format!("function {withheld}(")),
+            "{withheld} must stay withheld from generated GdiPlus bindings"
+        );
+    }
+    let shell_js = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.UI.Shell", "Apis").unwrap())
+            .with_extension("js"),
+    )
+    .unwrap();
+    assert!(
+        shell_js.contains("0x0690c740") && shell_js.contains("0x06908740"),
+        "ShellExecuteInfoW/A builders must enforce explicit fMask allowlists before dispatch"
     );
     eprintln!(
         "Validated {complete_functions}/{eligible_functions} exports, {total_constants} constants, {total_pod_structs} POD structs across {namespace_count} namespaces"
@@ -259,7 +295,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 85017, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 84991, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -315,7 +351,7 @@ import {{ SHOW_WINDOW_CMD }} from {show_cmd:?}
 import {{ shGetKnownFolderPath, createShellExecuteInfoW, shellExecuteExW, takeShellExecuteInfoWProcess }} from {shell:?}
 import {{ convertSidToStringSidW }} from {auth:?}
 import {{ stringFromCLSID }} from {com_mod:?}
-import {{ gdipCreateMatrix, gdipIsMatrixIdentity, gdipDeleteMatrix, gdipCreatePath, gdipAddPathLine, gdipGetPointCount, gdipDeletePath, gdipCreateSolidFill, gdipGetSolidFillColor, gdipDeleteBrush, gdipCreatePen1, gdipDeletePen, gdipCreateBitmapFromScan0, gdipGetImageWidth, gdipDisposeImage, gdipGetImageGraphicsContext, gdipDeleteGraphics }} from {gdiplus:?}
+import {{ gdipCreateMatrix, gdipIsMatrixIdentity, gdipDeleteMatrix, gdipCreatePath, gdipAddPathLine, gdipGetPointCount, gdipDeletePath, gdipCreateSolidFill, gdipGetSolidFillColor, gdipDeleteBrush, gdipCreatePen1, gdipDeletePen, gdipCreateBitmapFromScan0, gdipGetImageWidth, gdipDisposeImage, gdipCreateFontFamilyFromName, gdipDeleteFontFamily, gdipDeleteGraphics }} from {gdiplus:?}
 import {{ FillMode }} from {fill_mode:?}
 import {{ Unit }} from {gdip_unit:?}
 
@@ -462,11 +498,11 @@ if (fillRes.brush) {{
   void fillColor
 }}
 const penRes = gdipCreatePen1(gdiplusContext, 0xff0000ff, 1, Unit.UnitPixel)
+const fontFamilyRes = gdipCreateFontFamilyFromName(gdiplusContext, 'Segoe UI')
+if (fontFamilyRes.fontFamily) gdipDeleteFontFamily(gdiplusContext, fontFamilyRes.fontFamily)
 const bmpRes = gdipCreateBitmapFromScan0(gdiplusContext, 16, 16, 64, 0x0026200a)
 if (bmpRes.bitmap) {{
   const bmpWidth: number | null = gdipGetImageWidth(gdiplusContext, bmpRes.bitmap, 0).width
-  const gfxRes = gdipGetImageGraphicsContext(gdiplusContext, bmpRes.bitmap)
-  if (gfxRes.graphics) gdipDeleteGraphics(gdiplusContext, gfxRes.graphics)
   gdipDisposeImage(gdiplusContext, bmpRes.bitmap)
   void bmpWidth
 }}

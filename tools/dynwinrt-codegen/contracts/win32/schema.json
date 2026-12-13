@@ -833,6 +833,11 @@
             },
             "optional": {
               "type": "boolean"
+            },
+            "allowedBits": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
             }
           }
         },

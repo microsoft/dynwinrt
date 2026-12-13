@@ -337,7 +337,7 @@ fn native_builders_encode_size_retention_and_native_owned_result_fields() {
                 ProjectedNativeBuilderField {
                     native_name: "dwFlags".into(),
                     surface_name: "flags".into(),
-                    kind: NativeBuilderFieldKind::U32,
+                    kind: NativeBuilderFieldKind::U32 { allowed_bits: None },
                     optional: true,
                 },
                 ProjectedNativeBuilderField {
@@ -594,6 +594,101 @@ assert.equal(projected.getProcessInformationThreadId(info),47)
 assert.equal(projected.takeProcessInformationProcess(info).field,'hProcess')
 assert.equal(projected.takeProcessInformationThread(info).field,'hThread')
 assert.equal(projected.takeProcessInformationThread(info).cleanup,'closeHandle')
+"#,
+    );
+}
+
+#[test]
+fn shell_execute_info_builders_enforce_fmask_allowlist_before_dispatch() {
+    let Some(path) = metadata() else { return };
+    let raw = apis(vec![
+        metadata_function(&path, "Windows.Win32.UI.Shell", "ShellExecuteExW"),
+        metadata_function(&path, "Windows.Win32.UI.Shell", "ShellExecuteExA"),
+    ]);
+    let projected = project_apis(&raw);
+    assert!(projected.omitted.is_empty(), "{:?}", projected.omitted);
+    for (builder_name, expected_mask) in [
+        ("ShellExecuteInfoW", 0x0690_C740u32),
+        ("ShellExecuteInfoA", 0x0690_8740u32),
+    ] {
+        let builder = projected
+            .projected
+            .native_builders
+            .iter()
+            .find(|b| b.js_name == builder_name)
+            .expect(builder_name);
+        let fmask = builder
+            .fields
+            .iter()
+            .find(|f| f.native_name == "fMask")
+            .expect("fMask field");
+        assert_eq!(fmask.surface_name, "mask");
+        assert_eq!(
+            fmask.kind,
+            NativeBuilderFieldKind::U32 {
+                allowed_bits: Some(expected_mask),
+            }
+        );
+        assert!(
+            builder.fields.iter().all(|f| f.native_name != "dwHotKey"),
+            "{builder_name} must not expose dwHotKey while SEE_MASK_HOTKEY is disallowed"
+        );
+    }
+    let (generated, omitted) = generate_apis_files(&raw, "@test/runtime/win32");
+    assert!(omitted.is_empty());
+    run_js(
+        &generated,
+        r#"
+const assert=require('node:assert/strict')
+const aggregate={
+  createNativeStruct(descriptor){const d=JSON.parse(descriptor);return {length:d.x64.size,fields:{},name:d.name}},
+  setNativeStructU32(value,descriptor,field,bits){value.fields[field]=bits},
+  setNativeStructI32(value,descriptor,field,bits){value.fields[field]=bits},
+  setNativeStructPointer(value,descriptor,field,pointer){value.fields[field]=pointer},
+  setNativeStructHandle(value,descriptor,field,handle){value.fields[field]=handle},
+  takeNativeStructResource(value,descriptor,field,cleanup){return {field,cleanup}},
+}
+const safe={wideString:(value,nullable)=>({value,nullable}),ansiString:(value,nullable)=>({value,nullable})}
+const runtime={DynWin32:new Proxy(safe,{get(target,key){return key in target?target[key]:aggregate[key]}}),DynWin32Function:{}}
+"#,
+        r#"
+// Allowed flag combinations succeed on ShellExecuteInfoW
+const okWide = projected.createShellExecuteInfoW({ mask: 0x0690c740, verb: 'open', file: 'cmd.exe', show: 0 })
+assert.equal(okWide.fields.cbSize, 112)
+assert.equal(okWide.fields.fMask, 0x0690c740)
+
+// Allowed flag combinations succeed on ShellExecuteInfoA
+const okAnsi = projected.createShellExecuteInfoA({ mask: 0x00000440 })
+assert.equal(okAnsi.fields.fMask, 0x00000440)
+
+// SEE_MASK_UNICODE (0x4000) is rejected on ANSI ShellExecuteInfoA
+assert.throws(
+  () => projected.createShellExecuteInfoA({ mask: 0x4000 }),
+  { name: 'RangeError', message: /unsupported flag bits/ },
+)
+
+// Unsupported fMask bits referencing unmodeled fields fail closed before dispatch!
+for (const badMask of [
+  0x00000001, // SEE_MASK_CLASSNAME
+  0x00000003, // SEE_MASK_CLASSKEY
+  0x00000004, // SEE_MASK_IDLIST
+  0x0000000c, // SEE_MASK_INVOKEIDLIST
+  0x00000010, // SEE_MASK_ICON
+  0x00000020, // SEE_MASK_HOTKEY
+  0x00200000, // SEE_MASK_HMONITOR
+  0x08000000, // SEE_MASK_FLAG_HINST_IS_SITE
+  0x80000000, // high unknown bit
+  0x00000044, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_IDLIST
+  -1,
+  1.5,
+  0x100000000,
+]) {
+  assert.throws(
+    () => projected.createShellExecuteInfoW({ mask: badMask }),
+    { name: 'RangeError', message: /unsupported flag bits|unsigned 32-bit integer/ },
+    `Expected createShellExecuteInfoW({ mask: ${badMask} }) to reject unsupported flag bits`,
+  )
+}
 "#,
     );
 }

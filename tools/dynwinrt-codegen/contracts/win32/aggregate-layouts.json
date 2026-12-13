@@ -399,7 +399,8 @@
             "name": "fMask",
             "contract": {
               "kind": "u32-input",
-              "optional": true
+              "optional": true,
+              "allowedBits": 110135104
             }
           },
           {
@@ -473,13 +474,6 @@
             "name": "hkeyClass",
             "contract": {
               "kind": "null-handle"
-            }
-          },
-          {
-            "name": "dwHotKey",
-            "contract": {
-              "kind": "u32-input",
-              "optional": true
             }
           },
           {
@@ -527,7 +521,8 @@
             "name": "fMask",
             "contract": {
               "kind": "u32-input",
-              "optional": true
+              "optional": true,
+              "allowedBits": 110151488
             }
           },
           {
@@ -601,13 +596,6 @@
             "name": "hkeyClass",
             "contract": {
               "kind": "null-handle"
-            }
-          },
-          {
-            "name": "dwHotKey",
-            "contract": {
-              "kind": "u32-input",
-              "optional": true
             }
           },
           {

@@ -279,9 +279,10 @@ impl ResultOwners {
     /// captured into `ResultOwners` and immediately frees its native pointer
     /// using the declared cleanup (`CoTaskMemFree` / `LocalFree`).
     ///
-    /// Also cleans up any non-null dirty pointer when `policy` is `Undefined`
-    /// or `Discard`, and preserves retryable [`CleanupFailure`] records if
-    /// native cleanup fails.
+    /// Strictly honors the resolved [`ResultPolicy`]: `Undefined` leaves the
+    /// slot untouched (never invoking allocator cleanup on unverified failure
+    /// memory), while explicit owned `Delivery::Discard` closes any captured
+    /// pointer and preserves retryable [`CleanupFailure`] records on error.
     pub(super) fn decode_owned_string(
         &mut self,
         target: ResultTarget,
@@ -292,17 +293,15 @@ impl ResultOwners {
         let owned = self.owned.iter_mut().find(|owned| owned.target == target);
         match policy {
             ResultPolicy::Undefined {} => {
-                if let Some(owned) = owned {
-                    if let Err(error) = owned.resource.close() {
-                        owned.cleanup_error = Some(error.clone());
-                        return Err(Error::WindowsError(error));
-                    }
-                }
+                debug_assert!(
+                    owned.is_none(),
+                    "undefined owned string result policy must not capture cleanup ownership"
+                );
                 Ok(Value::Unavailable)
             }
             ResultPolicy::Defined {
+                ownership: super::ResultOwnership::Owned { .. },
                 delivery: Delivery::Discard,
-                ..
             } => {
                 if let Some(owned) = owned {
                     if let Err(error) = owned.resource.close() {

@@ -851,10 +851,15 @@ fn project_native_builder(
                 kind: NativeBuilderFieldKind::I32,
                 optional: *optional,
             }),
-            FieldContract::U32Input { optional } => fields.push(ProjectedNativeBuilderField {
+            FieldContract::U32Input {
+                optional,
+                allowed_bits,
+            } => fields.push(ProjectedNativeBuilderField {
                 native_name,
                 surface_name,
-                kind: NativeBuilderFieldKind::U32,
+                kind: NativeBuilderFieldKind::U32 {
+                    allowed_bits: *allowed_bits,
+                },
                 optional: *optional,
             }),
             FieldContract::BorrowedHandle {} => {

@@ -1884,33 +1884,50 @@ fn owned_string_outputs_decode_and_free_immediately_including_null_and_failure_c
     assert_eq!(calls[0].kind, Cleanup::LocalFree);
     assert!(calls[0].succeeded);
 
-    // 5. Dirty non-null pointer written on native failure is still cleaned up!
-    for failure_policy in [
+    unsafe extern "system" fn fail_with_sentinel_pointer(out: *mut *mut u16) -> i32 {
+        // Non-zero sentinel pointer that is NOT a valid LocalAlloc heap block:
+        // under ResultPolicy::Undefined, cleanup MUST NOT be invoked on it.
+        unsafe { *out = 0xDEAD_BEEFusize as *mut u16 };
+        0 // FALSE -> failure
+    }
+
+    // 5a. Explicit DiscardOwned failure policy frees a dirty allocated pointer on failure.
+    let discard_plan = make_plan(
+        fail_with_dirty_local_wide as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        true,
+        SuccessRule::ReturnNonZero,
         ResultPolicy::discarded(ResultOwnership::Owned {
             cleanup: dynwinrt_win32_contracts::Cleanup::LocalFree,
         }),
+    );
+    reset();
+    let result = unsafe { discard_plan.invoke(&[]) }.unwrap();
+    assert!(!result.succeeded);
+    assert!(matches!(result.outputs[0], Value::Discarded));
+    let calls = cleanups();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].kind, Cleanup::LocalFree);
+    assert!(calls[0].succeeded);
+
+    // 5b. Undefined failure policy MUST NOT invoke allocator cleanup on an unverified slot!
+    let undefined_plan = make_plan(
+        fail_with_sentinel_pointer as *const () as usize,
+        Type::OwnedWideString,
+        Cleanup::LocalFree,
+        true,
+        SuccessRule::ReturnNonZero,
         ResultPolicy::Undefined {},
-    ] {
-        let dirty_plan = make_plan(
-            fail_with_dirty_local_wide as *const () as usize,
-            Type::OwnedWideString,
-            Cleanup::LocalFree,
-            true,
-            SuccessRule::ReturnNonZero,
-            failure_policy,
-        );
-        reset();
-        let result = unsafe { dirty_plan.invoke(&[]) }.unwrap();
-        assert!(!result.succeeded);
-        assert!(matches!(
-            result.outputs[0],
-            Value::Discarded | Value::Unavailable
-        ));
-        let calls = cleanups();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].kind, Cleanup::LocalFree);
-        assert!(calls[0].succeeded);
-    }
+    );
+    reset();
+    let result = unsafe { undefined_plan.invoke(&[]) }.unwrap();
+    assert!(!result.succeeded);
+    assert!(matches!(result.outputs[0], Value::Unavailable));
+    assert!(
+        cleanups().is_empty(),
+        "ResultPolicy::Undefined must never invoke LocalFree/CoTaskMemFree on failure"
+    );
 }
 
 #[cfg(target_pointer_width = "64")]

@@ -646,7 +646,9 @@ pub enum NativeBuilderFieldKind {
     Boolean,
     U16,
     I32,
-    U32,
+    U32 {
+        allowed_bits: Option<u32>,
+    },
     DataPointer {
         nullable: bool,
     },

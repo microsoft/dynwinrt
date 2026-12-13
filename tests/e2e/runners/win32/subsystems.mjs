@@ -57,13 +57,14 @@ const [
   {
     gdipAddPathLine,
     gdipCreateBitmapFromScan0,
+    gdipCreateFontFamilyFromName,
     gdipCreateMatrix,
     gdipCreatePath,
+    gdipCreatePen1,
     gdipCreateSolidFill,
     gdipDeleteBrush,
     gdipDeletePath,
     gdipGetImageDecodersSize,
-    gdipGetImageGraphicsContext,
     gdipGetImageHeight,
     gdipGetImageWidth,
     gdipGetPointCount,
@@ -126,21 +127,27 @@ assert.equal(fillColor.color, 0xff112233);
 assert.equal(gdipDeleteBrush(gdiplus, fillCall.brush).status, 0);
 assert.equal(fillCall.brush.closed, true);
 
-// Subsystem retention check: close gdiplus context while Bitmap & Graphics are live,
-// then verify Graphics and Bitmap close cleanly (GdiplusShutdown waits for them!).
+// Subsystem retention check: close gdiplus context while self-contained Bitmap,
+// Pen, and FontFamily handles are still live, then verify they close cleanly
+// (GdiplusShutdown waits for all owned GDI+ resources!).
 const bitmapCall = gdipCreateBitmapFromScan0(gdiplus, 16, 8, 64, 0x0026200a);
 assert.equal(bitmapCall.status, 0);
 assert(bitmapCall.bitmap);
 assert.equal(gdipGetImageWidth(gdiplus, bitmapCall.bitmap, 0).width, 16);
 assert.equal(gdipGetImageHeight(gdiplus, bitmapCall.bitmap, 0).height, 8);
-const gfxCall = gdipGetImageGraphicsContext(gdiplus, bitmapCall.bitmap);
-assert.equal(gfxCall.status, 0);
-assert(gfxCall.graphics);
+const penCall = gdipCreatePen1(gdiplus, 0xff336699, 2.0, 2);
+assert.equal(penCall.status, 0);
+assert(penCall.pen);
+const fontFamilyCall = gdipCreateFontFamilyFromName(gdiplus, "Segoe UI");
+assert.equal(fontFamilyCall.status, 0);
+assert(fontFamilyCall.fontFamily);
 
 gdiplus.close();
 assert.throws(() => gdipGetImageDecodersSize(gdiplus), /context is closed/);
-gfxCall.graphics.close();
-assert.equal(gfxCall.graphics.closed, true);
+fontFamilyCall.fontFamily.close();
+assert.equal(fontFamilyCall.fontFamily.closed, true);
+penCall.pen.close();
+assert.equal(penCall.pen.closed, true);
 bitmapCall.bitmap.close();
 assert.equal(bitmapCall.bitmap.closed, true);
 console.log("PASS live GDI+ opaque handles, subclass inputs, and subsystem retention");

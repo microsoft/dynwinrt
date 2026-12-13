@@ -1234,14 +1234,9 @@ impl CallPlan {
                 .iter()
                 .filter(|result| {
                     !matches!(result.target, ResultTarget::AggregateField { .. })
-                        && (result
+                        && result
                             .policies()
                             .any(|policy| result_cleanup(*policy).owns_resource())
-                            || matches!(
-                                result.target,
-                                ResultTarget::Parameter { index }
-                                    if parameters[index].spec.typ.is_owned_string()
-                            ))
                 })
                 .count();
             let direct_plan = build_direct_win32_plan(
@@ -1333,14 +1328,9 @@ impl CallPlan {
             .iter()
             .filter(|result| {
                 !matches!(result.target, ResultTarget::AggregateField { .. })
-                    && (result
+                    && result
                         .policies()
                         .any(|policy| result_cleanup(*policy).owns_resource())
-                        || matches!(
-                            result.target,
-                            ResultTarget::Parameter { index }
-                                if self.parameters[index].spec.typ.is_owned_string()
-                        ))
             })
             .count();
         self.direct_plan = build_direct_win32_plan(
@@ -2187,9 +2177,6 @@ impl CallPlan {
             let cleanup = output_storage.cleanup.as_mut_slice();
             for (index, parameter) in self.parameters.iter().enumerate() {
                 if let Some(output) = parameter.output_index {
-                    if parameter.spec.typ.is_owned_string() && cleanup[output] == Cleanup::None {
-                        cleanup[output] = parameter.spec.cleanup;
-                    }
                     unsafe {
                         result_owners.capture(
                             ResultTarget::Parameter { index },

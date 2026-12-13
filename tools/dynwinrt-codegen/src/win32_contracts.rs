@@ -369,6 +369,12 @@ pub(crate) enum FieldContract {
     },
     U32Input {
         optional: bool,
+        #[serde(
+            default,
+            rename = "allowedBits",
+            skip_serializing_if = "Option::is_none"
+        )]
+        allowed_bits: Option<u32>,
     },
     I32Input {
         optional: bool,
@@ -1447,9 +1453,8 @@ impl Registry {
                     }
                     FunctionEffect::NullPointerOnly { parameter } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {
-                            p.direction == RawDirection::In
+                            let standard_null = p.direction == RawDirection::In
                                 && p.nullable
-                                && p.buffer.is_none()
                                 && (p.typ.pointer_depth > 0
                                     || matches!(
                                         p.typ.base,
@@ -1460,7 +1465,16 @@ impl Registry {
                                                 | RawNamedKind::ComInterface { .. },
                                             ..
                                         }
-                                    ))
+                                    ));
+                            let opaque_borrowed = matches!(
+                                p.typ.base,
+                                RawBaseType::Named {
+                                    kind: RawNamedKind::OpaquePointerHandle,
+                                    ..
+                                }
+                            ) && p.typ.pointer_depth == 1
+                                && matches!(p.direction, RawDirection::In | RawDirection::InOut);
+                            p.buffer.is_none() && (standard_null || opaque_borrowed)
                         })
                     }
                     FunctionEffect::CountedBuffer {

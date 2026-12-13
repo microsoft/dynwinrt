@@ -187,9 +187,19 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                     "  if (init.{0} !== undefined) DynWin32.setNativeStructI32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n",
                     field.surface_name, field.native_name
                 )),
-                NativeBuilderFieldKind::U32 => output.push_str(&format!(
+                NativeBuilderFieldKind::U32 { allowed_bits: None } => output.push_str(&format!(
                     "  if (init.{0} !== undefined) DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n",
                     field.surface_name, field.native_name
+                )),
+                NativeBuilderFieldKind::U32 {
+                    allowed_bits: Some(allowed),
+                } => output.push_str(&format!(
+                    "  if (init.{0} !== undefined) {{\n\
+                     \x20   if (typeof init.{0} !== 'number' || !Number.isInteger(init.{0}) || init.{0} < 0 || init.{0} > 0xffffffff) throw new RangeError('{2}.{0} must be an unsigned 32-bit integer')\n\
+                     \x20   if (((init.{0} >>> 0) & (~{3:#010x} >>> 0)) !== 0) throw new RangeError('{2}.{0} contains unsupported flag bits outside {3:#010x}')\n\
+                     \x20   DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n\
+                     \x20 }}\n",
+                    field.surface_name, field.native_name, builder.js_name, allowed
                 )),
                 NativeBuilderFieldKind::DataPointer { nullable } => output.push_str(&format!(
                     "  DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer(init.{} ?? null, {}))\n",
@@ -1312,7 +1322,7 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     NativeBuilderFieldKind::Boolean => "boolean".to_string(),
                     NativeBuilderFieldKind::U16
                     | NativeBuilderFieldKind::I32
-                    | NativeBuilderFieldKind::U32 => "number".to_string(),
+                    | NativeBuilderFieldKind::U32 { .. } => "number".to_string(),
                     NativeBuilderFieldKind::DataPointer { nullable: true }
                     | NativeBuilderFieldKind::CountedBuffer { nullable: true, .. } => {
                         "Buffer | Uint8Array | null".to_string()

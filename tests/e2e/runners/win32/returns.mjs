@@ -54,7 +54,11 @@ import {
   cryptUnprotectData,
   takeCryptIntegerBlobData,
 } from "../../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
-import { shGetKnownFolderPath } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
+import {
+  createShellExecuteInfoA,
+  createShellExecuteInfoW,
+  shGetKnownFolderPath,
+} from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
 import { convertSidToStringSidW } from "../../e2e_generated/win32/win32/windows/win32/security/authorization/Apis.js";
 import { existsSync } from "node:fs";
 import {
@@ -655,6 +659,47 @@ console.log("[win32-e2e] WinRT compatibility assertion passed");
   console.log(
     `[win32-e2e] SHGetKnownFolderPath (${winFolder.path}, ${sysFolder.path}), StringFromCLSID, and ConvertSidToStringSidW (S-1-1-0) passed`,
   );
+}
+
+// W9-7b: SHELLEXECUTEINFOW/A fMask allowlist fails closed before dispatch
+{
+  const validWide = createShellExecuteInfoW({
+    mask: 0x40 | 0x400 | 0x4000, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_UNICODE
+    verb: "open",
+    file: "cmd.exe",
+    show: 0,
+  });
+  assert(validWide);
+  const validAnsi = createShellExecuteInfoA({
+    mask: 0x40 | 0x400, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI
+    verb: "open",
+    file: "cmd.exe",
+    show: 0,
+  });
+  assert(validAnsi);
+  assert.throws(
+    () => createShellExecuteInfoA({ mask: 0x4000 }), // SEE_MASK_UNICODE disallowed on ANSI
+    RangeError,
+  );
+  for (const badMask of [
+    0x00000001, // SEE_MASK_CLASSNAME
+    0x00000003, // SEE_MASK_CLASSKEY
+    0x00000004, // SEE_MASK_IDLIST
+    0x0000000c, // SEE_MASK_INVOKEIDLIST
+    0x00000010, // SEE_MASK_ICON
+    0x00000020, // SEE_MASK_HOTKEY
+    0x00200000, // SEE_MASK_HMONITOR
+    0x08000000, // SEE_MASK_FLAG_HINST_IS_SITE
+    0x80000000,
+    -1,
+  ]) {
+    assert.throws(
+      () => createShellExecuteInfoW({ mask: badMask }),
+      RangeError,
+      `Expected createShellExecuteInfoW({ mask: ${badMask} }) to fail closed`,
+    );
+  }
+  console.log("[win32-e2e] SHELLEXECUTEINFOW/A fMask allowlist enforcement passed");
 }
 
 console.log("PASS");

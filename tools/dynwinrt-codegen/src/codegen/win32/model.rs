@@ -217,12 +217,19 @@ pub(super) fn validate_function_with_policy(
                 && parameter.direction == RawDirection::In
                 && parameter.typ.pointer_depth == 1
                 && matches!(parameter.typ.base, RawBaseType::Void);
+            let opaque_borrowed_input = matches!(
+                parameter.typ.base,
+                RawBaseType::Named {
+                    kind: RawNamedKind::OpaquePointerHandle,
+                    ..
+                }
+            ) && parameter.typ.pointer_depth == 1
+                && matches!(parameter.direction, RawDirection::In | RawDirection::InOut);
             let forced_null_pointer = if policy.null_pointer_only(parameter_index) {
-                if parameter.direction != RawDirection::In
-                    || !parameter.nullable
-                    || buffer.is_some()
-                    || (parameter.typ.pointer_depth == 0
-                        && !matches!(
+                let valid_standard_null = parameter.direction == RawDirection::In
+                    && parameter.nullable
+                    && (parameter.typ.pointer_depth > 0
+                        || matches!(
                             parameter.typ.base,
                             RawBaseType::Named {
                                 kind: RawNamedKind::DataPointer
@@ -231,8 +238,8 @@ pub(super) fn validate_function_with_policy(
                                     | RawNamedKind::ComInterface { .. },
                                 ..
                             }
-                        ))
-                {
+                        ));
+                if buffer.is_some() || !(valid_standard_null || opaque_borrowed_input) {
                     return Err(format!(
                         "null-pointer-only evidence conflicts with native parameter `{}`",
                         parameter.name
@@ -245,6 +252,7 @@ pub(super) fn validate_function_with_policy(
             let mut effective_direction = map_direction(parameter.direction);
             let mut effective_pointer_depth = parameter.typ.pointer_depth;
             let (typ, abi, mut cleanup) = if nullable_void || forced_null_pointer {
+                effective_direction = Direction::In;
                 (ValueType::NullPointer, AbiType::Pointer, Cleanup::None)
             } else if buffer.is_some() || reserved_pointer {
                 (

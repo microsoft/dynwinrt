@@ -1410,6 +1410,19 @@ fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_c
     );
     assert_eq!(create_bmp.runtime.success_rule, SuccessRule::ReturnZero);
 
+    //    - GdipCreateFontFamilyFromName pins `fontCollection = NULL` (system fonts only).
+    let create_ff = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipCreateFontFamilyFromName",
+    ));
+    assert_eq!(create_ff.parameters.len(), 1);
+    assert_eq!(create_ff.inputs[1], InputExpression::NullPointer);
+    assert_eq!(
+        create_ff.runtime.parameters[2].cleanup,
+        Cleanup::GdipDeleteFontFamily
+    );
+
     //    - GdipDeletePath consumes a managed GpPath resource.
     let delete_path = project_one(metadata_function(
         &path,
@@ -1422,12 +1435,39 @@ fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_c
         Cleanup::GdipDeletePath
     );
 
-    //    - Uncontracted GDI+ T** outputs & array T** remain fail-closed!
+    //    - Uncontracted GDI+ T** outputs, borrowed-parent constructors, shared static
+    //      singleton getters, and uncounted-array constructors remain fail-closed!
     for name in [
         "GdipBitmapCreateApplyEffect",
         "GdipMeasureCharacterRanges",
         "GdipDeletePrivateFontCollection",
         "GdipNewPrivateFontCollection",
+        "GdipCreateFromHDC",
+        "GdipCreateFromHDC2",
+        "GdipCreateFromHWND",
+        "GdipCreateFromHWNDICM",
+        "GdipGetImageGraphicsContext",
+        "GdipCreateBitmapFromHBITMAP",
+        "GdipCreateCachedBitmap",
+        "GdipCreateBitmapFromGraphics",
+        "GdipCreateBitmapFromResource",
+        "GdipCreateBitmapFromStream",
+        "GdipCreateBitmapFromStreamICM",
+        "GdipLoadImageFromStream",
+        "GdipLoadImageFromStreamICM",
+        "GdipCreateMetafileFromStream",
+        "GdipGetGenericFontFamilyMonospace",
+        "GdipGetGenericFontFamilySansSerif",
+        "GdipGetGenericFontFamilySerif",
+        "GdipStringFormatGetGenericDefault",
+        "GdipStringFormatGetGenericTypographic",
+        "GdipCreateMatrix3",
+        "GdipCreateMatrix3I",
+        "GdipCreatePath2",
+        "GdipCreatePath2I",
+        "GdipCreatePathGradient",
+        "GdipCreatePathGradientI",
+        "GdipCreateRegionRgnData",
     ] {
         let raw = metadata_function(&path, "Windows.Win32.Graphics.GdiPlus", name);
         assert!(
