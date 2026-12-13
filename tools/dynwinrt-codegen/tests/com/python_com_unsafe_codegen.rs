@@ -199,13 +199,19 @@ fn real_win32_python_unsafe_companions_generate_compile_and_typecheck_strictly()
             .unwrap_or_else(|| panic!("missing method {iface_name}::{method_name}"))
     };
 
-    // Verify zero UnsafeRawCall across all generated methods and exact allowedModes.
+    // Verify zero unmodeled raw fallback (both v14 unmodeledManualContract and legacy UnsafeRawCall)
+    // across all generated methods and exact allowedModes.
     for iface in interfaces {
         for method in iface["methods"].as_array().unwrap() {
             for req in method["strategyRequirements"].as_array().unwrap() {
                 assert_ne!(
+                    req["strategy"], "unmodeledManualContract",
+                    "unexpected unmodeledManualContract in {}::{}",
+                    iface["interfaceName"], method["name"]
+                );
+                assert_ne!(
                     req["strategy"], "UnsafeRawCall",
-                    "unexpected UnsafeRawCall in {}::{}",
+                    "unexpected legacy UnsafeRawCall in {}::{}",
                     iface["interfaceName"], method["name"]
                 );
             }

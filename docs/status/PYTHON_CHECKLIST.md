@@ -252,3 +252,9 @@ of a dynamic projection.
         apartment shutdown.
 27. [x] Release the GIL around blocking WinUI host calls and verify asyncio
         worker progress, WinRT async completion, and DispatcherQueue UI dispatch.
+28. [x] Ship Classic COM Python Phases 1–4 (`dynwinrt.com`, `dynwinrt.com.abi`,
+        `dynwinrt.com.unsafe` raw runtime + `*Unsafe` v2 companion codegen, POD
+        named field accessors with live nested/array sub-views and PEP 688
+        `memoryview`, 35 `NewType` branded Win32 handles, PEP 562 lazy
+        `com.unsafe` index, PEP 517 wheel `support.json`, and 14 live E2E
+        runners under `-Lang com-py`).

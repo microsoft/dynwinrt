@@ -15,9 +15,12 @@ from _helpers import setup_generated_imports
 
 
 def _assert_zero_com_unsafe_imports(com_dir: Path) -> None:
+    unsafe_dir = (com_dir / "unsafe").resolve()
     checked = 0
     for path in sorted(com_dir.rglob("*")):
         if not path.is_file() or path.suffix not in (".py", ".pyi"):
+            continue
+        if unsafe_dir in path.resolve().parents:
             continue
         text = path.read_text(encoding="utf-8")
         assert "com.unsafe" not in text, (

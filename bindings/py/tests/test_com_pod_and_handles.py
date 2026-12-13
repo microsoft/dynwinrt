@@ -699,8 +699,11 @@ def test_generated_python_pod_from_native_cbstruct_and_pep688_buffer(
             / "Microsoft.Windows.SDK.Win32Metadata.71.0.14-preview"
             / "Windows.Win32.winmd"
         )
-    codegen_env = os.environ.get("DYNWINRT_CODEGEN", "").strip()
-    if codegen_env:
+    codegen_env_raw = os.environ.get("DYNWINRT_CODEGEN")
+    if codegen_env_raw is not None:
+        codegen_env = codegen_env_raw.strip()
+        if not codegen_env:
+            pytest.fail("DYNWINRT_CODEGEN must name a prebuilt dynwinrt-codegen executable")
         codegen_exe = Path(codegen_env)
         if not codegen_exe.is_file():
             pytest.fail(f"DYNWINRT_CODEGEN points to a missing binary: {codegen_exe}")

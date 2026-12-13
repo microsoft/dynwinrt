@@ -39,12 +39,16 @@ absolute slots, calling convention, architecture selection, and signature
 construction. They do not remove the caller's responsibility for any fact that
 metadata does not contain.
 
-## Output layout
+## Output layout (JS & Python)
+
+JavaScript (`--lang js`, manifest version **8**, support schema **14**):
 
 ```text
 generated/
 └── com/
-    ├── index.js
+    ├── .dynwinrt-com-manifest.json      # version: 8
+    ├── _com_runtime.js
+    ├── index.js / index.mjs / index.d.ts
     ├── windows/win32/ui/shell/
     │   ├── ITaskbarList3.js
     │   └── ITaskbarList3.d.ts
@@ -52,31 +56,53 @@ generated/
         ├── windows/win32/ai/machine-learning/win-ml/
         │   ├── IWinMLEvaluationContextUnsafe.js
         │   └── IWinMLEvaluationContextUnsafe.d.ts
-        ├── index.js
-        ├── index.mjs
-        ├── index.d.ts
-        ├── runtime.js
-        ├── runtime.d.ts
+        ├── index.js / index.mjs / index.d.ts
+        ├── runtime.js / runtime.d.ts
         ├── package.json
-        └── support.json
+        └── support.json                 # schemaVersion: 14
+```
+
+Python (`--lang py`, manifest version **2**, support schema **14**):
+
+```text
+generated/
+├── pyproject.toml                       # PEP 517 metadata when --emit-wheel is enabled
+└── com/
+    ├── .dynwinrt-com-py-manifest.json   # version: 2
+    ├── py.typed
+    ├── _com_runtime.py / _com_runtime.pyi
+    ├── __init__.py / __init__.pyi       # safe exports only (never exports *Unsafe)
+    ├── windows/win32/...
+    └── unsafe/
+        ├── __init__.py / __init__.pyi   # PEP 562 lazy index (public runtime types + unique *Unsafe)
+        ├── _runtime.py / _runtime.pyi   # PointerOutput, HandleOutput, InterfaceReplacement,
+        │                                # UnsafeOwnedPointer, UnsafeOwnedMemoryView,
+        │                                # UnsafeInterfaceReplacementResult, UnsafeFailureOutput,
+        │                                # UnsafeFailedHandle, DynComUnsafeError,
+        │                                # DynComUnsafeExceptionGroup
+        ├── support.json                 # schemaVersion: 14 (included in PEP 517 wheel RECORD)
+        └── windows/win32/ai/machine-learning/win_ml/
+            ├── __init__.py / __init__.pyi
+            ├── i_win_ml_evaluation_context_unsafe.py
+            └── i_win_ml_evaluation_context_unsafe.pyi
 ```
 
 Rules:
 
-- `generated/com/index.js` exports only safe classes and values.
-- `generated/com/unsafe/index.js`, `index.mjs`, and `index.d.ts` export only
-  `*Unsafe` companions.
-- unsafe companions import their runtime machinery from
-  `@microsoft/dynwinrt/com/unsafe/raw`.
-- the npm package root and `@microsoft/dynwinrt/com` remain unchanged.
+- `generated/com/index.{js,mjs,d.ts}` and `generated/com/__init__.{py,pyi}` export only safe classes and values.
+- `generated/com/unsafe/index.{js,mjs,d.ts}` and `generated/com/unsafe/__init__.{py,pyi}` export only `*Unsafe` companions and v2 unsafe runtime types.
+- Safe generated modules import `@microsoft/dynwinrt/com/abi` (JS) or `dynwinrt.com` + `dynwinrt.com.abi` (Python); unsafe companions import `@microsoft/dynwinrt/com/unsafe` (JS) or `dynwinrt.com.unsafe` (Python).
+- The WinRT roots (`@microsoft/dynwinrt`, `dynwinrt`) and Tier-1 safe COM surfaces (`@microsoft/dynwinrt/com`, `dynwinrt.com`) remain free of unsafe companion symbols.
+- Both JS and Python companions are rendered from the same language-neutral IR in `tools/dynwinrt-codegen/src/codegen/com/unsafe_ir/{mod,plan}.rs` (`javascript.rs` and `python.rs` serialize validated plans without inferring ABI semantics).
+- Wave 8 classifier fixes (`effective_pointer_depth >= 2` for `PWSTR*`/`LPVOID*` outputs, eliminating `nested_pointer_lifetime` leakage on 1-field Win32 handle structs, and modeling direct pointer/handle returns) eliminate all unmodeled raw fallbacks (`unmodeledManualContract` / legacy `UnsafeRawCall` = 0 across pinned Win32Metadata 71.0.14-preview).
 - a safe-complete interface does not need a duplicate unsafe companion unless a
   future explicit diagnostic feature requests one.
-- safe and unsafe module paths use the same lowercase/kebab namespace mapping
-  as canonical WinRT JavaScript output. Class names preserve their metadata
-  spelling.
+- safe and unsafe module paths use the same lowercase/kebab (JS) or snake_case (Python) namespace mapping
+  as canonical WinRT output. Class names preserve their metadata spelling.
 - generated imports are relative between canonical modules. The safe root
   barrel omits ambiguous short exports while both deep modules remain
   available.
+- In Python `--emit-wheel`, `com/unsafe/support.json` is automatically packaged in the wheel `RECORD` (accessible via `importlib.resources.files(...)`), and `IFooUnsafe.support` embeds an immutable `MappingProxyType` snapshot. `--no-pyi` removes both safe and `com/unsafe/**/*.pyi` stubs.
 
 ## Class and method naming
 
@@ -460,6 +486,37 @@ native outputs with `addOptionalOut`, and returns the selected owned managed
 COM value. Once every inherited method has a closed semantic plan, the safe
 class replaces the companion rather than duplicating it.
 
+### Python `*Unsafe` companion runtime (`com/unsafe/_runtime.py`)
+
+Python companions mirror the exact same v2 transaction and safety guarantees
+with idiomatic Python APIs:
+
+- **Entrypoint & lifetime**: `IFooUnsafe.from_value(value)` performs QI and
+  returns an independently owned wrapper implementing `release()` and
+  `__enter__`/`__exit__`, plus read-only `IFooUnsafe.support`
+  (`MappingProxyType`).
+- **Single & multi-output options**: single pointer/handle outputs use required
+  keyword-only `ownership=` / `cleanup=` (plus optional `nullable=`, `slot=`,
+  and `iid=` or `as_type=` for `ownership="com"`). Multi-output methods accept
+  `PointerOutput` / `HandleOutput` descriptors per output parameter and return a
+  typed `NamedTuple`.
+- **Owners & anchored views**: pointer outputs return `UnsafeOwnedPointer`
+  (backed by `weakref.finalize` on a cycle-free state object, with
+  `DynComRawApartmentGuard` gating apartment-sensitive SAFEARRAY cleanup),
+  whose `.view(size, alignment)` returns an anchored `UnsafeOwnedMemoryView`
+  invalidated on owner release/finalization via
+  `RawAllocation::invalidate_external_if_unleased`. Owned handle outputs return
+  the unified `DynComOwnedHandle` (all 6 `OwnedHandleCleanup` kinds).
+- **Interface replacement**: `InterfaceReplacement(owner, mode="consumes_old" | "preserves_old" | "unchanged", iid=..., slot=...)`
+  uses `DynComRaw._create_dispatch_state()` (`AtomicU8`) and
+  `DynComRaw._rollback_transfer(...)` for pre-dispatch in-place rollback,
+  returning `UnsafeInterfaceReplacementResult` (`previous`, `current`, `with`).
+- **Failure outputs**: dirty unowned or failed-cleanup outputs are attached to
+  `DynComUnsafeError(OSError)` (preserving `.winerror`) or
+  `DynComUnsafeExceptionGroup(ExceptionGroup)` as `.unsafe_outputs`
+  (one-shot `UnsafeFailureOutput.take()`) and `.failed_handles` (one-shot
+  `UnsafeFailedHandle.take() -> DynComOwnedHandle`).
+
 ## Registration
 
 The current chained API remains the lowest-level escape hatch:
@@ -682,9 +739,11 @@ name, requires an exact match, and then checks the case-insensitive path key.
 Case-only namespaces or type names therefore fail instead of aliasing on
 Windows.
 
-Manifest v2 records canonical safe and unsafe paths. Manifest or support schema
-mismatches fail closed; version upgrades require deleting and regenerating the
-complete bindings output rather than migrating files in place.
+JS manifest v8 (`COM_MANIFEST_VERSION = 8`) and Python manifest v2
+(`COM_PY_MANIFEST_VERSION = 2`) record canonical safe and unsafe paths alongside
+support schema v14 (`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`). Manifest or support
+schema mismatches fail closed; version upgrades require deleting and
+regenerating the complete bindings output rather than migrating files in place.
 
 Before overwriting a staged path owned by any manifest root outside the current
 update set, codegen requires the retained and planned path identities to match,
@@ -790,15 +849,16 @@ Stage 2 is implemented:
   allowed ownership/cleanup modes, and known target pointee layouts; and
 - a raw pointer is never substituted for missing ownership.
 
-For official 71.0.14-preview metadata, **1,427 of 1,431** x64 manual-contract interfaces
-have at least one portable executable generated high-level method. **1,426**
-have an executable manual method, one retains only metadata-complete methods,
-and four have no portable executable method because every candidate is blocked
-on another generated target. There are **6,046** portable executable manual
+For official 71.0.14-preview metadata (after Wave 8's 1-field handle-struct
+classifier fix), **1,422 of 1,426** x64 manual-contract interfaces have at
+least one portable executable generated high-level method. **1,421** have an
+executable manual method, one retains only metadata-complete methods, and four
+have no portable executable method because every candidate is blocked on
+another generated target. There are **6,032** portable executable manual
 methods, **0** remaining portable manual-classified methods omitted, and
-**1,161** cross-target runtime-blocked methods still omitted. The existing
-`official_stage2_coverage_is_exact` test confirms these measurements are
-unchanged by PR4; its promotions come from the raw-metadata-complete bucket.
+**1,161** cross-target runtime-blocked methods still omitted (verified by
+`official_stage2_coverage_is_exact`, with zero `unmodeledManualContract` /
+legacy `UnsafeRawCall` fallbacks across both JS and Python targets).
 
 ### Stage 3
 

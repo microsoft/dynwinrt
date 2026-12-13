@@ -745,6 +745,12 @@ impl RawAllocation {
         Ok(())
     }
 
+    /// Returns a weak probe observing the underlying [`RawAllocationStorage`]
+    /// for root allocations (`allocate`, `allocate_array`, `external`).
+    ///
+    /// Derived subview slices created via [`Self::slice`] carry an empty probe
+    /// whose [`RawStorageProbe::is_live`] is always `false`; inspect the root
+    /// allocation to track physical backing lifetime.
     pub fn storage_probe(&self) -> RawStorageProbe {
         RawStorageProbe(self.storage_probe.clone())
     }

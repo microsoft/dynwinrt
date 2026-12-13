@@ -53,9 +53,10 @@ COM metadata   -> com.rs (COM planner and method table) /
 | Layer | Responsibility |
 |---|---|
 | `signature.rs` | WinRT-only signature facade. It preserves the existing `In`, `Out`, fill-array, HRESULT, and out-value conventions. It must not expose raw pointers, `InOut`, native direct returns, or other Classic COM semantics. |
-| `com.rs` | Classic COM types, method signatures, interface roots, vtable slot numbering, method registry, and method handles. It owns raw-pointer, `InOut`, direct-return, and `void` call semantics without registering methods in the WinRT `MetadataTable`. |
+| `com.rs` | Classic COM types, method signatures, interface roots, vtable slot numbering, method registry, method handles, and unified 6-kind `OwnedHandleCleanup` (`DeleteObject`, `CloseHandle`, `RegCloseKey`, `DestroyIcon`, `DestroyMenu`, `DeleteDC`, resolved lazily through `system_helpers`). It owns raw-pointer, `InOut`, direct-return, and `void` call semantics without registering methods in the WinRT `MetadataTable`. |
+| `com_raw.rs` | Shared pure-Rust raw COM core (`dynwinrt::com::raw`) consumed by both JS and Python bindings: `RawAllocation` (aligned zeroed allocation, `allocate_array`, `slice`, bounded external views, `RawInvocationLease`, `RawStorageProbe`, `invalidate_external_if_unleased`), canonical aggregate descriptor parsing and strict raw by-value validation (with DoS bounds and Win64/ARM64 gates), and standard native cleanup helpers. Never exposed on the WinRT root surface. |
 | `native_call.rs` | Private lowering backend. It converts a completed WinRT or COM signature into parameter/output slots, validates input values, expands array ABI parameters, chooses a fast path or prepares a libffi CIF, and coordinates result conversion. It does not own metadata, language projection, or public interface registries. |
-| `call.rs` | Private native executor. It reads the vtable function pointer, creates stable ABI storage and libffi arguments, performs the call, and decodes raw output storage according to the completed plan. It must not infer WinRT, Classic COM, ownership, or JavaScript semantics. |
+| `call.rs` | Private native executor. It reads the vtable function pointer, creates stable ABI storage and libffi arguments, performs the call, and decodes raw output storage according to the completed plan. It must not infer WinRT, Classic COM, ownership, or JavaScript/Python semantics. |
 
 This separation is semantic, not a duplication of the native executor. WinRT
 and Classic COM may both lower primitive and struct layout information through
@@ -95,15 +96,27 @@ codegen/
 │   ├── javascript/
 │   └── python/
 └── com/
+    ├── capability.rs
     ├── ir.rs
     ├── model/
     ├── project/
     │   ├── interop.rs
     │   ├── legacy_diagnostics.rs
     │   └── legacy_types.rs
-    └── javascript/
-        ├── types.rs
-        └── render.rs
+    ├── javascript/
+    │   ├── types.rs
+    │   ├── runtime.rs
+    │   └── render.rs
+    ├── python/
+    │   ├── types.rs
+    │   ├── runtime.rs
+    │   ├── render.rs
+    │   └── stubs.rs
+    └── unsafe_ir/
+        ├── mod.rs
+        ├── plan.rs
+        ├── javascript.rs
+        └── python.rs
 ```
 
 The Classic COM flow is:
@@ -112,8 +125,8 @@ The Classic COM flow is:
 raw Windows.Win32 facts
   -> validated SemanticComInterface / ComMethodContract
   -> COM language projection
-  -> validated ComType / ProjectedComMethod
-  -> JavaScript and declaration renderer
+  -> validated ComType / ProjectedComMethod  (or language-neutral UnsafeInterfacePlan)
+  -> JavaScript (.js/.d.ts) and Python (.py/.pyi) renderers
 ```
 
 `ComType` is a closed set of supported ABI semantics: primitives, transparent
@@ -814,7 +827,7 @@ unsupported contracts. It does not solve every problem in the map above.
 | Basic parameter direction | Supports input, output, scalar in/out, and documented Automation BSTR replacement parameters without reducing in/out to out-only. |
 | Primitive ABI types | Signed/unsigned integers, floats, BOOL, HRESULT, GUID, enums, and `char16`. |
 | Pointer-sized values | `ISize`/`USize` select the correct x86/x64 ABI width and JavaScript uses `bigint`. |
-| Validated native POD layout | Architecture-specific sequential layouts and authoritative non-overlapping explicit layouts support primitive, enum, GUID, pointer-sized, nested POD, and fixed primitive-array fields. Layout computation checks packing, alignment, bounds, overflow, overlap, and recursive cycles for x86, x64, and ARM64. JavaScript uses branded native-struct objects exposing a copied `.bytes` Buffer; qualified identity and exact size are checked before calls. |
+| Validated native POD layout | Architecture-specific sequential layouts and authoritative non-overlapping explicit layouts support primitive, enum, GUID, pointer-sized, nested POD, and fixed primitive-array fields. Layout computation checks packing, alignment, bounds, overflow, overlap, and recursive cycles for x86, x64, and ARM64. Both JavaScript and Python emit typed POD wrapper classes (`RECT`, `BIND_OPTS`, `WIN32_FIND_DATAW`, `RECTArray`, etc.) with named field accessors, live nested-struct and array sub-views, read-only `cbStruct` / `cb_struct` size-header enforcement, `.nativeStruct`/`.nativeArray` (Python `.native_struct`/`.native_array`) escape hatches, Python 3.12+ PEP 688 `memoryview` support on arrays, and deterministic `Symbol.dispose`/`using` & `with` release; qualified identity and exact size are checked before calls. |
 | Native unions | Architecture-specific overlapping fields are validated at offset zero. Only scalar/GUID/pointer/nested POD struct fields are accepted. JavaScript uses branded `DynComNativeUnion` values whose constructor requires an explicit active field. Union pointer inputs are supported; by-value unions, outputs without a discriminant contract, nested unions, bitfields, flexible arrays, and nested owned fields fail closed. |
 | VARIANT | Dedicated `DynComVariant` values support VT_EMPTY, VT_NULL, I1/UI1/I2/UI2/I4/UI4/I8/UI8/INT/UINT, R4/R8, exact VARIANT_BOOL, BSTR, UNKNOWN, DISPATCH, and supported `VT_ARRAY` values. Pointer-shaped input/output contracts retain their existing path. Required input-only `VARIANT`/`VARIANTARG` values may also lower by value: windows-rs establishes size/alignment 24/8 on x64 and 16/8 on i686, libffi receives an aggregate rather than a pointer, and a call-local `VariantCopy` protects shared storage and balances nested BSTR/interface ownership. Optional by-value metadata, output/InOut, BYREF, and unknown flags/tags fail before dispatch. |
 | SAFEARRAY | Dedicated `DynComSafeArray` values support ranks 1–8, explicit signed lower bounds, typed scalar/bool/BSTR/interface/VARIANT elements, exact length/overflow/VARTYPE/element-width validation, lock/unlock, copy, and destruction. JavaScript preserves bounds rather than silently forcing zero-based arrays. |
@@ -856,11 +869,13 @@ unsupported contracts. It does not solve every problem in the map above.
 | Atomic multi-interface writes | When a single `generate` invocation projects several COM interfaces, every interface is projected into memory first; files (and the `com/` index/package barrel) are only written once the whole batch has projected successfully. A later interface's projection failure no longer leaves an earlier interface's files partially written to disk. |
 | Coclass projection | GUID-bearing Classic COM coclasses such as `TaskbarList`, `FileOperation`, and `FileOpenDialog` generate as independently constructible JS classes (`new TaskbarList()`). Interface wrappers remain non-publicly constructible and register private descriptors for safe `projectAs` QueryInterface views. |
 | Interface views | Generated coclasses expose `as(InterfaceClass)`, `tryAs(InterfaceClass)`, and `supports(InterfaceClass)`. These execute real QueryInterface calls; `tryAs` returns `null` only for `E_NOINTERFACE`, while other errors remain visible. |
-| Safe projection entry | `projectAs(value, InterfaceClass)` on `/com` borrows a managed native value or generated wrapper and returns a separately owned QueryInterface wrapper. The target must be a registered generated safe COM interface class; arbitrary raw pointers and unsafe target classes are rejected. Generated modules register descriptors through private `/com/unsafe` helpers, not application-supplied ABI declarations. |
+| Safe projection entry | `projectAs(value, InterfaceClass)` on `@microsoft/dynwinrt/com` (and `project_as(value, InterfaceClass)` on `dynwinrt.com`) borrows a managed native value or generated wrapper and returns a separately owned QueryInterface wrapper. The target must be a registered generated safe COM interface class; arbitrary raw pointers and unsafe target classes are rejected. Generated safe modules register descriptors through private Tier-2 `/com/abi` (Python `dynwinrt.com.abi`) helpers, never `/com/unsafe`. |
+| Branded Win32 handle types | Both JS (`DynComHandle<Tag>`, anti-widening `DynComHandleInput<Tag>`, `asHwnd`/`asHandle`, `HwndInput` restricting Electron `Buffer`/`Uint8Array` to `HWND` only, `HgdiobjInput`, `HmoduleInput`, generic `DynComOwnedHandle<Tag>`) and Python (35 `NewType` handles `HWND`/`HICON`/`HBITMAP`/... + generic `DynComOwnedHandle[HBITMAP]`) prevent cross-handle mixups at static typecheck time with zero runtime overhead. |
+| Unified 3-layer boundary & disposal | Both JS (`@microsoft/dynwinrt/com`, `/com/abi`, `/com/unsafe` + permanent `/com/unsafe/raw` alias) and Python (`dynwinrt.com`, `dynwinrt.com.abi`, `dynwinrt.com.unsafe`) isolate safe public values (Tier 1), safe generated codegen plumbing (Tier 2), and raw/unsafe primitives (Tier 3) while keeping WinRT roots unchanged. Safe JS/Python wrappers, POD wrappers, `DynComDispatchInvokeResult`, `DynComSink`, raw memory/owners, and `*Unsafe` companions support `Symbol.dispose`/`using` (JS) and `with` (Python). |
 | Audio endpoint entry | Exact `IMMDevice::Activate` evidence projects `activate(InterfaceClass)` with an inferred target wrapper, fixed `CLSCTX_INPROC_SERVER = 1`, and native NULL activation parameters. Exact `GetId` ownership projects `getId(): string` and frees the CoTaskMem allocation. These are semantic plans over shared runtime primitives, not per-interface native adapters. |
 | Conservative primary interface | Windows.Win32 coclass TypeDefs do not carry `InterfaceImpl`/`DefaultAttribute` rows. The generator associates only exact metadata naming candidates, constructs the real interface inheritance graph, and selects a primary only when there is one unique most-derived leaf. Multiple unrelated leaves fail closed rather than choosing by numeric suffix. |
 | CommonJS and ESM | COM implementation files use the same CommonJS format as generated WinRT files. `com/index.js` is the CommonJS barrel, while `com/index.mjs` is the ESM facade. Package exports provide explicit `require` and `import` conditions for the COM barrel and deep imports. |
-| Explicit raw opt-in | Manual ABI declarations and caller-supplied COM pointers are isolated under `@microsoft/dynwinrt/com/unsafe`. The default COM facade exports initialization, `projectAs`, and managed value/layout wrappers—not `DynCom`, signatures, interfaces, native types, or `DynComUnsafe`; generated safe bindings continue to fail closed. |
+| Explicit raw opt-in | Manual ABI declarations, raw memory/pointers/layouts, and caller-supplied COM pointers are isolated under `@microsoft/dynwinrt/com/unsafe` (permanent `/com/unsafe/raw` alias) and Python `dynwinrt.com.unsafe`. The default Tier-1 COM facade exports initialization, `projectAs`/`project_as`, `getErrorInfo`/`get_error_info`, branded handles, and managed value/layout/dispatch/sink wrappers—never `DynCom`, signatures, interfaces, native types, or `DynComUnsafe`/`DynComRaw*`; generated safe bindings continue to fail closed. |
 
 ### Generated package layout
 
@@ -912,16 +927,18 @@ Separate WinRT and COM invocations may target the same output directory in
 either order. The generated package manifest is rebuilt from both domains
 without adding COM exports to the WinRT root.
 
-PR1 raised the generated COM file-ownership manifest
-`com/.dynwinrt-com-manifest.json` from version 2 to version 3. Borrowed-copy
-context effects introduced **version 4**; typed borrowed-copy recipes now
-require **version 5**. Every
-generated safe class now registers a descriptor through private
-`@microsoft/dynwinrt/com/unsafe` helpers. Public `projectAs` remains on the
-runtime `@microsoft/dynwinrt/com` entrypoint, and generated
-`IMMDevice.activate(InterfaceClass)` uses that private descriptor registry.
-Unregistered/unsafe targets and numeric, Buffer, or native `RawPtr` sources are
-rejected. Other generated `.as(...)` paths remain unchanged.
+Wave 8 clean-regeneration version gates are:
+- JS COM manifest (`com/.dynwinrt-com-manifest.json`): **`COM_MANIFEST_VERSION = 8`** (raised through v3 `projectAs`, v4 audio context effects, v5 borrowed-copy recipes, v6 shared `_com_runtime.js` + canonical POD modules, v7 `/com/abi` 3-layer split + POD wrappers, and v8 `*Unsafe` v2 companion integration).
+- Python COM manifest (`com/.dynwinrt-com-py-manifest.json`): **`COM_PY_MANIFEST_VERSION = 2`** (POD wrapper classes, branded `NewType` handles, and isolated `com/unsafe/` companions + PEP 517 wheel `support.json`).
+- Unsafe companion support manifest (`com/unsafe/support.json`): **`UNSAFE_SUPPORT_SCHEMA_VERSION = 14`** (shared byte-for-byte between JS and Python).
+
+Every generated safe class registers its descriptor through private Tier-2
+`@microsoft/dynwinrt/com/abi` (JS) or `dynwinrt.com.abi` (Python) helpers —
+safe generated files never import Tier-3 `com/unsafe`. Public
+`projectAs`/`project_as` remains on Tier-1 `/com` / `dynwinrt.com`, and
+generated `IMMDevice.activate(InterfaceClass)` uses that private descriptor
+registry. Unregistered/unsafe targets and numeric, Buffer, or native `RawPtr`
+sources are rejected. Other generated `.as(...)` paths remain unchanged.
 
 Existing bindings must be deleted and completely regenerated with the
 matching updated runtime and codegen. Regenerate the complete bindings

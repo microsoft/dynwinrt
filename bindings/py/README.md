@@ -1346,14 +1346,26 @@ remains WinRT-only) and split across three layers:
 
 | Module | Purpose |
 | --- | --- |
-| `dynwinrt.com` | Safe user-facing COM API: `ComApartment`, `initialize_com` / `uninitialize_com`, `COINIT_*` / `CLSCTX_*`, `project_as`, `get_error_info`, `activate_audio_interface_async`, capsule/WinRT interop (`to_capsule`, `from_capsule`, `from_winrt`, `to_winrt`), and managed POD/Automation/OLE/copy/sink types (`DynComNativeStruct`, `DynComVariant`, `DynComSafeArray`, `DynComPropVariant`, `DynComBitmapCopy`, `DynComCapturePacketCopy`, `DynComSinkHandle`, etc.). Never imports `dynwinrt.com.unsafe`. |
+| `dynwinrt.com` | Safe user-facing COM API: `ComApartment`, `initialize_com` / `uninitialize_com`, `COINIT_*` / `CLSCTX_*`, `project_as`, `get_error_info`, `activate_audio_interface_async`, capsule/WinRT interop (`to_capsule`, `from_capsule`, `from_winrt`, `to_winrt`), 35 branded `NewType` Win32 handle aliases (`HWND`, `HICON`, `HBITMAP`, `HDC`, `HKEY`, `HMENU`, `HGDIOBJ`, `HANDLE`, ...), generic `DynComOwnedHandle[HBITMAP]`, and managed POD/Automation/OLE/dispatch-result/copy/sink types (`DynComNativeStruct`, `DynComNativeStructArray` with Python 3.12+ PEP 688 `memoryview`, `DynComVariant`, `DynComSafeArray`, `DynComPropVariant`, `DynComDispatchInvokeResult`, `DynComBitmapCopy`, `DynComCapturePacketCopy`, `DynComSinkHandle`, etc.). Never imports `dynwinrt.com.unsafe`. |
 | `dynwinrt.com.abi` | Low-level dynamic COM ABI & codegen plumbing: `DynComType`, `DynComMethodSig`, `DynComInterface`, `DynComMethodHandle`, `DynComValue`, `DynComBorrowedCopyPlan`, `DynComAsync`, activation/allocator/error/sink helpers (`co_create_instance`, `co_get_class_object`, `co_get_malloc`, `create_error_info`, `get_error_info`, `set_error_info`, `malloc_*`, `create_sink_handle`, `create_object_handle`, `copy_callback_*`), and projection registration (`register_projection`, `projection_iid`). Safe generated Python COM bindings import only `dynwinrt.com` and `dynwinrt.com.abi`. |
-| `dynwinrt.com.unsafe` | Strictly unsafe ownership adoption (`adopt_owned_handle`) and future raw-memory / `*Unsafe` primitives. Never imported by `dynwinrt.com` or safe generated COM bindings. |
+| `dynwinrt.com.unsafe` | Strictly unsafe Phase 4 raw runtime & manual ownership adoption: transactional `adopt_owned_handle`, `adopt_owned_com_pointer`, `borrow_com_pointer`, and `DynComRaw`, `DynComRawCleanup` (14 standard cleanups across all 6 `OwnedHandleCleanup` kinds), `DynComRawMemory` (`allocate`, `allocate_array`, `slice`, `from_unsafe_address`, `from_unsafe_pointer`), `DynComRawPointer`, `DynComRawOwnedComPointer` (integrated with `ForeignComDropQueue` and `ComApartment` drain), `DynComRawStructLayout`, and `DynComRawUnionLayout`. Never imported by `dynwinrt.com` or safe generated COM bindings. |
 
 ### Generating and packaging Python Classic COM bindings
 
 Generate typed `.py` + `.pyi` bindings from `Windows.Win32.winmd` with
-`--lang py` (add `--emit-wheel` to build an offline-installable PEP 427 wheel):
+`--lang py` (add `--emit-wheel` to build an offline-installable PEP 517/427
+wheel; `COM_PY_MANIFEST_VERSION = 2`, `UNSAFE_SUPPORT_SCHEMA_VERSION = 14`).
+Safe interfaces emit typed POD wrappers (`RECT`, `BIND_OPTS` with read-only
+`cb_struct`, live nested/array sub-views, `.native_struct`/`.native_array`, and
+PEP 688 `memoryview`). When complete safe projection fails, codegen
+automatically emits isolated `*Unsafe` v2 companions under
+`generated_com/com/unsafe/` with PEP 562 lazy exports, keyword-only
+`ownership=`/`cleanup=` options, `PointerOutput`/`HandleOutput` multi-output
+`NamedTuple`s, anchored `UnsafeOwnedPointer.view()`, unified
+`DynComOwnedHandle`, `InterfaceReplacement` pre-dispatch rollback, one-shot
+`UnsafeFailureOutput.take()` / `UnsafeFailedHandle.take()`, frozen
+`IFooUnsafe.support`, and packaged `com/unsafe/support.json` readable via
+`importlib.resources.files(...)`:
 
 ```powershell
 dynwinrt-codegen generate `

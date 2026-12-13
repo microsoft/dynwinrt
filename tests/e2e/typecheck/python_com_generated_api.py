@@ -16,11 +16,14 @@ from dynwinrt.com import (
     DynComCapturePacketCopy,
     DynComDispatchParams,
     DynComFormatEtc,
+    DynComOwnedHandle,
     DynComPropVariant,
     DynComSinkHandle,
     DynComStatStg,
     DynComStgMedium,
     DynComVariant,
+    HBITMAP,
+    HICON,
     HWND,
     from_capsule,
     get_error_info,
@@ -28,7 +31,14 @@ from dynwinrt.com import (
     to_capsule,
 )
 from dynwinrt.com.abi import DynComValue
+from dynwinrt.com.unsafe import (
+    DynComRawMemory,
+    DynComRawOwnedComPointer,
+    DynComRawPointer,
+)
 from com import (
+    BIND_OPTS,
+    BIND_OPTSArray,
     FDE_OVERWRITE_RESPONSE,
     FDE_SHAREVIOLATION_RESPONSE,
     FILEOPENDIALOGOPTIONS,
@@ -39,6 +49,7 @@ from com import (
     IAudioClient,
     IAudioEndpointVolume,
     IAudioRenderClient,
+    IBindCtx,
     IClassFactory,
     ICreateErrorInfo,
     IDataObject,
@@ -64,18 +75,32 @@ from com import (
     ITaskbarList4,
     IWICBitmap,
     IWICImagingFactory,
+    IWICStream,
     POINTL,
+    PROPERTYKEY,
+    RECT,
+    RECTArray,
     SHOW_WINDOW_CMD,
     STREAM_SEEK,
     TBPFLAG,
+    THUMBBUTTON,
     TaskbarList,
     WICBitmapCreateCacheOption,
+    WICRect,
+    WIN32_FIND_DATAW,
     activate_audio_interface_async,
     create_pointl,
     create_propertykey,
     create_rect,
     create_thumbbutton_array,
     create_win32_find_dataw,
+)
+from com.unsafe import (
+    IWICBitmapEncoderUnsafe,
+    IWICBitmapLockUnsafe,
+    InterfaceReplacement,
+    UnsafeInterfaceReplacementResult,
+    UnsafeOwnedPointer,
 )
 
 
@@ -315,3 +340,55 @@ async def check_phase3_sinks_borrowed_and_completion(
     )
     vol: IAudioEndpointVolume = await fut_vol
     _ = (client, vol)
+
+
+def check_wave8_pod_handles_and_unsafe(
+    raw_lock: DynComValue,
+    raw_encoder: DynComValue,
+    raw_stream: DynComValue,
+    bind_ctx: IBindCtx,
+    owned_bmp: DynComOwnedHandle[HBITMAP],
+) -> None:
+    with RECT(left=1, top=2, right=3, bottom=4) as rect:
+        assert_type(rect.left, int)
+        rect.right = 10
+        assert_type(rect.native_struct.byte_size, int)
+    with RECTArray(2) as rects:
+        assert_type(rects[0], RECT)
+    with BIND_OPTS(grf_flags=1) as opts:
+        assert_type(opts.cb_struct, int)
+        bind_ctx.set_bind_options(opts)
+    with BIND_OPTSArray(1) as opts_arr:
+        assert_type(opts_arr[0].cb_struct, int)
+    with WIN32_FIND_DATAW() as fd:
+        assert_type(fd.ft_creation_time.dw_low_date_time, int)
+        assert_type(fd.c_file_name_text, str)
+    with PROPERTYKEY(fmtid="9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3", pid=5) as pkey:
+        assert_type(pkey.pid, int)
+    with THUMBBUTTON(h_icon=HICON(0)) as btn:
+        assert_type(btn.h_icon, HICON)
+    assert_type(owned_bmp.value, HBITMAP)
+    with WICRect(x=0, y=0, width=4, height=2) as wic_rect:
+        assert_type(wic_rect.width, int)
+
+    with IWICBitmapLockUnsafe.from_value(raw_lock) as lock_unsafe:
+        with DynComRawMemory.allocate(4, 4) as cb_mem:
+            borrowed = lock_unsafe.get_data_pointer(cb_mem, ownership="borrowed")
+            assert_type(borrowed, DynComRawPointer)
+            owned = lock_unsafe.get_data_pointer(cb_mem, ownership="co_task_mem")
+            assert_type(owned, UnsafeOwnedPointer)
+            owned.release()
+
+    with (
+        IWICBitmapEncoderUnsafe.from_value(raw_encoder) as enc_unsafe,
+        IWICStream.from_value(raw_stream) as stream,
+        DynComRawOwnedComPointer.add_ref(raw_stream) as owner,
+        DynComRawMemory.allocate(8, 8) as slot,
+    ):
+        enc_unsafe.initialize(stream, 2)
+        rep = enc_unsafe.create_new_frame(
+            slot,
+            InterfaceReplacement(owner, mode="consumes_old"),
+        )
+        assert_type(rep, UnsafeInterfaceReplacementResult)
+        rep.release()
