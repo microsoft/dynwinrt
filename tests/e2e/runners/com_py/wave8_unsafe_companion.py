@@ -193,7 +193,10 @@ def main() -> None:
                                 )
                                 encoder.initialize(raw_stream, WIC_BITMAP_ENCODER_NO_CACHE)
 
-                                # Pre-dispatch InterfaceReplacement rollback on overlapping slot.
+                                # Pre-dispatch InterfaceReplacement rollback: overlapping slots must
+                                # fail BEFORE native IWICBitmapEncoder::CreateNewFrame is entered
+                                # (live WIC calls use mode="preserves_old"; mode="consumes_old"
+                                # here specifically exercises pre-dispatch in-place rollback).
                                 ptr_size = DynComRaw.pointer_size()
                                 with (
                                     DynComRawOwnedComPointer.add_ref(raw_stream) as owner,

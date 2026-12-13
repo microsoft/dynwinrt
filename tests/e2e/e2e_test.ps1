@@ -422,6 +422,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.UI.Shell.FileOperation",
         "Windows.Win32.UI.Shell.FileOpenDialog",
         "Windows.Win32.UI.Shell.IFileDialogEvents",
+        "Windows.Win32.UI.Shell.IShellItem2",
         "Windows.Win32.System.Com.IPersistFile",
         "Windows.Win32.System.Com.ISequentialStream",
         "Windows.Win32.System.Com.IStream",

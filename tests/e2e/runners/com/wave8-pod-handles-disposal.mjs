@@ -232,6 +232,12 @@ assert.equal(disposedOpts.released, true);
   assert.equal(btn.hIcon, hiconApp);
   assert.equal(btn.szTipText, 'Wave8');
 
+  using buttons = THUMBBUTTONArray.from([btn]);
+  assert.equal(buttons.at(0).hIcon, hiconApp);
+  assert.equal(buttons.at(0).szTipText, 'Wave8');
+  buttons.at(0).szTipText = 'Updated';
+  assert.equal(buttons.at(0).szTipText, 'Updated');
+
   using taskbar = new TaskbarList();
   using t3 = projectAs(taskbar, ITaskbarList3);
   t3.hrInit();
@@ -239,9 +245,6 @@ assert.equal(disposedOpts.released, true);
   t3.setOverlayIcon(hwnd, hiconApp, 'Wave8');
   using clip = new RECT({ left: 0, top: 0, right: 32, bottom: 32 });
   t3.setThumbnailClip(hwnd, clip);
-  using buttons = THUMBBUTTONArray.from([btn]);
-  assert.equal(buttons.at(0).hIcon, hiconApp);
-  t3.thumbBarAddButtons(hwnd, buttons);
   t3.setProgressState(hwnd, TBPFLAG.TBPF_NOPROGRESS);
 
   // Live GDI HBITMAP handle round-trip + deterministic DeleteObject cleanup.
@@ -254,24 +257,32 @@ assert.equal(disposedOpts.released, true);
   ]);
   const hbmp = asHandle(DynWin32.toBigint(bmpRes.returnValue));
   assert.notEqual(hbmp, 0n);
-  const bmpInfo = Buffer.alloc(64);
-  assert.ok(
-    getObjectW.invokeI32([
-      DynWin32.handle(hbmp),
-      DynWin32.i32(64),
-      DynWin32.dataPointer(bmpInfo),
-    ]) > 0,
-  );
-  DynComRawCleanup.deleteObject(DynComRawPointer.fromAddress(hbmp));
-  assert.equal(
-    getObjectW.invokeI32([
-      DynWin32.handle(hbmp),
-      DynWin32.i32(64),
-      DynWin32.dataPointer(bmpInfo),
-    ]),
-    0,
-  );
-  assert.throws(() => DynComRawCleanup.deleteObject(DynComRawPointer.fromAddress(hbmp)));
+  let deleted = false;
+  try {
+    const bmpInfo = Buffer.alloc(64);
+    assert.ok(
+      getObjectW.invokeI32([
+        DynWin32.handle(hbmp),
+        DynWin32.i32(64),
+        DynWin32.dataPointer(bmpInfo),
+      ]) > 0,
+    );
+    DynComRawCleanup.deleteObject(DynComRawPointer.fromAddress(hbmp));
+    deleted = true;
+    assert.equal(
+      getObjectW.invokeI32([
+        DynWin32.handle(hbmp),
+        DynWin32.i32(64),
+        DynWin32.dataPointer(bmpInfo),
+      ]),
+      0,
+    );
+    assert.throws(() => DynComRawCleanup.deleteObject(DynComRawPointer.fromAddress(hbmp)));
+  } finally {
+    if (!deleted) {
+      DynComRawCleanup.deleteObject(DynComRawPointer.fromAddress(hbmp));
+    }
+  }
 }
 
 // --------------------------------------------------------------------------

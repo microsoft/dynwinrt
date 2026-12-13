@@ -228,45 +228,66 @@ is included in the wheel `RECORD` and readable through
 JavaScript / TypeScript v2 examples:
 
 ```ts
-import { DynComRawMemory } from "@microsoft/dynwinrt/com/unsafe";
+import { DynComRawMemory, WinGuid } from "@microsoft/dynwinrt/com/unsafe";
 import {
   IWinMLEvaluationContextUnsafe,
+  IShellItem2Unsafe,
+  IDXGIObjectUnsafe,
   IExtractImageUnsafe,
   IDWriteFontFaceUnsafe,
   IStillImageWUnsafe,
 } from "./generated/com/unsafe/index.mjs";
-import { IAudioClient } from "./generated/com/index.mjs";
+import { IPropertyStore } from "./generated/com/index.mjs";
 
-// 1. Direct pointee input + single pointer output + `using` (Symbol.dispose)
+const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
+
+// 1. Direct pointee input + borrowed pointer output (`WINML_BINDING_DESC*` owned by context)
 {
   using ctx = IWinMLEvaluationContextUnsafe.from(existingContextValue);
   using descriptor = DynComRawMemory.allocate(descriptorSize, descriptorAlignment);
   ctx.bindValue(descriptor);
 
-  // Owned CoTaskMem output -> UnsafeOwnedPointer with anchored, lease-checked .view()
-  using owned = ctx.getValueByName(nameStorage, { ownership: "coTaskMem" });
-  using view = owned.view(64, 8); // Invalidated automatically when `owned` is released!
-  const firstWord = view.readU32(0);
-
-  // COM-owned output projected directly to a registered safe interface wrapper
-  using projected = ctx.getValueByName(nameStorage, {
-    ownership: "com",
-    as: IAudioClient,
-  });
-
-  // Unowned/borrowed pointer output -> DynComRawPointer
-  const borrowedPtr = ctx.getValueByName(nameStorage, { ownership: "borrowed" });
-  void [firstWord, projected, borrowedPtr];
+  // GetValueByName returns a context-owned WINML_BINDING_DESC* -> borrowed DynComRawPointer
+  const bindingDesc = ctx.getValueByName(nameStorage, { ownership: "borrowed" });
+  void bindingDesc;
 }
 
-// 2. Owned Win32 handle output -> UnsafeOwnedHandle (no .view() method!)
+// 2. Documented CoTaskMem output (`IShellItem2::GetString`) + COM output (`GetPropertyStore` / `IDXGIObject::GetParent`)
+{
+  using shellItem2 = IShellItem2Unsafe.from(existingShellItem2);
+
+  // CoTaskMem-allocated PWSTR -> UnsafeOwnedPointer with anchored, lease-checked .view()
+  using ownedStr = shellItem2.getString(pkeyMemory, { ownership: "coTaskMem" });
+  using view = ownedStr.view(64, 2); // Invalidated automatically when `ownedStr` is released!
+  const firstCodeUnit = view.readU16(0);
+
+  // COM-owned output projected directly to a registered safe interface wrapper via `as:`
+  using propStore = shellItem2.getPropertyStore(0, iidPropertyStoreMemory, {
+    ownership: "com",
+    as: IPropertyStore,
+  });
+
+  // COM-owned output validated by explicit IID (`IDXGIObject::GetParent` -> managed DynWinRtValue)
+  using dxgiObj = IDXGIObjectUnsafe.from(existingDxgiObject);
+  const parentFactory = dxgiObj.getParent(iidFactoryMemory, {
+    ownership: "com",
+    iid: IID_IDXGIFactory,
+  });
+  try {
+    void [firstCodeUnit, propStore, parentFactory];
+  } finally {
+    parentFactory.release();
+  }
+}
+
+// 3. Owned Win32 handle output -> UnsafeOwnedHandle (no .view() method!)
 {
   using extractImage = IExtractImageUnsafe.from(existingExtractImage);
   using bitmap = extractImage.extract({ cleanup: "deleteObject" });
   console.log(bitmap.value, bitmap.cleanup); // bigint handle bits + 'deleteObject'
 }
 
-// 3. Multi-output method -> { outputs: { ... } } returning a frozen named object
+// 4. Multi-output method -> { outputs: { ... } } returning a frozen named object + paired cleanup
 {
   using fontFace = IDWriteFontFaceUnsafe.from(existingFontFace);
   using tableSize = DynComRawMemory.allocate(4, 4);
@@ -282,49 +303,79 @@ import { IAudioClient } from "./generated/com/index.mjs";
       },
     },
   );
-  void [tableData, tableContext];
+  if (exists.readI32(0) !== 0 && tableContext !== null) {
+    try {
+      // Read `tableSize.readU32(0)` bytes from `tableData` while `tableContext` is live.
+      void tableData;
+    } finally {
+      fontFace.releaseFontTable(tableContext);
+    }
+  }
 }
 
-// 4. CountConst counted buffer -> direct bounded DynComRawMemory (no wrapper class)
+// 5. CountConst counted buffer -> direct bounded DynComRawMemory (no wrapper class)
 stillImage.getSTILaunchInformation(deviceNameStorage, eventCodeStorage, eventNameStorage);
 ```
 
 Python v2 examples:
 
 ```python
+from dynwinrt import WinGUID
 from dynwinrt.com import DynComOwnedHandle
 from dynwinrt.com.unsafe import DynComRawMemory
-from generated_py.com import IAudioClient
+from generated_py.com import IPropertyStore
 from generated_py.com.unsafe import (
     IDWriteFontFaceUnsafe,
+    IDXGIObjectUnsafe,
     IExtractImageUnsafe,
+    IShellItem2Unsafe,
     IWinMLEvaluationContextUnsafe,
     PointerOutput,
 )
 
-# 1. Direct pointee input + keyword-only ownership= + `with` disposal
+IID_IDXGI_FACTORY = WinGUID.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369")
+
+# 1. Direct pointee input + borrowed pointer output (`WINML_BINDING_DESC*` owned by context)
 with (
     IWinMLEvaluationContextUnsafe.from_value(existing_context_value) as ctx,
     DynComRawMemory.allocate(descriptor_size, descriptor_alignment) as descriptor,
 ):
     ctx.bind_value(descriptor)
+    binding_desc = ctx.get_value_by_name(name_storage, ownership="borrowed")
+    _ = binding_desc
 
-    # Owned pointer output -> UnsafeOwnedPointer with anchored UnsafeOwnedMemoryView
-    with ctx.get_value_by_name(name_storage, ownership="co_task_mem") as owned:
-        with owned.view(64, 8) as view:
-            first_word = view.read_u32(0)
+# 2. Documented CoTaskMem output (`IShellItem2::GetString`) + COM output (`GetPropertyStore` / `IDXGIObject::GetParent`)
+with IShellItem2Unsafe.from_value(existing_shell_item2) as shell_item2:
+    # CoTaskMem-allocated PWSTR -> UnsafeOwnedPointer with anchored UnsafeOwnedMemoryView
+    with shell_item2.get_string(pkey_memory, ownership="co_task_mem") as owned_str:
+        with owned_str.view(64, 2) as view:
+            first_code_unit = view.read_u16(0)
 
-    # COM-owned output projected to a safe wrapper via as_type=
-    with ctx.get_value_by_name(name_storage, ownership="com", as_type=IAudioClient) as projected:
-        _ = (first_word, projected)
+    # COM-owned output projected to a registered safe wrapper via as_type=
+    with shell_item2.get_property_store(
+        0,
+        iid_property_store_memory,
+        ownership="com",
+        as_type=IPropertyStore,
+    ) as prop_store:
+        _ = (first_code_unit, prop_store)
 
-# 2. Owned handle output -> unified DynComOwnedHandle (same type as safe COM & adopt_owned_handle)
+with IDXGIObjectUnsafe.from_value(existing_dxgi_object) as dxgi_obj:
+    # COM-owned output validated by explicit IID -> managed DynComValue
+    with dxgi_obj.get_parent(
+        iid_factory_memory,
+        ownership="com",
+        iid=IID_IDXGI_FACTORY,
+    ) as parent_factory:
+        _ = parent_factory
+
+# 3. Owned handle output -> unified DynComOwnedHandle (same type as safe COM & adopt_owned_handle)
 with IExtractImageUnsafe.from_value(existing_extract_image) as extract_image:
     with extract_image.extract(cleanup="DeleteObject") as bitmap:
         assert isinstance(bitmap, DynComOwnedHandle)
         print(bitmap.value, bitmap.cleanup_kind)
 
-# 3. Multi-output method -> PointerOutput descriptors returning a typed NamedTuple
+# 4. Multi-output method -> keyword-only PointerOutput descriptors returning a typed NamedTuple
 with (
     IDWriteFontFaceUnsafe.from_value(existing_font_face) as font_face,
     DynComRawMemory.allocate(4, 4) as table_size,
@@ -332,37 +383,48 @@ with (
 ):
     res = font_face.try_get_font_table(
         0x68656164,
-        PointerOutput.borrowed(nullable=True),
         table_size,
-        PointerOutput.raw(nullable=True),
         exists,
+        table_data=PointerOutput.borrowed(nullable=True),
+        table_context=PointerOutput.raw(nullable=True),
     )
     table_data, table_context = res  # NamedTuple supports unpacking & res.table_data
+    if exists.read_i32(0) != 0 and table_context is not None:
+        try:
+            # Read `table_size.read_u32(0)` bytes from `table_data` while `table_context` is live.
+            _ = table_data
+        finally:
+            font_face.release_font_table(table_context)
 ```
 
 #### `UnsafeOwnedPointer`, JS `UnsafeOwnedHandle` vs Python `DynComOwnedHandle`, and `InterfaceReplacement`
 
 - **`UnsafeOwnedPointer`** (JS and Python): owns `coTaskMem`/`co_task_mem`, `bstr`, `localAlloc`/`local_alloc`, `globalAlloc`/`global_alloc`, and `safeArray`/`safe_array` outputs. Calling `.view(size, alignment)` creates a bounded external view anchored to the owner (`DynComRawMemory` tracked by `DynComRawMemoryInvalidator` + `RawStorageProbe` in JS; `UnsafeOwnedMemoryView` in Python). Releasing or finalizing the owner invalidates every derived view and pointer via `RawAllocation::invalidate_external_if_unleased` before freeing native memory (refusing invalidation if an active native invocation lease still pins the storage). Explicit `release()` is idempotent and remains retryable if native cleanup fails.
 - **Owned handle outputs**: JS returns dedicated **`UnsafeOwnedHandle`** (`.value`, `.pointer`, `.cleanup`, `.released`, `.release()`, `dispose()`, `[Symbol.dispose]()`, deliberately **no `.view()`** so Win32 handles cannot be dereferenced as memory), supporting all 6 Win32 handle cleanups (`closeHandle`, `destroyIcon`, `deleteObject`, `regCloseKey`, `deleteDC`, `destroyMenu`). Python returns the unified **`DynComOwnedHandle`** (`"CloseHandle"`, `"DestroyIcon"`, `"DeleteObject"`, `"RegCloseKey"`, `"DeleteDC"`, `"DestroyMenu"`).
-- **`InterfaceReplacement` with pre-dispatch in-place rollback**: emitted only for `missing_interface_replacement_contract` on exact `InOut IFoo**` parameters (`iid` defaults to the exact metadata IID). Pass one independent `+1` `DynComRawOwnedComPointer` per replacement slot (aliasing one owner across two slots is rejected before dispatch). In `consumesOld` / `consumes_old` mode, if any pre-dispatch check fails before the core native dispatch boundary, the runtime rolls back the transfer **in place** on the caller's exact `DynComRawOwnedComPointer`, zeroes the slot, and leaves it live and retryable:
+- **`InterfaceReplacement` with pre-dispatch in-place rollback**: emitted only for `missing_interface_replacement_contract` on exact `InOut IFoo**` parameters (`iid` defaults to the exact metadata IID). Pass one independent `+1` `DynComRawOwnedComPointer` per replacement slot (aliasing one owner across two slots is rejected before dispatch). Match `mode` to the callee's documented contract:
+  - Use `preservesOld` / `preserves_old` when the callee overwrites the slot without releasing any prior pointer (for example, `IWICBitmapEncoder::CreateNewFrame`, which writes a new `IPropertyBag2*` into `ppIEncoderOptions` without releasing a prior pointer; `result.previous` retains and releases the caller's old `+1`, and `result.current` owns the new `+1`).
+  - Use `consumesOld` / `consumes_old` **only** when the callee is documented to release the incoming `+1` reference before replacing the slot. If any pre-dispatch check fails before the core native dispatch boundary, the runtime rolls back the transfer **in place** on the caller's exact `DynComRawOwnedComPointer`, zeroes the slot, and leaves it live and retryable.
+  - Use `unchanged` when the callee leaves the incoming `+1` in the slot without AddRef/Release.
 
 ```ts
-// JavaScript / TypeScript
+// JavaScript / TypeScript — IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions
+// without releasing any prior pointer, so use mode: "preservesOld".
 using owner = DynComRawOwnedComPointer.addRef(existingPropBag);
 using result = encoder.createNewFrame(frameSlot, {
   owner,
-  mode: "consumesOld", // or 'preservesOld' | 'unchanged'
+  mode: "preservesOld",
 });
-// result.previous and result.current own the surviving +1 references.
+// result.previous owns the preserved caller +1; result.current owns the new IPropertyBag2 +1.
 ```
 
 ```python
-# Python
+# Python — IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions
+# without releasing any prior pointer, so use mode="preserves_old".
 with (
     DynComRawOwnedComPointer.add_ref(existing_prop_bag) as owner,
     encoder.create_new_frame(
         frame_slot,
-        InterfaceReplacement(owner, mode="consumes_old"),
+        InterfaceReplacement(owner, mode="preserves_old"),
     ) as result,
 ):
     _ = (result.previous, result.current)

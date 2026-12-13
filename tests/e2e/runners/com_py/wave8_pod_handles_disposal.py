@@ -207,18 +207,26 @@ def main() -> None:
         gdi32.CreateBitmap.restype = ctypes.c_void_p
         gdi32.GetObjectW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         gdi32.GetObjectW.restype = ctypes.c_int
+        gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+        gdi32.DeleteObject.restype = ctypes.c_int
 
         raw_hbmp = int(gdi32.CreateBitmap(2, 2, 1, 32, None) or 0)
         assert raw_hbmp != 0
         hbmp: HBITMAP = HBITMAP(raw_hbmp)
-        bmp_info = ctypes.create_string_buffer(64)
-        assert gdi32.GetObjectW(ctypes.c_void_p(hbmp), 64, bmp_info) > 0
-        owned_hbmp: DynComOwnedHandle[HBITMAP] = adopt_owned_handle(hbmp, "DeleteObject")
-        with owned_hbmp:
-            assert owned_hbmp.value == hbmp
-            assert owned_hbmp.is_released is False
-        assert owned_hbmp.is_released is True
-        assert gdi32.GetObjectW(ctypes.c_void_p(hbmp), 64, bmp_info) == 0
+        adopted = False
+        try:
+            bmp_info = ctypes.create_string_buffer(64)
+            assert gdi32.GetObjectW(ctypes.c_void_p(hbmp), 64, bmp_info) > 0
+            owned_hbmp: DynComOwnedHandle[HBITMAP] = adopt_owned_handle(hbmp, "DeleteObject")
+            adopted = True
+            with owned_hbmp:
+                assert owned_hbmp.value == hbmp
+                assert owned_hbmp.is_released is False
+            assert owned_hbmp.is_released is True
+            assert gdi32.GetObjectW(ctypes.c_void_p(hbmp), 64, bmp_info) == 0
+        finally:
+            if not adopted:
+                gdi32.DeleteObject(ctypes.c_void_p(hbmp))
 
         # ------------------------------------------------------------------
         # 4. Deterministic `with` disposal of DynComDispatchInvokeResult & DynComRawMemory
@@ -272,9 +280,12 @@ def main() -> None:
                 assert inv_result.is_released is True
                 try:
                     inv_result.take_result()
-                    raise AssertionError("Expected error reading released DynComDispatchInvokeResult")
-                except Exception:
-                    pass
+                except RuntimeError as exc:
+                    assert "released" in str(exc).lower()
+                else:
+                    raise AssertionError(
+                        "Expected RuntimeError reading released DynComDispatchInvokeResult"
+                    )
 
         with DynComRawMemory.allocate(16, 8) as mem:
             mem.write_u32(0, 0xDEADBEEF)

@@ -96,6 +96,7 @@ from com import (
     create_win32_find_dataw,
 )
 from com.unsafe import (
+    IShellItem2Unsafe,
     IWICBitmapEncoderUnsafe,
     IWICBitmapLockUnsafe,
     InterfaceReplacement,
@@ -344,6 +345,7 @@ async def check_phase3_sinks_borrowed_and_completion(
 
 def check_wave8_pod_handles_and_unsafe(
     raw_lock: DynComValue,
+    raw_shell_item2: DynComValue,
     raw_encoder: DynComValue,
     raw_stream: DynComValue,
     bind_ctx: IBindCtx,
@@ -371,14 +373,31 @@ def check_wave8_pod_handles_and_unsafe(
     with WICRect(x=0, y=0, width=4, height=2) as wic_rect:
         assert_type(wic_rect.width, int)
 
+    # IWICBitmapLock::GetDataPointer returns a lock-owned borrowed pixel pointer.
     with IWICBitmapLockUnsafe.from_value(raw_lock) as lock_unsafe:
         with DynComRawMemory.allocate(4, 4) as cb_mem:
             borrowed = lock_unsafe.get_data_pointer(cb_mem, ownership="borrowed")
             assert_type(borrowed, DynComRawPointer)
-            owned = lock_unsafe.get_data_pointer(cb_mem, ownership="co_task_mem")
-            assert_type(owned, UnsafeOwnedPointer)
-            owned.release()
 
+    # IShellItem2::GetString returns a CoTaskMem-allocated PWSTR; GetPropertyStore returns COM +1.
+    with (
+        IShellItem2Unsafe.from_value(raw_shell_item2) as item2_unsafe,
+        DynComRawMemory.allocate(20, 4) as pkey_mem,
+        DynComRawMemory.allocate(16, 4) as iid_mem,
+    ):
+        owned_str = item2_unsafe.get_string(pkey_mem, ownership="co_task_mem")
+        assert_type(owned_str, UnsafeOwnedPointer)
+        owned_str.release()
+        prop_store = item2_unsafe.get_property_store(
+            0,
+            iid_mem,
+            ownership="com",
+            as_type=IPropertyStore,
+        )
+        assert_type(prop_store, IPropertyStore)
+        prop_store.release()
+
+    # IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions without releasing prior refs.
     with (
         IWICBitmapEncoderUnsafe.from_value(raw_encoder) as enc_unsafe,
         IWICStream.from_value(raw_stream) as stream,
@@ -388,7 +407,7 @@ def check_wave8_pod_handles_and_unsafe(
         enc_unsafe.initialize(stream, 2)
         rep = enc_unsafe.create_new_frame(
             slot,
-            InterfaceReplacement(owner, mode="consumes_old"),
+            InterfaceReplacement(owner, mode="preserves_old"),
         )
         assert_type(rep, UnsafeInterfaceReplacementResult)
         rep.release()

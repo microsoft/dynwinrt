@@ -212,12 +212,15 @@ default.
 Examples:
 
 ```ts
-// Direct pointee / counted-buffer inputs + required trailing output options
+// Direct pointee / counted-buffer inputs + required trailing output options matching each SDK contract
 ctx.bindValue(descriptorMemory);
-using owned = ctx.getValueByName(nameMemory, { ownership: 'coTaskMem' });
-const projected = ctx.getValueByName(nameMemory, { ownership: 'com', as: IAudioClient });
+const bindingDesc = ctx.getValueByName(nameMemory, { ownership: 'borrowed' });
+using ownedStr = shellItem2.getString(pkeyMemory, { ownership: 'coTaskMem' });
+using propStore = shellItem2.getPropertyStore(0, iidPropStoreMemory, { ownership: 'com', as: IPropertyStore });
+const dxgiParent = dxgiObject.getParent(iidFactoryMemory, { ownership: 'com', iid: IID_IDXGIFactory });
 using bitmap = extractImage.extract({ cleanup: 'deleteObject' });
-using replaced = encoder.createNewFrame(frameSlot, { owner: propBagOwner, mode: 'consumesOld' });
+// WIC CreateNewFrame overwrites ppIEncoderOptions without releasing any prior ref -> preservesOld
+using replaced = encoder.createNewFrame(frameSlot, { owner: propBagOwner, mode: 'preservesOld' });
 ```
 
 Each parameter requirement is derived independently from the shared classifier.
@@ -254,7 +257,7 @@ Generated unsafe companions do not add raw callback implementation.
 An unsafe companion wraps an existing managed native value:
 
 ```ts
-export declare class IWinMLEvaluationContextUnsafe {
+export declare class IWinMLEvaluationContextUnsafe extends _ComDisposableBase {
   private constructor();
 
   static from(
@@ -264,20 +267,19 @@ export declare class IWinMLEvaluationContextUnsafe {
   static readonly support: UnsafeInterfaceSupport;
   readonly nativeValue: DynWinRtValue;
 
-  /**
-   * @unsafe Metadata-complete outbound ABI.
-   */
-  bindValue(descriptor: DynComRawMemory | DynComRawPointer): void;
-  getValueByName<
-    const O extends PointerOutputOption<'com' | 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'borrowed' | 'raw'>
-  >(
-    name: DynComRawMemory | DynComRawPointer,
-    options: O,
-  ): PointerOutputResult<O>;
-
   release(): void;
   dispose(): void;
-  [Symbol.dispose](): void;
+  /** @unsafe Manual outbound ABI. Missing facts: external_pointee_storage, pointee_missing_layout. Required contracts: pDescriptor:pointee. */
+  bindValue(pDescriptor: DynComRawMemory | DynComRawPointer): void;
+  /** @unsafe Manual outbound ABI. Missing facts: external_pointee_storage, missing_allocator, missing_output_ownership, pointee_missing_layout. Required contracts: pDescriptor:pointerOutput. */
+  getValueByName<
+    const O extends PointerOutputOption<'raw' | 'borrowed' | 'coTaskMem' | 'bstr' | 'localAlloc' | 'globalAlloc' | 'safeArray' | 'com'>
+  >(
+    Name: DynComRawMemory | DynComRawPointer,
+    options: O,
+  ): PointerOutputResult<O>;
+  /** @unsafe Metadata-complete outbound ABI. */
+  clear(): void;
 }
 ```
 
