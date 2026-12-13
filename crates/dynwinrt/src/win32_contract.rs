@@ -122,6 +122,7 @@ pub(super) fn shape_with_pointees(
             SuccessRule::HResultSucceeded => protocol::SuccessRule::HResultSucceeded,
             SuccessRule::SignedNonNegative => protocol::SuccessRule::SignedNonNegative,
             SuccessRule::ReturnValidHandle => protocol::SuccessRule::ReturnValidHandle,
+            SuccessRule::ReturnValidSocket => protocol::SuccessRule::ReturnValidSocket,
         },
     }
 }
@@ -174,6 +175,15 @@ impl From<Cleanup> for protocol::Cleanup {
             Cleanup::CloseServiceHandle => Self::CloseServiceHandle,
             Cleanup::CoTaskMemFree => Self::CoTaskMemFree,
             Cleanup::CredFree => Self::CredFree,
+            Cleanup::CloseSocket => Self::CloseSocket,
+            Cleanup::FindClose => Self::FindClose,
+            Cleanup::DestroyWindow => Self::DestroyWindow,
+            Cleanup::DestroyIcon => Self::DestroyIcon,
+            Cleanup::DeleteObject => Self::DeleteObject,
+            Cleanup::DeleteDC => Self::DeleteDC,
+            Cleanup::CertCloseStore => Self::CertCloseStore,
+            Cleanup::UnmapViewOfFile => Self::UnmapViewOfFile,
+            Cleanup::NetApiBufferFree => Self::NetApiBufferFree,
         }
     }
 }
@@ -190,6 +200,15 @@ impl From<protocol::Cleanup> for Cleanup {
             protocol::Cleanup::CloseServiceHandle => Self::CloseServiceHandle,
             protocol::Cleanup::CoTaskMemFree => Self::CoTaskMemFree,
             protocol::Cleanup::CredFree => Self::CredFree,
+            protocol::Cleanup::CloseSocket => Self::CloseSocket,
+            protocol::Cleanup::FindClose => Self::FindClose,
+            protocol::Cleanup::DestroyWindow => Self::DestroyWindow,
+            protocol::Cleanup::DestroyIcon => Self::DestroyIcon,
+            protocol::Cleanup::DeleteObject => Self::DeleteObject,
+            protocol::Cleanup::DeleteDC => Self::DeleteDC,
+            protocol::Cleanup::CertCloseStore => Self::CertCloseStore,
+            protocol::Cleanup::UnmapViewOfFile => Self::UnmapViewOfFile,
+            protocol::Cleanup::NetApiBufferFree => Self::NetApiBufferFree,
         }
     }
 }

@@ -191,6 +191,7 @@ fn every_success_rule_classifies_native_results_without_erasing_them() {
         SuccessRule::ReturnNonZero,
         SuccessRule::ReturnNonNull,
         SuccessRule::ReturnValidHandle,
+        SuccessRule::ReturnValidSocket,
     ] {
         let plan = policy(
             super::tests::fake_plan(
@@ -210,6 +211,7 @@ fn every_success_rule_classifies_native_results_without_erasing_them() {
                 SuccessRule::ReturnZero => input == 0,
                 SuccessRule::ReturnNonZero | SuccessRule::ReturnNonNull => input != 0,
                 SuccessRule::ReturnValidHandle => input != 0 && input != usize::MAX,
+                SuccessRule::ReturnValidSocket => input != usize::MAX,
                 _ => unreachable!(),
             };
             assert_eq!(result.succeeded, expected, "{rule:?}, {input}");
@@ -518,14 +520,38 @@ fn heterogeneous_output_cleanup_plans_do_not_share_allocator_policy() {
     }
 }
 
+static WINSOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
+    let (resource, context) = allocated_resource_with_context(kind);
+    assert!(
+        context.is_none(),
+        "use allocated_resource_with_context for subsystem-backed cleanups"
+    );
+    resource
+}
+
+struct TestResourceContext {
+    _subsystem: Option<subsystem::SubsystemContext>,
+    _winsock_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+fn allocated_resource_with_context(
+    kind: Cleanup,
+) -> (Arc<OwnedResource>, Option<TestResourceContext>) {
+    use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Security::Credentials::{
         CredMarshalCredentialW, USERNAME_TARGET_CREDENTIAL_INFO, UsernameTargetCredential,
     };
-    use windows::Win32::System::Memory::{GMEM_FIXED, GlobalAlloc, LMEM_FIXED, LocalAlloc};
+    use windows::Win32::Storage::FileSystem::{FindFirstFileW, WIN32_FIND_DATAW};
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, GMEM_FIXED, GlobalAlloc, LMEM_FIXED, LocalAlloc,
+        MapViewOfFile, PAGE_READWRITE,
+    };
     use windows::Win32::System::Services::{OpenSCManagerW, SC_MANAGER_CONNECT};
     use windows::Win32::System::Threading::CreateEventW;
-    use windows::core::{PWSTR, w};
+    use windows::core::{HSTRING, PWSTR, w};
+    let mut context = None;
     let raw = match kind {
         Cleanup::CloseHandle => {
             unsafe { CreateEventW(None, true, false, None) }.unwrap().0 as usize
@@ -575,10 +601,151 @@ fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
             .unwrap();
             text.0 as usize
         }
+        Cleanup::CloseSocket => {
+            let lock = WINSOCK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let ws =
+                subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+            let module = unsafe { SystemModule::cached("ws2_32.dll") }.unwrap();
+            let socket_fn: unsafe extern "system" fn(i32, i32, i32) -> usize =
+                unsafe { std::mem::transmute(module.export(c"socket").unwrap()) };
+            // AF_INET (2), SOCK_STREAM (1), IPPROTO_TCP (6)
+            let s = unsafe { socket_fn(2, 1, 6) };
+            assert_ne!(s, usize::MAX);
+            context = Some(TestResourceContext {
+                _subsystem: Some(ws),
+                _winsock_lock: Some(lock),
+            });
+            s
+        }
+        Cleanup::FindClose => {
+            let exe = HSTRING::from(std::env::current_exe().unwrap().as_os_str());
+            let mut data = WIN32_FIND_DATAW::default();
+            let handle = unsafe { FindFirstFileW(&exe, &mut data) }.unwrap();
+            assert!(!handle.is_invalid());
+            handle.0 as usize
+        }
+        Cleanup::DestroyWindow => {
+            let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+            type CreateWindowExWFn = unsafe extern "system" fn(
+                u32,
+                *const u16,
+                *const u16,
+                u32,
+                i32,
+                i32,
+                i32,
+                i32,
+                *mut c_void,
+                *mut c_void,
+                *mut c_void,
+                *const c_void,
+            ) -> *mut c_void;
+            let create: CreateWindowExWFn =
+                unsafe { std::mem::transmute(module.export(c"CreateWindowExW").unwrap()) };
+            let hwnd = unsafe {
+                create(
+                    0,
+                    w!("STATIC").as_ptr(),
+                    w!("dynwinrt-test").as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    (-3isize) as *mut c_void, // HWND_MESSAGE
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            hwnd as usize
+        }
+        Cleanup::DestroyIcon => {
+            let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+            type CreateIconFn = unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                u8,
+                u8,
+                *const u8,
+                *const u8,
+            ) -> *mut c_void;
+            let create: CreateIconFn =
+                unsafe { std::mem::transmute(module.export(c"CreateIcon").unwrap()) };
+            let and_mask = [0xffu8; 4];
+            let xor_mask = [0x00u8; 4];
+            let icon = unsafe {
+                create(
+                    std::ptr::null_mut(),
+                    1,
+                    1,
+                    1,
+                    1,
+                    and_mask.as_ptr(),
+                    xor_mask.as_ptr(),
+                )
+            };
+            assert!(!icon.is_null());
+            icon as usize
+        }
+        Cleanup::DeleteObject => {
+            let module = unsafe { SystemModule::cached("gdi32.dll") }.unwrap();
+            type CreateBitmapFn =
+                unsafe extern "system" fn(i32, i32, u32, u32, *const c_void) -> *mut c_void;
+            let create: CreateBitmapFn =
+                unsafe { std::mem::transmute(module.export(c"CreateBitmap").unwrap()) };
+            let bmp = unsafe { create(2, 2, 1, 1, std::ptr::null()) };
+            assert!(!bmp.is_null());
+            bmp as usize
+        }
+        Cleanup::DeleteDC => {
+            let module = unsafe { SystemModule::cached("gdi32.dll") }.unwrap();
+            type CreateCompatibleDcFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+            let create: CreateCompatibleDcFn =
+                unsafe { std::mem::transmute(module.export(c"CreateCompatibleDC").unwrap()) };
+            let dc = unsafe { create(std::ptr::null_mut()) };
+            assert!(!dc.is_null());
+            dc as usize
+        }
+        Cleanup::CertCloseStore => {
+            let module = unsafe { SystemModule::cached("crypt32.dll") }.unwrap();
+            type CertOpenSystemStoreWFn =
+                unsafe extern "system" fn(usize, *const u16) -> *mut c_void;
+            let open: CertOpenSystemStoreWFn =
+                unsafe { std::mem::transmute(module.export(c"CertOpenSystemStoreW").unwrap()) };
+            let store = unsafe { open(0, w!("MY").as_ptr()) };
+            assert!(!store.is_null());
+            store as usize
+        }
+        Cleanup::UnmapViewOfFile => {
+            let mapping = unsafe {
+                CreateFileMappingW(INVALID_HANDLE_VALUE, None, PAGE_READWRITE, 0, 4096, None)
+            }
+            .unwrap();
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 4096) };
+            unsafe { CloseHandle(mapping) }.unwrap();
+            assert!(!view.Value.is_null());
+            view.Value as usize
+        }
+        Cleanup::NetApiBufferFree => {
+            let module = unsafe { SystemModule::cached("netapi32.dll") }.unwrap();
+            type NetApiBufferAllocateFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> u32;
+            let allocate: NetApiBufferAllocateFn =
+                unsafe { std::mem::transmute(module.export(c"NetApiBufferAllocate").unwrap()) };
+            let mut buffer = std::ptr::null_mut();
+            let status = unsafe { allocate(64, &mut buffer) };
+            assert_eq!(status, 0);
+            assert!(!buffer.is_null());
+            buffer as usize
+        }
         Cleanup::None => panic!("test resource must have a real cleanup"),
     };
     assert_ne!(raw, 0);
-    unsafe { OwnedResource::adopt(raw, kind) }.unwrap()
+    (unsafe { OwnedResource::adopt(raw, kind) }.unwrap(), context)
 }
 
 #[test]
@@ -592,9 +759,19 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
         Cleanup::CloseServiceHandle,
         Cleanup::CoTaskMemFree,
         Cleanup::CredFree,
+        Cleanup::CloseSocket,
+        Cleanup::FindClose,
+        Cleanup::DestroyWindow,
+        Cleanup::DestroyIcon,
+        Cleanup::DeleteObject,
+        Cleanup::DeleteDC,
+        Cleanup::CertCloseStore,
+        Cleanup::UnmapViewOfFile,
+        Cleanup::NetApiBufferFree,
     ] {
         for explicit in [false, true] {
-            let resource = allocated_resource(kind);
+            let (resource, _context) = allocated_resource_with_context(kind);
+            assert_eq!(resource.owner_thread().is_some(), kind.is_thread_affine());
             let raw = resource.raw();
             let alias = Arc::clone(&resource);
             reset();
@@ -616,13 +793,583 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
             );
         }
         reset();
-        unsafe { cleanup_owned_resource(0, kind) }.unwrap();
+        let sentinel = if kind == Cleanup::CloseSocket {
+            usize::MAX
+        } else {
+            0
+        };
+        unsafe { cleanup_owned_resource(sentinel, kind) }.unwrap();
         assert!(cleanups().is_empty());
     }
     let mut value = 123u32;
     unsafe { cleanup_owned_resource((&mut value as *mut u32) as usize, Cleanup::None) }.unwrap();
     assert_eq!(value, 123);
     assert!(cleanups().is_empty());
+}
+
+#[test]
+fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
+    for kind in [Cleanup::CloseHandle, Cleanup::FindClose] {
+        assert!(kind.is_invalid_sentinel(0));
+        assert!(kind.is_invalid_sentinel(usize::MAX));
+        assert!(unsafe { OwnedResource::adopt(0, kind) }.is_err());
+        assert!(unsafe { OwnedResource::adopt(usize::MAX, kind) }.is_err());
+        reset();
+        unsafe { cleanup_owned_resource(usize::MAX, kind) }.unwrap();
+        assert!(cleanups().is_empty());
+    }
+    // Winsock: 0 is a valid socket descriptor; only INVALID_SOCKET (usize::MAX) is invalid.
+    assert!(!Cleanup::CloseSocket.is_invalid_sentinel(0));
+    assert!(Cleanup::CloseSocket.is_invalid_sentinel(usize::MAX));
+    assert!(unsafe { OwnedResource::adopt(usize::MAX, Cleanup::CloseSocket) }.is_err());
+    reset();
+    unsafe { cleanup_owned_resource(usize::MAX, Cleanup::CloseSocket) }.unwrap();
+    assert!(cleanups().is_empty());
+
+    for kind in [
+        Cleanup::DestroyWindow,
+        Cleanup::DestroyIcon,
+        Cleanup::DeleteObject,
+        Cleanup::DeleteDC,
+        Cleanup::CertCloseStore,
+        Cleanup::UnmapViewOfFile,
+        Cleanup::NetApiBufferFree,
+    ] {
+        assert!(kind.is_invalid_sentinel(0));
+        assert!(unsafe { OwnedResource::adopt(0, kind) }.is_err());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        extern "system" fn invalid_sentinel() -> *mut c_void {
+            usize::MAX as *mut c_void
+        }
+        for (kind, protocol_kind, success_rule) in [
+            (
+                Cleanup::CloseSocket,
+                dynwinrt_win32_contracts::Cleanup::CloseSocket,
+                SuccessRule::ReturnValidSocket,
+            ),
+            (
+                Cleanup::FindClose,
+                dynwinrt_win32_contracts::Cleanup::FindClose,
+                SuccessRule::ReturnValidHandle,
+            ),
+            (
+                Cleanup::CloseHandle,
+                dynwinrt_win32_contracts::Cleanup::CloseHandle,
+                SuccessRule::ReturnValidHandle,
+            ),
+        ] {
+            // A buggy contract claiming Defined { Owned, Deliver } on INVALID_SOCKET /
+            // INVALID_HANDLE_VALUE must fail closed rather than adopting the sentinel.
+            let spec = CallPlanSpec {
+                dll: "kernel32.dll".into(),
+                entry_point: "GetLastError".into(),
+                parameters: Vec::new(),
+                return_type: Some(Type::Handle),
+                return_cleanup: kind,
+                success_rule: SuccessRule::Always,
+                capture_last_error: false,
+                calling_convention: CallingConvention::System,
+                parameter_aggregates: Vec::new(),
+                return_aggregate: None,
+            };
+            let contract = CallContract::current(
+                vec![ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                        cleanup: protocol_kind,
+                    }),
+                    on_failure: ResultPolicy::Undefined {},
+                    overrides: Vec::new(),
+                }],
+                Vec::new(),
+            );
+            let mut plan =
+                Arc::try_unwrap(unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap())
+                    .unwrap();
+            plan.function = invalid_sentinel as *const () as usize;
+            reset();
+            let err = unsafe { plan.invoke(&[]) }.unwrap_err();
+            assert!(err.message().contains("non-sentinel"), "{}", err.message());
+            assert!(cleanups().is_empty());
+
+            // ReturnValidSocket / ReturnValidHandle treats INVALID_SOCKET /
+            // INVALID_HANDLE_VALUE as failure and leaves Undefined as Value::Unavailable.
+            let valid_spec = CallPlanSpec {
+                dll: "kernel32.dll".into(),
+                entry_point: "GetLastError".into(),
+                parameters: Vec::new(),
+                return_type: Some(Type::Handle),
+                return_cleanup: kind,
+                success_rule,
+                capture_last_error: false,
+                calling_convention: CallingConvention::System,
+                parameter_aggregates: Vec::new(),
+                return_aggregate: None,
+            };
+            let valid_contract = CallContract::current(
+                vec![ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                        cleanup: protocol_kind,
+                    }),
+                    on_failure: ResultPolicy::Undefined {},
+                    overrides: Vec::new(),
+                }],
+                Vec::new(),
+            );
+            let mut valid_plan = Arc::try_unwrap(
+                unsafe { CallPlan::new_with_contract(valid_spec, valid_contract) }.unwrap(),
+            )
+            .unwrap();
+            valid_plan.function = invalid_sentinel as *const () as usize;
+            reset();
+            let outcome = unsafe { valid_plan.invoke(&[]) }.unwrap();
+            assert!(!outcome.succeeded);
+            assert!(matches!(outcome.return_value, Some(Value::Unavailable)));
+            assert!(cleanups().is_empty());
+        }
+    }
+}
+
+#[test]
+fn winsock_zero_descriptor_is_valid_owned_resource_and_runs_cleanup() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let context =
+        subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+
+    // Direct adoption of socket descriptor 0 succeeds and is distinguished from closed (None).
+    let zero_socket = unsafe { OwnedResource::adopt(0, Cleanup::CloseSocket) }.unwrap();
+    assert!(!zero_socket.is_closed());
+    assert_eq!(zero_socket.raw_value(), Some(0));
+    assert_eq!(zero_socket.raw(), 0);
+    {
+        let lease = zero_socket.lease(Cleanup::CloseSocket).unwrap();
+        assert_eq!(lease.raw(), 0);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        extern "system" fn accept_socket(sock: *mut c_void) -> u32 {
+            DISPATCHES.set(DISPATCHES.get() + 1);
+            if sock.is_null() { 0xCAFE } else { 0 }
+        }
+        let mut borrow_param = Parameter::input(Type::Handle, false);
+        borrow_param.resource_cleanup = Cleanup::CloseSocket;
+        let borrow_plan = super::tests::fake_plan(
+            accept_socket as *const () as usize,
+            vec![borrow_param],
+            Some(Type::U32),
+            vec![None],
+            None,
+        );
+        reset();
+        let outcome =
+            unsafe { borrow_plan.invoke(&[Value::Resource(Arc::clone(&zero_socket))]) }.unwrap();
+        assert!(matches!(outcome.return_value, Some(Value::U32(0xCAFE))));
+        assert_eq!(DISPATCHES.get(), 1);
+
+        // ReturnValidSocket returning 0 adopts descriptor 0 as a live OwnedResource.
+        extern "system" fn return_zero_socket() -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        let return_spec = CallPlanSpec {
+            dll: "kernel32.dll".into(),
+            entry_point: "GetLastError".into(),
+            parameters: Vec::new(),
+            return_type: Some(Type::Handle),
+            return_cleanup: Cleanup::CloseSocket,
+            success_rule: SuccessRule::ReturnValidSocket,
+            capture_last_error: false,
+            calling_convention: CallingConvention::System,
+            parameter_aggregates: Vec::new(),
+            return_aggregate: None,
+        };
+        let return_contract = CallContract::current(
+            vec![ResultContract {
+                target: ResultTarget::Return {},
+                on_success: ResultPolicy::delivered(ResultOwnership::Owned {
+                    cleanup: dynwinrt_win32_contracts::Cleanup::CloseSocket,
+                }),
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            }],
+            Vec::new(),
+        );
+        let mut return_plan = Arc::try_unwrap(
+            unsafe { CallPlan::new_with_contract(return_spec, return_contract) }.unwrap(),
+        )
+        .unwrap();
+        return_plan.function = return_zero_socket as *const () as usize;
+        let returned = unsafe { return_plan.invoke(&[]) }.unwrap();
+        assert!(returned.succeeded);
+        let adopted = returned
+            .return_value
+            .as_ref()
+            .unwrap()
+            .resource()
+            .expect("socket 0 must be adopted as a live OwnedResource");
+        assert!(!adopted.is_closed());
+        assert_eq!(adopted.raw_value(), Some(0));
+        assert_eq!(adopted.raw(), 0);
+        // Consuming socket 0 through a contract marks it closed (None) and prevents reuse.
+        extern "system" fn consume_zero_socket(sock: *mut c_void) -> i32 {
+            if sock.is_null() { 0 } else { -1 }
+        }
+        let mut consume_param = Parameter::input(Type::Handle, false);
+        consume_param.consumes_resource = true;
+        consume_param.resource_cleanup = Cleanup::CloseSocket;
+        let consume_plan = policy(
+            super::tests::fake_plan(
+                consume_zero_socket as *const () as usize,
+                vec![consume_param],
+                Some(Type::I32),
+                vec![None],
+                None,
+            ),
+            SuccessRule::ReturnZero,
+            Cleanup::None,
+        );
+        let consumed =
+            unsafe { consume_plan.invoke(&[Value::Resource(Arc::clone(adopted))]) }.unwrap();
+        assert!(consumed.succeeded);
+        assert!(adopted.is_closed());
+        assert_eq!(adopted.raw_value(), None);
+        assert!(
+            unsafe { consume_plan.invoke(&[Value::Resource(Arc::clone(adopted))]) }
+                .unwrap_err()
+                .message()
+                .contains("closed")
+        );
+    }
+
+    // Calling close() on socket descriptor 0 dispatches closesocket(0) rather
+    // than treating 0 as already closed.
+    reset();
+    let _ = zero_socket.close();
+    let recorded = cleanups();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].kind, Cleanup::CloseSocket);
+    assert_eq!(recorded[0].value, 0);
+    drop(zero_socket);
+    context.close().unwrap();
+}
+
+#[test]
+fn destroy_window_enforces_owner_thread_and_retains_handle_for_owner_retry() {
+    let (resource, _) = allocated_resource_with_context(Cleanup::DestroyWindow);
+    let raw = resource.raw();
+    assert_eq!(resource.owner_thread(), Some(std::thread::current().id()));
+
+    let foreign = Arc::clone(&resource);
+    std::thread::spawn(move || {
+        let error = foreign.close().unwrap_err();
+        assert_eq!(error.code(), HRESULT(0x8001010Eu32 as i32));
+        assert_eq!(foreign.raw(), raw);
+        assert!(!foreign.is_closed());
+    })
+    .join()
+    .unwrap();
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        extern "system" fn destroy_stub(_: *mut c_void) -> i32 {
+            DISPATCHES.set(DISPATCHES.get() + 1);
+            1
+        }
+        let parameter = Parameter {
+            consumes_resource: true,
+            resource_cleanup: Cleanup::DestroyWindow,
+            ..Parameter::input(Type::Handle, false)
+        };
+        let plan = policy(
+            super::tests::fake_plan(
+                destroy_stub as *const () as usize,
+                vec![parameter],
+                Some(Type::Bool32),
+                vec![None],
+                None,
+            ),
+            SuccessRule::ReturnNonZero,
+            Cleanup::None,
+        );
+        let foreign = Arc::clone(&resource);
+        let foreign_plan = Arc::clone(&plan);
+        std::thread::spawn(move || {
+            reset();
+            let err = unsafe { foreign_plan.invoke(&[Value::Resource(foreign)]) }.unwrap_err();
+            assert!(err.message().contains("thread-affine"), "{}", err.message());
+            assert_eq!(DISPATCHES.get(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    assert!(!resource.is_closed());
+    assert_eq!(resource.raw(), raw);
+    reset();
+    resource.close().unwrap();
+    assert!(resource.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::DestroyWindow,
+            value: raw,
+            succeeded: true
+        }]
+    );
+}
+
+#[test]
+fn destroy_window_close_and_exclusive_call_fail_fast_while_worker_holds_lease() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (resource, _) = allocated_resource_with_context(Cleanup::DestroyWindow);
+    let raw = resource.raw();
+    let (leased_tx, leased_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let worker_resource = Arc::clone(&resource);
+    let worker = std::thread::spawn(move || {
+        let lease = worker_resource.lease(Cleanup::DestroyWindow).unwrap();
+        assert_eq!(lease.raw(), raw);
+        leased_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        drop(lease);
+    });
+
+    leased_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Owner thread must fail fast instead of blocking on the condvar while a
+    // worker holds a shared lease (e.g., across synchronous SendMessageW).
+    let close_err = resource.close().unwrap_err();
+    assert_eq!(close_err.code(), HRESULT(0x800700AAu32 as i32));
+    assert!(!resource.is_closed());
+    assert_eq!(resource.raw(), raw);
+
+    let consume_err = resource.lock_for_call(ResourceAccess::Consume).unwrap_err();
+    assert!(
+        consume_err.message().contains("borrow lease"),
+        "{}",
+        consume_err.message()
+    );
+
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+
+    reset();
+    resource.close().unwrap();
+    assert!(resource.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::DestroyWindow,
+            value: raw,
+            succeeded: true
+        }]
+    );
+}
+
+#[test]
+fn fallible_new_cleanups_retain_handle_on_failure_for_retry() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _ws = subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+    for kind in [
+        Cleanup::CloseSocket,
+        Cleanup::FindClose,
+        Cleanup::DestroyWindow,
+        Cleanup::DestroyIcon,
+        Cleanup::DeleteObject,
+        Cleanup::DeleteDC,
+        Cleanup::UnmapViewOfFile,
+    ] {
+        // Deliberately invalid nonzero handle value; cleanup fails and must retain handle.
+        let bogus = 0x0BAD_F00Dusize;
+        let resource = unsafe { OwnedResource::adopt(bogus, kind) }.unwrap();
+        reset();
+        let err = resource.close().unwrap_err();
+        assert!(err.code().is_err(), "{kind:?} returned non-error {err:?}");
+        assert_eq!(resource.raw(), bogus, "{kind:?} lost handle on failure");
+        assert!(!resource.is_closed());
+        // Disarm Drop by manually clearing via a valid failure log check: Drop logs best-effort.
+        drop(resource);
+    }
+}
+
+#[test]
+fn close_socket_resource_retains_winsock_until_closed_after_context_close() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 0);
+    // Adopting an owned SOCKET without an active Winsock subsystem fails closed.
+    assert!(
+        unsafe { OwnedResource::adopt(0x1234, Cleanup::CloseSocket) }
+            .unwrap_err()
+            .message()
+            .contains("Winsock")
+    );
+
+    let context =
+        subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 1);
+
+    let module = unsafe { SystemModule::cached("ws2_32.dll") }.unwrap();
+    let socket_fn: unsafe extern "system" fn(i32, i32, i32) -> usize =
+        unsafe { std::mem::transmute(module.export(c"socket").unwrap()) };
+    let raw = unsafe { socket_fn(2, 1, 6) };
+    assert_ne!(raw, usize::MAX);
+    let socket = unsafe { OwnedResource::adopt(raw, Cleanup::CloseSocket) }.unwrap();
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 2);
+
+    // Closing SubsystemContext while the owned socket is live keeps Winsock active.
+    context.close().unwrap();
+    assert!(context.closed());
+    assert!(subsystem::is_active(subsystem::SubsystemKind::Winsock));
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 1);
+
+    // Closing the socket succeeds while Winsock is still retained, then runs WSACleanup.
+    reset();
+    socket.close().unwrap();
+    assert!(socket.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::CloseSocket,
+            value: raw,
+            succeeded: true,
+        }]
+    );
+    assert!(!subsystem::is_active(subsystem::SubsystemKind::Winsock));
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 0);
+}
+
+#[test]
+fn destroy_window_close_releases_lock_before_synchronous_wm_destroy_callback() {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WNDCLASSEXW};
+    use windows::core::{PCWSTR, w};
+
+    thread_local! {
+        static ACTIVE_RESOURCE: RefCell<Option<Arc<OwnedResource>>> = const { RefCell::new(None) };
+        static WM_DESTROY_OBSERVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_DESTROY {
+            ACTIVE_RESOURCE.with(|slot| {
+                if let Some(resource) = slot.borrow().as_ref() {
+                    // Synchronous callback during DestroyWindow must not deadlock on OwnedResource.
+                    assert!(!resource.is_closed());
+                    assert_eq!(resource.raw(), hwnd as usize);
+                    let reentrant_close = resource.close().unwrap_err();
+                    assert_eq!(reentrant_close.code(), HRESULT(0x800700AAu32 as i32));
+                    assert!(resource.lease(Cleanup::DestroyWindow).is_err());
+
+                    // Joining a worker thread that attempts close()/lease()/async_lease()
+                    // while DestroyWindow is Closing must fail fast without deadlocking:
+                    // close() must return RPC_E_WRONG_THREAD immediately.
+                    let foreign = Arc::clone(resource);
+                    std::thread::spawn(move || {
+                        let wrong_thread = foreign.close().unwrap_err();
+                        assert_eq!(wrong_thread.code(), HRESULT(0x8001010Eu32 as i32));
+                        assert!(foreign.lease(Cleanup::DestroyWindow).is_err());
+                        assert!(foreign.async_lease(Cleanup::DestroyWindow).is_err());
+                    })
+                    .join()
+                    .unwrap();
+
+                    WM_DESTROY_OBSERVED.set(true);
+                }
+            });
+        }
+        let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+        let def_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize =
+            unsafe { std::mem::transmute(module.export(c"DefWindowProcW").unwrap()) };
+        unsafe { def_proc(hwnd, msg, wparam, lparam) }
+    }
+
+    let user32 = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+    type RegisterClassExWFn = unsafe extern "system" fn(*const WNDCLASSEXW) -> u16;
+    type UnregisterClassWFn = unsafe extern "system" fn(*const u16, *mut c_void) -> i32;
+    type CreateWindowExWFn = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+    ) -> *mut c_void;
+    let register: RegisterClassExWFn =
+        unsafe { std::mem::transmute(user32.export(c"RegisterClassExW").unwrap()) };
+    let unregister: UnregisterClassWFn =
+        unsafe { std::mem::transmute(user32.export(c"UnregisterClassW").unwrap()) };
+    let create: CreateWindowExWFn =
+        unsafe { std::mem::transmute(user32.export(c"CreateWindowExW").unwrap()) };
+
+    let class_name: Vec<u16> = format!(
+        "DynWinRtDestroyReentry_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(unsafe { std::mem::transmute(wnd_proc as *const ()) }),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    let atom = unsafe { register(&wc) };
+    assert_ne!(atom, 0, "RegisterClassExW failed");
+
+    let hwnd = unsafe {
+        create(
+            0,
+            class_name.as_ptr(),
+            w!("reentry-test").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            (-3isize) as *mut c_void, // HWND_MESSAGE
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+
+    let resource = unsafe { OwnedResource::adopt(hwnd as usize, Cleanup::DestroyWindow) }.unwrap();
+    WM_DESTROY_OBSERVED.set(false);
+    ACTIVE_RESOURCE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&resource)));
+
+    resource.close().unwrap();
+
+    ACTIVE_RESOURCE.with(|slot| *slot.borrow_mut() = None);
+    unsafe { unregister(class_name.as_ptr(), std::ptr::null_mut()) };
+    assert!(WM_DESTROY_OBSERVED.get(), "WM_DESTROY callback did not run");
+    assert!(resource.is_closed());
+    assert_eq!(resource.raw(), 0);
 }
 
 struct CloseProtection(Arc<OwnedResource>);
@@ -944,6 +1691,7 @@ fn invalid_plan_contracts_fail_before_module_loading_or_native_dispatch() {
         },
         |spec| spec.success_rule = SuccessRule::HResultSucceeded,
         |spec| spec.success_rule = SuccessRule::ReturnValidHandle,
+        |spec| spec.success_rule = SuccessRule::ReturnValidSocket,
         |spec| {
             spec.return_type = Some(Type::F64);
             spec.success_rule = SuccessRule::ReturnNonZero;

@@ -13,15 +13,28 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
-    OVERLAPPED_0_0, PostQueuedCompletionStatus,
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    FILE_NOTIFY_CHANGE, ReadDirectoryChangesW, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
+    GetQueuedCompletionStatus, OVERLAPPED, OVERLAPPED_0_0, PostQueuedCompletionStatus,
+};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
 
 use super::{Cleanup, OwnedResource, OwnedResourceAsyncLease};
+
+windows_link::link!("kernel32.dll" "system" "ConnectNamedPipe" fn connect_named_pipe_raw(
+    hnamedpipe: HANDLE,
+    lpoverlapped: *mut OVERLAPPED,
+) -> i32);
+windows_link::link!("kernel32.dll" "system" "WaitCommEvent" fn wait_comm_event_raw(
+    hfile: HANDLE,
+    lpevtmask: *mut u32,
+    lpoverlapped: *mut OVERLAPPED,
+) -> i32);
 
 pub const COMPLETION_WORKERS_MAX: usize = 4;
 pub const MAX_PENDING_OPERATIONS: usize = 1024;
@@ -32,6 +45,7 @@ const ERROR_IO_PENDING: u32 = 997;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_PIPE_CONNECTED: u32 = 535;
 const ERROR_NOT_FOUND: u32 = 1168;
 const WAIT_TIMEOUT: u32 = 258;
 const COMPLETION_WAIT_TIMEOUT_MS: u32 = 100;
@@ -40,6 +54,23 @@ const COMPLETION_WAIT_TIMEOUT_MS: u32 = 100;
 pub enum IoKind {
     Read,
     Write,
+    ConnectNamedPipe,
+    DeviceIoControl,
+    ReadDirectoryChanges,
+    WaitCommEvent,
+}
+
+impl IoKind {
+    const fn native_function_name(self) -> &'static str {
+        match self {
+            Self::Read => "ReadFile",
+            Self::Write => "WriteFile",
+            Self::ConnectNamedPipe => "ConnectNamedPipe",
+            Self::DeviceIoControl => "DeviceIoControl",
+            Self::ReadDirectoryChanges => "ReadDirectoryChangesW",
+            Self::WaitCommEvent => "WaitCommEvent",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +157,15 @@ impl OperationState {
 #[derive(Clone)]
 pub struct IoCancellation(Arc<OperationState>);
 
+impl fmt::Debug for IoCancellation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("IoCancellation")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
 impl IoCancellation {
     fn new() -> Self {
         Self(Arc::new(OperationState {
@@ -209,10 +249,120 @@ impl Drop for CapacityPermit {
     }
 }
 
+enum IoBuffer {
+    Bytes(Vec<u8>),
+    /// 4-byte aligned backing required by `ReadDirectoryChangesW` (`FILE_NOTIFY_INFORMATION`).
+    AlignedU32 {
+        words: Vec<u32>,
+        byte_len: usize,
+    },
+}
+
+impl IoBuffer {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(bytes) => bytes.as_slice(),
+            Self::AlignedU32 { words, byte_len } => unsafe {
+                std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), *byte_len)
+            },
+        }
+    }
+
+    fn as_mut_ptr_and_len(&mut self) -> (*mut u8, usize) {
+        match self {
+            Self::Bytes(bytes) => (bytes.as_mut_ptr(), bytes.len()),
+            Self::AlignedU32 { words, byte_len } => (words.as_mut_ptr().cast::<u8>(), *byte_len),
+        }
+    }
+
+    #[cfg(test)]
+    fn as_ptr(&self) -> *const u8 {
+        self.as_slice().as_ptr()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+/// Owned manual-reset Win32 event handle attached to `OVERLAPPED.hEvent` for
+/// `WaitCommEvent` (with low bit 0 so IOCP completion packets still queue) and
+/// closed strictly after IOCP retirement.
+struct ManualResetEvent(HANDLE);
+
+// Win32 event HANDLEs are process-wide kernel handles safe to transfer across threads.
+unsafe impl Send for ManualResetEvent {}
+
+impl ManualResetEvent {
+    fn new() -> IoResult<Self> {
+        let handle = unsafe { CreateEventW(None, true, false, None) }.map_err(|error| {
+            IoError::new(format!(
+                "CreateEventW failed for WaitCommEvent OVERLAPPED.hEvent: {error}"
+            ))
+        })?;
+        if handle.is_invalid() || ((handle.0 as usize) & 1) != 0 {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(IoError::new(
+                "CreateEventW returned an invalid manual-reset event handle",
+            ));
+        }
+        Ok(Self(handle))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for ManualResetEvent {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { CloseHandle(self.0) } {
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WaitCommEvent OVERLAPPED.hEvent CloseHandle failed: {error}"
+            );
+        }
+    }
+}
+
+enum IoParams {
+    ReadWrite,
+    ConnectNamedPipe,
+    DeviceIoControl {
+        io_control_code: u32,
+        input: Vec<u8>,
+    },
+    ReadDirectoryChanges {
+        watch_subtree: bool,
+        notify_filter: u32,
+    },
+    WaitCommEvent {
+        event: ManualResetEvent,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SyscallParams {
+    ReadWrite,
+    ConnectNamedPipe,
+    DeviceIoControl {
+        io_control_code: u32,
+        in_ptr: *const c_void,
+        in_len: u32,
+    },
+    ReadDirectoryChanges {
+        watch_subtree: bool,
+        notify_filter: u32,
+    },
+    WaitCommEvent,
+}
+
 struct IoStorage {
     kind: IoKind,
     lease: OwnedResourceAsyncLease,
-    buffer: Vec<u8>,
+    buffer: IoBuffer,
+    params: IoParams,
+    event_mask: u32,
     _permit: CapacityPermit,
 }
 
@@ -262,7 +412,13 @@ impl IoCompletion {
     }
 
     pub fn buffer(&self) -> &[u8] {
-        &self.storage.buffer
+        self.storage.buffer.as_slice()
+    }
+
+    /// Returns the pinned `DWORD` event mask written by `WaitCommEvent`, or
+    /// `None` for other operation kinds.
+    pub fn event_mask(&self) -> Option<u32> {
+        (self.storage.kind == IoKind::WaitCommEvent).then_some(self.storage.event_mask)
     }
 }
 
@@ -621,7 +777,7 @@ impl IocpRuntime {
         length: usize,
         offset: u64,
     ) -> IoResult<PreparedIo> {
-        self.prepare(resource, IoKind::Read, length, &[], offset)
+        self.prepare_read_write(resource, IoKind::Read, length, &[], offset)
     }
 
     /// Takes an immediate native snapshot; no caller-owned buffer is retained
@@ -632,17 +788,229 @@ impl IocpRuntime {
         bytes: &[u8],
         offset: u64,
     ) -> IoResult<PreparedIo> {
-        self.prepare(resource, IoKind::Write, bytes.len(), bytes, offset)
+        self.prepare_read_write(resource, IoKind::Write, bytes.len(), bytes, offset)
     }
 
-    fn prepare(
+    /// Prepares an overlapped `ConnectNamedPipe` operation on a server pipe
+    /// handle opened with `FILE_FLAG_OVERLAPPED`.
+    pub fn prepare_connect_named_pipe(
         self: &Arc<Self>,
         resource: &Arc<OwnedResource>,
-        kind: IoKind,
-        length: usize,
-        bytes: &[u8],
-        offset: u64,
     ) -> IoResult<PreparedIo> {
+        let (lease, permit) = self.acquire_handle_and_permit(resource, 0)?;
+        Ok(PreparedIo {
+            runtime: Arc::clone(self),
+            storage: IoStorage {
+                kind: IoKind::ConnectNamedPipe,
+                lease,
+                buffer: IoBuffer::Bytes(Vec::new()),
+                params: IoParams::ConnectNamedPipe,
+                event_mask: 0,
+                _permit: permit,
+            },
+            offset: 0,
+            cancellation: IoCancellation::new(),
+        })
+    }
+
+    /// Submits an overlapped `ConnectNamedPipe` operation. When a client is
+    /// already connected (`ERROR_PIPE_CONNECTED`), completes inline with
+    /// `Ok(0)` without expecting an IOCP packet.
+    pub fn submit_connect_named_pipe(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        token: u64,
+        completions: Sender<IoCompletion>,
+    ) -> IoResult<(Submission, IoCancellation)> {
+        let prepared = self.prepare_connect_named_pipe(resource)?;
+        let cancellation = prepared.cancellation();
+        let submission = prepared.submit(token, completions)?;
+        Ok((submission, cancellation))
+    }
+
+    /// Prepares an overlapped `DeviceIoControl` with pinned private snapshots
+    /// of both input and output buffers retained until IOCP retirement.
+    ///
+    /// # Safety
+    ///
+    /// Generic `DeviceIoControl` accepts arbitrary driver-defined IOCTL codes
+    /// whose input/output layouts may embed nested user-mode pointers or handle
+    /// contracts that top-level byte copying cannot validate or pin. The caller
+    /// must ensure `io_control_code`, `input`, and `output_length` satisfy the
+    /// target device driver's ABI contract and that `input` does not contain
+    /// embedded user-mode pointers whose pointees could be invalidated before
+    /// the returned `IoCompletion` is received.
+    pub unsafe fn prepare_device_io_control(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        io_control_code: u32,
+        input: &[u8],
+        output_length: usize,
+    ) -> IoResult<PreparedIo> {
+        let total_bytes = input
+            .len()
+            .checked_add(output_length)
+            .ok_or_else(|| IoError::new("IOCP operation Buffer accounting overflow"))?;
+        let (lease, permit) = self.acquire_handle_and_permit(resource, total_bytes)?;
+        let mut pinned_input = Vec::new();
+        pinned_input
+            .try_reserve_exact(input.len())
+            .map_err(|_| IoError::new("Unable to allocate private DeviceIoControl input buffer"))?;
+        pinned_input.extend_from_slice(input);
+        let mut output = Vec::new();
+        output.try_reserve_exact(output_length).map_err(|_| {
+            IoError::new("Unable to allocate private DeviceIoControl output buffer")
+        })?;
+        output.resize(output_length, 0);
+        Ok(PreparedIo {
+            runtime: Arc::clone(self),
+            storage: IoStorage {
+                kind: IoKind::DeviceIoControl,
+                lease,
+                buffer: IoBuffer::Bytes(output),
+                params: IoParams::DeviceIoControl {
+                    io_control_code,
+                    input: pinned_input,
+                },
+                event_mask: 0,
+                _permit: permit,
+            },
+            offset: 0,
+            cancellation: IoCancellation::new(),
+        })
+    }
+
+    /// Submits an overlapped `DeviceIoControl` operation with pinned input and
+    /// output buffers.
+    ///
+    /// # Safety
+    ///
+    /// Same IOCTL buffer contract and nested-pointer lifetime obligations as
+    /// [`Self::prepare_device_io_control`].
+    pub unsafe fn submit_device_io_control(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        io_control_code: u32,
+        input: &[u8],
+        output_length: usize,
+        token: u64,
+        completions: Sender<IoCompletion>,
+    ) -> IoResult<(Submission, IoCancellation)> {
+        let prepared = unsafe {
+            self.prepare_device_io_control(resource, io_control_code, input, output_length)
+        }?;
+        let cancellation = prepared.cancellation();
+        let submission = prepared.submit(token, completions)?;
+        Ok((submission, cancellation))
+    }
+
+    /// Prepares an overlapped `ReadDirectoryChangesW` watch with a pinned
+    /// DWORD-aligned output buffer.
+    pub fn prepare_read_directory_changes(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        buffer_length: usize,
+        watch_subtree: bool,
+        notify_filter: u32,
+    ) -> IoResult<PreparedIo> {
+        if buffer_length == 0 {
+            return Err(IoError::new(
+                "ReadDirectoryChangesW requires a non-empty output buffer",
+            ));
+        }
+        let (lease, permit) = self.acquire_handle_and_permit(resource, buffer_length)?;
+        let word_count = buffer_length.div_ceil(size_of::<u32>());
+        let mut words = Vec::new();
+        words.try_reserve_exact(word_count).map_err(|_| {
+            IoError::new("Unable to allocate private ReadDirectoryChangesW output buffer")
+        })?;
+        words.resize(word_count, 0u32);
+        Ok(PreparedIo {
+            runtime: Arc::clone(self),
+            storage: IoStorage {
+                kind: IoKind::ReadDirectoryChanges,
+                lease,
+                buffer: IoBuffer::AlignedU32 {
+                    words,
+                    byte_len: buffer_length,
+                },
+                params: IoParams::ReadDirectoryChanges {
+                    watch_subtree,
+                    notify_filter,
+                },
+                event_mask: 0,
+                _permit: permit,
+            },
+            offset: 0,
+            cancellation: IoCancellation::new(),
+        })
+    }
+
+    /// Submits an overlapped `ReadDirectoryChangesW` watch on an overlapped
+    /// directory handle.
+    pub fn submit_read_directory_changes(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        buffer_length: usize,
+        watch_subtree: bool,
+        notify_filter: u32,
+        token: u64,
+        completions: Sender<IoCompletion>,
+    ) -> IoResult<(Submission, IoCancellation)> {
+        let prepared = self.prepare_read_directory_changes(
+            resource,
+            buffer_length,
+            watch_subtree,
+            notify_filter,
+        )?;
+        let cancellation = prepared.cancellation();
+        let submission = prepared.submit(token, completions)?;
+        Ok((submission, cancellation))
+    }
+
+    /// Prepares an overlapped `WaitCommEvent` with pinned `u32` event mask
+    /// storage and a dedicated manual-reset `OVERLAPPED.hEvent` retained until
+    /// IOCP retirement.
+    pub fn prepare_wait_comm_event(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+    ) -> IoResult<PreparedIo> {
+        let (lease, permit) = self.acquire_handle_and_permit(resource, 0)?;
+        let event = ManualResetEvent::new()?;
+        Ok(PreparedIo {
+            runtime: Arc::clone(self),
+            storage: IoStorage {
+                kind: IoKind::WaitCommEvent,
+                lease,
+                buffer: IoBuffer::Bytes(Vec::new()),
+                params: IoParams::WaitCommEvent { event },
+                event_mask: 0,
+                _permit: permit,
+            },
+            offset: 0,
+            cancellation: IoCancellation::new(),
+        })
+    }
+
+    /// Submits an overlapped `WaitCommEvent` operation with pinned `u32` event
+    /// mask storage.
+    pub fn submit_wait_comm_event(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        token: u64,
+        completions: Sender<IoCompletion>,
+    ) -> IoResult<(Submission, IoCancellation)> {
+        let prepared = self.prepare_wait_comm_event(resource)?;
+        let cancellation = prepared.cancellation();
+        let submission = prepared.submit(token, completions)?;
+        Ok((submission, cancellation))
+    }
+
+    fn acquire_handle_and_permit(
+        &self,
+        resource: &Arc<OwnedResource>,
+        buffer_bytes: usize,
+    ) -> IoResult<(OwnedResourceAsyncLease, CapacityPermit)> {
         if self.core.shutting_down.load(Ordering::Acquire) {
             return Err(IoError::new("IOCP runtime is shutting down"));
         }
@@ -651,14 +1019,26 @@ impl IocpRuntime {
                 "OVERLAPPED I/O requires a CloseHandle resource",
             ));
         }
-        validate_operation_buffer(length)?;
-        let permit = CapacityPermit::acquire(&self.core.capacity, length)?;
+        validate_operation_buffer(buffer_bytes)?;
+        let permit = CapacityPermit::acquire(&self.core.capacity, buffer_bytes)?;
         let lease = resource
             .async_lease(Cleanup::CloseHandle)
             .map_err(|error| IoError::new(error.message()))?;
         if lease.raw() == usize::MAX {
             return Err(IoError::new("OVERLAPPED I/O requires a valid file HANDLE"));
         }
+        Ok((lease, permit))
+    }
+
+    fn prepare_read_write(
+        self: &Arc<Self>,
+        resource: &Arc<OwnedResource>,
+        kind: IoKind,
+        length: usize,
+        bytes: &[u8],
+        offset: u64,
+    ) -> IoResult<PreparedIo> {
+        let (lease, permit) = self.acquire_handle_and_permit(resource, length)?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(length)
@@ -666,13 +1046,16 @@ impl IocpRuntime {
         match kind {
             IoKind::Read => buffer.resize(length, 0),
             IoKind::Write => buffer.extend_from_slice(bytes),
+            _ => unreachable!("prepare_read_write handles only Read/Write"),
         }
         Ok(PreparedIo {
             runtime: Arc::clone(self),
             storage: IoStorage {
                 kind,
                 lease,
-                buffer,
+                buffer: IoBuffer::Bytes(buffer),
+                params: IoParams::ReadWrite,
+                event_mask: 0,
                 _permit: permit,
             },
             offset,
@@ -805,6 +1188,13 @@ impl IocpCore {
             .lease
             .completion_modes()
             .map_err(|error| IoError::new(error.message()))?;
+        if task.storage.kind == IoKind::ReadDirectoryChanges
+            && completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0
+        {
+            return Err(IoError::new(
+                "ReadDirectoryChangesW does not support FILE_SKIP_COMPLETION_PORT_ON_SUCCESS because Win32 conflates STATUS_PENDING and synchronous completion",
+            ));
+        }
         if task.cancellation.is_cancelled() {
             return Err(IoError::new("OVERLAPPED operation was aborted"));
         }
@@ -814,6 +1204,11 @@ impl IocpCore {
             Offset: task.offset as u32,
             OffsetHigh: (task.offset >> 32) as u32,
         };
+        if let IoParams::WaitCommEvent { event } = &task.storage.params {
+            // WaitCommEvent requires a valid manual-reset event in OVERLAPPED.hEvent;
+            // low bit stays 0 so IOCP completion packets continue to queue normally.
+            overlapped.hEvent = event.handle();
+        }
         let cancellation = task.cancellation.clone();
         let mut operation = Box::new(NativeOperation {
             overlapped,
@@ -825,12 +1220,40 @@ impl IocpCore {
         operation.storage.lease.mark_active();
         let raw = Box::into_raw(operation);
         let overlapped_ptr = unsafe { std::ptr::addr_of_mut!((*raw).overlapped) };
-        let (buf_ptr, buf_len, kind) = unsafe {
+        let (buf_ptr, buf_len, kind, params_snapshot, event_mask_ptr) = unsafe {
             let storage = std::ptr::addr_of_mut!((*raw).storage);
+            let (buf_ptr, buf_len) = (*storage).buffer.as_mut_ptr_and_len();
+            let event_mask_ptr = std::ptr::addr_of_mut!((*storage).event_mask);
+            let params_snapshot = match &(*storage).params {
+                IoParams::ReadWrite => SyscallParams::ReadWrite,
+                IoParams::ConnectNamedPipe => SyscallParams::ConnectNamedPipe,
+                IoParams::DeviceIoControl {
+                    io_control_code,
+                    input,
+                } => SyscallParams::DeviceIoControl {
+                    io_control_code: *io_control_code,
+                    in_ptr: if input.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        input.as_ptr().cast()
+                    },
+                    in_len: input.len() as u32,
+                },
+                IoParams::ReadDirectoryChanges {
+                    watch_subtree,
+                    notify_filter,
+                } => SyscallParams::ReadDirectoryChanges {
+                    watch_subtree: *watch_subtree,
+                    notify_filter: *notify_filter,
+                },
+                IoParams::WaitCommEvent { .. } => SyscallParams::WaitCommEvent,
+            };
             (
-                (*storage).buffer.as_mut_ptr(),
-                (*storage).buffer.len(),
+                buf_ptr,
+                buf_len,
                 (*storage).kind,
+                params_snapshot,
+                event_mask_ptr,
             )
         };
         let key = overlapped_ptr as usize;
@@ -873,26 +1296,90 @@ impl IocpCore {
         #[cfg(test)]
         self.run_before_io_hook(token);
 
-        let result = unsafe {
-            match kind {
-                IoKind::Read => ReadFile(
+        let error = unsafe {
+            match (kind, params_snapshot) {
+                (IoKind::Read, SyscallParams::ReadWrite) => ReadFile(
                     HANDLE(handle as *mut c_void),
                     Some(std::slice::from_raw_parts_mut(buf_ptr, buf_len)),
                     None,
                     Some(overlapped_ptr),
-                ),
-                IoKind::Write => WriteFile(
+                )
+                .err()
+                .map(|error| win32_error_code(&error)),
+                (IoKind::Write, SyscallParams::ReadWrite) => WriteFile(
                     HANDLE(handle as *mut c_void),
                     Some(std::slice::from_raw_parts(buf_ptr, buf_len)),
                     None,
                     Some(overlapped_ptr),
-                ),
+                )
+                .err()
+                .map(|error| win32_error_code(&error)),
+                (IoKind::ConnectNamedPipe, SyscallParams::ConnectNamedPipe) => {
+                    if connect_named_pipe_raw(HANDLE(handle as *mut c_void), overlapped_ptr) != 0 {
+                        None
+                    } else {
+                        Some(GetLastError().0)
+                    }
+                }
+                (
+                    IoKind::DeviceIoControl,
+                    SyscallParams::DeviceIoControl {
+                        io_control_code,
+                        in_ptr,
+                        in_len,
+                    },
+                ) => DeviceIoControl(
+                    HANDLE(handle as *mut c_void),
+                    io_control_code,
+                    (in_len != 0).then_some(in_ptr),
+                    in_len,
+                    (buf_len != 0).then_some(buf_ptr.cast()),
+                    buf_len as u32,
+                    None,
+                    Some(overlapped_ptr),
+                )
+                .err()
+                .map(|error| win32_error_code(&error)),
+                (
+                    IoKind::ReadDirectoryChanges,
+                    SyscallParams::ReadDirectoryChanges {
+                        watch_subtree,
+                        notify_filter,
+                    },
+                ) => ReadDirectoryChangesW(
+                    HANDLE(handle as *mut c_void),
+                    buf_ptr.cast(),
+                    buf_len as u32,
+                    watch_subtree,
+                    FILE_NOTIFY_CHANGE(notify_filter),
+                    None,
+                    Some(overlapped_ptr),
+                    None,
+                )
+                .err()
+                .map(|error| win32_error_code(&error)),
+                (IoKind::WaitCommEvent, SyscallParams::WaitCommEvent) => {
+                    if wait_comm_event_raw(
+                        HANDLE(handle as *mut c_void),
+                        event_mask_ptr,
+                        overlapped_ptr,
+                    ) != 0
+                    {
+                        None
+                    } else {
+                        Some(GetLastError().0)
+                    }
+                }
+                _ => unreachable!("IoKind must match IoParams"),
             }
         };
-        let error = result.err().map(|error| win32_error_code(&error));
         let expects_packet = match error {
             Some(code) if code != ERROR_IO_PENDING => false,
-            None if completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 => false,
+            None if kind != IoKind::ReadDirectoryChanges
+                && completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 =>
+            {
+                false
+            }
             _ => true,
         };
         submitting_guard.set_expects_packet(expects_packet);
@@ -913,7 +1400,7 @@ impl IocpCore {
             submitting_guard.disarm();
             debug_assert!(
                 stashed.is_none(),
-                "synchronous ReadFile/WriteFile failure must not queue an IOCP packet"
+                "synchronous OVERLAPPED failure/inline completion must not queue an IOCP packet"
             );
             self.remove_entry(key, &entry);
             let mut operation = unsafe { entry.reclaim() };
@@ -921,21 +1408,20 @@ impl IocpCore {
                 operation.deliver(completed.transferred, completed.error);
                 return Ok(Submission::CompletionPacket);
             }
-            if is_read_eof(kind, error) {
+            if (kind == IoKind::ConnectNamedPipe && error == ERROR_PIPE_CONNECTED)
+                || is_read_eof(kind, error)
+            {
                 operation.deliver(0, None);
                 return Ok(Submission::Inline);
             }
             operation.deactivate();
-            return Err(IoError::native(
-                match kind {
-                    IoKind::Read => "ReadFile",
-                    IoKind::Write => "WriteFile",
-                },
-                error,
-            ));
+            return Err(IoError::native(kind.native_function_name(), error));
         }
 
-        if error.is_none() && completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 {
+        if error.is_none()
+            && kind != IoKind::ReadDirectoryChanges
+            && completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0
+        {
             let mut transferred = 0;
             let result = unsafe {
                 GetOverlappedResult(
@@ -970,7 +1456,7 @@ impl IocpCore {
             return Ok(Submission::Inline);
         }
 
-        let submission = if error.is_some() {
+        let submission = if error.is_some() || kind == IoKind::ReadDirectoryChanges {
             Submission::Pending
         } else {
             Submission::CompletionPacket

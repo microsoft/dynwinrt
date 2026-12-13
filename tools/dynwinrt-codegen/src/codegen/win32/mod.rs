@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn by_value_inout_handle_remains_a_direct_input() {
-        let mut function = synthetic_function("FindClose");
+        let mut function = synthetic_function("SyntheticByValueInOutHandle");
         function.parameters.push(RawParameter {
             name: "hFindFile".into(),
             typ: RawType {

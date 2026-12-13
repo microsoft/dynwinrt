@@ -1527,15 +1527,18 @@ fn render_pod_struct_dts(
     ));
 }
 
-fn handle_input_dts_type(name: &str) -> String {
+fn handle_input_tag_union(name: &str) -> String {
     match name {
         "HGDIOBJ" => {
-            "DynWin32HandleInput<'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'>"
-                .into()
+            "'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'".into()
         }
-        "HMODULE" | "HINSTANCE" => "DynWin32HandleInput<'HMODULE' | 'HINSTANCE'>".into(),
-        _ => format!("DynWin32HandleInput<'{name}'>"),
+        "HMODULE" | "HINSTANCE" => "'HMODULE' | 'HINSTANCE'".into(),
+        _ => format!("'{name}'"),
     }
+}
+
+fn handle_input_dts_type(name: &str) -> String {
+    format!("DynWin32HandleInput<{}>", handle_input_tag_union(name))
 }
 
 fn collect_handle_alias(typ: &SurfaceType, handles: &mut BTreeSet<String>) {
@@ -1655,7 +1658,9 @@ fn dts_type(typ: &SurfaceType) -> String {
         SurfaceType::MultiString(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | readonly string[] | Buffer | Uint8Array".into()
         }
-        SurfaceType::ManagedResource(Some(name)) => format!("DynWin32Resource<'{name}'>"),
+        SurfaceType::ManagedResource(Some(name)) => {
+            format!("DynWin32Resource<{}>", handle_input_tag_union(name))
+        }
         SurfaceType::ManagedResource(None) => "DynWin32Resource".into(),
         SurfaceType::Resource(Some(name)) => format!("DynWin32Resource<'{name}'> | null"),
         SurfaceType::Resource(None) => "DynWin32Resource | null".into(),
@@ -2062,6 +2067,15 @@ fn cleanup_name(cleanup: Cleanup) -> &'static str {
         Cleanup::CloseServiceHandle => "closeServiceHandle",
         Cleanup::CoTaskMemFree => "coTaskMemFree",
         Cleanup::CredFree => "credFree",
+        Cleanup::CloseSocket => "closeSocket",
+        Cleanup::FindClose => "findClose",
+        Cleanup::DestroyWindow => "destroyWindow",
+        Cleanup::DestroyIcon => "destroyIcon",
+        Cleanup::DeleteObject => "deleteObject",
+        Cleanup::DeleteDC => "deleteDC",
+        Cleanup::CertCloseStore => "certCloseStore",
+        Cleanup::UnmapViewOfFile => "unmapViewOfFile",
+        Cleanup::NetApiBufferFree => "netApiBufferFree",
     }
 }
 
@@ -2074,6 +2088,7 @@ fn success_name(success: super::ir::SuccessRule) -> &'static str {
         super::ir::SuccessRule::HResultSucceeded => "hresult",
         super::ir::SuccessRule::SignedNonNegative => "nonnegative",
         super::ir::SuccessRule::ReturnValidHandle => "validHandle",
+        super::ir::SuccessRule::ReturnValidSocket => "validSocket",
     }
 }
 

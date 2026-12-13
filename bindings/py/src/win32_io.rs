@@ -458,6 +458,14 @@ impl DynWin32OverlappedOperation {
                     .map_err(map_io_error)?;
                 (native, None, len)
             }
+            IoKind::ConnectNamedPipe
+            | IoKind::DeviceIoControl
+            | IoKind::ReadDirectoryChanges
+            | IoKind::WaitCommEvent => {
+                return Err(PyValueError::new_err(
+                    "OVERLAPPED read/write adapter supports only ReadFile and WriteFile",
+                ));
+            }
         };
         let cancellation = native.cancellation();
         Ok(Self {
@@ -504,6 +512,10 @@ impl DynWin32OverlappedOperation {
         match self.kind {
             IoKind::Read => "read",
             IoKind::Write => "write",
+            IoKind::ConnectNamedPipe => "connectNamedPipe",
+            IoKind::DeviceIoControl => "deviceIoControl",
+            IoKind::ReadDirectoryChanges => "readDirectoryChanges",
+            IoKind::WaitCommEvent => "waitCommEvent",
         }
     }
 
