@@ -865,26 +865,52 @@ fn required_pointer_categories_reject_null_bits_without_rejecting_handle_sentine
         (Type::FunctionPointer, Value::FunctionPointer(0)),
     ] {
         assert!(
-            value_to_abi(typ, &null, false, Cleanup::None, None).is_err(),
+            value_to_abi(typ, &null, false, Cleanup::None, None, None).is_err(),
             "{typ:?}"
         );
-        assert!(value_to_abi(typ, &Value::Null, false, Cleanup::None, None).is_err());
+        assert!(value_to_abi(typ, &Value::Null, false, Cleanup::None, None, None).is_err());
         assert!(matches!(
-            value_to_abi(typ, &null, true, Cleanup::None, None).unwrap(),
+            value_to_abi(typ, &null, true, Cleanup::None, None, None).unwrap(),
             AbiValue::Pointer(pointer) if pointer.is_null()
         ));
-        assert!(value_to_abi(typ, &Value::Null, true, Cleanup::None, None).is_ok());
+        assert!(value_to_abi(typ, &Value::Null, true, Cleanup::None, None, None).is_ok());
     }
-    assert!(value_to_abi(Type::Handle, &Value::Handle(0), false, Cleanup::None, None).is_ok());
+    assert!(
+        value_to_abi(
+            Type::Handle,
+            &Value::Handle(0),
+            false,
+            Cleanup::None,
+            None,
+            None
+        )
+        .is_ok()
+    );
     assert!(
         value_to_abi(
             Type::Handle,
             &Value::Handle(usize::MAX),
             false,
             Cleanup::None,
+            None,
             None
         )
         .is_ok()
+    );
+    let layout = NativeAggregatePointerLayout::new("Tests.LockedPtr".into(), 8, 8, vec![]).unwrap();
+    let buffer = NativeAggregateBuffer::new(layout, None).unwrap();
+    assert!(
+        value_to_abi(
+            Type::Pointer,
+            &Value::AggregatePointer(Arc::clone(&buffer)),
+            false,
+            Cleanup::None,
+            None,
+            None
+        )
+        .unwrap_err()
+        .message()
+        .contains("no active storage lock")
     );
 }
 

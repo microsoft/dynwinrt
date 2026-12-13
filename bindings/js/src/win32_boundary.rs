@@ -4,7 +4,7 @@
 //! Every opaque Win32 carrier checks a native type tag before typed unwrapping.
 //! These opaque carriers retain their own tags, separate from napi-rs classes.
 
-use std::{ffi::c_void, ptr, sync::OnceLock};
+use std::{ffi::c_void, ptr};
 
 use napi::{
   bindgen_prelude::{BigInt, Buffer, Function, Unknown},
@@ -45,52 +45,9 @@ pub(super) fn with_managed_com_value<R>(
   unsafe { crate::native_class_ref::with_ref(value.value().env, value.raw(), operation) }
 }
 
-#[repr(C)]
-struct TypeTag {
-  lower: u64,
-  upper: u64,
-}
-
-type TagObject =
-  unsafe extern "C" fn(sys::napi_env, sys::napi_value, *const TypeTag) -> sys::napi_status;
-type CheckTag = unsafe extern "C" fn(
-  sys::napi_env,
-  sys::napi_value,
-  *const TypeTag,
-  *mut bool,
-) -> sys::napi_status;
-
-struct TagApi {
-  tag: TagObject,
-  check: CheckTag,
-}
-
-fn tags() -> napi::Result<&'static TagApi> {
-  static API: OnceLock<Result<TagApi, String>> = OnceLock::new();
-  API
-    .get_or_init(|| {
-      use windows::core::PCSTR;
-      use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-      let host = unsafe { GetModuleHandleW(None) }.map_err(|error| error.to_string())?;
-      let tag = unsafe { GetProcAddress(host, PCSTR(c"napi_type_tag_object".as_ptr().cast())) }
-        .ok_or("Win32 carriers require N-API 8 type tags")?;
-      let check =
-        unsafe { GetProcAddress(host, PCSTR(c"napi_check_object_type_tag".as_ptr().cast())) }
-          .ok_or("Win32 carriers require N-API 8 type tags")?;
-      Ok(TagApi {
-        tag: unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, TagObject>(tag) },
-        check: unsafe {
-          std::mem::transmute::<unsafe extern "system" fn() -> isize, CheckTag>(check)
-        },
-      })
-    })
-    .as_ref()
-    .map_err(|reason| napi::Error::from_reason(reason.clone()))
-}
-
-fn tag(kind: u32) -> TypeTag {
+fn tag(kind: u32) -> sys::napi_type_tag {
   static MODULE_BRAND: u8 = 0;
-  TypeTag {
+  sys::napi_type_tag {
     lower: 0x8485_314d_f6a9_0e67 ^ u64::from(kind),
     // Separate addon copies must not unwrap one another's Rust layouts/state.
     upper: 0x397a_626b_dd58_45cb ^ std::ptr::addr_of!(MODULE_BRAND) as usize as u64,
@@ -124,7 +81,6 @@ pub(super) unsafe fn wrap_existing<T: Carrier>(
   object: sys::napi_value,
   value: T,
 ) -> napi::Result<*mut T> {
-  let api = tags()?;
   let mut value = Box::new(value);
   napi::check_status!(unsafe {
     sys::napi_wrap(
@@ -138,7 +94,8 @@ pub(super) unsafe fn wrap_existing<T: Carrier>(
   })?;
   // The registered finalizer owns the value even if tagging or JS projection fails.
   let pointer = Box::into_raw(value);
-  napi::check_status!(unsafe { (api.tag)(env, object, &tag(T::KIND)) })?;
+  let type_tag = tag(T::KIND);
+  napi::check_status!(unsafe { sys::napi_type_tag_object(env, object, &type_tag) })?;
   Ok(pointer)
 }
 
@@ -149,7 +106,10 @@ unsafe fn has_tag(env: sys::napi_env, raw: sys::napi_value, kind: u32) -> napi::
     return Ok(false);
   }
   let mut matches = false;
-  napi::check_status!(unsafe { (tags()?.check)(env, raw, &tag(kind), &mut matches) })?;
+  let type_tag = tag(kind);
+  napi::check_status!(unsafe {
+    sys::napi_check_object_type_tag(env, raw, &type_tag, &mut matches)
+  })?;
   Ok(matches)
 }
 

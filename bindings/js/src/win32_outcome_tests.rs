@@ -89,9 +89,11 @@ fn write_handles(storage: &NativeAggregateStorage, first: usize, second: usize) 
   unsafe extern "system" fn fill(output: *mut Pair, first: HANDLE, second: HANDLE) {
     unsafe { output.write(Pair { first, second }) };
   }
+  let mut lease = storage.backing.lease();
+  let pointer = lease.as_mut_ptr().unwrap();
   unsafe {
     fill(
-      storage.pointer().cast(),
+      pointer.cast(),
       HANDLE(first as *mut c_void),
       HANDLE(second as *mut c_void),
     );
@@ -266,7 +268,7 @@ fn aggregate_storage_alignment_copy_isolation_and_field_bounds_are_exact() {
     Vec::new(),
   )
   .unwrap();
-  assert_eq!(storage.pointer() as usize % 8, 0);
+  assert_eq!(storage.backing.lease().as_ptr() as usize % 8, 0);
   let mut bytes = storage.bytes().unwrap();
   bytes[0] = 99;
   assert_eq!(storage.bytes().unwrap()[0], 7);
