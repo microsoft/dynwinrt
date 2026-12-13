@@ -5,10 +5,10 @@ metadata. They use a Win32-local ABI model and explicit semantic contracts,
 separate from WinRT activation and Classic COM vtables.
 
 > **Status: experimental.** Flat Win32 support is under active development and
-> intended for evaluation and prototyping. Its JavaScript/TypeScript APIs,
-> generated bindings, and Win32 runtime/codegen contracts may change between
-> releases; backward compatibility is not yet guaranteed. Do not treat this
-> projection as a stable production dependency. Use matching runtime and
+> intended for evaluation and prototyping. Its JavaScript/TypeScript and Python
+> APIs, generated bindings, and Win32 runtime/codegen contracts may change
+> between releases; backward compatibility is not yet guaranteed. Do not treat
+> this projection as a stable production dependency. Use matching runtime and
 > codegen versions, regenerate Win32 bindings when upgrading, and validate the
 > APIs you rely on in your target environment.
 
@@ -18,24 +18,25 @@ Built-in contracts are validated against
 `Microsoft.Windows.SDK.Win32Metadata 71.0.14-preview` with SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
-The measured inventory contains 18,321 eligible exports and 9,473 complete
-projections: 9,471 synchronous functions and two asynchronous helpers. There
-are 182 supported containers and 84,633 public exports including aliases,
-constants, POD wrappers, builders, enums and helper functions. These are
-generation counts, not a claim that every API has been exercised against a live
-system.
+The measured deterministic `win32-census` inventory contains 18,321 eligible
+exports and 9,473 complete projections (51.71%): 9,471 synchronous functions
+and 2 asynchronous helpers. Across 182 supported namespaces, codegen emits
+522 typed POD structs, 71,626 constants, and 84,633 public exports including
+Unicode aliases, constants, POD wrappers, builders, enums, and helper functions
+with full JS/TS and Python parity. These are generation counts, not a claim
+that every API has been exercised against a live system.
 
 | Area | Supported behavior |
 | --- | --- |
-| Native ABI | All admitted scalars, enums, GUID/scalar pointers, native structures/unions, pointer and by-value aggregate shapes; system/cdecl calls and target availability. |
+| Native ABI | All admitted scalars, enums (`IntEnum`/`IntFlag` in Python, const/flags in TS), GUID/scalar pointers, native structures/unions, pointer and by-value aggregate shapes; system/cdecl calls and target availability. |
 | Return contracts | Direct, void, status/HRESULT/GDI+ Status and LastError behavior, including expected failure results. |
-| Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
-| Resources | Exact HKEY, HANDLE, HLOCAL, HGLOBAL, HMODULE, SC_HANDLE, CoTaskMem, Winsock SOCKET, GDI/User/Cert/NetApi, and explicitly audited self-contained opaque GDI+ marker-struct pointer handles (`GdipDelete*`/`GdipDispose*` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` for un-SAL-annotated `gdiplusflat.h`); synchronized leases and consuming calls. |
-| Native builders | Data-driven builders for SECURITY_ATTRIBUTES, STARTUPINFOA/W (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), PROCESS_INFORMATION, CRYPT_INTEGER_BLOB (`DATA_BLOB` with `LocalFree` owned bytes extraction), CRYPTPROTECT_PROMPTSTRUCT, WSABUF, SHELLEXECUTEINFOA/W (with explicit `fMask` flag allowlists), and POD wrappers with checked accessors. |
+| Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`OwnedWideString` / `OwnedAnsiString` for `PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
+| Resources | 32 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 9 Wave 9 Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
+| Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
 | COM inputs | Exact-IID, borrowed managed interface inputs without changing the WinRT model. |
-| Asynchronous I/O | IOCP-backed ReadFile/WriteFile Promises, cancellation, EOF, retained storage, detachment checks and bounded pending work. |
-| Subsystems | Winsock, GDI+, Media Foundation and explicit unsafe MAPI utility context behavior. |
-| Tooling | Safe/unsafe entrypoints, declarations, CLI/census, manifests, examples and stock-Windows scenarios. |
+| Asynchronous I/O | Generalized pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing JS `ReadFile`/`WriteFile` Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`), with cancellation, EOF, retained storage, detachment checks, and bounded pending work. |
+| Subsystems | Lazy-loaded Winsock, GDI+, Media Foundation, and explicit unsafe MAPI utility contexts (`crates/dynwinrt/src/win32_subsystem.rs`) with resource-backed subsystem retention. |
+| Tooling | Three-layer entrypoints for both JS (`@microsoft/dynwinrt/win32{,/abi,/unsafe}`) and Python (`dynwinrt.win32{,.abi,.unsafe}`), strict `.d.ts` and `.pyi` declarations, deterministic `win32-census --json`, versioned manifests (`WIN32_MANIFEST_VERSION = 4`, `WIN32_PY_MANIFEST_VERSION = 1`), `--emit-wheel`, examples, and stock-Windows E2E (`-Lang win32` and `-Lang win32-py`). |
 
 The examples under `samples/js/win32` demonstrate system information,
 Registry queries and asynchronous file I/O with the namespace layout.
@@ -44,14 +45,23 @@ Registry queries and asynchronous file I/O with the namespace layout.
 
 ```text
 Windows.Win32.winmd facts
-    + independent Win32 JSON semantic evidence
-    -> validated Win32 model
-    -> typed language projection
-    -> generic renderer and immutable native call plans
+    + independent Win32 JSON semantic evidence (contracts/win32/)
+    -> language-neutral lowering (codegen/win32/shared/)
+    -> JS/TS (codegen/win32/javascript/) & Python (codegen/win32/python/) projections
+    -> generic renderers and pure-Rust core plans (crates/dynwinrt/src/win32*.rs)
 ```
 
-`tools/dynwinrt-codegen/contracts/win32/` owns Win32-specific manual evidence.
-COM retains its own interface/IID/vtable contracts. Both follow the
+`tools/dynwinrt-codegen/contracts/win32/` owns Win32-specific manual evidence,
+including the slimmed domain-default `policy-domains.json` (which sets
+`requireExplicitFunctionContract: true` on `Windows.Win32.Graphics.GdiPlus` so
+un-SAL-annotated `gdiplusflat.h` exports cannot be promoted without explicit
+function-level audit). Pure-Rust core runtime logic lives in
+`crates/dynwinrt/src/{win32.rs, win32_subsystem.rs, win32_descriptor.rs,
+win32_io.rs, win32_resource.rs, win32_aggregate.rs, win32_contract.rs,
+win32_module.rs, win32_result_cleanup.rs}` so JS (`bindings/js`) and Python
+(`bindings/py`) share one native ABI, resource-coordination, aggregate-layout,
+subsystem, and IOCP implementation. COM retains its own interface/IID/vtable
+contracts. Both follow the
 [contract evidence principles](classic-com-contract-evidence-registry.md);
 their selectors and ABI models are not interchangeable.
 
@@ -189,10 +199,18 @@ Version 3's native result registration does not use this legacy adoption boundar
 
 ## Runtime and package boundary
 
-Win32 stays outside the public WinRT model and the `@microsoft/dynwinrt` root.
-Generated Win32 code uses `/win32`, with manual raw ABI capabilities isolated
-under `/win32/unsafe`. Existing WinRT and COM entrypoints remain unchanged.
-Sharing behavior-neutral private FFI storage/execution remains allowed.
+Win32 stays outside the public WinRT model and both language roots
+(`@microsoft/dynwinrt` and `dynwinrt` stay WinRT-only). Both runtimes enforce a
+strict three-layer boundary:
+
+| Layer | JavaScript / TypeScript | Python | Responsibility |
+| --- | --- | --- | --- |
+| Tier 1 (safe) | `@microsoft/dynwinrt/win32` | `dynwinrt.win32` | Safe user-facing resources (`DynWin32Resource`, `Symbol.dispose` / `with`), POD storage (`DynWin32NativeStruct`, PEP 688 `__buffer__`), subsystem contexts (`DynWin32SubsystemContext`), `DynWin32CallError`, overlapped async operations, and branded Win32 handles (`dynwinrt._handles` shared `NewType` identities in Python). |
+| Tier 2 (codegen ABI) | `@microsoft/dynwinrt/win32/abi` | `dynwinrt.win32.abi` | Validated call-plan binding (`DynWin32Function`, `DynWin32CallResult`, `native_struct` / `native_struct_value`, layout checks) imported internally by safe generated Win32 modules. Never exposed in public `.pyi` stubs and never exposes raw pointers or legacy adoption. |
+| Tier 3 (unsafe) | `@microsoft/dynwinrt/win32/unsafe` | `dynwinrt.win32.unsafe` | Raw pointers, `pointerAddress` / `pointer_address`, manual unsafe binding, legacy aggregate marking, and MAPI utility initialization. Never imported by Tier 1 or safe generated Win32 modules. |
+
+Existing WinRT and COM entrypoints remain unchanged. Sharing behavior-neutral
+private FFI storage/execution remains allowed.
 
 Native invocation follows completed plans; it does not infer pointer meanings
 from JavaScript objects. Handle values, dereferenced storage and owned resources
@@ -224,11 +242,11 @@ without decoding the undefined count. Callers grow a separate capacity and retry
 Normal-key size queries retain their prior behavior.
 
 Native Win32 carriers use type tags rather than mutable JavaScript prototypes.
-Manual aggregate descriptors and MAPI utility initialization are available on
-the explicit unsafe subpath; generated validated helpers call those primitives
-internally. Win32 runtime types are exposed through the dedicated safe and
-unsafe entrypoints. x86 plan invocation remains explicitly unsupported;
-x64 is exercised live and ARM64 is compile-validated.
+Manual raw pointers, unsafe bindings, legacy aggregate marking, and MAPI
+utility initialization live exclusively on the Tier 3 unsafe subpath; safe
+generated helpers import only Tier 1 and Tier 2. x86 plan invocation remains
+explicitly unsupported; both x64 (`e2e-runtime`) and native ARM64 (`e2e-arm64`)
+execute the live JS and Python Flat Win32 E2E suites in CI.
 
 Win32 optional lifecycle DLLs are loaded on explicit subsystem initialization,
 not on addon or generated-wrapper import. Winsock, GDI+, Media Foundation and
@@ -320,24 +338,30 @@ of a managed handle.
 
 ## Namespace output
 
-Generated modules use a lowercase/kebab namespace directory mapping, for
-example `win32/windows/win32/system/registry/Apis.js`. The Win32 output manifest
-records namespace exports and generated file hashes. The CLI uses the shared
-atomic output transaction, retaining other generated namespaces on incremental
-runs and rejecting stale or conflicting output.
+Generated JavaScript/TypeScript modules use a lowercase/kebab namespace
+directory mapping, for example
+`win32/windows/win32/system/registry/Apis.js`, tracked by
+`.dynwinrt-win32-manifest.json` (`WIN32_MANIFEST_VERSION = 4`). Generated
+Python modules use a PEP 8 snake_case namespace directory mapping, for example
+`win32/windows/win32/system/registry/apis.py` + `apis.pyi`, lazy PEP 562
+namespace `__init__.py` + static `__init__.pyi`, a `py.typed` marker, and
+optional direct PEP 427 wheel emission (`--emit-wheel`), tracked by
+`win32/.dynwinrt-win32-py-manifest.json` (`WIN32_PY_MANIFEST_VERSION = 1`).
+Both targets use the shared atomic output transaction, retaining other
+generated namespaces on incremental runs and rejecting stale or conflicting
+output.
 
 Win32-only packages do not acquire a WinRT package-root entrypoint. Mixed
 generation preserves existing root exports and adds explicit Win32 subpaths.
 Namespaces containing COM interfaces retain explicit `--class-name`
-selection; use their `Apis` container for flat exports. Python flat-Win32
-generation remains explicitly unsupported.
+selection; use their `Apis` container for flat exports.
 
 Flags declarations permit normal bitwise combinations while ordinary enums
-retain their member types. ABI-width validation remains separate from the
-TypeScript surface. CI uploads the complete `dist` runtime tree, matching the
-npm distribution boundary, rather than maintaining a second filename list.
-It then downloads that artifact and checks every public package entrypoint
-through CommonJS, ESM and native dispatch.
+retain their member types (`IntFlag` / `IntEnum` in Python). ABI-width
+validation remains separate from the static type surface. CI uploads the
+complete `dist` runtime tree and native Python wheels, matching the published
+distribution boundaries, and verifies every public entrypoint through CJS,
+ESM, Python imports, strict typechecks, and native dispatch.
 
 ## Tests
 
@@ -354,11 +378,12 @@ and live Windows API tests:
 | Native side-effect tests | Input consumption, alias/lease state and real file completion-mode updates across native success/failure, field/return conversion errors and discard cleanup failure. |
 | Result cleanup recovery tests | Protected-handle cleanup failures for direct returns and out slots, partial conversion, cleanup of other results, repeated and partial retries, shared owner state, lease exclusion, and best-effort error destruction. |
 | Native I/O tests | Real local file/pipe I/O without Node, synchronous/pending completion, cancellation, dropped consumers, queued-result quotas and exact lifetime retirement. |
-| JS Win32 tests | Native carrier identity, argument/descriptor validation, encoded strings and buffers, resource lifetimes, IOCP cancellation/capacity and subsystem state. |
+| JS Win32 tests | Native carrier identity, argument/descriptor validation, encoded strings and buffers, resource lifetimes, `Symbol.dispose`, IOCP cancellation/capacity, unsafe `pointerAddress` pointer-vs-by-value separation, and subsystem state. |
+| Python Win32 tests | Three-layer isolation (`dynwinrt.win32{,.abi,.unsafe}`), POD field codecs + live sub-views + PEP 688 `memoryview`, `asyncio` IOCP overlapped I/O & cancellation, `DynWin32CallError` cleanup retry, GC cycle breaking, and `run_stubtest.py` API verification. |
 | Module/lifecycle loading tests | Controlled System32 paths, successful-cache identity, retryable failures, concurrent load reference balance, complete function-table publication, startup/shutdown/rollback state, and the actual shared-addon PE import boundary. |
-| Win32 CLI tests | Namespace/enum files, relative runtime imports, CJS/ESM resolution, missing or malformed output, atomic failure/rollback and retry, incremental regeneration and coexistence with WinRT/COM. |
-| Generated-module tests | Load every currently admitted JS/enum module as CJS and ESM without native dispatch, and compile its declarations with TypeScript. Expected behavior comes from actual exports and type rules, not stored implementation hashes. |
-| Win32 E2E runners | Actual Registry, aggregate, resource, IOCP, subsystem and generated declaration behavior. |
+| Win32 CLI & census tests | Namespace/enum files, relative runtime imports, CJS/ESM/Python resolution, `--emit-wheel`, missing or malformed output, atomic failure/rollback and retry, incremental regeneration, coexistence with WinRT/COM, and double-run byte-identical `win32-census --json` determinism. |
+| Generated-module tests | Load every currently admitted JS/enum module as CJS and ESM without native dispatch, compile JS `.d.ts` with strict `tsc`, verify all 182 Python namespaces match JS counts (`ast.parse`), and run `mypy --strict` + strict `pyright` on representative packages and consumer contracts. |
+| Win32 E2E runners | Live stock-Windows JS (`-Lang win32`, `tests/e2e/runners/win32/*.mjs` + `win32_contracts.ts`) and Python (`-Lang win32-py`, `tests/e2e/runners/win32_py/*.py` + `win32_contracts.py`) covering Registry, POD/builders/DPAPI/`FreeWith`, IOCP, subsystems & lazy DLL loading, and `--emit-wheel` install smoke on both x64 and native ARM64. |
 
 The existing CI jobs run these tests together with WinRT and Classic COM
 regressions. The census minimum is an additional coverage signal, not proof

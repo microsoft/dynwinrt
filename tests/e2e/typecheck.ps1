@@ -268,3 +268,69 @@ function Invoke-StrictPythonComTypecheck {
 
     return @{ Ok = $true; Error = $null }
 }
+
+function Invoke-StrictPythonWin32Typecheck {
+    param(
+        [Parameter(Mandatory = $true)][string]$PythonExe,
+        [Parameter(Mandatory = $true)][string]$GeneratedWin32Root,
+        [Parameter(Mandatory = $true)][string]$ConsumerFile,
+        [Parameter(Mandatory = $true)][string]$WorkingDir
+    )
+
+    $pyrightResolution = Resolve-PyrightExecutable
+    if (-not $pyrightResolution.Ok) {
+        return @{ Ok = $false; Error = $pyrightResolution.Error }
+    }
+    $pyrightExe = $pyrightResolution.Executable
+
+    $win32PackageDir = Join-Path $GeneratedWin32Root "win32"
+    if (-not (Test-Path -LiteralPath $win32PackageDir -PathType Container)) {
+        return @{ Ok = $false; Error = "Generated Python Win32 package directory does not exist: $win32PackageDir" }
+    }
+
+    $previousMypyPath = $env:MYPYPATH
+    try {
+        $env:MYPYPATH = $GeneratedWin32Root
+        & $PythonExe -m mypy --strict --warn-unused-ignores --no-incremental `
+            --cache-dir (Join-Path $WorkingDir ".mypy_cache_win32_py") `
+            $win32PackageDir $ConsumerFile | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            return @{ Ok = $false; Error = "Python Flat Win32 mypy --strict check failed" }
+        }
+    } finally {
+        $env:MYPYPATH = $previousMypyPath
+    }
+
+    if (-not $pyrightExe) {
+        Write-Host "  SKIP pyright (not installed; set DYNWINRT_PYRIGHT to enable)" -ForegroundColor DarkYellow
+        return @{ Ok = $true; Error = $null }
+    }
+
+    $relativeRoot = [IO.Path]::GetRelativePath($WorkingDir, $GeneratedWin32Root).Replace('\', '/')
+    $relativeConsumer = [IO.Path]::GetRelativePath($WorkingDir, $ConsumerFile).Replace('\', '/')
+
+    $pyrightStubsConfig = Join-Path $WorkingDir "pyrightconfig.win32_py.stubs.json"
+    @{
+        typeCheckingMode = "strict"
+        extraPaths = @($relativeRoot)
+        include = @("$relativeRoot/win32/**/*.pyi")
+    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightStubsConfig
+    & $pyrightExe --pythonpath $PythonExe -p $pyrightStubsConfig | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        return @{ Ok = $false; Error = "Python Flat Win32 generated stub pyright check failed" }
+    }
+
+    $pyrightConsumerConfig = Join-Path $WorkingDir "pyrightconfig.win32_py.consumer.json"
+    @{
+        typeCheckingMode = "strict"
+        reportUnnecessaryTypeIgnoreComment = $true
+        extraPaths = @($relativeRoot)
+        include = @($relativeConsumer)
+    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $pyrightConsumerConfig
+    & $pyrightExe --pythonpath $PythonExe -p $pyrightConsumerConfig | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        return @{ Ok = $false; Error = "Python Flat Win32 consumer pyright check failed" }
+    }
+
+    return @{ Ok = $true; Error = $null }
+}

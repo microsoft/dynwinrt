@@ -22,10 +22,10 @@ You run and manage the dynwinrt end-to-end test suite.
 .\tests\e2e\e2e_test.ps1 -SkipBuild -Lang py
 
 # Classic COM only (requires Windows.Win32.winmd)
-.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang com
+.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang com,com-py
 
 # Flat Win32 only (requires Windows.Win32.winmd)
-.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32
+.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32,win32-py
 
 # Full build + test
 .\tests\e2e\e2e_test.ps1
@@ -34,8 +34,9 @@ You run and manage the dynwinrt end-to-end test suite.
 ## Adding test cases
 
 Add WinRT entries to `tests/e2e/e2e_specs.json`. See `tests/e2e/e2e_specs.schema.json` for the field definitions.
-Classic COM and flat Win32 scenarios use the runners under `tests/e2e/runners/com/`
-and `tests/e2e/runners/win32/`, wired through `tests/e2e/e2e_test.ps1`.
+Classic COM and flat Win32 scenarios use the runners under `tests/e2e/runners/com/`,
+`tests/e2e/runners/com_py/`, `tests/e2e/runners/win32/`, and
+`tests/e2e/runners/win32_py/`, wired through `tests/e2e/e2e_test.ps1`.
 
 Safe WinRT APIs to test (no extra dependencies):
 - `Windows.Foundation`: Uri, PropertyValue, WwwFormUrlDecoder, MemoryBuffer

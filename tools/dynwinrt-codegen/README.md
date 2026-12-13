@@ -161,27 +161,39 @@ dynwinrt-codegen generate `
 
 ### Contract-driven flat Win32
 
-Generate JavaScript bindings and TypeScript declarations for Win32 DLL exports
+Generate JavaScript/TypeScript (`--lang js`, default) or Python (`--lang py`,
+optionally with `--emit-wheel`) bindings and declarations for Win32 DLL exports
 from `Windows.Win32.winmd`. Built-in contracts are validated against the pinned
 `Microsoft.Windows.SDK.Win32Metadata` `71.0.14-preview` package. Metadata
 provides native ABI facts; the independent Win32 registry supplies explicit
 ownership, buffer, and lifecycle evidence where required.
 
 ```powershell
+# JavaScript / TypeScript
 dynwinrt-codegen generate `
   --winmd $env:DYNWINRT_WIN32_WINMD `
   --class-name "Windows.Win32.System.SystemInformation.Apis,Windows.Win32.System.Registry.Apis" `
   --output .\generated
+
+# Python (+ direct PEP 427 wheel emission)
+dynwinrt-codegen generate `
+  --winmd $env:DYNWINRT_WIN32_WINMD `
+  --class-name "Windows.Win32.System.SystemInformation.Apis,Windows.Win32.System.Registry.Apis" `
+  --lang py --emit-wheel `
+  --output .\generated_py
 ```
 
 `--namespace Windows.Win32.System.Registry` is equivalent to selecting its
-`Apis` container. Unsupported shapes are explicitly diagnosed. Generated modules live under
-`win32/windows/win32/system/registry/` and
-`win32/windows/win32/system/system-information/`, outside the WinRT root.
-The runtime package must include the matching `win32` entrypoint. The
-`win32-census --winmd <PATH> --json` command reports eligible exports and complete
-projections. Support requires validated ABI, ownership, and lifecycle contracts;
-unsupported APIs remain explicit diagnostics.
+`Apis` container. Unsupported shapes are explicitly diagnosed. Generated JS
+modules live under `win32/windows/win32/system/registry/` and
+`win32/windows/win32/system/system-information/`; generated Python modules live
+under `win32/windows/win32/system/registry/` and
+`win32/windows/win32/system/system_information/`, outside the WinRT root.
+The runtime package must include the matching `win32` entrypoint
+(`@microsoft/dynwinrt/win32` or `dynwinrt.win32`). The deterministic
+`win32-census --winmd <PATH> --json` command reports eligible exports and
+complete projections. Support requires validated ABI, ownership, and lifecycle
+contracts; unsupported APIs remain explicit diagnostics.
 See the [supported capabilities and contract architecture](../../docs/architecture/flat-win32-contracts.md).
 
 ### Other commands
@@ -330,9 +342,9 @@ and a `StorageFolder` to `StorageFile.copyAsync(...)` in strict TypeScript.
 Standalone interface aliases and explicit `.as(IStorageFile)` views remain
 supported. Existing public class members take precedence when names collide.
 
-Classic COM generation is available only with `--lang js`. It is isolated in a
-`com` subpackage and fails closed when metadata does not provide enough ABI,
-layout, ownership, or cleanup information. See the
+Classic COM generation is available for both `--lang js` and `--lang py`. It is
+isolated in a `com` subpackage and fails closed when metadata does not provide
+enough ABI, layout, ownership, or cleanup information. See the
 [Classic COM usage guide](https://github.com/microsoft/dynwinrt/blob/main/docs/guides/windows/classic-com-usage.md).
 
 The output directory belongs to codegen; do not store handwritten files in it.

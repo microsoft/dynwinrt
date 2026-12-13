@@ -4,7 +4,8 @@
 #
 # E2E test orchestrator: build, generate, run language-specific runners, collect results.
 # Test logic lives in runners/py_runner.py, runners/ts_runner.ts, runners/com/*.mjs,
-# runners/com_py/*.py, and runners/implementation_{py.py,js.mjs}.
+# runners/com_py/*.py, runners/win32/*.mjs, runners/win32_py/*.py, and
+# runners/implementation_{py.py,js.mjs}.
 #
 # Usage:
 #   .\tests\e2e\e2e_test.ps1                    # Full (build + generate + test)
@@ -14,7 +15,8 @@
 #   .\tests\e2e\e2e_test.ps1 -Lang ts           # TypeScript WinRT only
 #   .\tests\e2e\e2e_test.ps1 -Lang com          # Classic COM (JS) only
 #   .\tests\e2e\e2e_test.ps1 -Lang com-py       # Classic COM (Python) only
-#   .\tests\e2e\e2e_test.ps1 -Lang win32        # Contract-driven flat Win32 slice
+#   .\tests\e2e\e2e_test.ps1 -Lang win32        # Contract-driven flat Win32 (JS) only
+#   .\tests\e2e\e2e_test.ps1 -Lang win32-py     # Contract-driven flat Win32 (Python) only
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild -Suite implementations -Lang py,ts -KeepGenerated
 #   .\tests\e2e\e2e_test.ps1 -SkipBuild -Suite standard  # Existing WinRT/COM cases only
 
@@ -28,8 +30,8 @@ param(
     [string]$Python,
     [ValidateSet("all", "standard", "implementations")]
     [string]$Suite = "all",
-    [ValidateSet("py", "ts", "com", "com-py", "win32")]
-    [string[]]$Lang = @("py", "ts", "com", "com-py", "win32")
+    [ValidateSet("py", "ts", "com", "com-py", "win32", "win32-py")]
+    [string[]]$Lang = @("py", "ts", "com", "com-py", "win32", "win32-py")
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,6 +62,7 @@ $comSmtcDir = Join-Path $comBindingsDir "smtc"
 $comPyBindingsDir = Join-Path $e2eDir "com_py"
 $comPyWinrtDir = Join-Path $e2eDir "com_py_winrt"
 $win32BindingsDir = Join-Path $e2eDir "win32"
+$win32PyBindingsDir = Join-Path $e2eDir "win32_py"
 [string[]]$cargoProfileArgs = @(
     if ($CargoProfile -eq "release") {
         "--release"
@@ -101,9 +104,9 @@ $pythonExe = if ($Python) {
 $hasPython = [bool]$pythonExe
 $hasNode = [bool](Get-Command node -ErrorAction SilentlyContinue)
 
-if (("py" -in $Lang -or "com-py" -in $Lang) -and -not $hasPython) {
+if (("py" -in $Lang -or "com-py" -in $Lang -or "win32-py" -in $Lang) -and -not $hasPython) {
     Write-Host "  SKIP Python E2E (not installed)" -ForegroundColor DarkYellow
-    $Lang = @($Lang | Where-Object { $_ -notin @("py", "com-py") })
+    $Lang = @($Lang | Where-Object { $_ -notin @("py", "com-py", "win32-py") })
 }
 if (("ts" -in $Lang -or "com" -in $Lang -or "win32" -in $Lang) -and -not $hasNode) {
     Write-Host "  SKIP JavaScript E2E (Node.js not installed)" -ForegroundColor DarkYellow
@@ -148,7 +151,7 @@ if ($env:DYNWINRT_WINDOWS_WINMD) {
 )
 
 $win32Winmd = $null
-if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang) {
+if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang -or "win32-py" -in $Lang) {
     $win32Winmd = Find-Win32Winmd
     if (-not $win32Winmd) {
         if ($langWasExplicit -or $env:DYNWINRT_REQUIRE_WIN32_METADATA -eq "1") {
@@ -156,7 +159,7 @@ if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang) {
             exit 1
         }
         Write-Host "  SKIP Classic COM and flat Win32 (Windows.Win32.winmd not found)" -ForegroundColor DarkYellow
-        $Lang = @($Lang | Where-Object { $_ -notin @("com", "com-py", "win32") })
+        $Lang = @($Lang | Where-Object { $_ -notin @("com", "com-py", "win32", "win32-py") })
     } else {
         $env:DYNWINRT_WIN32_WINMD = $win32Winmd
         Write-Host "  Win32 metadata: $win32Winmd"
@@ -165,7 +168,7 @@ if ("com" -in $Lang -or "com-py" -in $Lang -or "win32" -in $Lang) {
 
 if ($Lang.Count -eq 0) { Write-Error "No languages available"; exit 1 }
 
-if ("py" -in $Lang -or "com-py" -in $Lang) {
+if ("py" -in $Lang -or "com-py" -in $Lang -or "win32-py" -in $Lang) {
     $pyrightPreflight = Resolve-PyrightExecutable
     if (-not $pyrightPreflight.Ok) {
         Write-Error $pyrightPreflight.Error
@@ -211,7 +214,7 @@ if (-not $SkipBuild) {
         if ($LASTEXITCODE -ne 0) { Write-Error "dynwinrt-codegen build failed"; exit 1 }
     }
 
-    if ("py" -in $Lang -or "com-py" -in $Lang) {
+    if ("py" -in $Lang -or "com-py" -in $Lang -or "win32-py" -in $Lang) {
         Push-Location (Join-Path $root "bindings\py")
         if (-not $Python -and -not $env:DYNWINRT_TEST_PYTHON) {
             $venvPython = Join-Path (Get-Location) ".venv\Scripts\python.exe"
@@ -465,32 +468,45 @@ if ("com-py" -in $Lang) {
 }
 
 # --------------------------------------------------------------------------
+$win32Namespaces = @(
+    "Windows.Win32.System.Registry",
+    "Windows.Win32.System.SystemInformation",
+    "Windows.Win32.System.LibraryLoader",
+    "Windows.Win32.Graphics.Gdi",
+    "Windows.Win32.System.Threading",
+    "Windows.Win32.System.Com",
+    "Windows.Win32.Networking.Ldap",
+    "Windows.Win32.Networking.WinSock",
+    "Windows.Win32.NetworkManagement.IpHelper",
+    "Windows.Win32.Graphics.GdiPlus",
+    "Windows.Win32.Media.MediaFoundation",
+    "Windows.Win32.System.Pipes",
+    "Windows.Win32.Storage.FileSystem",
+    "Windows.Win32.UI.Shell",
+    "Windows.Win32.Security.Cryptography",
+    "Windows.Win32.Security.Authorization"
+)
+$win32Classes = $win32Namespaces | ForEach-Object { "$_.Apis" }
+
 if ("win32" -in $Lang) {
-    Write-Host "`n--- Generate contract-driven flat Win32 ---" -ForegroundColor Yellow
-    $win32Classes = @(
-        "Windows.Win32.System.Registry",
-        "Windows.Win32.System.SystemInformation",
-        "Windows.Win32.System.LibraryLoader",
-        "Windows.Win32.Graphics.Gdi",
-        "Windows.Win32.System.Threading",
-        "Windows.Win32.System.Com",
-        "Windows.Win32.Networking.Ldap",
-        "Windows.Win32.Networking.WinSock",
-        "Windows.Win32.NetworkManagement.IpHelper",
-        "Windows.Win32.Graphics.GdiPlus",
-        "Windows.Win32.Media.MediaFoundation",
-        "Windows.Win32.System.Pipes",
-        "Windows.Win32.Storage.FileSystem",
-        "Windows.Win32.UI.Shell",
-        "Windows.Win32.Security.Cryptography",
-        "Windows.Win32.Security.Authorization"
-    ) | ForEach-Object { "$_.Apis" }
+    Write-Host "`n--- Generate contract-driven flat Win32 (JS) ---" -ForegroundColor Yellow
     & $codegenCommand @codegenArguments generate `
         --winmd $win32Winmd `
         --class-name ($win32Classes -join ",") `
         --output $win32BindingsDir `
         --import-name "../../../../bindings/js/dist/win32.js"
     if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 contract generation failed"; exit 1 }
+}
+
+if ("win32-py" -in $Lang) {
+    Write-Host "`n--- Generate contract-driven flat Win32 (Python) ---" -ForegroundColor Yellow
+    & $codegenCommand @codegenArguments generate `
+        --winmd $win32Winmd `
+        --class-name ($win32Classes -join ",") `
+        --lang py `
+        --emit-wheel `
+        --output $win32PyBindingsDir
+    if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 Python generation failed"; exit 1 }
 }
 
 # Run language-specific runners
@@ -695,6 +711,55 @@ if ("win32" -in $Lang) {
         language = "win32"
         passed = $win32Passed
         total = $win32Runners.Count
+    }
+}
+
+if ("win32-py" -in $Lang) {
+    Write-Host "`n--- Generated Python Flat Win32 name & 3-layer boundary check ---" -ForegroundColor Yellow
+    $win32PyPackageDir = Join-Path $win32PyBindingsDir "win32"
+    & $pythonExe (Join-Path $PSScriptRoot "check_generated_python.py") $win32PyPackageDir
+    if ($LASTEXITCODE -ne 0) { Write-Error "Generated Python Flat Win32 name check failed"; exit 1 }
+    $win32PyUnsafeViolations = Get-ChildItem -Path $win32PyPackageDir -Recurse -File -Include *.py,*.pyi |
+        Select-String -Pattern "win32\.unsafe" -SimpleMatch:$false
+    if ($win32PyUnsafeViolations) {
+        $win32PyUnsafeViolations | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
+        Write-Error "Safe generated Python Win32 files must never import dynwinrt.win32.unsafe"
+        exit 1
+    }
+    $win32PyAbiStubViolations = Get-ChildItem -Path $win32PyPackageDir -Recurse -File -Include *.pyi |
+        Select-String -Pattern "win32\.abi" -SimpleMatch:$false
+    if ($win32PyAbiStubViolations) {
+        $win32PyAbiStubViolations | ForEach-Object { Write-Host $_.ToString() -ForegroundColor Red }
+        Write-Error "Public generated Python Win32 .pyi stubs must never expose dynwinrt.win32.abi"
+        exit 1
+    }
+
+    Write-Host "`n--- Python Flat Win32 static type check ---" -ForegroundColor Yellow
+    $win32PyTypecheck = Invoke-StrictPythonWin32Typecheck `
+        -PythonExe $pythonExe `
+        -GeneratedWin32Root $win32PyBindingsDir `
+        -ConsumerFile (Join-Path $PSScriptRoot "typecheck\win32_contracts.py") `
+        -WorkingDir $e2eDir
+    if (-not $win32PyTypecheck.Ok) { Write-Error $win32PyTypecheck.Error; exit 1 }
+
+    Write-Host "`n--- Flat Win32 Python E2E ---" -ForegroundColor Yellow
+    $win32PyRunners = @("contracts.py", "registry.py", "returns.py", "subsystems.py")
+    $win32PyPassed = 0
+    $win32PyFailed = 0
+    foreach ($runner in $win32PyRunners) {
+        Write-Host "  $runner"
+        $runnerExitCode = Invoke-PythonRunner (Join-Path $runnersDir "win32_py\$runner") -runnerArguments @("--generated", $win32PyBindingsDir)
+        if ($runnerExitCode -eq 0) {
+            $win32PyPassed++
+        } else {
+            $win32PyFailed++
+        }
+    }
+    if ($win32PyFailed -eq 0) { $totalPass++ } else { $totalFail++ }
+    $allResults += [pscustomobject]@{
+        language = "win32-py"
+        passed = $win32PyPassed
+        total = $win32PyRunners.Count
     }
 }
 

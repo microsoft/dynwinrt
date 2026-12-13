@@ -90,10 +90,17 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
 
 ## P2 — Feature completeness
 
-- [x] **Contract-driven flat Win32 bindings**.
-      JavaScript/TypeScript generation, validated native ABI plans, managed
-      resource cleanup, namespace packaging, and asynchronous file I/O are
-      implemented with contract, runtime, and end-to-end regression coverage.
+- [x] **Contract-driven flat Win32 bindings (JS/TS & Python)**.
+      Shared pure-Rust core (`crates/dynwinrt/src/win32*.rs`), language-neutral
+      lowering (`codegen/win32/shared/`), 3-layer JS (`@microsoft/dynwinrt/win32{,/abi,/unsafe}`)
+      and Python (`dynwinrt.win32{,.abi,.unsafe}`) runtimes, 32 native cleanups
+      (including 15 lazy GDI+ cleanups via `OpaquePointerHandle` and 9 Wave 9
+      Win32 cleanups), typed POD structs (with PEP 688 `memoryview` in Python),
+      branded handle types, data-driven struct builders with `allowedBits`,
+      `FreeWith` string outputs, generalized IOCP async file I/O, deterministic
+      `win32-census` (`9,473 / 18,321`, 51.71%, 522 POD structs, 71,626
+      constants across 182 namespaces), and stock-Windows JS + Python E2E
+      (`-Lang win32,win32-py`) on x64 and native ARM64.
       See [Win32 architecture and tests](../architecture/flat-win32-contracts.md).
 
 - [x] **Wave 8 Classic COM unified DX & Python Phase 4**.
