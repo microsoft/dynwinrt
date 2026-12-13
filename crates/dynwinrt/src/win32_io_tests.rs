@@ -1252,8 +1252,8 @@ fn concurrent_submissions_completions_and_cancellations_retire_cleanly() {
 fn runtime_shutdown_exits_workers_when_wake_post_fails() {
     for (fail_after, via_drop) in [(0, false), (1, true)] {
         let runtime = IocpRuntime::new().unwrap();
-        // Exercise one real completion-packet read so workers are active and parked
-        // inside `GetQueuedCompletionStatus(..., INFINITE)` before shutdown.
+        // Exercise one real completion-packet read so workers are active and waiting
+        // in `GetQueuedCompletionStatus` before shutdown.
         let pipe = Pipe::new(0);
         pipe.write(b"wake");
         let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();

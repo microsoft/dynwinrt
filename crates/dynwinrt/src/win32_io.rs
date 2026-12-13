@@ -33,6 +33,8 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_BROKEN_PIPE: u32 = 109;
 const ERROR_NOT_FOUND: u32 = 1168;
+const WAIT_TIMEOUT: u32 = 258;
+const COMPLETION_WAIT_TIMEOUT_MS: u32 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoKind {
@@ -594,20 +596,13 @@ impl IocpRuntime {
         let current = std::thread::current().id();
         let has_self = workers.iter().any(|handle| handle.thread().id() == current);
         let port = self.core.port();
-        let mut all_posted = true;
         if !workers.is_empty() && !port.0.is_null() {
+            // Best-effort instant wake; if any post fails, workers still observe
+            // `stopping` within `COMPLETION_WAIT_TIMEOUT_MS`. Keep the IOCP handle
+            // open until every worker thread has joined to avoid handle-reuse races.
             for _ in 0..workers.len() {
-                if self.core.post_wake(port).is_err() {
-                    all_posted = false;
-                    break;
-                }
+                let _ = self.core.post_wake(port);
             }
-        }
-        // All operations are drained and `stopping` is published. If any wake
-        // packet failed to post, close the completion port immediately so
-        // waiting workers wake with ERROR_ABANDONED_WAIT_0 instead of hanging.
-        if !all_posted && !has_self {
-            self.core.close_port();
         }
         for handle in workers {
             if handle.thread().id() == current {
@@ -1030,14 +1025,16 @@ impl IocpCore {
                     &mut transferred,
                     &mut completion_key,
                     &mut overlapped,
-                    u32::MAX,
+                    COMPLETION_WAIT_TIMEOUT_MS,
                 )
             };
             if overlapped.is_null() {
                 if self.stopping.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(error) = result {
+                if let Err(error) = result
+                    && win32_error_code(&error) != WAIT_TIMEOUT
+                {
                     crate::diagnostics::stderr_ln!(
                         "[dynwinrt] IOCP completion wait failed: {error}"
                     );
