@@ -1121,6 +1121,17 @@ impl CallPlan {
                     "Aggregate pointee contracts require matching physical pointer inputs",
                 ));
             }
+            for result in &contract.results {
+                if matches!(result.target, ResultTarget::AggregateField { .. })
+                    && result
+                        .policies()
+                        .any(|policy| result_cleanup(*policy).is_thread_affine())
+                {
+                    return Err(invalid_argument(
+                        "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                    ));
+                }
+            }
             let legacy_surface = contract::LegacySurface::new(&spec, &contract);
             let contract = contract::resolve_with_pointees(&spec, &contract, &pointees)?;
             spec.return_cleanup.resolve()?;
@@ -1129,10 +1140,24 @@ impl CallPlan {
             }
             for layout in pointees.iter().flatten() {
                 for field in layout.fields() {
+                    if field.cleanup.is_thread_affine() {
+                        return Err(invalid_argument(
+                            "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                        ));
+                    }
                     field.cleanup.resolve()?;
                 }
             }
             for result in &contract.results {
+                if matches!(result.target, ResultTarget::AggregateField { .. })
+                    && result
+                        .policies()
+                        .any(|policy| result_cleanup(*policy).is_thread_affine())
+                {
+                    return Err(invalid_argument(
+                        "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
+                    ));
+                }
                 for policy in result.policies() {
                     result_cleanup(*policy).resolve()?;
                 }
@@ -1599,6 +1624,9 @@ impl CallPlan {
             }
         }
 
+        // Declared before `aggregate_guards` so any retired retained/owned
+        // resources drop strictly after every aggregate mutex is released.
+        let mut retired_aggregate_resources: Vec<Arc<OwnedResource>> = Vec::new();
         let mut aggregate_by_arg = Vec::new();
         let mut aggregate_guards = Vec::new();
         if any_arg_aggregate_ptr || self.has_aggregates {
@@ -1952,15 +1980,27 @@ impl CallPlan {
                     .input_index
                     .expect("validated aggregate input");
                 if let Some(guard) = aggregate_by_arg[input] {
-                    aggregate_guards[guard].prepare_with_owned_cleanup(layout, |resource| {
-                        let identity = Arc::as_ptr(resource) as usize;
-                        let index = resources
-                            .binary_search_by_key(&identity, |entry| {
-                                Arc::as_ptr(&entry.resource) as usize
-                            })
-                            .expect("registered aggregate result owner");
-                        resource_guards[index].close()
-                    })?;
+                    let mut prepared_any = false;
+                    let prep = aggregate_guards[guard].prepare_with_owned_cleanup(
+                        layout,
+                        &mut retired_aggregate_resources,
+                        &mut prepared_any,
+                        |resource| {
+                            let identity = Arc::as_ptr(resource) as usize;
+                            let index = resources
+                                .binary_search_by_key(&identity, |entry| {
+                                    Arc::as_ptr(&entry.resource) as usize
+                                })
+                                .expect("registered aggregate result owner");
+                            resource_guards[index].close()
+                        },
+                    );
+                    if (prepared_any || prep.is_ok())
+                        && let Value::AggregatePointer(buffer) = &args[input]
+                    {
+                        buffer.bump_prepare_epoch();
+                    }
+                    prep?;
                 }
             }
         }

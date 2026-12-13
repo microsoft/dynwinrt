@@ -1640,6 +1640,139 @@ test('Win32 builder handle leases, counted buffers, and owned string outputs enf
   })
   t.notThrows(() => abi.DynWin32.setNativeStructCountedBuffer(blob, blobDesc, 'pbData', 'cbData', null, true))
 
+  // Output aggregate overwrite clears stale JS owners on overwritten output fields
+  // and blocks overwriting untaken owned native byte results until extracted.
+  const outBlobLayout = {
+    size: ptrSize === 8 ? 16 : 8,
+    alignment: ptrSize,
+    fields: [
+      { name: 'cbData', offset: 0, count: 1, type: { kind: 'u32' } },
+      { name: 'pbData', offset: ptrSize, count: 1, type: { kind: 'pointer', cleanup: 'localFree' } },
+    ],
+  }
+  const outBlobDesc = JSON.stringify({
+    name: 'Tests.DpapiBlob',
+    kind: 'struct',
+    outputFields: ['cbData', 'pbData'],
+    x86: outBlobLayout,
+    x64: outBlobLayout,
+    arm64: outBlobLayout,
+  })
+  const cryptProtect = DynWin32Function.bind({
+    dll: 'crypt32.dll',
+    entryPoint: 'CryptProtectData',
+    parameters: [
+      { type: 'pointer', direction: 'in' },
+      { type: 'pointer', direction: 'in', nullable: true },
+      { type: 'pointer', direction: 'in', nullable: true },
+      { type: 'pointer', direction: 'in', nullable: true },
+      { type: 'pointer', direction: 'in', nullable: true },
+      { type: 'u32', direction: 'in' },
+      { type: 'pointer', direction: 'in', pointeeDescriptor: outBlobDesc },
+    ],
+    returnType: 'bool32',
+    successRule: 'nonZero',
+    callContractDescriptor: JSON.stringify({
+      version: 3,
+      results: [
+        {
+          target: { kind: 'return' },
+          onSuccess: { kind: 'defined', ownership: { kind: 'value' }, delivery: 'deliver' },
+          onFailure: { kind: 'defined', ownership: { kind: 'value' }, delivery: 'deliver' },
+          overrides: [],
+        },
+        {
+          target: { kind: 'aggregate-field', parameter: 6, field: 0 },
+          onSuccess: { kind: 'defined', ownership: { kind: 'value' }, delivery: 'deliver' },
+          onFailure: { kind: 'undefined' },
+          overrides: [],
+        },
+        {
+          target: { kind: 'aggregate-field', parameter: 6, field: 1 },
+          onSuccess: { kind: 'defined', ownership: { kind: 'owned', cleanup: 'local-free' }, delivery: 'deliver' },
+          onFailure: { kind: 'undefined' },
+          overrides: [],
+        },
+      ],
+      resourceEffects: [],
+    }),
+  })
+  const plainBlob = abi.DynWin32.createNativeStruct(outBlobDesc)
+  abi.DynWin32.setNativeStructCountedBuffer(plainBlob, outBlobDesc, 'pbData', 'cbData', Buffer.from('dpapi-msg'), true)
+  const reusedOutBlob = abi.DynWin32.createNativeStruct(outBlobDesc)
+  const staleBacking = new Uint8Array(new ArrayBuffer(8))
+  abi.DynWin32.setNativeStructCountedBuffer(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', staleBacking, true)
+  const enc1 = cryptProtect.invoke([
+    DynWin32.nativeStruct(plainBlob, outBlobDesc, false),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.u32(1),
+    DynWin32.nativeStruct(reusedOutBlob, outBlobDesc, false),
+  ])
+  t.true(enc1.succeeded)
+  // Detach the previously-assigned JS buffer; stale JS owner was cleared on output overwrite.
+  structuredClone(staleBacking.buffer, { transfer: [staleBacking.buffer] })
+  t.is(staleBacking.buffer.byteLength, 0)
+  // Overwriting pbData/cbData while the LocalFree output is untaken fails closed!
+  t.throws(
+    () =>
+      abi.DynWin32.setNativeStructCountedBuffer(
+        reusedOutBlob,
+        outBlobDesc,
+        'pbData',
+        'cbData',
+        Buffer.from('overwrite'),
+        true,
+      ),
+    { message: /untaken owned resource/ },
+  )
+  const cipherBytes = abi.DynWin32.takeNativeStructBytes(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', 'localFree')
+  t.true(Buffer.isBuffer(cipherBytes) && cipherBytes.length > 0)
+  // Re-invoking with reusedOutBlob now succeeds without falsely tripping on detached staleBacking!
+  const enc2 = cryptProtect.invoke([
+    DynWin32.nativeStruct(plainBlob, outBlobDesc, false),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.u32(1),
+    DynWin32.nativeStruct(reusedOutBlob, outBlobDesc, false),
+  ])
+  t.true(enc2.succeeded)
+  const cipherBytes2 = abi.DynWin32.takeNativeStructBytes(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', 'localFree')
+  t.true(Buffer.isBuffer(cipherBytes2) && cipherBytes2.length > 0)
+  // After extraction, writing a new counted buffer succeeds cleanly.
+  const preDetachBacking = new Uint8Array(new ArrayBuffer(8))
+  t.notThrows(() =>
+    abi.DynWin32.setNativeStructCountedBuffer(
+      reusedOutBlob,
+      outBlobDesc,
+      'pbData',
+      'cbData',
+      preDetachBacking,
+      true,
+    ),
+  )
+  // Detaching the input buffer BEFORE invoking, then calling standalone
+  // prepareNativeStructCall(), must prune the stale JS owner so reuse succeeds!
+  structuredClone(preDetachBacking.buffer, { transfer: [preDetachBacking.buffer] })
+  t.is(preDetachBacking.buffer.byteLength, 0)
+  DynWin32.prepareNativeStructCall(reusedOutBlob, outBlobDesc)
+  const enc3 = cryptProtect.invoke([
+    DynWin32.nativeStruct(plainBlob, outBlobDesc, false),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.nullPointer(),
+    DynWin32.u32(1),
+    DynWin32.nativeStruct(reusedOutBlob, outBlobDesc, false),
+  ])
+  t.true(enc3.succeeded)
+  const cipherBytes3 = abi.DynWin32.takeNativeStructBytes(reusedOutBlob, outBlobDesc, 'pbData', 'cbData', 'localFree')
+  t.true(Buffer.isBuffer(cipherBytes3) && cipherBytes3.length > 0)
+
   // OwnedWideString output via StringFromCLSID (CoTaskMemFree) decodes and frees immediately.
   const stringFromClsid = DynWin32Function.bind({
     dll: 'ole32.dll',

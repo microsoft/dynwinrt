@@ -312,8 +312,14 @@ fn safe_writes_cannot_replace_pending_raw_cleanup_targets() {
         buffer.write(scalar_offset, &99u32.to_ne_bytes()).unwrap();
         assert_eq!(u32::from_ne_bytes(buffer.read(scalar_offset).unwrap()), 99);
 
-        // Captured owners no longer use mutable field bytes as their cleanup targets.
-        buffer.write(0, &borrowed_bytes).unwrap();
+        // Untaken captured owned resources cannot be silently overwritten with raw bytes.
+        assert!(
+            buffer
+                .write(0, &borrowed_bytes)
+                .unwrap_err()
+                .message()
+                .contains("untaken owned resource")
+        );
         assert_eq!(
             buffer.field_value(0).unwrap().resource().unwrap().raw(),
             handles[0]
@@ -323,7 +329,12 @@ fn safe_writes_cannot_replace_pending_raw_cleanup_targets() {
             for handle in handles {
                 assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
             }
+            buffer.write(0, &borrowed_bytes).unwrap();
             buffer.write(offset, &borrowed_bytes).unwrap();
+        } else {
+            let taken = buffer.take_field(0).unwrap();
+            buffer.write(0, &borrowed_bytes).unwrap();
+            drop(taken);
         }
         drop(buffer);
         for handle in handles {
@@ -1027,6 +1038,122 @@ fn untyped_pointer_dispatch_fails_closed_while_raw_cleanup_is_pending() {
 }
 
 #[test]
+fn thread_affine_cleanups_are_rejected_as_owned_aggregate_output_fields() {
+    let width = size_of::<usize>();
+    // 1. NativeAggregatePointerLayout::new rejects Cleanup::DestroyWindow directly.
+    let layout_err = NativeAggregatePointerLayout::new(
+        "OwnedHwndAggregate".into(),
+        width,
+        width,
+        vec![AggregateResultField {
+            name: "hwnd".into(),
+            offset: 0,
+            typ: Type::Handle,
+            cleanup: Cleanup::DestroyWindow,
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        layout_err
+            .message()
+            .contains("thread-affine callback-capable cleanups"),
+        "{}",
+        layout_err.message()
+    );
+
+    // 2. CallPlan::new_with_contract_and_pointees rejects DestroyWindow on an AggregateField
+    //    ResultContract across on_success, on_failure, and overrides!
+    let plain_layout = NativeAggregatePointerLayout::new(
+        "PlainHwndAggregate".into(),
+        width,
+        width,
+        vec![AggregateResultField {
+            name: "hwnd".into(),
+            offset: 0,
+            typ: Type::Handle,
+            cleanup: Cleanup::None,
+        }],
+    )
+    .unwrap();
+    let owned_hwnd = ResultPolicy::delivered(ResultOwnership::Owned {
+        cleanup: dynwinrt_win32_contracts::Cleanup::DestroyWindow,
+    });
+    let borrowed = ResultPolicy::delivered(ResultOwnership::Borrowed {});
+    for (label, field_contract) in [
+        (
+            "on_success",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: owned_hwnd,
+                on_failure: ResultPolicy::Undefined {},
+                overrides: Vec::new(),
+            },
+        ),
+        (
+            "on_failure",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: borrowed,
+                on_failure: owned_hwnd,
+                overrides: Vec::new(),
+            },
+        ),
+        (
+            "overrides",
+            ResultContract {
+                target: ResultTarget::AggregateField {
+                    parameter: 0,
+                    field: 0,
+                },
+                on_success: borrowed,
+                on_failure: ResultPolicy::Undefined {},
+                overrides: vec![ResultOverride {
+                    when: Condition {
+                        succeeded: Some(true),
+                        return_value: None,
+                        inputs: Vec::new(),
+                    },
+                    policy: owned_hwnd,
+                }],
+            },
+        ),
+    ] {
+        let contract = CallContract::current(
+            vec![
+                ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    on_failure: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    overrides: Vec::new(),
+                },
+                field_contract,
+            ],
+            Vec::new(),
+        );
+        let err = unsafe {
+            CallPlan::new_with_contract_and_pointees(
+                spec(),
+                contract,
+                vec![Some(Arc::clone(&plain_layout))],
+            )
+        }
+        .unwrap_err();
+        assert!(
+            err.message()
+                .contains("thread-affine callback-capable cleanups"),
+            "{label}: unexpected error `{}`",
+            err.message()
+        );
+    }
+}
+
+#[test]
 fn output_field_clear_epochs_track_only_actually_zeroed_fields() {
     let layout = NativeAggregatePointerLayout::new(
         "Test.PartialPrepareEpochs".into(),
@@ -1095,6 +1222,8 @@ fn output_field_clear_epochs_track_only_actually_zeroed_fields() {
             .0 as usize;
     let owned_resource =
         unsafe { OwnedResource::adopt(owned_handle, Cleanup::CloseHandle) }.unwrap();
+    let mut retired = Vec::new();
+    let mut prepared_any = false;
     {
         let mut state = buffer.lock();
         state.policies[0] = ResultPolicy::delivered(ResultOwnership::Owned {
@@ -1120,7 +1249,7 @@ fn output_field_clear_epochs_track_only_actually_zeroed_fields() {
             );
         }
         let err = state
-            .prepare_with_owned_cleanup(&layout, |_| {
+            .prepare_with_owned_cleanup(&layout, &mut retired, &mut prepared_any, |_| {
                 Err(windows_core::Error::new(
                     windows_core::HRESULT(0x80070006u32 as i32),
                     "injected close failure",
@@ -1132,6 +1261,8 @@ fn output_field_clear_epochs_track_only_actually_zeroed_fields() {
             "{err:?}"
         );
     }
+    drop(retired);
+    assert!(prepared_any);
     assert!(buffer.current_clear_epoch() > initial_epoch);
     assert!(
         !buffer.is_range_cleared_since(0, size_of::<usize>(), initial_epoch),

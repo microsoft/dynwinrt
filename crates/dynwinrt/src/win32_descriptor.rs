@@ -641,14 +641,15 @@ impl AggregateDescriptor {
     }
 
     /// Writes a borrowed native handle field and atomically retains (or clears)
-    /// its managed [`OwnedResource`] owner on `buffer`.
+    /// its managed [`OwnedResource`] owner on `buffer`, returning any displaced
+    /// previous owner so callers holding outer locks can drop it after unlock.
     pub fn write_borrowed_handle(
         &self,
         buffer: &NativeAggregateBuffer,
         name: &str,
         bits: usize,
         owner: Option<Arc<OwnedResource>>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<OwnedResource>>> {
         self.verify_buffer(buffer)?;
         let (_, field) = self.borrowed_handle_field(name)?;
         buffer.write_borrowed_handle(field.offset, bits, owner)
@@ -701,8 +702,12 @@ impl AggregateDescriptor {
                 "counted buffer pointer and length fields must be distinct",
             ));
         }
-        buffer.write(ptr_meta.offset, &bits.to_le_bytes())?;
-        buffer.write(len_meta.offset, &length.to_le_bytes())?;
+        buffer.write_counted_pair(
+            ptr_meta.offset,
+            &bits.to_le_bytes(),
+            len_meta.offset,
+            &length.to_le_bytes(),
+        )?;
         Ok((ptr_index, ptr_meta.offset))
     }
 

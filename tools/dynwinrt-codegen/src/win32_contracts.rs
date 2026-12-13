@@ -517,6 +517,8 @@ pub(crate) enum DomainPolicy {
         #[serde(deserialize_with = "string_enum")]
         subsystem: Subsystem,
         default_dlls: Vec<String>,
+        #[serde(default)]
+        require_explicit_function_contract: bool,
         evidence: Vec<Citation>,
     },
     ProviderLifecycle {
@@ -591,6 +593,7 @@ pub(crate) struct Registry {
 pub(crate) struct FunctionPolicy<'a> {
     pub entry: Option<&'a FunctionEntry>,
     pub subsystem: Option<Subsystem>,
+    pub require_explicit_function_contract: bool,
 }
 
 impl FunctionPolicy<'_> {
@@ -1197,6 +1200,7 @@ impl Registry {
                     namespace,
                     subsystem,
                     default_dlls,
+                    require_explicit_function_contract: _,
                     evidence,
                 } if native_namespace(namespace)
                     && citations(evidence)
@@ -1568,15 +1572,20 @@ impl Registry {
                 );
             }
         }
+        let mut require_explicit_function_contract = false;
         for domain in &self.domains {
             if let DomainPolicy::Subsystem {
                 namespace,
                 subsystem: required,
                 default_dlls,
+                require_explicit_function_contract: domain_requires_explicit,
                 ..
             } = domain
                 && *namespace == raw.namespace
             {
+                if *domain_requires_explicit {
+                    require_explicit_function_contract = true;
+                }
                 if exempt {
                     continue;
                 }
@@ -1611,7 +1620,11 @@ impl Registry {
                 }
             }
         }
-        Ok(FunctionPolicy { entry, subsystem })
+        Ok(FunctionPolicy {
+            entry,
+            subsystem,
+            require_explicit_function_contract,
+        })
     }
 
     pub fn layout_contract<'a>(

@@ -503,19 +503,6 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
             }
         }
     }
-    for (index, parameter) in contract.parameters.iter().enumerate() {
-        if matches!(parameter.typ, ValueType::OwnedStringOut(_))
-            && let Some(result) = runtime
-                .call_contract
-                .results
-                .iter_mut()
-                .find(|result| result.target == ResultTarget::Parameter { index })
-        {
-            result.on_failure = ResultPolicy::discarded(ResultOwnership::Owned {
-                cleanup: parameter.cleanup,
-            });
-        }
-    }
     for evidence in &contract.result_contracts {
         let result = runtime
             .call_contract

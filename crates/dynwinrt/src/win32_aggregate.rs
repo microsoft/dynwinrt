@@ -6,7 +6,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use super::{
@@ -24,6 +27,12 @@ pub struct AggregateResultField {
     pub offset: usize,
     pub typ: Type,
     pub cleanup: Cleanup,
+}
+
+impl AggregateResultField {
+    pub fn byte_len(&self) -> usize {
+        field_size(self.typ)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +67,11 @@ impl NativeAggregatePointerLayout {
             if matches!(field.typ, Type::OwnedWideString | Type::OwnedAnsiString) {
                 return Err(invalid_argument(
                     "Owned string outputs cannot be aggregate result fields",
+                ));
+            }
+            if field.cleanup.is_thread_affine() {
+                return Err(invalid_argument(
+                    "thread-affine callback-capable cleanups are not supported as owned native aggregate output fields",
                 ));
             }
             let length = field_size(field.typ);
@@ -106,6 +120,7 @@ impl NativeAggregatePointerLayout {
 pub struct NativeAggregateBuffer {
     layout: Arc<NativeAggregatePointerLayout>,
     state: Mutex<AggregateBufferState>,
+    prepare_epoch: AtomicU64,
 }
 
 /// Exclusive lock token over a [`NativeAggregateBuffer`]'s backing storage.
@@ -185,11 +200,16 @@ impl NativeAggregateBuffer {
                 succeeded: None,
                 native_recorded: false,
             }),
+            prepare_epoch: AtomicU64::new(0),
         }))
     }
 
-    pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
-        &self.layout
+    pub fn prepare_epoch(&self) -> u64 {
+        self.prepare_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_prepare_epoch(&self) {
+        self.prepare_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Monotonic counter incremented each time a declared output field in this
@@ -230,6 +250,10 @@ impl NativeAggregateBuffer {
                     .then_some((field.offset, field.offset + field_size(field.typ)))
             })
             .collect()
+    }
+
+    pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
+        &self.layout
     }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, AggregateBufferState> {
@@ -278,33 +302,14 @@ impl NativeAggregateBuffer {
     }
 
     /// Copies caller storage without transferring resource ownership. Writes
-    /// overlapping owned fields that still await raw cleanup or retained
-    /// borrowed-handle slots are rejected.
+    /// overlapping owned fields that still await raw cleanup or hold an
+    /// untaken owned resource, or overlapping retained borrowed-handle slots,
+    /// are rejected.
     pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.check_range(offset, bytes.len())?;
         let mut state = self.lock();
-        let end = offset + bytes.len();
-        // Undecoded owned fields still use their stored bytes as cleanup targets.
-        if !bytes.is_empty()
-            && self.layout.fields.iter().enumerate().any(|(index, field)| {
-                state.raw_cleanup[index].owns_resource()
-                    && offset < field.offset + field_size(field.typ)
-                    && field.offset < end
-            })
-        {
-            return Err(invalid_argument(
-                "Cannot overwrite an aggregate field while its owned result awaits cleanup",
-            ));
-        }
-        if !bytes.is_empty()
-            && state
-                .retained_resources
-                .keys()
-                .any(|&slot_offset| offset < slot_offset + size_of::<usize>() && slot_offset < end)
-        {
-            return Err(invalid_argument(
-                "Cannot overwrite a retained borrowed handle field with raw bytes",
-            ));
+        if !bytes.is_empty() {
+            self.check_writable_range(&state, offset, bytes.len(), None)?;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -316,19 +321,49 @@ impl NativeAggregateBuffer {
         Ok(())
     }
 
-    /// Writes a borrowed native handle field and atomically retains (or clears)
-    /// its managed [`OwnedResource`] owner so [`super::CallPlan::invoke`] holds
-    /// a synchronized `ResourceAccess::Borrow` lease for the entire native call.
-    pub fn write_borrowed_handle(
+    /// Atomically validates and writes a length-coupled `(pointer, length)`
+    /// pair under a single lock so a rejected write on either field never
+    /// leaves the companion field partially mutated.
+    pub fn write_counted_pair(
         &self,
-        offset: usize,
-        bits: usize,
-        owner: Option<Arc<OwnedResource>>,
+        ptr_offset: usize,
+        ptr_bytes: &[u8],
+        len_offset: usize,
+        len_bytes: &[u8],
     ) -> Result<()> {
-        let width = size_of::<usize>();
-        self.check_range(offset, width)?;
+        self.check_range(ptr_offset, ptr_bytes.len())?;
+        self.check_range(len_offset, len_bytes.len())?;
         let mut state = self.lock();
-        let end = offset + width;
+        if !ptr_bytes.is_empty() {
+            self.check_writable_range(&state, ptr_offset, ptr_bytes.len(), None)?;
+        }
+        if !len_bytes.is_empty() {
+            self.check_writable_range(&state, len_offset, len_bytes.len(), None)?;
+        }
+        unsafe {
+            let base = state.words.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(
+                ptr_bytes.as_ptr(),
+                base.add(ptr_offset),
+                ptr_bytes.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                len_bytes.as_ptr(),
+                base.add(len_offset),
+                len_bytes.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_writable_range(
+        &self,
+        state: &AggregateBufferState,
+        offset: usize,
+        len: usize,
+        allow_retained_slot: Option<usize>,
+    ) -> Result<()> {
+        let end = offset + len;
         if self.layout.fields.iter().enumerate().any(|(index, field)| {
             state.raw_cleanup[index].owns_resource()
                 && offset < field.offset + field_size(field.typ)
@@ -338,38 +373,73 @@ impl NativeAggregateBuffer {
                 "Cannot overwrite an aggregate field while its owned result awaits cleanup",
             ));
         }
-        if state.retained_resources.keys().any(|&slot_offset| {
-            slot_offset != offset && offset < slot_offset + width && slot_offset < end
+        if self.layout.fields.iter().enumerate().any(|(index, field)| {
+            state.owned_resource(index).is_some()
+                && offset < field.offset + field_size(field.typ)
+                && field.offset < end
         }) {
             return Err(invalid_argument(
-                "Borrowed handle field overlaps another retained handle slot",
+                "Cannot overwrite an aggregate field while it holds an untaken owned resource",
             ));
         }
-        if let Some(ref resource) = owner {
-            let Some(live) = resource.raw_value() else {
-                return Err(invalid_argument(
-                    "Cannot store a closed Win32 resource in a native aggregate handle field",
-                ));
-            };
-            if live != bits {
-                return Err(invalid_argument(
-                    "Borrowed handle bits do not match the managed Win32 resource",
-                ));
-            }
-        }
-        let bytes = bits.to_le_bytes();
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                state.words.as_mut_ptr().cast::<u8>().add(offset),
-                width,
-            );
-        }
-        state.retained_resources.remove(&offset);
-        if let Some(resource) = owner {
-            state.retained_resources.insert(offset, resource);
+        if state.retained_resources.keys().any(|&slot_offset| {
+            allow_retained_slot != Some(slot_offset)
+                && offset < slot_offset + size_of::<usize>()
+                && slot_offset < end
+        }) {
+            return Err(invalid_argument(if allow_retained_slot.is_some() {
+                "Borrowed handle field overlaps another retained handle slot"
+            } else {
+                "Cannot overwrite a retained borrowed handle field with raw bytes"
+            }));
         }
         Ok(())
+    }
+
+    /// Writes a borrowed native handle field and atomically retains (or clears)
+    /// its managed [`OwnedResource`] owner so [`super::CallPlan::invoke`] holds
+    /// a synchronized `ResourceAccess::Borrow` lease for the entire native call.
+    ///
+    /// Returns any previously retained resource so callers holding an outer
+    /// lock can drop it strictly after releasing that lock as well.
+    pub fn write_borrowed_handle(
+        &self,
+        offset: usize,
+        bits: usize,
+        owner: Option<Arc<OwnedResource>>,
+    ) -> Result<Option<Arc<OwnedResource>>> {
+        let width = size_of::<usize>();
+        self.check_range(offset, width)?;
+        let previous = {
+            let mut state = self.lock();
+            self.check_writable_range(&state, offset, width, Some(offset))?;
+            if let Some(ref resource) = owner {
+                let Some(live) = resource.raw_value() else {
+                    return Err(invalid_argument(
+                        "Cannot store a closed Win32 resource in a native aggregate handle field",
+                    ));
+                };
+                if live != bits {
+                    return Err(invalid_argument(
+                        "Borrowed handle bits do not match the managed Win32 resource",
+                    ));
+                }
+            }
+            let bytes = bits.to_le_bytes();
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    state.words.as_mut_ptr().cast::<u8>().add(offset),
+                    width,
+                );
+            }
+            let previous = state.retained_resources.remove(&offset);
+            if let Some(resource) = owner {
+                state.retained_resources.insert(offset, resource);
+            }
+            previous
+        };
+        Ok(previous)
     }
 
     /// Copies a length-coupled owned native byte buffer out of `ptr_index` /
@@ -518,7 +588,26 @@ impl NativeAggregateBuffer {
     }
 
     pub fn prepare(&self) -> Result<()> {
-        self.lock().prepare(&self.layout)
+        let mut retired = Vec::new();
+        let (result, prepared_any) = {
+            let mut state = self.lock();
+            let mut prepared_any = false;
+            let result = state.prepare_with_owned_cleanup(
+                &self.layout,
+                &mut retired,
+                &mut prepared_any,
+                |resource| resource.close(),
+            );
+            (result, prepared_any)
+        };
+        if prepared_any || result.is_ok() {
+            self.bump_prepare_epoch();
+        }
+        // Drop any removed retained/owned Arc<OwnedResource> strictly outside
+        // `self.state` so synchronous Drop cleanups (such as HWND WM_DESTROY)
+        // cannot deadlock if they re-read this aggregate.
+        drop(retired);
+        result
     }
 
     pub fn require_success(&self) -> Result<()> {
@@ -722,13 +811,11 @@ impl AggregateBufferState {
         }
     }
 
-    pub(super) fn prepare(&mut self, layout: &NativeAggregatePointerLayout) -> Result<()> {
-        self.prepare_with_owned_cleanup(layout, |resource| resource.close())
-    }
-
     pub(super) fn prepare_with_owned_cleanup(
         &mut self,
         layout: &NativeAggregatePointerLayout,
+        retired: &mut Vec<Arc<OwnedResource>>,
+        prepared_any: &mut bool,
         mut close: impl FnMut(&Arc<OwnedResource>) -> windows_core::Result<()>,
     ) -> Result<()> {
         let mut first_error = self.cleanup_raw(layout).err();
@@ -742,9 +829,25 @@ impl AggregateBufferState {
             if self.raw_cleanup[index].owns_resource() {
                 continue;
             }
-            self.results[index] = None;
+            if let Some(Value::Resource(resource)) = self.results[index].take() {
+                retired.push(resource);
+            }
+            let start = field.offset;
+            let end = start + field_size(field.typ);
+            let stale_slots: Vec<usize> = self
+                .retained_resources
+                .keys()
+                .copied()
+                .filter(|&slot| slot < end && start < slot + size_of::<usize>())
+                .collect();
+            for slot in stale_slots {
+                if let Some(resource) = self.retained_resources.remove(&slot) {
+                    retired.push(resource);
+                }
+            }
             self.zero(field);
             self.mark_field_cleared(index);
+            *prepared_any = true;
         }
         if let Some(error) = first_error {
             return Err(error);

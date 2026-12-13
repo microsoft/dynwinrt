@@ -1614,6 +1614,182 @@ fn destroy_window_close_releases_lock_before_synchronous_wm_destroy_callback() {
     assert_eq!(resource.raw(), 0);
 }
 
+#[test]
+fn aggregate_prepare_and_handle_replace_drop_retained_resources_outside_lock() {
+    use windows::Win32::Foundation::{
+        HANDLE, HANDLE_FLAG_PROTECT_FROM_CLOSE, SetHandleInformation,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WNDCLASSEXW};
+    use windows::core::{PCWSTR, w};
+
+    thread_local! {
+        static ACTIVE_AGGREGATE: RefCell<Option<Arc<NativeAggregateBuffer>>> = const { RefCell::new(None) };
+        static WM_DESTROY_COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_DESTROY {
+            ACTIVE_AGGREGATE.with(|slot| {
+                if let Some(agg) = slot.borrow().as_ref() {
+                    // Synchronous WM_DESTROY must observe the aggregate mutex unlocked.
+                    assert!(
+                        agg.try_lease().is_some(),
+                        "NativeAggregateBuffer mutex must not be held while dropping retained resources"
+                    );
+                    let _ = agg.read::<4>(0).unwrap();
+                    WM_DESTROY_COUNT.set(WM_DESTROY_COUNT.get() + 1);
+                }
+            });
+        }
+        let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+        let def_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize =
+            unsafe { std::mem::transmute(module.export(c"DefWindowProcW").unwrap()) };
+        unsafe { def_proc(hwnd, msg, wparam, lparam) }
+    }
+
+    let user32 = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+    type RegisterClassExWFn = unsafe extern "system" fn(*const WNDCLASSEXW) -> u16;
+    type UnregisterClassWFn = unsafe extern "system" fn(*const u16, *mut c_void) -> i32;
+    type CreateWindowExWFn = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+    ) -> *mut c_void;
+    let register: RegisterClassExWFn =
+        unsafe { std::mem::transmute(user32.export(c"RegisterClassExW").unwrap()) };
+    let unregister: UnregisterClassWFn =
+        unsafe { std::mem::transmute(user32.export(c"UnregisterClassW").unwrap()) };
+    let create: CreateWindowExWFn =
+        unsafe { std::mem::transmute(user32.export(c"CreateWindowExW").unwrap()) };
+
+    let class_name: Vec<u16> = format!(
+        "DynWinRtAggRetainedDrop_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(unsafe { std::mem::transmute(wnd_proc as *const ()) }),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    assert_ne!(unsafe { register(&wc) }, 0, "RegisterClassExW failed");
+
+    let make_window = || {
+        let hwnd = unsafe {
+            create(
+                0,
+                class_name.as_ptr(),
+                w!("agg-drop-test").as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                (-3isize) as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null());
+        unsafe { OwnedResource::adopt(hwnd as usize, Cleanup::DestroyWindow) }.unwrap()
+    };
+
+    let width = size_of::<usize>();
+    let layout = NativeAggregatePointerLayout::new(
+        "RetainedWindowDropTest".into(),
+        width * 2,
+        width,
+        vec![
+            AggregateResultField {
+                name: "hwndOut".into(),
+                offset: 0,
+                typ: Type::Handle,
+                cleanup: Cleanup::None,
+            },
+            AggregateResultField {
+                name: "eventOut".into(),
+                offset: width,
+                typ: Type::Handle,
+                cleanup: Cleanup::CloseHandle,
+            },
+        ],
+    )
+    .unwrap();
+    let agg = NativeAggregateBuffer::new(layout, None).unwrap();
+    WM_DESTROY_COUNT.set(0);
+    ACTIVE_AGGREGATE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&agg)));
+
+    // 1. Replacing a retained HWND via write_borrowed_handle drops the old owner outside the lock.
+    let win1 = make_window();
+    agg.write_borrowed_handle(0, win1.raw(), Some(win1))
+        .unwrap();
+    agg.write_borrowed_handle(0, 0, None).unwrap();
+    assert_eq!(WM_DESTROY_COUNT.get(), 1);
+
+    // 2. prepare() succeeding drops an overlapping retained HWND outside the lock.
+    let win2 = make_window();
+    agg.write_borrowed_handle(0, win2.raw(), Some(win2))
+        .unwrap();
+    agg.prepare().unwrap();
+    assert_eq!(WM_DESTROY_COUNT.get(), 2);
+
+    // 3. prepare() partial-error path (field 1 protected CloseHandle fails while field 0 clears
+    //    its retained HWND) STILL drops the removed HWND outside the lock!
+    let protected_event =
+        unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }
+            .unwrap();
+    unsafe {
+        SetHandleInformation(
+            protected_event,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE.0,
+            HANDLE_FLAG_PROTECT_FROM_CLOSE,
+        )
+    }
+    .unwrap();
+    agg.write(width, &(protected_event.0 as usize).to_ne_bytes())
+        .unwrap();
+    unsafe { agg.mark_legacy(true) }.unwrap();
+    let win3 = make_window();
+    agg.write_borrowed_handle(0, win3.raw(), Some(win3))
+        .unwrap();
+    assert!(agg.prepare().is_err());
+    assert_eq!(WM_DESTROY_COUNT.get(), 3);
+
+    // Unprotect and cleanly retire field 1 so Drop doesn't log a cleanup failure.
+    unsafe {
+        SetHandleInformation(
+            HANDLE(protected_event.0),
+            HANDLE_FLAG_PROTECT_FROM_CLOSE.0,
+            windows::Win32::Foundation::HANDLE_FLAGS(0),
+        )
+    }
+    .unwrap();
+    agg.prepare().unwrap();
+
+    ACTIVE_AGGREGATE.with(|slot| *slot.borrow_mut() = None);
+    drop(agg);
+    unsafe { unregister(class_name.as_ptr(), std::ptr::null_mut()) };
+}
+
 struct CloseProtection(Arc<OwnedResource>);
 
 impl Drop for CloseProtection {

@@ -10,8 +10,8 @@ use super::super::shared::{
     lower::direct_scalar_return_delivery_guaranteed,
     metadata::{
         abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
-        native_layout_descriptor_json, qualified_layout_symbol, scalar_pointer_alignment,
-        scalar_pointer_kind, subsystem_name, success_name,
+        layout_contains_pointers, native_layout_descriptor_json, qualified_layout_symbol,
+        scalar_pointer_alignment, scalar_pointer_kind, subsystem_name, success_name,
     },
 };
 use super::ir::{
@@ -153,6 +153,10 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
             render_native_builder_js(&mut output, symbol, builder);
         } else if let Some(pod) = apis.pod_structs.get(symbol) {
             render_pod_struct_js(&mut output, symbol, layout, pod);
+        } else if layout_contains_pointers(layout) {
+            output.push_str(&format!(
+                "function create{symbol}() {{ return DynWin32.createNativeStruct(_nativeLayout_{symbol}) }}\nexports.create{symbol} = create{symbol}\n\n"
+            ));
         } else {
             output.push_str(&format!(
                 "function create{symbol}(bytes) {{ return DynWin32.createNativeStruct(_nativeLayout_{symbol}, bytes) }}\nexports.create{symbol} = create{symbol}\n\n"
@@ -1366,6 +1370,11 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             }
         } else if let Some(pod) = apis.pod_structs.get(symbol) {
             render_pod_struct_dts(&mut output, symbol, layout, pod);
+        } else if layout_contains_pointers(layout) {
+            output.push_str(&format!(
+                "export type {symbol} = DynWin32BrandedNativeStruct<'{}.{}'>\nexport declare function create{symbol}(): {symbol}\n",
+                layout.namespace, layout.name
+            ));
         } else {
             output.push_str(&format!(
                 "export type {symbol} = DynWin32BrandedNativeStruct<'{}.{}'>\nexport declare function create{symbol}(bytes?: Buffer | Uint8Array): {symbol}\n",

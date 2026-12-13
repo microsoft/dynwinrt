@@ -96,6 +96,12 @@ pub(super) fn validate_function_with_policy(
     raw: &RawFunction,
     policy: &FunctionPolicy<'_>,
 ) -> Result<FunctionContract, String> {
+    if policy.require_explicit_function_contract && policy.entry.is_none() {
+        return Err(format!(
+            "explicit audited function contract required for un-SAL-annotated domain `{}`",
+            raw.namespace
+        ));
+    }
     let expanded = policy.apply_buffers(raw)?;
     let raw = &expanded;
     let calling_convention = match raw.calling_convention {

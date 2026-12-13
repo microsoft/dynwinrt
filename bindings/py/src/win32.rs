@@ -2562,12 +2562,19 @@ impl DynWin32NativeStruct {
         } else {
             (parse_win32_handle_int(value, &meta.name)?, None)
         };
-        let _guard = self
-            .storage_arc()
-            .acquire_exclusive_guard(self.view.name(), "mutate")?;
-        self.ensure_no_untaken_result(meta)?;
-        root.write_borrowed_handle(&self.storage.backing, &meta.name, bits, owner)
-            .map_err(map_win32_error)
+        let displaced = {
+            let _guard = self
+                .storage_arc()
+                .acquire_exclusive_guard(self.view.name(), "mutate")?;
+            self.ensure_no_untaken_result(meta)?;
+            root.write_borrowed_handle(&self.storage.backing, &meta.name, bits, owner)
+                .map_err(map_win32_error)?
+        };
+        // Drop any displaced resource strictly outside aggregate locks and detached.
+        if let Some(prev) = displaced {
+            drop_detached_if_attached(NativeSend(prev));
+        }
+        Ok(())
     }
 
     #[pyo3(signature = (pointer_field, length_field, data, nullable = false))]
