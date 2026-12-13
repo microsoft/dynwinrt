@@ -90,6 +90,8 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWin32SubsystemContext',
       'DynWin32Value',
       'DynWinRtValue',
+      'asWin32Handle',
+      'asWin32Hwnd',
     ].sort(),
   )
   t.deepEqual(
@@ -107,15 +109,35 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWin32SubsystemContext',
       'DynWin32Value',
       'DynWinRtValue',
+      'asWin32Handle',
+      'asWin32Hwnd',
     ].sort(),
   )
   for (const facade of ['winrt', 'com', 'com-abi', 'com-unsafe', 'com-unsafe-raw']) {
     t.false(Object.keys(require(`../dist/${facade}.js`)).some((name) => /win32/i.test(name)))
   }
   t.false('createNativeStruct' in safe.DynWin32)
+  t.false('assertNativeStructLayout' in safe.DynWin32)
+  t.false('getNativeStructField' in safe.DynWin32)
+  t.false('setNativeStructField' in safe.DynWin32)
+  t.false('getNativeStructNestedView' in safe.DynWin32)
+  t.false('readNativeStructUtf16Field' in safe.DynWin32)
+  t.false('writeNativeStructUtf16Field' in safe.DynWin32)
+  t.false('readNativeStructAnsiField' in safe.DynWin32)
+  t.false('writeNativeStructAnsiField' in safe.DynWin32)
+  t.false('cloneNativeStruct' in safe.DynWin32)
   t.false('initializeMapiUtilities' in safe.DynWin32)
   t.false('DynWin32Unsafe' in abi)
   t.is(typeof abi.DynWin32.createNativeStruct, 'function')
+  t.is(typeof abi.DynWin32.assertNativeStructLayout, 'function')
+  t.is(typeof abi.DynWin32.getNativeStructField, 'function')
+  t.is(typeof abi.DynWin32.setNativeStructField, 'function')
+  t.is(typeof abi.DynWin32.getNativeStructNestedView, 'function')
+  t.is(typeof abi.DynWin32.readNativeStructUtf16Field, 'function')
+  t.is(typeof abi.DynWin32.writeNativeStructUtf16Field, 'function')
+  t.is(typeof abi.DynWin32.readNativeStructAnsiField, 'function')
+  t.is(typeof abi.DynWin32.writeNativeStructAnsiField, 'function')
+  t.is(typeof abi.DynWin32.cloneNativeStruct, 'function')
   t.is(typeof abi.DynWin32.nativeStruct, 'function')
   t.is(typeof abi.DynWin32.nativeStructValue, 'function')
   t.is(typeof abi.DynWin32.toNativeStruct, 'function')
@@ -1176,6 +1198,289 @@ test.serial('Win32 IOCP completion modes preserve immediate, pending and cancell
   t.is(result.status, 0, `${result.stdout}\n${result.stderr}`)
   t.is(result.stderr, '')
   t.regex(result.stdout, /PASS completion modes/)
+})
+
+test('Win32 POD field codecs support all scalars, live nested sub-views, UTF-16/ANSI, clone, and layout checks', (t) => {
+  const ptrSize = process.arch === 'ia32' ? 4 : 8
+  const pointLayout = {
+    size: 8,
+    alignment: 4,
+    fields: [
+      { name: 'x', offset: 0, count: 1, type: { kind: 'i32' } },
+      { name: 'y', offset: 4, count: 1, type: { kind: 'i32' } },
+    ],
+  }
+  const rectLayout = {
+    size: 16,
+    alignment: 4,
+    fields: [
+      { name: 'left', offset: 0, count: 1, type: { kind: 'i32' } },
+      { name: 'top', offset: 4, count: 1, type: { kind: 'i32' } },
+      { name: 'right', offset: 8, count: 1, type: { kind: 'i32' } },
+      { name: 'bottom', offset: 12, count: 1, type: { kind: 'i32' } },
+    ],
+  }
+  const makeRichLayout = (width: number) => ({
+    size: width === 8 ? 136 : 128,
+    alignment: 8,
+    fields: [
+      { name: 'fI8', offset: 0, count: 1, type: { kind: 'i8' } },
+      { name: 'fU8', offset: 1, count: 1, type: { kind: 'u8' } },
+      { name: 'fI16', offset: 2, count: 1, type: { kind: 'i16' } },
+      { name: 'fU16', offset: 4, count: 1, type: { kind: 'u16' } },
+      { name: 'fI32', offset: 8, count: 1, type: { kind: 'i32' } },
+      { name: 'fU32', offset: 12, count: 1, type: { kind: 'u32' } },
+      { name: 'fI64', offset: 16, count: 1, type: { kind: 'i64' } },
+      { name: 'fU64', offset: 24, count: 1, type: { kind: 'u64' } },
+      { name: 'fF32', offset: 32, count: 1, type: { kind: 'f32' } },
+      { name: 'fF64', offset: 40, count: 1, type: { kind: 'f64' } },
+      { name: 'fGuid', offset: 48, count: 1, type: { kind: 'guid' } },
+      { name: 'fNested', offset: 64, count: 1, type: { kind: 'struct', name: 'Tests.POINT', layout: pointLayout } },
+      { name: 'fWide', offset: 72, count: 8, type: { kind: 'u16' } },
+      { name: 'fAnsi', offset: 88, count: 8, type: { kind: 'u8' } },
+      { name: 'fI32Arr', offset: 96, count: 2, type: { kind: 'i32' } },
+      { name: 'fIsize', offset: 104, count: 1, type: { kind: 'isize' } },
+      { name: 'fUsize', offset: 104 + width, count: 1, type: { kind: 'usize' } },
+      { name: 'fRect', offset: 104 + width * 2, count: 1, type: { kind: 'struct', name: 'Tests.RECT', layout: rectLayout } },
+    ],
+  })
+  const pointDesc = JSON.stringify({
+    name: 'Tests.POINT',
+    kind: 'struct',
+    outputFields: [],
+    x86: pointLayout,
+    x64: pointLayout,
+    arm64: pointLayout,
+  })
+  const rectDesc = JSON.stringify({
+    name: 'Tests.RECT',
+    kind: 'struct',
+    outputFields: [],
+    x86: rectLayout,
+    x64: rectLayout,
+    arm64: rectLayout,
+  })
+  const richDesc = JSON.stringify({
+    name: 'Tests.RichPod',
+    kind: 'struct',
+    outputFields: [],
+    x86: makeRichLayout(4),
+    x64: makeRichLayout(8),
+    arm64: makeRichLayout(8),
+  })
+
+  const rich = abi.DynWin32.createNativeStruct(richDesc)
+  t.is(rich.byteSize, ptrSize === 8 ? 136 : 128)
+  t.is(rich.alignment, 8)
+  t.true(rich.fieldNames.includes('fNested'))
+
+  // All POD scalars roundtrip by name and by O(1) index
+  abi.DynWin32.setNativeStructField(rich, richDesc, 0, -120)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fU8', 250)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fI16', -32000)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fU16', 65000)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fI32', -123456)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fU32', 4_000_000_000)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fI64', -9_000_000_000_000_000_000n)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fU64', 18_000_000_000_000_000_000n)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fF32', 1.5)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fF64', 3.141592653589793)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fGuid', '12345678-1234-5678-9abc-def012345678')
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fI32Arr', [10, -20])
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fIsize', -4096n)
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fUsize', 8192n)
+
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 0), -120)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fU8'), 250)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fI16'), -32000)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fU16'), 65000)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fI32'), -123456)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fU32'), 4_000_000_000)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fI64'), -9_000_000_000_000_000_000n)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fU64'), 18_000_000_000_000_000_000n)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fF32'), 1.5)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fF64'), 3.141592653589793)
+  t.is(
+    String(abi.DynWin32.getNativeStructField(rich, richDesc, 'fGuid')).toLowerCase(),
+    '12345678-1234-5678-9abc-def012345678',
+  )
+  t.deepEqual(abi.DynWin32.getNativeStructField(rich, richDesc, 'fI32Arr'), [10, -20])
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fIsize'), -4096n)
+  t.is(abi.DynWin32.getNativeStructField(rich, richDesc, 'fUsize'), 8192n)
+
+  // Borrowed handle field supports checked get/set while blocking raw bytes/clone
+  const handleHolderDesc = JSON.stringify({
+    name: 'Tests.HandleHolder',
+    kind: 'struct',
+    outputFields: [],
+    x86: { size: 4, alignment: 4, fields: [{ name: 'hWnd', offset: 0, count: 1, type: { kind: 'handle', cleanup: 'none' } }] },
+    x64: { size: 8, alignment: 8, fields: [{ name: 'hWnd', offset: 0, count: 1, type: { kind: 'handle', cleanup: 'none' } }] },
+    arm64: { size: 8, alignment: 8, fields: [{ name: 'hWnd', offset: 0, count: 1, type: { kind: 'handle', cleanup: 'none' } }] },
+  })
+  const handleHolder = abi.DynWin32.createNativeStruct(handleHolderDesc)
+  abi.DynWin32.setNativeStructField(handleHolder, handleHolderDesc, 'hWnd', 0x1234n)
+  t.is(abi.DynWin32.getNativeStructField(handleHolder, handleHolderDesc, 'hWnd'), 0x1234n)
+  t.throws(() => handleHolder.bytes, { message: /pointer-bearing/ })
+  t.throws(() => abi.DynWin32.cloneNativeStruct(handleHolder, handleHolderDesc), { message: /cannot be cloned/ })
+
+  // BOOL convenience on i32/u8
+  rich.setField('fI32', true)
+  t.is(rich.getField('fI32'), 1)
+  rich.setField('fU8', false)
+  t.is(rich.getField('fU8'), 0)
+
+  // Strict integer bounds & NaN/Infinity/fractional rejection
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1.5, -1, 256]) {
+    t.throws(() => abi.DynWin32.setNativeStructField(rich, richDesc, 'fU8', bad))
+  }
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, 0.5, -1, 0x1_0000_0000]) {
+    t.throws(() => abi.DynWin32.setNativeStructField(rich, richDesc, 'fU32', bad))
+  }
+  t.throws(() => abi.DynWin32.setNativeStructField(rich, richDesc, 'fU64', -1n))
+  t.throws(() => abi.DynWin32.setNativeStructField(rich, richDesc, 'fU64', 1n << 64n))
+  t.throws(() => abi.DynWin32.setNativeStructField(rich, richDesc, 'fI64', 1n << 63n))
+
+  // UTF-16 & ANSI fixed array codecs
+  abi.DynWin32.writeNativeStructUtf16Field(rich, richDesc, 'fWide', 'Hello')
+  t.is(abi.DynWin32.readNativeStructUtf16Field(rich, richDesc, 'fWide'), 'Hello')
+  t.is(rich.readUtf16Field('fWide'), 'Hello')
+  t.throws(() => abi.DynWin32.writeNativeStructUtf16Field(rich, richDesc, 'fWide', '12345678'), { message: /fit/ })
+  t.throws(() => abi.DynWin32.writeNativeStructUtf16Field(rich, richDesc, 'fWide', 'a\0b'), { message: /NUL/ })
+  t.throws(() => abi.DynWin32.readNativeStructUtf16Field(rich, richDesc, 'fAnsi'), { message: /u16/ })
+
+  abi.DynWin32.writeNativeStructAnsiField(rich, richDesc, 'fAnsi', 'WIN32')
+  t.is(abi.DynWin32.readNativeStructAnsiField(rich, richDesc, 'fAnsi'), 'WIN32')
+  t.is(rich.readAnsiField('fAnsi'), 'WIN32')
+  t.throws(() => abi.DynWin32.writeNativeStructAnsiField(rich, richDesc, 'fAnsi', '12345678'), { message: /fit/ })
+  t.throws(() => abi.DynWin32.writeNativeStructAnsiField(rich, richDesc, 'fAnsi', 'a\0b'), { message: /NUL/ })
+  t.throws(() => abi.DynWin32.writeNativeStructAnsiField(rich, richDesc, 'fAnsi', 'café'), { message: /ASCII/ })
+  // u8 fixed array also accepts exact-length Buffer/Uint8Array
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fAnsi', Buffer.from([65, 66, 0, 0, 0, 0, 0, 0]))
+  t.is(rich.readAnsiField('fAnsi'), 'AB')
+
+  // Live nested sub-view mutates parent in place!
+  const nestedPoint = abi.DynWin32.getNativeStructNestedView(rich, richDesc, 'fNested')
+  t.true(nestedPoint instanceof DynWin32NativeStruct)
+  t.is(nestedPoint.byteSize, 8)
+  t.is(nestedPoint.alignment, 4)
+  t.notThrows(() => abi.DynWin32.assertNativeStructLayout(nestedPoint, pointDesc))
+  t.throws(() => abi.DynWin32.assertNativeStructLayout(nestedPoint, rectDesc), { instanceOf: TypeError })
+
+  abi.DynWin32.setNativeStructField(nestedPoint, pointDesc, 'x', 42)
+  nestedPoint.setField('y', 7)
+  t.is(rich.bytes.readInt32LE(64), 42)
+  t.is(rich.bytes.readInt32LE(68), 7)
+  t.is((rich.getField('fNested') as DynWin32NativeStruct).getField('x'), 42)
+
+  // Self-copy does not deadlock, and clone detaches cleanly
+  abi.DynWin32.setNativeStructField(rich, richDesc, 'fNested', nestedPoint)
+  const detached = abi.DynWin32.cloneNativeStruct(nestedPoint, pointDesc)
+  detached.setField('x', 999)
+  t.is(nestedPoint.getField('x'), 42)
+  t.is(rich.bytes.readInt32LE(64), 42)
+  t.is(detached.getField('x'), 999)
+
+  // Live nested sub-view passed to real user32!PtInRect (by value & by pointer!)
+  const nestedRect = abi.DynWin32.getNativeStructNestedView(rich, richDesc, 'fRect')
+  nestedRect.setField('left', 0)
+  nestedRect.setField('top', 0)
+  nestedRect.setField('right', 100)
+  nestedRect.setField('bottom', 100)
+  const ptInRect = abi.DynWin32Function.bind({
+    dll: 'user32.dll',
+    entryPoint: 'PtInRect',
+    parameters: [
+      { type: 'pointer', direction: 'in' },
+      { type: 'pointer', direction: 'in', aggregateDescriptor: pointDesc },
+    ],
+    returnType: 'bool32',
+    successRule: 'always',
+  })
+  const standalonePoint = abi.DynWin32.createNativeStruct(pointDesc)
+  standalonePoint.setField('x', 42)
+  standalonePoint.setField('y', 7)
+  const standaloneRect = abi.DynWin32.createNativeStruct(rectDesc)
+  standaloneRect.setField('right', 100)
+  standaloneRect.setField('bottom', 100)
+  // Pass subview by value with standalone rect
+  t.true(
+    ptInRect.invokeBool32([
+      abi.DynWin32.nativeStruct(standaloneRect, rectDesc, false),
+      abi.DynWin32.nativeStructValue(nestedPoint, pointDesc),
+    ]),
+  )
+  // Pass subview by pointer with standalone point
+  t.true(
+    ptInRect.invokeBool32([
+      abi.DynWin32.nativeStruct(nestedRect, rectDesc, false),
+      abi.DynWin32.nativeStructValue(standalonePoint, pointDesc),
+    ]),
+  )
+  // Passing two sub-views of the SAME backing aggregate in one call fails closed (anti-aliasing guard)
+  t.throws(
+    () =>
+      ptInRect.invokeBool32([
+        abi.DynWin32.nativeStruct(nestedRect, rectDesc, false),
+        abi.DynWin32.nativeStructValue(nestedPoint, pointDesc),
+      ]),
+    { message: /same native aggregate/ },
+  )
+
+  // Nominal layout validation rejects wrong struct & non-struct carriers
+  t.throws(() => abi.DynWin32.assertNativeStructLayout(standalonePoint, rectDesc), {
+    instanceOf: TypeError,
+    message: /mismatch/,
+  })
+  t.throws(() => abi.DynWin32.assertNativeStructLayout({} as unknown as DynWin32NativeStruct, rectDesc), {
+    instanceOf: TypeError,
+  })
+
+  // Pointer-bearing and owned-output structs fail closed for generic POD codecs/clone
+  const ptrLayout = {
+    size: ptrSize,
+    alignment: ptrSize,
+    fields: [{ name: 'lpData', offset: 0, count: 1, type: { kind: 'pointer' } }],
+  }
+  const ptrDesc = JSON.stringify({
+    name: 'Tests.PtrHolder',
+    kind: 'struct',
+    outputFields: [],
+    x86: ptrLayout,
+    x64: ptrLayout,
+    arm64: ptrLayout,
+  })
+  const ptrStruct = abi.DynWin32.createNativeStruct(ptrDesc)
+  t.throws(() => abi.DynWin32.getNativeStructField(ptrStruct, ptrDesc, 'lpData'), { message: /pointer field/ })
+  t.throws(() => abi.DynWin32.setNativeStructField(ptrStruct, ptrDesc, 'lpData', 123n), { message: /pointer field/ })
+  t.throws(() => abi.DynWin32.cloneNativeStruct(ptrStruct, ptrDesc), { message: /cannot be cloned/ })
+})
+
+test('asWin32Handle and asWin32Hwnd enforce pointer-width bounds and HWND-only Buffer conversion', (t) => {
+  const ptrSize = process.arch === 'ia32' ? 4 : 8
+  const buf = Buffer.alloc(ptrSize)
+  if (ptrSize === 8) {
+    buf.writeBigUInt64LE(0x00123456n, 0)
+  } else {
+    buf.writeUInt32LE(0x00123456, 0)
+  }
+
+  t.is(safe.asWin32Hwnd(buf) as bigint, 0x00123456n)
+  t.is(safe.asWin32Hwnd(new Uint8Array(buf)) as bigint, 0x00123456n)
+  t.is(safe.asWin32Hwnd(0x00123456n) as bigint, 0x00123456n)
+  t.is(safe.asWin32Hwnd(0x00123456) as bigint, 0x00123456n)
+  t.throws(() => safe.asWin32Hwnd(Buffer.alloc(ptrSize - 1)))
+
+  t.is(safe.asWin32Handle<'HKEY'>(-2147483646n) as bigint, -2147483646n)
+  t.is(safe.asWin32Handle<'HANDLE'>(-1n) as bigint, -1n)
+  t.is(safe.asWin32Handle<'HICON'>(0xabcden) as bigint, 0xabcden)
+  t.is(safe.asWin32Handle<'HBITMAP'>(42) as bigint, 42n)
+  t.throws(() => safe.asWin32Handle<'HICON'>(buf as unknown as bigint), {
+    instanceOf: TypeError,
+    message: /Buffer\/Uint8Array is only accepted for HWND/,
+  })
+  t.throws(() => safe.asWin32Handle<'HKEY'>(1n << 64n))
+  t.throws(() => safe.asWin32Handle<'HKEY'>(1.5))
+  t.throws(() => safe.asWin32Handle<'HKEY'>(Number.NaN))
 })
 
 test.serial('Win32 IOCP relay survives owner-thread GC, exceptions and environment teardown', (t) => {

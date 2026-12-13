@@ -169,6 +169,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -184,6 +185,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![synthetic_function("Scalar")],
+            constants: Vec::new(),
         };
         let import = "..\\..\\win32.js";
         let (output, omitted) = generate_apis_files(&raw, import);
@@ -269,6 +271,7 @@ mod tests {
                 namespace: "Tests".into(),
                 class_name: "Apis".into(),
                 functions: vec![function],
+                constants: Vec::new(),
             },
             "@microsoft/dynwinrt/win32",
         );
@@ -285,6 +288,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function.clone(), function],
+            constants: Vec::new(),
         };
         let projection = project_apis(&raw);
         assert_eq!(projection.complete_count(), 0);
@@ -324,6 +328,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -361,6 +366,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -394,6 +400,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let projection = project_apis(&raw);
         assert_eq!(projection.complete_count(), 0);
@@ -431,6 +438,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let projection = project_apis(&raw);
         assert_eq!(projection.complete_count(), 0);
@@ -446,6 +454,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -477,11 +486,21 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
         assert!(output.js.contains("DynWin32.handle(hWnd, true)"));
-        assert!(output.dts.contains("hWnd: HWND | null"));
+        assert!(
+            output
+                .dts
+                .contains("hWnd: DynWin32HandleInput<'HWND'> | null")
+        );
+        assert!(
+            output
+                .dts
+                .contains("export type HWND = DynWin32Handle<'HWND'>")
+        );
     }
 
     #[test]
@@ -503,6 +522,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function.clone()],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -513,6 +533,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert!(projection.omitted[0].reason.contains("variadic"));
@@ -574,15 +595,20 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty(), "{omitted:#?}");
         assert!(output.js.contains("DynWin32.createNativeStruct"));
-        assert!(output.js.contains("DynWin32.nativeStruct(point"));
+        assert!(
+            output
+                .js
+                .contains("DynWin32.nativeStruct(_unwrapNativeStruct(point)")
+        );
         assert!(
             output
                 .dts
-                .contains("createPOINT(bytes?: Buffer | Uint8Array): POINT")
+                .contains("createPOINT(initOrBytes?: Buffer | Uint8Array | POINTInit): POINT")
         );
     }
 
@@ -613,6 +639,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert!(projection.omitted[0].reason.contains("bitfield"));
@@ -636,6 +663,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty(), "{omitted:#?}");
@@ -703,6 +731,7 @@ mod tests {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![transform, measure],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty(), "{omitted:#?}");
@@ -736,6 +765,7 @@ const descriptors = []
 const runtime = {
   DynWin32: {
     createNativeStruct(descriptor) { descriptors.push(descriptor); return { descriptor } },
+    assertNativeStructLayout(value, descriptor) { descriptors.push(descriptor); assert.equal(value.descriptor, descriptor) },
     nativeStructValue(value, descriptor) { descriptors.push(descriptor); return value },
     toNativeStruct(value, descriptor) { descriptors.push(descriptor); return { descriptor, raw: value } },
     toNumber: (value) => value,
@@ -758,7 +788,7 @@ const runtime = {
             r#"
 const pt = projected.createPOINT()
 const out = projected.transformPoint(pt, pt)
-assert.equal(out.raw, 2)
+assert.equal(out.nativeStruct.raw, 2)
 assert.equal(projected.measurePoint(pt), 1)
 assert.ok(descriptors.length >= 8)
 for (const entry of descriptors) {
@@ -788,6 +818,7 @@ for (const entry of descriptors) {
                 namespace: "Tests".into(),
                 class_name: "Apis".into(),
                 functions: vec![function],
+                constants: Vec::new(),
             },
             "@microsoft/dynwinrt/win32",
         );
@@ -881,6 +912,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions,
+            constants: Vec::new(),
         };
 
         let projection = project_apis(&raw);
@@ -948,6 +980,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![direct, output],
+            constants: Vec::new(),
         };
         let projection = project_apis(&raw);
         assert!(projection.omitted.is_empty());
@@ -1021,6 +1054,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![no_outputs, with_output],
+            constants: Vec::new(),
         };
 
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
@@ -1078,6 +1112,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![unknown, pointer],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(omitted.len(), 1, "{omitted:#?}");
@@ -1113,6 +1148,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![unowned, owned],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(omitted.len(), 1, "{omitted:#?}");
@@ -1154,6 +1190,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert_eq!(projection.omitted.len(), 1);
@@ -1200,6 +1237,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -1254,6 +1292,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         };
         let projection = project_apis(&raw);
         assert!(projection.omitted.is_empty());
@@ -1308,6 +1347,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![first, second],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert_eq!(projection.omitted.len(), 2);
@@ -1327,6 +1367,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert!(
@@ -1355,6 +1396,7 @@ for (const entry of descriptors) {
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![synthetic_function("Zulu"), enum_function],
+            constants: Vec::new(),
         };
         let first = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         let second = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
@@ -1412,6 +1454,7 @@ for (const entry of descriptors) {
                 last_error_fn,
                 with_out_fn,
             ],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
@@ -1579,6 +1622,7 @@ assert.deepEqual(called, [
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function.clone()],
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty(), "{omitted:#?}");
@@ -1600,6 +1644,7 @@ assert.deepEqual(called, [
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert!(
@@ -1642,6 +1687,7 @@ assert.deepEqual(called, [
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions: vec![function],
+            constants: Vec::new(),
         });
         assert_eq!(projection.complete_count(), 0);
         assert!(
@@ -1712,6 +1758,7 @@ assert.deepEqual(called, [
             namespace: "Tests".into(),
             class_name: "Apis".into(),
             functions,
+            constants: Vec::new(),
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(omitted.len(), 5, "{omitted:#?}");
@@ -1742,6 +1789,7 @@ assert.deepEqual(called, [
                 namespace: "Tests".into(),
                 class_name: "Apis".into(),
                 functions,
+                constants: Vec::new(),
             },
             "@microsoft/dynwinrt/win32",
         );

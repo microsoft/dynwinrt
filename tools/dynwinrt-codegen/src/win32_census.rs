@@ -34,6 +34,7 @@ pub(super) fn run(winmd: &str, json: bool) -> Result<(), String> {
             namespace,
             class_name,
             functions,
+            constants: Vec::new(),
         });
         complete += projection.complete_count();
         for omission in projection.omitted {

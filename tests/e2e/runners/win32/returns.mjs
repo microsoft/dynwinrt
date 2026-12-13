@@ -10,6 +10,14 @@ import {
 import { ldapGetLastError } from "../../e2e_generated/win32/win32/windows/win32/networking/ldap/Apis.js";
 import { getAdaptersAddresses } from "../../e2e_generated/win32/win32/windows/win32/network-management/ip-helper/Apis.js";
 import {
+  DEVMODEW,
+  MONITORINFO,
+  POINT,
+  RECT,
+  RECT_SIZE,
+  RECT_ALIGNMENT,
+  createDEVMODEW,
+  createMONITORINFO,
   createPOINT,
   createRECT,
   ptInRect,
@@ -137,7 +145,9 @@ const year = systemTimeBytes.readUInt16LE(0);
 const month = systemTimeBytes.readUInt16LE(2);
 assert(year >= 2020);
 assert(month >= 1 && month <= 12);
-console.log("[win32-e2e] system time aggregate passed");
+assert.equal(systemTime.wYear, year);
+assert.equal(systemTime.wMonth, month);
+console.log("[win32-e2e] system time aggregate and POD field accessors passed");
 
 const rectBytes = Buffer.alloc(16);
 rectBytes.writeInt32LE(0, 0);
@@ -148,7 +158,24 @@ const pointBytes = Buffer.alloc(8);
 pointBytes.writeInt32LE(5, 0);
 pointBytes.writeInt32LE(5, 4);
 assert.equal(ptInRect(createRECT(rectBytes), createPOINT(pointBytes)), true);
-console.log("[win32-e2e] by-value POINT call passed");
+assert.equal(RECT.byteSize, 16);
+assert.equal(RECT.alignment, 4);
+assert.equal(RECT_SIZE, 16);
+assert.equal(RECT_ALIGNMENT, 4);
+const typedRect = new RECT({ left: 0, top: 0, right: 20, bottom: 20 });
+const typedPoint = new POINT({ x: 10, y: 15 });
+assert.equal(ptInRect(typedRect, typedPoint), true);
+typedPoint.x = 25;
+assert.equal(ptInRect(typedRect, typedPoint), false);
+assert.throws(() => RECT._fromNative(typedPoint.nativeStruct), TypeError);
+const monInfo = createMONITORINFO();
+monInfo.rcMonitor.left = 42;
+assert.equal(monInfo.rcMonitor.left, 42);
+assert.equal(monInfo.bytes.readInt32LE(4), 42);
+const devmode = createDEVMODEW();
+devmode.dmDeviceNameText = "DISPLAY1";
+assert.equal(devmode.dmDeviceNameText, "DISPLAY1");
+console.log("[win32-e2e] by-value POINT, live nested MONITORINFO, and DEVMODEW UTF-16 passed");
 
 const processHandle = openProcess(0x1000, false, process.pid);
 assert(processHandle.result);

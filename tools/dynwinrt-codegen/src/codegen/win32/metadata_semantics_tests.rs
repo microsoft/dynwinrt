@@ -337,14 +337,16 @@ fn native_builders_encode_size_retention_and_native_owned_result_fields() {
                 native_name: "hProcess".into(),
                 surface_name: "process".into(),
                 kind: NativeOutputFieldKind::Resource {
-                    cleanup: Cleanup::CloseHandle
+                    cleanup: Cleanup::CloseHandle,
+                    handle_name: Some("HANDLE".into()),
                 }
             },
             ProjectedNativeOutputField {
                 native_name: "hThread".into(),
                 surface_name: "thread".into(),
                 kind: NativeOutputFieldKind::Resource {
-                    cleanup: Cleanup::CloseHandle
+                    cleanup: Cleanup::CloseHandle,
+                    handle_name: Some("HANDLE".into()),
                 }
             },
             ProjectedNativeOutputField {

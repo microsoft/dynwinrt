@@ -311,7 +311,7 @@ fn allocator_owned_pointer_returns_use_exact_cleanup_and_nonnull_success() {
         assert_eq!(
             projected.return_shape,
             ReturnShape::Direct {
-                typ: SurfaceType::Resource,
+                typ: SurfaceType::Resource(None),
                 conversion: Conversion::Resource,
                 may_be_unavailable: true,
             }
@@ -976,4 +976,281 @@ fn handle_and_enum_buffer_elements_preserve_abi_and_reject_writable_handle_array
             .functions
             .is_empty()
     );
+}
+
+#[test]
+fn apis_constants_preserve_scalar_bigint_string_and_branded_handle_types_without_collisions() {
+    let mut raw = apis(vec![synthetic_function("GetMaxPath")]);
+    raw.constants = vec![
+        RawConstant {
+            name: "MAX_PATH".into(),
+            value: RawConstantValue::U32(260),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "PI_F64".into(),
+            value: RawConstantValue::F64Bits(3.5_f64.to_bits()),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "BIG_SIGNED".into(),
+            value: RawConstantValue::I64(-9_000_000_000_000),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "BIG_UNSIGNED".into(),
+            value: RawConstantValue::U64(18_000_000_000_000_000_000),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "GREETING".into(),
+            value: RawConstantValue::String("hello \"win32\"".into()),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "HKEY_LOCAL_MACHINE".into(),
+            value: RawConstantValue::Handle {
+                namespace: "Windows.Win32.System.Registry".into(),
+                name: "HKEY".into(),
+                value: RawHandleConstant::Signed(-2_147_483_646),
+            },
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "HWND_TOP".into(),
+            value: RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HWND".into(),
+                value: RawHandleConstant::Unsigned(0),
+            },
+            architectures: RawArchitectures::all(),
+        },
+        // Collisions with function, Apis, JS reserved word, and global must be skipped fail-closed.
+        RawConstant {
+            name: "getMaxPath".into(),
+            value: RawConstantValue::U32(999),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "Apis".into(),
+            value: RawConstantValue::U32(1),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "default".into(),
+            value: RawConstantValue::U32(1),
+            architectures: RawArchitectures::all(),
+        },
+        RawConstant {
+            name: "Buffer".into(),
+            value: RawConstantValue::U32(1),
+            architectures: RawArchitectures::all(),
+        },
+        // x86-only constant must be skipped.
+        RawConstant {
+            name: "X86_ONLY".into(),
+            value: RawConstantValue::U32(32),
+            architectures: RawArchitectures {
+                x86: true,
+                x64: false,
+                arm64: false,
+            },
+        },
+    ];
+
+    let (generated, omitted) = generate_apis_files(&raw, "@test/runtime/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+
+    assert!(
+        generated
+            .js
+            .contains("const MAX_PATH = 260\nexports.MAX_PATH = MAX_PATH")
+    );
+    assert!(generated.js.contains("const BIG_SIGNED = -9000000000000n"));
+    assert!(
+        generated
+            .js
+            .contains("const BIG_UNSIGNED = 18000000000000000000n")
+    );
+    assert!(
+        generated
+            .js
+            .contains("const HKEY_LOCAL_MACHINE = -2147483646n")
+    );
+    assert!(generated.js.contains("const HWND_TOP = 0n"));
+    assert!(
+        generated
+            .js
+            .contains(r#"const GREETING = "hello \"win32\"""#)
+    );
+    assert!(!generated.js.contains("const getMaxPath = 999"));
+    assert!(!generated.js.contains("const default ="));
+    assert!(!generated.js.contains("const Buffer ="));
+    assert!(!generated.js.contains("X86_ONLY"));
+
+    assert!(
+        generated
+            .dts
+            .contains("export type HKEY = DynWin32Handle<'HKEY'>")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export type HWND = DynWin32Handle<'HWND'>")
+    );
+    assert!(generated.dts.contains("export declare const MAX_PATH: 260"));
+    assert!(
+        generated
+            .dts
+            .contains("export declare const PI_F64: number")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export declare const BIG_SIGNED: -9000000000000n")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export declare const BIG_UNSIGNED: 18000000000000000000n")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export declare const GREETING: string")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export declare const HKEY_LOCAL_MACHINE: HKEY")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export declare const HWND_TOP: HWND")
+    );
+}
+
+#[test]
+fn pod_struct_wrapper_emits_size_alignment_live_nested_view_and_utf16_text_accessors() {
+    let point_type = RawType {
+        base: RawBaseType::Named {
+            namespace: "Tests.Geom".into(),
+            name: "POINT".into(),
+            kind: RawNamedKind::NativeStruct {
+                layout: Box::new(RawNativeLayoutSet {
+                    recursive: false,
+                    evidence: None,
+                    variants: vec![RawNativeLayout {
+                        architectures: RawArchitectures::all(),
+                        kind: RawLayoutKind::Sequential,
+                        packing: RawPacking::Default,
+                        declared_size: None,
+                        forced_alignment: None,
+                        fields: vec![
+                            RawNativeField {
+                                name: "x".into(),
+                                typ: scalar(RawScalar::I32),
+                                fixed_count: None,
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                            RawNativeField {
+                                name: "y".into(),
+                                typ: scalar(RawScalar::I32),
+                                fixed_count: None,
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                        ],
+                    }],
+                }),
+            },
+        },
+        pointer_depth: 0,
+        constness: RawConstness::Unspecified,
+    };
+    let outer_type = RawType {
+        base: RawBaseType::Named {
+            namespace: "Tests.Geom".into(),
+            name: "LABELLED_POINT".into(),
+            kind: RawNamedKind::NativeStruct {
+                layout: Box::new(RawNativeLayoutSet {
+                    recursive: false,
+                    evidence: None,
+                    variants: vec![RawNativeLayout {
+                        architectures: RawArchitectures::all(),
+                        kind: RawLayoutKind::Sequential,
+                        packing: RawPacking::Default,
+                        declared_size: None,
+                        forced_alignment: None,
+                        fields: vec![
+                            RawNativeField {
+                                name: "origin".into(),
+                                typ: point_type,
+                                fixed_count: None,
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                            RawNativeField {
+                                name: "cLabel".into(),
+                                typ: scalar(RawScalar::Char16),
+                                fixed_count: Some(16),
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                        ],
+                    }],
+                }),
+            },
+        },
+        pointer_depth: 1,
+        constness: RawConstness::Mutable,
+    };
+
+    let mut function = synthetic_function("ReadLabelled");
+    function.parameters = vec![parameter("item", outer_type, RawDirection::InOut)];
+    let (generated, omitted) = generate_apis_files(&apis(vec![function]), "@test/runtime/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+
+    // Transitive nested POINT is emitted as its own POD class alongside LABELLED_POINT.
+    assert!(generated.js.contains("class POINT {"));
+    assert!(generated.js.contains("class LABELLED_POINT {"));
+    assert!(generated.js.contains("const POINT_SIZE = 8"));
+    assert!(generated.js.contains("const LABELLED_POINT_SIZE = 40"));
+    assert!(
+        generated
+            .js
+            .contains("POINT._fromNative(DynWin32.getNativeStructNestedView(")
+    );
+    assert!(
+        generated
+            .js
+            .contains("get cLabelText() { return DynWin32.readNativeStructUtf16Field(")
+    );
+    assert!(
+        generated
+            .js
+            .contains("set cLabelText(value) { DynWin32.writeNativeStructUtf16Field(")
+    );
+    assert!(
+        generated
+            .js
+            .contains("DynWin32.assertNativeStructLayout(native, _nativeLayout_POINT)")
+    );
+
+    assert!(
+        generated
+            .dts
+            .contains("private readonly __dynWin32NativeStructLayout: 'Tests.Geom.POINT'")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("private readonly __dynWin32NativeStructLayout: 'Tests.Geom.LABELLED_POINT'")
+    );
+    assert!(generated.dts.contains("origin: POINT"));
+    assert!(generated.dts.contains("cLabelText: string"));
+    assert!(generated.dts.contains("static readonly byteSize: 40"));
+    assert!(generated.dts.contains("static readonly alignment: 4"));
 }

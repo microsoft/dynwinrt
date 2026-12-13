@@ -1296,7 +1296,7 @@ pub struct RawArchitectures {
 }
 
 impl RawArchitectures {
-    fn all() -> Self {
+    pub const fn all() -> Self {
         Self {
             x86: true,
             x64: true,
@@ -1438,11 +1438,48 @@ pub struct RawFunction {
     pub evidence: Option<Arc<RawFunctionEvidence>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawHandleConstant {
+    Signed(i64),
+    Unsigned(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawConstantValue {
+    Bool(bool),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    Isize(i64),
+    Usize(u64),
+    F32Bits(u32),
+    F64Bits(u64),
+    String(String),
+    Handle {
+        namespace: String,
+        name: String,
+        value: RawHandleConstant,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawConstant {
+    pub name: String,
+    pub value: RawConstantValue,
+    pub architectures: RawArchitectures,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawApis {
     pub namespace: String,
     pub class_name: String,
     pub functions: Vec<RawFunction>,
+    pub constants: Vec<RawConstant>,
 }
 
 pub fn has_flat_functions(
@@ -1460,11 +1497,41 @@ pub fn parse_apis(winmd_paths: &str, namespace: &str, class_name: &str) -> Optio
         .methods()
         .filter_map(|method| parse_function(&index, namespace, class_name, &method))
         .collect::<Vec<_>>();
+    let constants = parse_container_constants(&index, &definition);
     (!functions.is_empty()).then(|| RawApis {
         namespace: namespace.to_string(),
         class_name: class_name.to_string(),
         functions,
+        constants,
     })
+}
+
+pub fn parse_all_apis(winmd_paths: &str) -> Option<Vec<RawApis>> {
+    let index = MetadataContext::load(winmd_paths).ok()?;
+    let mut containers = std::collections::BTreeMap::<(String, String), RawApis>::new();
+    for definition in index.all() {
+        let namespace = definition.namespace().to_string();
+        let container = definition.name().to_string();
+        let functions = definition
+            .methods()
+            .filter_map(|method| parse_function(&index, &namespace, &container, &method))
+            .collect::<Vec<_>>();
+        if functions.is_empty() {
+            continue;
+        }
+        let constants = parse_container_constants(&index, &definition);
+        let entry = containers
+            .entry((namespace.clone(), container.clone()))
+            .or_insert_with(|| RawApis {
+                namespace,
+                class_name: container,
+                functions: Vec::new(),
+                constants: Vec::new(),
+            });
+        entry.functions.extend(functions);
+        entry.constants.extend(constants);
+    }
+    Some(containers.into_values().collect())
 }
 
 pub fn parse_all_functions(winmd_paths: &str) -> Option<Vec<RawFunction>> {
@@ -1480,6 +1547,325 @@ pub fn parse_all_functions(winmd_paths: &str) -> Option<Vec<RawFunction>> {
         );
     }
     Some(functions)
+}
+
+fn parse_container_constants(
+    index: &MetadataContext,
+    definition: &reader::TypeDef,
+) -> Vec<RawConstant> {
+    let mut raw = Vec::new();
+    for field in definition.fields() {
+        if let Some(constant) = parse_constant_field(index, &field) {
+            raw.push(constant);
+        }
+    }
+    // Deduplicate identical constants across architecture variants and fail closed
+    // (drop the name completely) if two x64/arm64-applicable entries disagree.
+    let mut by_name = std::collections::BTreeMap::<String, Option<RawConstant>>::new();
+    for constant in raw {
+        if !constant.architectures.x64 || !constant.architectures.arm64 {
+            continue;
+        }
+        match by_name.get_mut(&constant.name) {
+            None => {
+                by_name.insert(constant.name.clone(), Some(constant));
+            }
+            Some(slot) => {
+                if let Some(existing) = slot.as_ref()
+                    && existing.value != constant.value
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    by_name.into_values().flatten().collect()
+}
+
+fn parse_constant_field(index: &MetadataContext, field: &reader::Field) -> Option<RawConstant> {
+    let flags = field.flags();
+    if !flags.contains(windows_metadata::FieldAttributes::Public)
+        || !flags.contains(windows_metadata::FieldAttributes::Static)
+    {
+        return None;
+    }
+    let name = field.name();
+    if name.is_empty() || name == "value__" {
+        return None;
+    }
+    let arch = architectures(field);
+    if !arch.x64 || !arch.arm64 {
+        return None;
+    }
+
+    if let Some(constant) = field.constant() {
+        let value = parse_ecma_constant(index, field, &constant)?;
+        return Some(RawConstant {
+            name: name.to_string(),
+            value,
+            architectures: arch,
+        });
+    }
+
+    if let Some(attribute) = field.find_attribute("ConstantAttribute") {
+        let raw_text = first_attribute_string(&attribute.value())?;
+        let value = parse_constant_attribute(index, field, &raw_text)?;
+        return Some(RawConstant {
+            name: name.to_string(),
+            value,
+            architectures: arch,
+        });
+    }
+
+    None
+}
+
+fn parse_ecma_constant(
+    index: &MetadataContext,
+    field: &reader::Field,
+    constant: &reader::Constant,
+) -> Option<RawConstantValue> {
+    // Check ECMA-335 Constant.Type element tag before calling constant.value()
+    // because windows-metadata 0.59 panics on unsupported element tags (such as
+    // ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_CHAR, or ELEMENT_TYPE_CLASS null).
+    let raw_value = match constant.usize(0) {
+        0x02 => {
+            let mut blob = constant.blob(2);
+            (blob.len() >= 1).then(|| RawConstantValue::Bool(blob.read_u8() != 0))?
+        }
+        0x03 => {
+            let mut blob = constant.blob(2);
+            (blob.len() >= 2).then(|| RawConstantValue::U16(blob.read_u16()))?
+        }
+        0x04 => match constant.value() {
+            windows_metadata::Value::I8(v) => RawConstantValue::I8(v),
+            _ => return None,
+        },
+        0x05 => match constant.value() {
+            windows_metadata::Value::U8(v) => RawConstantValue::U8(v),
+            _ => return None,
+        },
+        0x06 => match constant.value() {
+            windows_metadata::Value::I16(v) => RawConstantValue::I16(v),
+            _ => return None,
+        },
+        0x07 => match constant.value() {
+            windows_metadata::Value::U16(v) => RawConstantValue::U16(v),
+            _ => return None,
+        },
+        0x08 => match constant.value() {
+            windows_metadata::Value::I32(v) => RawConstantValue::I32(v),
+            _ => return None,
+        },
+        0x09 => match constant.value() {
+            windows_metadata::Value::U32(v) => RawConstantValue::U32(v),
+            _ => return None,
+        },
+        0x0A => match constant.value() {
+            windows_metadata::Value::I64(v) => RawConstantValue::I64(v),
+            _ => return None,
+        },
+        0x0B => match constant.value() {
+            windows_metadata::Value::U64(v) => RawConstantValue::U64(v),
+            _ => return None,
+        },
+        0x0C => match constant.value() {
+            windows_metadata::Value::F32(v) if v.is_finite() => {
+                RawConstantValue::F32Bits(v.to_bits())
+            }
+            _ => return None,
+        },
+        0x0D => match constant.value() {
+            windows_metadata::Value::F64(v) if v.is_finite() => {
+                RawConstantValue::F64Bits(v.to_bits())
+            }
+            _ => return None,
+        },
+        0x0E => match constant.value() {
+            windows_metadata::Value::Utf16(s) | windows_metadata::Value::Utf8(s) => {
+                RawConstantValue::String(s)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // Preserve handle branding if a literal field is explicitly typed as a handle.
+    let mapped = map_type(index, &field.ty());
+    if mapped.pointer_depth == 0
+        && let RawBaseType::Named {
+            namespace,
+            name,
+            kind: RawNamedKind::Handle { .. },
+        } = mapped.base
+    {
+        let canonical_signed = |v: i64| {
+            if v < 0 {
+                RawHandleConstant::Signed(v)
+            } else {
+                RawHandleConstant::Unsigned(v as u64)
+            }
+        };
+        let handle_value = match raw_value {
+            RawConstantValue::I8(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I16(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I32(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I64(v) => canonical_signed(v),
+            RawConstantValue::U8(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U16(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U32(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U64(v) => RawHandleConstant::Unsigned(v),
+            _ => return None,
+        };
+        return Some(RawConstantValue::Handle {
+            namespace,
+            name,
+            value: handle_value,
+        });
+    }
+    Some(raw_value)
+}
+
+fn parse_signed_integer_literal(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("-0x")
+        .or_else(|| trimmed.strip_prefix("-0X"))
+    {
+        let magnitude = u64::from_str_radix(rest, 16).ok()?;
+        if magnitude == (i64::MAX as u64) + 1 {
+            return Some(i64::MIN);
+        }
+        return i64::try_from(magnitude).ok().map(|value| -value);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return i64::from_str_radix(rest, 16).ok();
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+fn parse_unsigned_integer_literal(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(rest, 16).ok();
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_scalar_constant_text(scalar: RawScalar, text: &str) -> Option<RawConstantValue> {
+    match scalar {
+        RawScalar::Bool8 | RawScalar::Bool32 => match text {
+            "0" | "false" => Some(RawConstantValue::Bool(false)),
+            "1" | "true" => Some(RawConstantValue::Bool(true)),
+            _ => None,
+        },
+        RawScalar::I8 => parse_signed_integer_literal(text)
+            .and_then(|v| i8::try_from(v).ok())
+            .map(RawConstantValue::I8),
+        RawScalar::U8 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u8::try_from(v).ok())
+            .map(RawConstantValue::U8),
+        RawScalar::I16 => parse_signed_integer_literal(text)
+            .and_then(|v| i16::try_from(v).ok())
+            .map(RawConstantValue::I16),
+        RawScalar::U16 | RawScalar::Char16 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u16::try_from(v).ok())
+            .map(RawConstantValue::U16),
+        RawScalar::I32 => {
+            if let Some(v) = parse_signed_integer_literal(text).and_then(|v| i32::try_from(v).ok())
+            {
+                return Some(RawConstantValue::I32(v));
+            }
+            // Win32Metadata encodes some HRESULT/NTSTATUS hex constants as unsigned 32-bit
+            // patterns (e.g. "0x80004005" or "2147500037"). Reinterpret exact u32 bit patterns
+            // only when they fit u32.
+            parse_unsigned_integer_literal(text)
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|v| RawConstantValue::I32(v as i32))
+        }
+        RawScalar::U32 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(RawConstantValue::U32),
+        RawScalar::I64 => parse_signed_integer_literal(text).map(RawConstantValue::I64),
+        RawScalar::U64 => parse_unsigned_integer_literal(text).map(RawConstantValue::U64),
+        RawScalar::NativeIsize => parse_signed_integer_literal(text).map(RawConstantValue::Isize),
+        RawScalar::NativeUsize => parse_unsigned_integer_literal(text).map(RawConstantValue::Usize),
+        RawScalar::F32 => text
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| RawConstantValue::F32Bits(v.to_bits())),
+        RawScalar::F64 => text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| RawConstantValue::F64Bits(v.to_bits())),
+    }
+}
+
+fn parse_constant_attribute(
+    index: &MetadataContext,
+    field: &reader::Field,
+    raw_text: &str,
+) -> Option<RawConstantValue> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains('{') {
+        return None;
+    }
+    let mapped = map_type(index, &field.ty());
+    if mapped.pointer_depth > 0 {
+        return None;
+    }
+    match mapped.base {
+        RawBaseType::Named {
+            namespace,
+            name,
+            kind: RawNamedKind::Handle { .. },
+        } => {
+            let value = if trimmed.starts_with('-') {
+                let signed = parse_signed_integer_literal(trimmed)?;
+                if signed < 0 {
+                    RawHandleConstant::Signed(signed)
+                } else {
+                    RawHandleConstant::Unsigned(signed as u64)
+                }
+            } else {
+                RawHandleConstant::Unsigned(parse_unsigned_integer_literal(trimmed)?)
+            };
+            Some(RawConstantValue::Handle {
+                namespace,
+                name,
+                value,
+            })
+        }
+        RawBaseType::Scalar(scalar) => parse_scalar_constant_text(scalar, trimmed),
+        RawBaseType::Named {
+            kind: RawNamedKind::Enum { underlying, .. },
+            ..
+        } => parse_scalar_constant_text(underlying, trimmed),
+        // StringPointer (PCWSTR/PCSTR) fields carrying [ConstantAttribute("32512")] in
+        // Win32Metadata are MAKEINTRESOURCE integer atoms, NOT string literals; fail closed
+        // unless backed by an actual ECMA-335 string Constant row.
+        RawBaseType::Named {
+            kind:
+                RawNamedKind::StringPointer { .. }
+                | RawNamedKind::Guid
+                | RawNamedKind::NativeStruct { .. }
+                | RawNamedKind::DataPointer
+                | RawNamedKind::FunctionPointer
+                | RawNamedKind::ComInterface { .. }
+                | RawNamedKind::Unknown,
+            ..
+        }
+        | RawBaseType::Void
+        | RawBaseType::Unknown(_) => None,
+    }
 }
 
 fn parse_function(
@@ -4358,5 +4744,136 @@ mod tests {
             .expect("configured metadata contains LdapGetLastError");
         assert_eq!(ldap.calling_convention, RawCallingConvention::Cdecl);
         assert!(!ldap.variadic);
+    }
+
+    #[test]
+    fn apis_constants_extract_literals_handles_and_strings_from_winmd() {
+        let Some(winmd) = configured_winmd() else {
+            return;
+        };
+        let all = parse_all_apis(&winmd).unwrap();
+        let find = |ns: &str, name: &str| {
+            all.iter()
+                .find(|a| a.namespace == ns && a.class_name == "Apis")
+                .and_then(|a| a.constants.iter().find(|c| c.name == name))
+                .cloned()
+        };
+
+        // Registry predefined HKEY handle constants (exact signed value from [ConstantAttribute])
+        let hklm = find("Windows.Win32.System.Registry", "HKEY_LOCAL_MACHINE")
+            .expect("HKEY_LOCAL_MACHINE");
+        assert_eq!(
+            hklm.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.System.Registry".into(),
+                name: "HKEY".into(),
+                value: RawHandleConstant::Signed(-2_147_483_646),
+            }
+        );
+        let hkcu =
+            find("Windows.Win32.System.Registry", "HKEY_CURRENT_USER").expect("HKEY_CURRENT_USER");
+        assert_eq!(
+            hkcu.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.System.Registry".into(),
+                name: "HKEY".into(),
+                value: RawHandleConstant::Signed(-2_147_483_647),
+            }
+        );
+
+        // Foundation constants
+        let max_path = find("Windows.Win32.Foundation", "MAX_PATH").expect("MAX_PATH");
+        assert_eq!(max_path.value, RawConstantValue::U32(260));
+        let invalid_handle =
+            find("Windows.Win32.Foundation", "INVALID_HANDLE_VALUE").expect("INVALID_HANDLE_VALUE");
+        assert_eq!(
+            invalid_handle.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HANDLE".into(),
+                value: RawHandleConstant::Signed(-1),
+            }
+        );
+
+        // Threading constants
+        let infinite = find("Windows.Win32.System.Threading", "INFINITE").expect("INFINITE");
+        assert_eq!(infinite.value, RawConstantValue::U32(u32::MAX));
+
+        // WindowsAndMessaging handle & integer constants
+        let hwnd_top = find("Windows.Win32.UI.WindowsAndMessaging", "HWND_TOP").expect("HWND_TOP");
+        assert_eq!(
+            hwnd_top.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HWND".into(),
+                value: RawHandleConstant::Unsigned(0),
+            }
+        );
+        let hwnd_topmost =
+            find("Windows.Win32.UI.WindowsAndMessaging", "HWND_TOPMOST").expect("HWND_TOPMOST");
+        assert_eq!(
+            hwnd_topmost.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HWND".into(),
+                value: RawHandleConstant::Signed(-1),
+            }
+        );
+        let s_ok = find("Windows.Win32.Foundation", "S_OK").expect("S_OK");
+        assert_eq!(s_ok.value, RawConstantValue::I32(0));
+        let e_fail = find("Windows.Win32.Foundation", "E_FAIL").expect("E_FAIL");
+        assert_eq!(e_fail.value, RawConstantValue::I32(-2_147_467_259));
+
+        // Complex / GUID-only constants fail closed (skipped, never misprojected).
+        assert!(
+            find(
+                "Windows.Win32.Storage.FileSystem",
+                "PARTITION_BASIC_DATA_GUID"
+            )
+            .is_none()
+        );
+        assert!(find("Windows.Win32.System.Threading", "CONDITION_VARIABLE_INIT").is_none());
+        assert!(find("Windows.Win32.System.Threading", "SRWLOCK_INIT").is_none());
+
+        let total: usize = all.iter().map(|a| a.constants.len()).sum();
+        let handles: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| matches!(c.value, RawConstantValue::Handle { .. }))
+            .count();
+        let strings: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| matches!(c.value, RawConstantValue::String(_)))
+            .count();
+        let bigints: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| {
+                matches!(
+                    c.value,
+                    RawConstantValue::I64(_)
+                        | RawConstantValue::U64(_)
+                        | RawConstantValue::Isize(_)
+                        | RawConstantValue::Usize(_)
+                )
+            })
+            .count();
+        assert!(
+            total > 70_000,
+            "expected >70,000 Win32 Apis constants, got {total}"
+        );
+        assert!(
+            handles > 100,
+            "expected >100 branded handle constants, got {handles}"
+        );
+        assert!(
+            strings > 6_000,
+            "expected >6,000 string constants, got {strings}"
+        );
+        assert!(
+            bigints > 400,
+            "expected >400 64-bit constants, got {bigints}"
+        );
     }
 }

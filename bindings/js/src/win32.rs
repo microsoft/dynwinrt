@@ -1,17 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dynwinrt::win32::descriptor::{
-  self, AggregateDescriptor, FunctionSpec as CoreFunctionSpec, ParameterSpec as CoreParameterSpec,
+  self, AggregateDescriptor, AggregateKind, FieldDescriptor, FieldKind,
+  FunctionSpec as CoreFunctionSpec, NestedAggregateLayout, ParameterSpec as CoreParameterSpec,
 };
-use napi::bindgen_prelude::{BigInt, Buffer, Either, FromNapiValue, Unknown};
-use napi::JsValue;
+use napi::bindgen_prelude::{BigInt, Buffer, Either, FromNapiValue, ToNapiValue, Unknown};
+use napi::{Env, JsValue};
 use napi_derive::napi;
 #[cfg(test)]
 use windows::Win32::Foundation::HANDLE;
@@ -102,6 +103,11 @@ boundary::carrier!(DynWin32Value, 1, "DynWin32Value");
 enum Win32PointerOwner {
   Native(Rc<RetainedNativePointer>),
   Aggregate(Rc<NativeAggregateStorage>),
+  AggregateSubView {
+    storage: Rc<NativeAggregateStorage>,
+    base_offset: usize,
+    byte_length: usize,
+  },
   PointerSlot {
     inner: Rc<RetainedNativePointer>,
     slot: Box<usize>,
@@ -177,6 +183,21 @@ impl DynWin32Value {
     if let Some(Win32PointerOwner::Aggregate(owner)) = &self.pointer_owner {
       let _ = owner.byte_length;
     }
+    if let Some(Win32PointerOwner::AggregateSubView {
+      storage,
+      base_offset,
+      byte_length,
+    }) = &self.pointer_owner
+    {
+      if base_offset
+        .checked_add(*byte_length)
+        .is_none_or(|end| end > storage.byte_length)
+      {
+        return Err(napi::Error::from_reason(
+          "native aggregate sub-view exceeds backing storage",
+        ));
+      }
+    }
     if let Some(Win32PointerOwner::PointerSlot { inner, slot }) = &self.pointer_owner {
       inner.validate()?;
       let _ = **slot;
@@ -244,6 +265,7 @@ impl NativeAggregateStorage {
     })
   }
 
+  #[cfg(test)]
   fn bytes(&self) -> napi::Result<Vec<u8>> {
     if self.contains_pointers {
       return Err(napi::Error::from_reason(
@@ -331,19 +353,618 @@ impl NativeAggregateStorage {
   }
 }
 
+enum StructView {
+  Root(Arc<AggregateDescriptor>),
+  Nested {
+    name: Option<String>,
+    layout: Arc<NestedAggregateLayout>,
+    field_indices: Rc<HashMap<String, usize>>,
+  },
+}
+
+impl StructView {
+  fn nested(name: Option<String>, layout: Arc<NestedAggregateLayout>) -> Self {
+    let field_indices = layout
+      .fields
+      .iter()
+      .enumerate()
+      .map(|(index, field)| (field.name.clone(), index))
+      .collect::<HashMap<_, _>>();
+    Self::Nested {
+      name,
+      layout,
+      field_indices: Rc::new(field_indices),
+    }
+  }
+
+  fn name(&self) -> &str {
+    match self {
+      Self::Root(descriptor) => descriptor.name(),
+      Self::Nested { name, .. } => name.as_deref().unwrap_or("<anonymous>"),
+    }
+  }
+
+  fn opt_name(&self) -> Option<&str> {
+    match self {
+      Self::Root(descriptor) => Some(descriptor.name()),
+      Self::Nested { name, .. } => name.as_deref(),
+    }
+  }
+
+  fn kind(&self) -> AggregateKind {
+    match self {
+      Self::Root(descriptor) => descriptor.kind(),
+      Self::Nested { layout, .. } => layout.kind,
+    }
+  }
+
+  fn size(&self) -> usize {
+    match self {
+      Self::Root(descriptor) => descriptor.size(),
+      Self::Nested { layout, .. } => layout.size,
+    }
+  }
+
+  fn alignment(&self) -> usize {
+    match self {
+      Self::Root(descriptor) => descriptor.alignment(),
+      Self::Nested { layout, .. } => layout.alignment,
+    }
+  }
+
+  fn contains_pointers(&self) -> bool {
+    match self {
+      Self::Root(descriptor) => descriptor.contains_pointers(),
+      Self::Nested { layout, .. } => layout.contains_pointers,
+    }
+  }
+
+  fn contains_union(&self) -> bool {
+    match self {
+      Self::Root(descriptor) => descriptor.contains_union(),
+      Self::Nested { layout, .. } => layout.contains_union,
+    }
+  }
+
+  fn fields(&self) -> &[FieldDescriptor] {
+    match self {
+      Self::Root(descriptor) => descriptor.fields(),
+      Self::Nested { layout, .. } => &layout.fields,
+    }
+  }
+
+  fn field_index(&self, name: &str) -> Option<usize> {
+    match self {
+      Self::Root(descriptor) => descriptor.field_index(name),
+      Self::Nested { field_indices, .. } => field_indices.get(name).copied(),
+    }
+  }
+
+  fn is_subview(&self) -> bool {
+    matches!(self, Self::Nested { .. })
+  }
+
+  fn root_descriptor(&self) -> Option<&Arc<AggregateDescriptor>> {
+    match self {
+      Self::Root(descriptor) => Some(descriptor),
+      Self::Nested { .. } => None,
+    }
+  }
+
+  fn matches_descriptor(&self, expected_raw: &str) -> napi::Result<Arc<AggregateDescriptor>> {
+    match self {
+      Self::Root(descriptor) => {
+        if descriptor.raw_descriptor() == expected_raw {
+          Ok(Arc::clone(descriptor))
+        } else {
+          Err(napi::Error::from_reason("native aggregate type mismatch"))
+        }
+      }
+      Self::Nested { name, layout, .. } => {
+        let expected = AggregateDescriptor::cached(expected_raw).map_err(map_win32_error)?;
+        if name.as_deref() == Some(expected.name())
+          && layout.kind == expected.kind()
+          && layout.size == expected.size()
+          && layout.alignment == expected.alignment()
+          && layout.contains_pointers == expected.contains_pointers()
+          && layout.contains_union == expected.contains_union()
+          && layout.fields.as_slice() == expected.fields()
+          && expected.pointer_layout().fields().is_empty()
+        {
+          Ok(expected)
+        } else {
+          Err(napi::Error::from_reason("native aggregate type mismatch"))
+        }
+      }
+    }
+  }
+
+  fn matches_nested_layout(
+    &self,
+    expected_name: Option<&str>,
+    expected_layout: &NestedAggregateLayout,
+  ) -> bool {
+    if let Some(expected_name) = expected_name {
+      if self.opt_name() != Some(expected_name) {
+        return false;
+      }
+    }
+    self.kind() == expected_layout.kind
+      && self.size() == expected_layout.size
+      && self.alignment() == expected_layout.alignment
+      && self.contains_pointers() == expected_layout.contains_pointers
+      && self.contains_union() == expected_layout.contains_union
+      && self.fields() == expected_layout.fields.as_slice()
+  }
+}
+
 pub struct DynWin32NativeStruct {
-  descriptor: Arc<AggregateDescriptor>,
+  view: StructView,
   storage: Rc<NativeAggregateStorage>,
+  base_offset: usize,
 }
 boundary::carrier!(DynWin32NativeStruct, 2, "DynWin32NativeStruct");
 
 impl DynWin32NativeStruct {
+  fn from_root(descriptor: Arc<AggregateDescriptor>, storage: NativeAggregateStorage) -> Self {
+    Self {
+      view: StructView::Root(descriptor),
+      storage: Rc::new(storage),
+      base_offset: 0,
+    }
+  }
+
+  fn subview(
+    storage: Rc<NativeAggregateStorage>,
+    name: Option<String>,
+    layout: Arc<NestedAggregateLayout>,
+    base_offset: usize,
+  ) -> napi::Result<Self> {
+    let end = base_offset
+      .checked_add(layout.size)
+      .ok_or_else(|| napi::Error::from_reason("native aggregate sub-view offset overflow"))?;
+    if end > storage.byte_length {
+      return Err(napi::Error::from_reason(
+        "native aggregate sub-view exceeds backing storage",
+      ));
+    }
+    Ok(Self {
+      view: StructView::nested(name, layout),
+      storage,
+      base_offset,
+    })
+  }
+
+  fn snapshot_bytes(&self) -> napi::Result<Vec<u8>> {
+    if self.storage.contains_pointers || self.view.contains_pointers() {
+      return Err(napi::Error::from_reason(
+        "raw bytes are unavailable for pointer-bearing native aggregates",
+      ));
+    }
+    let size = self.view.size();
+    let end = self
+      .base_offset
+      .checked_add(size)
+      .ok_or_else(|| napi::Error::from_reason("native aggregate byte range overflow"))?;
+    if end > self.storage.byte_length {
+      return Err(napi::Error::from_reason(
+        "native aggregate view exceeds backing storage",
+      ));
+    }
+    let lease = self.storage.backing.lease();
+    let mut bytes = Vec::new();
+    bytes
+      .try_reserve_exact(size)
+      .map_err(|_| napi::Error::from_reason("Unable to allocate native aggregate bytes"))?;
+    let slice = unsafe {
+      std::slice::from_raw_parts(lease.as_ptr().cast::<u8>().add(self.base_offset), size)
+    };
+    bytes.extend_from_slice(slice);
+    Ok(bytes)
+  }
+
+  fn read_field_bytes(&self, field_offset: usize, byte_len: usize) -> napi::Result<Vec<u8>> {
+    let local_end = field_offset
+      .checked_add(byte_len)
+      .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
+    if local_end > self.view.size() {
+      return Err(napi::Error::from_reason(
+        "native struct field exceeds aggregate storage",
+      ));
+    }
+    let abs_offset = self
+      .base_offset
+      .checked_add(field_offset)
+      .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
+    let abs_end = abs_offset
+      .checked_add(byte_len)
+      .ok_or_else(|| napi::Error::from_reason("native struct field end overflow"))?;
+    if abs_end > self.storage.byte_length {
+      return Err(napi::Error::from_reason(
+        "native struct field exceeds backing storage",
+      ));
+    }
+    let lease = self.storage.backing.lease();
+    let mut out = Vec::new();
+    out
+      .try_reserve_exact(byte_len)
+      .map_err(|_| napi::Error::from_reason("Unable to allocate native field bytes"))?;
+    let slice =
+      unsafe { std::slice::from_raw_parts(lease.as_ptr().cast::<u8>().add(abs_offset), byte_len) };
+    out.extend_from_slice(slice);
+    Ok(out)
+  }
+
+  fn write_field_bytes(&self, field_offset: usize, bytes: &[u8]) -> napi::Result<()> {
+    let local_end = field_offset
+      .checked_add(bytes.len())
+      .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
+    if local_end > self.view.size() {
+      return Err(napi::Error::from_reason(
+        "native struct field exceeds aggregate storage",
+      ));
+    }
+    let abs_offset = self
+      .base_offset
+      .checked_add(field_offset)
+      .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
+    let _state = self
+      .storage
+      .state
+      .lock()
+      .unwrap_or_else(|error| error.into_inner());
+    self
+      .storage
+      .backing
+      .write(abs_offset, bytes)
+      .map_err(map_win32_error)
+  }
+
+  fn resolve_field(&self, field: &Unknown<'_>) -> napi::Result<&FieldDescriptor> {
+    let raw_env = field.value().env;
+    let raw_val = field.value().value;
+    let mut value_type = napi::sys::ValueType::napi_undefined;
+    napi::check_status!(
+      unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+      "Failed to inspect native struct field key"
+    )?;
+    if value_type == napi::sys::ValueType::napi_number {
+      let mut num = 0.0;
+      napi::check_status!(
+        unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+        "Failed to read native struct field index"
+      )?;
+      let index = crate::js_numbers::unsigned_size_number(
+        num,
+        "Native struct field index must be a non-negative integer",
+      )?;
+      return self.view.fields().get(index).ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native struct `{}` field index {index} out of range (0..{})",
+          self.view.name(),
+          self.view.fields().len()
+        ))
+      });
+    }
+    if value_type == napi::sys::ValueType::napi_string {
+      let name = unsafe { String::from_napi_value(raw_env, raw_val) }?;
+      let index = self.view.field_index(&name).ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native struct `{}` has no field `{name}`",
+          self.view.name()
+        ))
+      })?;
+      return Ok(&self.view.fields()[index]);
+    }
+    Err(napi::Error::from_reason(
+      "Native struct field key must be a non-negative integer index or field name string",
+    ))
+  }
+
   pub fn bytes(&self) -> napi::Result<Buffer> {
-    Ok(Buffer::from(self.storage.bytes()?))
+    Ok(Buffer::from(self.snapshot_bytes()?))
   }
 
   pub fn length(&self) -> u32 {
-    self.storage.byte_length as u32
+    self.view.size() as u32
+  }
+
+  pub fn alignment(&self) -> u32 {
+    self.view.alignment() as u32
+  }
+
+  pub fn field_names(&self) -> Vec<String> {
+    self
+      .view
+      .fields()
+      .iter()
+      .map(|field| field.name.clone())
+      .collect()
+  }
+
+  pub fn get_field<'env>(
+    &self,
+    env: napi::Env,
+    field: &Unknown<'_>,
+  ) -> napi::Result<Unknown<'env>> {
+    let spec = self.resolve_field(field)?;
+    if let Some(result_index) = spec.result_field_index {
+      if spec.kind == FieldKind::U32 && spec.count == 1 {
+        return match self
+          .storage
+          .backing
+          .field_value(result_index)
+          .map_err(map_win32_error)?
+        {
+          dynwinrt::win32::Value::U32(value) => to_unknown(env, f64::from(value)),
+          _ => Err(napi::Error::from_reason(
+            "Native aggregate result field is not u32",
+          )),
+        };
+      }
+      return Err(napi::Error::from_reason(format!(
+        "native output field `{}` cannot be read via generic POD field accessors",
+        spec.name
+      )));
+    }
+    validate_readable_pod_field(spec)?;
+    let total_bytes = spec
+      .element_size
+      .checked_mul(spec.count)
+      .ok_or_else(|| napi::Error::from_reason("native struct field size overflow"))?;
+    let bytes = self.read_field_bytes(spec.offset, total_bytes)?;
+    let abs_field_offset = self
+      .base_offset
+      .checked_add(spec.offset)
+      .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
+    if spec.count == 1 {
+      return read_single_field_value(env, &self.storage, abs_field_offset, &spec.kind, &bytes);
+    }
+    let mut items = Vec::with_capacity(spec.count);
+    for index in 0..spec.count {
+      let start = index * spec.element_size;
+      let end = start + spec.element_size;
+      let elem_abs_offset = abs_field_offset
+        .checked_add(start)
+        .ok_or_else(|| napi::Error::from_reason("native struct array element offset overflow"))?;
+      items.push(read_single_field_value(
+        env,
+        &self.storage,
+        elem_abs_offset,
+        &spec.kind,
+        &bytes[start..end],
+      )?);
+    }
+    create_js_array(env, items)
+  }
+
+  pub fn set_field(&self, field: &Unknown<'_>, input: &Unknown<'_>) -> napi::Result<()> {
+    let spec = self.resolve_field(field)?;
+    if spec.result_field_index.is_some() {
+      return Err(napi::Error::from_reason(format!(
+        "native output field `{}` cannot be overwritten via safe POD setters",
+        spec.name
+      )));
+    }
+    validate_writable_pod_field(spec)?;
+    // Stage and validate all JS conversions before locking backing storage so
+    // self-copies (outer.setField('inner', outer.inner)) never deadlock.
+    let staged = stage_field_value(spec, input.value().env, input.value().value)?;
+    self.write_field_bytes(spec.offset, &staged)
+  }
+
+  pub fn get_nested_view(&self, field: &Unknown<'_>) -> napi::Result<DynWin32NativeStruct> {
+    let spec = self.resolve_field(field)?;
+    if spec.count != 1 {
+      return Err(napi::Error::from_reason(format!(
+        "getNativeStructNestedView() requires a single nested struct/union field, got `{}`[{}]",
+        spec.name, spec.count
+      )));
+    }
+    let (nested_name, nested_layout) = match &spec.kind {
+      FieldKind::Struct { name, layout } | FieldKind::Union { name, layout } => {
+        (name.clone(), Arc::clone(layout))
+      }
+      _ => {
+        return Err(napi::Error::from_reason(format!(
+          "getNativeStructNestedView() requires a nested struct/union field, got `{}`",
+          spec.name
+        )));
+      }
+    };
+    if nested_layout.contains_pointers {
+      return Err(napi::Error::from_reason(format!(
+        "nested native aggregate `{}` contains pointers and cannot be exposed as a POD sub-view",
+        spec.name
+      )));
+    }
+    let nested_offset = self
+      .base_offset
+      .checked_add(spec.offset)
+      .ok_or_else(|| napi::Error::from_reason("nested native aggregate byte offset overflow"))?;
+    Self::subview(
+      Rc::clone(&self.storage),
+      nested_name,
+      nested_layout,
+      nested_offset,
+    )
+  }
+
+  pub fn read_utf16_field(&self, field: &Unknown<'_>) -> napi::Result<String> {
+    let spec = self.resolve_field(field)?;
+    if spec.kind != FieldKind::U16 || spec.count == 0 {
+      return Err(napi::Error::from_reason(format!(
+        "readNativeStructUtf16Field() requires a u16 field, got `{}`",
+        spec.name
+      )));
+    }
+    let byte_len = spec
+      .count
+      .checked_mul(2)
+      .ok_or_else(|| napi::Error::from_reason("UTF-16 field size overflow"))?;
+    let bytes = self.read_field_bytes(spec.offset, byte_len)?;
+    let mut units = Vec::with_capacity(spec.count);
+    for chunk in bytes.chunks_exact(2) {
+      let unit = u16::from_le_bytes([chunk[0], chunk[1]]);
+      if unit == 0 {
+        break;
+      }
+      units.push(unit);
+    }
+    String::from_utf16(&units)
+      .map_err(|_| napi::Error::from_reason("UTF-16 field contains invalid surrogate data"))
+  }
+
+  pub fn write_utf16_field(&self, field: &Unknown<'_>, text: &str) -> napi::Result<()> {
+    let spec = self.resolve_field(field)?;
+    if spec.result_field_index.is_some() {
+      return Err(napi::Error::from_reason(format!(
+        "native output field `{}` cannot be overwritten",
+        spec.name
+      )));
+    }
+    if spec.kind != FieldKind::U16 || spec.count == 0 {
+      return Err(napi::Error::from_reason(format!(
+        "writeNativeStructUtf16Field() requires a u16 field, got `{}`",
+        spec.name
+      )));
+    }
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "writeNativeStructUtf16Field() text must not contain embedded NUL characters",
+      ));
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() >= spec.count {
+      return Err(napi::Error::from_reason(format!(
+        "Text of {} UTF-16 code units does not fit in `{}`[{}] with NUL terminator",
+        units.len(),
+        spec.name,
+        spec.count
+      )));
+    }
+    let byte_len = spec
+      .count
+      .checked_mul(2)
+      .ok_or_else(|| napi::Error::from_reason("UTF-16 field size overflow"))?;
+    let mut staged = vec![0u8; byte_len];
+    for (index, unit) in units.into_iter().enumerate() {
+      staged[index * 2..index * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    self.write_field_bytes(spec.offset, &staged)
+  }
+
+  pub fn read_ansi_field(&self, field: &Unknown<'_>) -> napi::Result<String> {
+    let spec = self.resolve_field(field)?;
+    if !matches!(spec.kind, FieldKind::U8 | FieldKind::I8) || spec.count == 0 {
+      return Err(napi::Error::from_reason(format!(
+        "readNativeStructAnsiField() requires a u8/i8 field, got `{}`",
+        spec.name
+      )));
+    }
+    let bytes = self.read_field_bytes(spec.offset, spec.count)?;
+    let end = bytes
+      .iter()
+      .position(|&byte| byte == 0)
+      .unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end])
+      .map(str::to_owned)
+      .map_err(|_| napi::Error::from_reason("ANSI field does not contain valid UTF-8/ASCII"))
+  }
+
+  pub fn write_ansi_field(&self, field: &Unknown<'_>, text: &str) -> napi::Result<()> {
+    let spec = self.resolve_field(field)?;
+    if spec.result_field_index.is_some() {
+      return Err(napi::Error::from_reason(format!(
+        "native output field `{}` cannot be overwritten",
+        spec.name
+      )));
+    }
+    if !matches!(spec.kind, FieldKind::U8 | FieldKind::I8) || spec.count == 0 {
+      return Err(napi::Error::from_reason(format!(
+        "writeNativeStructAnsiField() requires a u8/i8 field, got `{}`",
+        spec.name
+      )));
+    }
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "writeNativeStructAnsiField() text must not contain embedded NUL characters",
+      ));
+    }
+    if !text.is_ascii() {
+      return Err(napi::Error::from_reason(
+        "writeNativeStructAnsiField() accepts ASCII text only",
+      ));
+    }
+    if text.len() >= spec.count {
+      return Err(napi::Error::from_reason(format!(
+        "Text of {} bytes does not fit in `{}`[{}] with NUL terminator",
+        text.len(),
+        spec.name,
+        spec.count
+      )));
+    }
+    let mut staged = vec![0u8; spec.count];
+    staged[..text.len()].copy_from_slice(text.as_bytes());
+    self.write_field_bytes(spec.offset, &staged)
+  }
+
+  pub fn clone_struct(
+    &self,
+    matched_descriptor: Option<Arc<AggregateDescriptor>>,
+  ) -> napi::Result<DynWin32NativeStruct> {
+    if self.storage.contains_pointers
+      || self.view.contains_pointers()
+      || !self.storage.backing.layout().fields().is_empty()
+    {
+      return Err(napi::Error::from_reason(
+        "pointer-bearing or owned-output native aggregates cannot be cloned",
+      ));
+    }
+    let bytes = self.snapshot_bytes()?;
+    if let Some(descriptor) = matched_descriptor {
+      let storage = NativeAggregateStorage::from_descriptor(&descriptor, Some(&bytes))?;
+      return Ok(Self::from_root(descriptor, storage));
+    }
+    match &self.view {
+      StructView::Root(descriptor) => {
+        let storage = NativeAggregateStorage::from_descriptor(descriptor, Some(&bytes))?;
+        Ok(Self::from_root(Arc::clone(descriptor), storage))
+      }
+      StructView::Nested {
+        name,
+        layout,
+        field_indices,
+      } => {
+        let identity = name.clone().unwrap_or_else(|| "<anonymous>".to_owned());
+        let pointer_layout = dynwinrt::win32::NativeAggregatePointerLayout::new(
+          identity,
+          layout.size,
+          layout.alignment,
+          Vec::new(),
+        )
+        .map_err(map_win32_error)?;
+        let backing = dynwinrt::win32::NativeAggregateBuffer::new(pointer_layout, Some(&bytes))
+          .map_err(map_win32_error)?;
+        let storage = NativeAggregateStorage {
+          state: std::sync::Mutex::new(NativeAggregateState {
+            owners: BTreeMap::new(),
+          }),
+          backing,
+          byte_length: layout.size,
+          contains_pointers: false,
+        };
+        Ok(Self {
+          view: StructView::Nested {
+            name: name.clone(),
+            layout: Arc::clone(layout),
+            field_indices: Rc::clone(field_indices),
+          },
+          storage: Rc::new(storage),
+          base_offset: 0,
+        })
+      }
+    }
   }
 }
 
@@ -600,7 +1221,8 @@ impl DynWin32Function {
     let mut aggregates = args
       .iter()
       .filter_map(|value| match &value.pointer_owner {
-        Some(Win32PointerOwner::Aggregate(owner)) => Some(owner),
+        Some(Win32PointerOwner::Aggregate(owner))
+        | Some(Win32PointerOwner::AggregateSubView { storage: owner, .. }) => Some(owner),
         _ => None,
       })
       .collect::<Vec<_>>();
@@ -627,36 +1249,61 @@ impl DynWin32Function {
         owner.validate()?;
       }
     }
-    let mut by_value_inputs = args
+    let mut leased_inputs = args
       .iter()
       .enumerate()
-      .filter_map(|(index, value)| {
-        if matches!(value.value, dynwinrt::win32::Value::Aggregate { .. }) {
-          if let Some(Win32PointerOwner::Aggregate(owner)) = &value.pointer_owner {
-            return Some((index, owner));
+      .filter_map(
+        |(index, value)| match (&value.value, &value.pointer_owner) {
+          (dynwinrt::win32::Value::Aggregate { .. }, Some(Win32PointerOwner::Aggregate(owner))) => {
+            Some((index, owner, 0usize, false))
           }
-        }
-        None
-      })
+          (
+            dynwinrt::win32::Value::Aggregate { .. },
+            Some(Win32PointerOwner::AggregateSubView {
+              storage,
+              base_offset,
+              ..
+            }),
+          ) => Some((index, storage, *base_offset, false)),
+          (
+            dynwinrt::win32::Value::Pointer(_),
+            Some(Win32PointerOwner::AggregateSubView {
+              storage,
+              base_offset,
+              ..
+            }),
+          ) => Some((index, storage, *base_offset, true)),
+          _ => None,
+        },
+      )
       .collect::<Vec<_>>();
-    by_value_inputs.sort_by_key(|(_, owner)| Arc::as_ptr(&owner.backing) as usize);
-    let mut by_value_pointers = vec![None; args.len()];
-    let mut _by_value_guards = Vec::with_capacity(by_value_inputs.len());
-    for (index, owner) in by_value_inputs {
-      let lease = owner.backing.lease();
-      by_value_pointers[index] = Some(lease.as_ptr().cast_mut());
-      _by_value_guards.push(lease);
+    leased_inputs.sort_by_key(|(_, owner, _, _)| Arc::as_ptr(&owner.backing) as usize);
+    let mut leased_pointers = vec![None; args.len()];
+    let mut _leased_guards = Vec::with_capacity(leased_inputs.len());
+    for (index, owner, base_offset, writable) in leased_inputs {
+      let mut lease = owner.backing.lease();
+      let base_ptr = if writable {
+        lease.as_mut_ptr().map_err(map_win32_error)?
+      } else {
+        lease.as_ptr().cast_mut()
+      };
+      let offset_ptr = unsafe { base_ptr.cast::<u8>().add(base_offset) }.cast();
+      leased_pointers[index] = Some(offset_ptr);
+      _leased_guards.push(lease);
     }
     let values = args
       .iter()
       .enumerate()
       .map(
-        |(index, value)| match (&value.value, by_value_pointers[index]) {
+        |(index, value)| match (&value.value, leased_pointers[index]) {
           (dynwinrt::win32::Value::Aggregate { layout, .. }, Some(pointer)) => {
             dynwinrt::win32::Value::Aggregate {
               layout: Arc::clone(layout),
               pointer,
             }
+          }
+          (dynwinrt::win32::Value::Pointer(_), Some(pointer)) => {
+            dynwinrt::win32::Value::Pointer(pointer)
           }
           _ => value.value.clone(),
         },
@@ -1103,10 +1750,120 @@ impl DynWin32 {
         .as_ref()
         .map(|info| unsafe { info.bytes() }),
     )?;
-    Ok(DynWin32NativeStruct {
-      descriptor: parsed,
-      storage: Rc::new(storage),
-    })
+    Ok(DynWin32NativeStruct::from_root(parsed, storage))
+  }
+
+  #[napi]
+  pub fn assert_native_struct_layout(
+    env: Env,
+    #[napi(ts_arg_type = "DynWin32NativeStruct")] value: Unknown<'_>,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+  ) -> napi::Result<()> {
+    let expected = AggregateDescriptor::cached(&descriptor).map_err(map_win32_error)?;
+    let actual = unsafe { <&DynWin32NativeStruct>::from_napi_value(env.raw(), value.raw()) }
+      .map_err(|_| {
+        crate::winrt_error::throw_type_error(
+          env,
+          format!(
+            "Expected a DynWin32NativeStruct for layout `{}`",
+            expected.name()
+          ),
+        )
+      })?;
+    actual.view.matches_descriptor(&descriptor).map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Native struct layout mismatch: expected `{}`, received `{}`",
+          expected.name(),
+          actual.view.name()
+        ),
+      )
+    })?;
+    Ok(())
+  }
+
+  #[napi]
+  pub fn get_native_struct_field<'env>(
+    env: Env,
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<Unknown<'env>> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.get_field(env, &field)
+  }
+
+  #[napi]
+  pub fn set_native_struct_field(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    input: Unknown<'_>,
+  ) -> napi::Result<()> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.set_field(&field, &input)
+  }
+
+  #[napi]
+  pub fn get_native_struct_nested_view(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<DynWin32NativeStruct> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.get_nested_view(&field)
+  }
+
+  #[napi]
+  pub fn read_native_struct_utf16_field(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<String> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.read_utf16_field(&field)
+  }
+
+  #[napi]
+  pub fn write_native_struct_utf16_field(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    text: String,
+  ) -> napi::Result<()> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.write_utf16_field(&field, &text)
+  }
+
+  #[napi]
+  pub fn read_native_struct_ansi_field(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<String> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.read_ansi_field(&field)
+  }
+
+  #[napi]
+  pub fn write_native_struct_ansi_field(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    text: String,
+  ) -> napi::Result<()> {
+    value.view.matches_descriptor(&descriptor)?;
+    value.write_ansi_field(&field, &text)
+  }
+
+  #[napi]
+  pub fn clone_native_struct(
+    value: &DynWin32NativeStruct,
+    #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
+  ) -> napi::Result<DynWin32NativeStruct> {
+    let matched = value.view.matches_descriptor(&descriptor)?;
+    value.clone_struct(Some(matched))
   }
 
   #[napi]
@@ -1117,10 +1874,8 @@ impl DynWin32 {
     input: f64,
   ) -> napi::Result<()> {
     check_integer(input, 0.0, u32::MAX as f64, "native u32 field")?;
-    validate_native_struct(value, &descriptor)?;
-    value
-      .storage
-      .write_u32(&value.descriptor, &field, input as u32)
+    let root = validate_root_native_struct(value, &descriptor)?;
+    value.storage.write_u32(root, &field, input as u32)
   }
 
   #[napi]
@@ -1130,8 +1885,8 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] field: specification::Name,
     input: bool,
   ) -> napi::Result<()> {
-    validate_native_struct(value, &descriptor)?;
-    value.storage.write_bool32(&value.descriptor, &field, input)
+    let root = validate_root_native_struct(value, &descriptor)?;
+    value.storage.write_bool32(root, &field, input)
   }
 
   #[napi]
@@ -1141,12 +1896,9 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] field: specification::Name,
     pointer: &DynWin32Value,
   ) -> napi::Result<()> {
-    validate_native_struct(value, &descriptor)?;
+    let root = validate_root_native_struct(value, &descriptor)?;
     pointer.validate()?;
-    let (index, meta) = value
-      .descriptor
-      .pointer_field(&field)
-      .map_err(map_win32_error)?;
+    let (index, meta) = root.pointer_field(&field).map_err(map_win32_error)?;
     let offset = meta.offset;
     let (bits, owner) = match (&pointer.value, &pointer.pointer_owner) {
       (dynwinrt::win32::Value::Null, _) => (0usize, None),
@@ -1169,7 +1921,7 @@ impl DynWin32 {
     };
     value
       .storage
-      .write_pointer_at(&value.descriptor, index, offset, bits, owner)
+      .write_pointer_at(root, index, offset, bits, owner)
   }
 
   #[napi]
@@ -1178,9 +1930,8 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
     #[napi(ts_arg_type = "string")] field: specification::Name,
   ) -> napi::Result<u32> {
-    validate_native_struct(value, &descriptor)?;
-    value
-      .descriptor
+    let root = validate_root_native_struct(value, &descriptor)?;
+    root
       .read_result_u32(&value.storage.backing, &field)
       .map_err(map_win32_error)
   }
@@ -1192,9 +1943,8 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] field: specification::Name,
     #[napi(ts_arg_type = "string")] cleanup: specification::Name,
   ) -> napi::Result<Option<DynWin32Resource>> {
-    validate_native_struct(value, &descriptor)?;
-    value
-      .descriptor
+    let root = validate_root_native_struct(value, &descriptor)?;
+    root
       .take_result_resource(&value.storage.backing, &field, &cleanup)
       .map(|resource| resource.map(DynWin32Resource))
       .map_err(map_win32_error)
@@ -1213,7 +1963,7 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
     succeeded: bool,
   ) -> napi::Result<()> {
-    validate_native_struct(value, &descriptor)?;
+    validate_root_native_struct(value, &descriptor)?;
     unsafe { value.storage.mark_call_result(succeeded) }
   }
 
@@ -1222,7 +1972,7 @@ impl DynWin32 {
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
   ) -> napi::Result<()> {
-    validate_native_struct(value, &descriptor)?;
+    validate_root_native_struct(value, &descriptor)?;
     value.storage.prepare_call()
   }
 
@@ -1249,14 +1999,31 @@ impl DynWin32 {
       };
     }
     let value = unsafe { <&DynWin32NativeStruct>::from_napi_value(env, raw) }?;
-    if value.descriptor.raw_descriptor() != descriptor.as_str() {
+    let matched = value.view.matches_descriptor(&descriptor).map_err(|_| {
+      napi::Error::from_reason("DynWin32.nativeStruct(): native aggregate type mismatch")
+    })?;
+    if !value.view.is_subview() {
+      return Ok(DynWin32Value {
+        value: dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
+        pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
+      });
+    }
+    if value.storage.contains_pointers
+      || value.view.contains_pointers()
+      || !matched.pointer_layout().fields().is_empty()
+    {
       return Err(napi::Error::from_reason(
-        "DynWin32.nativeStruct(): native aggregate type mismatch",
+        "DynWin32.nativeStruct(): pointer-bearing or owned-output sub-views are not supported",
       ));
     }
     Ok(DynWin32Value {
-      value: dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
-      pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
+      // Resolved from an active writable `NativeAggregateLease` inside `invoke_validated`.
+      value: dynwinrt::win32::Value::Pointer(std::ptr::null_mut()),
+      pointer_owner: Some(Win32PointerOwner::AggregateSubView {
+        storage: Rc::clone(&value.storage),
+        base_offset: value.base_offset,
+        byte_length: value.view.size(),
+      }),
     })
   }
 
@@ -1265,22 +2032,26 @@ impl DynWin32 {
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
   ) -> napi::Result<DynWin32Value> {
-    if value.descriptor.raw_descriptor() != descriptor.as_str() {
-      return Err(napi::Error::from_reason(
-        "DynWin32.nativeStructValue(): native aggregate type mismatch",
-      ));
-    }
-    let layout = value
-      .descriptor
-      .by_value_layout()
-      .map_err(map_win32_error)?;
+    let matched = value.view.matches_descriptor(&descriptor).map_err(|_| {
+      napi::Error::from_reason("DynWin32.nativeStructValue(): native aggregate type mismatch")
+    })?;
+    let layout = matched.by_value_layout().map_err(map_win32_error)?;
+    let pointer_owner = if value.view.is_subview() {
+      Win32PointerOwner::AggregateSubView {
+        storage: Rc::clone(&value.storage),
+        base_offset: value.base_offset,
+        byte_length: value.view.size(),
+      }
+    } else {
+      Win32PointerOwner::Aggregate(Rc::clone(&value.storage))
+    };
     Ok(DynWin32Value {
       value: dynwinrt::win32::Value::Aggregate {
         layout,
         // Resolved from an active `NativeAggregateLease` inside `invoke_validated`.
         pointer: std::ptr::null_mut(),
       },
-      pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
+      pointer_owner: Some(pointer_owner),
     })
   }
 
@@ -1301,10 +2072,7 @@ impl DynWin32 {
     }
     let parsed = AggregateDescriptor::cached(&descriptor).map_err(map_win32_error)?;
     let storage = NativeAggregateStorage::from_descriptor(&parsed, Some(bytes))?;
-    Ok(DynWin32NativeStruct {
-      descriptor: parsed,
-      storage: Rc::new(storage),
-    })
+    Ok(DynWin32NativeStruct::from_root(parsed, storage))
   }
 
   #[napi]
@@ -1411,11 +2179,663 @@ fn reject_required_null_pointer(value: &DynWin32Value, nullable: bool) -> napi::
   Ok(())
 }
 
-fn validate_native_struct(value: &DynWin32NativeStruct, descriptor: &str) -> napi::Result<()> {
-  if value.descriptor.raw_descriptor() != descriptor {
+fn validate_root_native_struct<'a>(
+  value: &'a DynWin32NativeStruct,
+  descriptor: &str,
+) -> napi::Result<&'a Arc<AggregateDescriptor>> {
+  let Some(root) = value.view.root_descriptor() else {
+    return Err(napi::Error::from_reason(
+      "native aggregate sub-views do not support root builder/result operations",
+    ));
+  };
+  if root.raw_descriptor() != descriptor {
     return Err(napi::Error::from_reason("native aggregate type mismatch"));
   }
+  Ok(root)
+}
+
+fn to_unknown<'env, T: ToNapiValue>(env: napi::Env, value: T) -> napi::Result<Unknown<'env>> {
+  let raw = unsafe { T::to_napi_value(env.raw(), value) }?;
+  Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), raw) })
+}
+
+fn create_js_array<'env>(env: napi::Env, items: Vec<Unknown<'env>>) -> napi::Result<Unknown<'env>> {
+  let mut raw_array = std::ptr::null_mut();
+  napi::check_status!(
+    unsafe { napi::sys::napi_create_array_with_length(env.raw(), items.len(), &mut raw_array) },
+    "Failed to allocate JS array for native struct field"
+  )?;
+  for (index, item) in items.into_iter().enumerate() {
+    napi::check_status!(
+      unsafe { napi::sys::napi_set_element(env.raw(), raw_array, index as u32, item.raw()) },
+      "Failed to populate JS array for native struct field"
+    )?;
+  }
+  Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), raw_array) })
+}
+
+fn validate_readable_pod_field(field: &FieldDescriptor) -> napi::Result<()> {
+  match &field.kind {
+    FieldKind::Pointer => Err(napi::Error::from_reason(format!(
+      "pointer field `{}` cannot be read via safe POD field accessors",
+      field.name
+    ))),
+    FieldKind::Handle { cleanup } if *cleanup != dynwinrt::win32::Cleanup::None => {
+      Err(napi::Error::from_reason(format!(
+        "owned handle field `{}` requires takeNativeStructResource()",
+        field.name
+      )))
+    }
+    FieldKind::Struct { layout, .. } | FieldKind::Union { layout, .. }
+      if layout.contains_pointers =>
+    {
+      Err(napi::Error::from_reason(format!(
+        "nested aggregate field `{}` contains pointers and cannot be read via POD accessors",
+        field.name
+      )))
+    }
+    _ => Ok(()),
+  }
+}
+
+fn validate_writable_pod_field(field: &FieldDescriptor) -> napi::Result<()> {
+  match &field.kind {
+    FieldKind::Pointer => Err(napi::Error::from_reason(format!(
+      "pointer field `{}` requires setNativeStructPointer() with retained storage",
+      field.name
+    ))),
+    FieldKind::Handle { cleanup } if *cleanup != dynwinrt::win32::Cleanup::None => {
+      Err(napi::Error::from_reason(format!(
+        "owned handle field `{}` cannot be overwritten directly",
+        field.name
+      )))
+    }
+    FieldKind::Struct { layout, .. } | FieldKind::Union { layout, .. }
+      if layout.contains_pointers =>
+    {
+      Err(napi::Error::from_reason(format!(
+        "nested aggregate field `{}` contains pointers and cannot be written via POD accessors",
+        field.name
+      )))
+    }
+    _ => Ok(()),
+  }
+}
+
+fn read_single_field_value<'env>(
+  env: napi::Env,
+  storage: &Rc<NativeAggregateStorage>,
+  abs_offset: usize,
+  kind: &FieldKind,
+  slice: &[u8],
+) -> napi::Result<Unknown<'env>> {
+  match kind {
+    FieldKind::I8 => to_unknown(env, f64::from(i8::from_le_bytes(slice.try_into().unwrap()))),
+    FieldKind::U8 => to_unknown(env, f64::from(u8::from_le_bytes(slice.try_into().unwrap()))),
+    FieldKind::I16 => to_unknown(
+      env,
+      f64::from(i16::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::U16 => to_unknown(
+      env,
+      f64::from(u16::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::I32 => to_unknown(
+      env,
+      f64::from(i32::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::U32 => to_unknown(
+      env,
+      f64::from(u32::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::I64 => to_unknown(
+      env,
+      BigInt::from(i64::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::U64 => to_unknown(
+      env,
+      BigInt::from(u64::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::Isize => to_unknown(
+      env,
+      BigInt::from(isize::from_le_bytes(slice.try_into().unwrap()) as i64),
+    ),
+    FieldKind::Usize => to_unknown(
+      env,
+      BigInt::from(usize::from_le_bytes(slice.try_into().unwrap()) as u64),
+    ),
+    FieldKind::F32 => to_unknown(
+      env,
+      f64::from(f32::from_le_bytes(slice.try_into().unwrap())),
+    ),
+    FieldKind::F64 => to_unknown(env, f64::from_le_bytes(slice.try_into().unwrap())),
+    FieldKind::Guid => {
+      let guid = unsafe { std::ptr::read_unaligned(slice.as_ptr().cast::<windows::core::GUID>()) };
+      to_unknown(env, format!("{guid:?}"))
+    }
+    FieldKind::Handle { cleanup } if *cleanup == dynwinrt::win32::Cleanup::None => to_unknown(
+      env,
+      BigInt::from(usize::from_le_bytes(slice.try_into().unwrap()) as u64),
+    ),
+    FieldKind::Struct { name, layout } | FieldKind::Union { name, layout } => {
+      let subview = DynWin32NativeStruct::subview(
+        Rc::clone(storage),
+        name.clone(),
+        Arc::clone(layout),
+        abs_offset,
+      )?;
+      to_unknown(env, subview)
+    }
+    FieldKind::Pointer | FieldKind::Handle { .. } => Err(napi::Error::from_reason(
+      "native field is not readable via safe POD field accessors",
+    )),
+  }
+}
+
+fn extract_js_number(
+  raw_env: napi::sys::napi_env,
+  raw_val: napi::sys::napi_value,
+  name: &str,
+) -> napi::Result<f64> {
+  let mut value_type = napi::sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect native field value type"
+  )?;
+  if value_type != napi::sys::ValueType::napi_number {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{name}` expects a number"
+    )));
+  }
+  let mut num = 0.0;
+  napi::check_status!(
+    unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+    "Failed to read native numeric field value"
+  )?;
+  Ok(num)
+}
+
+fn extract_js_bigint_or_number(
+  raw_env: napi::sys::napi_env,
+  raw_val: napi::sys::napi_value,
+  name: &str,
+) -> napi::Result<Either<BigInt, f64>> {
+  let mut value_type = napi::sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect native field value type"
+  )?;
+  match value_type {
+    napi::sys::ValueType::napi_bigint => {
+      let bi = unsafe { BigInt::from_napi_value(raw_env, raw_val) }?;
+      Ok(Either::A(bi))
+    }
+    napi::sys::ValueType::napi_number => {
+      let mut num = 0.0;
+      napi::check_status!(
+        unsafe { napi::sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+        "Failed to read native numeric field value"
+      )?;
+      Ok(Either::B(num))
+    }
+    _ => Err(napi::Error::from_reason(format!(
+      "Native field `{name}` expects a bigint or safe integer number"
+    ))),
+  }
+}
+
+fn stage_single_field(
+  kind: &FieldKind,
+  raw_env: napi::sys::napi_env,
+  raw_val: napi::sys::napi_value,
+  name: &str,
+  dst: &mut [u8],
+) -> napi::Result<()> {
+  match kind {
+    FieldKind::I8 => {
+      let value = crate::js_numbers::js_i8(extract_js_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::U8 => {
+      let mut value_type = napi::sys::ValueType::napi_undefined;
+      napi::check_status!(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+        "Failed to inspect native field value type"
+      )?;
+      let value = if value_type == napi::sys::ValueType::napi_boolean {
+        let mut flag = false;
+        napi::check_status!(
+          unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut flag) },
+          "Failed to read native boolean field value"
+        )?;
+        u8::from(flag)
+      } else {
+        crate::js_numbers::js_u8(extract_js_number(raw_env, raw_val, name)?, name)?
+      };
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::I16 => {
+      let value = crate::js_numbers::js_i16(extract_js_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::U16 => {
+      let value = crate::js_numbers::js_u16(extract_js_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::I32 => {
+      let mut value_type = napi::sys::ValueType::napi_undefined;
+      napi::check_status!(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+        "Failed to inspect native field value type"
+      )?;
+      let value = if value_type == napi::sys::ValueType::napi_boolean {
+        let mut flag = false;
+        napi::check_status!(
+          unsafe { napi::sys::napi_get_value_bool(raw_env, raw_val, &mut flag) },
+          "Failed to read native BOOL field value"
+        )?;
+        i32::from(flag)
+      } else {
+        crate::js_numbers::js_i32(extract_js_number(raw_env, raw_val, name)?, name)?
+      };
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::U32 => {
+      let value = crate::js_numbers::js_u32(extract_js_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::I64 => {
+      let value =
+        crate::js_numbers::js_i64(extract_js_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::U64 => {
+      let value =
+        crate::js_numbers::js_u64(extract_js_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::Isize => {
+      let value =
+        crate::js_numbers::js_i64(extract_js_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      let narrowed = isize::try_from(value).map_err(|_| {
+        napi::Error::from_reason(format!(
+          "Native field `{name}` value must fit in a pointer-sized signed integer"
+        ))
+      })?;
+      dst.copy_from_slice(&narrowed.to_le_bytes());
+    }
+    FieldKind::Usize => {
+      let value =
+        crate::js_numbers::js_u64(extract_js_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      let narrowed = usize::try_from(value).map_err(|_| {
+        napi::Error::from_reason(format!(
+          "Native field `{name}` value must fit in a pointer-sized unsigned integer"
+        ))
+      })?;
+      dst.copy_from_slice(&narrowed.to_le_bytes());
+    }
+    FieldKind::F32 => {
+      let value = crate::js_numbers::js_f32(extract_js_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::F64 => {
+      let value = extract_js_number(raw_env, raw_val, name)?;
+      dst.copy_from_slice(&value.to_le_bytes());
+    }
+    FieldKind::Guid => {
+      let mut value_type = napi::sys::ValueType::napi_undefined;
+      napi::check_status!(
+        unsafe { napi::sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+        "Failed to inspect GUID field value"
+      )?;
+      let guid = if value_type == napi::sys::ValueType::napi_string {
+        let text = unsafe { String::from_napi_value(raw_env, raw_val) }?;
+        WinGUID::parse(text)?.0
+      } else {
+        unsafe { crate::native_class_ref::with_ref::<WinGUID, _>(raw_env, raw_val, |g| Ok(g.0)) }
+          .map_err(|_| {
+            napi::Error::from_reason(format!(
+              "Native field `{name}` expects a GUID string or WinGuid"
+            ))
+          })?
+      };
+      unsafe {
+        std::ptr::write_unaligned(dst.as_mut_ptr().cast::<windows::core::GUID>(), guid);
+      }
+    }
+    FieldKind::Handle { cleanup } if *cleanup == dynwinrt::win32::Cleanup::None => {
+      let unknown = unsafe { Unknown::from_raw_unchecked(raw_env, raw_val) };
+      let bits = extract_handle_bits(&unknown, false)?;
+      dst.copy_from_slice(&bits.to_le_bytes());
+    }
+    FieldKind::Struct {
+      name: expected_name,
+      layout: expected_layout,
+    }
+    | FieldKind::Union {
+      name: expected_name,
+      layout: expected_layout,
+    } => {
+      let nested =
+        unsafe { <&DynWin32NativeStruct>::from_napi_value(raw_env, raw_val) }.map_err(|_| {
+          napi::Error::from_reason(format!(
+            "Native field `{name}` requires a DynWin32NativeStruct for `{}`",
+            expected_name.as_deref().unwrap_or("<anonymous>")
+          ))
+        })?;
+      if !nested
+        .view
+        .matches_nested_layout(expected_name.as_deref(), expected_layout)
+      {
+        return Err(napi::Error::from_reason(format!(
+          "Nested native aggregate mismatch for `{name}`: expected `{}`, received `{}`",
+          expected_name.as_deref().unwrap_or("<anonymous>"),
+          nested.view.name()
+        )));
+      }
+      let src = nested.snapshot_bytes()?;
+      dst.copy_from_slice(&src);
+    }
+    FieldKind::Pointer | FieldKind::Handle { .. } => {
+      return Err(napi::Error::from_reason(format!(
+        "native field `{name}` is not writable via safe POD field accessors"
+      )));
+    }
+  }
   Ok(())
+}
+
+fn stage_field_value(
+  field: &FieldDescriptor,
+  raw_env: napi::sys::napi_env,
+  raw_val: napi::sys::napi_value,
+) -> napi::Result<Vec<u8>> {
+  let total_bytes = field
+    .element_size
+    .checked_mul(field.count)
+    .ok_or_else(|| napi::Error::from_reason("Native struct field size overflow"))?;
+  let mut staged = Vec::new();
+  staged.try_reserve_exact(total_bytes).map_err(|_| {
+    napi::Error::from_reason("Unable to allocate native struct field staging bytes")
+  })?;
+  staged.resize(total_bytes, 0);
+  if field.count == 1 {
+    stage_single_field(&field.kind, raw_env, raw_val, &field.name, &mut staged)?;
+    return Ok(staged);
+  }
+  if field.kind == FieldKind::U8 && crate::js_storage::is_typed_array(raw_env, raw_val, None)? {
+    let info = storage::buffer_info(raw_env, raw_val)?;
+    if info.length != field.count {
+      return Err(napi::Error::from_reason(format!(
+        "Native field `{}` expects {} byte(s), received {}",
+        field.name, field.count, info.length
+      )));
+    }
+    if field.count > 0 {
+      staged.copy_from_slice(unsafe { info.bytes() });
+    }
+    return Ok(staged);
+  }
+  let mut is_array = false;
+  napi::check_status!(
+    unsafe { napi::sys::napi_is_array(raw_env, raw_val, &mut is_array) },
+    "Failed to inspect native array field value"
+  )?;
+  if !is_array {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{}` expects an Array of {} elements",
+      field.name, field.count
+    )));
+  }
+  let mut len = 0u32;
+  napi::check_status!(
+    unsafe { napi::sys::napi_get_array_length(raw_env, raw_val, &mut len) },
+    "Failed to inspect native array field length"
+  )?;
+  if len as usize != field.count {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{}` expects {} elements, received {len}",
+      field.name, field.count
+    )));
+  }
+  for index in 0..field.count {
+    let mut element = std::ptr::null_mut();
+    napi::check_status!(
+      unsafe { napi::sys::napi_get_element(raw_env, raw_val, index as u32, &mut element) },
+      "Failed to read native array field element"
+    )?;
+    let start = index * field.element_size;
+    let end = start + field.element_size;
+    stage_single_field(
+      &field.kind,
+      raw_env,
+      element,
+      &field.name,
+      &mut staged[start..end],
+    )?;
+  }
+  Ok(staged)
+}
+
+fn extract_handle_bits(value: &Unknown<'_>, allow_buffer: bool) -> napi::Result<usize> {
+  use napi::sys;
+
+  let env = value.value().env;
+  let raw = value.value().value;
+  if let Ok(resource) = unsafe { <&DynWin32Resource>::from_napi_value(env, raw) } {
+    if resource.0.is_closed() {
+      return Err(napi::Error::from_reason(
+        "Cannot use a closed flat Win32 resource",
+      ));
+    }
+    return Ok(resource.0.raw());
+  }
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(env, raw, &mut value_type) },
+    "Failed to inspect Win32 handle value"
+  )?;
+  if allow_buffer && crate::js_storage::is_typed_array(env, raw, None)? {
+    let info = storage::buffer_info(env, raw)?;
+    if info.length != std::mem::size_of::<usize>() {
+      return Err(napi::Error::from_reason(format!(
+        "asWin32Hwnd(): Buffer/Uint8Array must contain exactly {} pointer-width bytes, got {}",
+        std::mem::size_of::<usize>(),
+        info.length
+      )));
+    }
+    let slice = unsafe { info.bytes() };
+    return Ok(usize::from_le_bytes(slice.try_into().unwrap()));
+  }
+  let bits = if value_type == sys::ValueType::napi_bigint {
+    if let Ok(signed) = storage::signed64(value) {
+      if signed as isize as i64 != signed {
+        return Err(napi::Error::from_reason(
+          "Win32 handle value does not fit this process pointer width",
+        ));
+      }
+      signed as isize as usize as u64
+    } else {
+      storage::unsigned64(value)?
+    }
+  } else if value_type == sys::ValueType::napi_number {
+    let mut number = 0.0;
+    napi::check_status!(
+      unsafe { sys::napi_get_value_double(env, raw, &mut number) },
+      "Failed to read numeric Win32 handle"
+    )?;
+    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+      return Err(napi::Error::from_reason(
+        "Win32 handle number must be a safe integer",
+      ));
+    }
+    if number < 0.0 {
+      let signed = number as i64;
+      if signed as isize as i64 != signed {
+        return Err(napi::Error::from_reason(
+          "Win32 handle value does not fit this process pointer width",
+        ));
+      }
+      signed as isize as usize as u64
+    } else {
+      number as u64
+    }
+  } else {
+    return Err(napi::Error::from_reason(if allow_buffer {
+      "asWin32Hwnd(): expected bigint, number, DynWin32Resource, Buffer, or Uint8Array"
+    } else {
+      "Win32 handle expects bigint, number, or DynWin32Resource"
+    }));
+  };
+  if bits as usize as u64 != bits {
+    return Err(napi::Error::from_reason(
+      "Win32 handle value does not fit this process pointer width",
+    ));
+  }
+  Ok(bits as usize)
+}
+
+#[napi]
+pub fn win32_native_struct_alignment(value: &DynWin32NativeStruct) -> u32 {
+  value.alignment()
+}
+
+#[napi]
+pub fn win32_native_struct_field_names(value: &DynWin32NativeStruct) -> Vec<String> {
+  value.field_names()
+}
+
+#[napi]
+pub fn win32_native_struct_get_field<'env>(
+  env: Env,
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+) -> napi::Result<Unknown<'env>> {
+  value.get_field(env, &field)
+}
+
+#[napi]
+pub fn win32_native_struct_set_field(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  input: Unknown<'_>,
+) -> napi::Result<()> {
+  value.set_field(&field, &input)
+}
+
+#[napi]
+pub fn win32_native_struct_get_nested_view(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+) -> napi::Result<DynWin32NativeStruct> {
+  value.get_nested_view(&field)
+}
+
+#[napi]
+pub fn win32_native_struct_read_utf16_field(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+) -> napi::Result<String> {
+  value.read_utf16_field(&field)
+}
+
+#[napi]
+pub fn win32_native_struct_write_utf16_field(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  text: String,
+) -> napi::Result<()> {
+  value.write_utf16_field(&field, &text)
+}
+
+#[napi]
+pub fn win32_native_struct_read_ansi_field(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+) -> napi::Result<String> {
+  value.read_ansi_field(&field)
+}
+
+#[napi]
+pub fn win32_native_struct_write_ansi_field(
+  value: &DynWin32NativeStruct,
+  #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  text: String,
+) -> napi::Result<()> {
+  value.write_ansi_field(&field, &text)
+}
+
+#[napi]
+pub fn win32_native_struct_clone(
+  value: &DynWin32NativeStruct,
+) -> napi::Result<DynWin32NativeStruct> {
+  value.clone_struct(None)
+}
+
+#[napi]
+pub fn win32_handle_bits(env: Env, value: Unknown<'_>, allow_buffer: bool) -> napi::Result<BigInt> {
+  use napi::sys;
+
+  let raw_env = value.value().env;
+  let raw_val = value.value().value;
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect Win32 handle value"
+  )?;
+  if !allow_buffer {
+    if value_type != sys::ValueType::napi_bigint && value_type != sys::ValueType::napi_number {
+      return Err(crate::winrt_error::throw_type_error(
+        env,
+        "asWin32Handle(): expected bigint or number; Buffer/Uint8Array is only accepted for HWND via asWin32Hwnd()",
+      ));
+    }
+    if value_type == sys::ValueType::napi_bigint {
+      if let Ok(signed) = storage::signed64(&value) {
+        if signed as isize as i64 != signed {
+          return Err(napi::Error::from_reason(
+            "asWin32Handle(): value does not fit this process pointer width",
+          ));
+        }
+        return Ok(BigInt::from(signed));
+      }
+      let unsigned = storage::unsigned64(&value)?;
+      if unsigned as usize as u64 != unsigned {
+        return Err(napi::Error::from_reason(
+          "asWin32Handle(): value does not fit this process pointer width",
+        ));
+      }
+      return Ok(BigInt::from(unsigned));
+    }
+    let mut number = 0.0;
+    napi::check_status!(
+      unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut number) },
+      "Failed to read numeric Win32 handle"
+    )?;
+    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+      return Err(napi::Error::from_reason(
+        "asWin32Handle(): number must be a safe integer",
+      ));
+    }
+    if number < 0.0 {
+      let signed = number as i64;
+      if signed as isize as i64 != signed {
+        return Err(napi::Error::from_reason(
+          "asWin32Handle(): value does not fit this process pointer width",
+        ));
+      }
+      return Ok(BigInt::from(signed));
+    }
+    let unsigned = number as u64;
+    if unsigned as usize as u64 != unsigned {
+      return Err(napi::Error::from_reason(
+        "asWin32Handle(): value does not fit this process pointer width",
+      ));
+    }
+    return Ok(BigInt::from(unsigned));
+  }
+  let bits = extract_handle_bits(&value, true)?;
+  Ok(BigInt::from(bits as u64))
 }
 
 native_class! {
@@ -1442,6 +2862,16 @@ impl DynWin32Unsafe {
   #[napi]
   pub fn pointer_address(value: &DynWin32Value) -> napi::Result<BigInt> {
     value.validate()?;
+    if let Some(Win32PointerOwner::AggregateSubView {
+      storage,
+      base_offset,
+      ..
+    }) = &value.pointer_owner
+    {
+      let lease = storage.backing.lease();
+      let address = unsafe { lease.as_ptr().cast::<u8>().add(*base_offset) } as usize as u64;
+      return Ok(BigInt::from(address));
+    }
     match &value.value {
       dynwinrt::win32::Value::Pointer(pointer) => Ok(BigInt::from(*pointer as usize as u64)),
       dynwinrt::win32::Value::AggregatePointer(buffer) => {
@@ -1642,5 +3072,72 @@ mod tests {
     assert!(!DynWin32::is_unavailable(&invalid));
     assert!(DynWin32::to_resource(&invalid).is_err());
     assert!(DynWin32::to_resource_or_handle(&invalid).is_err());
+  }
+
+  #[test]
+  fn nested_subview_validates_nominal_layout_mutates_parent_and_clones_independently() {
+    let point_json = r#"{"size":8,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}},{"name":"y","offset":4,"count":1,"type":{"kind":"i32"}}]}"#;
+    let size_json = r#"{"size":8,"alignment":4,"fields":[{"name":"cx","offset":0,"count":1,"type":{"kind":"i32"}},{"name":"cy","offset":4,"count":1,"type":{"kind":"i32"}}]}"#;
+    let outer_json = format!(
+      r#"{{"size":16,"alignment":4,"fields":[{{"name":"tag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"pt","offset":4,"count":1,"type":{{"kind":"struct","name":"Tests.POINT","layout":{point_json}}}}},{{"name":"tail","offset":12,"count":1,"type":{{"kind":"u32"}}}}]}}"#
+    );
+    let point_desc = format!(
+      r#"{{"name":"Tests.POINT","kind":"struct","outputFields":[],"x86":{point_json},"x64":{point_json},"arm64":{point_json}}}"#
+    );
+    let size_desc = format!(
+      r#"{{"name":"Tests.SIZE","kind":"struct","outputFields":[],"x86":{size_json},"x64":{size_json},"arm64":{size_json}}}"#
+    );
+    let outer_desc = format!(
+      r#"{{"name":"Tests.OUTER","kind":"struct","outputFields":[],"x86":{outer_json},"x64":{outer_json},"arm64":{outer_json}}}"#
+    );
+
+    let parsed_outer = AggregateDescriptor::cached(&outer_desc).unwrap();
+    let storage = NativeAggregateStorage::from_descriptor(&parsed_outer, None).unwrap();
+    let outer = DynWin32NativeStruct::from_root(Arc::clone(&parsed_outer), storage);
+
+    let FieldKind::Struct { name, layout } = &parsed_outer.field("pt").unwrap().kind else {
+      panic!("expected nested struct field");
+    };
+    let subview = DynWin32NativeStruct::subview(
+      Rc::clone(&outer.storage),
+      name.clone(),
+      Arc::clone(layout),
+      4,
+    )
+    .unwrap();
+
+    // Nominal + structural matching accepts POINT and rejects SIZE and OUTER.
+    assert!(subview.view.matches_descriptor(&point_desc).is_ok());
+    assert!(subview.view.matches_descriptor(&size_desc).is_err());
+    assert!(subview.view.matches_descriptor(&outer_desc).is_err());
+    assert!(outer.view.matches_descriptor(&point_desc).is_err());
+
+    // Writing through the sub-view mutates the parent's backing bytes in place.
+    subview.write_field_bytes(0, &42i32.to_le_bytes()).unwrap();
+    subview
+      .write_field_bytes(4, &(-7i32).to_le_bytes())
+      .unwrap();
+    let parent_bytes = outer.snapshot_bytes().unwrap();
+    assert_eq!(
+      i32::from_le_bytes(parent_bytes[4..8].try_into().unwrap()),
+      42
+    );
+    assert_eq!(
+      i32::from_le_bytes(parent_bytes[8..12].try_into().unwrap()),
+      -7
+    );
+
+    // Cloned sub-view detaches storage while retaining exact layout identity.
+    let cloned = subview.clone_struct(None).unwrap();
+    assert!(cloned.view.matches_descriptor(&point_desc).is_ok());
+    cloned.write_field_bytes(0, &999i32.to_le_bytes()).unwrap();
+    assert_eq!(
+      i32::from_le_bytes(outer.read_field_bytes(4, 4).unwrap().try_into().unwrap()),
+      42
+    );
+    assert_eq!(
+      i32::from_le_bytes(cloned.read_field_bytes(0, 4).unwrap().try_into().unwrap()),
+      999
+    );
   }
 }
