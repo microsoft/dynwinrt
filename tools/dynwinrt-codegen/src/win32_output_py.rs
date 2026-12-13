@@ -606,8 +606,11 @@ fn render_static_init_pyi(
             out.push_str(")\n");
         }
     }
-    out.push_str("\n__all__: list[str]\n");
-    let _ = all_names;
+    out.push_str("\n__all__ = [\n");
+    for name in &all_names {
+        out.push_str(&format!("    {name:?},\n"));
+    }
+    out.push_str("]\n");
     out
 }
 

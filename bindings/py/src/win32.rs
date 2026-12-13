@@ -316,6 +316,68 @@ fn with_buffer_root_critical_section<R>(
     }
 }
 
+/// Snapshots a strictly immutable 1D contiguous exact `bytes` buffer (`bytes`
+/// or a nested read-only `memoryview` chain whose peeled root is exact
+/// `bytes`) into an 8-byte-aligned owned Rust buffer.
+///
+/// Rejects mutable `bytearray`, writable `memoryview`, read-only views backed
+/// by mutable `bytearray` (e.g. `memoryview(bytearray(...)).toreadonly()`),
+/// `bytes` subclasses, and third-party PEP 3118 exporters with `TypeError` so
+/// free-threaded CPython (3.14t/3.15t) cannot race against sibling mutable
+/// views during snapshotting.
+fn snapshot_immutable_bytes_buffer(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    max_bytes: usize,
+) -> PyResult<AlignedSnapshot> {
+    if let Ok(bytes) = obj.cast_exact::<PyBytes>() {
+        let slice = bytes.as_bytes();
+        if slice.len() > max_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{name}: buffer exceeds the {max_bytes} byte safety limit (got {} bytes)",
+                slice.len()
+            )));
+        }
+        return AlignedSnapshot::from_slice(slice);
+    }
+    let mut current = obj.clone();
+    let mut depth = 0usize;
+    while current.is_exact_instance_of::<PyMemoryView>() {
+        depth += 1;
+        if depth > MAX_MEMORYVIEW_NESTING {
+            return Err(PyValueError::new_err(format!(
+                "{name}: memoryview nesting exceeds maximum depth ({MAX_MEMORYVIEW_NESTING})"
+            )));
+        }
+        let inner = current.getattr("obj")?;
+        if inner.is_none() || inner.is(&current) {
+            return Err(PyTypeError::new_err(format!(
+                "{name}: memoryview has no built-in bytes backing"
+            )));
+        }
+        current = inner;
+    }
+    if !current.is_exact_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected exact bytes or a read-only memoryview backed by exact bytes (mutable bytearray, writable memoryview, subclasses, and third-party exporters are unsupported), not {}",
+            current.get_type().name()?
+        )));
+    }
+    let guard = PyBufferGuard::acquire(obj, ffi::PyBUF_ND | ffi::PyBUF_STRIDES, name)?;
+    if guard.view.readonly == 0 {
+        return Err(PyTypeError::new_err(format!(
+            "{name}: expected an immutable read-only bytes buffer, got a writable view"
+        )));
+    }
+    let len = guard.validate_1d_contiguous_bytes(name, max_bytes, false)?;
+    let slice = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(guard.buf_ptr().cast::<u8>(), len) }
+    };
+    AlignedSnapshot::from_slice(slice)
+}
+
 /// Safely snapshots a read-only 1D contiguous exact built-in byte buffer
 /// (`bytes`, `bytearray`, or nested `memoryview` backed by `bytes`/`bytearray`)
 /// inside a free-threaded critical section on the root backing object into an
@@ -1305,7 +1367,8 @@ pub(crate) struct NativeAggregateStorage {
     backing: Arc<NativeAggregateBuffer>,
     byte_length: usize,
     contains_pointers: bool,
-    owners: Mutex<BTreeMap<usize, Arc<Win32OwnedBytes>>>,
+    /// Map from pointer field byte offset -> `(written_clear_epoch, retained_bytes)`.
+    owners: Mutex<BTreeMap<usize, (u64, Arc<Win32OwnedBytes>)>>,
     /// Single short-lived mutex linearizing `in_flight_calls` and
     /// `buffer_exports` (never held across native syscalls or Python calls).
     access: Mutex<AggregateAccessState>,
@@ -1356,23 +1419,23 @@ impl NativeAggregateStorage {
         }))
     }
 
-    /// Removes retained input buffer owners whose slot overlaps any declared
-    /// native output field after a native call or `prepare_call()` overwrites
-    /// those slots.
-    fn clear_output_owners(&self) {
-        let fields = self.backing.layout().fields();
-        if fields.is_empty() {
-            return;
-        }
+    /// Retires ONLY retained input-buffer owners whose pointer slot overlaps a
+    /// declared output field that core actually zeroed strictly after the
+    /// owner was written (via `prepare_with_owned_cleanup`, `prepare`, or
+    /// output extraction). Never retires owners on read-only input aggregates
+    /// or on output fields skipped during partial-prepare cleanup errors.
+    fn prune_cleared_owners(&self) {
         let mut owners = self
             .owners
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        owners.retain(|&offset, _| {
-            !fields.iter().any(|field| {
-                let end = offset.saturating_add(size_of::<usize>());
-                offset < field.offset.saturating_add(size_of::<usize>()) && field.offset < end
-            })
+        if owners.is_empty() {
+            return;
+        }
+        owners.retain(|&offset, (written_epoch, _)| {
+            !self
+                .backing
+                .is_range_cleared_since(offset, size_of::<usize>(), *written_epoch)
         });
     }
 
@@ -2453,9 +2516,10 @@ impl DynWin32NativeStruct {
             .unwrap_or_else(|error| error.into_inner());
         root.write_pointer_bits_at(&self.storage.backing, index, bits)
             .map_err(map_win32_error)?;
+        let written_epoch = self.storage.backing.current_clear_epoch();
         owners.remove(&offset);
         if let Some(retained) = retained {
-            owners.insert(offset, retained);
+            owners.insert(offset, (written_epoch, retained));
         }
         Ok(())
     }
@@ -2509,7 +2573,6 @@ impl DynWin32NativeStruct {
     #[pyo3(signature = (pointer_field, length_field, data, nullable = false))]
     fn set_counted_buffer_field(
         &self,
-        py: Python<'_>,
         pointer_field: &Bound<'_, PyAny>,
         length_field: &Bound<'_, PyAny>,
         data: &Bound<'_, PyAny>,
@@ -2534,8 +2597,11 @@ impl DynWin32NativeStruct {
             }
             (0, 0, None)
         } else {
-            let snapshot =
-                snapshot_readonly_buffer(py, data, "set_counted_buffer_field()", MAX_BUFFER_BYTES)?;
+            let snapshot = snapshot_immutable_bytes_buffer(
+                data,
+                "set_counted_buffer_field()",
+                MAX_BUFFER_BYTES,
+            )?;
             let length_u32 = u32::try_from(snapshot.len()).map_err(|_| {
                 PyOverflowError::new_err("native struct counted buffer length exceeds u32::MAX")
             })?;
@@ -2562,9 +2628,10 @@ impl DynWin32NativeStruct {
                 length_u32,
             )
             .map_err(map_win32_error)?;
+        let written_epoch = self.storage.backing.current_clear_epoch();
         owners.remove(&offset);
         if let Some(retained) = retained {
-            owners.insert(offset, retained);
+            owners.insert(offset, (written_epoch, retained));
         }
         Ok(())
     }
@@ -2611,7 +2678,6 @@ impl DynWin32NativeStruct {
         let (_ptr_idx, ptr_meta) = self.field_at_checked(pointer_field)?;
         let (_len_idx, len_meta) = self.field_at_checked(length_field)?;
         let ptr_name = ptr_meta.name.clone();
-        let ptr_offset = ptr_meta.offset;
         let len_name = len_meta.name.clone();
         let cleanup_owned = cleanup.to_owned();
         let _guard = self
@@ -2623,11 +2689,7 @@ impl DynWin32NativeStruct {
                 root.take_result_owned_bytes(&backing, &ptr_name, &len_name, &cleanup_owned)
             })
             .map_err(map_win32_error)?;
-        self.storage
-            .owners
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&ptr_offset);
+        self.storage.prune_cleared_owners();
         Ok(bytes.map(|buf| PyBytes::new(py, &buf)))
     }
 
@@ -2637,10 +2699,11 @@ impl DynWin32NativeStruct {
             .storage_arc()
             .acquire_exclusive_guard(self.view.name(), "prepare")?;
         let backing = Arc::clone(&self.storage.backing);
-        py.detach(move || backing.prepare())
-            .map_err(map_win32_error)?;
-        self.storage.clear_output_owners();
-        Ok(())
+        let result = py
+            .detach(move || backing.prepare())
+            .map_err(map_win32_error);
+        self.storage.prune_cleared_owners();
+        result
     }
 
     fn read_utf16_field(&self, field: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -3672,7 +3735,7 @@ impl DynWin32Function {
         };
 
         for storage in &mutated_root_aggregates {
-            storage.clear_output_owners();
+            storage.prune_cleared_owners();
         }
 
         // On completion, copy staged native bytes back into target Python
@@ -4947,5 +5010,111 @@ mod tests {
             assert!(err.is_instance_of::<PyValueError>(py));
             assert!(err.to_string().contains("Duplicate"));
         });
+    }
+
+    #[test]
+    fn aggregate_owner_pruning_preserves_readonly_inputs_and_handles_partial_prepare() {
+        let ptr_size = size_of::<usize>();
+        let blob_desc = format!(
+            r#"{{"name":"Test.CountedBlob","kind":"struct","outputFields":["cbData","pbData"],"x86":{{"size":8,"alignment":4,"fields":[{{"name":"cbData","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"pbData","offset":4,"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}},"x64":{{"size":16,"alignment":8,"fields":[{{"name":"cbData","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"pbData","offset":8,"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}},"arm64":{{"size":16,"alignment":8,"fields":[{{"name":"cbData","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"pbData","offset":8,"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}}}}"#
+        );
+        let parsed = AggregateDescriptor::cached(&blob_desc).unwrap();
+        let pb_offset = parsed.field("pbData").unwrap().offset;
+
+        // 1. Read-only input blob retains its owner when core does not prepare it,
+        //    whereas an output blob prepared by core retires its stale input owner.
+        let input_storage = NativeAggregateStorage::from_descriptor(&parsed, None).unwrap();
+        let owned_in = Arc::new(Win32OwnedBytes::Snapshot(
+            AlignedSnapshot::from_slice(b"keep-me-alive").unwrap(),
+        ));
+        let in_bits = owned_in.as_ptr() as usize;
+        parsed
+            .write_counted_buffer_bits(&input_storage.backing, "pbData", "cbData", in_bits, 13)
+            .unwrap();
+        let in_epoch = input_storage.backing.current_clear_epoch();
+        input_storage
+            .owners
+            .lock()
+            .unwrap()
+            .insert(pb_offset, (in_epoch, Arc::clone(&owned_in)));
+
+        // Pruning without core prepare keeps input owner intact.
+        input_storage.prune_cleared_owners();
+        assert_eq!(input_storage.owners.lock().unwrap().len(), 1);
+        assert_eq!(Arc::strong_count(&owned_in), 2);
+
+        // Core prepare() zeroes output fields, advancing clear epoch -> prunes owner.
+        input_storage.backing.prepare().unwrap();
+        input_storage.prune_cleared_owners();
+        assert!(input_storage.owners.lock().unwrap().is_empty());
+        assert_eq!(Arc::strong_count(&owned_in), 1);
+
+        // Re-writing after prepare records the new epoch so later prune is a no-op.
+        let owned_reused = Arc::new(Win32OwnedBytes::Snapshot(
+            AlignedSnapshot::from_slice(b"reused").unwrap(),
+        ));
+        parsed
+            .write_counted_buffer_bits(
+                &input_storage.backing,
+                "pbData",
+                "cbData",
+                owned_reused.as_ptr() as usize,
+                6,
+            )
+            .unwrap();
+        let post_epoch = input_storage.backing.current_clear_epoch();
+        assert!(post_epoch > in_epoch);
+        input_storage
+            .owners
+            .lock()
+            .unwrap()
+            .insert(pb_offset, (post_epoch, Arc::clone(&owned_reused)));
+        input_storage.prune_cleared_owners();
+        assert_eq!(input_storage.owners.lock().unwrap().len(), 1);
+
+        // 2. Partial-prepare failure retires ONLY fields actually zeroed by core.
+        let partial_arch = format!(
+            r#"{{"size":{},"alignment":{ptr_size},"fields":[{{"name":"badHandle","offset":0,"count":1,"type":{{"kind":"handle","cleanup":"closeHandle"}}}},{{"name":"outPtr","offset":{ptr_size},"count":1,"type":{{"kind":"pointer"}}}},{{"name":"inPtr","offset":{},"count":1,"type":{{"kind":"pointer"}}}}]}}"#,
+            ptr_size * 3,
+            ptr_size * 2
+        );
+        let partial_desc = format!(
+            r#"{{"name":"Test.PartialFail","kind":"struct","outputFields":["badHandle","outPtr"],"x86":{partial_arch},"x64":{partial_arch},"arm64":{partial_arch}}}"#
+        );
+        let partial_parsed = AggregateDescriptor::cached(&partial_desc).unwrap();
+        let partial_storage =
+            NativeAggregateStorage::from_descriptor(&partial_parsed, None).unwrap();
+        // Write an invalid non-zero handle at offset 0 and adopt via mark_legacy so
+        // prepare()'s CloseHandle fails on field 0 while field 1 (outPtr) IS zeroed.
+        let bogus_handle: usize = 0xDEAD_BEE0;
+        partial_storage
+            .backing
+            .write(0, &bogus_handle.to_le_bytes())
+            .unwrap();
+        unsafe { partial_storage.backing.mark_legacy(true) }.unwrap();
+
+        let out_owner = Arc::new(Win32OwnedBytes::Snapshot(
+            AlignedSnapshot::from_slice(b"out-stale").unwrap(),
+        ));
+        let in_owner = Arc::new(Win32OwnedBytes::Snapshot(
+            AlignedSnapshot::from_slice(b"in-retained").unwrap(),
+        ));
+        let ep = partial_storage.backing.current_clear_epoch();
+        {
+            let mut map = partial_storage.owners.lock().unwrap();
+            map.insert(ptr_size, (ep, Arc::clone(&out_owner)));
+            map.insert(ptr_size * 2, (ep, Arc::clone(&in_owner)));
+        }
+        assert!(partial_storage.backing.prepare().is_err());
+        partial_storage.prune_cleared_owners();
+        let remaining = partial_storage.owners.lock().unwrap();
+        assert!(
+            !remaining.contains_key(&ptr_size),
+            "zeroed output field owner must be retired even on partial-prepare error"
+        );
+        assert!(
+            remaining.contains_key(&(ptr_size * 2)),
+            "non-output input pointer owner must remain retained"
+        );
     }
 }

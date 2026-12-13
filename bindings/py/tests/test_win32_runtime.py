@@ -2093,6 +2093,7 @@ win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
 win32.DynWin32.writable_data_pointer(b"ro")  # type: ignore[arg-type]
 win32.DynWin32.bool32(1)  # type: ignore[arg-type]
 win32.DynWin32.i32("bad")  # type: ignore[arg-type]
+win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # type: ignore[arg-type]
 """,
         encoding="utf-8",
     )
@@ -2110,6 +2111,7 @@ win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, report
 win32.DynWin32.writable_data_pointer(b"ro")  # pyright: ignore[reportArgumentType]
 win32.DynWin32.bool32(1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.i32("bad")  # pyright: ignore[reportArgumentType]
+win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # pyright: ignore[reportArgumentType]
 """,
         encoding="utf-8",
     )
@@ -2456,6 +2458,34 @@ def test_builder_primitives_handle_counted_buffer_and_dpapi_bytes():
         blob_in.set_counted_buffer_field("pbData", "cbData", True)
     with pytest.raises(ValueError, match="nullable"):
         blob_in.set_counted_buffer_field("pbData", "cbData", None, False)
+
+    # Free-threaded safety: set_counted_buffer_field accepts ONLY immutable exact bytes
+    # (or read-only memoryview backed by exact bytes) and rejects mutable bytearray,
+    # writable/bytearray-backed memoryviews, bytes subclasses, and custom __buffer__ objects.
+    class BytesSubclass(bytes):
+        pass
+
+    class CustomExporter:
+        def __buffer__(self, flags: int) -> memoryview:
+            return memoryview(b"custom")
+
+    mutable_ba = bytearray(b"mutable-payload")
+    for bad_buf in (
+        mutable_ba,
+        memoryview(mutable_ba),
+        memoryview(mutable_ba).toreadonly(),
+        BytesSubclass(b"sub"),
+        CustomExporter(),
+        array.array("B", [1, 2, 3]),
+    ):
+        with pytest.raises(TypeError, match="exact bytes"):
+            blob_in.set_counted_buffer_field("pbData", "cbData", bad_buf, False)
+
+    # Read-only memoryviews backed by exact bytes (including sliced and nested) succeed.
+    blob_in.set_counted_buffer_field("pbData", "cbData", memoryview(b"xx1234yy")[2:6], False)
+    blob_in.set_counted_buffer_field(
+        "pbData", "cbData", memoryview(memoryview(b"nested-ok")), False
+    )
     blob_in.set_counted_buffer_field("pbData", "cbData", None, True)
     payload = b"python-runtime-counted-buffer-secret"
     blob_in.set_counted_buffer_field("pbData", "cbData", payload, False)
@@ -2483,6 +2513,49 @@ def test_builder_primitives_handle_counted_buffer_and_dpapi_bytes():
             "capture_last_error": True,
         }
     )
+    unprotect = win32_abi.bind(
+        {
+            "dll": "crypt32.dll",
+            "entry_point": "CryptUnprotectData",
+            "parameters": [
+                {"type": "pointer", "direction": "in", "nullable": False},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "u32", "direction": "in"},
+                {
+                    "type": "pointer",
+                    "direction": "in",
+                    "nullable": False,
+                    "pointee_descriptor": blob_desc,
+                },
+            ],
+            "return_type": "bool32",
+            "success_rule": "nonzero",
+            "capture_last_error": True,
+        }
+    )
+
+    def _decrypt(cipher: bytes) -> bytes:
+        c_in = DynWin32NativeStruct(blob_desc)
+        c_in.set_counted_buffer_field("pbData", "cbData", cipher, False)
+        with DynWin32NativeStruct(blob_desc) as p_out:
+            unprotect.invoke(
+                [
+                    win32_abi.native_struct(c_in, blob_desc),
+                    DynWin32.null_pointer(),
+                    DynWin32.null_pointer(),
+                    DynWin32.null_pointer(),
+                    DynWin32.null_pointer(),
+                    DynWin32.u32(0x1),
+                    win32_abi.native_struct(p_out, blob_desc),
+                ]
+            )
+            plain = p_out.take_result_bytes("pbData", "cbData", "localFree")
+            assert plain is not None
+            return plain
+
     with DynWin32NativeStruct(blob_desc) as blob_out:
         protect.invoke(
             [
@@ -2504,3 +2577,25 @@ def test_builder_primitives_handle_counted_buffer_and_dpapi_bytes():
         assert encrypted is not None and len(encrypted) == out_len
         # Second take returns None (already zeroed & freed).
         assert blob_out.take_result_bytes("pbData", "cbData", "localFree") is None
+        assert _decrypt(encrypted) == payload
+
+    # Regression check: read-only input `blob_in` MUST retain its buffer owner
+    # across the first CryptProtectData call so reusing `blob_in` never UAFs.
+    gc.collect()
+    _heap_churn = [bytes(64) for _ in range(256)]
+    with DynWin32NativeStruct(blob_desc) as blob_out_2:
+        protect.invoke(
+            [
+                win32_abi.native_struct(blob_in, blob_desc),
+                DynWin32.wide_string("test-reuse", True),
+                DynWin32.null_pointer(),
+                DynWin32.null_pointer(),
+                DynWin32.null_pointer(),
+                DynWin32.u32(0x1),
+                win32_abi.native_struct(blob_out_2, blob_desc),
+            ]
+        )
+        encrypted_2 = blob_out_2.take_result_bytes("pbData", "cbData", "localFree")
+        assert encrypted_2 is not None
+        assert _decrypt(encrypted_2) == payload
+    del _heap_churn

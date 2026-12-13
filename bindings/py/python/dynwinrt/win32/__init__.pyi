@@ -59,6 +59,7 @@ else:
 
 _HandleT_co = _DefaultTypeVar("_HandleT_co", bound=int, covariant=True, default=int)
 _LayoutT_co = _DefaultTypeVar("_LayoutT_co", bound=str, covariant=True, default=str)
+_ImmutableBuffer: TypeAlias = bytes | memoryview
 _WritableBuffer: TypeAlias = bytearray | memoryview
 _GuidLike: TypeAlias = WinGUID | UUID | str
 _DescriptorLike: TypeAlias = str | Mapping[str, Any]
@@ -190,7 +191,7 @@ class DynWin32NativeStruct(Generic[_LayoutT_co]):
         self,
         pointer_field: _FieldKey,
         length_field: _FieldKey,
-        data: _Buffer | None,
+        data: _ImmutableBuffer | None,
         nullable: bool = ...,
     ) -> None: ...
     def get_result_u32(self, field: _FieldKey) -> int: ...

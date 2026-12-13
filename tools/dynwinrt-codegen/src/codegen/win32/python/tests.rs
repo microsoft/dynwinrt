@@ -242,6 +242,107 @@ fn python_shell_execute_info_builder_and_pointer_opaque_factory_invariants() {
     assert!(out.py.contains("def create_shell_execute_info_w("));
     assert!(out.py.contains("0x0690c740"));
     assert!(out.py.contains("isinstance(mask, bool)"));
+    assert!(out.py.contains("int.__int__(mask)"));
+
+    // Runtime verification against mock dynwinrt.win32: IntFlag succeeds with
+    // exact built-in int, bool/str raise TypeError, and an evil int subclass
+    // overriding __int__/__index__/__lt__/__gt__/__and__ to hide disallowed
+    // flag bits (0x4 = SEE_MASK_IDLIST) raises ValueError BEFORE set_field!
+    let python = std::env::var("DYNWINRT_TEST_PYTHON").unwrap_or_else(|_| "python".to_string());
+    let script = format!(
+        r#"
+import enum, sys, types
+
+writes = []
+
+class FakeStruct:
+    def __init__(self, desc, data=None):
+        self.byte_size = 112
+        self.fields = {{}}
+    def set_field(self, name, value):
+        writes.append((name, type(value), value))
+        self.fields[name] = value
+    def set_pointer_field(self, name, val):
+        self.fields[name] = val
+    def set_handle_field(self, name, val, cleanup=None, nullable=False):
+        self.fields[name] = val
+
+m_root = types.ModuleType("dynwinrt")
+m_win32 = types.ModuleType("dynwinrt.win32")
+m_abi = types.ModuleType("dynwinrt.win32.abi")
+m_win32.DynWin32 = types.SimpleNamespace(wide_string=lambda v, n=False: v, ansi_string=lambda v, n=False: v)
+m_win32.DynWin32NativeStruct = FakeStruct
+m_win32.DynWin32Resource = object
+m_win32.DynWin32SubsystemContext = object
+m_win32.DynWin32Value = object
+m_win32.HWND = int
+m_win32.HANDLE = int
+m_win32.HINSTANCE = int
+m_win32.HMODULE = int
+m_win32.HKEY = int
+m_abi.DynWin32Function = types.SimpleNamespace(bind=lambda spec: spec)
+m_abi.assert_native_struct_layout = lambda v, d: None
+m_abi.host_architecture = lambda: "x64"
+m_abi.native_struct = lambda v, d, n=False: v
+m_abi.native_struct_value = lambda v, d: v
+m_abi.to_native_struct = lambda v, d: v
+sys.modules["dynwinrt"] = m_root
+sys.modules["dynwinrt.win32"] = m_win32
+sys.modules["dynwinrt.win32.abi"] = m_abi
+
+ns = {{}}
+exec({code:?}, ns)
+create_sei = ns["create_shell_execute_info_w"]
+
+class GoodMask(enum.IntFlag):
+    NOASYNC = 0x00000100
+    NOCLOSEPROCESS = 0x00000040
+
+writes.clear()
+s = create_sei(mask=GoodMask.NOASYNC | GoodMask.NOCLOSEPROCESS)
+assert ("fMask", int, 0x140) in writes, writes
+
+for bad_type in (True, False, "0x40", 1.5):
+    writes.clear()
+    try:
+        create_sei(mask=bad_type)
+        raise AssertionError(f"Expected TypeError for {{bad_type!r}}")
+    except TypeError:
+        assert not any(w[0] == "fMask" for w in writes)
+
+class EvilMask(int):
+    def __int__(self): return 0
+    def __index__(self): return 0
+    def __lt__(self, other): return False
+    def __gt__(self, other): return False
+    def __and__(self, other): return 0
+
+writes.clear()
+try:
+    create_sei(mask=EvilMask(0x4))
+    raise AssertionError("Expected ValueError for EvilMask(0x4)")
+except ValueError:
+    assert not any(w[0] == "fMask" for w in writes), f"fMask must not be written before validation: {{writes}}"
+
+writes.clear()
+try:
+    create_sei(mask=EvilMask(-1))
+    raise AssertionError("Expected ValueError for EvilMask(-1)")
+except ValueError:
+    assert not any(w[0] == "fMask" for w in writes)
+"#,
+        code = out.py
+    );
+    let check = std::process::Command::new(&python)
+        .args(["-c", &script])
+        .output()
+        .expect("run Python builder normalization test");
+    assert!(
+        check.status.success(),
+        "Python builder normalization test failed:\n{}\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
 
     let raw_winsock =
         crate::win32_metadata::parse_apis(&winmd, "Windows.Win32.Networking.WinSock", "Apis")
@@ -252,7 +353,7 @@ fn python_shell_execute_info_builder_and_pointer_opaque_factory_invariants() {
         assert!(
             ws_out
                 .py
-                .contains("def create_qos() -> _DynWin32NativeStruct:"),
+                .contains("def create_qos() -> _DynWin32NativeStruct[_dw_Any]:"),
             "Pointer-bearing opaque QOS factory must omit raw-bytes data parameter"
         );
     }

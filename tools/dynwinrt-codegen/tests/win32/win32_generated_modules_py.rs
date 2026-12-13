@@ -209,6 +209,7 @@ from win32.windows.win32.system.registry import (
 )
 from win32.windows.win32.ui.windows_and_messaging import get_desktop_window
 from win32.windows.win32.graphics.gdi import POINT, RECT, get_dc, pt_in_rect
+from win32.windows.win32.security.cryptography import create_crypt_integer_blob
 from win32.windows.win32.system.threading import (
     create_process_information,
     create_startup_info_w,
@@ -226,17 +227,23 @@ _inside: bool = pt_in_rect(_rect, _pt)
 _si = create_startup_info_w()
 _pi = create_process_information()
 _proc = take_process_information_process(_pi)
+_blob = create_crypt_integer_blob(data=b"immutable")
+_blob_mv = create_crypt_integer_blob(data=memoryview(b"immutable"))
+_ = (_hdc, _inside, _proc, _blob, _blob_mv)
 
-# Negative typing checks (must error without ignore):
+# Negative typing checks (must error in BOTH mypy --strict AND pyright strict):
 reg_open_key_ex_w(hwnd, "SOFTWARE", 0, REG_SAM_FLAGS.KEY_READ)  # type: ignore[arg-type]
 get_dc(HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
 pt_in_rect(_pt, _rect)  # type: ignore[arg-type]
 reg_close_key(42)  # type: ignore[arg-type]
 reg_close_key(HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
 take_process_information_process(_si)  # type: ignore[arg-type]
+create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
 "#,
     )
     .unwrap();
+
+    let stubs_dir = common::python_binding_stubs_dir().join("python");
 
     if let Some(mypy_python) = common::resolve_mypy() {
         let cache = scratch.0.join("mypy_cache");
@@ -252,10 +259,7 @@ take_process_information_process(_si)  # type: ignore[arg-type]
             .arg(&cache)
             .arg(pkg_out.join("win32"))
             .arg(&check_file)
-            .env(
-                "MYPYPATH",
-                common::python_binding_stubs_dir().join("python"),
-            )
+            .env("MYPYPATH", &stubs_dir)
             .output()
             .expect("run mypy --strict");
         assert!(
@@ -267,15 +271,32 @@ take_process_information_process(_si)  # type: ignore[arg-type]
     }
 
     if let Some(pyright) = common::resolve_pyright() {
+        let pyright_cfg = pkg_out.join("pyrightconfig.json");
+        let cfg_json = serde_json::json!({
+            "typeCheckingMode": "strict",
+            "extraPaths": [
+                stubs_dir.to_string_lossy(),
+                pkg_out.to_string_lossy(),
+            ],
+            "reportUnnecessaryTypeIgnoreComment": "error",
+            "include": [
+                "win32",
+                "typecheck_win32_api.py",
+            ],
+        });
+        fs::write(
+            &pyright_cfg,
+            serde_json::to_string_pretty(&cfg_json).unwrap(),
+        )
+        .unwrap();
         let pyright_out = Command::new(&pyright)
-            .arg("--pythonpath")
-            .arg(&python)
-            .arg(pkg_out.join("win32"))
+            .arg("-p")
+            .arg(&pyright_cfg)
             .output()
-            .expect("run pyright");
+            .expect("run pyright strict");
         assert!(
             pyright_out.status.success(),
-            "pyright failed on generated Python Win32 package:\n{}\n{}",
+            "pyright strict failed on generated Python Win32 package + consumer fixture:\n{}\n{}",
             String::from_utf8_lossy(&pyright_out.stdout),
             String::from_utf8_lossy(&pyright_out.stderr)
         );
