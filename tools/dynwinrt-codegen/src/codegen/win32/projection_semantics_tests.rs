@@ -1061,31 +1061,31 @@ fn apis_constants_preserve_scalar_bigint_string_and_branded_handle_types_without
     let (generated, omitted) = generate_apis_files(&raw, "@test/runtime/win32");
     assert!(omitted.is_empty(), "{omitted:?}");
 
+    assert!(generated.js.contains("exports.MAX_PATH = 260\n"));
     assert!(
         generated
             .js
-            .contains("const MAX_PATH = 260\nexports.MAX_PATH = MAX_PATH")
-    );
-    assert!(generated.js.contains("const BIG_SIGNED = -9000000000000n"));
-    assert!(
-        generated
-            .js
-            .contains("const BIG_UNSIGNED = 18000000000000000000n")
+            .contains("exports.BIG_SIGNED = -9000000000000n\n")
     );
     assert!(
         generated
             .js
-            .contains("const HKEY_LOCAL_MACHINE = -2147483646n")
+            .contains("exports.BIG_UNSIGNED = 18000000000000000000n\n")
     );
-    assert!(generated.js.contains("const HWND_TOP = 0n"));
     assert!(
         generated
             .js
-            .contains(r#"const GREETING = "hello \"win32\"""#)
+            .contains("exports.HKEY_LOCAL_MACHINE = -2147483646n\n")
     );
-    assert!(!generated.js.contains("const getMaxPath = 999"));
-    assert!(!generated.js.contains("const default ="));
-    assert!(!generated.js.contains("const Buffer ="));
+    assert!(generated.js.contains("exports.HWND_TOP = 0n\n"));
+    assert!(
+        generated
+            .js
+            .contains(r#"exports.GREETING = "hello \"win32\"""#)
+    );
+    assert!(!generated.js.contains("exports.getMaxPath = 999"));
+    assert!(!generated.js.contains("exports.default ="));
+    assert!(!generated.js.contains("exports.Buffer ="));
     assert!(!generated.js.contains("X86_ONLY"));
 
     assert!(
@@ -1216,8 +1216,8 @@ fn pod_struct_wrapper_emits_size_alignment_live_nested_view_and_utf16_text_acces
     // Transitive nested POINT is emitted as its own POD class alongside LABELLED_POINT.
     assert!(generated.js.contains("class POINT {"));
     assert!(generated.js.contains("class LABELLED_POINT {"));
-    assert!(generated.js.contains("const POINT_SIZE = 8"));
-    assert!(generated.js.contains("const LABELLED_POINT_SIZE = 40"));
+    assert!(generated.js.contains("exports.POINT_SIZE = 8"));
+    assert!(generated.js.contains("exports.LABELLED_POINT_SIZE = 40"));
     assert!(
         generated
             .js
@@ -1253,4 +1253,79 @@ fn pod_struct_wrapper_emits_size_alignment_live_nested_view_and_utf16_text_acces
     assert!(generated.dts.contains("cLabelText: string"));
     assert!(generated.dts.contains("static readonly byteSize: 40"));
     assert!(generated.dts.contains("static readonly alignment: 4"));
+}
+
+#[test]
+fn apis_constant_named_like_internal_native_layout_local_produces_valid_loadable_js() {
+    let point_type = RawType {
+        base: RawBaseType::Named {
+            namespace: "Tests.Geom".into(),
+            name: "POINT".into(),
+            kind: RawNamedKind::NativeStruct {
+                layout: Box::new(RawNativeLayoutSet {
+                    recursive: false,
+                    evidence: None,
+                    variants: vec![RawNativeLayout {
+                        architectures: RawArchitectures::all(),
+                        kind: RawLayoutKind::Sequential,
+                        packing: RawPacking::Default,
+                        declared_size: None,
+                        forced_alignment: None,
+                        fields: vec![
+                            RawNativeField {
+                                name: "x".into(),
+                                typ: scalar(RawScalar::I32),
+                                fixed_count: None,
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                            RawNativeField {
+                                name: "y".into(),
+                                typ: scalar(RawScalar::I32),
+                                fixed_count: None,
+                                bitfield: false,
+                                flexible_array: false,
+                            },
+                        ],
+                    }],
+                }),
+            },
+        },
+        pointer_depth: 1,
+        constness: RawConstness::Const,
+    };
+    let mut function = synthetic_function("UsePoint");
+    function.parameters = vec![parameter("pt", point_type, RawDirection::In)];
+    let mut raw = apis(vec![function]);
+    raw.constants = vec![RawConstant {
+        name: "_nativeLayout_POINT".into(),
+        value: RawConstantValue::U32(77),
+        architectures: RawArchitectures::all(),
+    }];
+
+    let (generated, omitted) = generate_apis_files(&raw, "@test/runtime/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(generated.js.contains("const _nativeLayout_POINT = '"));
+    assert!(generated.js.contains("exports._nativeLayout_POINT = 77\n"));
+    assert!(!generated.js.contains("const _nativeLayout_POINT = 77"));
+
+    run_js(
+        &generated,
+        r#"
+const assert = require('node:assert/strict')
+const runtime = {
+  DynWin32: {
+    createNativeStruct(descriptor) { return { descriptor: JSON.parse(descriptor) } },
+    assertNativeStructLayout() {},
+  },
+  DynWin32Function: { bind() { return { invoke() { return { returnValue: 0, outputs: [] } } } } },
+}
+"#,
+        r#"
+assert.equal(projected._nativeLayout_POINT, 77)
+assert.equal(projected.Apis._nativeLayout_POINT, 77)
+const pt = new projected.POINT()
+assert.equal(pt.nativeStruct.descriptor.name, 'Tests.Geom.POINT')
+"#,
+    );
 }

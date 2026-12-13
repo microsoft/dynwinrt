@@ -1608,7 +1608,8 @@ fn parse_constant_field(index: &MetadataContext, field: &reader::Field) -> Optio
     }
 
     if let Some(attribute) = field.find_attribute("ConstantAttribute") {
-        let raw_text = first_attribute_string(&attribute.value())?;
+        let bytes = drain_blob(attribute.blob(2));
+        let raw_text = decode_constant_attribute_blob(&bytes)?;
         let value = parse_constant_attribute(index, field, &raw_text)?;
         return Some(RawConstant {
             name: name.to_string(),
@@ -1620,76 +1621,149 @@ fn parse_constant_field(index: &MetadataContext, field: &reader::Field) -> Optio
     None
 }
 
+fn drain_blob(mut blob: reader::Blob<'_>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(blob.len());
+    while !blob.is_empty() {
+        bytes.push(blob.read_u8());
+    }
+    bytes
+}
+
+fn field_signature_valid(field: &reader::Field) -> bool {
+    let bytes = drain_blob(field.blob(2));
+    bytes.len() >= 2 && bytes[0] == 0x06
+}
+
+fn decode_ecma_constant_bytes(element_type: usize, bytes: &[u8]) -> Option<RawConstantValue> {
+    match element_type {
+        // ELEMENT_TYPE_BOOLEAN (0x02): 1-byte boolean (0 or 1).
+        0x02 => {
+            let &[byte] = bytes else { return None };
+            match byte {
+                0 => Some(RawConstantValue::Bool(false)),
+                1 => Some(RawConstantValue::Bool(true)),
+                _ => None,
+            }
+        }
+        // ELEMENT_TYPE_CHAR (0x03) / ELEMENT_TYPE_U2 (0x07): exact 2-byte UTF-16 code unit / u16.
+        0x03 | 0x07 => Some(RawConstantValue::U16(u16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I1 (0x04)
+        0x04 => Some(RawConstantValue::I8(i8::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U1 (0x05)
+        0x05 => Some(RawConstantValue::U8(u8::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I2 (0x06)
+        0x06 => Some(RawConstantValue::I16(i16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I4 (0x08)
+        0x08 => Some(RawConstantValue::I32(i32::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U4 (0x09)
+        0x09 => Some(RawConstantValue::U32(u32::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I8 (0x0A)
+        0x0A => Some(RawConstantValue::I64(i64::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U8 (0x0B)
+        0x0B => Some(RawConstantValue::U64(u64::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_R4 (0x0C)
+        0x0C => {
+            let value = f32::from_le_bytes(bytes.try_into().ok()?);
+            value
+                .is_finite()
+                .then(|| RawConstantValue::F32Bits(value.to_bits()))
+        }
+        // ELEMENT_TYPE_R8 (0x0D)
+        0x0D => {
+            let value = f64::from_le_bytes(bytes.try_into().ok()?);
+            value
+                .is_finite()
+                .then(|| RawConstantValue::F64Bits(value.to_bits()))
+        }
+        // ELEMENT_TYPE_STRING (0x0E): even-length valid UTF-16LE payload.
+        0x0E => {
+            if bytes.len() % 2 != 0 {
+                return None;
+            }
+            let units = bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&units)
+                .ok()
+                .map(RawConstantValue::String)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes an ECMA-335 II.23.3 CustomAttrib blob for `ConstantAttribute(string)`
+/// directly from its bounded byte slice without invoking `windows_metadata`'s
+/// panicking / unchecked blob readers.
+fn decode_constant_attribute_blob(bytes: &[u8]) -> Option<String> {
+    // Prolog must be 0x0001 (little-endian [0x01, 0x00]).
+    if bytes.len() < 4 || bytes[0] != 0x01 || bytes[1] != 0x00 {
+        return None;
+    }
+    let b0 = bytes[2];
+    // ECMA-335 II.23.3 SerString: 0xFF denotes a null string literal.
+    if b0 == 0xFF {
+        return None;
+    }
+    let (str_len, header_len) = if (b0 & 0x80) == 0 {
+        (usize::from(b0), 1usize)
+    } else if (b0 & 0xC0) == 0x80 {
+        let &b1 = bytes.get(3)?;
+        ((((usize::from(b0 & 0x3F)) << 8) | usize::from(b1)), 2usize)
+    } else if (b0 & 0xE0) == 0xC0 {
+        let tail = bytes.get(3..6)?;
+        (
+            ((usize::from(b0 & 0x1F)) << 24)
+                | (usize::from(tail[0]) << 16)
+                | (usize::from(tail[1]) << 8)
+                | usize::from(tail[2]),
+            4usize,
+        )
+    } else {
+        return None;
+    };
+    let str_start = 2usize.checked_add(header_len)?;
+    let str_end = str_start.checked_add(str_len)?;
+    let num_named_end = str_end.checked_add(2)?;
+    if num_named_end != bytes.len() {
+        return None;
+    }
+    let num_named = u16::from_le_bytes([bytes[str_end], bytes[str_end + 1]]);
+    if num_named != 0 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[str_start..str_end])
+        .ok()
+        .map(str::to_owned)
+}
+
 fn parse_ecma_constant(
     index: &MetadataContext,
     field: &reader::Field,
     constant: &reader::Constant,
 ) -> Option<RawConstantValue> {
-    // Check ECMA-335 Constant.Type element tag before calling constant.value()
-    // because windows-metadata 0.59 panics on unsupported element tags (such as
-    // ELEMENT_TYPE_BOOLEAN, ELEMENT_TYPE_CHAR, or ELEMENT_TYPE_CLASS null).
-    let raw_value = match constant.usize(0) {
-        0x02 => {
-            let mut blob = constant.blob(2);
-            (blob.len() >= 1).then(|| RawConstantValue::Bool(blob.read_u8() != 0))?
-        }
-        0x03 => {
-            let mut blob = constant.blob(2);
-            (blob.len() >= 2).then(|| RawConstantValue::U16(blob.read_u16()))?
-        }
-        0x04 => match constant.value() {
-            windows_metadata::Value::I8(v) => RawConstantValue::I8(v),
-            _ => return None,
-        },
-        0x05 => match constant.value() {
-            windows_metadata::Value::U8(v) => RawConstantValue::U8(v),
-            _ => return None,
-        },
-        0x06 => match constant.value() {
-            windows_metadata::Value::I16(v) => RawConstantValue::I16(v),
-            _ => return None,
-        },
-        0x07 => match constant.value() {
-            windows_metadata::Value::U16(v) => RawConstantValue::U16(v),
-            _ => return None,
-        },
-        0x08 => match constant.value() {
-            windows_metadata::Value::I32(v) => RawConstantValue::I32(v),
-            _ => return None,
-        },
-        0x09 => match constant.value() {
-            windows_metadata::Value::U32(v) => RawConstantValue::U32(v),
-            _ => return None,
-        },
-        0x0A => match constant.value() {
-            windows_metadata::Value::I64(v) => RawConstantValue::I64(v),
-            _ => return None,
-        },
-        0x0B => match constant.value() {
-            windows_metadata::Value::U64(v) => RawConstantValue::U64(v),
-            _ => return None,
-        },
-        0x0C => match constant.value() {
-            windows_metadata::Value::F32(v) if v.is_finite() => {
-                RawConstantValue::F32Bits(v.to_bits())
-            }
-            _ => return None,
-        },
-        0x0D => match constant.value() {
-            windows_metadata::Value::F64(v) if v.is_finite() => {
-                RawConstantValue::F64Bits(v.to_bits())
-            }
-            _ => return None,
-        },
-        0x0E => match constant.value() {
-            windows_metadata::Value::Utf16(s) | windows_metadata::Value::Utf8(s) => {
-                RawConstantValue::String(s)
-            }
-            _ => return None,
-        },
-        _ => return None,
-    };
+    let bytes = drain_blob(constant.blob(2));
+    let raw_value = decode_ecma_constant_bytes(constant.usize(0), &bytes)?;
 
+    if !field_signature_valid(field) {
+        return None;
+    }
     // Preserve handle branding if a literal field is explicitly typed as a handle.
     let mapped = map_type(index, &field.ty());
     if mapped.pointer_depth == 0
@@ -1816,6 +1890,9 @@ fn parse_constant_attribute(
 ) -> Option<RawConstantValue> {
     let trimmed = raw_text.trim();
     if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains('{') {
+        return None;
+    }
+    if !field_signature_valid(field) {
         return None;
     }
     let mapped = map_type(index, &field.ty());
@@ -3472,6 +3549,7 @@ mod tests {
         type_refs: Vec<(u16, u16, u16)>,
         type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
         fields: Vec<(u16, u16, u16)>,
+        constants: Vec<(u8, u16, u16)>, // (element_type, HasConstant parent coded index, blob)
         nested_classes: Vec<(u16, u16)>,
     }
 
@@ -3487,6 +3565,7 @@ mod tests {
                 type_refs: Vec::new(),
                 type_defs: Vec::new(),
                 fields: Vec::new(),
+                constants: Vec::new(),
                 nested_classes: Vec::new(),
             };
             let module_name = fixture.add_string("<Module>");
@@ -3590,6 +3669,34 @@ mod tests {
             self.nested_classes.push((inner_rid, outer_rid));
         }
 
+        fn add_type_def_with_field_flags(
+            &mut self,
+            flags: u32,
+            namespace: &str,
+            name: &str,
+            extends_code: u16,
+            fields: &[(u16, &str, Vec<u8>)],
+        ) -> (u16, u16) {
+            let ns = self.add_string(namespace);
+            let nm = self.add_string(name);
+            let first_field_rid = (self.fields.len() + 1) as u16;
+            for (field_flags, field_name, signature) in fields {
+                let fnm = self.add_string(field_name);
+                let sig = self.add_blob(signature);
+                self.fields.push((*field_flags, fnm, sig));
+            }
+            self.type_defs
+                .push((flags, nm, ns, extends_code, first_field_rid, 1));
+            (self.type_defs.len() as u16, first_field_rid)
+        }
+
+        fn add_field_constant(&mut self, element_type: u8, field_rid: u16, payload: &[u8]) {
+            let blob = self.add_blob(payload);
+            // ECMA-335 II.24.2.6 HasConstant: tag 0 = Field (2 tag bits).
+            let parent = field_rid << 2;
+            self.constants.push((element_type, parent, blob));
+        }
+
         fn encode_typedef_or_ref_def(rid: u16) -> u8 {
             let code = (rid << 2) | 0;
             assert!(code < 0x80);
@@ -3630,6 +3737,9 @@ mod tests {
             if !self.fields.is_empty() {
                 valid |= 1u64 << 0x04;
             }
+            if !self.constants.is_empty() {
+                valid |= 1u64 << 0x0B;
+            }
             if !self.module_refs.is_empty() {
                 valid |= 1u64 << 0x1A;
             }
@@ -3649,7 +3759,12 @@ mod tests {
             out.push(0); // HeapSizes (2-byte indices)
             out.push(1); // Reserved
             out.extend_from_slice(&valid.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes()); // Sorted
+            let sorted = if !self.constants.is_empty() {
+                1u64 << 0x0B
+            } else {
+                0u64
+            };
+            out.extend_from_slice(&sorted.to_le_bytes()); // Sorted
 
             // Row counts in table-id order.
             out.extend_from_slice(&1u32.to_le_bytes()); // Module
@@ -3661,6 +3776,9 @@ mod tests {
             }
             if !self.fields.is_empty() {
                 out.extend_from_slice(&(self.fields.len() as u32).to_le_bytes());
+            }
+            if !self.constants.is_empty() {
+                out.extend_from_slice(&(self.constants.len() as u32).to_le_bytes());
             }
             if !self.module_refs.is_empty() {
                 out.extend_from_slice(&(self.module_refs.len() as u32).to_le_bytes());
@@ -3702,6 +3820,13 @@ mod tests {
                 out.extend_from_slice(&flags.to_le_bytes());
                 out.extend_from_slice(&name.to_le_bytes());
                 out.extend_from_slice(&sig.to_le_bytes());
+            }
+            // Constant rows (6 bytes: Type(1), Padding(1), Parent(2), Value(2)).
+            for &(element_type, parent, value_blob) in &self.constants {
+                out.push(element_type);
+                out.push(0);
+                out.extend_from_slice(&parent.to_le_bytes());
+                out.extend_from_slice(&value_blob.to_le_bytes());
             }
             // ModuleRef rows (2 bytes each).
             for &name in &self.module_refs {
@@ -4875,5 +5000,101 @@ mod tests {
             bigints > 400,
             "expected >400 64-bit constants, got {bigints}"
         );
+    }
+
+    #[test]
+    fn malformed_constant_and_attribute_blobs_fail_closed_without_panicking() {
+        // Direct bounded decoder checks for every truncated / malformed shape.
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[2]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[1, 0]), None);
+        assert_eq!(
+            decode_ecma_constant_bytes(0x02, &[1]),
+            Some(RawConstantValue::Bool(true))
+        );
+        assert_eq!(decode_ecma_constant_bytes(0x08, &[1, 2]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x09, &[1, 2, 3]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x0B, &[1, 2, 3, 4]), None);
+        assert_eq!(
+            decode_ecma_constant_bytes(0x0C, &f32::NAN.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            decode_ecma_constant_bytes(0x0D, &f64::INFINITY.to_le_bytes()),
+            None
+        );
+        assert_eq!(decode_ecma_constant_bytes(0x0E, &[0x41, 0x00, 0x42]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x0E, &[0x00, 0xD8]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x12, &[0, 0, 0, 0]), None);
+
+        assert_eq!(decode_constant_attribute_blob(&[]), None);
+        assert_eq!(decode_constant_attribute_blob(&[0x01, 0x00]), None);
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x02, 0x00, 0x01, b'0', 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0xFF, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x05, b'1', b'2']),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x02, 0xFF, 0xFE, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x01, b'1', 0x01, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x02, b'-', b'1', 0x00, 0x00]),
+            Some("-1".to_string())
+        );
+
+        // End-to-end synthetic WinMD with truncated Constant #Blob rows alongside valid constants.
+        let mut fixture = WinmdFixture::new();
+        let object_ref =
+            fixture.add_type_ref(WinmdFixture::encode_scope_module(1), "System", "Object");
+        let extends_object = u16::from(WinmdFixture::encode_typedef_or_ref_ref(object_ref));
+        // Public (0x0006) | Static (0x0010) | Literal (0x0040) | HasDefault (0x8000) = 0x8056
+        let const_flags = 0x8056u16;
+        let (_apis_rid, first_field_rid) = fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.Malformed",
+            "Apis",
+            extends_object,
+            &[
+                (const_flags, "TRUNCATED_I32", vec![0x06, 0x08]),
+                (const_flags, "TRUNCATED_U64", vec![0x06, 0x0B]),
+                (const_flags, "ODD_UTF16", vec![0x06, 0x0E]),
+                (const_flags, "VALID_U32", vec![0x06, 0x09]),
+                (const_flags, "VALID_STR", vec![0x06, 0x0E]),
+            ],
+        );
+        fixture.add_field_constant(0x08, first_field_rid, &[0x01, 0x02]);
+        fixture.add_field_constant(0x0B, first_field_rid + 1, &[0x01, 0x02, 0x03, 0x04]);
+        fixture.add_field_constant(0x0E, first_field_rid + 2, &[b'A', 0x00, b'B']);
+        fixture.add_field_constant(0x09, first_field_rid + 3, &260u32.to_le_bytes());
+        fixture.add_field_constant(0x0E, first_field_rid + 4, &[b'O', 0x00, b'K', 0x00]);
+
+        let bytes = fixture.build_pe();
+        let dir =
+            std::env::temp_dir().join(format!("dynwinrt-malformed-const-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let winmd_path = dir.join("malformed_constants.winmd");
+        std::fs::write(&winmd_path, &bytes).unwrap();
+        let context = MetadataContext::load(winmd_path.to_str().unwrap()).unwrap();
+        let apis = context.get("Tests.Malformed", "Apis").next().unwrap();
+        let constants = parse_container_constants(&context, &apis);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let names: Vec<_> = constants.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["VALID_STR", "VALID_U32"]);
+        assert_eq!(constants[0].value, RawConstantValue::String("OK".into()));
+        assert_eq!(constants[1].value, RawConstantValue::U32(260));
     }
 }

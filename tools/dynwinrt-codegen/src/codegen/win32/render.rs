@@ -126,13 +126,13 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
         if let Some(builder) = builder {
             if builder.emit_size_const {
                 output.push_str(&format!(
-                    "const {symbol}_SIZE = {}\nexports.{symbol}_SIZE = {symbol}_SIZE\n",
+                    "exports.{symbol}_SIZE = {}\n",
                     arch_metric_js(layout.x86.size, layout.x64.size, layout.arm64.size)
                 ));
             }
             if builder.emit_alignment_const {
                 output.push_str(&format!(
-                    "const {symbol}_ALIGNMENT = {}\nexports.{symbol}_ALIGNMENT = {symbol}_ALIGNMENT\n",
+                    "exports.{symbol}_ALIGNMENT = {}\n",
                     arch_metric_js(
                         layout.x86.alignment,
                         layout.x64.alignment,
@@ -152,10 +152,7 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
     if !apis.constants.is_empty() {
         for constant in &apis.constants {
             let expr = render_constant_js(&constant.value);
-            output.push_str(&format!(
-                "const {0} = {expr}\nexports.{0} = {0}\n",
-                constant.name
-            ));
+            output.push_str(&format!("exports.{} = {expr}\n", constant.name));
         }
         output.push('\n');
     }
@@ -327,7 +324,7 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
         output.push_str(&format!("  {}: {},\n", function.js_name, function.js_name));
     }
     for constant in &apis.constants {
-        output.push_str(&format!("  {0}: {0},\n", constant.name));
+        output.push_str(&format!("  {0}: exports.{0},\n", constant.name));
     }
 
     output.push_str("})\nexports.Apis = Apis\n");
@@ -414,14 +411,10 @@ fn render_pod_struct_js(
         layout.arm64.alignment,
     );
     if pod.emit_size_const {
-        output.push_str(&format!(
-            "const {symbol}_SIZE = {size_expr}\nexports.{symbol}_SIZE = {symbol}_SIZE\n"
-        ));
+        output.push_str(&format!("exports.{symbol}_SIZE = {size_expr}\n"));
     }
     if pod.emit_alignment_const {
-        output.push_str(&format!(
-            "const {symbol}_ALIGNMENT = {align_expr}\nexports.{symbol}_ALIGNMENT = {symbol}_ALIGNMENT\n"
-        ));
+        output.push_str(&format!("exports.{symbol}_ALIGNMENT = {align_expr}\n"));
     }
 
     let mut init_checks = String::new();

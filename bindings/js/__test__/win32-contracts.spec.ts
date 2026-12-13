@@ -1472,6 +1472,17 @@ test('asWin32Handle and asWin32Hwnd enforce pointer-width bounds and HWND-only B
 
   t.is(safe.asWin32Handle<'HKEY'>(-2147483646n) as bigint, -2147483646n)
   t.is(safe.asWin32Handle<'HANDLE'>(-1n) as bigint, -1n)
+  t.is(safe.asWin32Handle<'HKEY'>(0x80000000) as bigint, 0x80000000n)
+  t.is(safe.asWin32Handle<'HKEY'>(0x80000000n) as bigint, 0x80000000n)
+  t.is(safe.asWin32Handle<'HKEY'>(0xffffffff) as bigint, 0xffffffffn)
+  t.is(safe.asWin32Handle<'HKEY'>(0xffffffffn) as bigint, 0xffffffffn)
+  if (ptrSize === 8) {
+    t.is(safe.asWin32Handle<'HANDLE'>(0xffffffffffffffffn) as bigint, 0xffffffffffffffffn)
+    t.is(safe.asWin32Handle<'HANDLE'>(-9223372036854775808n) as bigint, -9223372036854775808n)
+    t.throws(() => safe.asWin32Handle<'HANDLE'>(-9223372036854775809n))
+  } else {
+    t.throws(() => safe.asWin32Handle<'HANDLE'>(0x100000000n))
+  }
   t.is(safe.asWin32Handle<'HICON'>(0xabcden) as bigint, 0xabcden)
   t.is(safe.asWin32Handle<'HBITMAP'>(42) as bigint, 42n)
   t.throws(() => safe.asWin32Handle<'HICON'>(buf as unknown as bigint), {

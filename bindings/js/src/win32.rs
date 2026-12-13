@@ -2617,6 +2617,138 @@ fn stage_field_value(
   Ok(staged)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValidatedHandleInt {
+  Signed(i64),
+  Unsigned(u64),
+}
+
+impl ValidatedHandleInt {
+  fn into_usize(self) -> usize {
+    match self {
+      Self::Signed(v) => v as isize as usize,
+      Self::Unsigned(v) => v as usize,
+    }
+  }
+
+  fn into_bigint(self) -> BigInt {
+    match self {
+      Self::Signed(v) => BigInt::from(v),
+      Self::Unsigned(v) => BigInt::from(v),
+    }
+  }
+}
+
+/// Validates a JS BigInt `(sign_bit, words)` against a pointer width (`4` on
+/// ia32, `8` on x64/arm64) by splitting strictly on sign:
+/// - negative (`sign_bit && magnitude != 0`): must fit `isize::MIN..=-1`
+/// - non-negative: must fit `0..=usize::MAX`
+fn validate_handle_bigint_parts(
+  sign_bit: bool,
+  words: &[u64],
+  ptr_bytes: usize,
+  context: &str,
+) -> napi::Result<ValidatedHandleInt> {
+  let magnitude = match words {
+    [] => 0u64,
+    [low] => *low,
+    _ => {
+      return Err(napi::Error::from_reason(format!(
+        "{context}: value does not fit this process pointer width"
+      )));
+    }
+  };
+  if !sign_bit || magnitude == 0 {
+    let max_unsigned = if ptr_bytes == 4 {
+      u64::from(u32::MAX)
+    } else {
+      u64::MAX
+    };
+    if magnitude > max_unsigned {
+      return Err(napi::Error::from_reason(format!(
+        "{context}: value does not fit this process pointer width"
+      )));
+    }
+    return Ok(ValidatedHandleInt::Unsigned(magnitude));
+  }
+  let max_neg_magnitude = if ptr_bytes == 4 {
+    1u64 << 31
+  } else {
+    1u64 << 63
+  };
+  if magnitude > max_neg_magnitude {
+    return Err(napi::Error::from_reason(format!(
+      "{context}: value does not fit this process pointer width"
+    )));
+  }
+  let signed = if magnitude == (1u64 << 63) {
+    i64::MIN
+  } else {
+    -(magnitude as i64)
+  };
+  Ok(ValidatedHandleInt::Signed(signed))
+}
+
+fn validate_handle_number_for_width(
+  number: f64,
+  ptr_bytes: usize,
+  context: &str,
+) -> napi::Result<ValidatedHandleInt> {
+  if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
+    return Err(napi::Error::from_reason(format!(
+      "{context}: number must be a safe integer"
+    )));
+  }
+  if number < 0.0 {
+    let signed = number as i64;
+    let min_signed = if ptr_bytes == 4 {
+      i64::from(i32::MIN)
+    } else {
+      i64::MIN
+    };
+    if signed < min_signed {
+      return Err(napi::Error::from_reason(format!(
+        "{context}: value does not fit this process pointer width"
+      )));
+    }
+    Ok(ValidatedHandleInt::Signed(signed))
+  } else {
+    let unsigned = number as u64;
+    let max_unsigned = if ptr_bytes == 4 {
+      u64::from(u32::MAX)
+    } else {
+      u64::MAX
+    };
+    if unsigned > max_unsigned {
+      return Err(napi::Error::from_reason(format!(
+        "{context}: value does not fit this process pointer width"
+      )));
+    }
+    Ok(ValidatedHandleInt::Unsigned(unsigned))
+  }
+}
+
+fn parse_js_handle_bigint(value: &Unknown<'_>, context: &str) -> napi::Result<ValidatedHandleInt> {
+  let bi = unsafe { BigInt::from_napi_value(value.value().env, value.value().value) }?;
+  validate_handle_bigint_parts(
+    bi.sign_bit,
+    &bi.words,
+    std::mem::size_of::<usize>(),
+    context,
+  )
+}
+
+fn parse_js_handle_number(value: &Unknown<'_>, context: &str) -> napi::Result<ValidatedHandleInt> {
+  let mut number = 0.0;
+  napi::check_status!(
+    unsafe {
+      napi::sys::napi_get_value_double(value.value().env, value.value().value, &mut number)
+    },
+    "Failed to read numeric Win32 handle"
+  )?;
+  validate_handle_number_for_width(number, std::mem::size_of::<usize>(), context)
+}
+
 fn extract_handle_bits(value: &Unknown<'_>, allow_buffer: bool) -> napi::Result<usize> {
   use napi::sys;
 
@@ -2647,39 +2779,15 @@ fn extract_handle_bits(value: &Unknown<'_>, allow_buffer: bool) -> napi::Result<
     let slice = unsafe { info.bytes() };
     return Ok(usize::from_le_bytes(slice.try_into().unwrap()));
   }
-  let bits = if value_type == sys::ValueType::napi_bigint {
-    if let Ok(signed) = storage::signed64(value) {
-      if signed as isize as i64 != signed {
-        return Err(napi::Error::from_reason(
-          "Win32 handle value does not fit this process pointer width",
-        ));
-      }
-      signed as isize as usize as u64
-    } else {
-      storage::unsigned64(value)?
-    }
+  let context = if allow_buffer {
+    "asWin32Hwnd()"
+  } else {
+    "Win32 handle"
+  };
+  let validated = if value_type == sys::ValueType::napi_bigint {
+    parse_js_handle_bigint(value, context)?
   } else if value_type == sys::ValueType::napi_number {
-    let mut number = 0.0;
-    napi::check_status!(
-      unsafe { sys::napi_get_value_double(env, raw, &mut number) },
-      "Failed to read numeric Win32 handle"
-    )?;
-    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
-      return Err(napi::Error::from_reason(
-        "Win32 handle number must be a safe integer",
-      ));
-    }
-    if number < 0.0 {
-      let signed = number as i64;
-      if signed as isize as i64 != signed {
-        return Err(napi::Error::from_reason(
-          "Win32 handle value does not fit this process pointer width",
-        ));
-      }
-      signed as isize as usize as u64
-    } else {
-      number as u64
-    }
+    parse_js_handle_number(value, context)?
   } else {
     return Err(napi::Error::from_reason(if allow_buffer {
       "asWin32Hwnd(): expected bigint, number, DynWin32Resource, Buffer, or Uint8Array"
@@ -2687,12 +2795,7 @@ fn extract_handle_bits(value: &Unknown<'_>, allow_buffer: bool) -> napi::Result<
       "Win32 handle expects bigint, number, or DynWin32Resource"
     }));
   };
-  if bits as usize as u64 != bits {
-    return Err(napi::Error::from_reason(
-      "Win32 handle value does not fit this process pointer width",
-    ));
-  }
-  Ok(bits as usize)
+  Ok(validated.into_usize())
 }
 
 #[napi]
@@ -2784,55 +2887,17 @@ pub fn win32_handle_bits(env: Env, value: Unknown<'_>, allow_buffer: bool) -> na
     "Failed to inspect Win32 handle value"
   )?;
   if !allow_buffer {
-    if value_type != sys::ValueType::napi_bigint && value_type != sys::ValueType::napi_number {
-      return Err(crate::winrt_error::throw_type_error(
-        env,
-        "asWin32Handle(): expected bigint or number; Buffer/Uint8Array is only accepted for HWND via asWin32Hwnd()",
-      ));
-    }
-    if value_type == sys::ValueType::napi_bigint {
-      if let Ok(signed) = storage::signed64(&value) {
-        if signed as isize as i64 != signed {
-          return Err(napi::Error::from_reason(
-            "asWin32Handle(): value does not fit this process pointer width",
-          ));
-        }
-        return Ok(BigInt::from(signed));
-      }
-      let unsigned = storage::unsigned64(&value)?;
-      if unsigned as usize as u64 != unsigned {
-        return Err(napi::Error::from_reason(
-          "asWin32Handle(): value does not fit this process pointer width",
+    let validated = match value_type {
+      sys::ValueType::napi_bigint => parse_js_handle_bigint(&value, "asWin32Handle()")?,
+      sys::ValueType::napi_number => parse_js_handle_number(&value, "asWin32Handle()")?,
+      _ => {
+        return Err(crate::winrt_error::throw_type_error(
+          env,
+          "asWin32Handle(): expected bigint or number; Buffer/Uint8Array is only accepted for HWND via asWin32Hwnd()",
         ));
       }
-      return Ok(BigInt::from(unsigned));
-    }
-    let mut number = 0.0;
-    napi::check_status!(
-      unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut number) },
-      "Failed to read numeric Win32 handle"
-    )?;
-    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
-      return Err(napi::Error::from_reason(
-        "asWin32Handle(): number must be a safe integer",
-      ));
-    }
-    if number < 0.0 {
-      let signed = number as i64;
-      if signed as isize as i64 != signed {
-        return Err(napi::Error::from_reason(
-          "asWin32Handle(): value does not fit this process pointer width",
-        ));
-      }
-      return Ok(BigInt::from(signed));
-    }
-    let unsigned = number as u64;
-    if unsigned as usize as u64 != unsigned {
-      return Err(napi::Error::from_reason(
-        "asWin32Handle(): value does not fit this process pointer width",
-      ));
-    }
-    return Ok(BigInt::from(unsigned));
+    };
+    return Ok(validated.into_bigint());
   }
   let bits = extract_handle_bits(&value, true)?;
   Ok(BigInt::from(bits as u64))
@@ -3002,48 +3067,17 @@ fn handle_value(value: Unknown, nullable: bool) -> napi::Result<DynWin32Value> {
       ))
     };
   }
-  let bits = if value_type == sys::ValueType::napi_bigint {
-    if let Ok(signed) = storage::signed64(&value) {
-      if signed as isize as i64 != signed {
-        return Err(napi::Error::from_reason(
-          "DynWin32.handle(): value does not fit this process pointer width",
-        ));
-      }
-      signed as isize as usize as u64
-    } else {
-      storage::unsigned64(&value)?
-    }
+  let validated = if value_type == sys::ValueType::napi_bigint {
+    parse_js_handle_bigint(&value, "DynWin32.handle()")?
   } else if value_type == sys::ValueType::napi_number {
-    let mut number = 0.0;
-    unsafe { sys::napi_get_value_double(env, raw, &mut number) };
-    if !number.is_finite() || number.fract() != 0.0 || number.abs() > 9_007_199_254_740_991.0 {
-      return Err(napi::Error::from_reason(
-        "DynWin32.handle(): number must be a safe integer",
-      ));
-    }
-    if number < 0.0 {
-      let signed = number as i64;
-      if signed as isize as i64 != signed {
-        return Err(napi::Error::from_reason(
-          "DynWin32.handle(): value does not fit this process pointer width",
-        ));
-      }
-      signed as isize as usize as u64
-    } else {
-      number as u64
-    }
+    parse_js_handle_number(&value, "DynWin32.handle()")?
   } else {
     return Err(napi::Error::from_reason(
       "DynWin32.handle(): expected bigint, number, or DynWin32Resource",
     ));
   };
-  if bits as usize as u64 != bits {
-    return Err(napi::Error::from_reason(
-      "DynWin32.handle(): value does not fit this process pointer width",
-    ));
-  }
   Ok(DynWin32Value::new(dynwinrt::win32::Value::Handle(
-    bits as usize,
+    validated.into_usize(),
   )))
 }
 
@@ -3139,5 +3173,56 @@ mod tests {
       i32::from_le_bytes(cloned.read_field_bytes(0, 4).unwrap().try_into().unwrap()),
       999
     );
+  }
+
+  #[test]
+  fn handle_bigint_and_number_validation_splits_cleanly_by_sign_for_32bit_and_64bit() {
+    // 32-bit (ia32) unsigned non-negative values in 0x8000_0000..=u32::MAX must roundtrip cleanly.
+    assert_eq!(
+      validate_handle_number_for_width(0x8000_0000u32 as f64, 4, "test").unwrap(),
+      ValidatedHandleInt::Unsigned(0x8000_0000)
+    );
+    assert_eq!(
+      validate_handle_bigint_parts(false, &[0x8000_0000], 4, "test").unwrap(),
+      ValidatedHandleInt::Unsigned(0x8000_0000)
+    );
+    assert_eq!(
+      validate_handle_bigint_parts(false, &[u64::from(u32::MAX)], 4, "test").unwrap(),
+      ValidatedHandleInt::Unsigned(u64::from(u32::MAX))
+    );
+    assert!(validate_handle_bigint_parts(false, &[u64::from(u32::MAX) + 1], 4, "test").is_err());
+    assert!(validate_handle_number_for_width((u64::from(u32::MAX) + 1) as f64, 4, "test").is_err());
+
+    // 32-bit signed negative handles (INVALID_HANDLE_VALUE = -1, HKEY_CLASSES_ROOT = i32::MIN).
+    assert_eq!(
+      validate_handle_bigint_parts(true, &[1], 4, "test").unwrap(),
+      ValidatedHandleInt::Signed(-1)
+    );
+    assert_eq!(
+      validate_handle_bigint_parts(true, &[1u64 << 31], 4, "test").unwrap(),
+      ValidatedHandleInt::Signed(i64::from(i32::MIN))
+    );
+    assert!(validate_handle_bigint_parts(true, &[(1u64 << 31) + 1], 4, "test").is_err());
+
+    // 64-bit unsigned full range 0..=u64::MAX and signed i64::MIN..=-1.
+    assert_eq!(
+      validate_handle_bigint_parts(false, &[], 8, "test").unwrap(),
+      ValidatedHandleInt::Unsigned(0)
+    );
+    assert_eq!(
+      validate_handle_bigint_parts(false, &[u64::MAX], 8, "test").unwrap(),
+      ValidatedHandleInt::Unsigned(u64::MAX)
+    );
+    assert!(validate_handle_bigint_parts(false, &[0, 1], 8, "test").is_err());
+    assert_eq!(
+      validate_handle_bigint_parts(true, &[1], 8, "test").unwrap(),
+      ValidatedHandleInt::Signed(-1)
+    );
+    assert_eq!(
+      validate_handle_bigint_parts(true, &[1u64 << 63], 8, "test").unwrap(),
+      ValidatedHandleInt::Signed(i64::MIN)
+    );
+    assert!(validate_handle_bigint_parts(true, &[(1u64 << 63) + 1], 8, "test").is_err());
+    assert!(validate_handle_bigint_parts(true, &[0, 1], 8, "test").is_err());
   }
 }
