@@ -335,4 +335,102 @@ create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
             String::from_utf8_lossy(&pyright_out.stderr)
         );
     }
+
+    // When a compiled `dynwinrt.win32` wheel is installed in `python`, run live
+    // single-threaded TOCTOU buffer-shrink attacks and SupportsIndex flag tests
+    // against real generated bindings to verify ValueError before native dispatch.
+    let runtime_available = Command::new(&python)
+        .args(["-c", "import dynwinrt.win32"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if runtime_available {
+        let live_toctou = Command::new(&python)
+            .args([
+                "-c",
+                r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+
+from dynwinrt.win32 import init_gdi_plus
+from win32.windows.win32.graphics.gdi_plus import gdip_get_image_raw_format
+from win32.windows.win32.system.registry import (
+    HKEY_LOCAL_MACHINE,
+    REG_SAM_FLAGS,
+    reg_open_key_ex_w,
+    reg_query_value_ex_w,
+)
+from win32.windows.win32.ui.shell import path_compact_path_ex_w
+
+# 1. Fixed minimum_bytes TOCTOU: preceding argument's __index__ shrinks 16-byte GUID buffer
+with init_gdi_plus() as gdip:
+    fmt_buf = bytearray(16)
+    class ShrinkImage:
+        def __index__(self):
+            fmt_buf.clear()
+            return 0
+    try:
+        gdip_get_image_raw_format(gdip, ShrinkImage(), fmt_buf)
+        raise AssertionError("Expected ValueError when __index__ shrank fixed minimum_bytes buffer")
+    except ValueError:
+        pass
+
+# 2. Counted buffer TOCTOU (buffer-before-count / non-adjacent): later argument shrinks bytearray
+out_buf = bytearray(64)
+class ShrinkFlags:
+    def __index__(self):
+        out_buf.clear()
+        return 0
+try:
+    path_compact_path_ex_w(out_buf, r"C:\Windows\System32\kernel32.dll", ShrinkFlags())
+    raise AssertionError("Expected ValueError when later argument shrank counted writable buffer")
+except ValueError:
+    pass
+
+# 3. Counted buffer TOCTOU (preceding argument shrinks buffer after _buf_len_* measurement)
+data_buf = bytearray(64)
+class ShrinkKey:
+    def __index__(self):
+        data_buf.clear()
+        return int(HKEY_LOCAL_MACHINE)
+try:
+    reg_query_value_ex_w(ShrinkKey(), "ProductName", data_buf)
+    raise AssertionError("Expected ValueError when preceding argument shrank counted writable buffer")
+except ValueError:
+    pass
+
+# 4. SupportsIndex accepted for U32Flags and spoofed int subclass rejected before dispatch
+class CustomSam:
+    def __index__(self):
+        return int(REG_SAM_FLAGS.KEY_READ)
+
+res = reg_open_key_ex_w(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", 0, CustomSam())
+assert res.status == 0 and res.key is not None
+res.key.close()
+
+class EvilSam(int):
+    def __int__(self): return 0
+    def __index__(self): return 0
+    def __lt__(self, o): return False
+    def __gt__(self, o): return False
+    def __and__(self, o): return 0
+
+try:
+    reg_open_key_ex_w(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", 0, EvilSam(0x100000000))
+    raise AssertionError("Expected ValueError for EvilSam(0x100000000)")
+except ValueError:
+    pass
+print("live-toctou-and-flags-ok")
+"#,
+            ])
+            .arg(&pkg_out)
+            .output()
+            .expect("run live Win32 TOCTOU & SupportsIndex regression");
+        assert!(
+            live_toctou.status.success(),
+            "live Win32 TOCTOU & SupportsIndex regression failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&live_toctou.stdout),
+            String::from_utf8_lossy(&live_toctou.stderr)
+        );
+        assert!(String::from_utf8_lossy(&live_toctou.stdout).contains("live-toctou-and-flags-ok"));
+    }
 }
