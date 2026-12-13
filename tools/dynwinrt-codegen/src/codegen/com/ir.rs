@@ -140,6 +140,74 @@ pub(super) enum NativePodScalar {
     NativeUsize,
 }
 
+pub(super) const KNOWN_BRANDED_HANDLE_NAMES: &[&str] = &[
+    "HANDLE",
+    "HWND",
+    "HACCEL",
+    "HBITMAP",
+    "HBRUSH",
+    "HCURSOR",
+    "HDC",
+    "HDESK",
+    "HDWP",
+    "HENHMETAFILE",
+    "HFILE",
+    "HFONT",
+    "HGDIOBJ",
+    "HGLOBAL",
+    "HHOOK",
+    "HICON",
+    "HIMAGELIST",
+    "HINSTANCE",
+    "HKEY",
+    "HKL",
+    "HLOCAL",
+    "HMENU",
+    "HMETAFILE",
+    "HMODULE",
+    "HMONITOR",
+    "HPALETTE",
+    "HPEN",
+    "HRAWINPUT",
+    "HRGN",
+    "HRSRC",
+    "HTHEME",
+    "HWINSTA",
+    "SC_HANDLE",
+    "SERVICE_STATUS_HANDLE",
+    "DPI_AWARENESS_CONTEXT",
+];
+
+pub(super) fn is_known_branded_handle_name(name: &str) -> bool {
+    KNOWN_BRANDED_HANDLE_NAMES.contains(&name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum NativePodFieldSemantics {
+    Scalar,
+    Bool,
+    Win32Bool,
+    Char16,
+    Enum {
+        namespace: String,
+        name: String,
+        underlying: ComEnumUnderlying,
+        is_flags: bool,
+        signed_bit_pattern_input: bool,
+    },
+    Handle {
+        namespace: String,
+        name: String,
+    },
+    Pointer,
+    Guid,
+    NestedStruct {
+        namespace: String,
+        name: String,
+    },
+    AnonymousNestedStruct,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum NativePodFieldType {
     Scalar(NativePodScalar),
@@ -157,6 +225,7 @@ pub(super) struct NativePodField {
     pub(super) offset: usize,
     pub(super) count: u32,
     pub(super) typ: NativePodFieldType,
+    pub(super) semantics: NativePodFieldSemantics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +243,16 @@ pub(super) struct NativePodLayout {
     pub(super) x86: NativePodArchitectureLayout,
     pub(super) x64: NativePodArchitectureLayout,
     pub(super) arm64: NativePodArchitectureLayout,
+    pub(super) nested_pods: Vec<NativePodLayout>,
+    pub(super) referenced_enums: Vec<(ProjectedComEnum, bool)>,
+}
+
+impl NativePodLayout {
+    pub(super) fn is_size_of_layout_field(&self, field_name: &str) -> bool {
+        self.initializers.iter().any(|init| match init {
+            NativePodInitializer::SizeOfLayout { field } => field == field_name,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,6 +276,7 @@ pub(super) struct NativeUnionField {
     pub(super) name: String,
     pub(super) count: u32,
     pub(super) typ: NativeUnionFieldType,
+    pub(super) semantics: NativePodFieldSemantics,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +293,8 @@ pub(super) struct NativeUnionLayout {
     pub(super) x86: NativeUnionArchitectureLayout,
     pub(super) x64: NativeUnionArchitectureLayout,
     pub(super) arm64: NativeUnionArchitectureLayout,
+    pub(super) nested_pods: Vec<NativePodLayout>,
+    pub(super) referenced_enums: Vec<(ProjectedComEnum, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

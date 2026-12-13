@@ -3,7 +3,7 @@
 
 //! End-to-end Rust codegen tests for Wave 8 PR W8-7 Python `*Unsafe`
 //! companions, PEP 562 lazy `com/unsafe/__init__.py`, `support.json`
-//! (schemaVersion 13), `--no-pyi`, report-only fail-closed persistence,
+//! (schemaVersion 14), `--no-pyi`, report-only fail-closed persistence,
 //! PEP 517 wheel packaging, and strict `mypy --strict` + `pyright` checks.
 
 use crate::common;
@@ -122,12 +122,12 @@ fn real_win32_python_unsafe_companions_generate_compile_and_typecheck_strictly()
     let com_dir = out_dir.join("com");
     let unsafe_dir = com_dir.join("unsafe");
 
-    // 1. Manifest version MUST remain 1 (W8-3 owns the safe-Python 1->2 bump).
+    // 1. Manifest version matches W8-3's version 2 safe-Python manifest contract.
     let manifest: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(com_dir.join(".dynwinrt-com-py-manifest.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(manifest["version"], 1);
+    assert_eq!(manifest["version"], 2);
 
     // 2. Strict package isolation: `com/__init__.{py,pyi}` NEVER exports `*Unsafe` or `unsafe`.
     let safe_init_py = fs::read_to_string(com_dir.join("__init__.py")).unwrap();
@@ -176,11 +176,12 @@ fn real_win32_python_unsafe_companions_generate_compile_and_typecheck_strictly()
         );
     }
 
-    // 4. `com/unsafe/support.json` uses schemaVersion 13 (matching JS) with exact allowedModes.
+    // 4. `com/unsafe/support.json` uses UNSAFE_SUPPORT_SCHEMA_VERSION (14, matching JS) with exact allowedModes.
     let support: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(unsafe_dir.join("support.json")).unwrap())
             .unwrap();
     assert_eq!(support["schemaVersion"], com::UNSAFE_SUPPORT_SCHEMA_VERSION);
+    assert_eq!(support["schemaVersion"], 14);
     let interfaces = support["interfaces"].as_array().expect("interfaces array");
     assert_eq!(interfaces.len(), REPRESENTATIVE_UNSAFE_TARGETS.len());
 

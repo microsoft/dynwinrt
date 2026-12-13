@@ -388,11 +388,12 @@ fn py_strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafePointee".into(),
+                    strategy: "pointee".into(),
                     reasons: pointee.reasons.clone(),
                     direction: Some(pointee.direction.key().into()),
                     nullable: Some(pointee.nullable),
                     pointee_layouts: Some(pointee.layouts.clone()),
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -401,19 +402,20 @@ fn py_strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeCountedBuffer".into(),
+                    strategy: "countedBuffer".into(),
                     reasons: buffer.reasons.clone(),
                     direction: Some(buffer.direction.key().into()),
                     nullable: Some(buffer.nullable),
-                    pointee_layouts: None,
+                    pointee_layouts: Some(buffer.element_layouts.clone()),
+                    fixed_element_count: buffer.fixed_element_count,
                     allowed_modes: None,
                 });
             }
             UnsafeParamKind::Output { output_index } => {
                 let output = &exec.outputs[*output_index];
                 let strategy = match &output.kind {
-                    UnsafeOutputKind::Pointer { .. } => "UnsafePointerOutput",
-                    UnsafeOutputKind::Handle { .. } => "UnsafeHandleOutput",
+                    UnsafeOutputKind::Pointer { .. } => "pointerOutput",
+                    UnsafeOutputKind::Handle { .. } => "handleOutput",
                 };
                 requirements.push(UnsafeStrategyRequirement {
                     source: Some("parameter".into()),
@@ -424,6 +426,7 @@ fn py_strategy_requirements_from_executable(
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: Some(py_allowed_output_modes(output)),
                 });
             }
@@ -432,11 +435,12 @@ fn py_strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeInterfaceReplacement".into(),
+                    strategy: "interfaceReplacement".into(),
                     reasons: replacement.reasons.clone(),
                     direction: Some(UnsafeParamDirection::InOut.key().into()),
                     nullable: Some(replacement.nullable),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -445,11 +449,12 @@ fn py_strategy_requirements_from_executable(
                     source: Some("parameter".into()),
                     parameter_index: Some(param.index),
                     parameter_name: Some(param.name.clone()),
-                    strategy: "UnsafeRawCall".into(),
+                    strategy: "unmodeledManualContract".into(),
                     reasons: reasons.clone(),
                     direction: Some(param.direction.key().into()),
                     nullable: Some(param.optional),
                     pointee_layouts: None,
+                    fixed_element_count: None,
                     allowed_modes: None,
                 });
             }
@@ -460,8 +465,8 @@ fn py_strategy_requirements_from_executable(
         let (strategy, pointee_layouts) = match &output.kind {
             UnsafeOutputKind::Pointer {
                 pointee_layouts, ..
-            } => ("UnsafePointerOutput", pointee_layouts.clone()),
-            UnsafeOutputKind::Handle { .. } => ("UnsafeHandleOutput", None),
+            } => ("pointerOutput", pointee_layouts.clone()),
+            UnsafeOutputKind::Handle { .. } => ("handleOutput", None),
         };
         requirements.push(UnsafeStrategyRequirement {
             source: Some("return".into()),
@@ -472,7 +477,22 @@ fn py_strategy_requirements_from_executable(
             direction: Some("return".into()),
             nullable: None,
             pointee_layouts,
+            fixed_element_count: None,
             allowed_modes: Some(py_allowed_output_modes(output)),
+        });
+    }
+    if !exec.raw_fallback_reasons.is_empty() {
+        requirements.push(UnsafeStrategyRequirement {
+            source: None,
+            parameter_index: None,
+            parameter_name: None,
+            strategy: "unmodeledManualContract".into(),
+            reasons: exec.raw_fallback_reasons.clone(),
+            direction: None,
+            nullable: None,
+            pointee_layouts: None,
+            fixed_element_count: None,
+            allowed_modes: None,
         });
     }
     requirements
@@ -4886,25 +4906,26 @@ def release_extracted(
             raise
         return
     if isinstance(value, DynComOwnedHandle):
-        if value.is_released:
+        owned_handle = cast("DynComOwnedHandle[int]", value)
+        if owned_handle.is_released:
             return
-        cleanup_kind: Any = value.cleanup_kind
+        cleanup_kind: Any = owned_handle.cleanup_kind
         captured_value = src_rec.extracted_handle_value if src_rec is not None else None
         if captured_value is None:
-            diag_fn = getattr(value, "_diagnostic_value", None)
+            diag_fn = getattr(owned_handle, "_diagnostic_value", None)
             diag_val = diag_fn() if callable(diag_fn) else None
             if isinstance(diag_val, int):
                 captured_value = diag_val
         try:
-            value.release()
+            owned_handle.release()
         except BaseException:
-            if not value.is_released and failed_handles is not None:
+            if not owned_handle.is_released and failed_handles is not None:
                 failed_handles.append(
                     UnsafeFailedHandle(
                         _TOKEN,
                         param,
                         cleanup_kind,
-                        value,
+                        owned_handle,
                         value=captured_value,
                     )
                 )
@@ -5646,7 +5667,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,

@@ -7,8 +7,8 @@ use std::{
   ptr,
   rc::Rc,
   sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+    Arc, Mutex, OnceLock,
   },
   thread::ThreadId,
 };
@@ -1617,18 +1617,48 @@ fn iid_pointer(value: &WinGUID) -> DynWinRTValue {
   )
 }
 
+const MAX_CACHED_POD_LAYOUTS: usize = 4096;
+
 pub(super) fn native_struct_layout(
   descriptor: &str,
 ) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeStructLayout>> {
-  dynwinrt::com::raw::parse_native_struct_descriptor(descriptor)
-    .map_err(|error| napi::Error::from_reason(error.into_message()))
+  static CACHE: OnceLock<Mutex<HashMap<String, Arc<dynwinrt::com::NativeStructLayout>>>> =
+    OnceLock::new();
+  let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(layout) = guard.get(descriptor) {
+      return Ok(Arc::clone(layout));
+    }
+  }
+  let parsed = dynwinrt::com::raw::parse_native_struct_descriptor(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.into_message()))?;
+  if let Ok(mut guard) = cache.lock() {
+    if guard.len() < MAX_CACHED_POD_LAYOUTS {
+      guard.insert(descriptor.to_owned(), Arc::clone(&parsed));
+    }
+  }
+  Ok(parsed)
 }
 
 pub(super) fn native_union_layout(
   descriptor: &str,
 ) -> napi::Result<std::sync::Arc<dynwinrt::com::NativeUnionLayout>> {
-  dynwinrt::com::raw::parse_native_union_descriptor(descriptor)
-    .map_err(|error| napi::Error::from_reason(error.into_message()))
+  static CACHE: OnceLock<Mutex<HashMap<String, Arc<dynwinrt::com::NativeUnionLayout>>>> =
+    OnceLock::new();
+  let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+  if let Ok(guard) = cache.lock() {
+    if let Some(layout) = guard.get(descriptor) {
+      return Ok(Arc::clone(layout));
+    }
+  }
+  let parsed = dynwinrt::com::raw::parse_native_union_descriptor(descriptor)
+    .map_err(|error| napi::Error::from_reason(error.into_message()))?;
+  if let Ok(mut guard) = cache.lock() {
+    if guard.len() < MAX_CACHED_POD_LAYOUTS {
+      guard.insert(descriptor.to_owned(), Arc::clone(&parsed));
+    }
+  }
+  Ok(parsed)
 }
 
 fn semantic_native_union_layout(
@@ -2665,55 +2695,1246 @@ impl DynComUnsafe {
   }
 }
 
+struct NativePodBuffer {
+  owner_thread: ThreadId,
+  root_name: String,
+  bytes: Mutex<Option<Vec<u8>>>,
+  lease: AtomicIsize,
+}
+
+impl NativePodBuffer {
+  fn new(root_name: String, bytes: Vec<u8>) -> Arc<Self> {
+    Arc::new(Self {
+      owner_thread: std::thread::current().id(),
+      root_name,
+      bytes: Mutex::new(Some(bytes)),
+      lease: AtomicIsize::new(0),
+    })
+  }
+
+  fn ensure_owner_thread(&self, op: &str) -> napi::Result<()> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(format!(
+        "{op} on native POD `{}` must run on its owning thread",
+        self.root_name
+      )));
+    }
+    Ok(())
+  }
+
+  fn ensure_readable(&self, op: &str) -> napi::Result<()> {
+    if self.lease.load(Ordering::Acquire) < 0 {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot {op} native POD `{}` while it is exclusively leased by an in-flight COM invocation",
+        self.root_name
+      )));
+    }
+    Ok(())
+  }
+
+  fn ensure_writable(&self, op: &str) -> napi::Result<()> {
+    if self.lease.load(Ordering::Acquire) != 0 {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot {op} native POD `{}` while a COM invocation is in flight",
+        self.root_name
+      )));
+    }
+    Ok(())
+  }
+
+  fn is_released(&self) -> bool {
+    self
+      .bytes
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .is_none()
+  }
+
+  fn snapshot_slice(&self, base_offset: usize, len: usize, name: &str) -> napi::Result<Vec<u8>> {
+    self.ensure_owner_thread("read")?;
+    let guard = self
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+    let storage = guard
+      .as_ref()
+      .ok_or_else(|| napi::Error::from_reason(format!("Native POD `{name}` has been released")))?;
+    self.ensure_readable("read")?;
+    let end = base_offset
+      .checked_add(len)
+      .ok_or_else(|| napi::Error::from_reason("Native POD slice offset overflow"))?;
+    if end > storage.len() {
+      return Err(napi::Error::from_reason(format!(
+        "Native POD `{name}` slice [{base_offset}..{end}) exceeds backing buffer size {}",
+        storage.len()
+      )));
+    }
+    Ok(storage[base_offset..end].to_vec())
+  }
+
+  fn release_owned(&self, name: &str) -> napi::Result<()> {
+    self.ensure_owner_thread("release()")?;
+    let mut guard = self
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+    if guard.is_none() {
+      return Ok(());
+    }
+    self.ensure_writable("release")?;
+    let _ = guard.take();
+    let _ = name;
+    Ok(())
+  }
+}
+
+fn pod_to_unknown<'env, T: ToNapiValue>(env: Env, value: T) -> napi::Result<Unknown<'env>> {
+  let raw = unsafe { T::to_napi_value(env.raw(), value) }?;
+  unsafe { Unknown::from_napi_value(env.raw(), raw) }
+}
+
+fn pod_create_array<'env>(env: Env, items: Vec<Unknown<'env>>) -> napi::Result<Unknown<'env>> {
+  let raw_env = env.raw();
+  let mut result = ptr::null_mut();
+  napi::check_status!(
+    unsafe { sys::napi_create_array_with_length(raw_env, items.len(), &mut result) },
+    "Failed to create JavaScript array"
+  )?;
+  for (index, item) in items.into_iter().enumerate() {
+    napi::check_status!(
+      unsafe { sys::napi_set_element(raw_env, result, index as u32, item.raw()) },
+      "Failed to populate JavaScript array"
+    )?;
+  }
+  unsafe { Unknown::from_napi_value(raw_env, result) }
+}
+
+fn pod_resolve_struct_field<'a>(
+  layout: &'a dynwinrt::com::NativeStructLayout,
+  field: Unknown<'_>,
+) -> napi::Result<&'a dynwinrt::com::NativeStructField> {
+  let raw_env = field.value().env;
+  let raw_val = field.value().value;
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect native struct field key"
+  )?;
+  if value_type == sys::ValueType::napi_number {
+    let mut num = 0.0;
+    napi::check_status!(
+      unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+      "Failed to read native struct field index"
+    )?;
+    let idx = crate::js_numbers::unsigned_size_number(
+      num,
+      "Native struct field index must be a non-negative integer",
+    )?;
+    return layout.fields().get(idx).ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native struct `{}` field index {idx} out of range (0..{})",
+        layout.name(),
+        layout.fields().len()
+      ))
+    });
+  }
+  if value_type == sys::ValueType::napi_string {
+    let name = unsafe { String::from_napi_value(raw_env, raw_val) }?;
+    return layout
+      .fields()
+      .iter()
+      .find(|f| f.name() == name)
+      .ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native struct `{}` has no field `{name}`",
+          layout.name()
+        ))
+      });
+  }
+  Err(napi::Error::from_reason(
+    "Native struct field key must be a non-negative integer index or field name string",
+  ))
+}
+
+fn pod_read_scalar<'env>(
+  env: Env,
+  scalar: dynwinrt::com::NativeStructScalar,
+  slice: &[u8],
+) -> napi::Result<Unknown<'env>> {
+  use dynwinrt::com::NativeStructScalar;
+  match scalar {
+    NativeStructScalar::I8 => {
+      pod_to_unknown(env, f64::from(i8::from_ne_bytes(slice.try_into().unwrap())))
+    }
+    NativeStructScalar::U8 => {
+      pod_to_unknown(env, f64::from(u8::from_ne_bytes(slice.try_into().unwrap())))
+    }
+    NativeStructScalar::I16 => pod_to_unknown(
+      env,
+      f64::from(i16::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::U16 => pod_to_unknown(
+      env,
+      f64::from(u16::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::I32 => pod_to_unknown(
+      env,
+      f64::from(i32::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::U32 => pod_to_unknown(
+      env,
+      f64::from(u32::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::I64 => pod_to_unknown(
+      env,
+      BigInt::from(i64::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::U64 => pod_to_unknown(
+      env,
+      BigInt::from(u64::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::F32 => pod_to_unknown(
+      env,
+      f64::from(f32::from_ne_bytes(slice.try_into().unwrap())),
+    ),
+    NativeStructScalar::F64 => pod_to_unknown(env, f64::from_ne_bytes(slice.try_into().unwrap())),
+    NativeStructScalar::ISize => pod_to_unknown(
+      env,
+      BigInt::from(isize::from_ne_bytes(slice.try_into().unwrap()) as i64),
+    ),
+    NativeStructScalar::USize => pod_to_unknown(
+      env,
+      BigInt::from(usize::from_ne_bytes(slice.try_into().unwrap()) as u64),
+    ),
+  }
+}
+
+fn pod_extract_number(
+  raw_env: sys::napi_env,
+  raw_val: sys::napi_value,
+  name: &str,
+) -> napi::Result<f64> {
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect native field value type"
+  )?;
+  if value_type != sys::ValueType::napi_number {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{name}` expects a number"
+    )));
+  }
+  let mut num = 0.0;
+  napi::check_status!(
+    unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+    "Failed to read native numeric field value"
+  )?;
+  Ok(num)
+}
+
+fn pod_extract_bigint_or_number(
+  raw_env: sys::napi_env,
+  raw_val: sys::napi_value,
+  name: &str,
+) -> napi::Result<napi::bindgen_prelude::Either<BigInt, f64>> {
+  let mut value_type = sys::ValueType::napi_undefined;
+  napi::check_status!(
+    unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+    "Failed to inspect native field value type"
+  )?;
+  match value_type {
+    sys::ValueType::napi_bigint => {
+      let bi = unsafe { BigInt::from_napi_value(raw_env, raw_val) }?;
+      Ok(napi::bindgen_prelude::Either::A(bi))
+    }
+    sys::ValueType::napi_number => {
+      let mut num = 0.0;
+      napi::check_status!(
+        unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+        "Failed to read native numeric field value"
+      )?;
+      Ok(napi::bindgen_prelude::Either::B(num))
+    }
+    _ => Err(napi::Error::from_reason(format!(
+      "Native field `{name}` expects a bigint or safe integer number"
+    ))),
+  }
+}
+
+fn pod_stage_scalar(
+  scalar: dynwinrt::com::NativeStructScalar,
+  raw_env: sys::napi_env,
+  raw_val: sys::napi_value,
+  name: &str,
+  dst: &mut [u8],
+) -> napi::Result<()> {
+  use dynwinrt::com::NativeStructScalar;
+  match scalar {
+    NativeStructScalar::I8 => {
+      let v = crate::js_numbers::js_i8(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::U8 => {
+      let v = crate::js_numbers::js_u8(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::I16 => {
+      let v = crate::js_numbers::js_i16(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::U16 => {
+      let v = crate::js_numbers::js_u16(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::I32 => {
+      let v = crate::js_numbers::js_i32(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::U32 => {
+      let v = crate::js_numbers::js_u32(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::I64 => {
+      let v =
+        crate::js_numbers::js_i64(pod_extract_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::U64 => {
+      let v =
+        crate::js_numbers::js_u64(pod_extract_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::F32 => {
+      let v = crate::js_numbers::js_f32(pod_extract_number(raw_env, raw_val, name)?, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::F64 => {
+      let v = pod_extract_number(raw_env, raw_val, name)?;
+      dst.copy_from_slice(&v.to_ne_bytes());
+    }
+    NativeStructScalar::ISize => {
+      let v =
+        crate::js_numbers::js_i64(pod_extract_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      let narrowed = isize::try_from(v).map_err(|_| {
+        napi::Error::from_reason(format!(
+          "Native field `{name}` value must fit in a pointer-sized signed integer"
+        ))
+      })?;
+      dst.copy_from_slice(&narrowed.to_ne_bytes());
+    }
+    NativeStructScalar::USize => {
+      let v =
+        crate::js_numbers::js_u64(pod_extract_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      let narrowed = usize::try_from(v).map_err(|_| {
+        napi::Error::from_reason(format!(
+          "Native field `{name}` value must fit in a pointer-sized unsigned integer"
+        ))
+      })?;
+      dst.copy_from_slice(&narrowed.to_ne_bytes());
+    }
+  }
+  Ok(())
+}
+
+fn pod_stage_single_field(
+  typ: &dynwinrt::com::NativeStructFieldType,
+  raw_env: sys::napi_env,
+  raw_val: sys::napi_value,
+  name: &str,
+  dst: &mut [u8],
+) -> napi::Result<()> {
+  use dynwinrt::com::NativeStructFieldType;
+  match typ {
+    NativeStructFieldType::Scalar(s) => pod_stage_scalar(*s, raw_env, raw_val, name, dst),
+    NativeStructFieldType::Guid => {
+      let mut value_type = sys::ValueType::napi_undefined;
+      napi::check_status!(
+        unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+        "Failed to inspect GUID field value"
+      )?;
+      let guid = if value_type == sys::ValueType::napi_string {
+        let s = unsafe { String::from_napi_value(raw_env, raw_val) }?;
+        WinGUID::parse(s)?.0
+      } else {
+        unsafe { crate::native_class_ref::with_ref::<WinGUID, _>(raw_env, raw_val, |g| Ok(g.0)) }
+          .map_err(|_| {
+            napi::Error::from_reason(format!(
+              "Native field `{name}` expects a GUID string or WinGuid"
+            ))
+          })?
+      };
+      unsafe {
+        ptr::write_unaligned(dst.as_mut_ptr().cast::<windows::core::GUID>(), guid);
+      }
+      Ok(())
+    }
+    NativeStructFieldType::Pointer => {
+      // Explicitly reject Buffer/Uint8Array here — only confirmed HWND fields
+      // convert Electron Buffers via DynCom.handleValue() in the generated wrapper.
+      let v =
+        crate::js_numbers::js_u64(pod_extract_bigint_or_number(raw_env, raw_val, name)?, name)?;
+      let narrowed = usize::try_from(v).map_err(|_| {
+        napi::Error::from_reason(format!(
+          "Native pointer/handle field `{name}` value must fit in an unsigned pointer"
+        ))
+      })?;
+      dst.copy_from_slice(&narrowed.to_ne_bytes());
+      Ok(())
+    }
+    NativeStructFieldType::Struct(nested_layout) => {
+      let src = unsafe {
+        crate::native_class_ref::with_ref::<DynComNativeStruct, _>(raw_env, raw_val, |nested| {
+          if &nested.layout != nested_layout {
+            return Err(napi::Error::from_reason(format!(
+              "Nested native struct mismatch for `{name}`: expected `{}`, received `{}`",
+              nested_layout.name(),
+              nested.layout.name()
+            )));
+          }
+          nested.snapshot_bytes_validated()
+        })
+      }
+      .map_err(|err| {
+        if err.reason.contains("Nested native struct mismatch")
+          || err.reason.contains("released")
+          || err.reason.contains("thread")
+          || err.reason.contains("leased")
+        {
+          err
+        } else {
+          napi::Error::from_reason(format!(
+            "Native field `{name}` requires a DynComNativeStruct for `{}`",
+            nested_layout.name()
+          ))
+        }
+      })?;
+      dst.copy_from_slice(&src);
+      Ok(())
+    }
+    NativeStructFieldType::Union(nested_union) => {
+      let src = unsafe {
+        crate::native_class_ref::with_ref::<DynComNativeUnion, _>(raw_env, raw_val, |nested| {
+          if &nested.layout != nested_union {
+            return Err(napi::Error::from_reason(format!(
+              "Nested native union mismatch for `{name}`: expected `{}`, received `{}`",
+              nested_union.name(),
+              nested.layout.name()
+            )));
+          }
+          nested.snapshot_bytes()
+        })
+      }
+      .map_err(|err| {
+        if err.reason.contains("Nested native union mismatch")
+          || err.reason.contains("released")
+          || err.reason.contains("thread")
+          || err.reason.contains("leased")
+        {
+          err
+        } else {
+          napi::Error::from_reason(format!(
+            "Native field `{name}` requires a DynComNativeUnion for `{}`",
+            nested_union.name()
+          ))
+        }
+      })?;
+      dst.copy_from_slice(&src);
+      Ok(())
+    }
+  }
+}
+
+fn pod_stage_field_value(
+  field: &dynwinrt::com::NativeStructField,
+  raw_env: sys::napi_env,
+  raw_val: sys::napi_value,
+) -> napi::Result<Vec<u8>> {
+  let (elem_size, _) = field.field_type().size_alignment();
+  let count = field.count() as usize;
+  let total_bytes = elem_size
+    .checked_mul(count)
+    .ok_or_else(|| napi::Error::from_reason("Native struct field size overflow"))?;
+  let mut staged = vec![0u8; total_bytes];
+  if count == 1 {
+    pod_stage_single_field(
+      field.field_type(),
+      raw_env,
+      raw_val,
+      field.name(),
+      &mut staged,
+    )?;
+    return Ok(staged);
+  }
+  // Convenience: accept Buffer/Uint8Array directly for u8 fixed arrays.
+  if matches!(
+    field.field_type(),
+    dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U8)
+  ) {
+    if let Some(array) = uint8_array_info(raw_env, raw_val)? {
+      if array.length != count {
+        return Err(napi::Error::from_reason(format!(
+          "Native field `{}` expects {count} byte(s), received {}",
+          field.name(),
+          array.length
+        )));
+      }
+      if count > 0 {
+        staged.copy_from_slice(unsafe { array.bytes() });
+      }
+      return Ok(staged);
+    }
+  }
+  let mut is_array = false;
+  napi::check_status!(
+    unsafe { sys::napi_is_array(raw_env, raw_val, &mut is_array) },
+    "Failed to inspect native array field value"
+  )?;
+  if !is_array {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{}` expects an Array of {count} elements",
+      field.name()
+    )));
+  }
+  let mut len = 0u32;
+  napi::check_status!(
+    unsafe { sys::napi_get_array_length(raw_env, raw_val, &mut len) },
+    "Failed to inspect native array field length"
+  )?;
+  if len as usize != count {
+    return Err(napi::Error::from_reason(format!(
+      "Native field `{}` expects {count} elements, received {len}",
+      field.name()
+    )));
+  }
+  for index in 0..count {
+    let mut element = ptr::null_mut();
+    napi::check_status!(
+      unsafe { sys::napi_get_element(raw_env, raw_val, index as u32, &mut element) },
+      "Failed to read native array field element"
+    )?;
+    pod_stage_single_field(
+      field.field_type(),
+      raw_env,
+      element,
+      field.name(),
+      &mut staged[index * elem_size..(index + 1) * elem_size],
+    )?;
+  }
+  Ok(staged)
+}
+
+fn pod_read_single_field<'env>(
+  env: Env,
+  buffer: Option<&Arc<NativePodBuffer>>,
+  abs_offset: usize,
+  typ: &dynwinrt::com::NativeStructFieldType,
+  slice: &[u8],
+) -> napi::Result<Unknown<'env>> {
+  use dynwinrt::com::NativeStructFieldType;
+  match typ {
+    NativeStructFieldType::Scalar(s) => pod_read_scalar(env, *s, slice),
+    NativeStructFieldType::Guid => {
+      let guid = unsafe { ptr::read_unaligned(slice.as_ptr().cast::<windows::core::GUID>()) };
+      pod_to_unknown(env, format!("{guid:?}"))
+    }
+    NativeStructFieldType::Pointer => {
+      let addr = usize::from_ne_bytes(slice.try_into().unwrap());
+      pod_to_unknown(env, BigInt::from(addr as u64))
+    }
+    NativeStructFieldType::Struct(nested_layout) => {
+      let nested = match buffer {
+        Some(parent_buffer) => DynComNativeStruct::subview(
+          Arc::clone(parent_buffer),
+          Arc::clone(nested_layout),
+          abs_offset,
+        ),
+        None => {
+          DynComNativeStruct::from_owned(Arc::clone(nested_layout), String::new(), slice.to_vec())
+        }
+      };
+      pod_to_unknown(env, nested)
+    }
+    NativeStructFieldType::Union(nested_union) => {
+      let value = dynwinrt::com::NativeUnionValue::from_returned_bytes(
+        Arc::clone(nested_union),
+        slice.to_vec(),
+      )
+      .map_err(|error| com_error_in(env, error))?;
+      pod_to_unknown(
+        env,
+        DynComNativeUnion::from_owned(Arc::clone(nested_union), String::new(), value),
+      )
+    }
+  }
+}
+
+fn pod_read_field_value<'env>(
+  env: Env,
+  buffer: Option<&Arc<NativePodBuffer>>,
+  base_offset: usize,
+  field: &dynwinrt::com::NativeStructField,
+  struct_snapshot: &[u8],
+) -> napi::Result<Unknown<'env>> {
+  let (elem_size, _) = field.field_type().size_alignment();
+  if field.count() == 1 {
+    let start = field.offset();
+    return pod_read_single_field(
+      env,
+      buffer,
+      base_offset + start,
+      field.field_type(),
+      &struct_snapshot[start..start + elem_size],
+    );
+  }
+  let count = field.count() as usize;
+  let mut items = Vec::with_capacity(count);
+  for index in 0..count {
+    let start = field.offset() + index * elem_size;
+    items.push(pod_read_single_field(
+      env,
+      buffer,
+      base_offset + start,
+      field.field_type(),
+      &struct_snapshot[start..start + elem_size],
+    )?);
+  }
+  pod_create_array(env, items)
+}
+
+fn union_field_type_as_struct_type(
+  typ: &dynwinrt::com::NativeUnionFieldType,
+) -> dynwinrt::com::NativeStructFieldType {
+  use dynwinrt::com::{NativeStructFieldType, NativeUnionFieldType};
+  match typ {
+    NativeUnionFieldType::Scalar(s) => NativeStructFieldType::Scalar(*s),
+    NativeUnionFieldType::Guid => NativeStructFieldType::Guid,
+    NativeUnionFieldType::Pointer => NativeStructFieldType::Pointer,
+    NativeUnionFieldType::Struct(l) => NativeStructFieldType::Struct(Arc::clone(l)),
+    NativeUnionFieldType::Union(l) => NativeStructFieldType::Union(Arc::clone(l)),
+  }
+}
+
 native_class! {
   pub struct DynComNativeStruct {
+    buffer: Arc<NativePodBuffer>,
+    layout: Arc<dynwinrt::com::NativeStructLayout>,
+    descriptor: String,
+    base_offset: usize,
+    owns_buffer: bool,
+    view_released: AtomicBool,
+  }
+}
+
+impl DynComNativeStruct {
+  fn from_owned(
+    layout: Arc<dynwinrt::com::NativeStructLayout>,
     descriptor: String,
     bytes: Vec<u8>,
+  ) -> Self {
+    let buffer = NativePodBuffer::new(layout.name().to_owned(), bytes);
+    Self {
+      buffer,
+      layout,
+      descriptor,
+      base_offset: 0,
+      owns_buffer: true,
+      view_released: AtomicBool::new(false),
+    }
+  }
+
+  fn subview(
+    buffer: Arc<NativePodBuffer>,
+    layout: Arc<dynwinrt::com::NativeStructLayout>,
+    base_offset: usize,
+  ) -> Self {
+    Self {
+      buffer,
+      layout,
+      descriptor: String::new(),
+      base_offset,
+      owns_buffer: false,
+      view_released: AtomicBool::new(false),
+    }
+  }
+
+  fn ensure_alive(&self) -> napi::Result<()> {
+    if self.view_released.load(Ordering::Acquire) || self.buffer.is_released() {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      )));
+    }
+    Ok(())
+  }
+
+  fn snapshot_bytes(&self) -> napi::Result<Vec<u8>> {
+    self.ensure_alive()?;
+    self
+      .buffer
+      .snapshot_slice(self.base_offset, self.layout.size(), self.layout.name())
+  }
+
+  fn snapshot_bytes_validated(&self) -> napi::Result<Vec<u8>> {
+    let bytes = self.snapshot_bytes()?;
+    if !self.layout.size_field_offsets().is_empty() {
+      dynwinrt::com::NativeStructValue::new(Arc::clone(&self.layout), bytes.clone())
+        .map_err(com_error)?;
+    }
+    Ok(bytes)
+  }
+
+  fn validate_size_fields_for_write(
+    &self,
+    field_offset: usize,
+    staged: &[u8],
+    current_struct_slice: &[u8],
+  ) -> napi::Result<()> {
+    if self.layout.size_field_offsets().is_empty() {
+      return Ok(());
+    }
+    let expected = self.layout.size() as u32;
+    let write_end = field_offset + staged.len();
+    for &size_offset in self.layout.size_field_offsets() {
+      let size_end = size_offset + 4;
+      if write_end <= size_offset || field_offset >= size_end {
+        continue;
+      }
+      let mut bytes = [0u8; 4];
+      bytes.copy_from_slice(&current_struct_slice[size_offset..size_end]);
+      let overlap_start = field_offset.max(size_offset);
+      let overlap_end = write_end.min(size_end);
+      bytes[overlap_start - size_offset..overlap_end - size_offset]
+        .copy_from_slice(&staged[overlap_start - field_offset..overlap_end - field_offset]);
+      let actual = u32::from_ne_bytes(bytes);
+      if actual != expected {
+        return Err(napi::Error::from_reason(format!(
+          "Cannot modify read-only sizeOfLayout field in `{}` to {actual} (must remain {expected})",
+          self.layout.name()
+        )));
+      }
+    }
+    Ok(())
   }
 }
 
 native_class! {
   pub struct DynComNativeStructArray {
+    buffer: Arc<NativePodBuffer>,
+    layout: Arc<dynwinrt::com::NativeStructLayout>,
+    descriptor: String,
+    count: usize,
+  }
+}
+
+impl DynComNativeStructArray {
+  fn from_owned(
+    layout: Arc<dynwinrt::com::NativeStructLayout>,
     descriptor: String,
     bytes: Vec<u8>,
+  ) -> napi::Result<Self> {
+    let elem_size = layout.size();
+    if elem_size == 0 || !bytes.len().is_multiple_of(elem_size) {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct array byte length {} is not a multiple of `{}` element size {elem_size}",
+        bytes.len(),
+        layout.name()
+      )));
+    }
+    let count = bytes.len() / elem_size;
+    let buffer = NativePodBuffer::new(layout.name().to_owned(), bytes);
+    Ok(Self {
+      buffer,
+      layout,
+      descriptor,
+      count,
+    })
+  }
+
+  fn snapshot_bytes(&self) -> napi::Result<Vec<u8>> {
+    let total = self.count * self.layout.size();
+    self.buffer.snapshot_slice(0, total, self.layout.name())
   }
 }
 
 #[napi]
 impl DynComNativeStructArray {
   #[napi(getter)]
-  pub fn length(&self) -> u32 {
-    self.bytes.len() as u32
+  pub fn name(&self) -> String {
+    self.layout.name().to_owned()
   }
 
   #[napi(getter)]
-  pub fn bytes(&self) -> Buffer {
-    Buffer::from(self.bytes.clone())
+  pub fn count(&self) -> u32 {
+    self.count as u32
   }
+
+  #[napi(getter)]
+  pub fn length(&self) -> u32 {
+    (self.count * self.layout.size()) as u32
+  }
+
+  #[napi(getter)]
+  pub fn byte_size(&self) -> u32 {
+    (self.count * self.layout.size()) as u32
+  }
+
+  #[napi(getter)]
+  pub fn element_size(&self) -> u32 {
+    self.layout.size() as u32
+  }
+
+  #[napi(getter)]
+  pub fn alignment(&self) -> u32 {
+    self.layout.alignment() as u32
+  }
+
+  #[napi(getter)]
+  pub fn released(&self) -> bool {
+    self.buffer.is_released()
+  }
+
+  #[napi(getter)]
+  pub fn bytes(&self) -> napi::Result<Buffer> {
+    Ok(Buffer::from(self.snapshot_bytes()?))
+  }
+
+  #[napi]
+  pub fn at(&self, index: f64) -> napi::Result<DynComNativeStruct> {
+    self.buffer.ensure_owner_thread("at()")?;
+    let idx = crate::js_numbers::unsigned_size_number(
+      index,
+      "DynComNativeStructArray.at() index must be a non-negative integer",
+    )?;
+    if idx >= self.count {
+      return Err(napi::Error::from_reason(format!(
+        "DynComNativeStructArray `{}` index {idx} out of range (count {})",
+        self.layout.name(),
+        self.count
+      )));
+    }
+    {
+      let guard = self
+        .buffer
+        .bytes
+        .lock()
+        .map_err(|_| napi::Error::from_reason("Native POD array buffer state is poisoned"))?;
+      if guard.is_none() {
+        return Err(napi::Error::from_reason(format!(
+          "Native struct array `{}` has been released",
+          self.layout.name()
+        )));
+      }
+      self.buffer.ensure_readable("index")?;
+    }
+    let elem_size = self.layout.size();
+    let offset = idx
+      .checked_mul(elem_size)
+      .ok_or_else(|| napi::Error::from_reason("Native struct array byte offset overflow"))?;
+    Ok(DynComNativeStruct::subview(
+      Arc::clone(&self.buffer),
+      Arc::clone(&self.layout),
+      offset,
+    ))
+  }
+
+  #[napi]
+  pub fn set(&self, index: f64, value: &DynComNativeStruct) -> napi::Result<()> {
+    self.buffer.ensure_owner_thread("set()")?;
+    let idx = crate::js_numbers::unsigned_size_number(
+      index,
+      "DynComNativeStructArray.set() index must be a non-negative integer",
+    )?;
+    if idx >= self.count {
+      return Err(napi::Error::from_reason(format!(
+        "DynComNativeStructArray `{}` index {idx} out of range (count {})",
+        self.layout.name(),
+        self.count
+      )));
+    }
+    if value.layout != self.layout {
+      return Err(napi::Error::from_reason(format!(
+        "DynComNativeStructArray element layout mismatch: expected `{}`, received `{}`",
+        self.layout.name(),
+        value.layout.name()
+      )));
+    }
+    // Snapshot source outside destination lock so self/overlapping writes never deadlock.
+    let src = value.snapshot_bytes_validated()?;
+    let elem_size = self.layout.size();
+    let start = idx
+      .checked_mul(elem_size)
+      .ok_or_else(|| napi::Error::from_reason("Native struct array byte offset overflow"))?;
+    let mut guard = self
+      .buffer
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD array buffer state is poisoned"))?;
+    let storage = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native struct array `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.buffer.ensure_writable("mutate")?;
+    storage[start..start + elem_size].copy_from_slice(&src);
+    Ok(())
+  }
+
+  #[napi]
+  pub fn clone(&self) -> napi::Result<DynComNativeStructArray> {
+    let bytes = self.snapshot_bytes()?;
+    Self::from_owned(Arc::clone(&self.layout), self.descriptor.clone(), bytes)
+  }
+
+  #[napi]
+  pub fn release(&self) -> napi::Result<()> {
+    self.buffer.release_owned(self.layout.name())
+  }
+
+  #[napi]
+  pub fn dispose(&self) -> napi::Result<()> {
+    self.release()
+  }
+}
+
+struct NativeUnionState {
+  active_field: Option<String>,
+  bytes: Vec<u8>,
 }
 
 native_class! {
   pub struct DynComNativeUnion {
+    owner_thread: ThreadId,
+    layout: Arc<dynwinrt::com::NativeUnionLayout>,
+    descriptor: String,
+    state: Mutex<Option<NativeUnionState>>,
+    lease: AtomicIsize,
+  }
+}
+
+impl DynComNativeUnion {
+  fn from_owned(
+    layout: Arc<dynwinrt::com::NativeUnionLayout>,
     descriptor: String,
     value: dynwinrt::com::NativeUnionValue,
+  ) -> Self {
+    Self {
+      owner_thread: std::thread::current().id(),
+      layout,
+      descriptor,
+      state: Mutex::new(Some(NativeUnionState {
+        active_field: value.active_field().map(str::to_owned),
+        bytes: value.bytes().to_vec(),
+      })),
+      lease: AtomicIsize::new(0),
+    }
+  }
+
+  fn ensure_owner_thread(&self, op: &str) -> napi::Result<()> {
+    if std::thread::current().id() != self.owner_thread {
+      return Err(napi::Error::from_reason(format!(
+        "{op} on native union `{}` must run on its owning thread",
+        self.layout.name()
+      )));
+    }
+    Ok(())
+  }
+
+  fn ensure_readable(&self, op: &str) -> napi::Result<()> {
+    if self.lease.load(Ordering::Acquire) < 0 {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot {op} native union `{}` while it is exclusively leased by an in-flight COM invocation",
+        self.layout.name()
+      )));
+    }
+    Ok(())
+  }
+
+  fn ensure_writable(&self, op: &str) -> napi::Result<()> {
+    if self.lease.load(Ordering::Acquire) != 0 {
+      return Err(napi::Error::from_reason(format!(
+        "Cannot {op} native union `{}` while a COM invocation is in flight",
+        self.layout.name()
+      )));
+    }
+    Ok(())
+  }
+
+  fn snapshot_bytes(&self) -> napi::Result<Vec<u8>> {
+    self.ensure_owner_thread("read")?;
+    let guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    let state = guard.as_ref().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native union `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.ensure_readable("read")?;
+    Ok(state.bytes.clone())
+  }
+
+  fn to_core_value(&self) -> napi::Result<dynwinrt::com::NativeUnionValue> {
+    self.ensure_owner_thread("invoke")?;
+    let guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    let state = guard.as_ref().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native union `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.ensure_readable("read")?;
+    match &state.active_field {
+      Some(field) => dynwinrt::com::NativeUnionValue::new(
+        Arc::clone(&self.layout),
+        field.clone(),
+        state.bytes.clone(),
+      ),
+      None => dynwinrt::com::NativeUnionValue::from_returned_bytes(
+        Arc::clone(&self.layout),
+        state.bytes.clone(),
+      ),
+    }
+    .map_err(com_error)
   }
 }
 
 #[napi]
 impl DynComNativeUnion {
   #[napi(getter)]
-  pub fn active_field(&self) -> String {
-    self.value.active_field().unwrap_or_default().into()
+  pub fn name(&self) -> String {
+    self.layout.name().to_owned()
+  }
+
+  #[napi(getter)]
+  pub fn active_field(&self) -> napi::Result<String> {
+    self.ensure_owner_thread("activeField")?;
+    let guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    let state = guard.as_ref().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native union `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.ensure_readable("inspect")?;
+    Ok(state.active_field.clone().unwrap_or_default())
   }
 
   #[napi(getter)]
   pub fn length(&self) -> u32 {
-    self.value.bytes().len() as u32
+    self.layout.size() as u32
   }
 
   #[napi(getter)]
-  pub fn bytes(&self) -> Buffer {
-    Buffer::from(self.value.bytes().to_vec())
+  pub fn byte_size(&self) -> u32 {
+    self.layout.size() as u32
+  }
+
+  #[napi(getter)]
+  pub fn alignment(&self) -> u32 {
+    self.layout.alignment() as u32
+  }
+
+  #[napi(getter)]
+  pub fn field_names(&self) -> Vec<String> {
+    self
+      .layout
+      .fields()
+      .iter()
+      .map(|f| f.name().to_owned())
+      .collect()
+  }
+
+  #[napi(getter)]
+  pub fn released(&self) -> bool {
+    self
+      .state
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .is_none()
+  }
+
+  #[napi(getter)]
+  pub fn bytes(&self) -> napi::Result<Buffer> {
+    Ok(Buffer::from(self.snapshot_bytes()?))
+  }
+
+  #[napi]
+  pub fn assert_active_field(&self, field: String) -> napi::Result<()> {
+    self.ensure_owner_thread("assertActiveField()")?;
+    if !self.layout.fields().iter().any(|f| f.name() == field) {
+      return Err(napi::Error::from_reason(format!(
+        "Native union `{}` has no field `{field}`",
+        self.layout.name()
+      )));
+    }
+    let mut guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    let state = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native union `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.ensure_writable("assertActiveField")?;
+    state.active_field = Some(field);
+    Ok(())
+  }
+
+  #[napi]
+  pub fn get_field<'env>(&self, env: Env, field: Option<String>) -> napi::Result<Unknown<'env>> {
+    self.ensure_owner_thread("getField()")?;
+    let (target_name, snapshot) = {
+      let guard = self
+        .state
+        .lock()
+        .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+      let state = guard.as_ref().ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native union `{}` has been released",
+          self.layout.name()
+        ))
+      })?;
+      self.ensure_readable("read")?;
+      let active = state.active_field.as_deref().ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native union `{}` has no known activeField; call assertActiveField(name) before reading",
+          self.layout.name()
+        ))
+      })?;
+      let target = match field {
+        Some(ref name) => {
+          if name != active {
+            return Err(napi::Error::from_reason(format!(
+              "Native union `{}` activeField is `{active}`, not `{name}`; call assertActiveField('{name}') or write `{name}` first",
+              self.layout.name()
+            )));
+          }
+          name.clone()
+        }
+        None => active.to_owned(),
+      };
+      (target, state.bytes.clone())
+    };
+    let spec = self
+      .layout
+      .fields()
+      .iter()
+      .find(|f| f.name() == target_name)
+      .ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native union `{}` has no field `{target_name}`",
+          self.layout.name()
+        ))
+      })?;
+    let synthetic = dynwinrt::com::NativeStructField::new(
+      spec.name(),
+      0,
+      spec.count(),
+      union_field_type_as_struct_type(spec.field_type()),
+    )
+    .map_err(|error| com_error_in(env, error))?;
+    pod_read_field_value(env, None, 0, &synthetic, &snapshot)
+  }
+
+  #[napi]
+  pub fn set_field(&self, env: Env, field: String, value: Unknown<'_>) -> napi::Result<()> {
+    self.ensure_owner_thread("setField()")?;
+    let spec = self
+      .layout
+      .fields()
+      .iter()
+      .find(|f| f.name() == field)
+      .ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native union `{}` has no field `{field}`",
+          self.layout.name()
+        ))
+      })?;
+    let synthetic = dynwinrt::com::NativeStructField::new(
+      spec.name(),
+      0,
+      spec.count(),
+      union_field_type_as_struct_type(spec.field_type()),
+    )
+    .map_err(|error| com_error_in(env, error))?;
+    // Stage outside the mutex so reentrant JS getters/conversions cannot deadlock.
+    let field_bytes = pod_stage_field_value(&synthetic, value.value().env, value.value().value)?;
+    let mut staged = vec![0u8; self.layout.size()];
+    staged[..field_bytes.len()].copy_from_slice(&field_bytes);
+    let mut guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    let state = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native union `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.ensure_writable("write")?;
+    state.bytes = staged;
+    state.active_field = Some(field);
+    Ok(())
+  }
+
+  #[napi]
+  pub fn clone(&self) -> napi::Result<DynComNativeUnion> {
+    self.ensure_owner_thread("clone()")?;
+    let (active_field, bytes) = {
+      let guard = self
+        .state
+        .lock()
+        .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+      let state = guard.as_ref().ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native union `{}` has been released",
+          self.layout.name()
+        ))
+      })?;
+      self.ensure_readable("clone")?;
+      (state.active_field.clone(), state.bytes.clone())
+    };
+    Ok(Self {
+      owner_thread: std::thread::current().id(),
+      layout: Arc::clone(&self.layout),
+      descriptor: self.descriptor.clone(),
+      state: Mutex::new(Some(NativeUnionState {
+        active_field,
+        bytes,
+      })),
+      lease: AtomicIsize::new(0),
+    })
+  }
+
+  #[napi]
+  pub fn release(&self) -> napi::Result<()> {
+    self.ensure_owner_thread("release()")?;
+    let mut guard = self
+      .state
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native union state is poisoned"))?;
+    if guard.is_none() {
+      return Ok(());
+    }
+    self.ensure_writable("release")?;
+    let _ = guard.take();
+    Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -5341,13 +6562,379 @@ pub fn enter_com_apartment<'env>(
 #[napi]
 impl DynComNativeStruct {
   #[napi(getter)]
-  pub fn length(&self) -> u32 {
-    self.bytes.len() as u32
+  pub fn name(&self) -> String {
+    self.layout.name().to_owned()
   }
 
   #[napi(getter)]
-  pub fn bytes(&self) -> Buffer {
-    Buffer::from(self.bytes.clone())
+  pub fn length(&self) -> u32 {
+    self.layout.size() as u32
+  }
+
+  #[napi(getter)]
+  pub fn byte_size(&self) -> u32 {
+    self.layout.size() as u32
+  }
+
+  #[napi(getter)]
+  pub fn alignment(&self) -> u32 {
+    self.layout.alignment() as u32
+  }
+
+  #[napi(getter)]
+  pub fn field_count(&self) -> u32 {
+    self.layout.fields().len() as u32
+  }
+
+  #[napi(getter)]
+  pub fn field_names(&self) -> Vec<String> {
+    self
+      .layout
+      .fields()
+      .iter()
+      .map(|f| f.name().to_owned())
+      .collect()
+  }
+
+  #[napi(getter)]
+  pub fn released(&self) -> bool {
+    self.view_released.load(Ordering::Acquire) || self.buffer.is_released()
+  }
+
+  #[napi(getter)]
+  pub fn bytes(&self) -> napi::Result<Buffer> {
+    Ok(Buffer::from(self.snapshot_bytes()?))
+  }
+
+  #[napi]
+  pub fn get_field<'env>(
+    &self,
+    env: Env,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<Unknown<'env>> {
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    let snapshot = self.snapshot_bytes()?;
+    pod_read_field_value(env, Some(&self.buffer), self.base_offset, spec, &snapshot)
+  }
+
+  #[napi]
+  pub fn get_nested_struct_view(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<DynComNativeStruct> {
+    self.buffer.ensure_owner_thread("getNestedStructView()")?;
+    self.ensure_alive()?;
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    if spec.count() != 1 {
+      return Err(napi::Error::from_reason(format!(
+        "getNestedStructView() requires a single nested struct field, got fixed array `{}`[{}]",
+        spec.name(),
+        spec.count()
+      )));
+    }
+    let dynwinrt::com::NativeStructFieldType::Struct(nested_layout) = spec.field_type() else {
+      return Err(napi::Error::from_reason(format!(
+        "getNestedStructView() requires a nested struct field, got `{}`",
+        spec.name()
+      )));
+    };
+    let nested_offset = self
+      .base_offset
+      .checked_add(spec.offset())
+      .ok_or_else(|| napi::Error::from_reason("Nested struct byte offset overflow"))?;
+    let nested_end = nested_offset
+      .checked_add(nested_layout.size())
+      .ok_or_else(|| napi::Error::from_reason("Nested struct byte range overflow"))?;
+    {
+      let guard = self
+        .buffer
+        .bytes
+        .lock()
+        .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+      let storage = guard.as_ref().ok_or_else(|| {
+        napi::Error::from_reason(format!(
+          "Native struct `{}` has been released",
+          self.layout.name()
+        ))
+      })?;
+      self.buffer.ensure_readable("view")?;
+      if nested_end > storage.len() {
+        return Err(napi::Error::from_reason(format!(
+          "Nested struct `{}` range [{nested_offset}..{nested_end}) exceeds backing buffer size {}",
+          nested_layout.name(),
+          storage.len()
+        )));
+      }
+    }
+    Ok(DynComNativeStruct::subview(
+      Arc::clone(&self.buffer),
+      Arc::clone(nested_layout),
+      nested_offset,
+    ))
+  }
+
+  #[napi]
+  pub fn set_field(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    self.buffer.ensure_owner_thread("setField()")?;
+    self.ensure_alive()?;
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    // Stage and validate all JS conversions outside the mutex so reentrant
+    // getters or overlapping sub-view copies never deadlock.
+    let staged = pod_stage_field_value(spec, value.value().env, value.value().value)?;
+    let write_start = self
+      .base_offset
+      .checked_add(spec.offset())
+      .ok_or_else(|| napi::Error::from_reason("Native struct field offset overflow"))?;
+    let write_end = write_start
+      .checked_add(staged.len())
+      .ok_or_else(|| napi::Error::from_reason("Native struct field end overflow"))?;
+    let struct_end = self
+      .base_offset
+      .checked_add(self.layout.size())
+      .ok_or_else(|| napi::Error::from_reason("Native struct range overflow"))?;
+    let mut guard = self
+      .buffer
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+    if self.view_released.load(Ordering::Acquire) {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      )));
+    }
+    let storage = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.buffer.ensure_writable("write")?;
+    if struct_end > storage.len() || write_end > struct_end {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct `{}` field write [{write_start}..{write_end}) exceeds backing buffer",
+        self.layout.name()
+      )));
+    }
+    self.validate_size_fields_for_write(
+      spec.offset(),
+      &staged,
+      &storage[self.base_offset..struct_end],
+    )?;
+    storage[write_start..write_end].copy_from_slice(&staged);
+    Ok(())
+  }
+
+  #[napi]
+  pub fn read_utf16_field(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<String> {
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    if !matches!(
+      spec.field_type(),
+      dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U16)
+    ) {
+      return Err(napi::Error::from_reason(format!(
+        "readUtf16Field() requires a u16 field, got `{}`",
+        spec.name()
+      )));
+    }
+    let snapshot = self.snapshot_bytes()?;
+    let count = spec.count() as usize;
+    let slice = &snapshot[spec.offset()..spec.offset() + count * 2];
+    let mut units = Vec::with_capacity(count);
+    for chunk in slice.chunks_exact(2) {
+      let unit = u16::from_ne_bytes([chunk[0], chunk[1]]);
+      if unit == 0 {
+        break;
+      }
+      units.push(unit);
+    }
+    String::from_utf16(&units)
+      .map_err(|_| napi::Error::from_reason("UTF-16 field contains invalid surrogate data"))
+  }
+
+  #[napi]
+  pub fn write_utf16_field(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    text: String,
+  ) -> napi::Result<()> {
+    self.buffer.ensure_owner_thread("writeUtf16Field()")?;
+    self.ensure_alive()?;
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    if !matches!(
+      spec.field_type(),
+      dynwinrt::com::NativeStructFieldType::Scalar(dynwinrt::com::NativeStructScalar::U16)
+    ) {
+      return Err(napi::Error::from_reason(format!(
+        "writeUtf16Field() requires a u16 field, got `{}`",
+        spec.name()
+      )));
+    }
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "writeUtf16Field() text must not contain embedded NUL characters",
+      ));
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let capacity = spec.count() as usize;
+    if units.len() >= capacity {
+      return Err(napi::Error::from_reason(format!(
+        "Text of {} UTF-16 code units does not fit in `{}`[{capacity}] with NUL terminator",
+        units.len(),
+        spec.name()
+      )));
+    }
+    let write_start = self.base_offset + spec.offset();
+    let write_end = write_start + capacity * 2;
+    let mut guard = self
+      .buffer
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+    if self.view_released.load(Ordering::Acquire) {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      )));
+    }
+    let storage = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.buffer.ensure_writable("write")?;
+    let dst = &mut storage[write_start..write_end];
+    dst.fill(0);
+    for (i, unit) in units.into_iter().enumerate() {
+      dst[i * 2..i * 2 + 2].copy_from_slice(&unit.to_ne_bytes());
+    }
+    Ok(())
+  }
+
+  #[napi]
+  pub fn read_ansi_field(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+  ) -> napi::Result<String> {
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    if !matches!(
+      spec.field_type(),
+      dynwinrt::com::NativeStructFieldType::Scalar(
+        dynwinrt::com::NativeStructScalar::U8 | dynwinrt::com::NativeStructScalar::I8
+      )
+    ) {
+      return Err(napi::Error::from_reason(format!(
+        "readAnsiField() requires a u8/i8 field, got `{}`",
+        spec.name()
+      )));
+    }
+    let snapshot = self.snapshot_bytes()?;
+    let count = spec.count() as usize;
+    let slice = &snapshot[spec.offset()..spec.offset() + count];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    std::str::from_utf8(&slice[..end])
+      .map(str::to_owned)
+      .map_err(|_| napi::Error::from_reason("ANSI field does not contain valid UTF-8/ASCII"))
+  }
+
+  #[napi]
+  pub fn write_ansi_field(
+    &self,
+    #[napi(ts_arg_type = "number | string")] field: Unknown<'_>,
+    text: String,
+  ) -> napi::Result<()> {
+    self.buffer.ensure_owner_thread("writeAnsiField()")?;
+    self.ensure_alive()?;
+    let spec = pod_resolve_struct_field(&self.layout, field)?;
+    if !matches!(
+      spec.field_type(),
+      dynwinrt::com::NativeStructFieldType::Scalar(
+        dynwinrt::com::NativeStructScalar::U8 | dynwinrt::com::NativeStructScalar::I8
+      )
+    ) {
+      return Err(napi::Error::from_reason(format!(
+        "writeAnsiField() requires a u8/i8 field, got `{}`",
+        spec.name()
+      )));
+    }
+    if text.contains('\0') {
+      return Err(napi::Error::from_reason(
+        "writeAnsiField() text must not contain embedded NUL characters",
+      ));
+    }
+    if !text.is_ascii() {
+      return Err(napi::Error::from_reason(
+        "writeAnsiField() currently accepts ASCII text only",
+      ));
+    }
+    let capacity = spec.count() as usize;
+    if text.len() >= capacity {
+      return Err(napi::Error::from_reason(format!(
+        "Text of {} bytes does not fit in `{}`[{capacity}] with NUL terminator",
+        text.len(),
+        spec.name()
+      )));
+    }
+    let write_start = self.base_offset + spec.offset();
+    let write_end = write_start + capacity;
+    let mut guard = self
+      .buffer
+      .bytes
+      .lock()
+      .map_err(|_| napi::Error::from_reason("Native POD buffer state is poisoned"))?;
+    if self.view_released.load(Ordering::Acquire) {
+      return Err(napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      )));
+    }
+    let storage = guard.as_mut().ok_or_else(|| {
+      napi::Error::from_reason(format!(
+        "Native struct `{}` has been released",
+        self.layout.name()
+      ))
+    })?;
+    self.buffer.ensure_writable("write")?;
+    let dst = &mut storage[write_start..write_end];
+    dst.fill(0);
+    dst[..text.len()].copy_from_slice(text.as_bytes());
+    Ok(())
+  }
+
+  #[napi]
+  pub fn clone(&self) -> napi::Result<DynComNativeStruct> {
+    let bytes = self.snapshot_bytes_validated()?;
+    Ok(DynComNativeStruct::from_owned(
+      Arc::clone(&self.layout),
+      self.descriptor.clone(),
+      bytes,
+    ))
+  }
+
+  #[napi]
+  pub fn release(&self) -> napi::Result<()> {
+    self.buffer.ensure_owner_thread("release()")?;
+    if self.owns_buffer {
+      self.buffer.release_owned(self.layout.name())?;
+      self.view_released.store(true, Ordering::Release);
+    } else {
+      // Sub-views detach only themselves without destroying the parent buffer.
+      self.view_released.store(true, Ordering::Release);
+    }
+    Ok(())
+  }
+
+  #[napi]
+  pub fn dispose(&self) -> napi::Result<()> {
+    self.release()
   }
 }
 
@@ -6377,9 +7964,8 @@ impl DynCom {
     Ok(
       take_array_bytes(Some(env), value, layout.size())?
         .chunks_exact(layout.size())
-        .map(|bytes| DynComNativeStruct {
-          descriptor: descriptor.clone(),
-          bytes: bytes.to_vec(),
+        .map(|bytes| {
+          DynComNativeStruct::from_owned(Arc::clone(&layout), descriptor.clone(), bytes.to_vec())
         })
         .collect(),
     )
@@ -6502,6 +8088,110 @@ impl DynCom {
     Ok(value as u32)
   }
 
+  #[napi]
+  pub fn assert_native_struct_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeStruct")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = native_struct_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeStruct, _>(env.raw(), value.raw(), |native| {
+        Ok(Arc::clone(&native.layout))
+      })
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeStruct for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native struct layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
+  #[napi]
+  pub fn assert_native_struct_array_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeStructArray")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = native_struct_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeStructArray, _>(
+        env.raw(),
+        value.raw(),
+        |native| Ok(Arc::clone(&native.layout)),
+      )
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeStructArray for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native struct array layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
+  #[napi]
+  pub fn assert_native_union_layout(
+    env: Env,
+    descriptor: String,
+    #[napi(ts_arg_type = "DynComNativeUnion")] value: Unknown<'_>,
+  ) -> napi::Result<()> {
+    let expected = semantic_native_union_layout(&descriptor)?;
+    let actual = unsafe {
+      crate::native_class_ref::with_ref::<DynComNativeUnion, _>(env.raw(), value.raw(), |native| {
+        Ok(Arc::clone(&native.layout))
+      })
+    }
+    .map_err(|_| {
+      crate::winrt_error::throw_type_error(
+        env,
+        format!(
+          "Expected a DynComNativeUnion for layout `{}`",
+          expected.name()
+        ),
+      )
+    })?;
+    if Arc::ptr_eq(&actual, &expected) || actual == expected {
+      return Ok(());
+    }
+    Err(crate::winrt_error::throw_type_error(
+      env,
+      format!(
+        "Native union layout mismatch: expected `{}`, received `{}`",
+        expected.name(),
+        actual.name()
+      ),
+    ))
+  }
+
   #[napi(js_name = "nativeStruct")]
   pub fn native_struct_js(
     env: Env,
@@ -6525,9 +8215,28 @@ impl DynCom {
   pub fn create_native_struct_array_js(
     env: Env,
     descriptor: String,
-    #[napi(ts_arg_type = "Buffer | Uint8Array")] bytes: Unknown,
+    #[napi(ts_arg_type = "number | Buffer | Uint8Array")] count_or_bytes: Unknown,
   ) -> napi::Result<DynComNativeStructArray> {
-    let bytes = copy_unshared_uint8_bytes(bytes, "DynCom.createNativeStructArray()")?;
+    let raw_env = count_or_bytes.value().env;
+    let raw_val = count_or_bytes.value().value;
+    let mut value_type = sys::ValueType::napi_undefined;
+    napi::check_status!(
+      unsafe { sys::napi_typeof(raw_env, raw_val, &mut value_type) },
+      "Failed to inspect DynCom.createNativeStructArray() argument"
+    )?;
+    if value_type == sys::ValueType::napi_number {
+      let mut num = 0.0;
+      napi::check_status!(
+        unsafe { sys::napi_get_value_double(raw_env, raw_val, &mut num) },
+        "Failed to read DynCom.createNativeStructArray() count"
+      )?;
+      let count = crate::js_numbers::unsigned_size_number(
+        num,
+        "DynCom.createNativeStructArray() count must be a non-negative integer",
+      )?;
+      return Self::create_native_struct_array_count(Some(env), descriptor, count);
+    }
+    let bytes = copy_unshared_uint8_bytes(count_or_bytes, "DynCom.createNativeStructArray()")?;
     Self::create_native_struct_array_bytes(Some(env), descriptor, bytes)
   }
 
@@ -6556,7 +8265,7 @@ impl DynCom {
       }
       Ok(value.bytes().to_vec())
     })??;
-    Ok(DynComNativeStruct { descriptor, bytes })
+    Ok(DynComNativeStruct::from_owned(expected, descriptor, bytes))
   }
 
   #[napi(js_name = "createNativeUnion")]
@@ -6576,14 +8285,16 @@ impl DynCom {
     value: &DynComNativeUnion,
   ) -> napi::Result<DynWinRTValue> {
     let layout = semantic_native_union_layout(&descriptor)?;
-    if value.descriptor != descriptor || value.value.layout() != &layout {
+    if value.layout != layout {
       return Err(napi::Error::from_reason(format!(
-        "Native union type mismatch: expected `{}`",
-        layout.name()
+        "Native union type mismatch: expected `{}`, received `{}`",
+        layout.name(),
+        value.layout.name()
       )));
     }
+    let core_value = value.to_core_value()?;
     Ok(DynWinRTValue::from_com_value(
-      dynwinrt::com::Value::NativeUnion(value.value.clone()),
+      dynwinrt::com::Value::NativeUnion(core_value),
       dynwinrt::com::PointerOutputKind::None,
     ))
   }
@@ -6908,13 +8619,15 @@ impl DynCom {
     value: &DynComNativeStruct,
   ) -> napi::Result<DynWinRTValue> {
     let layout = native_struct_layout(&descriptor)?;
-    if value.descriptor != descriptor {
+    if value.layout != layout {
       return Err(napi::Error::from_reason(format!(
-        "Native struct type mismatch: expected `{}`, received a differently branded native struct",
-        layout.name()
+        "Native struct type mismatch: expected `{}`, received `{}`",
+        layout.name(),
+        value.layout.name()
       )));
     }
-    let value = dynwinrt::com::NativeStructValue::new(layout, value.bytes.clone())
+    let bytes = value.snapshot_bytes()?;
+    let value = dynwinrt::com::NativeStructValue::new(layout, bytes)
       .map_err(|error| com_error_opt(env, error))?;
     Ok(DynWinRTValue::from_com_value(
       dynwinrt::com::Value::NativeStruct(value),
@@ -6929,14 +8642,43 @@ impl DynCom {
   ) -> napi::Result<DynComNativeStruct> {
     let layout = native_struct_layout(&descriptor)?;
     let value = match bytes {
-      Some(bytes) => dynwinrt::com::NativeStructValue::new(layout, bytes),
-      None => Ok(dynwinrt::com::NativeStructValue::zeroed(layout)),
+      Some(bytes) => dynwinrt::com::NativeStructValue::new(Arc::clone(&layout), bytes),
+      None => Ok(dynwinrt::com::NativeStructValue::zeroed(Arc::clone(
+        &layout,
+      ))),
     }
     .map_err(|error| com_error_opt(env, error))?;
-    Ok(DynComNativeStruct {
+    Ok(DynComNativeStruct::from_owned(
+      layout,
       descriptor,
-      bytes: value.bytes().to_vec(),
-    })
+      value.bytes().to_vec(),
+    ))
+  }
+
+  fn create_native_struct_array_count(
+    env: Option<Env>,
+    descriptor: String,
+    count: usize,
+  ) -> napi::Result<DynComNativeStructArray> {
+    let layout = native_struct_layout(&descriptor)?;
+    let elem_size = layout.size();
+    let total_bytes = count
+      .checked_mul(elem_size)
+      .ok_or_else(|| napi::Error::from_reason("Native struct array byte size overflow"))?;
+    if total_bytes > i32::MAX as usize {
+      return Err(napi::Error::from_reason(
+        "Native struct array byte size exceeds maximum supported buffer size",
+      ));
+    }
+    let mut bytes = vec![0u8; total_bytes];
+    if count > 0 && !layout.size_field_offsets().is_empty() {
+      let zeroed = dynwinrt::com::NativeStructValue::try_zeroed(Arc::clone(&layout))
+        .map_err(|error| com_error_opt(env, error))?;
+      for chunk in bytes.chunks_exact_mut(elem_size) {
+        chunk.copy_from_slice(zeroed.bytes());
+      }
+    }
+    DynComNativeStructArray::from_owned(layout, descriptor, bytes)
   }
 
   fn create_native_struct_array_bytes(
@@ -6947,7 +8689,7 @@ impl DynCom {
     let layout = native_struct_layout(&descriptor)?;
     dynwinrt::com::ComBufferValue::native_struct_input(bytes.clone(), &layout)
       .map_err(|error| com_error_opt(env, error))?;
-    Ok(DynComNativeStructArray { descriptor, bytes })
+    DynComNativeStructArray::from_owned(layout, descriptor, bytes)
   }
 
   fn native_struct_buffer_impl(
@@ -6956,13 +8698,15 @@ impl DynCom {
     value: &DynComNativeStructArray,
   ) -> napi::Result<DynWinRTValue> {
     let layout = native_struct_layout(&descriptor)?;
-    if value.descriptor != descriptor {
+    if value.layout != layout {
       return Err(napi::Error::from_reason(format!(
-        "Native struct array type mismatch: expected `{}`",
-        layout.name()
+        "Native struct array type mismatch: expected `{}`, received `{}`",
+        layout.name(),
+        value.layout.name()
       )));
     }
-    let buffer = dynwinrt::com::ComBufferValue::native_struct_input(value.bytes.clone(), &layout)
+    let bytes = value.snapshot_bytes()?;
+    let buffer = dynwinrt::com::ComBufferValue::native_struct_input(bytes, &layout)
       .map_err(|error| com_error_opt(env, error))?;
     Ok(DynWinRTValue::from_com_value(
       dynwinrt::com::Value::Buffer(buffer),
@@ -6978,11 +8722,11 @@ impl DynCom {
   ) -> napi::Result<DynComNativeUnion> {
     let layout = semantic_native_union_layout(&descriptor)?;
     let value = match bytes {
-      Some(bytes) => dynwinrt::com::NativeUnionValue::new(layout, active_field, bytes),
-      None => dynwinrt::com::NativeUnionValue::zeroed(layout, active_field),
+      Some(bytes) => dynwinrt::com::NativeUnionValue::new(Arc::clone(&layout), active_field, bytes),
+      None => dynwinrt::com::NativeUnionValue::zeroed(Arc::clone(&layout), active_field),
     }
     .map_err(|error| com_error_opt(env, error))?;
-    Ok(DynComNativeUnion { descriptor, value })
+    Ok(DynComNativeUnion::from_owned(layout, descriptor, value))
   }
 
   fn buffer_element_count_impl(
@@ -7431,8 +9175,8 @@ mod tests {
   fn automation_wrappers_are_tagged_typed_and_transfer_once() {
     let union =
       DynCom::create_native_union(TEST_UNION_DESCRIPTOR.into(), "integer".into(), None).unwrap();
-    assert_eq!(union.active_field(), "integer");
-    assert_eq!(union.bytes().as_ref(), &[0; 8]);
+    assert_eq!(union.active_field().unwrap(), "integer");
+    assert_eq!(union.bytes().unwrap().as_ref(), &[0; 8]);
     assert!(
       DynCom::create_native_union(TEST_UNION_DESCRIPTOR.into(), "missing".into(), None).is_err()
     );
@@ -7648,14 +9392,31 @@ mod tests {
     let layout = native_struct_layout(TEST_POD_DESCRIPTOR).unwrap();
     assert_eq!(layout.name(), "Test.Pod");
     assert_eq!(layout.size(), 8);
+    // Repeated lookups hit the bounded layout cache and return the same Arc.
+    assert!(Arc::ptr_eq(
+      &layout,
+      &native_struct_layout(TEST_POD_DESCRIPTOR).unwrap()
+    ));
 
     let zeroed = DynCom::create_native_struct(TEST_POD_DESCRIPTOR.into(), None).unwrap();
-    assert_eq!(zeroed.bytes.as_slice(), &[0; 8]);
+    assert_eq!(zeroed.snapshot_bytes().unwrap().as_slice(), &[0; 8]);
     let array =
       DynCom::create_native_struct_array(TEST_POD_DESCRIPTOR.into(), Buffer::from(vec![0; 16]))
         .unwrap();
     assert_eq!(array.length(), 16);
+    assert_eq!(array.count(), 2);
     assert!(DynCom::native_struct_buffer(TEST_POD_DESCRIPTOR.into(), &array).is_ok());
+    // Live sub-view from array element shares the underlying NativePodBuffer!
+    let elem0 = array.at(0.0).unwrap();
+    assert!(Arc::ptr_eq(&elem0.buffer, &array.buffer));
+    assert!(!elem0.owns_buffer);
+    elem0.release().unwrap();
+    assert!(elem0.released());
+    assert!(!array.released());
+    array.release().unwrap();
+    assert!(array.released());
+    assert!(array.at(0.0).is_err());
+
     assert!(DynCom::create_native_struct_array(
       TEST_POD_DESCRIPTOR.into(),
       Buffer::from(vec![0; 9]),
@@ -7666,7 +9427,10 @@ mod tests {
       Some(Buffer::from(vec![1, 2, 3, 4, 5, 6, 7, 8])),
     )
     .unwrap();
-    assert_eq!(initialized.bytes.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+      initialized.snapshot_bytes().unwrap().as_slice(),
+      &[1, 2, 3, 4, 5, 6, 7, 8]
+    );
     assert!(DynCom::create_native_struct(
       TEST_POD_DESCRIPTOR.into(),
       Some(Buffer::from(vec![0; 7]))
@@ -7676,7 +9440,7 @@ mod tests {
     let initialized_zeroed =
       DynCom::create_native_struct(TEST_INITIALIZED_POD_DESCRIPTOR.into(), None).unwrap();
     assert_eq!(
-      initialized_zeroed.bytes.as_slice(),
+      initialized_zeroed.snapshot_bytes().unwrap().as_slice(),
       &[8, 0, 0, 0, 0, 0, 0, 0]
     );
     assert!(DynCom::create_native_struct(
@@ -7689,11 +9453,19 @@ mod tests {
       Some(Buffer::from(vec![8, 0, 0, 0, 1, 0, 0, 0]))
     )
     .is_ok());
+    // Writing a mismatched sizeOfLayout value must fail closed before mutating bytes.
+    assert!(initialized_zeroed
+      .validate_size_fields_for_write(0, &99u32.to_ne_bytes(), &[8, 0, 0, 0, 0, 0, 0, 0])
+      .is_err());
+    assert!(initialized_zeroed
+      .validate_size_fields_for_write(0, &8u32.to_ne_bytes(), &[8, 0, 0, 0, 0, 0, 0, 0])
+      .is_ok());
 
-    let branded = DynComNativeStruct {
-      descriptor: TEST_POD_DESCRIPTOR.into(),
-      bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
-    };
+    let branded = DynComNativeStruct::from_owned(
+      Arc::clone(&layout),
+      TEST_POD_DESCRIPTOR.into(),
+      vec![1, 2, 3, 4, 5, 6, 7, 8],
+    );
     let mut value = DynCom::native_struct(TEST_POD_DESCRIPTOR.into(), &branded).unwrap();
     assert!(!DynCom::is_null_native_struct_pointer(&value));
     assert!(DynCom::is_null_native_struct_pointer(
@@ -7702,22 +9474,32 @@ mod tests {
     assert_eq!(
       DynCom::native_struct_bytes(TEST_POD_DESCRIPTOR.into(), &value)
         .unwrap()
-        .bytes
+        .snapshot_bytes()
+        .unwrap()
         .as_slice(),
       &[1, 2, 3, 4, 5, 6, 7, 8]
     );
     value.release().unwrap();
     assert!(DynCom::native_struct_bytes(TEST_POD_DESCRIPTOR.into(), &value).is_err());
-    let wrong_type = DynComNativeStruct {
-      descriptor: TEST_POD_DESCRIPTOR.replace("Test.Pod", "Test.Other"),
-      bytes: vec![0; 8],
-    };
+    let wrong_desc = TEST_POD_DESCRIPTOR.replace("Test.Pod", "Test.Other");
+    let wrong_layout = native_struct_layout(&wrong_desc).unwrap();
+    let wrong_type = DynComNativeStruct::from_owned(wrong_layout, wrong_desc, vec![0; 8]);
     assert!(DynCom::native_struct(TEST_POD_DESCRIPTOR.into(), &wrong_type).is_err());
-    let wrong_size = DynComNativeStruct {
-      descriptor: TEST_POD_DESCRIPTOR.into(),
-      bytes: vec![0; 7],
-    };
+    let wrong_size =
+      DynComNativeStruct::from_owned(Arc::clone(&layout), TEST_POD_DESCRIPTOR.into(), vec![0; 7]);
     assert!(DynCom::native_struct(TEST_POD_DESCRIPTOR.into(), &wrong_size).is_err());
+
+    // Wrong-thread guard must fail closed on cross-thread read/release.
+    let cross_thread = DynCom::create_native_struct(TEST_POD_DESCRIPTOR.into(), None).unwrap();
+    let err = std::thread::spawn(move || {
+      let read_err = cross_thread.snapshot_bytes().unwrap_err();
+      let rel_err = cross_thread.release().unwrap_err();
+      (read_err, rel_err)
+    })
+    .join()
+    .unwrap();
+    assert!(err.0.reason.contains("owning thread"), "{}", err.0.reason);
+    assert!(err.1.reason.contains("owning thread"), "{}", err.1.reason);
   }
 
   #[test]

@@ -939,6 +939,55 @@ pub fn write_com_runtime_stub(output: &Path) {
     fs::write(
         package.join("com.d.ts"),
         r#"declare const dynComImplementationBrand: unique symbol;
+declare const dynComHandleBrand: unique symbol;
+
+export type DynComHandle<Tag extends string> = bigint & {
+  readonly [dynComHandleBrand]: Tag;
+};
+export type DynComHandleInput<Tag extends string> =
+  | DynComHandle<Tag>
+  | (bigint & { readonly [dynComHandleBrand]?: never })
+  | (number & { readonly [dynComHandleBrand]?: never });
+export type HANDLE = DynComHandle<'HANDLE'>;
+export type HWND = DynComHandle<'HWND'>;
+export type HACCEL = DynComHandle<'HACCEL'>;
+export type HBITMAP = DynComHandle<'HBITMAP'>;
+export type HBRUSH = DynComHandle<'HBRUSH'>;
+export type HCURSOR = DynComHandle<'HCURSOR'>;
+export type HDC = DynComHandle<'HDC'>;
+export type HDESK = DynComHandle<'HDESK'>;
+export type HDWP = DynComHandle<'HDWP'>;
+export type HENHMETAFILE = DynComHandle<'HENHMETAFILE'>;
+export type HFILE = DynComHandle<'HFILE'>;
+export type HFONT = DynComHandle<'HFONT'>;
+export type HGDIOBJ = DynComHandle<'HGDIOBJ'>;
+export type HGLOBAL = DynComHandle<'HGLOBAL'>;
+export type HHOOK = DynComHandle<'HHOOK'>;
+export type HICON = DynComHandle<'HICON'>;
+export type HIMAGELIST = DynComHandle<'HIMAGELIST'>;
+export type HINSTANCE = DynComHandle<'HINSTANCE'>;
+export type HKEY = DynComHandle<'HKEY'>;
+export type HKL = DynComHandle<'HKL'>;
+export type HLOCAL = DynComHandle<'HLOCAL'>;
+export type HMENU = DynComHandle<'HMENU'>;
+export type HMETAFILE = DynComHandle<'HMETAFILE'>;
+export type HMODULE = DynComHandle<'HMODULE'>;
+export type HMONITOR = DynComHandle<'HMONITOR'>;
+export type HPALETTE = DynComHandle<'HPALETTE'>;
+export type HPEN = DynComHandle<'HPEN'>;
+export type HRAWINPUT = DynComHandle<'HRAWINPUT'>;
+export type HRGN = DynComHandle<'HRGN'>;
+export type HRSRC = DynComHandle<'HRSRC'>;
+export type HTHEME = DynComHandle<'HTHEME'>;
+export type HWINSTA = DynComHandle<'HWINSTA'>;
+export type SC_HANDLE = DynComHandle<'SC_HANDLE'>;
+export type SERVICE_STATUS_HANDLE = DynComHandle<'SERVICE_STATUS_HANDLE'>;
+export type DPI_AWARENESS_CONTEXT = DynComHandle<'DPI_AWARENESS_CONTEXT'>;
+export type HwndInput = DynComHandleInput<'HWND'> | Buffer | Uint8Array;
+export type HgdiobjInput = DynComHandleInput<'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'>;
+export type HmoduleInput = DynComHandleInput<'HMODULE' | 'HINSTANCE'>;
+export declare function asHwnd(value: HwndInput): HWND;
+export declare function asHandle<Tag extends string>(value: bigint | number): DynComHandle<Tag>;
 
 export declare class WinGuid {
   private constructor();
@@ -952,13 +1001,40 @@ export declare class DynWinRtValue {
   private readonly __dynWinRtValueBrand: never;
   isNull(): boolean;
 }
+export declare class DynComOwnedHandle<Tag extends string = string> {
+  private constructor();
+  private readonly __dynComOwnedHandleBrand: never;
+  readonly value: DynComHandle<Tag>;
+  release(): void;
+}
 export declare class DynComNativeStruct {
   private constructor();
   private readonly __dynComNativeStructBrand: never;
+  readonly byteSize: number;
+  readonly isReleased: boolean;
+  toBytes(): Buffer;
+  clone(): DynComNativeStruct;
+  release(): void;
 }
 export declare class DynComNativeStructArray {
   private constructor();
   private readonly __dynComNativeStructArrayBrand: never;
+  readonly length: number;
+  readonly byteSize: number;
+  readonly isReleased: boolean;
+  at(index: number): DynComNativeStruct;
+  toBytes(): Buffer;
+  release(): void;
+}
+export declare class DynComNativeUnion {
+  private constructor();
+  private readonly __dynComNativeUnionBrand: never;
+  readonly byteSize: number;
+  readonly isReleased: boolean;
+  readonly activeField: string | null;
+  toBytes(): Buffer;
+  clone(): DynComNativeUnion;
+  release(): void;
 }
 "#,
     )
@@ -971,26 +1047,38 @@ pub fn write_com_unsafe_raw_runtime_stub(output: &Path) {
         .join("node_modules")
         .join("@microsoft")
         .join("dynwinrt");
-    fs::create_dir_all(&package).expect("create COM unsafe raw runtime stub");
+    fs::create_dir_all(&package).expect("create COM unsafe runtime stub");
     fs::write(
         package.join("package.json"),
         r#"{
   "name": "@microsoft/dynwinrt",
   "version": "0.0.0",
   "exports": {
+    "./com/unsafe": {
+      "types": "./com-unsafe.d.ts"
+    },
     "./com/unsafe/raw": {
-      "types": "./com-unsafe-raw.d.ts"
+      "types": "./com-unsafe.d.ts"
     }
   }
 }"#,
     )
-    .expect("write COM unsafe raw package stub");
+    .expect("write COM unsafe package stub");
     fs::write(
-        package.join("com-unsafe-raw.d.ts"),
+        package.join("com-unsafe.d.ts"),
         r#"export declare class WinGuid {
   private constructor();
   private readonly __winGuidBrand: never;
   static parse(guid: string): WinGuid;
+}
+export interface DynComError extends Error {
+  readonly hresult?: number;
+  readonly code?: string;
+  readonly stage?: string;
+}
+export interface ComInterfaceType<T> {
+  readonly IID: WinGuid;
+  _fromNative(value: unknown): T;
 }
 export declare class DynWinRtValue {
   private constructor();
@@ -1020,5 +1108,5 @@ export declare class DynComRawOwnedComPointer {
 }
 "#,
     )
-    .expect("write COM unsafe raw runtime declarations");
+    .expect("write COM unsafe runtime declarations");
 }

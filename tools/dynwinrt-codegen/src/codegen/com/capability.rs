@@ -3534,7 +3534,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,
@@ -4104,6 +4103,7 @@ mod tests {
         );
         input.native_array = Some(RawArrayRelation {
             count_param_index: Some(1),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -4462,6 +4462,7 @@ mod tests {
         );
         caller_buffer.native_array = Some(RawArrayRelation {
             count_param_index: Some(1),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Bytes,
             two_call: false,

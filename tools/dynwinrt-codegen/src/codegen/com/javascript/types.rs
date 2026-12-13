@@ -6,9 +6,10 @@ use super::super::ir::{
     NativePodFieldType, NativePodInitializer, NativePodLayout, NativePodScalar,
     NativeUnionArchitectureLayout, NativeUnionFieldType, NativeUnionLayout, PointerAliasKind,
     ProjectedComResult, ResultConversion, SafeArrayElement, StringEncoding,
+    is_known_branded_handle_name,
 };
 #[cfg(test)]
-use super::super::ir::{NativePodField, NativeUnionField};
+use super::super::ir::{NativePodField, NativePodFieldSemantics, NativeUnionField};
 
 pub(super) fn abi_type_js(typ: &ComType) -> String {
     match typ {
@@ -110,8 +111,23 @@ fn safe_array_element_name(element: SafeArrayElement) -> &'static str {
     }
 }
 
+pub(super) fn handle_input_type_dts(name: &str) -> String {
+    match name {
+        "HWND" => "HwndInput".into(),
+        "HGDIOBJ" => "HgdiobjInput".into(),
+        "HMODULE" | "HINSTANCE" => "HmoduleInput".into(),
+        _ if is_known_branded_handle_name(name) => format!("DynComHandleInput<'{name}'>"),
+        _ => name.into(),
+    }
+}
+
 pub(super) fn input_type_dts(typ: &ComType) -> String {
     match typ {
+        ComType::PointerAlias {
+            name,
+            kind: PointerAliasKind::HandleValue,
+            ..
+        } if is_known_branded_handle_name(name) => handle_input_type_dts(name),
         ComType::PointerAlias {
             name,
             kind: PointerAliasKind::HandleValue,
@@ -187,7 +203,14 @@ pub(super) fn result_type_dts(result: &ProjectedComResult) -> String {
         ResultConversion::Value | ResultConversion::BorrowedHandle | ResultConversion::HString => {
             type_dts(&result.typ)
         }
-        ResultConversion::OwnedHandle(_) => "DynComOwnedHandle".into(),
+        ResultConversion::OwnedHandle(_) => match &result.typ {
+            ComType::PointerAlias {
+                name,
+                kind: PointerAliasKind::HandleValue,
+                ..
+            } if is_known_branded_handle_name(name) => format!("DynComOwnedHandle<'{name}'>"),
+            _ => "DynComOwnedHandle".into(),
+        },
         ResultConversion::Buffer => "Buffer".into(),
         ResultConversion::PlainArray => {
             let ComType::TypedBuffer { element } = &result.typ else {
@@ -295,13 +318,13 @@ pub(super) fn wrap_arg_js(typ: &ComType, variable: &str) -> String {
         ComType::PointerAlias {
             kind: PointerAliasKind::HandleValue,
             ..
-        } => format!("DynCom.pointer(DynCom.handleValue({variable}))"),
+        } => format!("DynCom.pointer(_nonHwndHandleValue({variable}))"),
         ComType::NativePod { layout } | ComType::NativePodPointer { layout } => format!(
-            "DynCom.nativeStruct({}, {variable})",
+            "DynCom.nativeStruct({}, _unwrapNativeStruct({variable}))",
             native_pod_layout_js(layout)
         ),
         ComType::NativeUnionPointer { layout } => format!(
-            "DynCom.nativeUnion({}, {variable})",
+            "DynCom.nativeUnion({}, _unwrapNativeUnion({variable}))",
             native_union_layout_js(layout)
         ),
         ComType::Variant => format!("DynCom.variant({variable})"),
@@ -324,7 +347,7 @@ pub(super) fn wrap_arg_js(typ: &ComType, variable: &str) -> String {
         },
         ComType::TypedBuffer { element } => match element.as_ref() {
             ComType::NativePod { layout } => format!(
-                "DynCom.nativeStructBuffer({}, {variable})",
+                "DynCom.nativeStructBuffer({}, _unwrapNativeStructArray({variable}))",
                 native_pod_layout_js(layout)
             ),
             _ => format!("DynCom.buffer({variable})"),
@@ -422,19 +445,19 @@ pub(super) fn unwrap_callback_arg_js(typ: &ComType, expression: &str) -> String 
         ComType::Bstr => format!("DynCom.copyCallbackBstr({expression})"),
         ComType::GuidPointer => format!("DynCom.copyCallbackGuid({expression})"),
         ComType::NativePod { layout } => format!(
-            "create{}(DynCom.nativeStructBytes({}, {expression}).bytes)",
+            "{}._fromNative(DynCom.nativeStructBytes({}, {expression}))",
             layout.name,
             native_pod_layout_js(layout)
         ),
         ComType::NativePodPointer { layout } => format!(
-            "{expression}.isNull() ? null : create{}(DynCom.nativeStructBytes({}, {expression}).bytes)",
+            "{expression}.isNull() ? null : {}._fromNative(DynCom.nativeStructBytes({}, {expression}))",
             layout.name,
             native_pod_layout_js(layout)
         ),
         ComType::TypedBuffer { element } => match element.as_ref() {
             ComType::NativePod { layout } => {
                 format!(
-                    "create{}Array(DynCom.takeBuffer({expression}))",
+                    "{}Array.fromBytes(DynCom.takeBuffer({expression}))",
                     layout.name
                 )
             }
@@ -488,7 +511,8 @@ fn unwrap_value_js(typ: &ComType, expression: &str) -> String {
         }
         ComType::Bstr => unreachable!("BSTR outputs require the BSTR result conversion"),
         ComType::NativePod { layout } | ComType::NativePodPointer { layout } => format!(
-            "DynCom.nativeStructBytes({}, {expression})",
+            "{}._fromNative(DynCom.nativeStructBytes({}, {expression}))",
+            layout.name,
             native_pod_layout_js(layout)
         ),
         ComType::NativeUnionPointer { .. } => {
@@ -553,8 +577,9 @@ fn unwrap_array_result_js(
         }
         ComType::Guid => format!("Array.from(DynCom.takeGuidArray({expression}))"),
         ComType::NativePod { layout } => format!(
-            "Array.from(DynCom.takeNativeStructArray({expression}, {}))",
-            native_pod_layout_js(layout)
+            "Array.from(DynCom.takeNativeStructArray({expression}, {}), (v) => {}._fromNative(v))",
+            native_pod_layout_js(layout),
+            layout.name
         ),
         ComType::ManagedInterface { .. } => {
             format!("Array.from(DynCom.takeComArray({expression}))")
@@ -894,12 +919,14 @@ mod tests {
                     offset: 0,
                     count: 1,
                     typ: NativePodFieldType::Scalar(NativePodScalar::U32),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
                 NativePodField {
                     name: "parts".into(),
                     offset: 4,
                     count: 2,
                     typ: NativePodFieldType::Scalar(NativePodScalar::U16),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
             ],
         };
@@ -910,6 +937,8 @@ mod tests {
             x86: architecture.clone(),
             x64: architecture.clone(),
             arm64: architecture,
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         }
     }
 
@@ -922,11 +951,13 @@ mod tests {
                     name: "integer".into(),
                     count: 1,
                     typ: NativeUnionFieldType::Scalar(NativePodScalar::U64),
+                    semantics: NativePodFieldSemantics::Scalar,
                 },
                 NativeUnionField {
                     name: "pointer".into(),
                     count: 1,
                     typ: NativeUnionFieldType::Pointer,
+                    semantics: NativePodFieldSemantics::Pointer,
                 },
             ],
         };
@@ -936,6 +967,8 @@ mod tests {
             x86: architecture.clone(),
             x64: architecture.clone(),
             arm64: architecture,
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         }
     }
 
@@ -947,7 +980,7 @@ mod tests {
         assert!(abi_type_js(&typ).starts_with("DynCom.nativeStructType("));
         assert_eq!(type_dts(&typ), "POD");
         assert!(wrap_arg_js(&typ, "value").starts_with("DynCom.nativeStruct("));
-        assert!(unwrap_value_js(&typ, "result").starts_with("DynCom.nativeStructBytes("));
+        assert!(unwrap_value_js(&typ, "result").contains("DynCom.nativeStructBytes("));
         let descriptor = native_pod_descriptor_js(match &typ {
             ComType::NativePod { layout } => layout,
             _ => unreachable!(),

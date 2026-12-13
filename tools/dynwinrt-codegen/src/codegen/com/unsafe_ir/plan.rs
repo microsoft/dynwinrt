@@ -813,7 +813,11 @@ fn build_manual_method_plan(
                 param_reasons.dedup();
                 let fixed_element_count = match &param.typ.native_type {
                     RawNativeType::FixedArray { count, .. } => Some(*count),
-                    _ => param.native_array_count_const,
+                    _ => param
+                        .native_array
+                        .as_ref()
+                        .and_then(|relation| relation.count_const)
+                        .filter(|&count| count > 0),
                 };
                 let element_layouts = convert_layouts(buffer_element_layouts(&param.typ));
                 (
@@ -1227,7 +1231,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,

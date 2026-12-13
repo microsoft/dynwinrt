@@ -21,6 +21,7 @@ from dynwinrt.com import (
     DynComStatStg,
     DynComStgMedium,
     DynComVariant,
+    HWND,
     from_capsule,
     get_error_info,
     project_as,
@@ -78,7 +79,7 @@ from com import (
 )
 
 
-def check_taskbar_and_dialogs(hwnd: int) -> None:
+def check_taskbar_and_dialogs(hwnd: HWND) -> None:
     with TaskbarList(CLSCTX_INPROC_SERVER) as tb:
         assert_type(tb.supports(ITaskbarList3), bool)
         assert_type(tb.try_as(ITaskbarList4), ITaskbarList4 | None)
@@ -175,7 +176,7 @@ def check_dispatch_wic_infra_interop(
     ei: IErrorInfo,
     enum_str: IEnumString,
     init_win: IInitializeWithWindow,
-    hwnd: int,
+    hwnd: HWND,
 ) -> None:
     ids: list[int] = dispatch.get_ids_of_names(
         "00000000-0000-0000-0000-000000000000", ["loadXML"], 0

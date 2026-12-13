@@ -2695,7 +2695,6 @@ mod tests {
             optional: false,
             const_attribute: true,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,
@@ -2716,7 +2715,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,
@@ -2776,7 +2774,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,
@@ -2821,6 +2818,7 @@ mod tests {
         let mut array_iid = raw_guid_param("iid", 1);
         array_iid.native_array = Some(crate::com_metadata::RawArrayRelation {
             count_param_index: Some(0),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -2860,7 +2858,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: None,
             free_with: None,
             safe_array_evidence: None,
@@ -2873,6 +2870,7 @@ mod tests {
         ]);
         in_out.native_array = Some(crate::com_metadata::RawArrayRelation {
             count_param_index: Some(2),
+            count_const: None,
             actual_length_param_index: None,
             unit: RawCountUnit::Elements,
             two_call: false,
@@ -2907,7 +2905,6 @@ mod tests {
             optional: false,
             const_attribute: false,
             native_array: None,
-            native_array_count_const: None,
             string_pointer_array: Some(crate::com_metadata::RawStringPointerArray {
                 encoding: RawStringEncoding::Utf16,
                 pointer_depth: 1,

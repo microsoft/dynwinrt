@@ -712,7 +712,7 @@ def test_lazy_index_isolation_and_readonly_support(generated_unsafe_pkg: Path) -
         (generated_unsafe_pkg / "com" / "unsafe" / "support.json").read_text(encoding="utf-8")
     )
     expected_schema = support_doc["schemaVersion"]
-    assert isinstance(expected_schema, int) and expected_schema >= 13
+    assert expected_schema == 14
 
     sup = cu.ID3DBlobUnsafe.support
     assert sup["schemaVersion"] == expected_schema
@@ -2527,7 +2527,7 @@ def test_emitted_wheel_installs_imports_and_exposes_support_json(
         (generated_unsafe_pkg / "com" / "unsafe" / "support.json").read_text(encoding="utf-8")
     )
     expected_schema = support_doc["schemaVersion"]
-    assert isinstance(expected_schema, int) and expected_schema >= 13
+    assert expected_schema == 14
 
     probe = f"""
 import importlib.resources

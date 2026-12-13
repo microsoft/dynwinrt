@@ -32,7 +32,7 @@ pub use python::{
     render_py_unsafe_interface_plan, render_py_unsafe_runtime_files, validate_py_unsafe_supports,
 };
 
-pub const UNSAFE_SUPPORT_SCHEMA_VERSION: u32 = 13;
+pub const UNSAFE_SUPPORT_SCHEMA_VERSION: u32 = 14;
 
 #[derive(Debug, Clone)]
 pub struct UnsafeGeneratedOutput {
@@ -233,6 +233,8 @@ pub struct UnsafeStrategyRequirement {
     pub direction: Option<String>,
     pub nullable: Option<bool>,
     pub pointee_layouts: Option<BTreeMap<String, Option<UnsafeNativeLayout>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_element_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_modes: Option<Vec<String>>,
 }
