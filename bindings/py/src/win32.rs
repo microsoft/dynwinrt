@@ -4851,7 +4851,9 @@ impl DynWin32Unsafe {
                     storage,
                     base_offset,
                     ..
-                }) => AddrSource::SubView(Arc::clone(storage), *base_offset),
+                }) if matches!(&*value.value, dynwinrt::win32::Value::Pointer(_)) => {
+                    AddrSource::SubView(Arc::clone(storage), *base_offset)
+                }
                 _ => AddrSource::None,
             }
         };

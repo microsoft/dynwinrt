@@ -14,11 +14,12 @@ from _helpers import setup_generated_imports
 
 
 def check_lazy_dll_loading_in_fresh_subprocess(generated_root: Path) -> None:
-    """Importing Winsock, GDI+, and MediaFoundation generated modules must load ZERO subsystem DLLs
-    and trigger ZERO subsystem startup calls."""
+    """Importing Winsock, GDI+, and MediaFoundation generated modules must load ZERO subsystem DLLs,
+    trigger ZERO subsystem startup calls, bind ZERO Win32 plans, and avoid eager importlib.metadata/_socket imports."""
     probe = r"""
 import ctypes
 from ctypes import wintypes
+import sys
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -28,6 +29,8 @@ dlls = ("ws2_32.dll", "gdiplus.dll", "mfplat.dll")
 before = {dll: bool(kernel32.GetModuleHandleW(dll)) for dll in dlls}
 assert not before["gdiplus.dll"], f"Fresh Python unexpectedly preloaded gdiplus.dll: {before}"
 assert not before["mfplat.dll"], f"Fresh Python unexpectedly preloaded mfplat.dll: {before}"
+assert "importlib.metadata" not in sys.modules, "Fresh Python unexpectedly preloaded importlib.metadata"
+assert "_socket" not in sys.modules, "Fresh Python unexpectedly preloaded _socket"
 
 def assert_winsock_uninitialized(stage: str) -> None:
     # CPython's python3X.dll statically links ws2_32.dll on Windows, so check
@@ -36,12 +39,19 @@ def assert_winsock_uninitialized(stage: str) -> None:
         ws = ctypes.WinDLL("ws2_32")
         ws.socket.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
         ws.socket.restype = ctypes.c_size_t
+        ws.closesocket.argtypes = [ctypes.c_size_t]
+        ws.closesocket.restype = ctypes.c_int
         ws.WSAGetLastError.argtypes = []
         ws.WSAGetLastError.restype = ctypes.c_int
         invalid_socket = ctypes.c_size_t(-1).value
         sock = ws.socket(2, 1, 6)
         err = ws.WSAGetLastError()
-        assert sock == invalid_socket and err == 10093, (
+        if sock != invalid_socket:
+            ws.closesocket(sock)
+            raise AssertionError(
+                f"Winsock unexpectedly initialized at {stage}: socket={sock}, err={err}"
+            )
+        assert err == 10093, (
             f"Winsock unexpectedly initialized at {stage}: socket={sock}, err={err}"
         )
 
@@ -49,19 +59,86 @@ assert_winsock_uninitialized("before import")
 
 import dynwinrt
 import dynwinrt.com
-import dynwinrt.win32
-import win32.windows.win32.networking.win_sock as win_sock
-import win32.windows.win32.graphics.gdi_plus as gdi_plus
-import win32.windows.win32.media.media_foundation as media_foundation
+import dynwinrt.win32 as win32_mod
+import dynwinrt.win32.abi as win32_abi
 
-# Access exported symbols (triggering PEP 562 lazy module load) without calling init_*
-_ = (
-    win_sock.init_winsock,
-    win_sock.socket,
-    gdi_plus.init_gdi_plus,
-    gdi_plus.gdip_create_bitmap_from_scan0,
-    media_foundation.init_media_foundation,
-    media_foundation.mf_get_timer_periodicity,
+# Guard plan binding and subsystem startup before importing generated modules
+# (mirrors tests/e2e/runners/win32/subsystems.mjs).
+orig_bind = win32_abi.bind
+orig_fn = win32_abi.DynWin32Function
+orig_win32 = win32_mod.DynWin32
+importing = True
+bind_calls = 0
+init_calls = 0
+subsystem_initializers = frozenset({
+    "initialize_winsock",
+    "initialize_gdi_plus",
+    "initialize_media_foundation",
+})
+
+def guarded_bind(*args, **kwargs):
+    global bind_calls
+    bind_calls += 1
+    assert not importing, "Namespace import must not call dynwinrt.win32.abi.bind"
+    return orig_bind(*args, **kwargs)
+
+class _GuardedFnMeta(type):
+    def __getattr__(cls, name):
+        return getattr(orig_fn, name)
+
+class GuardedDynWin32Function(metaclass=_GuardedFnMeta):
+    @staticmethod
+    def bind(*args, **kwargs):
+        global bind_calls
+        bind_calls += 1
+        assert not importing, "Namespace import must not call DynWin32Function.bind"
+        return orig_fn.bind(*args, **kwargs)
+
+class _GuardedWin32Meta(type):
+    def __getattr__(cls, name):
+        target = getattr(orig_win32, name)
+        if name in subsystem_initializers:
+            def _wrapped(*args, **kwargs):
+                global init_calls
+                init_calls += 1
+                assert not importing, f"Namespace import must not call DynWin32.{name}"
+                return target(*args, **kwargs)
+            return _wrapped
+        return target
+
+class GuardedDynWin32(metaclass=_GuardedWin32Meta):
+    pass
+
+win32_abi.bind = guarded_bind
+win32_abi.DynWin32Function = GuardedDynWin32Function
+win32_mod.DynWin32 = GuardedDynWin32
+try:
+    import win32.windows.win32.networking.win_sock as win_sock
+    import win32.windows.win32.graphics.gdi_plus as gdi_plus
+    import win32.windows.win32.media.media_foundation as media_foundation
+
+    # Access exported symbols (triggering PEP 562 lazy module load) without calling init_*
+    _ = (
+        win_sock.init_winsock,
+        win_sock.socket,
+        gdi_plus.init_gdi_plus,
+        gdi_plus.gdip_create_bitmap_from_scan0,
+        media_foundation.init_media_foundation,
+        media_foundation.mf_get_timer_periodicity,
+    )
+finally:
+    importing = False
+    win32_abi.bind = orig_bind
+    win32_abi.DynWin32Function = orig_fn
+    win32_mod.DynWin32 = orig_win32
+
+assert bind_calls == 0, f"Namespace import unexpectedly bound {bind_calls} Win32 plans"
+assert init_calls == 0, f"Namespace import unexpectedly called {init_calls} subsystem initializers"
+assert "importlib.metadata" not in sys.modules, (
+    "Importing dynwinrt / Win32 modules eagerly imported importlib.metadata"
+)
+assert "_socket" not in sys.modules, (
+    "Importing dynwinrt / Win32 modules eagerly imported _socket"
 )
 
 after = {dll: bool(kernel32.GetModuleHandleW(dll)) for dll in dlls}
