@@ -149,9 +149,9 @@ fn win32_older_manifest_versions_fail_closed_without_mutation() {
     let manifest_path = output.join(r"win32\.dynwinrt-win32-manifest.json");
     let current: serde_json::Value =
         serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-    assert_eq!(current["version"], 3);
+    assert_eq!(current["version"], 4);
 
-    for older_version in [1_u32, 2_u32] {
+    for older_version in [1_u32, 2_u32, 3_u32] {
         let mut stale = current.clone();
         stale["version"] = older_version.into();
         if older_version == 1 {
@@ -167,7 +167,7 @@ fn win32_older_manifest_versions_fail_closed_without_mutation() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(
             stderr.contains(&format!(
-                "Unsupported Win32 generation manifest version {older_version} (expected 3)"
+                "Unsupported Win32 generation manifest version {older_version} (expected 4)"
             )),
             "v{older_version}: {stderr}"
         );

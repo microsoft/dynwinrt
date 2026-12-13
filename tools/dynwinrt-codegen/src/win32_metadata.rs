@@ -220,7 +220,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             .map(str::to_owned)
             .map_err(|_| "win32.metadata: invalid UTF-8 in #Strings entry".to_string())
     };
-    let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
+    fn blob_slice<'a>(heap: &'a [u8], offset: usize) -> Result<&'a [u8], String> {
         let tail = heap
             .get(offset..)
             .ok_or_else(|| "win32.metadata: #Blob heap index out of bounds".to_string())?;
@@ -251,10 +251,11 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         let end = header_len
             .checked_add(len)
             .ok_or_else(|| "win32.metadata: #Blob entry length overflow".to_string())?;
-        let payload = tail
-            .get(header_len..end)
-            .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())?;
-        Ok(payload.to_vec())
+        tail.get(header_len..end)
+            .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())
+    }
+    let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
+        blob_slice(heap, offset).map(<[u8]>::to_vec)
     };
     let err = |reason: &str| format!("win32.metadata: {reason}");
 
@@ -632,6 +633,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let mut module_table: Option<(usize, usize)> = None;
     let mut type_ref_table: Option<(usize, usize)> = None;
     let mut type_def_table: Option<(usize, usize)> = None;
+    let mut field_table: Option<(usize, usize)> = None;
+    let mut constant_table: Option<(usize, usize)> = None;
+    let mut custom_attribute_table: Option<(usize, usize)> = None;
     let mut module_ref_table: Option<(usize, usize)> = None;
     let mut assembly_table: Option<(usize, usize)> = None;
     let mut assembly_ref_table: Option<(usize, usize)> = None;
@@ -656,6 +660,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             0x00 => module_table = Some((table_cursor, row_width)),
             0x01 => type_ref_table = Some((table_cursor, row_width)),
             0x02 => type_def_table = Some((table_cursor, row_width)),
+            0x04 => field_table = Some((table_cursor, row_width)),
+            0x0B => constant_table = Some((table_cursor, row_width)),
+            0x0C => custom_attribute_table = Some((table_cursor, row_width)),
             0x1A => module_ref_table = Some((table_cursor, row_width)),
             0x20 => assembly_table = Some((table_cursor, row_width)),
             0x23 => assembly_ref_table = Some((table_cursor, row_width)),
@@ -747,6 +754,44 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             let name_idx = read_index(tables, row_offset, string_index_size)
                 .ok_or_else(|| err("truncated ModuleRef.Name index"))?;
             let _ = read_cstr(heap, name_idx)?;
+        }
+    }
+
+    // Validate all Field.Name/#Blob Field.Signature, Constant.Value, and
+    // CustomAttribute.Value #Blob entries up front so `windows_metadata::File::blob()`
+    // cannot panic on out-of-bounds offsets, truncated compressed lengths, or
+    // entries extending past the #Blob stream.
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (field_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x04] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 2, string_index_size)
+                .ok_or_else(|| err("truncated Field.Name index"))?;
+            let sig_idx = read_index(tables, row_offset + 2 + string_index_size, blob_index_size)
+                .ok_or_else(|| err("truncated Field.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (constant_table, blobs_heap) {
+        for row in 0..row_counts[0x0B] {
+            let row_offset = offset + row * width;
+            let value_idx = read_index(tables, row_offset + 2 + has_constant, blob_index_size)
+                .ok_or_else(|| err("truncated Constant.Value index"))?;
+            let _ = blob_slice(blobs, value_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (custom_attribute_table, blobs_heap) {
+        for row in 0..row_counts[0x0C] {
+            let row_offset = offset + row * width;
+            let value_idx = read_index(
+                tables,
+                row_offset + has_custom_attribute + custom_attribute_type,
+                blob_index_size,
+            )
+            .ok_or_else(|| err("truncated CustomAttribute.Value index"))?;
+            let _ = blob_slice(blobs, value_idx)?;
         }
     }
 
@@ -1296,7 +1341,7 @@ pub struct RawArchitectures {
 }
 
 impl RawArchitectures {
-    fn all() -> Self {
+    pub const fn all() -> Self {
         Self {
             x86: true,
             x64: true,
@@ -1438,11 +1483,48 @@ pub struct RawFunction {
     pub evidence: Option<Arc<RawFunctionEvidence>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawHandleConstant {
+    Signed(i64),
+    Unsigned(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RawConstantValue {
+    Bool(bool),
+    I8(i8),
+    U8(u8),
+    I16(i16),
+    U16(u16),
+    I32(i32),
+    U32(u32),
+    I64(i64),
+    U64(u64),
+    Isize(i64),
+    Usize(u64),
+    F32Bits(u32),
+    F64Bits(u64),
+    String(String),
+    Handle {
+        namespace: String,
+        name: String,
+        value: RawHandleConstant,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawConstant {
+    pub name: String,
+    pub value: RawConstantValue,
+    pub architectures: RawArchitectures,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawApis {
     pub namespace: String,
     pub class_name: String,
     pub functions: Vec<RawFunction>,
+    pub constants: Vec<RawConstant>,
 }
 
 pub fn has_flat_functions(
@@ -1460,11 +1542,41 @@ pub fn parse_apis(winmd_paths: &str, namespace: &str, class_name: &str) -> Optio
         .methods()
         .filter_map(|method| parse_function(&index, namespace, class_name, &method))
         .collect::<Vec<_>>();
+    let constants = parse_container_constants(&index, &definition);
     (!functions.is_empty()).then(|| RawApis {
         namespace: namespace.to_string(),
         class_name: class_name.to_string(),
         functions,
+        constants,
     })
+}
+
+pub fn parse_all_apis(winmd_paths: &str) -> Option<Vec<RawApis>> {
+    let index = MetadataContext::load(winmd_paths).ok()?;
+    let mut containers = std::collections::BTreeMap::<(String, String), RawApis>::new();
+    for definition in index.all() {
+        let namespace = definition.namespace().to_string();
+        let container = definition.name().to_string();
+        let functions = definition
+            .methods()
+            .filter_map(|method| parse_function(&index, &namespace, &container, &method))
+            .collect::<Vec<_>>();
+        if functions.is_empty() {
+            continue;
+        }
+        let constants = parse_container_constants(&index, &definition);
+        let entry = containers
+            .entry((namespace.clone(), container.clone()))
+            .or_insert_with(|| RawApis {
+                namespace,
+                class_name: container,
+                functions: Vec::new(),
+                constants: Vec::new(),
+            });
+        entry.functions.extend(functions);
+        entry.constants.extend(constants);
+    }
+    Some(containers.into_values().collect())
 }
 
 pub fn parse_all_functions(winmd_paths: &str) -> Option<Vec<RawFunction>> {
@@ -1480,6 +1592,468 @@ pub fn parse_all_functions(winmd_paths: &str) -> Option<Vec<RawFunction>> {
         );
     }
     Some(functions)
+}
+
+fn parse_container_constants(
+    index: &MetadataContext,
+    definition: &reader::TypeDef,
+) -> Vec<RawConstant> {
+    let mut raw = Vec::new();
+    for field in definition.fields() {
+        if let Some(constant) = parse_constant_field(index, &field) {
+            raw.push(constant);
+        }
+    }
+    // Deduplicate identical constants across architecture variants and fail closed
+    // (drop the name completely) if two x64/arm64-applicable entries disagree.
+    let mut by_name = std::collections::BTreeMap::<String, Option<RawConstant>>::new();
+    for constant in raw {
+        if !constant.architectures.x64 || !constant.architectures.arm64 {
+            continue;
+        }
+        match by_name.get_mut(&constant.name) {
+            None => {
+                by_name.insert(constant.name.clone(), Some(constant));
+            }
+            Some(slot) => {
+                if let Some(existing) = slot.as_ref()
+                    && existing.value != constant.value
+                {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    by_name.into_values().flatten().collect()
+}
+
+fn parse_constant_field(index: &MetadataContext, field: &reader::Field) -> Option<RawConstant> {
+    let flags = field.flags();
+    if !flags.contains(windows_metadata::FieldAttributes::Public)
+        || !flags.contains(windows_metadata::FieldAttributes::Static)
+    {
+        return None;
+    }
+    let name = field.name();
+    if name.is_empty() || name == "value__" {
+        return None;
+    }
+    let arch = architectures(field);
+    if !arch.x64 || !arch.arm64 {
+        return None;
+    }
+
+    if let Some(constant) = field.constant() {
+        let value = parse_ecma_constant(index, field, &constant)?;
+        return Some(RawConstant {
+            name: name.to_string(),
+            value,
+            architectures: arch,
+        });
+    }
+
+    if let Some(attribute) = field.find_attribute("ConstantAttribute") {
+        let bytes = drain_blob(attribute.blob(2));
+        let raw_text = decode_constant_attribute_blob(&bytes)?;
+        let value = parse_constant_attribute(index, field, &raw_text)?;
+        return Some(RawConstant {
+            name: name.to_string(),
+            value,
+            architectures: arch,
+        });
+    }
+
+    None
+}
+
+fn drain_blob(mut blob: reader::Blob<'_>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(blob.len());
+    while !blob.is_empty() {
+        bytes.push(blob.read_u8());
+    }
+    bytes
+}
+
+fn read_compressed_u32(bytes: &[u8], cursor: &mut usize) -> Option<usize> {
+    let &b0 = bytes.get(*cursor)?;
+    if (b0 & 0x80) == 0 {
+        *cursor += 1;
+        Some(usize::from(b0))
+    } else if (b0 & 0xC0) == 0x80 {
+        let &b1 = bytes.get(*cursor + 1)?;
+        *cursor += 2;
+        Some(((usize::from(b0 & 0x3F)) << 8) | usize::from(b1))
+    } else if (b0 & 0xE0) == 0xC0 {
+        let tail = bytes.get(*cursor + 1..*cursor + 4)?;
+        *cursor += 4;
+        Some(
+            ((usize::from(b0 & 0x1F)) << 24)
+                | (usize::from(tail[0]) << 16)
+                | (usize::from(tail[1]) << 8)
+                | usize::from(tail[2]),
+        )
+    } else {
+        None
+    }
+}
+
+/// Validates the full ECMA-335 field-signature byte shape (prolog `0x06`,
+/// optional `CMOD_REQD`/`CMOD_OPT` modifiers with in-bounds TypeDefOrRef tokens,
+/// and exact primitive or `VALUETYPE`/`CLASS` TypeDef/TypeRef token with no
+/// trailing bytes) before invoking `field.ty()`.
+fn field_signature_valid(index: &MetadataContext, field: &reader::Field) -> bool {
+    let bytes = drain_blob(field.blob(2));
+    let file_pos = field.to_row().file;
+    let mut cursor = 0usize;
+    if bytes.get(cursor) != Some(&0x06) {
+        return false;
+    }
+    cursor += 1;
+    while matches!(bytes.get(cursor), Some(0x1F | 0x20)) {
+        cursor += 1;
+        let Some(coded) = read_compressed_u32(&bytes, &mut cursor) else {
+            return false;
+        };
+        if !matches!(
+            index.decode_type_def_or_ref(file_pos, coded),
+            Ok(reader::TypeDefOrRef::TypeDef(_) | reader::TypeDefOrRef::TypeRef(_))
+        ) {
+            return false;
+        }
+    }
+    let Some(&tag) = bytes.get(cursor) else {
+        return false;
+    };
+    cursor += 1;
+    match tag {
+        // Supported 1-byte ECMA-335 primitive & string element types.
+        0x02..=0x0E | 0x18 | 0x19 => cursor == bytes.len(),
+        // ELEMENT_TYPE_VALUETYPE (0x11) / ELEMENT_TYPE_CLASS (0x12) + TypeDef/TypeRef token.
+        0x11 | 0x12 => {
+            let Some(coded) = read_compressed_u32(&bytes, &mut cursor) else {
+                return false;
+            };
+            if cursor != bytes.len() {
+                return false;
+            }
+            matches!(
+                index.decode_type_def_or_ref(file_pos, coded),
+                Ok(reader::TypeDefOrRef::TypeDef(_) | reader::TypeDefOrRef::TypeRef(_))
+            )
+        }
+        _ => false,
+    }
+}
+
+fn decode_ecma_constant_bytes(element_type: usize, bytes: &[u8]) -> Option<RawConstantValue> {
+    match element_type {
+        // ELEMENT_TYPE_BOOLEAN (0x02): 1-byte boolean (0 or 1).
+        0x02 => {
+            let &[byte] = bytes else { return None };
+            match byte {
+                0 => Some(RawConstantValue::Bool(false)),
+                1 => Some(RawConstantValue::Bool(true)),
+                _ => None,
+            }
+        }
+        // ELEMENT_TYPE_CHAR (0x03) / ELEMENT_TYPE_U2 (0x07): exact 2-byte UTF-16 code unit / u16.
+        0x03 | 0x07 => Some(RawConstantValue::U16(u16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I1 (0x04)
+        0x04 => Some(RawConstantValue::I8(i8::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U1 (0x05)
+        0x05 => Some(RawConstantValue::U8(u8::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I2 (0x06)
+        0x06 => Some(RawConstantValue::I16(i16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I4 (0x08)
+        0x08 => Some(RawConstantValue::I32(i32::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U4 (0x09)
+        0x09 => Some(RawConstantValue::U32(u32::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_I8 (0x0A)
+        0x0A => Some(RawConstantValue::I64(i64::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_U8 (0x0B)
+        0x0B => Some(RawConstantValue::U64(u64::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        // ELEMENT_TYPE_R4 (0x0C)
+        0x0C => {
+            let value = f32::from_le_bytes(bytes.try_into().ok()?);
+            value
+                .is_finite()
+                .then(|| RawConstantValue::F32Bits(value.to_bits()))
+        }
+        // ELEMENT_TYPE_R8 (0x0D)
+        0x0D => {
+            let value = f64::from_le_bytes(bytes.try_into().ok()?);
+            value
+                .is_finite()
+                .then(|| RawConstantValue::F64Bits(value.to_bits()))
+        }
+        // ELEMENT_TYPE_STRING (0x0E): even-length valid UTF-16LE payload.
+        0x0E => {
+            if bytes.len() % 2 != 0 {
+                return None;
+            }
+            let units = bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect::<Vec<_>>();
+            String::from_utf16(&units)
+                .ok()
+                .map(RawConstantValue::String)
+        }
+        _ => None,
+    }
+}
+
+/// Decodes an ECMA-335 II.23.3 CustomAttrib blob for `ConstantAttribute(string)`
+/// directly from its bounded byte slice without invoking `windows_metadata`'s
+/// panicking / unchecked blob readers.
+fn decode_constant_attribute_blob(bytes: &[u8]) -> Option<String> {
+    // Prolog must be 0x0001 (little-endian [0x01, 0x00]).
+    if bytes.len() < 4 || bytes[0] != 0x01 || bytes[1] != 0x00 {
+        return None;
+    }
+    let b0 = bytes[2];
+    // ECMA-335 II.23.3 SerString: 0xFF denotes a null string literal.
+    if b0 == 0xFF {
+        return None;
+    }
+    let (str_len, header_len) = if (b0 & 0x80) == 0 {
+        (usize::from(b0), 1usize)
+    } else if (b0 & 0xC0) == 0x80 {
+        let &b1 = bytes.get(3)?;
+        ((((usize::from(b0 & 0x3F)) << 8) | usize::from(b1)), 2usize)
+    } else if (b0 & 0xE0) == 0xC0 {
+        let tail = bytes.get(3..6)?;
+        (
+            ((usize::from(b0 & 0x1F)) << 24)
+                | (usize::from(tail[0]) << 16)
+                | (usize::from(tail[1]) << 8)
+                | usize::from(tail[2]),
+            4usize,
+        )
+    } else {
+        return None;
+    };
+    let str_start = 2usize.checked_add(header_len)?;
+    let str_end = str_start.checked_add(str_len)?;
+    let num_named_end = str_end.checked_add(2)?;
+    if num_named_end != bytes.len() {
+        return None;
+    }
+    let num_named = u16::from_le_bytes([bytes[str_end], bytes[str_end + 1]]);
+    if num_named != 0 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[str_start..str_end])
+        .ok()
+        .map(str::to_owned)
+}
+
+fn parse_ecma_constant(
+    index: &MetadataContext,
+    field: &reader::Field,
+    constant: &reader::Constant,
+) -> Option<RawConstantValue> {
+    let bytes = drain_blob(constant.blob(2));
+    let raw_value = decode_ecma_constant_bytes(constant.usize(0), &bytes)?;
+
+    if !field_signature_valid(index, field) {
+        return None;
+    }
+    // Preserve handle branding if a literal field is explicitly typed as a handle.
+    let mapped = map_type(index, &field.ty());
+    if mapped.pointer_depth == 0
+        && let RawBaseType::Named {
+            namespace,
+            name,
+            kind: RawNamedKind::Handle { .. },
+        } = mapped.base
+    {
+        let canonical_signed = |v: i64| {
+            if v < 0 {
+                RawHandleConstant::Signed(v)
+            } else {
+                RawHandleConstant::Unsigned(v as u64)
+            }
+        };
+        let handle_value = match raw_value {
+            RawConstantValue::I8(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I16(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I32(v) => canonical_signed(i64::from(v)),
+            RawConstantValue::I64(v) => canonical_signed(v),
+            RawConstantValue::U8(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U16(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U32(v) => RawHandleConstant::Unsigned(u64::from(v)),
+            RawConstantValue::U64(v) => RawHandleConstant::Unsigned(v),
+            _ => return None,
+        };
+        return Some(RawConstantValue::Handle {
+            namespace,
+            name,
+            value: handle_value,
+        });
+    }
+    Some(raw_value)
+}
+
+fn parse_signed_integer_literal(text: &str) -> Option<i64> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("-0x")
+        .or_else(|| trimmed.strip_prefix("-0X"))
+    {
+        let magnitude = u64::from_str_radix(rest, 16).ok()?;
+        if magnitude == (i64::MAX as u64) + 1 {
+            return Some(i64::MIN);
+        }
+        return i64::try_from(magnitude).ok().map(|value| -value);
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return i64::from_str_radix(rest, 16).ok();
+    }
+    trimmed.parse::<i64>().ok()
+}
+
+fn parse_unsigned_integer_literal(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(rest, 16).ok();
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_scalar_constant_text(scalar: RawScalar, text: &str) -> Option<RawConstantValue> {
+    match scalar {
+        RawScalar::Bool8 | RawScalar::Bool32 => match text {
+            "0" | "false" => Some(RawConstantValue::Bool(false)),
+            "1" | "true" => Some(RawConstantValue::Bool(true)),
+            _ => None,
+        },
+        RawScalar::I8 => parse_signed_integer_literal(text)
+            .and_then(|v| i8::try_from(v).ok())
+            .map(RawConstantValue::I8),
+        RawScalar::U8 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u8::try_from(v).ok())
+            .map(RawConstantValue::U8),
+        RawScalar::I16 => parse_signed_integer_literal(text)
+            .and_then(|v| i16::try_from(v).ok())
+            .map(RawConstantValue::I16),
+        RawScalar::U16 | RawScalar::Char16 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u16::try_from(v).ok())
+            .map(RawConstantValue::U16),
+        RawScalar::I32 => {
+            if let Some(v) = parse_signed_integer_literal(text).and_then(|v| i32::try_from(v).ok())
+            {
+                return Some(RawConstantValue::I32(v));
+            }
+            // Win32Metadata encodes some HRESULT/NTSTATUS hex constants as unsigned 32-bit
+            // patterns (e.g. "0x80004005" or "2147500037"). Reinterpret exact u32 bit patterns
+            // only when they fit u32.
+            parse_unsigned_integer_literal(text)
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|v| RawConstantValue::I32(v as i32))
+        }
+        RawScalar::U32 => parse_unsigned_integer_literal(text)
+            .and_then(|v| u32::try_from(v).ok())
+            .map(RawConstantValue::U32),
+        RawScalar::I64 => parse_signed_integer_literal(text).map(RawConstantValue::I64),
+        RawScalar::U64 => parse_unsigned_integer_literal(text).map(RawConstantValue::U64),
+        RawScalar::NativeIsize => parse_signed_integer_literal(text).map(RawConstantValue::Isize),
+        RawScalar::NativeUsize => parse_unsigned_integer_literal(text).map(RawConstantValue::Usize),
+        RawScalar::F32 => text
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| RawConstantValue::F32Bits(v.to_bits())),
+        RawScalar::F64 => text
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| RawConstantValue::F64Bits(v.to_bits())),
+    }
+}
+
+fn parse_constant_attribute(
+    index: &MetadataContext,
+    field: &reader::Field,
+    raw_text: &str,
+) -> Option<RawConstantValue> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains('{') {
+        return None;
+    }
+    if !field_signature_valid(index, field) {
+        return None;
+    }
+    let mapped = map_type(index, &field.ty());
+    if mapped.pointer_depth > 0 {
+        return None;
+    }
+    match mapped.base {
+        RawBaseType::Named {
+            namespace,
+            name,
+            kind: RawNamedKind::Handle { .. },
+        } => {
+            let value = if trimmed.starts_with('-') {
+                let signed = parse_signed_integer_literal(trimmed)?;
+                if signed < 0 {
+                    RawHandleConstant::Signed(signed)
+                } else {
+                    RawHandleConstant::Unsigned(signed as u64)
+                }
+            } else {
+                RawHandleConstant::Unsigned(parse_unsigned_integer_literal(trimmed)?)
+            };
+            Some(RawConstantValue::Handle {
+                namespace,
+                name,
+                value,
+            })
+        }
+        RawBaseType::Scalar(scalar) => parse_scalar_constant_text(scalar, trimmed),
+        RawBaseType::Named {
+            kind: RawNamedKind::Enum { underlying, .. },
+            ..
+        } => parse_scalar_constant_text(underlying, trimmed),
+        // StringPointer (PCWSTR/PCSTR) fields carrying [ConstantAttribute("32512")] in
+        // Win32Metadata are MAKEINTRESOURCE integer atoms, NOT string literals; fail closed
+        // unless backed by an actual ECMA-335 string Constant row.
+        RawBaseType::Named {
+            kind:
+                RawNamedKind::StringPointer { .. }
+                | RawNamedKind::Guid
+                | RawNamedKind::NativeStruct { .. }
+                | RawNamedKind::DataPointer
+                | RawNamedKind::FunctionPointer
+                | RawNamedKind::ComInterface { .. }
+                | RawNamedKind::Unknown,
+            ..
+        }
+        | RawBaseType::Void
+        | RawBaseType::Unknown(_) => None,
+    }
 }
 
 fn parse_function(
@@ -3086,6 +3660,8 @@ mod tests {
         type_refs: Vec<(u16, u16, u16)>,
         type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
         fields: Vec<(u16, u16, u16)>,
+        constants: Vec<(u8, u16, u16)>, // (element_type, HasConstant parent coded index, blob)
+        type_specs: Vec<u16>,
         nested_classes: Vec<(u16, u16)>,
     }
 
@@ -3101,6 +3677,8 @@ mod tests {
                 type_refs: Vec::new(),
                 type_defs: Vec::new(),
                 fields: Vec::new(),
+                constants: Vec::new(),
+                type_specs: Vec::new(),
                 nested_classes: Vec::new(),
             };
             let module_name = fixture.add_string("<Module>");
@@ -3204,6 +3782,34 @@ mod tests {
             self.nested_classes.push((inner_rid, outer_rid));
         }
 
+        fn add_type_def_with_field_flags(
+            &mut self,
+            flags: u32,
+            namespace: &str,
+            name: &str,
+            extends_code: u16,
+            fields: &[(u16, &str, Vec<u8>)],
+        ) -> (u16, u16) {
+            let ns = self.add_string(namespace);
+            let nm = self.add_string(name);
+            let first_field_rid = (self.fields.len() + 1) as u16;
+            for (field_flags, field_name, signature) in fields {
+                let fnm = self.add_string(field_name);
+                let sig = self.add_blob(signature);
+                self.fields.push((*field_flags, fnm, sig));
+            }
+            self.type_defs
+                .push((flags, nm, ns, extends_code, first_field_rid, 1));
+            (self.type_defs.len() as u16, first_field_rid)
+        }
+
+        fn add_field_constant(&mut self, element_type: u8, field_rid: u16, payload: &[u8]) {
+            let blob = self.add_blob(payload);
+            // ECMA-335 II.24.2.6 HasConstant: tag 0 = Field (2 tag bits).
+            let parent = field_rid << 2;
+            self.constants.push((element_type, parent, blob));
+        }
+
         fn encode_typedef_or_ref_def(rid: u16) -> u8 {
             let code = (rid << 2) | 0;
             assert!(code < 0x80);
@@ -3244,8 +3850,14 @@ mod tests {
             if !self.fields.is_empty() {
                 valid |= 1u64 << 0x04;
             }
+            if !self.constants.is_empty() {
+                valid |= 1u64 << 0x0B;
+            }
             if !self.module_refs.is_empty() {
                 valid |= 1u64 << 0x1A;
+            }
+            if !self.type_specs.is_empty() {
+                valid |= 1u64 << 0x1B;
             }
             if self.assembly.is_some() {
                 valid |= 1u64 << 0x20;
@@ -3263,7 +3875,12 @@ mod tests {
             out.push(0); // HeapSizes (2-byte indices)
             out.push(1); // Reserved
             out.extend_from_slice(&valid.to_le_bytes());
-            out.extend_from_slice(&0u64.to_le_bytes()); // Sorted
+            let sorted = if !self.constants.is_empty() {
+                1u64 << 0x0B
+            } else {
+                0u64
+            };
+            out.extend_from_slice(&sorted.to_le_bytes()); // Sorted
 
             // Row counts in table-id order.
             out.extend_from_slice(&1u32.to_le_bytes()); // Module
@@ -3276,8 +3893,14 @@ mod tests {
             if !self.fields.is_empty() {
                 out.extend_from_slice(&(self.fields.len() as u32).to_le_bytes());
             }
+            if !self.constants.is_empty() {
+                out.extend_from_slice(&(self.constants.len() as u32).to_le_bytes());
+            }
             if !self.module_refs.is_empty() {
                 out.extend_from_slice(&(self.module_refs.len() as u32).to_le_bytes());
+            }
+            if !self.type_specs.is_empty() {
+                out.extend_from_slice(&(self.type_specs.len() as u32).to_le_bytes());
             }
             if self.assembly.is_some() {
                 out.extend_from_slice(&1u32.to_le_bytes());
@@ -3317,9 +3940,20 @@ mod tests {
                 out.extend_from_slice(&name.to_le_bytes());
                 out.extend_from_slice(&sig.to_le_bytes());
             }
+            // Constant rows (6 bytes: Type(1), Padding(1), Parent(2), Value(2)).
+            for &(element_type, parent, value_blob) in &self.constants {
+                out.push(element_type);
+                out.push(0);
+                out.extend_from_slice(&parent.to_le_bytes());
+                out.extend_from_slice(&value_blob.to_le_bytes());
+            }
             // ModuleRef rows (2 bytes each).
             for &name in &self.module_refs {
                 out.extend_from_slice(&name.to_le_bytes());
+            }
+            // TypeSpec rows (2 bytes each: Signature #Blob index).
+            for &sig in &self.type_specs {
+                out.extend_from_slice(&sig.to_le_bytes());
             }
             // Assembly row (22 bytes: HashAlgId(4), Version(8), Flags(4), PublicKey(2), Name(2), Culture(2)).
             if let Some(((major, minor, build, rev), pk, name, culture)) = self.assembly {
@@ -4358,5 +4992,319 @@ mod tests {
             .expect("configured metadata contains LdapGetLastError");
         assert_eq!(ldap.calling_convention, RawCallingConvention::Cdecl);
         assert!(!ldap.variadic);
+    }
+
+    #[test]
+    fn apis_constants_extract_literals_handles_and_strings_from_winmd() {
+        let Some(winmd) = configured_winmd() else {
+            return;
+        };
+        let all = parse_all_apis(&winmd).unwrap();
+        let find = |ns: &str, name: &str| {
+            all.iter()
+                .find(|a| a.namespace == ns && a.class_name == "Apis")
+                .and_then(|a| a.constants.iter().find(|c| c.name == name))
+                .cloned()
+        };
+
+        // Registry predefined HKEY handle constants (exact signed value from [ConstantAttribute])
+        let hklm = find("Windows.Win32.System.Registry", "HKEY_LOCAL_MACHINE")
+            .expect("HKEY_LOCAL_MACHINE");
+        assert_eq!(
+            hklm.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.System.Registry".into(),
+                name: "HKEY".into(),
+                value: RawHandleConstant::Signed(-2_147_483_646),
+            }
+        );
+        let hkcu =
+            find("Windows.Win32.System.Registry", "HKEY_CURRENT_USER").expect("HKEY_CURRENT_USER");
+        assert_eq!(
+            hkcu.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.System.Registry".into(),
+                name: "HKEY".into(),
+                value: RawHandleConstant::Signed(-2_147_483_647),
+            }
+        );
+
+        // Foundation constants
+        let max_path = find("Windows.Win32.Foundation", "MAX_PATH").expect("MAX_PATH");
+        assert_eq!(max_path.value, RawConstantValue::U32(260));
+        let invalid_handle =
+            find("Windows.Win32.Foundation", "INVALID_HANDLE_VALUE").expect("INVALID_HANDLE_VALUE");
+        assert_eq!(
+            invalid_handle.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HANDLE".into(),
+                value: RawHandleConstant::Signed(-1),
+            }
+        );
+
+        // Threading constants
+        let infinite = find("Windows.Win32.System.Threading", "INFINITE").expect("INFINITE");
+        assert_eq!(infinite.value, RawConstantValue::U32(u32::MAX));
+
+        // WindowsAndMessaging handle & integer constants
+        let hwnd_top = find("Windows.Win32.UI.WindowsAndMessaging", "HWND_TOP").expect("HWND_TOP");
+        assert_eq!(
+            hwnd_top.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HWND".into(),
+                value: RawHandleConstant::Unsigned(0),
+            }
+        );
+        let hwnd_topmost =
+            find("Windows.Win32.UI.WindowsAndMessaging", "HWND_TOPMOST").expect("HWND_TOPMOST");
+        assert_eq!(
+            hwnd_topmost.value,
+            RawConstantValue::Handle {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "HWND".into(),
+                value: RawHandleConstant::Signed(-1),
+            }
+        );
+        let s_ok = find("Windows.Win32.Foundation", "S_OK").expect("S_OK");
+        assert_eq!(s_ok.value, RawConstantValue::I32(0));
+        let e_fail = find("Windows.Win32.Foundation", "E_FAIL").expect("E_FAIL");
+        assert_eq!(e_fail.value, RawConstantValue::I32(-2_147_467_259));
+
+        // Complex / GUID-only constants fail closed (skipped, never misprojected).
+        assert!(
+            find(
+                "Windows.Win32.Storage.FileSystem",
+                "PARTITION_BASIC_DATA_GUID"
+            )
+            .is_none()
+        );
+        assert!(find("Windows.Win32.System.Threading", "CONDITION_VARIABLE_INIT").is_none());
+        assert!(find("Windows.Win32.System.Threading", "SRWLOCK_INIT").is_none());
+
+        let total: usize = all.iter().map(|a| a.constants.len()).sum();
+        let handles: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| matches!(c.value, RawConstantValue::Handle { .. }))
+            .count();
+        let strings: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| matches!(c.value, RawConstantValue::String(_)))
+            .count();
+        let bigints: usize = all
+            .iter()
+            .flat_map(|a| &a.constants)
+            .filter(|c| {
+                matches!(
+                    c.value,
+                    RawConstantValue::I64(_)
+                        | RawConstantValue::U64(_)
+                        | RawConstantValue::Isize(_)
+                        | RawConstantValue::Usize(_)
+                )
+            })
+            .count();
+        assert!(
+            total > 70_000,
+            "expected >70,000 Win32 Apis constants, got {total}"
+        );
+        assert!(
+            handles > 100,
+            "expected >100 branded handle constants, got {handles}"
+        );
+        assert!(
+            strings > 6_000,
+            "expected >6,000 string constants, got {strings}"
+        );
+        assert!(
+            bigints > 400,
+            "expected >400 64-bit constants, got {bigints}"
+        );
+    }
+
+    #[test]
+    fn malformed_constant_and_attribute_blobs_fail_closed_without_panicking() {
+        // Direct bounded decoder checks for every truncated / malformed shape.
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[2]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x02, &[1, 0]), None);
+        assert_eq!(
+            decode_ecma_constant_bytes(0x02, &[1]),
+            Some(RawConstantValue::Bool(true))
+        );
+        assert_eq!(decode_ecma_constant_bytes(0x08, &[1, 2]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x09, &[1, 2, 3]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x0B, &[1, 2, 3, 4]), None);
+        assert_eq!(
+            decode_ecma_constant_bytes(0x0C, &f32::NAN.to_le_bytes()),
+            None
+        );
+        assert_eq!(
+            decode_ecma_constant_bytes(0x0D, &f64::INFINITY.to_le_bytes()),
+            None
+        );
+        assert_eq!(decode_ecma_constant_bytes(0x0E, &[0x41, 0x00, 0x42]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x0E, &[0x00, 0xD8]), None);
+        assert_eq!(decode_ecma_constant_bytes(0x12, &[0, 0, 0, 0]), None);
+
+        assert_eq!(decode_constant_attribute_blob(&[]), None);
+        assert_eq!(decode_constant_attribute_blob(&[0x01, 0x00]), None);
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x02, 0x00, 0x01, b'0', 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0xFF, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x05, b'1', b'2']),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x02, 0xFF, 0xFE, 0x00, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x01, b'1', 0x01, 0x00]),
+            None
+        );
+        assert_eq!(
+            decode_constant_attribute_blob(&[0x01, 0x00, 0x02, b'-', b'1', 0x00, 0x00]),
+            Some("-1".to_string())
+        );
+
+        // End-to-end synthetic WinMD with truncated Constant #Blob rows and
+        // truncated/malformed Field signatures alongside valid constants.
+        let mut fixture = WinmdFixture::new();
+        let object_ref =
+            fixture.add_type_ref(WinmdFixture::encode_scope_module(1), "System", "Object");
+        let extends_object = u16::from(WinmdFixture::encode_typedef_or_ref_ref(object_ref));
+        let ts_sig = fixture.add_blob(&[0x09]);
+        fixture.type_specs.push(ts_sig);
+        // TypeDefOrRef coded token for TypeSpec RID 1: (1 << 2) | 2 = 0x06
+        let cmod_typespec_sig = vec![0x06, 0x20, 0x06, 0x09];
+        // Public (0x0006) | Static (0x0010) | Literal (0x0040) | HasDefault (0x8000) = 0x8056
+        let const_flags = 0x8056u16;
+        let (_apis_rid, first_field_rid) = fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.Malformed",
+            "Apis",
+            extends_object,
+            &[
+                (const_flags, "TRUNCATED_I32", vec![0x06, 0x08]),
+                (const_flags, "TRUNCATED_U64", vec![0x06, 0x0B]),
+                (const_flags, "ODD_UTF16", vec![0x06, 0x0E]),
+                (const_flags, "TRUNCATED_VALUETYPE", vec![0x06, 0x11]),
+                (
+                    const_flags,
+                    "TRUNCATED_VALUETYPE_TOKEN",
+                    vec![0x06, 0x11, 0x80],
+                ),
+                (const_flags, "OOB_VALUETYPE_RID", vec![0x06, 0x11, 0x7C]),
+                (const_flags, "TRAILING_SIG_BYTES", vec![0x06, 0x09, 0x00]),
+                (const_flags, "TRUNCATED_CMOD", vec![0x06, 0x20, 0x80]),
+                (const_flags, "CMOD_TYPESPEC", cmod_typespec_sig),
+                (const_flags, "VALID_U32", vec![0x06, 0x09]),
+                (const_flags, "VALID_STR", vec![0x06, 0x0E]),
+            ],
+        );
+        fixture.add_field_constant(0x08, first_field_rid, &[0x01, 0x02]);
+        fixture.add_field_constant(0x0B, first_field_rid + 1, &[0x01, 0x02, 0x03, 0x04]);
+        fixture.add_field_constant(0x0E, first_field_rid + 2, &[b'A', 0x00, b'B']);
+        fixture.add_field_constant(0x08, first_field_rid + 3, &1i32.to_le_bytes());
+        fixture.add_field_constant(0x08, first_field_rid + 4, &2i32.to_le_bytes());
+        fixture.add_field_constant(0x08, first_field_rid + 5, &3i32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 6, &4u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 7, &5u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 8, &6u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 9, &260u32.to_le_bytes());
+        fixture.add_field_constant(0x0E, first_field_rid + 10, &[b'O', 0x00, b'K', 0x00]);
+
+        let bytes = fixture.build_pe();
+        let dir =
+            std::env::temp_dir().join(format!("dynwinrt-malformed-const-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let winmd_path = dir.join("malformed_constants.winmd");
+        std::fs::write(&winmd_path, &bytes).unwrap();
+        let context = MetadataContext::load(winmd_path.to_str().unwrap()).unwrap();
+        let apis = context.get("Tests.Malformed", "Apis").next().unwrap();
+        let constants = parse_container_constants(&context, &apis);
+
+        let names: Vec<_> = constants.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["VALID_STR", "VALID_U32"]);
+        assert_eq!(constants[0].value, RawConstantValue::String("OK".into()));
+        assert_eq!(constants[1].value, RawConstantValue::U32(260));
+
+        // OOB #Blob offset on Constant.Value fails cleanly in parse_pe_metadata_info before File::blob().
+        let mut oob_const_fixture = WinmdFixture::new();
+        let obj = oob_const_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let (_, rid) = oob_const_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.BadBlob",
+            "Apis",
+            ext,
+            &[(const_flags, "BAD_CONST_BLOB", vec![0x06, 0x09])],
+        );
+        oob_const_fixture.constants.push((0x09, rid << 2, 0x7FFF));
+        let oob_const_err = parse_pe_metadata_info(&oob_const_fixture.build_pe())
+            .expect_err("OOB Constant.Value #Blob index must return Err");
+        assert!(oob_const_err.contains("#Blob"), "{oob_const_err}");
+
+        // Truncated #Blob entry (compressed length extending beyond #Blob heap) on Constant.Value fails cleanly.
+        let mut trunc_blob_fixture = WinmdFixture::new();
+        let obj = trunc_blob_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let (_, rid) = trunc_blob_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.TruncBlob",
+            "Apis",
+            ext,
+            &[(const_flags, "TRUNC_CONST_BLOB", vec![0x06, 0x09])],
+        );
+        let bad_blob_offset = trunc_blob_fixture.blobs.len() as u16;
+        trunc_blob_fixture.blobs.push(0x40); // claims 64 bytes, only 2 follow
+        trunc_blob_fixture.blobs.extend_from_slice(&[0x01, 0x02]);
+        trunc_blob_fixture
+            .constants
+            .push((0x09, rid << 2, bad_blob_offset));
+        let trunc_blob_err = parse_pe_metadata_info(&trunc_blob_fixture.build_pe())
+            .expect_err("truncated Constant.Value #Blob payload must return Err");
+        assert!(trunc_blob_err.contains("#Blob"), "{trunc_blob_err}");
+
+        // OOB #Blob offset on Field.Signature fails cleanly in parse_pe_metadata_info before File::blob().
+        let mut oob_field_fixture = WinmdFixture::new();
+        let obj = oob_field_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let _ = oob_field_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.BadFieldSig",
+            "Apis",
+            ext,
+            &[(const_flags, "BAD_SIG_BLOB", vec![0x06, 0x09])],
+        );
+        oob_field_fixture.fields[0].2 = 0x7FFF;
+        let oob_field_err = parse_pe_metadata_info(&oob_field_fixture.build_pe())
+            .expect_err("OOB Field.Signature #Blob index must return Err");
+        assert!(oob_field_err.contains("#Blob"), "{oob_field_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

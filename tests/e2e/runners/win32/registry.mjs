@@ -3,6 +3,8 @@
 
 import assert from "node:assert/strict";
 import {
+  HKEY_LOCAL_MACHINE as PROJECTED_HKEY_LOCAL_MACHINE,
+  HKEY_PERFORMANCE_DATA as PROJECTED_HKEY_PERFORMANCE_DATA,
   regCloseKey,
   regGetValueA,
   regGetValueW,
@@ -20,8 +22,23 @@ import {
   DynWin32Resource,
 } from "../../../../bindings/js/dist/win32-unsafe.js";
 
+assert.equal(PROJECTED_HKEY_LOCAL_MACHINE, -2147483646n);
+assert.equal(PROJECTED_HKEY_PERFORMANCE_DATA, -2147483644n);
+
 const HKEY_LOCAL_MACHINE = 0x80000002n;
 const KEY_READ = 0x20019;
+
+// Live RegOpenKeyExW using the projected signed HKEY_LOCAL_MACHINE constant
+const openedProjected = regOpenKeyExW(
+  PROJECTED_HKEY_LOCAL_MACHINE,
+  "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+  0,
+  KEY_READ,
+);
+assert.equal(openedProjected.status, 0);
+assert(openedProjected.key instanceof DynWin32Resource);
+openedProjected.key.close();
+assert.equal(openedProjected.key.closed, true);
 
 const opened = regOpenKeyEx(
   HKEY_LOCAL_MACHINE,

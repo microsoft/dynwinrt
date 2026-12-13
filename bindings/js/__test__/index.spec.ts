@@ -215,8 +215,19 @@ test('package facades exactly partition native exports', (t) => {
     'DynWin32Unsafe',
     'win32Bind',
     'win32CarrierKind',
+    'win32HandleBits',
+    'win32NativeStructAlignment',
     'win32NativeStructBytes',
+    'win32NativeStructClone',
+    'win32NativeStructFieldNames',
+    'win32NativeStructGetField',
+    'win32NativeStructGetNestedView',
     'win32NativeStructLength',
+    'win32NativeStructReadAnsiField',
+    'win32NativeStructReadUtf16Field',
+    'win32NativeStructSetField',
+    'win32NativeStructWriteAnsiField',
+    'win32NativeStructWriteUtf16Field',
     'win32ResourceValue',
     'win32ResourceClosed',
     'win32ResourceBusy',
@@ -381,8 +392,16 @@ test('package facades exactly partition native exports', (t) => {
   t.deepEqual(rawComKeys, unsafeComKeys)
   t.is(rawComRuntime, unsafeComRuntime)
   const safeWin32Names = [
-    'DynWin32', 'DynWin32CallError', 'DynWin32NativeStruct', 'DynWin32OverlappedOperation', 'DynWin32Resource',
-    'DynWin32SubsystemContext', 'DynWin32Value', 'DynWinRtValue',
+    'DynWin32',
+    'DynWin32CallError',
+    'DynWin32NativeStruct',
+    'DynWin32OverlappedOperation',
+    'DynWin32Resource',
+    'DynWin32SubsystemContext',
+    'DynWin32Value',
+    'DynWinRtValue',
+    'asWin32Handle',
+    'asWin32Hwnd',
   ]
   const abiWin32Names = [
     ...safeWin32Names, 'DynWin32CallResult', 'DynWin32Function',
