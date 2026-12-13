@@ -7,7 +7,7 @@ mod aggregate_result_tests;
 mod call_contract_tests;
 #[cfg(test)]
 mod flags_tests;
-pub mod ir;
+pub mod javascript;
 #[cfg(test)]
 mod metadata_semantics_tests;
 mod model;
@@ -15,22 +15,34 @@ mod model;
 mod naming_tests;
 #[cfg(test)]
 mod native_call_outcome_tests;
-mod project;
 #[cfg(test)]
 mod projection_semantics_tests;
-mod render;
+pub mod python;
 #[cfg(test)]
 mod result_policy_tests;
 #[cfg(test)]
 mod shape_tests;
+pub mod shared;
 #[cfg(test)]
 pub(crate) mod test_support;
+
+pub use javascript::ir;
+pub(crate) use javascript::project;
+pub(crate) use javascript::render;
 
 pub use crate::win32_metadata::FlatFunctionIndex;
 use crate::win32_metadata::RawApis;
 
-pub use ir::{OmittedFunction, ProjectionResult};
-pub use render::GeneratedOutput;
+pub use javascript::{GeneratedOutput, OmittedFunction, ProjectionResult};
+pub use python::{GeneratedPyOutput, PyProjectionResult};
+
+pub fn generate_apis_py_files(raw: &RawApis) -> (GeneratedPyOutput, Vec<OmittedFunction>) {
+    python::generate_apis_files(raw)
+}
+
+pub fn project_apis_py(raw: &RawApis) -> PyProjectionResult {
+    python::project_apis(raw)
+}
 
 pub fn generate_apis_files(
     raw: &RawApis,
@@ -79,6 +91,55 @@ pub fn has_flat_functions(
     class_name: &str,
 ) -> Result<bool, String> {
     crate::win32_metadata::has_flat_functions(winmd_paths, namespace, class_name)
+}
+
+#[derive(Clone, Debug)]
+pub struct GeneratedPyNamespace {
+    pub namespace: String,
+    pub py: String,
+    pub pyi: String,
+    pub exports: Vec<String>,
+    pub omissions: Vec<OmittedExport>,
+}
+
+pub fn generate_namespace_py(
+    winmd_paths: &str,
+    namespace: &str,
+) -> Result<GeneratedPyNamespace, String> {
+    let raw = crate::win32_metadata::parse_apis(winmd_paths, namespace, "Apis")
+        .ok_or_else(|| format!("win32.no-complete-exports: no DLL exports in {namespace}"))?;
+    let projection = project_apis_py(&raw);
+    if projection.complete_count() == 0 {
+        return Err(format!(
+            "win32.no-complete-exports: {namespace}; {}",
+            projection
+                .omitted
+                .iter()
+                .map(|o| format!("{}: {}", o.identity, o.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    let output = python::render_apis(&projection.projected);
+    Ok(GeneratedPyNamespace {
+        namespace: namespace.into(),
+        py: output.py,
+        pyi: output.pyi,
+        exports: output.exports,
+        omissions: projection
+            .omitted
+            .into_iter()
+            .map(|o| OmittedExport {
+                name: o
+                    .identity
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(&o.identity)
+                    .to_string(),
+                reason: o.reason,
+            })
+            .collect(),
+    })
 }
 
 pub fn generate_namespace(

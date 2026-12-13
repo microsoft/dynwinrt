@@ -1152,3 +1152,135 @@ fn thread_affine_cleanups_are_rejected_as_owned_aggregate_output_fields() {
         );
     }
 }
+
+#[test]
+fn output_field_clear_epochs_track_only_actually_zeroed_fields() {
+    let layout = NativeAggregatePointerLayout::new(
+        "Test.PartialPrepareEpochs".into(),
+        size_of::<usize>() * 2,
+        align_of::<usize>(),
+        vec![
+            AggregateResultField {
+                name: "first".into(),
+                offset: 0,
+                typ: Type::Handle,
+                cleanup: Cleanup::CloseHandle,
+            },
+            AggregateResultField {
+                name: "second".into(),
+                offset: size_of::<usize>(),
+                typ: Type::Pointer,
+                cleanup: Cleanup::None,
+            },
+        ],
+    )
+    .unwrap();
+    let buffer = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    let initial_epoch = buffer.current_clear_epoch();
+    assert_eq!(initial_epoch, 0);
+    assert!(buffer.cleared_field_ranges_since(initial_epoch).is_empty());
+    assert!(!buffer.is_range_cleared_since(0, size_of::<usize>(), initial_epoch));
+    assert!(!buffer.is_range_cleared_since(size_of::<usize>(), size_of::<usize>(), initial_epoch));
+
+    // Read-only input dispatch (no pointee layout) never clears fields or advances epochs.
+    let read_only_spec = spec();
+    let read_only_pointees = vec![None];
+    let read_only_contract = CallContract::default()
+        .upgrade_metadata(&contract::shape_with_pointees(
+            &read_only_spec,
+            &read_only_pointees,
+        ))
+        .unwrap();
+    let mut read_only_plan = Arc::try_unwrap(
+        unsafe {
+            CallPlan::new_with_contract_and_pointees(
+                read_only_spec,
+                read_only_contract,
+                read_only_pointees,
+            )
+        }
+        .unwrap(),
+    )
+    .unwrap();
+    extern "system" fn noop(_ptr: *mut c_void) -> i32 {
+        1
+    }
+    read_only_plan.function = noop as *const () as usize;
+    assert!(
+        unsafe { read_only_plan.invoke(&[Value::AggregatePointer(Arc::clone(&buffer))]) }
+            .unwrap()
+            .succeeded
+    );
+    assert_eq!(buffer.current_clear_epoch(), initial_epoch);
+    assert!(buffer.cleared_field_ranges_since(initial_epoch).is_empty());
+
+    // Partial-prepare failure: field 0 fails owned close() and is skipped;
+    // field 1 IS zeroed and MUST advance its clear epoch exclusively.
+    let owned_handle =
+        unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }
+            .unwrap()
+            .0 as usize;
+    let owned_resource =
+        unsafe { OwnedResource::adopt(owned_handle, Cleanup::CloseHandle) }.unwrap();
+    let mut retired = Vec::new();
+    let mut prepared_any = false;
+    {
+        let mut state = buffer.lock();
+        state.policies[0] = ResultPolicy::delivered(ResultOwnership::Owned {
+            cleanup: Cleanup::CloseHandle.into(),
+        });
+        state.results[0] = Some(Value::Resource(Arc::clone(&owned_resource)));
+        let raw_bits = owned_handle.to_le_bytes();
+        let ptr_bits = 0x1234usize.to_le_bytes();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                raw_bits.as_ptr(),
+                state.words.as_mut_ptr().cast::<u8>(),
+                size_of::<usize>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                ptr_bits.as_ptr(),
+                state
+                    .words
+                    .as_mut_ptr()
+                    .cast::<u8>()
+                    .add(size_of::<usize>()),
+                size_of::<usize>(),
+            );
+        }
+        let err = state
+            .prepare_with_owned_cleanup(&layout, &mut retired, &mut prepared_any, |_| {
+                Err(windows_core::Error::new(
+                    windows_core::HRESULT(0x80070006u32 as i32),
+                    "injected close failure",
+                ))
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("injected close failure"),
+            "{err:?}"
+        );
+    }
+    drop(retired);
+    assert!(prepared_any);
+    assert!(buffer.current_clear_epoch() > initial_epoch);
+    assert!(
+        !buffer.is_range_cleared_since(0, size_of::<usize>(), initial_epoch),
+        "skipped field whose close() failed must NOT be marked cleared"
+    );
+    assert!(
+        buffer.is_range_cleared_since(size_of::<usize>(), size_of::<usize>(), initial_epoch),
+        "actually zeroed field MUST be marked cleared even on partial-prepare error"
+    );
+    assert_eq!(
+        buffer.cleared_field_ranges_since(initial_epoch),
+        vec![(size_of::<usize>(), size_of::<usize>() * 2)]
+    );
+
+    // Subsequent successful prepare clears field 0 too.
+    let mid_epoch = buffer.current_clear_epoch();
+    buffer.prepare().unwrap();
+    assert!(buffer.is_range_cleared_since(0, size_of::<usize>(), mid_epoch));
+    assert!(buffer.is_range_cleared_since(size_of::<usize>(), size_of::<usize>(), mid_epoch));
+    assert!(owned_resource.is_closed());
+}

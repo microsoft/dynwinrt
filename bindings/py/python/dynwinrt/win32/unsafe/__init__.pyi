@@ -63,7 +63,7 @@ class DynWin32Unsafe:
     def pointer_address(value: DynWin32Value) -> int: ...
     @staticmethod
     def mark_legacy(
-        value: DynWin32NativeStruct,
+        value: DynWin32NativeStruct[Any],
         descriptor: _DescriptorLike,
         succeeded: bool,
     ) -> None: ...

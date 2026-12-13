@@ -310,7 +310,7 @@ pub(crate) enum StatusMeaning {
     SignedNonnegative,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum BuilderKind {
     SecurityAttributes,

@@ -160,6 +160,8 @@ pub(super) struct AggregateBufferState {
     pub(super) raw_cleanup: Vec<Cleanup>,
     pub(super) policies: Vec<ResultPolicy>,
     pub(super) retained_resources: BTreeMap<usize, Arc<OwnedResource>>,
+    pub(super) clear_epoch: u64,
+    pub(super) field_clear_epochs: Vec<u64>,
     pub(super) succeeded: Option<bool>,
     pub(super) native_recorded: bool,
 }
@@ -193,6 +195,8 @@ impl NativeAggregateBuffer {
                 raw_cleanup: vec![Cleanup::None; count],
                 policies: vec![ResultPolicy::Undefined {}; count],
                 retained_resources: BTreeMap::new(),
+                clear_epoch: 0,
+                field_clear_epochs: vec![0; count],
                 succeeded: None,
                 native_recorded: false,
             }),
@@ -206,6 +210,46 @@ impl NativeAggregateBuffer {
 
     pub(super) fn bump_prepare_epoch(&self) {
         self.prepare_epoch.fetch_add(1, Ordering::Release);
+    }
+
+    /// Monotonic counter incremented each time a declared output field in this
+    /// buffer is zeroed by core preparation, cleanup, or extraction.
+    pub fn current_clear_epoch(&self) -> u64 {
+        self.lock().clear_epoch
+    }
+
+    /// Returns `true` if any declared output field overlapping
+    /// `[offset, offset + width)` was zeroed by core strictly after
+    /// `written_epoch`.
+    pub fn is_range_cleared_since(&self, offset: usize, width: usize, written_epoch: u64) -> bool {
+        let state = self.lock();
+        if state.clear_epoch <= written_epoch {
+            return false;
+        }
+        let end = offset.saturating_add(width);
+        self.layout.fields.iter().enumerate().any(|(index, field)| {
+            state.field_clear_epochs[index] > written_epoch
+                && offset < field.offset.saturating_add(field_size(field.typ))
+                && field.offset < end
+        })
+    }
+
+    /// Returns `(offset, end)` byte ranges of declared output fields that were
+    /// zeroed by core strictly after `since_epoch`.
+    pub fn cleared_field_ranges_since(&self, since_epoch: u64) -> Vec<(usize, usize)> {
+        let state = self.lock();
+        if state.clear_epoch <= since_epoch {
+            return Vec::new();
+        }
+        self.layout
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(index, field)| {
+                (state.field_clear_epochs[index] > since_epoch)
+                    .then_some((field.offset, field.offset + field_size(field.typ)))
+            })
+            .collect()
     }
 
     pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
@@ -523,6 +567,11 @@ impl NativeAggregateBuffer {
             }
             return Err(Error::WindowsError(error));
         }
+        {
+            let mut state = self.lock();
+            state.mark_field_cleared(ptr_index);
+            state.mark_field_cleared(len_index);
+        }
         Ok(Some(bytes))
     }
 
@@ -610,6 +659,7 @@ impl NativeAggregateBuffer {
             .replace(Value::Handle(0))
             .expect("checked result");
         state.zero(field);
+        state.mark_field_cleared(index);
         Ok(result)
     }
 
@@ -796,6 +846,7 @@ impl AggregateBufferState {
                 }
             }
             self.zero(field);
+            self.mark_field_cleared(index);
             *prepared_any = true;
         }
         if let Some(error) = first_error {
@@ -842,6 +893,14 @@ impl AggregateBufferState {
         }
     }
 
+    fn mark_field_cleared(&mut self, index: usize) {
+        self.clear_epoch = self
+            .clear_epoch
+            .checked_add(1)
+            .expect("native aggregate clear epoch overflow");
+        self.field_clear_epochs[index] = self.clear_epoch;
+    }
+
     fn cleanup_raw(&mut self, layout: &NativeAggregatePointerLayout) -> Result<()> {
         let mut first_error = None;
         for (index, field) in layout.fields.iter().enumerate() {
@@ -855,6 +914,7 @@ impl AggregateBufferState {
                 } else {
                     self.raw_cleanup[index] = Cleanup::None;
                     self.zero(field);
+                    self.mark_field_cleared(index);
                 }
             }
         }

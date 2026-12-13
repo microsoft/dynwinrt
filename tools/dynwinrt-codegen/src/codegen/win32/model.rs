@@ -10,7 +10,7 @@ use crate::win32_metadata::{
     RawScalar, RawStatusSemantics, RawStringEncoding, RawType,
 };
 
-use super::ir::{
+use super::shared::ir::{
     AbiType, BufferContract, CallContract, CallingConvention, Cleanup, Condition, Constness,
     Direction, EnumDefinition, EnumMember, EnumUnderlying, FunctionContract, InputPredicate,
     NativeAggregateKind, NativeArchitectureLayout, NativeField, NativeFieldType, NativeLayout,
@@ -2361,7 +2361,7 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
                         .into(),
                 );
             }
-            if super::project::layout_contains_pointers(&layout) {
+            if super::shared::metadata::layout_contains_pointers(&layout) {
                 return Err(
                     "pointer-bearing native buffer element requires retained per-element ownership"
                         .into(),

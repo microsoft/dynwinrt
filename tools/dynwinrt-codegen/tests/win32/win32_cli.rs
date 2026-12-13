@@ -177,7 +177,7 @@ fn win32_older_manifest_versions_fail_closed_without_mutation() {
 }
 
 #[test]
-fn win32_dry_run_and_python_rejection_do_not_publish_output() {
+fn win32_dry_run_and_unsupported_lang_rejection_do_not_publish_output() {
     let Some(winmd) = metadata() else { return };
     let scratch = Scratch::new();
     let output = scratch.output();
@@ -189,17 +189,21 @@ fn win32_dry_run_and_python_rejection_do_not_publish_output() {
     fs::create_dir(&output).unwrap();
     fs::write(output.join("sentinel.txt"), b"keep").unwrap();
     for args in [
-        vec!["--namespace", REGISTRY, "--lang", "py"],
+        vec!["--namespace", REGISTRY, "--lang", "cs"],
         vec![
             "--class-name",
             "Windows.Win32.System.Registry.Apis",
             "--lang",
-            "py",
+            "cs",
         ],
     ] {
         let result = generate(&winmd, &output, &args);
         assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains("not supported for flat Win32"));
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("invalid value 'cs'"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
         assert_eq!(fs::read(output.join("sentinel.txt")).unwrap(), b"keep");
         assert!(!output.join("win32").exists());
     }
@@ -637,4 +641,164 @@ const fs = require('node:fs');
             .expect("Node is required for generated module tests");
         success(node);
     }
+}
+
+#[test]
+fn win32_py_namespace_and_class_modes_incremental_no_pyi_and_dry_run() {
+    let Some(winmd) = metadata() else { return };
+    let dry = Scratch::new();
+    let dry_out = generate(
+        &winmd,
+        &dry.output(),
+        &["--namespace", REGISTRY, "--lang", "py", "--dry-run"],
+    );
+    assert!(String::from_utf8_lossy(&dry_out.stdout).contains("Would generate flat Win32 Python"));
+    success(dry_out);
+    assert!(!dry.output().exists());
+
+    let first = Scratch::new();
+    let second = Scratch::new();
+    let output = first.output();
+    success(generate(
+        &winmd,
+        &output,
+        &["--namespace", REGISTRY, "--lang", "py"],
+    ));
+    success(generate(
+        &winmd,
+        &second.output(),
+        &[
+            "--class-name",
+            "Windows.Win32.System.Registry.Apis",
+            "--lang",
+            "py",
+        ],
+    ));
+    assert_eq!(files(&output), files(&second.output()));
+
+    let reg_py = output.join(r"win32\windows\win32\system\registry\apis.py");
+    let reg_pyi = output.join(r"win32\windows\win32\system\registry\apis.pyi");
+    assert!(reg_py.is_file());
+    assert!(reg_pyi.is_file());
+    assert!(output.join(r"win32\py.typed").is_file());
+    assert!(
+        output
+            .join(r"win32\.dynwinrt-win32-py-manifest.json")
+            .is_file()
+    );
+    let pyproject = fs::read_to_string(output.join("pyproject.toml")).unwrap();
+    assert!(pyproject.contains("win32-package-dir = \"win32\""));
+
+    let original = fs::read(&reg_py).unwrap();
+    success(generate(
+        &winmd,
+        &output,
+        &["--namespace", SYSTEM, "--lang", "py"],
+    ));
+    assert_eq!(fs::read(&reg_py).unwrap(), original);
+    assert!(
+        output
+            .join(r"win32\windows\win32\system\system_information\apis.py")
+            .is_file()
+    );
+
+    // Drift detection fails closed without mutation.
+    fs::write(&reg_py, "# edited").unwrap();
+    let before = files(&output);
+    let drift = generate(&winmd, &output, &["--namespace", SYSTEM, "--lang", "py"]);
+    assert!(!drift.status.success());
+    assert!(String::from_utf8_lossy(&drift.stderr).contains("does not match its manifest"));
+    assert_eq!(files(&output), before);
+    fs::write(&reg_py, &original).unwrap();
+
+    // --no-pyi removes generated stubs and py.typed cleanly.
+    success(generate(
+        &winmd,
+        &output,
+        &["--namespace", REGISTRY, "--lang", "py", "--no-pyi"],
+    ));
+    assert!(!reg_pyi.exists());
+    assert!(!output.join(r"win32\py.typed").exists());
+    assert!(reg_py.is_file());
+}
+
+#[test]
+fn win32_py_emit_wheel_standalone_mixed_and_collision_fail_closed() {
+    let Some(winmd) = metadata() else { return };
+    // 1. Standalone Win32-only wheel
+    let standalone = Scratch::new();
+    let out_win32 = standalone.output();
+    success(generate(
+        &winmd,
+        &out_win32,
+        &["--namespace", REGISTRY, "--lang", "py", "--emit-wheel"],
+    ));
+    let wheels: Vec<PathBuf> = fs::read_dir(out_win32.join("dist"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("whl"))
+        .collect();
+    assert_eq!(wheels.len(), 1, "expected 1 wheel in dist/");
+
+    // 2. Mixed WinRT + COM + Win32 wheel in one output directory
+    if Path::new(SDK).is_file() {
+        let mixed = Scratch::new();
+        let out_mixed = mixed.output();
+        let combined = format!("{winmd};{SDK}");
+        success(generate(
+            &combined,
+            &out_mixed,
+            &[
+                "--class-name",
+                "Windows.Foundation.Uri,Windows.Win32.System.Com.IPersistFile,Windows.Win32.System.Registry.Apis",
+                "--lang",
+                "py",
+                "--emit-wheel",
+            ],
+        ));
+        let pyproject = fs::read_to_string(out_mixed.join("pyproject.toml")).unwrap();
+        assert!(pyproject.contains("package-dir = \"src\""));
+        assert!(pyproject.contains("com-package-dir = \"com\""));
+        assert!(pyproject.contains("win32-package-dir = \"win32\""));
+        let mixed_wheels: Vec<PathBuf> = fs::read_dir(out_mixed.join("dist"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("whl"))
+            .collect();
+        assert_eq!(mixed_wheels.len(), 1);
+
+        // Collision check: conflicting src/<pkg>/win32.py must fail closed.
+        let pkg_dir = out_mixed.join("src").join("generated");
+        fs::write(pkg_dir.join("win32.py"), "# collision").unwrap();
+        let collided = generate(
+            &winmd,
+            &out_mixed,
+            &["--namespace", SYSTEM, "--lang", "py", "--emit-wheel"],
+        );
+        assert!(!collided.status.success());
+        assert!(
+            String::from_utf8_lossy(&collided.stderr).contains("collides with the packaged"),
+            "{}",
+            String::from_utf8_lossy(&collided.stderr)
+        );
+    }
+
+    // 3. Mixed COM + Win32 (no WinRT) wheel
+    let com_win32 = Scratch::new();
+    let out_cw = com_win32.output();
+    success(generate(
+        &winmd,
+        &out_cw,
+        &[
+            "--class-name",
+            "Windows.Win32.System.Com.IPersistFile,Windows.Win32.System.Registry.Apis",
+            "--lang",
+            "py",
+            "--emit-wheel",
+        ],
+    ));
+    let cw_pyproject = fs::read_to_string(out_cw.join("pyproject.toml")).unwrap();
+    assert!(!cw_pyproject.contains("package-dir = \"src\""));
+    assert!(cw_pyproject.contains("com-package-dir = \"com\""));
+    assert!(cw_pyproject.contains("win32-package-dir = \"win32\""));
 }

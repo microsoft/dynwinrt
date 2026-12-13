@@ -9,6 +9,7 @@ mod python_output_paths;
 mod python_wheel;
 mod win32_census;
 mod win32_output;
+mod win32_output_py;
 mod winappsdk_output;
 
 use com_output_js::*;
@@ -1214,9 +1215,9 @@ fn run() -> Result<(), String> {
             let has_com_selection =
                 !com_interfaces.is_empty() || !com_coclasses.is_empty() || native_audio_completion;
 
-            if !win32_namespaces.is_empty() && lang != "js" {
+            if !win32_namespaces.is_empty() && !matches!(lang.as_str(), "js" | "py") {
                 return Err(format!(
-                    "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js"
+                    "--lang {lang} is not supported for flat Win32 DLL exports; use --lang js or --lang py"
                 ));
             }
             if !matches!(lang.as_str(), "js" | "py") && has_com_selection {
@@ -1244,7 +1245,7 @@ fn run() -> Result<(), String> {
                     offenders.join(", "),
                 ));
             }
-            if lang == "py" && has_com_selection {
+            if lang == "py" && (has_com_selection || !win32_namespaces.is_empty()) {
                 let layout =
                     PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
                 let has_existing_winrt =
@@ -1313,7 +1314,7 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            if !win32_namespaces.is_empty() {
+            if !win32_namespaces.is_empty() && lang == "js" {
                 win32_output::generate(
                     &output_view,
                     &winmd,
@@ -1334,6 +1335,48 @@ fn run() -> Result<(), String> {
                     drop(output_view);
                     if let Some(transaction) = output_transaction.take() {
                         transaction.commit()?;
+                    }
+                    return Ok(());
+                }
+            }
+
+            if !win32_namespaces.is_empty() && lang == "py" {
+                let win32_warn_paths = win32_output_py::generate(
+                    &output_view,
+                    &winmd,
+                    &win32_namespaces,
+                    pyi,
+                    dry_run,
+                )?;
+                if !dry_run {
+                    python_output_paths::warn(final_output_dir, &win32_warn_paths)?;
+                }
+                if !has_winrt_selection && !has_com_selection {
+                    let mut emitted_wheel: Option<PathBuf> = None;
+                    if !dry_run {
+                        if let Some(bootstrap) = bootstrap {
+                            bootstrap.write(&output_view, pyi)?;
+                        }
+                        if let Some(native_dlls) = native_dlls {
+                            native_dlls.write(&output_view, pyi)?;
+                        }
+                        emitted_wheel = finalize_python_packaging_and_wheel_view(
+                            &output_view,
+                            output_transaction.as_ref(),
+                            final_output_dir,
+                            emit_wheel,
+                            false,
+                            pyi,
+                            false,
+                            true,
+                        )?;
+                    }
+                    drop(output_view);
+                    if let Some(transaction) = output_transaction.take() {
+                        transaction.commit()?;
+                    }
+                    if let Some(wheel_path) = emitted_wheel {
+                        println!("Emitted wheel {}", wheel_path.display());
                     }
                     return Ok(());
                 }
@@ -1707,6 +1750,7 @@ fn run() -> Result<(), String> {
                             false,
                             pyi,
                             true,
+                            !win32_namespaces.is_empty(),
                         )?;
                     }
                     drop(com_view);
@@ -2207,6 +2251,7 @@ fn run() -> Result<(), String> {
                     emit_wheel,
                     true,
                     pyi,
+                    false,
                     false,
                 )?;
             }
@@ -8112,9 +8157,14 @@ fn python_distribution_metadata_view(
     let version = env!("CARGO_PKG_VERSION");
     let pkg_prefix = layout.package_prefix();
     let include_com_package = is_manifest_owned_py_com_dir_view(output, Path::new("com"));
-    let has_winrt_package = output.is_file(pkg_prefix.join("__init__.py")) || !include_com_package;
+    let include_win32_package = is_manifest_owned_py_win32_dir_view(output, Path::new("win32"));
+    let has_winrt_package = output.is_file(pkg_prefix.join("__init__.py"))
+        || (!include_com_package && !include_win32_package);
     if has_winrt_package && include_com_package {
         python_wheel::check_mixed_com_collision(output, &pkg_prefix, import_name)?;
+    }
+    if has_winrt_package && include_win32_package {
+        python_wheel::check_mixed_win32_collision(output, &pkg_prefix, import_name)?;
     }
     let namespace_packages = if has_winrt_package && output.is_dir(&pkg_prefix) {
         collect_python_namespace_packages_view(&output.scoped(&pkg_prefix))?
@@ -8129,7 +8179,7 @@ fn python_distribution_metadata_view(
         );
     }
     let platform_tags = effective_python_platform_tags_view(output)?;
-    let metadata = package::PythonDistributionMetadata::with_packages(
+    let metadata = package::PythonDistributionMetadata::with_all_packages(
         &package::PythonPackageManifestInput {
             distribution_name: &distribution_name,
             import_name,
@@ -8141,11 +8191,13 @@ fn python_distribution_metadata_view(
         &platform_tags,
         has_winrt_package,
         include_com_package,
+        include_win32_package,
     );
     metadata.top_level_packages()?;
     Ok(metadata)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_python_packaging_and_wheel_view(
     output_view: &OutputView<'_>,
     output_transaction: Option<&OutputTransaction>,
@@ -8154,6 +8206,7 @@ fn finalize_python_packaging_and_wheel_view(
     write_winrt_inventory: bool,
     pyi: bool,
     mark_com_owns_root_manifest: bool,
+    mark_win32_owns_root_manifest: bool,
 ) -> Result<Option<PathBuf>, String> {
     let layout = PythonOutputLayout::new(&output_view.logical_root(), final_output_dir)?;
     if output_view.is_file(layout.package_prefix().join("__init__.py")) {
@@ -8162,6 +8215,9 @@ fn finalize_python_packaging_and_wheel_view(
     write_python_package_manifest_view(output_view, final_output_dir)?;
     if mark_com_owns_root_manifest {
         com_output_py::mark_py_com_owns_root_manifest_view(&output_view.scoped("com"))?;
+    }
+    if mark_win32_owns_root_manifest {
+        win32_output_py::mark_py_win32_owns_root_manifest_view(&output_view.scoped("win32"))?;
     }
     let previous_emitted_wheel = read_python_emitted_wheel_view(output_view)?;
     let mut recorded_emitted_wheel = previous_emitted_wheel.clone();
@@ -8172,6 +8228,7 @@ fn finalize_python_packaging_and_wheel_view(
             let src_key = com::windows_relative_path_key("src")?;
             let pkg_key = com::windows_relative_path_key(&format!("src/{}", metadata.import_name))?;
             let com_key = com::windows_relative_path_key("com")?;
+            let win32_key = com::windows_relative_path_key("win32")?;
             let dist_key = com::windows_relative_path_key("dist")?;
             for link in transaction.retained_links() {
                 let in_winrt = metadata.has_winrt_package
@@ -8181,9 +8238,12 @@ fn finalize_python_packaging_and_wheel_view(
                 let in_com = metadata.include_com_package
                     && (link.windows_key == com_key
                         || link.windows_key.starts_with(&format!("{com_key}/")));
+                let in_win32 = metadata.include_win32_package
+                    && (link.windows_key == win32_key
+                        || link.windows_key.starts_with(&format!("{win32_key}/")));
                 let in_dist = link.windows_key == dist_key
                     || link.windows_key.starts_with(&format!("{dist_key}/"));
-                if in_winrt || in_com || in_dist {
+                if in_winrt || in_com || in_win32 || in_dist {
                     return Err(format!(
                         "Refusing to emit wheel with linked entry '{}' under packaged source or dist directory",
                         link.display_path
@@ -8269,6 +8329,12 @@ fn com_manifest_owns_root_manifest_view(output: &OutputView<'_>) -> Result<bool,
         .is_some_and(|manifest| manifest.owns_root_manifest))
 }
 
+fn win32_manifest_owns_root_manifest_view(output: &OutputView<'_>) -> Result<bool, String> {
+    let win32_view = output.scoped("win32");
+    Ok(win32_output_py::read_py_win32_manifest_view(&win32_view)?
+        .is_some_and(|manifest| manifest.owns_root_manifest))
+}
+
 fn is_generated_python_manifest_owned_view(
     output: &OutputView<'_>,
     relative_path: &Path,
@@ -8276,7 +8342,8 @@ fn is_generated_python_manifest_owned_view(
     if python_inventory_contains_view(output, relative_path)? {
         return Ok(true);
     }
-    com_manifest_owns_root_manifest_view(output)
+    Ok(com_manifest_owns_root_manifest_view(output)?
+        || win32_manifest_owns_root_manifest_view(output)?)
 }
 
 fn write_python_package_manifest_view(
@@ -9004,11 +9071,23 @@ fn is_manifest_owned_py_com_dir_view(output: &OutputView<'_>, rel_dir: &Path) ->
         && output.is_file(rel_dir.join(com_output_py::COM_PY_MANIFEST_FILE))
 }
 
+fn is_manifest_owned_py_win32_dir_view(output: &OutputView<'_>, rel_dir: &Path) -> bool {
+    rel_dir
+        .parent()
+        .is_none_or(|parent| parent.as_os_str().is_empty())
+        && rel_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("win32"))
+        && output.is_file(rel_dir.join(win32_output_py::WIN32_PY_MANIFEST_FILE))
+}
+
 fn is_generated_python_namespace_view(
     output: &OutputView<'_>,
     rel_dir: &Path,
 ) -> Result<bool, String> {
-    if is_manifest_owned_py_com_dir_view(output, rel_dir) {
+    if is_manifest_owned_py_com_dir_view(output, rel_dir)
+        || is_manifest_owned_py_win32_dir_view(output, rel_dir)
+    {
         return Ok(false);
     }
     let init = rel_dir.join("__init__.py");
