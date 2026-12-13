@@ -490,6 +490,12 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
     let mut duplicate = base.clone();
     duplicate.id += ".another";
     assert!(Registry::validate(Vec::new(), vec![base, duplicate], Vec::new()).is_err());
+    let domain_evidence = || {
+        vec![Citation::MicrosoftLearn {
+            url: "https://learn.microsoft.com/windows/win32/api/winsock/nf-winsock-wsastartup"
+                .into(),
+        }]
+    };
     for domains in [
         vec![DomainPolicy::ProviderLifecycle {
             dll: "..\\mapi32.dll".into(),
@@ -497,7 +503,66 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
         vec![DomainPolicy::Subsystem {
             namespace: "Unknown".into(),
             subsystem: Subsystem::Winsock,
+            default_dlls: vec!["WS2_32.dll".into()],
+            evidence: domain_evidence(),
         }],
+        vec![DomainPolicy::Subsystem {
+            namespace: "Windows.Win32.Networking.WinSock".into(),
+            subsystem: Subsystem::Winsock,
+            default_dlls: Vec::new(),
+            evidence: domain_evidence(),
+        }],
+        vec![DomainPolicy::Subsystem {
+            namespace: "Windows.Win32.Networking.WinSock".into(),
+            subsystem: Subsystem::Winsock,
+            default_dlls: vec!["..\\WS2_32.dll".into()],
+            evidence: domain_evidence(),
+        }],
+        vec![DomainPolicy::Subsystem {
+            namespace: "Windows.Win32.Media.MediaFoundation".into(),
+            subsystem: Subsystem::MediaFoundation,
+            default_dlls: vec!["MFPlat.dll".into(), "MFPlat.DLL".into()],
+            evidence: domain_evidence(),
+        }],
+        vec![DomainPolicy::Subsystem {
+            namespace: "Windows.Win32.Networking.WinSock".into(),
+            subsystem: Subsystem::Winsock,
+            default_dlls: vec!["WS2_32.dll".into()],
+            evidence: Vec::new(),
+        }],
+        vec![DomainPolicy::Subsystem {
+            namespace: "Windows.Win32.Networking.WinSock".into(),
+            subsystem: Subsystem::Winsock,
+            default_dlls: vec!["WS2_32.dll".into()],
+            evidence: vec![Citation::MicrosoftLearn {
+                url: "https://example.com/not-learn".into(),
+            }],
+        }],
+        vec![
+            DomainPolicy::Subsystem {
+                namespace: "Windows.Win32.Networking.WinSock".into(),
+                subsystem: Subsystem::Winsock,
+                default_dlls: vec!["WS2_32.dll".into()],
+                evidence: domain_evidence(),
+            },
+            DomainPolicy::Subsystem {
+                namespace: "Windows.Win32.Networking.WinSock".into(),
+                subsystem: Subsystem::Winsock,
+                default_dlls: vec!["MSWSOCK.dll".into()],
+                evidence: domain_evidence(),
+            },
+        ],
+        vec![
+            DomainPolicy::Subsystem {
+                namespace: "Windows.Win32.Networking.WinSock".into(),
+                subsystem: Subsystem::Winsock,
+                default_dlls: vec!["MAPI32.dll".into()],
+                evidence: domain_evidence(),
+            },
+            DomainPolicy::ProviderLifecycle {
+                dll: "mapi32.dll".into(),
+            },
+        ],
         vec![
             DomainPolicy::ProviderLifecycle {
                 dll: "mapi32.dll".into(),
@@ -509,6 +574,373 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
     ] {
         assert!(Registry::validate(Vec::new(), Vec::new(), domains).is_err());
     }
+}
+
+#[test]
+fn every_closed_domain_policy_has_typed_json_and_rejects_extra_or_missing_fields() {
+    let cases: Vec<(Value, fn(DomainPolicy) -> bool)> = vec![
+        (
+            json!({
+                "kind": "subsystem",
+                "namespace": "Windows.Win32.Networking.WinSock",
+                "subsystem": "winsock",
+                "defaultDlls": ["WS2_32.dll"],
+                "evidence": [{"kind": "microsoft-learn", "url": "https://learn.microsoft.com/windows/win32/api/winsock/nf-winsock-wsastartup"}]
+            }),
+            |d| {
+                matches!(
+                    d,
+                    DomainPolicy::Subsystem {
+                        namespace,
+                        subsystem: Subsystem::Winsock,
+                        default_dlls,
+                        evidence,
+                    } if namespace == "Windows.Win32.Networking.WinSock"
+                        && default_dlls == ["WS2_32.dll"]
+                        && evidence.len() == 1
+                )
+            },
+        ),
+        (
+            json!({
+                "kind": "provider-lifecycle",
+                "dll": "mapi32.dll"
+            }),
+            |d| matches!(d, DomainPolicy::ProviderLifecycle { dll } if dll == "mapi32.dll"),
+        ),
+    ];
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    for (value, accepts) in cases {
+        let parsed = serde_json::from_value::<DomainPolicy>(value.clone()).unwrap();
+        assert!(accepts(parsed), "{value}");
+        let definition = schema["$defs"]["domain"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|definition| definition["properties"]["kind"]["const"] == value["kind"])
+            .unwrap();
+        assert_eq!(definition["additionalProperties"], false);
+        let required = definition["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            required,
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect()
+        );
+        for field in value.as_object().unwrap().keys() {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<DomainPolicy>(missing).is_err(),
+                "missing {field}: {value}"
+            );
+        }
+        let mut extra = value;
+        extra["fallback"] = "unchecked".into();
+        assert!(serde_json::from_value::<DomainPolicy>(extra).is_err());
+    }
+}
+
+#[test]
+fn subsystem_domain_defaults_overrides_and_conflicts_are_enforced() {
+    use crate::codegen::win32::test_support::synthetic_function;
+    use crate::win32_metadata::{RawFunctionEvidence, function_shape_fingerprint};
+    use std::sync::Arc;
+
+    let domains = || {
+        vec![
+            DomainPolicy::Subsystem {
+                namespace: "Windows.Win32.Media.MediaFoundation".into(),
+                subsystem: Subsystem::MediaFoundation,
+                default_dlls: vec!["MFPlat.dll".into()],
+                evidence: vec![Citation::MicrosoftLearn {
+                    url: "https://learn.microsoft.com/windows/win32/api/mfapi/nf-mfapi-mfstartup"
+                        .into(),
+                }],
+            },
+            DomainPolicy::ProviderLifecycle {
+                dll: "mapi32.dll".into(),
+            },
+        ]
+    };
+    let make_raw = |namespace: &str, name: &str, dll: &str| {
+        let mut raw = synthetic_function(name);
+        raw.namespace = namespace.into();
+        raw.dll = dll.into();
+        let selector = FunctionSelector {
+            namespace: raw.namespace.clone(),
+            container: raw.container.clone(),
+            name: raw.name.clone(),
+            dll: raw.dll.clone(),
+            entry_point: raw.entry_point.clone(),
+            calling_convention: "system".into(),
+            architectures: 7,
+            source_fingerprint: "B".repeat(64),
+        };
+        raw.evidence = Some(Arc::new(RawFunctionEvidence {
+            selector,
+            metadata_sha256: METADATA_SHA256.into(),
+            shape_fingerprint: function_shape_fingerprint(&raw),
+        }));
+        raw
+    };
+    let make_entry = |id: &str, raw: &RawFunction, contracts: Vec<FunctionEffect>| {
+        let mut entry = function_entry();
+        entry.id = id.into();
+        entry.selector = raw.evidence.as_ref().unwrap().selector.clone();
+        entry.contracts = contracts;
+        entry
+    };
+
+    // Redundant Subsystem override matching domain default DLL (exact and case-insensitive).
+    for (id, dll) in [
+        ("tests.redundant.exact.v1", "MFPlat.dll"),
+        ("tests.redundant.case.v1", "MFPlat.DLL"),
+    ] {
+        let raw = make_raw("Windows.Win32.Media.MediaFoundation", "MFDefaultFn", dll);
+        let entry = make_entry(
+            id,
+            &raw,
+            vec![FunctionEffect::Subsystem {
+                subsystem: Subsystem::MediaFoundation,
+            }],
+        );
+        let err = Registry::validate(vec![entry], Vec::new(), domains())
+            .err()
+            .unwrap();
+        assert!(err.contains("redundant subsystem override"), "{err}");
+    }
+
+    // Conflicting Subsystem or ManagedLifecycle override in a domain namespace.
+    let raw_conflict = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFWrongSubsystem",
+        "Other.dll",
+    );
+    for effect in [
+        FunctionEffect::Subsystem {
+            subsystem: Subsystem::Winsock,
+        },
+        FunctionEffect::ManagedLifecycle {
+            subsystem: Subsystem::Winsock,
+        },
+    ] {
+        let entry = make_entry("tests.conflict.v1", &raw_conflict, vec![effect]);
+        assert!(Registry::validate(vec![entry], Vec::new(), domains()).is_err());
+    }
+
+    // Redundant SubsystemExempt outside any subsystem domain.
+    let raw_outside = make_raw("Windows.Win32.Tests", "OutsideExempt", "KERNEL32.dll");
+    let outside_exempt = make_entry(
+        "tests.outside.exempt.v1",
+        &raw_outside,
+        vec![FunctionEffect::SubsystemExempt {}],
+    );
+    assert!(Registry::validate(vec![outside_exempt], Vec::new(), domains()).is_err());
+
+    // Subsystem / SubsystemExempt / ManagedLifecycle override conflicting with ProviderLifecycle DLL.
+    let raw_mapi = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MapiConflict",
+        "MAPI32.dll",
+    );
+    for effect in [
+        FunctionEffect::Subsystem {
+            subsystem: Subsystem::MediaFoundation,
+        },
+        FunctionEffect::SubsystemExempt {},
+        FunctionEffect::ManagedLifecycle {
+            subsystem: Subsystem::MediaFoundation,
+        },
+    ] {
+        let entry = make_entry("tests.mapi.conflict.v1", &raw_mapi, vec![effect]);
+        assert!(Registry::validate(vec![entry], Vec::new(), domains()).is_err());
+    }
+
+    // Valid overrides: non-default DLL Subsystem, SubsystemExempt, ManagedLifecycle,
+    // cross-namespace Subsystem, and a non-subsystem contract inheriting the domain default.
+    let raw_non_default_override = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFCustomDllFn",
+        "CustomMF.dll",
+    );
+    let raw_exempt = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFExemptFn",
+        "MFPlat.dll",
+    );
+    let raw_managed = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFStartFn",
+        "MFPlat.dll",
+    );
+    let raw_cross_ns = make_raw("Windows.Win32.Tests", "CrossNsWinsock", "WS2_32.dll");
+    let mut raw_with_return_contract = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFBorrowedReturnFn",
+        "MFPlat.dll",
+    );
+    raw_with_return_contract.return_type = crate::win32_metadata::RawType {
+        base: RawBaseType::Named {
+            namespace: "Windows.Win32.Foundation".into(),
+            name: "HANDLE".into(),
+            kind: RawNamedKind::Handle {
+                cleanup: Some("CloseHandle".into()),
+            },
+        },
+        pointer_depth: 0,
+        constness: RawConstness::Unspecified,
+    };
+    raw_with_return_contract.evidence = Some(Arc::new(RawFunctionEvidence {
+        selector: raw_with_return_contract
+            .evidence
+            .as_ref()
+            .unwrap()
+            .selector
+            .clone(),
+        metadata_sha256: METADATA_SHA256.into(),
+        shape_fingerprint: function_shape_fingerprint(&raw_with_return_contract),
+    }));
+
+    let registry = Registry::validate(
+        vec![
+            make_entry(
+                "tests.non-default-dll.v1",
+                &raw_non_default_override,
+                vec![FunctionEffect::Subsystem {
+                    subsystem: Subsystem::MediaFoundation,
+                }],
+            ),
+            make_entry(
+                "tests.exempt.v1",
+                &raw_exempt,
+                vec![FunctionEffect::SubsystemExempt {}],
+            ),
+            make_entry(
+                "tests.managed.v1",
+                &raw_managed,
+                vec![FunctionEffect::ManagedLifecycle {
+                    subsystem: Subsystem::MediaFoundation,
+                }],
+            ),
+            make_entry(
+                "tests.cross-ns.v1",
+                &raw_cross_ns,
+                vec![FunctionEffect::Subsystem {
+                    subsystem: Subsystem::Winsock,
+                }],
+            ),
+            make_entry(
+                "tests.borrowed-in-domain.v1",
+                &raw_with_return_contract,
+                vec![FunctionEffect::BorrowedReturn {}],
+            ),
+        ],
+        Vec::new(),
+        domains(),
+    )
+    .unwrap();
+
+    // Domain default inheritance (exact case + uppercase .DLL).
+    let raw_default = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFInherited",
+        "MFPlat.DLL",
+    );
+    let inherited = registry.function_policy(&raw_default).unwrap();
+    assert!(inherited.entry.is_none());
+    assert_eq!(inherited.subsystem, Some(Subsystem::MediaFoundation));
+
+    // Non-subsystem FunctionEntry in a subsystem domain still inherits the domain default.
+    let combined = registry.function_policy(&raw_with_return_contract).unwrap();
+    assert!(combined.borrowed_return());
+    assert_eq!(combined.subsystem, Some(Subsystem::MediaFoundation));
+
+    // Explicit overrides take effect cleanly.
+    assert_eq!(
+        registry
+            .function_policy(&raw_non_default_override)
+            .unwrap()
+            .subsystem,
+        Some(Subsystem::MediaFoundation)
+    );
+    assert_eq!(
+        registry.function_policy(&raw_exempt).unwrap().subsystem,
+        None
+    );
+    assert!(
+        registry
+            .function_policy(&raw_managed)
+            .err()
+            .unwrap()
+            .contains("lifecycle")
+    );
+    assert_eq!(
+        registry.function_policy(&raw_cross_ns).unwrap().subsystem,
+        Some(Subsystem::Winsock)
+    );
+
+    // Unlisted DLL in a subsystem domain fails closed.
+    let raw_unlisted = make_raw(
+        "Windows.Win32.Media.MediaFoundation",
+        "MFUnexpectedDll",
+        "Unexpected.dll",
+    );
+    assert_eq!(
+        registry.function_policy(&raw_unlisted).err().unwrap(),
+        "win32.missing-subsystem-evidence"
+    );
+
+    // ProviderLifecycle DLL inside a subsystem domain still fails closed as MAPI.
+    assert!(
+        registry
+            .function_policy(&raw_mapi)
+            .err()
+            .unwrap()
+            .contains("MAPI")
+    );
+
+    // Domain default inheritance fails closed when evidence is missing, hash-mismatched, or drifted.
+    let mut missing_evidence = raw_default.clone();
+    missing_evidence.evidence = None;
+    assert_eq!(
+        registry.function_policy(&missing_evidence).err().unwrap(),
+        "win32.missing-raw-evidence"
+    );
+    let mut wrong_hash = raw_default.clone();
+    Arc::make_mut(wrong_hash.evidence.as_mut().unwrap()).metadata_sha256 = "0".repeat(64);
+    assert_eq!(
+        registry.function_policy(&wrong_hash).err().unwrap(),
+        "win32.metadata-hash-mismatch"
+    );
+    let mut mismatched_selector = raw_default.clone();
+    Arc::make_mut(mismatched_selector.evidence.as_mut().unwrap())
+        .selector
+        .dll = "Different.dll".into();
+    assert!(
+        registry
+            .function_policy(&mismatched_selector)
+            .err()
+            .unwrap()
+            .contains("win32.signature-drift")
+    );
+    let mut mutated_dll = raw_default;
+    mutated_dll.dll = "Unexpected.dll".into();
+    assert!(
+        registry
+            .function_policy(&mutated_dll)
+            .err()
+            .unwrap()
+            .contains("win32.signature-drift")
+    );
 }
 
 #[test]
