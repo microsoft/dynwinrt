@@ -235,7 +235,7 @@ import {
   IDXGIObjectUnsafe,
   ID3DX11FFTUnsafe,
   IExtractImageUnsafe,
-  IDWriteFontFaceUnsafe,
+  IExtractIconWUnsafe,
   IStillImageWUnsafe,
 } from "./generated/com/unsafe/index.mjs";
 import { IPropertyStore } from "./generated/com/index.mjs";
@@ -289,36 +289,19 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
   console.log(bitmap.value, bitmap.cleanup); // bigint handle bits + 'deleteObject'
 }
 
-// 4. Multi-output method -> { outputs: { ... } } returning a frozen named object + paired cleanup
+// 4. Multi-output method -> { outputs: { ... } } returning a frozen named object
 {
-  using fontFace = IDWriteFontFaceUnsafe.from(existingFontFace);
-  using tableSize = DynComRawMemory.allocate(4, 4);
-  using exists = DynComRawMemory.allocate(4, 4);
-  const TAG_HEAD = 0x64616568; // DWRITE_MAKE_OPENTYPE_TAG('h', 'e', 'a', 'd') (little-endian)
-  const { tableData, tableContext } = fontFace.tryGetFontTable(
-    TAG_HEAD,
-    tableSize,
-    exists,
-    {
-      outputs: {
-        tableData: { ownership: "borrowed", nullable: true },
-        tableContext: { ownership: "raw", nullable: true },
-      },
+  using extractIcon = IExtractIconWUnsafe.from(existingExtractIcon);
+  const iconSizes = (16 << 16) | 32; // HIWORD = 16px small, LOWORD = 32px large
+  const icons = extractIcon.extract(iconFilePathStorage, 0, iconSizes, {
+    outputs: {
+      phiconLarge: { cleanup: "destroyIcon", nullable: true },
+      phiconSmall: { cleanup: "destroyIcon", nullable: true },
     },
-  );
-  if (exists.readI32(0) !== 0) {
-    try {
-      // Read `tableSize.readU32(0)` bytes from `tableData` while the font table lock is active.
-      void tableData;
-    } finally {
-      // DirectWrite requires calling ReleaseFontTable whenever exists != 0, even if a custom
-      // font loader returns a NULL context (Win32Metadata omits [Optional] on ReleaseFontTable,
-      // so a NULL context must be passed via raw DynComUnsafe slot 13 rather than the wrapper).
-      if (tableContext !== null) {
-        fontFace.releaseFontTable(tableContext);
-      }
-    }
-  }
+  });
+  using largeIcon = icons.phiconLarge;
+  using smallIcon = icons.phiconSmall;
+  void [largeIcon?.value, smallIcon?.value];
 }
 
 // 5. CountConst counted buffer -> direct bounded DynComRawMemory (no wrapper class)
@@ -328,18 +311,19 @@ stillImage.getSTILaunchInformation(deviceNameStorage, eventCodeStorage, eventNam
 Python v2 examples:
 
 ```python
+from contextlib import ExitStack
 from dynwinrt import WinGUID
 from dynwinrt.com import DynComOwnedHandle
 from dynwinrt.com.unsafe import DynComRawMemory
 from generated_py.com import IPropertyStore
 from generated_py.com.unsafe import (
+    HandleOutput,
     ID3DX11FFTUnsafe,
-    IDWriteFontFaceUnsafe,
     IDXGIObjectUnsafe,
+    IExtractIconWUnsafe,
     IExtractImageUnsafe,
     IShellItem2Unsafe,
     IWinMLEvaluationContextUnsafe,
-    PointerOutput,
 )
 
 IID_IDXGI_FACTORY = WinGUID.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369")
@@ -385,31 +369,24 @@ with IExtractImageUnsafe.from_value(existing_extract_image) as extract_image:
         assert isinstance(bitmap, DynComOwnedHandle)
         print(bitmap.value, bitmap.cleanup_kind)
 
-# 4. Multi-output method -> keyword-only PointerOutput descriptors returning a typed NamedTuple
+# 4. Multi-output method -> keyword-only HandleOutput descriptors returning a typed NamedTuple
 with (
-    IDWriteFontFaceUnsafe.from_value(existing_font_face) as font_face,
-    DynComRawMemory.allocate(4, 4) as table_size,
-    DynComRawMemory.allocate(4, 4) as exists,
+    ExitStack() as stack,
+    IExtractIconWUnsafe.from_value(existing_extract_icon) as extract_icon,
 ):
-    TAG_HEAD = 0x64616568  # DWRITE_MAKE_OPENTYPE_TAG('h', 'e', 'a', 'd') (little-endian)
-    res = font_face.try_get_font_table(
-        TAG_HEAD,
-        table_size,
-        exists,
-        table_data=PointerOutput.borrowed(nullable=True),
-        table_context=PointerOutput.raw(nullable=True),
+    icon_sizes = (16 << 16) | 32  # HIWORD = 16px small, LOWORD = 32px large
+    res = extract_icon.extract(
+        icon_file_path_storage,
+        0,
+        icon_sizes,
+        phicon_large=HandleOutput.owned("DestroyIcon", nullable=True),
+        phicon_small=HandleOutput.owned("DestroyIcon", nullable=True),
     )
-    table_data, table_context = res  # NamedTuple supports unpacking & res.table_data
-    if exists.read_i32(0) != 0:
-        try:
-            # Read `table_size.read_u32(0)` bytes from `table_data` while the font table lock is active.
-            _ = table_data
-        finally:
-            # DirectWrite requires calling ReleaseFontTable whenever exists != 0, even if a custom
-            # font loader returns a NULL context (Win32Metadata omits [Optional] on ReleaseFontTable,
-            # so a NULL context must be passed via raw DynComInterface/MethodHandle dispatch).
-            if table_context is not None:
-                font_face.release_font_table(table_context)
+    phicon_large, phicon_small = res  # NamedTuple supports unpacking & res.phicon_large
+    if phicon_large is not None:
+        stack.enter_context(phicon_large)
+    if phicon_small is not None:
+        stack.enter_context(phicon_small)
 ```
 
 #### `UnsafeOwnedPointer`, JS `UnsafeOwnedHandle` vs Python `DynComOwnedHandle`, and `InterfaceReplacement`
