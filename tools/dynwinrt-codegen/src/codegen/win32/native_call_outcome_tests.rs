@@ -98,7 +98,7 @@ fn registry_native_outcomes_preserve_counts_aliases_and_owned_results() {
     assert!(
         generated
             .dts
-            .contains("key: DynWin32Resource | bigint | null")
+            .contains("key: DynWin32Resource<'HKEY'> | HKEY | null")
     );
     assert!(!generated.js.contains(".value"));
     assert!(generated.dts.contains("dataSize: number | null"));

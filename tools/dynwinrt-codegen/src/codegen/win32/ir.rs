@@ -322,9 +322,9 @@ pub enum SurfaceType {
     Buffer,
     String(StringEncoding),
     MultiString(StringEncoding),
-    ManagedResource,
-    Resource,
-    ResourceOrHandle,
+    ManagedResource(Option<String>),
+    Resource(Option<String>),
+    ResourceOrHandle(Option<String>),
     NativeStruct(String),
     NativeUnion(String),
     ComInterface(String),
@@ -524,12 +524,86 @@ pub struct ProjectedFunction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectedConstantValue {
+    Boolean(bool),
+    Integer(i128),
+    Float32Bits(u32),
+    Float64Bits(u64),
+    SignedBigInt(i64),
+    UnsignedBigInt(u64),
+    String(String),
+    BrandedHandle {
+        handle_name: String,
+        signed: Option<i64>,
+        unsigned: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedConstant {
+    pub name: String,
+    pub value: ProjectedConstantValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodFieldKey {
+    Index(usize),
+    Name(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PodFieldSemantics {
+    Scalar,
+    Bool8,
+    Bool32,
+    Char16,
+    Enum {
+        name: String,
+        is_flags: bool,
+        is_64bit: bool,
+    },
+    Handle {
+        name: String,
+    },
+    Guid,
+    NestedStruct {
+        symbol: String,
+    },
+    AnonymousNestedAggregate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedPodField {
+    pub native_name: String,
+    pub js_name: String,
+    pub text_js_name: Option<String>,
+    pub key: PodFieldKey,
+    pub count: u32,
+    pub typ: NativeFieldType,
+    pub semantics: PodFieldSemantics,
+    pub readonly: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedPodStruct {
+    pub symbol: String,
+    pub namespace: String,
+    pub name: String,
+    pub size_field: Option<String>,
+    pub fields: Vec<ProjectedPodField>,
+    pub emit_size_const: bool,
+    pub emit_alignment_const: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedApis {
     pub namespace: String,
     pub class_name: String,
     pub functions: Vec<ProjectedFunction>,
     pub enums: Vec<EnumDefinition>,
+    pub constants: Vec<ProjectedConstant>,
     pub native_layouts: BTreeMap<String, NativeLayout>,
+    pub pod_structs: BTreeMap<String, ProjectedPodStruct>,
     pub native_builders: Vec<ProjectedNativeBuilder>,
     pub async_functions: Vec<ProjectedAsyncFunction>,
 }
@@ -555,6 +629,8 @@ pub struct ProjectedNativeBuilder {
     pub size_field: Option<String>,
     pub fields: Vec<ProjectedNativeBuilderField>,
     pub outputs: Vec<ProjectedNativeOutputField>,
+    pub emit_size_const: bool,
+    pub emit_alignment_const: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,10 +647,13 @@ pub struct ProjectedNativeBuilderField {
     pub optional: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeOutputFieldKind {
     U32,
-    Resource { cleanup: Cleanup },
+    Resource {
+        cleanup: Cleanup,
+        handle_name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -431,7 +431,7 @@ fn win32_free_library_has_a_consuming_hmodule_abi_and_ordered_bool_result() {
         projected.parameters,
         vec![surface(
             "hLibModule",
-            SurfaceType::ManagedResource,
+            SurfaceType::ManagedResource(Some("HMODULE".into())),
             false,
             None
         )]
@@ -608,7 +608,7 @@ fn win32_registry_abis_keep_ownership_counts_and_status_validity_explicit() {
                 outputs: vec![ProjectedOutput {
                     name: "key".into(),
                     output_index: 0,
-                    typ: SurfaceType::ResourceOrHandle,
+                    typ: SurfaceType::ResourceOrHandle(Some("HKEY".into())),
                     conversion: Conversion::ResourceOrHandle,
                     may_be_unavailable: true,
                 }],
@@ -911,7 +911,7 @@ fn win32_registry_base_open_and_get_value_use_exact_native_output_rules() {
                 outputs: vec![ProjectedOutput {
                     name: "key".into(),
                     output_index: 0,
-                    typ: SurfaceType::ResourceOrHandle,
+                    typ: SurfaceType::ResourceOrHandle(Some("HKEY".into())),
                     conversion: Conversion::ResourceOrHandle,
                     may_be_unavailable: true,
                 }],

@@ -5,18 +5,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::win32_contracts::{BuilderKind, FieldContract, FunctionEffect, Registry};
 use crate::win32_metadata::{
-    RawApis, RawBaseType, RawBufferSize, RawCallingConvention, RawDirection, RawFunction,
-    RawNamedKind, RawScalar,
+    RawApis, RawBaseType, RawBufferSize, RawCallingConvention, RawConstant, RawConstantValue,
+    RawDirection, RawFunction, RawHandleConstant, RawNamedKind, RawScalar, RawType,
 };
 
 use super::ir::{
     AbiType, AsyncIoKind, Cleanup, Conversion, Delivery, Direction, EnumDefinition, EnumUnderlying,
-    FunctionContract, InputExpression, NativeBuilderFieldKind, NativeLayout, NativeOutputFieldKind,
-    OmittedFunction, ProjectedApis, ProjectedAsyncFunction, ProjectedFunction,
-    ProjectedNativeBuilder, ProjectedNativeBuilderField, ProjectedNativeOutputField,
-    ProjectedOutput, ProjectionResult, ResultContract, ResultOwnership, ResultPolicy, ResultTarget,
-    ReturnShape, RuntimeParameter, RuntimePlan, Scalar, StringEncoding, SurfaceParameter,
-    SurfaceType, ValueType,
+    FunctionContract, InputExpression, NativeAggregateKind, NativeArchitectureLayout,
+    NativeBuilderFieldKind, NativeField, NativeFieldType, NativeLayout, NativeOutputFieldKind,
+    OmittedFunction, PodFieldKey, PodFieldSemantics, ProjectedApis, ProjectedAsyncFunction,
+    ProjectedConstant, ProjectedConstantValue, ProjectedFunction, ProjectedNativeBuilder,
+    ProjectedNativeBuilderField, ProjectedNativeOutputField, ProjectedOutput, ProjectedPodField,
+    ProjectedPodStruct, ProjectionResult, ResultContract, ResultOwnership, ResultPolicy,
+    ResultTarget, ReturnShape, RuntimeParameter, RuntimePlan, Scalar, StringEncoding, Subsystem,
+    SurfaceParameter, SurfaceType, ValueType,
 };
 use super::model;
 
@@ -45,6 +47,7 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             .filter(|function| !async_names.contains(&function.name))
             .cloned()
             .collect(),
+        constants: Vec::new(),
     };
     let (contracts, mut omitted) = model::validate_apis(&sync_raw);
     let mut candidate_functions = Vec::new();
@@ -59,20 +62,74 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             )),
         }
     }
-    let (mut functions, surviving_enums, native_layouts, layout_omissions) =
-        disambiguate_native_layouts(raw, candidate_functions);
+    let (mut functions, surviving_enums, native_layouts, layout_symbols, layout_omissions) =
+        disambiguate_native_layouts(raw, candidate_functions, &async_functions);
     omitted.extend(layout_omissions);
     functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
     async_functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
-    assign_unicode_aliases(&mut functions);
-    let native_builders = project_native_builders(&functions);
+
+    let raw_field_map = collect_raw_struct_fields(raw);
+    let mut native_builders = project_native_builders(&functions, &raw_field_map);
+    let builder_keys = native_builders
+        .iter()
+        .map(|b| (b.layout_namespace.clone(), b.layout_name.clone()))
+        .collect::<BTreeSet<_>>();
+
+    let mut reserved_alias_names = BTreeSet::new();
+    for (symbol, layout) in &native_layouts {
+        if !builder_keys.contains(&(layout.namespace.clone(), layout.name.clone())) {
+            reserved_alias_names.insert(symbol.clone());
+            reserved_alias_names.insert(format!("create{symbol}"));
+        }
+    }
+    for builder in &native_builders {
+        reserved_alias_names.insert(format!("create{}", builder.js_name));
+    }
+    assign_unicode_aliases(&mut functions, &reserved_alias_names);
+
+    let mut claimed_exports = collect_claimed_exports(
+        &functions,
+        &async_functions,
+        &surviving_enums,
+        &native_layouts,
+        &native_builders,
+    );
+    let pod_structs = project_pod_structs(
+        &native_layouts,
+        &layout_symbols,
+        &builder_keys,
+        &surviving_enums,
+        &raw_field_map,
+        &mut claimed_exports,
+    );
+    for builder in &mut native_builders {
+        if let Some(symbol) = layout_symbols.get(&(
+            builder.layout_namespace.clone(),
+            builder.layout_name.clone(),
+        )) {
+            let size_name = format!("{symbol}_SIZE");
+            let align_name = format!("{symbol}_ALIGNMENT");
+            builder.emit_size_const = claimed_exports.insert(size_name);
+            builder.emit_alignment_const = claimed_exports.insert(align_name);
+        }
+    }
+    let claimed_type_names = collect_claimed_type_names(
+        &surviving_enums,
+        &native_layouts,
+        &native_builders,
+        &pod_structs,
+    );
+    let constants = project_constants(&raw.constants, &mut claimed_exports, &claimed_type_names);
+
     ProjectionResult {
         projected: ProjectedApis {
             namespace: raw.namespace.clone(),
             class_name: raw.class_name.clone(),
             functions,
             enums: surviving_enums.into_values().collect(),
+            constants,
             native_layouts,
+            pod_structs,
             native_builders,
             async_functions,
         },
@@ -86,10 +143,12 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
 fn disambiguate_native_layouts(
     raw: &RawApis,
     candidates: Vec<(FunctionContract, ProjectedFunction)>,
+    async_functions: &[ProjectedAsyncFunction],
 ) -> (
     Vec<ProjectedFunction>,
     BTreeMap<(String, String), EnumDefinition>,
     BTreeMap<String, NativeLayout>,
+    BTreeMap<(String, String), String>,
     Vec<(String, String)>,
 ) {
     let mut active = candidates;
@@ -97,18 +156,28 @@ fn disambiguate_native_layouts(
     let mut omitted = Vec::new();
 
     let (final_entries, final_symbols) = loop {
+        let mut higher_priority = BTreeSet::from(["Apis".to_string()]);
+        for f in async_functions {
+            higher_priority.insert(f.js_name.clone());
+        }
+        for (contract, function) in &active {
+            higher_priority.insert(function.js_name.clone());
+            if let Some(subsystem) = function.subsystem {
+                higher_priority.insert(subsystem_initializer_name(subsystem).to_string());
+            }
+            for definition in &contract.enums {
+                higher_priority.insert(definition.name.clone());
+            }
+        }
+        for reserved in JS_RESERVED_AND_GLOBAL_NAMES {
+            higher_priority.insert((*reserved).to_string());
+        }
+
         let mut by_key = BTreeMap::<(String, String), NativeLayout>::new();
         let mut unresolvable = BTreeSet::<(String, String)>::new();
         for (_, function) in &active {
             for layout in function_native_layouts(function) {
-                let key = (layout.namespace.clone(), layout.name.clone());
-                if let Some(existing) = by_key.get(&key) {
-                    if existing != layout {
-                        unresolvable.insert(key);
-                    }
-                } else {
-                    by_key.insert(key, layout.clone());
-                }
+                record_layout_with_nested(layout, &mut by_key, &mut unresolvable);
             }
         }
 
@@ -123,7 +192,10 @@ fn disambiguate_native_layouts(
             if unresolvable.contains(&key) {
                 continue;
             }
+            let collides_higher = higher_priority.contains(name)
+                || higher_priority.contains(&format!("create{name}"));
             let use_qualified = simple_counts.get(name).copied().unwrap_or(0) > 1
+                || collides_higher
                 || forced_qualified.contains(&key);
             let symbol = if use_qualified {
                 super::render::qualified_layout_symbol(namespace, name)
@@ -131,13 +203,16 @@ fn disambiguate_native_layouts(
                 Some(name.clone())
             };
             match symbol {
-                Some(symbol) => {
+                Some(symbol)
+                    if !higher_priority.contains(&symbol)
+                        && !higher_priority.contains(&format!("create{symbol}")) =>
+                {
                     symbol_owners
                         .entry(symbol)
                         .or_default()
                         .push((key, use_qualified));
                 }
-                None => {
+                _ => {
                     unresolvable.insert(key);
                 }
             }
@@ -167,11 +242,13 @@ fn disambiguate_native_layouts(
         if !unresolvable.is_empty() {
             let mut next_active = Vec::with_capacity(active.len());
             for (contract, function) in active {
-                let has_conflict = function_native_layouts(&function)
-                    .into_iter()
-                    .any(|layout| {
-                        unresolvable.contains(&(layout.namespace.clone(), layout.name.clone()))
-                    });
+                let mut fn_layouts = BTreeMap::new();
+                let mut fn_unresolvable = BTreeSet::new();
+                for layout in function_native_layouts(&function) {
+                    record_layout_with_nested(layout, &mut fn_layouts, &mut fn_unresolvable);
+                }
+                let has_conflict = fn_layouts.keys().any(|key| unresolvable.contains(key))
+                    || !fn_unresolvable.is_empty();
                 if has_conflict {
                     omitted.push((
                         format!("{}.{}::{}", raw.namespace, raw.class_name, contract.name),
@@ -215,8 +292,228 @@ fn disambiguate_native_layouts(
         }
         surviving.push(function);
     }
-    (surviving, enums, final_entries, omitted)
+    (surviving, enums, final_entries, final_symbols, omitted)
 }
+
+fn record_layout_with_nested(
+    layout: &NativeLayout,
+    by_key: &mut BTreeMap<(String, String), NativeLayout>,
+    unresolvable: &mut BTreeSet<(String, String)>,
+) {
+    let key = (layout.namespace.clone(), layout.name.clone());
+    if let Some(existing) = by_key.get(&key) {
+        if existing != layout {
+            unresolvable.insert(key);
+        }
+        return;
+    }
+    by_key.insert(key, layout.clone());
+    if !layout.output_fields.is_empty() || layout_contains_pointers(layout) {
+        return;
+    }
+    for nested in direct_nested_pod_layouts(layout) {
+        record_layout_with_nested(&nested, by_key, unresolvable);
+    }
+}
+
+fn direct_nested_pod_layouts(parent: &NativeLayout) -> Vec<NativeLayout> {
+    let mut out = Vec::new();
+    for x64_field in &parent.x64.fields {
+        let NativeFieldType::Struct {
+            name: full_name,
+            layout: x64_nested,
+            by_value_compatible: x64_bv,
+        } = &x64_field.typ
+        else {
+            continue;
+        };
+        if full_name.contains('+') {
+            continue;
+        }
+        let Some((namespace, short_name)) = full_name.rsplit_once('.') else {
+            continue;
+        };
+        if namespace.is_empty() || short_name.is_empty() {
+            continue;
+        }
+        let Some(NativeFieldType::Struct {
+            name: x86_name,
+            layout: x86_nested,
+            by_value_compatible: x86_bv,
+        }) = parent
+            .x86
+            .fields
+            .iter()
+            .find(|f| f.name == x64_field.name)
+            .map(|f| &f.typ)
+        else {
+            continue;
+        };
+        let Some(NativeFieldType::Struct {
+            name: arm64_name,
+            layout: arm64_nested,
+            by_value_compatible: arm64_bv,
+        }) = parent
+            .arm64
+            .fields
+            .iter()
+            .find(|f| f.name == x64_field.name)
+            .map(|f| &f.typ)
+        else {
+            continue;
+        };
+        if x86_name != full_name || arm64_name != full_name {
+            continue;
+        }
+        let nested = NativeLayout {
+            namespace: namespace.to_string(),
+            name: short_name.to_string(),
+            kind: NativeAggregateKind::Struct,
+            by_value_compatible: *x86_bv
+                && *x64_bv
+                && *arm64_bv
+                && !matches!(x64_nested.size, 3 | 5 | 6 | 7),
+            output_fields: Vec::new(),
+            x86: (**x86_nested).clone(),
+            x64: (**x64_nested).clone(),
+            arm64: (**arm64_nested).clone(),
+        };
+        if !layout_contains_pointers(&nested) {
+            out.push(nested);
+        }
+    }
+    out
+}
+
+pub(super) fn layout_contains_pointers(layout: &NativeLayout) -> bool {
+    fn fields_have_pointers(fields: &[NativeField]) -> bool {
+        fields.iter().any(|field| match &field.typ {
+            NativeFieldType::Pointer | NativeFieldType::Handle { .. } => true,
+            NativeFieldType::Struct { layout, .. } | NativeFieldType::Union { layout, .. } => {
+                fields_have_pointers(&layout.fields)
+            }
+            NativeFieldType::Scalar(_) | NativeFieldType::Guid => false,
+        })
+    }
+    fields_have_pointers(&layout.x86.fields)
+        || fields_have_pointers(&layout.x64.fields)
+        || fields_have_pointers(&layout.arm64.fields)
+}
+
+fn subsystem_initializer_name(subsystem: Subsystem) -> &'static str {
+    match subsystem {
+        Subsystem::Winsock => "initializeWinsock",
+        Subsystem::GdiPlus => "initializeGdiPlus",
+        Subsystem::MediaFoundation => "initializeMediaFoundation",
+    }
+}
+
+const JS_RESERVED_AND_GLOBAL_NAMES: &[&str] = &[
+    // ECMAScript keywords & strict-mode reserved words
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "eval",
+    "arguments",
+    // Globals / module identifiers / TS utility types referenced by generated Apis.{js,d.ts}
+    "AbortError",
+    "AbortSignal",
+    "Array",
+    "BigInt",
+    "Boolean",
+    "Buffer",
+    "Date",
+    "DynWin32",
+    "DynWin32BrandedNativeStruct",
+    "DynWin32Function",
+    "DynWin32Handle",
+    "DynWin32HandleInput",
+    "DynWin32NativeStruct",
+    "DynWin32Resource",
+    "DynWin32SubsystemContext",
+    "DynWinRtValue",
+    "Error",
+    "Function",
+    "Infinity",
+    "JSON",
+    "Map",
+    "Math",
+    "NaN",
+    "Number",
+    "Object",
+    "Omit",
+    "Partial",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "Readonly",
+    "Record",
+    "Reflect",
+    "RegExp",
+    "Required",
+    "ReturnType",
+    "Set",
+    "String",
+    "Symbol",
+    "TypeError",
+    "Uint8Array",
+    "WeakMap",
+    "exports",
+    "globalThis",
+    "module",
+    "process",
+    "require",
+    "undefined",
+    // Generated runtime helpers
+    "_bufferCount",
+    "_scalarPointer",
+    "_u32Flags",
+    "_unwrapNativeStruct",
+    "__dynwinrtBindDirectPlan",
+];
 
 fn function_native_layouts(function: &ProjectedFunction) -> Vec<&NativeLayout> {
     let mut layouts = Vec::new();
@@ -272,6 +569,7 @@ fn apply_resolved_layout_symbols(
         && let Some(symbol) = symbols.get(&(layout.namespace.clone(), layout.name.clone()))
     {
         reserved_locals.insert(format!("_nativeLayout_{symbol}"));
+        reserved_locals.insert(symbol.clone());
         match &mut function.return_shape {
             ReturnShape::Direct {
                 typ: SurfaceType::NativeStruct(name) | SurfaceType::NativeUnion(name),
@@ -397,7 +695,51 @@ fn project_async_function(function: &RawFunction) -> Option<ProjectedAsyncFuncti
     })
 }
 
-fn project_native_builders(functions: &[ProjectedFunction]) -> Vec<ProjectedNativeBuilder> {
+type RawStructFieldMap = BTreeMap<(String, String), BTreeMap<String, RawType>>;
+
+fn collect_raw_struct_fields(raw: &RawApis) -> RawStructFieldMap {
+    fn visit_type(typ: &RawType, out: &mut RawStructFieldMap) {
+        let RawBaseType::Named {
+            namespace,
+            name,
+            kind: RawNamedKind::NativeStruct { layout },
+        } = &typ.base
+        else {
+            return;
+        };
+        let key = (namespace.clone(), name.clone());
+        let already_visited = out.contains_key(&key);
+        let entry = out.entry(key).or_default();
+        for variant in &layout.variants {
+            for field in &variant.fields {
+                entry
+                    .entry(field.name.clone())
+                    .or_insert_with(|| field.typ.clone());
+            }
+        }
+        if !already_visited {
+            for variant in &layout.variants {
+                for field in &variant.fields {
+                    visit_type(&field.typ, out);
+                }
+            }
+        }
+    }
+
+    let mut out = RawStructFieldMap::new();
+    for function in &raw.functions {
+        visit_type(&function.return_type, &mut out);
+        for parameter in &function.parameters {
+            visit_type(&parameter.typ, &mut out);
+        }
+    }
+    out
+}
+
+fn project_native_builders(
+    functions: &[ProjectedFunction],
+    raw_field_map: &RawStructFieldMap,
+) -> Vec<ProjectedNativeBuilder> {
     let mut layouts = BTreeMap::<(String, String), &NativeLayout>::new();
     for function in functions {
         for input in &function.inputs {
@@ -410,11 +752,14 @@ fn project_native_builders(functions: &[ProjectedFunction]) -> Vec<ProjectedNati
     }
     layouts
         .into_values()
-        .filter_map(project_native_builder)
+        .filter_map(|layout| project_native_builder(layout, raw_field_map))
         .collect()
 }
 
-fn project_native_builder(layout: &NativeLayout) -> Option<ProjectedNativeBuilder> {
+fn project_native_builder(
+    layout: &NativeLayout,
+    raw_field_map: &RawStructFieldMap,
+) -> Option<ProjectedNativeBuilder> {
     let contract = Registry::builtin()
         .ok()?
         .type_entry(&layout.namespace, &layout.name)?
@@ -436,6 +781,7 @@ fn project_native_builder(layout: &NativeLayout) -> Option<ProjectedNativeBuilde
         }
         lower_first(name)
     };
+    let raw_fields = raw_field_map.get(&(layout.namespace.clone(), layout.name.clone()));
     let mut fields = Vec::new();
     let mut outputs = Vec::new();
     for field in &contract.fields {
@@ -456,11 +802,26 @@ fn project_native_builder(layout: &NativeLayout) -> Option<ProjectedNativeBuilde
                 kind: NativeBuilderFieldKind::Boolean,
                 optional,
             }),
-            FieldContract::OwnedHandle { cleanup } => outputs.push(ProjectedNativeOutputField {
-                native_name,
-                surface_name,
-                kind: NativeOutputFieldKind::Resource { cleanup },
-            }),
+            FieldContract::OwnedHandle { cleanup } => {
+                let handle_name = raw_fields
+                    .and_then(|map| map.get(&native_name))
+                    .and_then(|t| match &t.base {
+                        RawBaseType::Named {
+                            name,
+                            kind: RawNamedKind::Handle { .. },
+                            ..
+                        } if t.pointer_depth == 0 => Some(name.clone()),
+                        _ => None,
+                    });
+                outputs.push(ProjectedNativeOutputField {
+                    native_name,
+                    surface_name,
+                    kind: NativeOutputFieldKind::Resource {
+                        cleanup,
+                        handle_name,
+                    },
+                });
+            }
             FieldContract::OutputU32 {} => outputs.push(ProjectedNativeOutputField {
                 native_name,
                 surface_name,
@@ -476,7 +837,402 @@ fn project_native_builder(layout: &NativeLayout) -> Option<ProjectedNativeBuilde
         size_field: contract.size_field.clone(),
         fields,
         outputs,
+        emit_size_const: false,
+        emit_alignment_const: false,
     })
+}
+
+fn collect_claimed_exports(
+    functions: &[ProjectedFunction],
+    async_functions: &[ProjectedAsyncFunction],
+    enums: &BTreeMap<(String, String), EnumDefinition>,
+    native_layouts: &BTreeMap<String, NativeLayout>,
+    native_builders: &[ProjectedNativeBuilder],
+) -> BTreeSet<String> {
+    let mut claimed = BTreeSet::from(["Apis".to_string()]);
+    for reserved in JS_RESERVED_AND_GLOBAL_NAMES {
+        claimed.insert((*reserved).to_string());
+    }
+    for function in functions {
+        claimed.insert(function.js_name.clone());
+        if let Some(alias) = &function.unicode_alias {
+            claimed.insert(alias.clone());
+        }
+        if let Some(subsystem) = function.subsystem {
+            claimed.insert(subsystem_initializer_name(subsystem).to_string());
+        }
+    }
+    for function in async_functions {
+        claimed.insert(function.js_name.clone());
+    }
+    for definition in enums.values() {
+        claimed.insert(definition.name.clone());
+    }
+    let builder_keys = native_builders
+        .iter()
+        .map(|b| (b.layout_namespace.clone(), b.layout_name.clone()))
+        .collect::<BTreeSet<_>>();
+    for builder in native_builders {
+        claimed.insert(format!("create{}", builder.js_name));
+        for field in &builder.outputs {
+            let prefix = match field.kind {
+                NativeOutputFieldKind::U32 => "get",
+                NativeOutputFieldKind::Resource { .. } => "take",
+            };
+            let mut chars = field.surface_name.chars();
+            let upper = chars
+                .next()
+                .map(|c| c.to_ascii_uppercase().to_string() + chars.as_str())
+                .unwrap_or_default();
+            claimed.insert(format!("{prefix}{}{upper}", builder.js_name));
+        }
+    }
+    for (symbol, layout) in native_layouts {
+        let is_builder = builder_keys.contains(&(layout.namespace.clone(), layout.name.clone()));
+        if !is_builder {
+            claimed.insert(format!("create{symbol}"));
+            if layout.kind == NativeAggregateKind::Struct
+                && layout.output_fields.is_empty()
+                && !layout_contains_pointers(layout)
+            {
+                claimed.insert(symbol.clone());
+            }
+        }
+    }
+    claimed
+}
+
+fn collect_claimed_type_names(
+    enums: &BTreeMap<(String, String), EnumDefinition>,
+    native_layouts: &BTreeMap<String, NativeLayout>,
+    native_builders: &[ProjectedNativeBuilder],
+    pod_structs: &BTreeMap<String, ProjectedPodStruct>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for reserved in JS_RESERVED_AND_GLOBAL_NAMES {
+        names.insert((*reserved).to_string());
+    }
+    for definition in enums.values() {
+        names.insert(definition.name.clone());
+    }
+    for symbol in native_layouts.keys() {
+        names.insert(symbol.clone());
+    }
+    for builder in native_builders {
+        names.insert(format!("{}Init", builder.js_name));
+    }
+    for symbol in pod_structs.keys() {
+        names.insert(format!("{symbol}Init"));
+    }
+    names
+}
+
+fn js_pod_field_name(raw: &str, used: &mut BTreeSet<String>) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut candidate = if chars.first().is_some_and(|c| c.is_ascii_uppercase()) {
+        let mut upper_run = 0usize;
+        while upper_run < chars.len() && chars[upper_run].is_ascii_uppercase() {
+            upper_run += 1;
+        }
+        let lower_count = if upper_run == chars.len() {
+            upper_run
+        } else if upper_run > 1 {
+            upper_run - 1
+        } else {
+            1
+        };
+        let mut s = String::with_capacity(raw.len());
+        for (i, ch) in chars.iter().enumerate() {
+            if i < lower_count {
+                s.push(ch.to_ascii_lowercase());
+            } else {
+                s.push(*ch);
+            }
+        }
+        s
+    } else {
+        raw.to_string()
+    };
+    const RESERVED: &[&str] = &[
+        "nativeStruct",
+        "length",
+        "byteSize",
+        "alignment",
+        "bytes",
+        "clone",
+        "constructor",
+        "prototype",
+        "__proto__",
+        "_struct",
+    ];
+    while RESERVED.contains(&candidate.as_str()) || used.contains(&candidate) {
+        candidate.push('_');
+    }
+    used.insert(candidate.clone());
+    candidate
+}
+
+fn field_types_compatible(left: &NativeFieldType, right: &NativeFieldType) -> bool {
+    match (left, right) {
+        (NativeFieldType::Scalar(a), NativeFieldType::Scalar(b)) => a == b,
+        (NativeFieldType::Guid, NativeFieldType::Guid) => true,
+        (NativeFieldType::Pointer, NativeFieldType::Pointer) => true,
+        (NativeFieldType::Handle { cleanup: a }, NativeFieldType::Handle { cleanup: b }) => a == b,
+        (NativeFieldType::Struct { name: a, .. }, NativeFieldType::Struct { name: b, .. }) => {
+            a == b
+        }
+        (NativeFieldType::Union { name: a, .. }, NativeFieldType::Union { name: b, .. }) => a == b,
+        _ => false,
+    }
+}
+
+fn nested_layout_contains_pointers(layout: &NativeArchitectureLayout) -> bool {
+    layout.fields.iter().any(|field| match &field.typ {
+        NativeFieldType::Pointer | NativeFieldType::Handle { .. } => true,
+        NativeFieldType::Struct { layout, .. } | NativeFieldType::Union { layout, .. } => {
+            nested_layout_contains_pointers(layout)
+        }
+        NativeFieldType::Scalar(_) | NativeFieldType::Guid => false,
+    })
+}
+
+fn project_pod_structs(
+    native_layouts: &BTreeMap<String, NativeLayout>,
+    layout_symbols: &BTreeMap<(String, String), String>,
+    builder_keys: &BTreeSet<(String, String)>,
+    surviving_enums: &BTreeMap<(String, String), EnumDefinition>,
+    raw_field_map: &RawStructFieldMap,
+    claimed_exports: &mut BTreeSet<String>,
+) -> BTreeMap<String, ProjectedPodStruct> {
+    let pod_symbols: BTreeSet<String> = native_layouts
+        .iter()
+        .filter(|(_, layout)| {
+            !builder_keys.contains(&(layout.namespace.clone(), layout.name.clone()))
+                && layout.kind == NativeAggregateKind::Struct
+                && layout.output_fields.is_empty()
+                && !layout_contains_pointers(layout)
+        })
+        .map(|(symbol, _)| symbol.clone())
+        .collect();
+
+    let mut result = BTreeMap::new();
+    for (symbol, layout) in native_layouts {
+        if !pod_symbols.contains(symbol) {
+            continue;
+        }
+        let size_field = Registry::builtin()
+            .ok()
+            .and_then(|registry| registry.type_entry(&layout.namespace, &layout.name))
+            .and_then(|entry| entry.aggregate.as_ref())
+            .and_then(|agg| agg.size_field.clone());
+        let raw_fields = raw_field_map.get(&(layout.namespace.clone(), layout.name.clone()));
+        let mut used_names = BTreeSet::new();
+        let mut fields = Vec::new();
+        for (x64_index, field) in layout.x64.fields.iter().enumerate() {
+            let Some((arm64_index, arm64_field)) = layout
+                .arm64
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, candidate)| candidate.name == field.name)
+            else {
+                continue;
+            };
+            if field.count == 0
+                || arm64_field.count != field.count
+                || !field_types_compatible(&field.typ, &arm64_field.typ)
+            {
+                continue;
+            }
+            match &field.typ {
+                NativeFieldType::Pointer => continue,
+                NativeFieldType::Handle { cleanup } if *cleanup != Cleanup::None => continue,
+                NativeFieldType::Struct { layout: nested, .. }
+                | NativeFieldType::Union { layout: nested, .. }
+                    if nested_layout_contains_pointers(nested) =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            let same_index_all_arches = arm64_index == x64_index
+                && layout.x86.fields.get(x64_index).is_some_and(|x86_field| {
+                    x86_field.name == field.name
+                        && x86_field.count == field.count
+                        && field_types_compatible(&field.typ, &x86_field.typ)
+                });
+            let key = if same_index_all_arches {
+                PodFieldKey::Index(x64_index)
+            } else {
+                PodFieldKey::Name(field.name.clone())
+            };
+            let raw_field = raw_fields.and_then(|map| map.get(&field.name));
+            let semantics = match &field.typ {
+                NativeFieldType::Guid => PodFieldSemantics::Guid,
+                NativeFieldType::Handle { .. } => {
+                    if let Some(RawBaseType::Named {
+                        name: handle_name,
+                        kind: RawNamedKind::Handle { .. },
+                        ..
+                    }) = raw_field.map(|t| &t.base)
+                    {
+                        PodFieldSemantics::Handle {
+                            name: handle_name.clone(),
+                        }
+                    } else {
+                        PodFieldSemantics::Scalar
+                    }
+                }
+                NativeFieldType::Struct {
+                    name: full_name, ..
+                } => {
+                    if !full_name.contains('+')
+                        && let Some((nested_ns, nested_name)) = full_name.rsplit_once('.')
+                        && let Some(nested_symbol) =
+                            layout_symbols.get(&(nested_ns.to_string(), nested_name.to_string()))
+                        && pod_symbols.contains(nested_symbol)
+                    {
+                        PodFieldSemantics::NestedStruct {
+                            symbol: nested_symbol.clone(),
+                        }
+                    } else {
+                        PodFieldSemantics::AnonymousNestedAggregate
+                    }
+                }
+                NativeFieldType::Union { .. } => PodFieldSemantics::AnonymousNestedAggregate,
+                NativeFieldType::Scalar(_) => match raw_field.map(|t| &t.base) {
+                    Some(RawBaseType::Scalar(RawScalar::Bool8)) => PodFieldSemantics::Bool8,
+                    Some(RawBaseType::Scalar(RawScalar::Bool32)) => PodFieldSemantics::Bool32,
+                    Some(RawBaseType::Scalar(RawScalar::Char16)) => PodFieldSemantics::Char16,
+                    Some(RawBaseType::Named {
+                        namespace: enum_ns,
+                        name: enum_name,
+                        kind:
+                            RawNamedKind::Enum {
+                                underlying,
+                                is_flags,
+                                ..
+                            },
+                    }) if surviving_enums.contains_key(&(enum_ns.clone(), enum_name.clone())) => {
+                        PodFieldSemantics::Enum {
+                            name: enum_name.clone(),
+                            is_flags: *is_flags,
+                            is_64bit: matches!(underlying, RawScalar::I64 | RawScalar::U64),
+                        }
+                    }
+                    _ => PodFieldSemantics::Scalar,
+                },
+                NativeFieldType::Pointer => continue,
+            };
+            let readonly = size_field.as_deref() == Some(field.name.as_str());
+            let js_name = js_pod_field_name(&field.name, &mut used_names);
+            let text_js_name =
+                if !readonly && field.count > 1 && matches!(semantics, PodFieldSemantics::Char16) {
+                    Some(js_pod_field_name(
+                        &format!("{js_name}Text"),
+                        &mut used_names,
+                    ))
+                } else {
+                    None
+                };
+            fields.push(ProjectedPodField {
+                native_name: field.name.clone(),
+                js_name,
+                text_js_name,
+                key,
+                count: field.count,
+                typ: field.typ.clone(),
+                semantics,
+                readonly,
+            });
+        }
+        let emit_size_const = claimed_exports.insert(format!("{symbol}_SIZE"));
+        let emit_alignment_const = claimed_exports.insert(format!("{symbol}_ALIGNMENT"));
+        result.insert(
+            symbol.clone(),
+            ProjectedPodStruct {
+                symbol: symbol.clone(),
+                namespace: layout.namespace.clone(),
+                name: layout.name.clone(),
+                size_field,
+                fields,
+                emit_size_const,
+                emit_alignment_const,
+            },
+        );
+    }
+    result
+}
+
+fn is_valid_js_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn project_constants(
+    raw_constants: &[RawConstant],
+    claimed_exports: &mut BTreeSet<String>,
+    claimed_type_names: &BTreeSet<String>,
+) -> Vec<ProjectedConstant> {
+    let mut projected = Vec::new();
+    for constant in raw_constants {
+        if !constant.architectures.x64 || !constant.architectures.arm64 {
+            continue;
+        }
+        if !is_valid_js_identifier(&constant.name) {
+            continue;
+        }
+        if !claimed_exports.insert(constant.name.clone()) {
+            continue;
+        }
+        let value = match &constant.value {
+            RawConstantValue::Bool(v) => ProjectedConstantValue::Boolean(*v),
+            RawConstantValue::I8(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::U8(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::I16(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::U16(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::I32(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::U32(v) => ProjectedConstantValue::Integer(i128::from(*v)),
+            RawConstantValue::I64(v) | RawConstantValue::Isize(v) => {
+                ProjectedConstantValue::SignedBigInt(*v)
+            }
+            RawConstantValue::U64(v) | RawConstantValue::Usize(v) => {
+                ProjectedConstantValue::UnsignedBigInt(*v)
+            }
+            RawConstantValue::F32Bits(bits) => ProjectedConstantValue::Float32Bits(*bits),
+            RawConstantValue::F64Bits(bits) => ProjectedConstantValue::Float64Bits(*bits),
+            RawConstantValue::String(s) => ProjectedConstantValue::String(s.clone()),
+            RawConstantValue::Handle { name, value, .. } => {
+                if !is_valid_js_identifier(name) || claimed_type_names.contains(name) {
+                    match value {
+                        RawHandleConstant::Signed(v) => ProjectedConstantValue::SignedBigInt(*v),
+                        RawHandleConstant::Unsigned(v) => {
+                            ProjectedConstantValue::UnsignedBigInt(*v)
+                        }
+                    }
+                } else {
+                    let (signed, unsigned) = match value {
+                        RawHandleConstant::Signed(v) => (Some(*v), None),
+                        RawHandleConstant::Unsigned(v) => (None, Some(*v)),
+                    };
+                    ProjectedConstantValue::BrandedHandle {
+                        handle_name: name.clone(),
+                        signed,
+                        unsigned,
+                    }
+                }
+            }
+        };
+        projected.push(ProjectedConstant {
+            name: constant.name.clone(),
+            value,
+        });
+    }
+    projected.sort_by(|left, right| left.name.cmp(&right.name));
+    projected
 }
 
 pub(super) fn project_function(contract: &FunctionContract) -> Result<ProjectedFunction, String> {
@@ -512,7 +1268,7 @@ pub(super) fn project_function(contract: &FunctionContract) -> Result<ProjectedF
             parameters.push(SurfaceParameter {
                 name: unique_name(input_name(&parameter.name, surface_index), &mut input_names),
                 typ: if parameter.consumes_resource {
-                    SurfaceType::ManagedResource
+                    SurfaceType::ManagedResource(value_handle_name(&parameter.typ))
                 } else if parameter.null_null_terminated
                     && matches!(parameter.typ, ValueType::StringPointer(_))
                 {
@@ -986,6 +1742,13 @@ fn output_surface_type(parameter: &super::ir::ParameterContract) -> SurfaceType 
     }
 }
 
+fn value_handle_name(typ: &ValueType) -> Option<String> {
+    match typ {
+        ValueType::Handle { name, .. } => Some(name.clone()),
+        _ => None,
+    }
+}
+
 fn project_result(
     typ: &ValueType,
     value_surface: SurfaceType,
@@ -1004,10 +1767,14 @@ fn project_result(
     let borrows = delivered().any(|ownership| matches!(ownership, ResultOwnership::Borrowed {}));
     let aliases =
         delivered().any(|ownership| matches!(ownership, ResultOwnership::AliasInput { .. }));
+    let handle_name = value_handle_name(typ);
     if aliases || (owns && borrows) {
-        (SurfaceType::ResourceOrHandle, Conversion::ResourceOrHandle)
+        (
+            SurfaceType::ResourceOrHandle(handle_name),
+            Conversion::ResourceOrHandle,
+        )
     } else if owns {
-        (SurfaceType::Resource, Conversion::Resource)
+        (SurfaceType::Resource(handle_name), Conversion::Resource)
     } else {
         (value_surface, return_conversion(typ))
     }
@@ -1137,6 +1904,7 @@ fn reserved_input_bindings(contract: &FunctionContract) -> BTreeSet<String> {
         "_bufferCount",
         "_scalarPointer",
         "_u32Flags",
+        "_unwrapNativeStruct",
         "DynWin32",
         "DynWin32Function",
         "BigInt",
@@ -1244,7 +2012,7 @@ fn camel_case(value: &str) -> String {
     value[..uppercase - 1].to_ascii_lowercase() + &value[uppercase - 1..]
 }
 
-fn assign_unicode_aliases(functions: &mut [ProjectedFunction]) {
+fn assign_unicode_aliases(functions: &mut [ProjectedFunction], reserved: &BTreeSet<String>) {
     let names = functions
         .iter()
         .map(|function| function.js_name.clone())
@@ -1254,7 +2022,11 @@ fn assign_unicode_aliases(functions: &mut [ProjectedFunction]) {
         let Some(base) = function.js_name.strip_suffix('W') else {
             continue;
         };
-        if !base.is_empty() && !names.contains(base) && aliases.insert(base.to_string()) {
+        if !base.is_empty()
+            && !names.contains(base)
+            && !reserved.contains(base)
+            && aliases.insert(base.to_string())
+        {
             function.unicode_alias = Some(base.to_string());
         }
     }
@@ -1293,7 +2065,7 @@ mod tests {
             },
             subsystem: None,
         }];
-        assign_unicode_aliases(&mut functions);
+        assign_unicode_aliases(&mut functions, &BTreeSet::new());
         assert_eq!(functions[0].unicode_alias.as_deref(), Some("regOpenKeyEx"));
     }
 

@@ -10,7 +10,13 @@ import {
   DynWin32SubsystemContext,
   DynWin32Value,
   DynWinRtValue,
+  asWin32Handle,
+  asWin32Hwnd,
+  type DynWin32BrandedNativeStruct,
   type DynWin32CleanupFailure,
+  type DynWin32Handle,
+  type DynWin32HandleInput,
+  type DynWin32HwndInput,
   type DynWin32ResultTarget,
 } from '../../dist/win32.js'
 import {
@@ -92,6 +98,48 @@ function positiveUsage(
   const structPtr: DynWin32Value = AbiDynWin32.nativeStruct(created, descriptor, false)
   const structVal: DynWin32Value = AbiDynWin32.nativeStructValue(created, descriptor)
   const roundtrip: DynWin32NativeStruct = AbiDynWin32.toNativeStruct(val, descriptor)
+  AbiDynWin32.assertNativeStructLayout(created, descriptor)
+  const fieldAny: unknown = AbiDynWin32.getNativeStructField(created, descriptor, 0)
+  AbiDynWin32.setNativeStructField(created, descriptor, 'cb', 16)
+  const nestedView: DynWin32NativeStruct = AbiDynWin32.getNativeStructNestedView(
+    created,
+    descriptor,
+    'inner',
+  )
+  const wideText: string = AbiDynWin32.readNativeStructUtf16Field(created, descriptor, 'title')
+  AbiDynWin32.writeNativeStructUtf16Field(created, descriptor, 'title', 'ok')
+  const ansiText: string = AbiDynWin32.readNativeStructAnsiField(created, descriptor, 'ansi')
+  AbiDynWin32.writeNativeStructAnsiField(created, descriptor, 'ansi', 'ok')
+  const cloned: DynWin32NativeStruct = AbiDynWin32.cloneNativeStruct(created, descriptor)
+  const structAlign: number = created.alignment
+  const structByteSize: number = created.byteSize
+  const structFields: string[] = created.fieldNames
+  const directClone: DynWin32NativeStruct = created.clone()
+
+  // Branded Win32 handles, resources, and POD nominal structs
+  type HKEY = DynWin32Handle<'HKEY'>
+  type HWND = DynWin32Handle<'HWND'>
+  type HICON = DynWin32Handle<'HICON'>
+  const hkeyLocalMachine: HKEY = asWin32Handle<'HKEY'>(-2147483646n)
+  const hwnd: HWND = asWin32Hwnd(Buffer.alloc(8))
+  const hwndFromNum: HWND = asWin32Hwnd(0)
+  const hicon: HICON = asWin32Handle<'HICON'>(123n)
+  const acceptHwnd = (h: DynWin32HandleInput<'HWND'>) => void h
+  const acceptHkey = (h: DynWin32HandleInput<'HKEY'>) => void h
+  const acceptHwndHelper = (h: DynWin32HwndInput) => asWin32Hwnd(h)
+  acceptHwnd(hwnd)
+  acceptHwnd(hwndFromNum)
+  acceptHwnd(0n)
+  acceptHwnd(0)
+  acceptHkey(hkeyLocalMachine)
+  acceptHkey(0n)
+  acceptHkey(0)
+  acceptHwndHelper(Buffer.alloc(8))
+  const typedHkeyRes = resource as unknown as DynWin32Resource<'HKEY'>
+  const typedHkeyVal: HKEY = typedHkeyRes.value
+  acceptHkey(typedHkeyRes)
+  const brandedStruct = nativeStruct as unknown as DynWin32BrandedNativeStruct<'Tests.STARTUPINFOW'>
+  const asRaw: DynWin32NativeStruct = brandedStruct
 
   // Unsafe tier retains manual unsafe escape hatches and legacy struct hooks
   const rawPtr: DynWin32Value = DynWin32Unsafe.pointer(0x1234n)
@@ -112,8 +160,33 @@ function positiveUsage(
     structPtr,
     structVal,
     roundtrip,
+    fieldAny,
+    nestedView,
+    wideText,
+    ansiText,
+    cloned,
+    structAlign,
+    structByteSize,
+    structFields,
+    directClone,
+    hicon,
+    typedHkeyVal,
+    asRaw,
     rawAddr,
   ]
+}
+
+declare class SamplePOINT {
+  private readonly __dynWin32NativeStructLayout: 'Windows.Win32.Foundation.POINT'
+  x: number
+  y: number
+}
+declare class SampleRECT {
+  private readonly __dynWin32NativeStructLayout: 'Windows.Win32.Foundation.RECT'
+  left: number
+  top: number
+  right: number
+  bottom: number
 }
 
 function negativeUsage(
@@ -121,6 +194,12 @@ function negativeUsage(
   win32AbiTier2: typeof Win32AbiTier2,
   nativeStruct: DynWin32NativeStruct,
   value: DynWin32Value,
+  hkey: DynWin32Handle<'HKEY'>,
+  hwnd: DynWin32Handle<'HWND'>,
+  hicon: DynWin32Handle<'HICON'>,
+  hkeyRes: DynWin32Resource<'HKEY'>,
+  point: SamplePOINT,
+  rect: SampleRECT,
 ): void {
   // Tier 1 /win32 excludes ABI & unsafe plumbing
   // @ts-expect-error Tier 1 /win32 must not expose DynWin32Function
@@ -131,12 +210,47 @@ function negativeUsage(
   void win32Tier1.DynWin32Unsafe
   // @ts-expect-error Tier 1 /win32 DynWin32 must not expose createNativeStruct
   void win32Tier1.DynWin32.createNativeStruct
+  // @ts-expect-error Tier 1 /win32 DynWin32 must not expose assertNativeStructLayout
+  void win32Tier1.DynWin32.assertNativeStructLayout
+  // @ts-expect-error Tier 1 /win32 DynWin32 must not expose getNativeStructField
+  void win32Tier1.DynWin32.getNativeStructField
+  // @ts-expect-error Tier 1 /win32 DynWin32 must not expose setNativeStructField
+  void win32Tier1.DynWin32.setNativeStructField
+  // @ts-expect-error Tier 1 /win32 DynWin32 must not expose getNativeStructNestedView
+  void win32Tier1.DynWin32.getNativeStructNestedView
+  // @ts-expect-error Tier 1 /win32 DynWin32 must not expose cloneNativeStruct
+  void win32Tier1.DynWin32.cloneNativeStruct
   // @ts-expect-error Tier 1 /win32 DynWin32 must not expose initializeMapiUtilities
   void win32Tier1.DynWin32.initializeMapiUtilities
   // @ts-expect-error Tier 1 /win32 DynWin32 must not expose markNativeStructCallResult
   void win32Tier1.DynWin32.markNativeStructCallResult
   // @ts-expect-error Tier 1 /win32 DynWin32 must not expose prepareNativeStructCall
   void win32Tier1.DynWin32.prepareNativeStructCall
+
+  // Branded handle anti-widening checks
+  const takeHwnd = (h: DynWin32HandleInput<'HWND'>) => void h
+  const takeHkey = (h: DynWin32HandleInput<'HKEY'>) => void h
+  const takeFileRes = (r: DynWin32Resource<'HANDLE'>) => void r
+  const takeRect = (r: SampleRECT | DynWin32NativeStruct) => void r
+  // @ts-expect-error HKEY must be rejected where HWND is expected
+  takeHwnd(hkey)
+  // @ts-expect-error HICON must be rejected where HWND is expected
+  takeHwnd(hicon)
+  // @ts-expect-error DynWin32Resource<'HKEY'> must be rejected where HWND is expected
+  takeHwnd(hkeyRes)
+  // @ts-expect-error HWND must be rejected where HKEY is expected
+  takeHkey(hwnd)
+  // @ts-expect-error DynWin32Resource<'HKEY'> must be rejected where DynWin32Resource<'HANDLE'> is expected
+  takeFileRes(hkeyRes)
+  // @ts-expect-error asWin32Handle rejects Buffer (HWND-only via asWin32Hwnd)
+  asWin32Handle<'HKEY'>(Buffer.alloc(8))
+  // @ts-expect-error asWin32Hwnd rejects HKEY
+  asWin32Hwnd(hkey)
+  // @ts-expect-error POINT must be rejected where RECT | DynWin32NativeStruct is expected
+  takeRect(point)
+  // @ts-expect-error RECT cannot be assigned to SamplePOINT
+  const badPoint: SamplePOINT = rect
+  void badPoint
 
   // Tier 2 /win32/abi excludes unsafe escape hatches & legacy struct hooks
   // @ts-expect-error Tier 2 /win32/abi must not expose DynWin32Unsafe

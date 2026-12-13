@@ -1112,7 +1112,7 @@ fn ordinary_registry_data_can_override_direct_and_output_result_policies() {
     );
     assert!(output.may_alias());
     assert!(matches!(&projected.return_shape, ReturnShape::Object {
-        return_value: Some((SurfaceType::Resource, Conversion::Resource)),
+        return_value: Some((SurfaceType::Resource(_), Conversion::Resource)),
         return_may_be_unavailable: true, outputs, ..
     } if outputs[1].conversion == Conversion::ResourceOrHandle && outputs[1].may_be_unavailable));
 

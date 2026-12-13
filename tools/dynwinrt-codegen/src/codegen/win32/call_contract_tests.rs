@@ -150,7 +150,7 @@ fn native_call_rules_keep_native_indices_through_hidden_inputs_and_output_slots(
             ProjectedOutput {
                 name: "alias".into(),
                 output_index: 1,
-                typ: SurfaceType::ResourceOrHandle,
+                typ: SurfaceType::ResourceOrHandle(Some("NATIVE_FILE_HANDLE".into())),
                 conversion: Conversion::ResourceOrHandle,
                 may_be_unavailable: true,
             },
@@ -180,18 +180,18 @@ fn native_call_rules_keep_native_indices_through_hidden_inputs_and_output_slots(
             class_name: "Apis".into(),
             functions: vec![projected],
             enums: Vec::new(),
+            constants: Vec::new(),
             native_layouts: std::collections::BTreeMap::new(),
+            pod_structs: std::collections::BTreeMap::new(),
             native_builders: Vec::new(),
             async_functions: Vec::new(),
         },
         "@test/runtime/win32",
     );
     assert!(generated.dts.contains("readonly count: number | null"));
-    assert!(
-        generated
-            .dts
-            .contains("readonly alias: DynWin32Resource | bigint | null")
-    );
+    assert!(generated.dts.contains(
+        "readonly alias: DynWin32Resource<'NATIVE_FILE_HANDLE'> | NATIVE_FILE_HANDLE | null"
+    ));
     run_js(
         &generated,
         &format!(

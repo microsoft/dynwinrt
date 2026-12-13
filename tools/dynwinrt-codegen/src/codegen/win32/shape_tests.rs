@@ -647,21 +647,19 @@ fn cross_namespace_same_named_structs_disambiguate_deterministically_and_fail_cl
     assert!(
         generated
             .dts
-            .contains("export type Tests_Alpha_RECORD = DynWin32NativeStruct")
+            .contains("export declare class Tests_Alpha_RECORD")
     );
     assert!(
         generated
             .dts
-            .contains("export type Tests_Beta_RECORD = DynWin32NativeStruct")
+            .contains("export declare class Tests_Beta_RECORD")
     );
     assert!(generated.dts.contains(
-        "export declare function useAlpha(record: Tests_Alpha_RECORD): Tests_Alpha_RECORD"
+        "export declare function useAlpha(record: Tests_Alpha_RECORD | DynWin32NativeStruct): Tests_Alpha_RECORD"
     ));
-    assert!(
-        generated.dts.contains(
-            "export declare function useBeta(record: Tests_Beta_RECORD): Tests_Beta_RECORD"
-        )
-    );
+    assert!(generated.dts.contains(
+        "export declare function useBeta(record: Tests_Beta_RECORD | DynWin32NativeStruct): Tests_Beta_RECORD"
+    ));
 
     run_js(
         &generated,
@@ -671,6 +669,7 @@ const seen = []
 const runtime = {
   DynWin32: {
     createNativeStruct(descriptor) { return { descriptor: JSON.parse(descriptor) } },
+    assertNativeStructLayout(value, descriptor) { assert.equal(value.descriptor.name, JSON.parse(descriptor).name) },
     nativeStructValue(value, descriptor) { return { kind: 'val', value, descriptor: JSON.parse(descriptor) } },
     nativeStruct(value, descriptor, nullable) { return { kind: 'ptr', value, descriptor: JSON.parse(descriptor), nullable } },
     toNativeStruct(value, descriptor) { return { returned: value, descriptor: JSON.parse(descriptor) } },
@@ -690,22 +689,22 @@ const runtime = {
         r#"
 const a = projected.createTests_Alpha_RECORD()
 const b = projected.createTests_Beta_RECORD()
-assert.equal(a.descriptor.name, 'Tests.Alpha.RECORD')
-assert.equal(a.descriptor.x64.size, 8)
-assert.equal(b.descriptor.name, 'Tests.Beta.RECORD')
-assert.equal(b.descriptor.x64.size, 16)
+assert.equal(a.nativeStruct.descriptor.name, 'Tests.Alpha.RECORD')
+assert.equal(a.nativeStruct.descriptor.x64.size, 8)
+assert.equal(b.nativeStruct.descriptor.name, 'Tests.Beta.RECORD')
+assert.equal(b.nativeStruct.descriptor.x64.size, 16)
 
 const ra = projected.useAlpha(a)
 assert.equal(seen.at(-1).args[0].descriptor.name, 'Tests.Alpha.RECORD')
 assert.equal(seen.at(-1).args[0].descriptor.x64.size, 8)
-assert.equal(ra.descriptor.name, 'Tests.Alpha.RECORD')
-assert.equal(ra.descriptor.x64.size, 8)
+assert.equal(ra.nativeStruct.descriptor.name, 'Tests.Alpha.RECORD')
+assert.equal(ra.nativeStruct.descriptor.x64.size, 8)
 
 const rb = projected.useBeta(b)
 assert.equal(seen.at(-1).args[0].descriptor.name, 'Tests.Beta.RECORD')
 assert.equal(seen.at(-1).args[0].descriptor.x64.size, 16)
-assert.equal(rb.descriptor.name, 'Tests.Beta.RECORD')
-assert.equal(rb.descriptor.x64.size, 16)
+assert.equal(rb.nativeStruct.descriptor.name, 'Tests.Beta.RECORD')
+assert.equal(rb.nativeStruct.descriptor.x64.size, 16)
 "#,
     );
 
@@ -752,7 +751,9 @@ assert.equal(rb.descriptor.x64.size, 16)
         class_name: "Apis".into(),
         functions: vec![p1, p2],
         enums: Vec::new(),
+        constants: Vec::new(),
         native_layouts: std::collections::BTreeMap::new(),
+        pod_structs: std::collections::BTreeMap::new(),
         native_builders: Vec::new(),
         async_functions: Vec::new(),
     };
@@ -822,21 +823,9 @@ fn post_filter_layout_name_recollision_converges_without_panicking() {
     assert!(generated_a.js.contains("const _nativeLayout_Ns_BAR = "));
     assert!(generated_a.js.contains("const _nativeLayout_Other_BAR = "));
     assert!(generated_a.js.contains("const _nativeLayout_Z_Ns_BAR = "));
-    assert!(
-        generated_a
-            .dts
-            .contains("export type Ns_BAR = DynWin32NativeStruct")
-    );
-    assert!(
-        generated_a
-            .dts
-            .contains("export type Other_BAR = DynWin32NativeStruct")
-    );
-    assert!(
-        generated_a
-            .dts
-            .contains("export type Z_Ns_BAR = DynWin32NativeStruct")
-    );
+    assert!(generated_a.dts.contains("export declare class Ns_BAR"));
+    assert!(generated_a.dts.contains("export declare class Other_BAR"));
+    assert!(generated_a.dts.contains("export declare class Z_Ns_BAR"));
     run_js(
         &generated_a,
         r#"
@@ -849,12 +838,12 @@ const runtime = {
 }
 "#,
         r#"
-assert.equal(projected.createNs_BAR().name, 'Ns.BAR')
-assert.equal(projected.createNs_BAR().x64.size, 8)
-assert.equal(projected.createOther_BAR().name, 'Other.BAR')
-assert.equal(projected.createOther_BAR().x64.size, 16)
-assert.equal(projected.createZ_Ns_BAR().name, 'Z.Ns_BAR')
-assert.equal(projected.createZ_Ns_BAR().x64.size, 24)
+assert.equal(projected.createNs_BAR().nativeStruct.name, 'Ns.BAR')
+assert.equal(projected.createNs_BAR().nativeStruct.x64.size, 8)
+assert.equal(projected.createOther_BAR().nativeStruct.name, 'Other.BAR')
+assert.equal(projected.createOther_BAR().nativeStruct.x64.size, 16)
+assert.equal(projected.createZ_Ns_BAR().nativeStruct.name, 'Z.Ns_BAR')
+assert.equal(projected.createZ_Ns_BAR().nativeStruct.x64.size, 24)
 "#,
     );
 
