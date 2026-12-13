@@ -787,7 +787,7 @@ fn call_guard_blocks_concurrent_close_and_rejects_mismatch_or_closed() {
     });
     started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while !context.state.lock().unwrap().closing {
+    while context.state.lock().unwrap().closing_thread.is_none() {
         assert!(
             Instant::now() < wait_deadline,
             "concurrent close did not enter closing state"
@@ -855,6 +855,61 @@ fn same_thread_queries_and_self_close_do_not_deadlock_while_lease_is_held() {
     context.close().unwrap();
     assert!(context.closed());
     assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+}
+
+#[test]
+fn synchronous_reentrant_close_during_shutdown_fails_closed_instead_of_deadlocking() {
+    static REENTRANT_CLOSE_SERIAL: Mutex<()> = Mutex::new(());
+    static CLOSING_CTX: Mutex<Option<Arc<SubsystemContext>>> = Mutex::new(None);
+    static REENTRANT_CLOSE_REJECTED: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "system" fn ok_gdi_startup(
+        token: *mut usize,
+        _input: *const GdiplusStartupInput,
+        _output: *mut GdiplusStartupOutput,
+    ) -> Status {
+        unsafe { token.write(77) };
+        GDIPLUS_OK
+    }
+    unsafe extern "system" fn reentrant_gdi_shutdown(_token: usize) {
+        let ctx = CLOSING_CTX.lock().unwrap().as_ref().cloned().unwrap();
+        let err = ctx
+            .close()
+            .expect_err("reentrant same-thread close during shutdown must fail closed");
+        if err.message().contains("Reentrant close") {
+            REENTRANT_CLOSE_REJECTED.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _serial = REENTRANT_CLOSE_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    REENTRANT_CLOSE_REJECTED.store(false, Ordering::SeqCst);
+
+    let mut registry = SubsystemRegistry::new();
+    registry.loaders = TestLoaders {
+        winsock: None,
+        gdiplus: Some(Arc::new(|| {
+            Ok(GdiPlusFunctions {
+                startup: ok_gdi_startup,
+                shutdown: reentrant_gdi_shutdown,
+            })
+        })),
+        media_foundation: None,
+        mapi_utilities: None,
+    };
+    let registry = Arc::new(registry);
+    let ctx = Arc::new(
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::GdiPlus).unwrap(),
+    );
+    *CLOSING_CTX.lock().unwrap() = Some(Arc::clone(&ctx));
+    let result = ctx.close();
+    *CLOSING_CTX.lock().unwrap() = None;
+
+    result.unwrap();
+    assert!(REENTRANT_CLOSE_REJECTED.load(Ordering::SeqCst));
+    assert!(ctx.closed());
+    assert_eq!(registry.lease_count(SubsystemKind::GdiPlus), 0);
 }
 
 #[test]

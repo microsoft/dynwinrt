@@ -787,7 +787,7 @@ static GLOBAL_REGISTRY: LazyLock<Arc<SubsystemRegistry>> =
 #[derive(Default)]
 struct ContextState {
     closed: bool,
-    closing: bool,
+    closing_thread: Option<ThreadId>,
     active_leases: usize,
     active_threads: Vec<ThreadId>,
 }
@@ -805,7 +805,7 @@ impl Drop for CloseTransitionGuard<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.closing = false;
+            state.closing_thread = None;
             self.context.lease_released.notify_all();
         }
     }
@@ -909,14 +909,21 @@ impl SubsystemContext {
                         self.kind.name()
                     )));
                 }
-                if state.closing {
+                if state.closing_thread == Some(current) {
+                    drop(state);
+                    return Err(invalid_argument(&format!(
+                        "Reentrant close of {} subsystem context is not allowed",
+                        self.kind.name()
+                    )));
+                }
+                if state.closing_thread.is_some() {
                     state = self
                         .lease_released
                         .wait(state)
                         .unwrap_or_else(|error| error.into_inner());
                     continue;
                 }
-                state.closing = true;
+                state.closing_thread = Some(current);
                 break;
             }
             while state.active_leases > 0 {
@@ -937,7 +944,7 @@ impl SubsystemContext {
             if result.is_ok() {
                 state.closed = true;
             }
-            state.closing = false;
+            state.closing_thread = None;
             close_guard.completed = true;
             self.lease_released.notify_all();
         }
@@ -976,7 +983,7 @@ impl SubsystemContext {
                 expected.name()
             )));
         }
-        if state.closing && !state.active_threads.contains(&current) {
+        if state.closing_thread.is_some() && !state.active_threads.contains(&current) {
             drop(state);
             return Err(invalid_argument(&format!(
                 "{} subsystem context is closing",
