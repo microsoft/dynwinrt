@@ -1,0 +1,259 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use super::super::test_support::{
+    apis, metadata, metadata_function, pointer, scalar, synthetic_function,
+};
+use super::*;
+use crate::win32_metadata::{
+    RawApis, RawArchitectures, RawBaseType, RawBuffer, RawBufferSize, RawConstant,
+    RawConstantValue, RawConstness, RawDirection, RawLayoutKind, RawNamedKind, RawNativeField,
+    RawNativeLayout, RawNativeLayoutSet, RawPacking, RawParameter, RawScalar, RawType,
+};
+
+#[test]
+fn python_direct_scalar_fast_paths_and_safe_fallbacks() {
+    let mut u32_fn = synthetic_function("GetCurrentProcessId");
+    u32_fn.return_type = scalar(RawScalar::U32);
+
+    let mut bool_fn = synthetic_function("IsActive");
+    bool_fn.return_type = scalar(RawScalar::Bool32);
+
+    let mut void_fn = synthetic_function("FlushState");
+    void_fn.return_type = RawType {
+        base: RawBaseType::Void,
+        pointer_depth: 0,
+        constness: RawConstness::Unspecified,
+    };
+
+    let mut last_err_fn = synthetic_function("CheckWithLastError");
+    last_err_fn.return_type = scalar(RawScalar::Bool32);
+    last_err_fn.supports_last_error = true;
+
+    let (out, omitted) = generate_apis_files(&apis(vec![u32_fn, bool_fn, void_fn, last_err_fn]));
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(
+        out.py
+            .contains("_bind_GetCurrentProcessId_plan().invoke_u32([])")
+    );
+    assert!(out.py.contains("_bind_IsActive_plan().invoke_bool32([])"));
+    assert!(out.py.contains("_bind_FlushState_plan().invoke_void([])"));
+    assert!(
+        out.py
+            .contains("_bind_CheckWithLastError_plan().invoke([])")
+    );
+    assert!(out.py.contains("class CheckWithLastErrorResult:"));
+    assert!(out.pyi.contains("def get_current_process_id() -> int: ..."));
+    assert!(out.pyi.contains("def is_active() -> bool: ..."));
+    assert!(out.pyi.contains("def flush_state() -> None: ..."));
+    assert!(
+        out.pyi
+            .contains("def check_with_last_error() -> CheckWithLastErrorResult: ...")
+    );
+    assert!(!out.py.contains("dynwinrt.win32.unsafe"));
+    assert!(!out.pyi.contains("dynwinrt.win32.abi"));
+    assert!(!out.pyi.contains("dynwinrt.win32.unsafe"));
+}
+
+#[test]
+fn python_distinguishes_writable_out_buffers_from_readonly_in_buffers() {
+    let mut fn_in_out = synthetic_function("CopyBytes");
+    fn_in_out.parameters = vec![
+        RawParameter {
+            name: "src".into(),
+            typ: pointer(scalar(RawScalar::U8), 1, RawConstness::Const),
+            direction: RawDirection::In,
+            nullable: false,
+            reserved: false,
+            null_null_terminated: false,
+            buffer: Some(RawBuffer {
+                element: scalar(RawScalar::U8),
+                size: RawBufferSize::ByteCountParam(1),
+            }),
+            free_with: None,
+        },
+        RawParameter {
+            name: "srcLen".into(),
+            typ: scalar(RawScalar::U32),
+            direction: RawDirection::In,
+            nullable: false,
+            reserved: false,
+            null_null_terminated: false,
+            buffer: None,
+            free_with: None,
+        },
+        RawParameter {
+            name: "dst".into(),
+            typ: pointer(scalar(RawScalar::U8), 1, RawConstness::Mutable),
+            direction: RawDirection::Out,
+            nullable: false,
+            reserved: false,
+            null_null_terminated: false,
+            buffer: Some(RawBuffer {
+                element: scalar(RawScalar::U8),
+                size: RawBufferSize::ByteCountParam(3),
+            }),
+            free_with: None,
+        },
+        RawParameter {
+            name: "dstLen".into(),
+            typ: scalar(RawScalar::U32),
+            direction: RawDirection::In,
+            nullable: false,
+            reserved: false,
+            null_null_terminated: false,
+            buffer: None,
+            free_with: None,
+        },
+    ];
+    let (out, omitted) = generate_apis_files(&apis(vec![fn_in_out]));
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(out.py.contains("_DynWin32.data_pointer(src, False)"));
+    assert!(
+        out.py
+            .contains("_DynWin32.writable_data_pointer(dst, False)")
+    );
+    assert!(out.pyi.contains("src: _Buffer, dst: _WritableBuffer"));
+}
+
+#[test]
+fn python_pod_class_has_constants_pep688_and_self_return_types_for_size_struct() {
+    let layout = RawNativeLayoutSet {
+        evidence: None,
+        recursive: false,
+        variants: vec![RawNativeLayout {
+            architectures: RawArchitectures {
+                x86: true,
+                x64: true,
+                arm64: true,
+            },
+            kind: RawLayoutKind::Sequential,
+            packing: RawPacking::Default,
+            declared_size: None,
+            forced_alignment: None,
+            fields: vec![
+                RawNativeField {
+                    name: "cx".into(),
+                    typ: scalar(RawScalar::I32),
+                    fixed_count: None,
+                    bitfield: false,
+                    flexible_array: false,
+                },
+                RawNativeField {
+                    name: "cy".into(),
+                    typ: scalar(RawScalar::I32),
+                    fixed_count: None,
+                    bitfield: false,
+                    flexible_array: false,
+                },
+            ],
+        }],
+    };
+    let mut f = synthetic_function("Measure");
+    f.parameters.push(RawParameter {
+        name: "sz".into(),
+        typ: RawType {
+            base: RawBaseType::Named {
+                namespace: "Windows.Win32.Foundation".into(),
+                name: "SIZE".into(),
+                kind: RawNamedKind::NativeStruct {
+                    layout: Box::new(layout),
+                },
+            },
+            pointer_depth: 1,
+            constness: RawConstness::Mutable,
+        },
+        direction: RawDirection::InOut,
+        nullable: false,
+        reserved: false,
+        null_null_terminated: false,
+        buffer: None,
+        free_with: None,
+    });
+    let (out, omitted) = generate_apis_files(&apis(vec![f]));
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(out.py.contains("class SIZE:"));
+    assert!(out.py.contains("SIZE: _dw_Final[int] = 8"));
+    assert!(out.py.contains("ALIGNMENT: _dw_Final[int] = 4"));
+    assert!(
+        out.py
+            .contains("DESCRIPTOR: _dw_Final[str] = _NATIVE_LAYOUT_SIZE")
+    );
+    assert!(
+        out.py
+            .contains("_assert_native_struct_layout(native, _NATIVE_LAYOUT_SIZE)")
+    );
+    assert!(out.pyi.contains("if sys.version_info >= (3, 12):"));
+    assert!(out.pyi.contains("def zeroed(cls) -> _dw_Self: ..."));
+    assert!(out.pyi.contains("_TYPE_SIZE: _dw_TypeAlias = SIZE"));
+}
+
+#[test]
+fn python_non_finite_float_constants_render_valid_python() {
+    let raw = RawApis {
+        namespace: "Tests".into(),
+        class_name: "Apis".into(),
+        functions: vec![synthetic_function("Ping")],
+        constants: vec![
+            RawConstant {
+                name: "POS_INF".into(),
+                value: RawConstantValue::F64Bits(f64::INFINITY.to_bits()),
+                architectures: RawArchitectures {
+                    x86: true,
+                    x64: true,
+                    arm64: true,
+                },
+            },
+            RawConstant {
+                name: "NEG_INF".into(),
+                value: RawConstantValue::F64Bits(f64::NEG_INFINITY.to_bits()),
+                architectures: RawArchitectures {
+                    x86: true,
+                    x64: true,
+                    arm64: true,
+                },
+            },
+            RawConstant {
+                name: "NOT_A_NUM".into(),
+                value: RawConstantValue::F32Bits(f32::NAN.to_bits()),
+                architectures: RawArchitectures {
+                    x86: true,
+                    x64: true,
+                    arm64: true,
+                },
+            },
+        ],
+    };
+    let (out, omitted) = generate_apis_files(&raw);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(out.py.contains("POS_INF = float(\"inf\")"));
+    assert!(out.py.contains("NEG_INF = float(\"-inf\")"));
+    assert!(out.py.contains("NOT_A_NUM = float(\"nan\")"));
+}
+
+#[test]
+fn python_shell_execute_info_builder_and_pointer_opaque_factory_invariants() {
+    let Some(winmd) = metadata() else {
+        return;
+    };
+    let shell_fn = metadata_function(&winmd, "Windows.Win32.UI.Shell", "ShellExecuteExW");
+    let (out, omitted) = generate_apis_files(&apis(vec![shell_fn]));
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(out.py.contains("def create_shell_execute_info_w("));
+    assert!(out.py.contains("0x0690c740"));
+    assert!(out.py.contains("isinstance(mask, bool)"));
+
+    let raw_winsock =
+        crate::win32_metadata::parse_apis(&winmd, "Windows.Win32.Networking.WinSock", "Apis")
+            .unwrap();
+    let (ws_out, _) = generate_apis_files(&raw_winsock);
+    // Pointer-bearing non-builder opaque structs (like QOS) must omit `data` on factory.
+    if ws_out.py.contains("def create_qos(") {
+        assert!(
+            ws_out
+                .py
+                .contains("def create_qos() -> _DynWin32NativeStruct:"),
+            "Pointer-bearing opaque QOS factory must omit raw-bytes data parameter"
+        );
+    }
+}

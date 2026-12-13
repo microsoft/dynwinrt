@@ -758,7 +758,7 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
         "report-only interface must not emit a callable Python class"
     );
 
-    // 4. Flat Win32 stays rejected for --lang py.
+    // 4. Flat Win32 for --lang py routes cleanly to isolated `win32/` without polluting `com/`.
     let flat_out = tmp.path().join("flat");
     let flat = Command::new(codegen_bin())
         .args([
@@ -774,12 +774,18 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
         ])
         .output()
         .expect("run flat win32 with --lang py");
-    assert!(!flat.status.success());
-    let flat_err = String::from_utf8_lossy(&flat.stderr);
     assert!(
-        flat_err.contains("flat Win32"),
-        "expected flat Win32 rejection:\n{flat_err}"
+        flat.status.success(),
+        "expected flat Win32 --lang py to succeed:\n{}\n{}",
+        String::from_utf8_lossy(&flat.stdout),
+        String::from_utf8_lossy(&flat.stderr)
     );
+    assert!(
+        flat_out
+            .join("win32/windows/win32/system/system_information/apis.py")
+            .is_file()
+    );
+    assert!(!flat_out.join("com").exists());
 }
 
 #[test]

@@ -1,16 +1,25 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! JavaScript / TypeScript renderer for Flat Win32 bindings (`.js` + `.d.ts` +
+//! enum modules).
+
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::super::shared::{
+    lower::direct_scalar_return_delivery_guaranteed,
+    metadata::{
+        abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
+        native_layout_descriptor_json, qualified_layout_symbol, scalar_pointer_alignment,
+        scalar_pointer_kind, subsystem_name, success_name,
+    },
+};
 use super::ir::{
-    AbiType, AsyncIoKind, Cleanup, Conversion, Delivery, Direction, EnumDefinition,
-    InputExpression, NativeArchitectureLayout, NativeBuilderFieldKind, NativeFieldType,
-    NativeLayout, NativeOutputFieldKind, NativeScalar, PodFieldKey, PodFieldSemantics,
-    ProjectedApis, ProjectedAsyncFunction, ProjectedConstant, ProjectedConstantValue,
-    ProjectedFunction, ProjectedNativeBuilder, ProjectedPodField, ProjectedPodStruct,
-    ResultOwnership, ResultPolicy, ResultTarget, ReturnShape, RuntimePlan, StringEncoding,
-    Subsystem, SurfaceType,
+    AbiType, AsyncIoKind, Cleanup, Conversion, Direction, EnumDefinition, InputExpression,
+    NativeBuilderFieldKind, NativeFieldType, NativeLayout, NativeOutputFieldKind, NativeScalar,
+    PodFieldKey, PodFieldSemantics, ProjectedApis, ProjectedAsyncFunction, ProjectedConstant,
+    ProjectedConstantValue, ProjectedFunction, ProjectedNativeBuilder, ProjectedPodField,
+    ProjectedPodStruct, ReturnShape, RuntimePlan, StringEncoding, Subsystem, SurfaceType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,7 +29,7 @@ pub struct GeneratedOutput {
     pub extra_files: Vec<(String, String)>,
 }
 
-pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
+pub(crate) fn export_names(apis: &ProjectedApis) -> Vec<String> {
     let mut result = BTreeSet::from(["Apis".to_string()]);
     for function in &apis.functions {
         result.insert(function.js_name.clone());
@@ -75,7 +84,7 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
     result.into_iter().collect()
 }
 
-pub(super) fn render(apis: &ProjectedApis, runtime_import: &str) -> GeneratedOutput {
+pub(crate) fn render(apis: &ProjectedApis, runtime_import: &str) -> GeneratedOutput {
     let js = render_js(apis, &abi_runtime_import(runtime_import));
     let dts = render_dts(apis, &public_runtime_import(runtime_import));
     let mut extra_files = Vec::new();
@@ -744,9 +753,7 @@ fn render_runtime_plan(
         .unwrap_or_else(|| "undefined".into());
     output.push_str(&format!(
         "    ],\n    returnType: {:?},\n    returnCleanup: {:?},\n    successRule: {:?},\n    captureLastError: {},\n    callingConvention: {:?},\n    returnAggregateDescriptor: {return_aggregate},\n",
-        runtime.return_abi
-            .map(abi_name)
-            .unwrap_or("void"),
+        runtime.return_abi.map(abi_name).unwrap_or("void"),
         cleanup_name(runtime.return_cleanup),
         success_name(runtime.success_rule),
         runtime.capture_last_error,
@@ -759,35 +766,6 @@ fn render_runtime_plan(
         serde_json::to_string(&descriptor).expect("native call descriptor string")
     ));
     output.push_str(&format!("  {bind_suffix}\n}}\n"));
-}
-
-fn direct_scalar_return_delivery_guaranteed(runtime: &RuntimePlan) -> bool {
-    if runtime.return_aggregate.is_some() || runtime.return_cleanup != Cleanup::None {
-        return false;
-    }
-    let Some(return_abi) = runtime.return_abi else {
-        return true;
-    };
-    if !matches!(return_abi, AbiType::U32 | AbiType::I32 | AbiType::Bool32) {
-        return false;
-    }
-    if runtime.call_contract.version == 1 {
-        return true;
-    }
-    runtime
-        .call_contract
-        .result(ResultTarget::Return {})
-        .is_some_and(|result| {
-            result.policies().all(|policy| {
-                matches!(
-                    policy,
-                    ResultPolicy::Defined {
-                        ownership: ResultOwnership::Value {},
-                        delivery: Delivery::Deliver,
-                    }
-                )
-            })
-        })
 }
 
 fn direct_scalar_invoke_method(function: &ProjectedFunction) -> Option<&'static str> {
@@ -1635,21 +1613,13 @@ fn render_pod_struct_dts(
 }
 
 fn handle_input_tag_union(name: &str) -> String {
-    match name {
-        "HGDIOBJ" => {
-            "'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'".into()
-        }
-        "HMODULE" | "HINSTANCE" => "'HMODULE' | 'HINSTANCE'".into(),
-        "GpImage" => "'GpImage' | 'GpBitmap' | 'GpMetafile'".into(),
-        "GpBrush" => {
-            "'GpBrush' | 'GpSolidFill' | 'GpHatch' | 'GpTexture' | 'GpLineGradient' | 'GpPathGradient'"
-                .into()
-        }
-        "GpCustomLineCap" => "'GpCustomLineCap' | 'GpAdjustableArrowCap'".into(),
-        "GpFontCollection" => {
-            "'GpFontCollection' | 'GpInstalledFontCollection' | 'GpPrivateFontCollection'".into()
-        }
-        _ => format!("'{name}'"),
+    match handle_input_family(name) {
+        Some(family) => family
+            .iter()
+            .map(|tag| format!("'{tag}'"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        None => format!("'{name}'"),
     }
 }
 
@@ -1813,42 +1783,18 @@ fn render_zero(abi: AbiType) -> String {
     }
 }
 
-pub(super) struct CollectedNativeLayouts {
+pub(crate) struct CollectedNativeLayouts {
     pub entries: BTreeMap<String, NativeLayout>,
     pub symbols: BTreeMap<(String, String), String>,
 }
 
 impl CollectedNativeLayouts {
-    pub(super) fn symbol(&self, layout: &NativeLayout) -> &str {
+    pub(crate) fn symbol(&self, layout: &NativeLayout) -> &str {
         self.symbols
             .get(&(layout.namespace.clone(), layout.name.clone()))
             .map(String::as_str)
             .expect("collected native layout symbol")
     }
-}
-
-pub(super) fn qualified_layout_symbol(namespace: &str, name: &str) -> Option<String> {
-    if namespace.is_empty() || name.is_empty() {
-        return None;
-    }
-    let sanitized_ns = namespace
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '_' {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    let candidate = format!("{sanitized_ns}_{name}");
-    candidate
-        .bytes()
-        .enumerate()
-        .all(|(index, byte)| {
-            byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
-        })
-        .then_some(candidate)
 }
 
 fn find_native_builder<'a>(
@@ -1860,7 +1806,7 @@ fn find_native_builder<'a>(
     })
 }
 
-pub(super) fn collect_native_layouts(
+pub(crate) fn collect_native_layouts(
     apis: &ProjectedApis,
 ) -> Result<CollectedNativeLayouts, String> {
     let mut by_qualified = BTreeMap::<(String, String), NativeLayout>::new();
@@ -1982,7 +1928,7 @@ pub(super) fn collect_native_layouts(
             let [(key, _)] = owners.as_slice() else {
                 unreachable!("validated unique layout symbols");
             };
-            let layout = by_qualified.remove(key).expect("collected layout for key");
+            let layout = by_key_remove(&mut by_qualified, key);
             entries.insert(symbol.clone(), layout);
             symbols.insert(key.clone(), symbol);
         }
@@ -1990,123 +1936,19 @@ pub(super) fn collect_native_layouts(
     }
 }
 
+fn by_key_remove(
+    map: &mut BTreeMap<(String, String), NativeLayout>,
+    key: &(String, String),
+) -> NativeLayout {
+    map.remove(key).expect("collected layout for key")
+}
+
 fn native_layout_descriptor_js(layout: &NativeLayout) -> String {
-    let descriptor = format!(
-        "{{\"name\":\"{}.{}\",\"kind\":\"{}\",\"outputFields\":{},\"x86\":{},\"x64\":{},\"arm64\":{}}}",
-        layout.namespace,
-        layout.name,
-        match layout.kind {
-            super::ir::NativeAggregateKind::Struct => "struct",
-            super::ir::NativeAggregateKind::Union => "union",
-        },
-        serde_json::to_string(&layout.output_fields).expect("validated native result field names"),
-        native_architecture_json(&layout.x86),
-        native_architecture_json(&layout.x64),
-        native_architecture_json(&layout.arm64),
-    );
+    let descriptor = native_layout_descriptor_json(layout);
     format!(
         "'{}'",
         descriptor.replace('\\', "\\\\").replace('\'', "\\'")
     )
-}
-
-fn native_architecture_json(layout: &NativeArchitectureLayout) -> String {
-    let fields = layout
-        .fields
-        .iter()
-        .map(|field| {
-            format!(
-                "{{\"name\":\"{}\",\"offset\":{},\"count\":{},\"type\":{}}}",
-                field.name,
-                field.offset,
-                field.count,
-                native_field_type_json(&field.typ)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
-    format!(
-        "{{\"size\":{},\"alignment\":{},\"fields\":[{}]}}",
-        layout.size, layout.alignment, fields
-    )
-}
-
-fn native_field_type_json(typ: &NativeFieldType) -> String {
-    match typ {
-        NativeFieldType::Scalar(scalar) => {
-            format!("{{\"kind\":\"{}\"}}", native_scalar_name(*scalar))
-        }
-        NativeFieldType::Guid => "{\"kind\":\"guid\"}".into(),
-        NativeFieldType::Pointer { cleanup } if *cleanup == Cleanup::None => {
-            "{\"kind\":\"pointer\"}".into()
-        }
-        NativeFieldType::Pointer { cleanup } => format!(
-            "{{\"kind\":\"pointer\",\"cleanup\":\"{}\"}}",
-            cleanup_name(*cleanup)
-        ),
-        NativeFieldType::Handle { cleanup } => format!(
-            "{{\"kind\":\"handle\",\"cleanup\":\"{}\"}}",
-            cleanup_name(*cleanup)
-        ),
-        NativeFieldType::Struct { name, layout, .. } => format!(
-            "{{\"kind\":\"struct\",\"name\":\"{name}\",\"layout\":{}}}",
-            native_architecture_json(layout)
-        ),
-        NativeFieldType::Union { name, layout, .. } => format!(
-            "{{\"kind\":\"union\",\"name\":\"{name}\",\"layout\":{}}}",
-            native_architecture_json(layout)
-        ),
-    }
-}
-
-fn native_scalar_name(scalar: NativeScalar) -> &'static str {
-    match scalar {
-        NativeScalar::I8 => "i8",
-        NativeScalar::U8 => "u8",
-        NativeScalar::I16 => "i16",
-        NativeScalar::U16 => "u16",
-        NativeScalar::I32 => "i32",
-        NativeScalar::U32 => "u32",
-        NativeScalar::I64 => "i64",
-        NativeScalar::U64 => "u64",
-        NativeScalar::F32 => "f32",
-        NativeScalar::F64 => "f64",
-        NativeScalar::NativeIsize => "isize",
-        NativeScalar::NativeUsize => "usize",
-    }
-}
-
-fn scalar_pointer_kind(scalar: super::ir::Scalar) -> &'static str {
-    match scalar {
-        super::ir::Scalar::Bool8 => "bool8",
-        super::ir::Scalar::Bool32 => "bool32",
-        super::ir::Scalar::I8 => "i8",
-        super::ir::Scalar::U8 => "u8",
-        super::ir::Scalar::I16 => "i16",
-        super::ir::Scalar::U16 => "u16",
-        super::ir::Scalar::I32 => "i32",
-        super::ir::Scalar::U32 => "u32",
-        super::ir::Scalar::I64 | super::ir::Scalar::NativeIsize => "i64",
-        super::ir::Scalar::U64 | super::ir::Scalar::NativeUsize => "u64",
-        super::ir::Scalar::F32 => "f32",
-        super::ir::Scalar::F64 => "f64",
-    }
-}
-
-fn scalar_pointer_alignment(scalar: super::ir::Scalar) -> usize {
-    match scalar {
-        super::ir::Scalar::Bool32
-        | super::ir::Scalar::I32
-        | super::ir::Scalar::U32
-        | super::ir::Scalar::F32 => 4,
-        super::ir::Scalar::Bool8 | super::ir::Scalar::I8 | super::ir::Scalar::U8 => 1,
-        super::ir::Scalar::I16 | super::ir::Scalar::U16 => 2,
-        super::ir::Scalar::I64
-        | super::ir::Scalar::U64
-        | super::ir::Scalar::F64
-        | super::ir::Scalar::NativeIsize
-        | super::ir::Scalar::NativeUsize => 8,
-    }
 }
 
 fn render_enum(definition: &EnumDefinition) -> (String, String) {
@@ -2141,105 +1983,10 @@ fn collect_subsystems(apis: &ProjectedApis) -> BTreeSet<Subsystem> {
         .collect()
 }
 
-fn subsystem_name(subsystem: Subsystem) -> &'static str {
-    match subsystem {
-        Subsystem::Winsock => "winsock",
-        Subsystem::GdiPlus => "gdiplus",
-        Subsystem::MediaFoundation => "mediaFoundation",
-    }
-}
-
 fn subsystem_initializer(subsystem: Subsystem) -> &'static str {
     match subsystem {
         Subsystem::Winsock => "initializeWinsock",
         Subsystem::GdiPlus => "initializeGdiPlus",
         Subsystem::MediaFoundation => "initializeMediaFoundation",
-    }
-}
-
-fn abi_name(typ: AbiType) -> &'static str {
-    match typ {
-        AbiType::Bool32 => "bool32",
-        AbiType::I8 => "i8",
-        AbiType::U8 => "u8",
-        AbiType::I16 => "i16",
-        AbiType::U16 => "u16",
-        AbiType::I32 => "i32",
-        AbiType::U32 => "u32",
-        AbiType::I64 => "i64",
-        AbiType::U64 => "u64",
-        AbiType::F32 => "f32",
-        AbiType::F64 => "f64",
-        AbiType::Pointer => "pointer",
-        AbiType::FunctionPointer => "functionPointer",
-        AbiType::Handle => "handle",
-        AbiType::OwnedWideString => "ownedWideString",
-        AbiType::OwnedAnsiString => "ownedAnsiString",
-    }
-}
-
-fn direction_name(direction: Direction) -> &'static str {
-    match direction {
-        Direction::In => "in",
-        Direction::Out => "out",
-        Direction::InOut => "inout",
-    }
-}
-
-fn cleanup_name(cleanup: Cleanup) -> &'static str {
-    match cleanup {
-        Cleanup::None => "none",
-        Cleanup::CloseHandle => "closeHandle",
-        Cleanup::RegCloseKey => "regCloseKey",
-        Cleanup::LocalFree => "localFree",
-        Cleanup::GlobalFree => "globalFree",
-        Cleanup::FreeLibrary => "freeLibrary",
-        Cleanup::CloseServiceHandle => "closeServiceHandle",
-        Cleanup::CoTaskMemFree => "coTaskMemFree",
-        Cleanup::CredFree => "credFree",
-        Cleanup::CloseSocket => "closeSocket",
-        Cleanup::FindClose => "findClose",
-        Cleanup::DestroyWindow => "destroyWindow",
-        Cleanup::DestroyIcon => "destroyIcon",
-        Cleanup::DeleteObject => "deleteObject",
-        Cleanup::DeleteDC => "deleteDC",
-        Cleanup::CertCloseStore => "certCloseStore",
-        Cleanup::UnmapViewOfFile => "unmapViewOfFile",
-        Cleanup::NetApiBufferFree => "netApiBufferFree",
-        Cleanup::GdipDeleteGraphics => "gdipDeleteGraphics",
-        Cleanup::GdipDisposeImage => "gdipDisposeImage",
-        Cleanup::GdipDeletePen => "gdipDeletePen",
-        Cleanup::GdipDeleteBrush => "gdipDeleteBrush",
-        Cleanup::GdipDeletePath => "gdipDeletePath",
-        Cleanup::GdipDeletePathIter => "gdipDeletePathIter",
-        Cleanup::GdipDeleteMatrix => "gdipDeleteMatrix",
-        Cleanup::GdipDeleteRegion => "gdipDeleteRegion",
-        Cleanup::GdipDeleteFont => "gdipDeleteFont",
-        Cleanup::GdipDeleteFontFamily => "gdipDeleteFontFamily",
-        Cleanup::GdipDeleteStringFormat => "gdipDeleteStringFormat",
-        Cleanup::GdipDisposeImageAttributes => "gdipDisposeImageAttributes",
-        Cleanup::GdipDeleteCustomLineCap => "gdipDeleteCustomLineCap",
-        Cleanup::GdipDeleteCachedBitmap => "gdipDeleteCachedBitmap",
-        Cleanup::GdipDeleteEffect => "gdipDeleteEffect",
-    }
-}
-
-fn success_name(success: super::ir::SuccessRule) -> &'static str {
-    match success {
-        super::ir::SuccessRule::Always => "always",
-        super::ir::SuccessRule::ReturnZero => "zero",
-        super::ir::SuccessRule::ReturnNonZero => "nonzero",
-        super::ir::SuccessRule::ReturnNonNull => "nonnull",
-        super::ir::SuccessRule::HResultSucceeded => "hresult",
-        super::ir::SuccessRule::SignedNonNegative => "nonnegative",
-        super::ir::SuccessRule::ReturnValidHandle => "validHandle",
-        super::ir::SuccessRule::ReturnValidSocket => "validSocket",
-    }
-}
-
-fn calling_convention_name(convention: super::ir::CallingConvention) -> &'static str {
-    match convention {
-        super::ir::CallingConvention::System => "system",
-        super::ir::CallingConvention::Cdecl => "cdecl",
     }
 }
