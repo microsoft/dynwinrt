@@ -1190,30 +1190,97 @@ pub(super) fn collect_native_layouts(
         }
     }
 
+    if !apis.native_layouts.is_empty() {
+        let mut symbols = BTreeMap::new();
+        for (symbol, layout) in &apis.native_layouts {
+            let key = (layout.namespace.clone(), layout.name.clone());
+            if symbols.insert(key, symbol.clone()).is_some() {
+                return Err(format!(
+                    "duplicate projected native layout key {}.{}",
+                    layout.namespace, layout.name
+                ));
+            }
+        }
+        for (key, layout) in &by_qualified {
+            let Some(symbol) = symbols.get(key) else {
+                return Err(format!(
+                    "projected native layouts omit referenced layout {}.{}",
+                    key.0, key.1
+                ));
+            };
+            if apis.native_layouts.get(symbol) != Some(layout) {
+                return Err(format!(
+                    "conflicting native aggregate layouts for {}.{}",
+                    key.0, key.1
+                ));
+            }
+        }
+        return Ok(CollectedNativeLayouts {
+            entries: apis.native_layouts.clone(),
+            symbols,
+        });
+    }
+
     let mut simple_counts = BTreeMap::<String, usize>::new();
     for (_, name) in by_qualified.keys() {
         *simple_counts.entry(name.clone()).or_default() += 1;
     }
 
-    let mut entries = BTreeMap::new();
-    let mut symbols = BTreeMap::new();
-    for ((namespace, name), layout) in by_qualified {
-        let symbol = if simple_counts.get(&name).copied().unwrap_or(0) > 1 {
-            qualified_layout_symbol(&namespace, &name).ok_or_else(|| {
-                format!("cannot qualify colliding native aggregate layout {namespace}.{name}")
-            })?
-        } else {
-            name.clone()
-        };
-        if entries.insert(symbol.clone(), layout).is_some() {
-            return Err(format!(
-                "native aggregate layout symbol collision for `{symbol}` ({namespace}.{name})"
-            ));
+    let mut forced_qualified = BTreeSet::<(String, String)>::new();
+    loop {
+        let mut symbol_owners = BTreeMap::<String, Vec<((String, String), bool)>>::new();
+        for (namespace, name) in by_qualified.keys() {
+            let key = (namespace.clone(), name.clone());
+            let use_qualified = simple_counts.get(name).copied().unwrap_or(0) > 1
+                || forced_qualified.contains(&key);
+            let symbol = if use_qualified {
+                qualified_layout_symbol(namespace, name).ok_or_else(|| {
+                    format!("cannot qualify colliding native aggregate layout {namespace}.{name}")
+                })?
+            } else {
+                name.clone()
+            };
+            symbol_owners
+                .entry(symbol)
+                .or_default()
+                .push((key, use_qualified));
         }
-        symbols.insert((namespace, name), symbol);
+        let mut promoted = false;
+        for (symbol, owners) in &symbol_owners {
+            if owners.len() <= 1 {
+                continue;
+            }
+            let unqualified = owners
+                .iter()
+                .filter(|(_, is_qualified)| !*is_qualified)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            if !unqualified.is_empty() {
+                for key in unqualified {
+                    promoted |= forced_qualified.insert(key);
+                }
+            } else {
+                let (namespace, name) = &owners[0].0;
+                return Err(format!(
+                    "native aggregate layout symbol collision for `{symbol}` ({namespace}.{name})"
+                ));
+            }
+        }
+        if promoted {
+            continue;
+        }
+        let mut entries = BTreeMap::new();
+        let mut symbols = BTreeMap::new();
+        for (symbol, owners) in symbol_owners {
+            let [(key, _)] = owners.as_slice() else {
+                unreachable!("validated unique layout symbols");
+            };
+            let layout = by_qualified.remove(key).expect("collected layout for key");
+            entries.insert(symbol.clone(), layout);
+            symbols.insert(key.clone(), symbol);
+        }
+        return Ok(CollectedNativeLayouts { entries, symbols });
     }
-
-    Ok(CollectedNativeLayouts { entries, symbols })
 }
 
 fn native_layout_descriptor_js(layout: &NativeLayout) -> String {

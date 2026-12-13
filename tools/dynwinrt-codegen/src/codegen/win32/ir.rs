@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::collections::BTreeMap;
+
 pub use dynwinrt_win32_contracts::{
     CallContract, Cleanup, Condition, Delivery, Direction, InputPredicate, OutputAction,
     OutputRule, ResourceEffect, ResultContract, ResultOverride, ResultOwnership, ResultPolicy,
@@ -527,6 +529,7 @@ pub struct ProjectedApis {
     pub class_name: String,
     pub functions: Vec<ProjectedFunction>,
     pub enums: Vec<EnumDefinition>,
+    pub native_layouts: BTreeMap<String, NativeLayout>,
     pub native_builders: Vec<ProjectedNativeBuilder>,
     pub async_functions: Vec<ProjectedAsyncFunction>,
 }

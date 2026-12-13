@@ -752,6 +752,7 @@ assert.equal(rb.descriptor.x64.size, 16)
         class_name: "Apis".into(),
         functions: vec![p1, p2],
         enums: Vec::new(),
+        native_layouts: std::collections::BTreeMap::new(),
         native_builders: Vec::new(),
         async_functions: Vec::new(),
     };
@@ -762,4 +763,116 @@ assert.equal(rb.descriptor.x64.size, 16)
         err.contains("conflicting native aggregate layouts"),
         "{err}"
     );
+}
+
+#[test]
+fn post_filter_layout_name_recollision_converges_without_panicking() {
+    let layout_8 = layout(
+        RawLayoutKind::Sequential,
+        vec![field("a", scalar(RawScalar::U64), None)],
+    );
+    let layout_16 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+        ],
+    );
+    let layout_24 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+            field("c", scalar(RawScalar::U64), None),
+        ],
+    );
+    let layout_32 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+            field("c", scalar(RawScalar::U64), None),
+            field("d", scalar(RawScalar::U64), None),
+        ],
+    );
+
+    let make_fn = |fn_name: &str, ns: &str, struct_name: &str, shape: RawNativeLayoutSet| {
+        let mut f = synthetic_function(fn_name);
+        f.parameters.push(parameter(
+            "record",
+            namespaced_record(ns, struct_name, shape, 1),
+            RawDirection::In,
+        ));
+        f
+    };
+
+    // Scenario A: Dropping colliding `A.B_C.Ns_BAR` and `A_B.C.Ns_BAR` leaves
+    // `Z.Ns_BAR` as the sole surviving `Ns_BAR`. Collapsing it back to simple
+    // name `Ns_BAR` would collide with `Ns.BAR`'s qualified symbol `Ns_BAR`.
+    // Fixpoint resolution promotes `Z.Ns_BAR` to `Z_Ns_BAR` and never panics.
+    let raw_a = apis(vec![
+        make_fn("UseNsBar", "Ns", "BAR", layout_8.clone()),
+        make_fn("UseOtherBar", "Other", "BAR", layout_16.clone()),
+        make_fn("DropOne", "A.B_C", "Ns_BAR", layout_8.clone()),
+        make_fn("DropTwo", "A_B.C", "Ns_BAR", layout_16.clone()),
+        make_fn("UseZNsBar", "Z", "Ns_BAR", layout_24.clone()),
+    ]);
+    let (generated_a, omitted_a) = generate_apis_files(&raw_a, "@test/runtime/win32");
+    assert_eq!(omitted_a.len(), 2, "{omitted_a:?}");
+    assert!(generated_a.js.contains("const _nativeLayout_Ns_BAR = "));
+    assert!(generated_a.js.contains("const _nativeLayout_Other_BAR = "));
+    assert!(generated_a.js.contains("const _nativeLayout_Z_Ns_BAR = "));
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Ns_BAR = DynWin32NativeStruct")
+    );
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Other_BAR = DynWin32NativeStruct")
+    );
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Z_Ns_BAR = DynWin32NativeStruct")
+    );
+    run_js(
+        &generated_a,
+        r#"
+const assert = require('node:assert/strict')
+const runtime = {
+  DynWin32: {
+    createNativeStruct(descriptor) { return JSON.parse(descriptor) },
+  },
+  DynWin32Function: { bind() { return { invoke() { return { returnValue: 0, outputs: [] } } } } },
+}
+"#,
+        r#"
+assert.equal(projected.createNs_BAR().name, 'Ns.BAR')
+assert.equal(projected.createNs_BAR().x64.size, 8)
+assert.equal(projected.createOther_BAR().name, 'Other.BAR')
+assert.equal(projected.createOther_BAR().x64.size, 16)
+assert.equal(projected.createZ_Ns_BAR().name, 'Z.Ns_BAR')
+assert.equal(projected.createZ_Ns_BAR().x64.size, 24)
+"#,
+    );
+
+    // Scenario B: Cascading unresolvable collision — promoting `Z.Ns_BAR` to
+    // `Z_Ns_BAR` collides with `Z_Ns.BAR`'s qualified `Z_Ns_BAR`. Both are
+    // omitted cleanly in the next fixpoint iteration while `Ns.BAR` and
+    // `Other.BAR` still render without panicking.
+    let raw_b = apis(vec![
+        make_fn("UseNsBar", "Ns", "BAR", layout_8.clone()),
+        make_fn("UseOtherBar", "Other", "BAR", layout_16.clone()),
+        make_fn("DropOne", "A.B_C", "Ns_BAR", layout_8),
+        make_fn("DropTwo", "A_B.C", "Ns_BAR", layout_16),
+        make_fn("CollideZ", "Z", "Ns_BAR", layout_24),
+        make_fn("CollideZNs", "Z_Ns", "BAR", layout_32),
+    ]);
+    let (generated_b, omitted_b) = generate_apis_files(&raw_b, "@test/runtime/win32");
+    assert_eq!(omitted_b.len(), 4, "{omitted_b:?}");
+    assert!(generated_b.js.contains("const _nativeLayout_Ns_BAR = "));
+    assert!(generated_b.js.contains("const _nativeLayout_Other_BAR = "));
+    assert!(!generated_b.js.contains("Z_Ns_BAR"));
 }

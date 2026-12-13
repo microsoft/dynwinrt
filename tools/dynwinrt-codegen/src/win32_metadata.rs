@@ -21,149 +21,320 @@ use crate::win32_contracts::{
     TypeMeaning, TypeSelector,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileTableCounts {
+    typedefs: usize,
+    typerefs: usize,
+    typespecs: usize,
+    nested_classes: usize,
+}
+
 struct MetadataContext {
     index: reader::Index,
     hashes: Vec<String>,
+    table_counts: Vec<FileTableCounts>,
     nested: HashMap<(usize, usize), Vec<usize>>,
+    enclosing: HashMap<(usize, usize), usize>,
     type_hashes: RefCell<HashMap<(String, String), String>>,
 }
 
-/// Parses `(typedef_row_count, nested_class_row_count)` from a PE/ECMA-335
-/// metadata `#~` (or `#-`) table header.
+/// Parses ECMA-335 `#~` table counts from a PE `.winmd` image while validating
+/// section-backed CLR metadata directory bounds and stream headers before
+/// `windows-metadata` parses the file.
 ///
 /// `windows-metadata 0.59.0`'s `reader::Index::new` reads `NestedClass` rows
 /// from `TypeDef::TABLE` instead of `NestedClass::TABLE` and omits the 1-based
 /// RID to 0-based row-index conversion, causing `Index::nested()` to return
-/// empty or wrong rows. Reading the exact `NestedClass` row count lets us
-/// iterate `NestedClass::TABLE` directly via `reader::NestedClass`.
-fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Option<(usize, usize)> {
-    let u16_at = |offset: usize| -> Option<u16> {
-        let slice = bytes.get(offset..offset.checked_add(2)?)?;
-        Some(u16::from_le_bytes([slice[0], slice[1]]))
+/// empty or wrong rows. In addition, `reader::File::new` panics on `#-`,
+/// unknown streams, or unsupported table bits; validating these up front
+/// ensures malformed metadata fails closed with an error instead of panicking.
+fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, String> {
+    let u16_at = |slice: &[u8], offset: usize| -> Option<u16> {
+        let bytes = slice.get(offset..offset.checked_add(2)?)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
     };
-    let u32_at = |offset: usize| -> Option<u32> {
-        let slice = bytes.get(offset..offset.checked_add(4)?)?;
-        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    let u32_at = |slice: &[u8], offset: usize| -> Option<u32> {
+        let bytes = slice.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     };
-    let u64_at = |offset: usize| -> Option<u64> {
-        let slice = bytes.get(offset..offset.checked_add(8)?)?;
+    let u64_at = |slice: &[u8], offset: usize| -> Option<u64> {
+        let bytes = slice.get(offset..offset.checked_add(8)?)?;
         Some(u64::from_le_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
     };
+    let err = |reason: &str| format!("win32.metadata: {reason}");
 
     // DOS header ("MZ") and PE signature ("PE\0\0").
-    if u16_at(0)? != 0x5A4D {
-        return None;
+    if u16_at(bytes, 0) != Some(0x5A4D) {
+        return Err(err("missing DOS MZ signature"));
     }
-    let pe_offset = usize::try_from(u32_at(0x3C)?).ok()?;
-    if u32_at(pe_offset)? != 0x0000_4550 {
-        return None;
+    let pe_offset = u32_at(bytes, 0x3C)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| err("invalid PE header offset"))?;
+    if u32_at(bytes, pe_offset) != Some(0x0000_4550) {
+        return Err(err("missing PE signature"));
     }
 
     // COFF File Header.
-    let coff_offset = pe_offset.checked_add(4)?;
-    let num_sections = usize::from(u16_at(coff_offset.checked_add(2)?)?);
-    let optional_header_size = usize::from(u16_at(coff_offset.checked_add(16)?)?);
-    let optional_offset = coff_offset.checked_add(20)?;
+    let coff_offset = pe_offset
+        .checked_add(4)
+        .ok_or_else(|| err("COFF header offset overflow"))?;
+    let num_sections = u16_at(
+        bytes,
+        coff_offset
+            .checked_add(2)
+            .ok_or_else(|| err("COFF overflow"))?,
+    )
+    .map(usize::from)
+    .ok_or_else(|| err("truncated COFF header"))?;
+    let optional_header_size = u16_at(
+        bytes,
+        coff_offset
+            .checked_add(16)
+            .ok_or_else(|| err("COFF overflow"))?,
+    )
+    .map(usize::from)
+    .ok_or_else(|| err("truncated COFF header"))?;
+    let optional_offset = coff_offset
+        .checked_add(20)
+        .ok_or_else(|| err("optional header offset overflow"))?;
 
     // Optional Header: DataDirectory[14] is IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR.
-    let (rva_count_offset, data_dir_offset) = match u16_at(optional_offset)? {
-        0x010B => (
-            optional_offset.checked_add(92)?,
-            optional_offset.checked_add(96)?,
+    let (min_opt_size, rva_count_offset, data_dir_offset) = match u16_at(bytes, optional_offset) {
+        Some(0x010B) => (
+            224usize,
+            optional_offset
+                .checked_add(92)
+                .ok_or_else(|| err("optional header overflow"))?,
+            optional_offset
+                .checked_add(96)
+                .ok_or_else(|| err("optional header overflow"))?,
         ),
-        0x020B => (
-            optional_offset.checked_add(108)?,
-            optional_offset.checked_add(112)?,
+        Some(0x020B) => (
+            240usize,
+            optional_offset
+                .checked_add(108)
+                .ok_or_else(|| err("optional header overflow"))?,
+            optional_offset
+                .checked_add(112)
+                .ok_or_else(|| err("optional header overflow"))?,
         ),
-        _ => return None,
+        _ => return Err(err("unsupported PE optional header magic")),
     };
-    if u32_at(rva_count_offset)? <= 14 {
-        return None;
+    if optional_header_size < min_opt_size {
+        return Err(err("PE optional header too small for COM descriptor"));
     }
-    let com_rva = u32_at(data_dir_offset.checked_add(14 * 8)?)?;
-    if com_rva == 0 {
-        return None;
+    if u32_at(bytes, rva_count_offset).unwrap_or(0) <= 14 {
+        return Err(err("PE image lacks COM descriptor data directory"));
+    }
+    let com_dir_offset = data_dir_offset
+        .checked_add(14 * 8)
+        .ok_or_else(|| err("COM descriptor directory overflow"))?;
+    let com_rva = u32_at(bytes, com_dir_offset).ok_or_else(|| err("truncated COM descriptor"))?;
+    let com_size = u32_at(
+        bytes,
+        com_dir_offset
+            .checked_add(4)
+            .ok_or_else(|| err("COM overflow"))?,
+    )
+    .ok_or_else(|| err("truncated COM descriptor"))?;
+    if com_rva == 0 || com_size < 72 {
+        return Err(err("missing or truncated CLR COR20 header directory"));
     }
 
-    let sections_offset = optional_offset.checked_add(optional_header_size)?;
+    let sections_offset = optional_offset
+        .checked_add(optional_header_size)
+        .ok_or_else(|| err("section table offset overflow"))?;
     let mut sections = Vec::with_capacity(num_sections);
     for index in 0..num_sections {
-        let section = sections_offset.checked_add(index.checked_mul(40)?)?;
-        let virtual_size = u32_at(section.checked_add(8)?)?;
-        let virtual_address = u32_at(section.checked_add(12)?)?;
-        let raw_size = u32_at(section.checked_add(16)?)?;
-        let raw_ptr = u32_at(section.checked_add(20)?)?;
-        sections.push((virtual_address, virtual_size.max(raw_size), raw_ptr));
+        let section = sections_offset
+            .checked_add(
+                index
+                    .checked_mul(40)
+                    .ok_or_else(|| err("section table overflow"))?,
+            )
+            .ok_or_else(|| err("section table overflow"))?;
+        let virtual_size =
+            u32_at(bytes, section + 8).ok_or_else(|| err("truncated section header"))?;
+        let virtual_address =
+            u32_at(bytes, section + 12).ok_or_else(|| err("truncated section header"))?;
+        let raw_size =
+            u32_at(bytes, section + 16).ok_or_else(|| err("truncated section header"))?;
+        let raw_ptr = u32_at(bytes, section + 20).ok_or_else(|| err("truncated section header"))?;
+        sections.push((virtual_address, virtual_size, raw_size, raw_ptr));
     }
-    let rva_to_offset = |rva: u32| -> Option<usize> {
-        for &(va, size, raw_ptr) in &sections {
-            let end = va.checked_add(size)?;
-            if rva >= va && rva < end {
-                let offset = raw_ptr.checked_add(rva - va)?;
-                return usize::try_from(offset).ok();
+
+    let rva_range_to_file_range = |rva: u32, len: u32| -> Option<(usize, usize)> {
+        for &(va, virtual_size, raw_size, raw_ptr) in &sections {
+            let section_span = virtual_size.max(raw_size);
+            let section_end = va.checked_add(section_span)?;
+            let range_end = rva.checked_add(len)?;
+            if rva >= va && range_end <= section_end {
+                let rel = rva - va;
+                let rel_end = rel.checked_add(len)?;
+                if rel_end > raw_size {
+                    return None;
+                }
+                let file_start = usize::try_from(raw_ptr.checked_add(rel)?).ok()?;
+                let file_end = file_start.checked_add(usize::try_from(len).ok()?)?;
+                if file_end <= bytes.len() {
+                    return Some((file_start, file_end));
+                }
+                return None;
             }
         }
         None
     };
 
-    // IMAGE_COR20_HEADER (cb == 72, MetaData RVA at +8).
-    let clr_offset = rva_to_offset(com_rva)?;
-    if u32_at(clr_offset)? != 72 {
-        return None;
+    // IMAGE_COR20_HEADER (cb == 72, MetaData RVA at +8, MetaData Size at +12).
+    let (clr_start, clr_end) = rva_range_to_file_range(com_rva, 72)
+        .ok_or_else(|| err("CLR COR20 header is out of section/file bounds"))?;
+    let clr = &bytes[clr_start..clr_end];
+    if u32_at(clr, 0) != Some(72) {
+        return Err(err("invalid CLR COR20 header size"));
     }
-    let metadata_rva = u32_at(clr_offset.checked_add(8)?)?;
-    let metadata_offset = rva_to_offset(metadata_rva)?;
-
-    // ECMA-335 BSJB metadata root header.
-    if u32_at(metadata_offset)? != 0x424A_5342 {
-        return None;
+    let metadata_rva = u32_at(clr, 8).ok_or_else(|| err("truncated CLR header"))?;
+    let metadata_size = u32_at(clr, 12).ok_or_else(|| err("truncated CLR header"))?;
+    if metadata_rva == 0 || metadata_size < 20 {
+        return Err(err("missing or truncated CLR metadata directory"));
     }
-    let version_length = usize::try_from(u32_at(metadata_offset.checked_add(12)?)?).ok()?;
-    let stream_count = usize::from(u16_at(
-        metadata_offset
-            .checked_add(version_length)?
-            .checked_add(18)?,
-    )?);
-    let mut cursor = metadata_offset
-        .checked_add(version_length)?
-        .checked_add(20)?;
+    let (metadata_start, metadata_end) = rva_range_to_file_range(metadata_rva, metadata_size)
+        .ok_or_else(|| err("CLR metadata directory exceeds section/file bounds"))?;
+    let md = &bytes[metadata_start..metadata_end];
 
-    let mut tables_offset = None;
+    // ECMA-335 BSJB metadata root header (bounded strictly within `md`).
+    if u32_at(md, 0) != Some(0x424A_5342) {
+        return Err(err("missing ECMA-335 BSJB metadata signature"));
+    }
+    let version_length = u32_at(md, 12)
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| err("invalid metadata version length"))?;
+    let flags_offset = 16usize
+        .checked_add(version_length)
+        .ok_or_else(|| err("metadata version length overflow"))?;
+    let stream_count = u16_at(
+        md,
+        flags_offset
+            .checked_add(2)
+            .ok_or_else(|| err("metadata header overflow"))?,
+    )
+    .map(usize::from)
+    .ok_or_else(|| err("truncated metadata stream count"))?;
+    let mut cursor = flags_offset
+        .checked_add(4)
+        .ok_or_else(|| err("metadata header overflow"))?;
+
+    let mut tables_stream: Option<(usize, usize)> = None;
     for _ in 0..stream_count {
-        let stream_offset = usize::try_from(u32_at(cursor)?).ok()?;
-        let _stream_len = u32_at(cursor.checked_add(4)?)?;
-        let name_start = cursor.checked_add(8)?;
-        let tail = bytes.get(name_start..)?;
-        let nul = tail.iter().position(|&b| b == 0)?;
+        let stream_offset = u32_at(md, cursor)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| err("truncated metadata stream header"))?;
+        let stream_len = u32_at(
+            md,
+            cursor
+                .checked_add(4)
+                .ok_or_else(|| err("metadata stream header overflow"))?,
+        )
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| err("truncated metadata stream header"))?;
+        let name_start = cursor
+            .checked_add(8)
+            .ok_or_else(|| err("metadata stream header overflow"))?;
+        let tail = md
+            .get(name_start..)
+            .ok_or_else(|| err("metadata stream name exceeds metadata directory"))?;
+        let nul = tail
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| err("unterminated metadata stream name"))?;
         let name = &tail[..nul];
-        if name == b"#~" || name == b"#-" {
-            tables_offset = Some(metadata_offset.checked_add(stream_offset)?);
-            break;
+        let stream_end = stream_offset
+            .checked_add(stream_len)
+            .ok_or_else(|| err("metadata stream extent overflow"))?;
+        if stream_end > md.len() {
+            return Err(err("metadata stream extends beyond CLR metadata directory"));
         }
-        let aligned_name_len = (nul.checked_add(4)?) & !3;
-        cursor = name_start.checked_add(aligned_name_len)?;
+        match name {
+            b"#~" => {
+                if tables_stream.replace((stream_offset, stream_len)).is_some() {
+                    return Err(err("duplicate #~ metadata stream"));
+                }
+            }
+            b"#-" => {
+                return Err(err("uncompressed #- metadata stream is unsupported"));
+            }
+            b"#Strings" | b"#Blob" | b"#GUID" | b"#US" => {}
+            _ => {
+                return Err(err("unsupported metadata stream name"));
+            }
+        }
+        let aligned_name_len = nul
+            .checked_add(4)
+            .map(|value| value & !3)
+            .ok_or_else(|| err("metadata stream name length overflow"))?;
+        cursor = name_start
+            .checked_add(aligned_name_len)
+            .ok_or_else(|| err("metadata stream header cursor overflow"))?;
     }
 
-    let tables_offset = tables_offset?;
-    let valid_bits = u64_at(tables_offset.checked_add(8)?)?;
-    let mut row_cursor = tables_offset.checked_add(24)?;
-    let mut typedef_count = 0usize;
-    let mut nested_class_count = 0usize;
+    let (tables_offset, tables_len) =
+        tables_stream.ok_or_else(|| err("missing #~ metadata table stream"))?;
+    let tables = md
+        .get(tables_offset..tables_offset + tables_len)
+        .ok_or_else(|| err("#~ metadata stream out of bounds"))?;
+    if tables.len() < 24 {
+        return Err(err("truncated #~ metadata table header"));
+    }
+    let valid_bits = u64_at(tables, 8).ok_or_else(|| err("truncated #~ valid bitmask"))?;
+    let mut row_cursor = 24usize;
+    let mut counts = FileTableCounts {
+        typedefs: 0,
+        typerefs: 0,
+        typespecs: 0,
+        nested_classes: 0,
+    };
     for table_id in 0..64u32 {
         if (valid_bits >> table_id) & 1 == 0 {
             continue;
         }
-        let count = usize::try_from(u32_at(row_cursor)?).ok()?;
-        row_cursor = row_cursor.checked_add(4)?;
+        if !matches!(
+            table_id,
+            0x00 | 0x01
+                | 0x02
+                | 0x04
+                | 0x06
+                | 0x08..=0x12
+                | 0x14
+                | 0x15
+                | 0x17..=0x1D
+                | 0x20..=0x2C
+        ) {
+            return Err(err("unsupported ECMA-335 table bit in #~ stream"));
+        }
+        let count = u32_at(tables, row_cursor)
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or_else(|| err("truncated #~ table row-count array"))?;
+        row_cursor = row_cursor
+            .checked_add(4)
+            .ok_or_else(|| err("#~ table row-count cursor overflow"))?;
         match table_id {
-            0x02 => typedef_count = count,
-            0x29 => nested_class_count = count,
+            0x01 => counts.typerefs = count,
+            0x02 => counts.typedefs = count,
+            0x1B => counts.typespecs = count,
+            0x29 => counts.nested_classes = count,
             _ => {}
         }
     }
-    Some((typedef_count, nested_class_count))
+    let typedef_index_width = if counts.typedefs < (1 << 16) { 2 } else { 4 };
+    let nested_bytes = counts
+        .nested_classes
+        .checked_mul(typedef_index_width * 2)
+        .ok_or_else(|| err("NestedClass table byte length overflow"))?;
+    if nested_bytes > tables.len().saturating_sub(row_cursor) {
+        return Err(err("truncated #~ NestedClass table data"));
+    }
+    Ok(counts)
 }
 
 fn load_metadata_index(
@@ -227,43 +398,98 @@ impl Deref for MetadataContext {
 }
 
 impl MetadataContext {
+    fn from_bytes(raw_files: Vec<Vec<u8>>) -> Result<Self, String> {
+        if raw_files.is_empty() {
+            return Err("win32.metadata: no files supplied".into());
+        }
+        let mut hashes = Vec::with_capacity(raw_files.len());
+        let mut table_counts = Vec::with_capacity(raw_files.len());
+        let mut files = Vec::with_capacity(raw_files.len());
+        for bytes in raw_files {
+            hashes.push(win32_contracts::sha256(&bytes));
+            table_counts.push(parse_pe_metadata_table_counts(&bytes)?);
+            files.push(
+                reader::File::new(bytes)
+                    .ok_or_else(|| "win32.metadata: invalid PE metadata file".to_string())?,
+            );
+        }
+        let index = reader::Index::new(files);
+        Self::build(index, hashes, table_counts)
+    }
+
     fn load(paths: &str) -> Result<Self, String> {
-        let mut hashes = Vec::new();
-        let mut table_counts = Vec::new();
-        let index = load_metadata_index(paths, |bytes| {
-            hashes.push(win32_contracts::sha256(bytes));
-            let counts = parse_pe_metadata_table_counts(bytes).ok_or_else(|| {
-                "win32.metadata: unable to parse ECMA-335 table counts".to_string()
-            })?;
-            table_counts.push(counts);
-            Ok(())
-        })?;
+        let mut raw_files = Vec::new();
+        for path in paths.split(';').filter(|path| !path.is_empty()) {
+            let bytes =
+                std::fs::read(path).map_err(|error| format!("win32.metadata: {path}: {error}"))?;
+            raw_files.push(bytes);
+        }
+        Self::from_bytes(raw_files)
+    }
+
+    fn build(
+        index: reader::Index,
+        hashes: Vec<String>,
+        table_counts: Vec<FileTableCounts>,
+    ) -> Result<Self, String> {
         let mut nested = HashMap::<(usize, usize), Vec<usize>>::new();
-        for (file_pos, &(typedef_count, nested_count)) in table_counts.iter().enumerate() {
-            for row_pos in 0..nested_count {
+        let mut enclosing = HashMap::<(usize, usize), usize>::new();
+        for (file_pos, counts) in table_counts.iter().enumerate() {
+            for row_pos in 0..counts.nested_classes {
                 let entry = reader::NestedClass::from_row(reader::Row {
                     index: &index,
                     file: file_pos,
                     pos: row_pos,
                 });
-                let Some(inner_pos) = entry.usize(0).checked_sub(1) else {
-                    continue;
-                };
-                let Some(outer_pos) = entry.usize(1).checked_sub(1) else {
-                    continue;
-                };
-                if inner_pos < typedef_count && outer_pos < typedef_count {
-                    nested
-                        .entry((file_pos, outer_pos))
-                        .or_default()
-                        .push(inner_pos);
+                let inner_rid = entry.usize(0);
+                let outer_rid = entry.usize(1);
+                if inner_rid == 0
+                    || inner_rid > counts.typedefs
+                    || outer_rid == 0
+                    || outer_rid > counts.typedefs
+                {
+                    return Err(format!(
+                        "win32.metadata: malformed NestedClass row {row_pos} in file {file_pos} (inner={inner_rid}, outer={outer_rid}, typedefs={})",
+                        counts.typedefs
+                    ));
                 }
+                let inner_pos = inner_rid - 1;
+                let outer_pos = outer_rid - 1;
+                if inner_pos == outer_pos {
+                    return Err(format!(
+                        "win32.metadata: self-enclosing NestedClass row {row_pos} in file {file_pos}"
+                    ));
+                }
+                if enclosing.insert((file_pos, inner_pos), outer_pos).is_some() {
+                    return Err(format!(
+                        "win32.metadata: duplicate NestedClass entry for TypeDef row {inner_pos} in file {file_pos}"
+                    ));
+                }
+                nested
+                    .entry((file_pos, outer_pos))
+                    .or_default()
+                    .push(inner_pos);
+            }
+        }
+        // Reject cycles in the NestedClass enclosing graph up front.
+        for &(file_pos, start_pos) in enclosing.keys() {
+            let mut visited = HashSet::from([start_pos]);
+            let mut current = start_pos;
+            while let Some(&parent) = enclosing.get(&(file_pos, current)) {
+                if !visited.insert(parent) {
+                    return Err(format!(
+                        "win32.metadata: cyclic NestedClass hierarchy in file {file_pos}"
+                    ));
+                }
+                current = parent;
             }
         }
         Ok(Self {
             index,
             hashes,
+            table_counts,
             nested,
+            enclosing,
             type_hashes: RefCell::new(HashMap::new()),
         })
     }
@@ -285,6 +511,110 @@ impl MetadataContext {
                     pos,
                 })
             })
+    }
+
+    /// Returns the full `[root, ..., target]` enclosing chain when `target` is
+    /// recorded in `NestedClass::TABLE`, or `None` for a top-level `TypeDef`.
+    fn enclosing_chain_of<'a>(
+        &'a self,
+        target: reader::TypeDef<'a>,
+    ) -> Option<Vec<reader::TypeDef<'a>>> {
+        let row = target.to_row();
+        self.enclosing.get(&(row.file, row.pos))?;
+        let mut chain = vec![target];
+        let mut current = row.pos;
+        while let Some(&parent) = self.enclosing.get(&(row.file, current)) {
+            chain.push(reader::TypeDef::from_row(reader::Row {
+                index: &self.index,
+                file: row.file,
+                pos: parent,
+            }));
+            current = parent;
+        }
+        chain.reverse();
+        Some(chain)
+    }
+
+    fn decode_type_def_or_ref<'a>(
+        &'a self,
+        file_pos: usize,
+        coded: usize,
+    ) -> Result<reader::TypeDefOrRef<'a>, String> {
+        let counts = self
+            .table_counts
+            .get(file_pos)
+            .ok_or_else(|| "win32.metadata: invalid metadata file index".to_string())?;
+        let tag = coded & 0b11;
+        let rid = coded >> 2;
+        if rid == 0 {
+            return Err("win32.metadata: zero TypeDefOrRef RID in signature".into());
+        }
+        let pos = rid - 1;
+        let row = reader::Row {
+            index: &self.index,
+            file: file_pos,
+            pos,
+        };
+        match tag {
+            0 if pos < counts.typedefs => Ok(reader::TypeDefOrRef::TypeDef(
+                reader::TypeDef::from_row(row),
+            )),
+            1 if pos < counts.typerefs => Ok(reader::TypeDefOrRef::TypeRef(
+                reader::TypeRef::from_row(row),
+            )),
+            2 if pos < counts.typespecs => Ok(reader::TypeDefOrRef::TypeSpec(
+                reader::TypeSpec::from_row(row),
+            )),
+            _ => Err(format!(
+                "win32.metadata: out-of-range TypeDefOrRef token 0x{coded:x}"
+            )),
+        }
+    }
+
+    /// Walks a `TypeRef`'s `ResolutionScope::TypeRef` chain from outermost
+    /// enclosing type to `leaf`, returning `[outer, ..., leaf]`.
+    fn type_ref_chain<'a>(
+        &'a self,
+        leaf: reader::TypeRef<'a>,
+    ) -> Result<Vec<reader::TypeRef<'a>>, String> {
+        let file_pos = leaf.to_row().file;
+        let counts = self
+            .table_counts
+            .get(file_pos)
+            .ok_or_else(|| "win32.metadata: invalid metadata file index".to_string())?;
+        let mut chain = vec![leaf];
+        let mut visited = HashSet::from([leaf.pos()]);
+        let mut current = leaf;
+        loop {
+            let scope_code = current.usize(0);
+            if scope_code == 0 {
+                break;
+            }
+            let tag = scope_code & 0b11;
+            let rid = scope_code >> 2;
+            if tag != 3 {
+                // Module (0), ModuleRef (1), or AssemblyRef (2): `current` is the outermost TypeRef.
+                break;
+            }
+            if rid == 0 || rid > counts.typerefs {
+                return Err(format!(
+                    "win32.metadata: malformed TypeRef ResolutionScope RID {rid}"
+                ));
+            }
+            let parent_pos = rid - 1;
+            if !visited.insert(parent_pos) {
+                return Err("win32.metadata: cyclic TypeRef ResolutionScope chain".into());
+            }
+            let parent = reader::TypeRef::from_row(reader::Row {
+                index: &self.index,
+                file: file_pos,
+                pos: parent_pos,
+            });
+            chain.push(parent);
+            current = parent;
+        }
+        chain.reverse();
+        Ok(chain)
     }
 
     fn type_entry(
@@ -984,12 +1314,213 @@ fn map_named(
         );
     }
 
-    #[derive(Clone, Copy)]
-    struct EnclosingLayout<'a> {
-        definition: reader::TypeDef<'a>,
-        namespace: &'a str,
-        identity: &'a str,
-        architectures: RawArchitectures,
+    #[derive(Debug, Clone)]
+    enum FieldSigType<'a> {
+        Void,
+        Scalar(RawScalar),
+        TypeDefOrRef(reader::TypeDefOrRef<'a>),
+        Pointer {
+            inner: Box<FieldSigType<'a>>,
+            depth: u8,
+            constness: RawConstness,
+        },
+        Unknown(String),
+    }
+
+    struct BlobCursor<'a> {
+        bytes: &'a [u8],
+    }
+
+    impl<'a> BlobCursor<'a> {
+        fn is_empty(&self) -> bool {
+            self.bytes.is_empty()
+        }
+
+        fn peek_u8(&self) -> Option<u8> {
+            self.bytes.first().copied()
+        }
+
+        fn read_u8(&mut self) -> Result<u8, String> {
+            let (&first, rest) = self
+                .bytes
+                .split_first()
+                .ok_or_else(|| "truncated field signature blob".to_string())?;
+            self.bytes = rest;
+            Ok(first)
+        }
+
+        fn read_compressed(&mut self) -> Result<usize, String> {
+            let b0 = usize::from(self.read_u8()?);
+            if b0 & 0x80 == 0 {
+                Ok(b0)
+            } else if b0 & 0xC0 == 0x80 {
+                let b1 = usize::from(self.read_u8()?);
+                Ok(((b0 & 0x3F) << 8) | b1)
+            } else if b0 & 0xE0 == 0xC0 {
+                let b1 = usize::from(self.read_u8()?);
+                let b2 = usize::from(self.read_u8()?);
+                let b3 = usize::from(self.read_u8()?);
+                Ok(((b0 & 0x1F) << 24) | (b1 << 16) | (b2 << 8) | b3)
+            } else {
+                Err(format!("invalid compressed integer prefix 0x{b0:02x}"))
+            }
+        }
+    }
+
+    fn read_field_modifiers(
+        cursor: &mut BlobCursor<'_>,
+        index: &MetadataContext,
+        file_pos: usize,
+    ) -> Result<bool, String> {
+        let mut is_const = false;
+        while let Some(tag) = cursor.peek_u8() {
+            if tag != 0x1F && tag != 0x20 {
+                break;
+            }
+            cursor.read_u8()?;
+            let coded = cursor.read_compressed()?;
+            let modifier = index.decode_type_def_or_ref(file_pos, coded)?;
+            if matches!(
+                modifier,
+                reader::TypeDefOrRef::TypeDef(_) | reader::TypeDefOrRef::TypeRef(_)
+            ) && modifier.namespace() == "System.Runtime.CompilerServices"
+                && modifier.name() == "IsConst"
+            {
+                is_const = true;
+            }
+        }
+        Ok(is_const)
+    }
+
+    fn read_field_sig_type<'a>(
+        cursor: &mut BlobCursor<'_>,
+        index: &'a MetadataContext,
+        file_pos: usize,
+        allow_array: bool,
+    ) -> Result<(FieldSigType<'a>, Option<usize>), String> {
+        let mut is_const = read_field_modifiers(cursor, index, file_pos)?;
+        let mut pointer_depth = 0u8;
+        while cursor.peek_u8() == Some(0x0F) {
+            cursor.read_u8()?;
+            pointer_depth = pointer_depth
+                .checked_add(1)
+                .ok_or_else(|| "pointer depth overflow in field signature".to_string())?;
+            is_const |= read_field_modifiers(cursor, index, file_pos)?;
+        }
+        if pointer_depth > 0 {
+            let (inner, fixed_count) = read_field_sig_type(cursor, index, file_pos, false)?;
+            if fixed_count.is_some() {
+                return Err("pointer to fixed-size array is unsupported in field signature".into());
+            }
+            return Ok((
+                FieldSigType::Pointer {
+                    inner: Box::new(inner),
+                    depth: pointer_depth,
+                    constness: if is_const {
+                        RawConstness::Const
+                    } else {
+                        RawConstness::Mutable
+                    },
+                },
+                None,
+            ));
+        }
+
+        let tag = cursor.read_u8()?;
+        let (typ, fixed_count) = match tag {
+            0x01 => (FieldSigType::Void, None),
+            0x02 => (FieldSigType::Scalar(RawScalar::Bool8), None),
+            0x03 => (FieldSigType::Scalar(RawScalar::Char16), None),
+            0x04 => (FieldSigType::Scalar(RawScalar::I8), None),
+            0x05 => (FieldSigType::Scalar(RawScalar::U8), None),
+            0x06 => (FieldSigType::Scalar(RawScalar::I16), None),
+            0x07 => (FieldSigType::Scalar(RawScalar::U16), None),
+            0x08 => (FieldSigType::Scalar(RawScalar::I32), None),
+            0x09 => (FieldSigType::Scalar(RawScalar::U32), None),
+            0x0A => (FieldSigType::Scalar(RawScalar::I64), None),
+            0x0B => (FieldSigType::Scalar(RawScalar::U64), None),
+            0x0C => (FieldSigType::Scalar(RawScalar::F32), None),
+            0x0D => (FieldSigType::Scalar(RawScalar::F64), None),
+            0x18 => (FieldSigType::Scalar(RawScalar::NativeIsize), None),
+            0x19 => (FieldSigType::Scalar(RawScalar::NativeUsize), None),
+            0x11 | 0x12 => {
+                let coded = cursor.read_compressed()?;
+                let token = index.decode_type_def_or_ref(file_pos, coded)?;
+                (FieldSigType::TypeDefOrRef(token), None)
+            }
+            0x14 if allow_array => {
+                // ECMA-335 II.23.2.13 ArrayShape: rank == 1, single upper size, zero/omitted lo-bound.
+                let (element, nested_count) = read_field_sig_type(cursor, index, file_pos, false)?;
+                if nested_count.is_some() {
+                    return Err("nested fixed-size arrays are unsupported".into());
+                }
+                let rank = cursor.read_compressed()?;
+                let num_sizes = cursor.read_compressed()?;
+                if rank != 1 || num_sizes != 1 {
+                    return Err(format!(
+                        "unsupported fixed array shape (rank={rank}, num_sizes={num_sizes})"
+                    ));
+                }
+                let size = cursor.read_compressed()?;
+                let num_lo_bounds = cursor.read_compressed()?;
+                if num_lo_bounds > 1 {
+                    return Err(format!("unsupported fixed array lo-bounds {num_lo_bounds}"));
+                }
+                for _ in 0..num_lo_bounds {
+                    let lo_bound = cursor.read_compressed()?;
+                    if lo_bound != 0 {
+                        return Err(format!("unsupported non-zero array lower bound {lo_bound}"));
+                    }
+                }
+                (element, Some(size))
+            }
+            other => {
+                return Err(format!("unsupported field signature element 0x{other:02x}"));
+            }
+        };
+        Ok((typ, fixed_count))
+    }
+
+    fn parse_field_signature<'a>(
+        index: &'a MetadataContext,
+        field: reader::Field<'a>,
+    ) -> (FieldSigType<'a>, Option<usize>) {
+        let mut blob = field.blob(2);
+        let mut bytes = Vec::with_capacity(blob.len());
+        while !blob.is_empty() {
+            bytes.push(blob.read_u8());
+        }
+        let file_pos = field.to_row().file;
+        let mut cursor = BlobCursor { bytes: &bytes };
+        match (|| -> Result<(FieldSigType<'a>, Option<usize>), String> {
+            let prolog = cursor.read_u8()?;
+            if prolog != 0x06 {
+                return Err(format!("invalid field signature prolog 0x{prolog:02x}"));
+            }
+            let result = read_field_sig_type(&mut cursor, index, file_pos, true)?;
+            if !cursor.is_empty() {
+                return Err("trailing bytes in field signature".into());
+            }
+            Ok(result)
+        })() {
+            Ok(parsed) => parsed,
+            Err(reason) => (FieldSigType::Unknown(reason), None),
+        }
+    }
+
+    fn intersect_architectures(
+        left: RawArchitectures,
+        right: RawArchitectures,
+    ) -> RawArchitectures {
+        RawArchitectures {
+            x86: left.x86 && right.x86,
+            x64: left.x64 && right.x64,
+            arm64: left.arm64 && right.arm64,
+        }
+    }
+
+    fn architectures_overlap(left: RawArchitectures, right: RawArchitectures) -> bool {
+        (left.x86 && right.x86) || (left.x64 && right.x64) || (left.arm64 && right.arm64)
     }
 
     fn parse_native_layouts(
@@ -1015,83 +1546,15 @@ fn map_named(
                     .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
             })
             .map(|definition| {
-                let flags = definition.flags();
-                let kind = if flags.contains(windows_metadata::TypeAttributes::SequentialLayout) {
-                    RawLayoutKind::Sequential
-                } else if flags.contains(windows_metadata::TypeAttributes::ExplicitLayout) {
-                    RawLayoutKind::Union
-                } else {
-                    RawLayoutKind::Unknown
-                };
-                let (packing, declared_size) =
-                    definition
-                        .class_layout()
-                        .map_or((RawPacking::Default, None), |layout| {
-                            (
-                                if layout.packing_size() == 0 {
-                                    RawPacking::Default
-                                } else {
-                                    RawPacking::Explicit(layout.packing_size())
-                                },
-                                (layout.class_size() != 0).then_some(layout.class_size() as usize),
-                            )
-                        });
-                let variant_architectures = architectures(&definition);
-                let enclosing_chain = [EnclosingLayout {
+                let mut row_stack = vec![(definition.to_row().file, definition.to_row().pos)];
+                parse_typedef_layout(
+                    index,
                     definition,
-                    namespace,
-                    identity: name,
-                    architectures: variant_architectures,
-                }];
-                let fields = definition
-                    .fields()
-                    .filter(|field| field.name() != "value__" && field.constant().is_none())
-                    .map(|field| {
-                        let field_type = field.ty();
-                        let (typ, fixed_count) = match field_type {
-                            windows_metadata::Type::ArrayFixed(ref element, count) => (
-                                map_layout_field_type(
-                                    index,
-                                    element,
-                                    &enclosing_chain,
-                                    layout_stack,
-                                ),
-                                Some(count),
-                            ),
-                            _ => (
-                                map_layout_field_type(
-                                    index,
-                                    &field_type,
-                                    &enclosing_chain,
-                                    layout_stack,
-                                ),
-                                None,
-                            ),
-                        };
-                        RawNativeField {
-                            name: field.name().to_string(),
-                            typ,
-                            fixed_count,
-                            bitfield: field.has_attribute("NativeBitfieldAttribute"),
-                            flexible_array: field.has_attribute("FlexibleArrayAttribute"),
-                        }
-                    })
-                    .collect();
-                RawNativeLayout {
-                    architectures: variant_architectures,
-                    kind,
-                    packing,
-                    declared_size,
-                    forced_alignment: definition.find_attribute("AlignmentAttribute").and_then(
-                        |attribute| match attribute.value().first() {
-                            Some((_, windows_metadata::Value::I32(value))) if *value > 0 => {
-                                Some(*value as usize)
-                            }
-                            _ => None,
-                        },
-                    ),
-                    fields,
-                }
+                    architectures(&definition),
+                    definition,
+                    layout_stack,
+                    &mut row_stack,
+                )
             })
             .collect();
         layout_stack.pop();
@@ -1112,77 +1575,196 @@ fn map_named(
         result
     }
 
-    fn map_layout_field_type<'a>(
+    fn parse_typedef_layout<'a>(
         index: &'a MetadataContext,
-        typ: &windows_metadata::Type,
-        enclosing_chain: &[EnclosingLayout<'a>],
+        definition: reader::TypeDef<'a>,
+        variant_architectures: RawArchitectures,
+        enclosing_root: reader::TypeDef<'a>,
         layout_stack: &mut Vec<(String, String)>,
-    ) -> RawType {
-        match typ {
-            windows_metadata::Type::Name(name) => {
-                if name.namespace.is_empty() {
-                    for (depth, enclosing) in enclosing_chain.iter().enumerate().rev() {
-                        if let Some(nested) = index
-                            .nested(enclosing.definition)
-                            .find(|nested| nested.name() == name.name)
-                        {
-                            return map_nested_layout(
-                                index,
-                                &enclosing_chain[..=depth],
-                                nested,
-                                layout_stack,
-                            );
-                        }
-                    }
-                    if let Some(enclosing) = enclosing_chain.last()
-                        && let Some(known) = contract_anonymous_layout(
-                            index,
-                            enclosing.definition,
-                            &name.name,
-                            layout_stack,
-                        )
-                    {
-                        return known;
-                    }
+        row_stack: &mut Vec<(usize, usize)>,
+    ) -> RawNativeLayout {
+        let flags = definition.flags();
+        let kind = if flags.contains(windows_metadata::TypeAttributes::SequentialLayout) {
+            RawLayoutKind::Sequential
+        } else if flags.contains(windows_metadata::TypeAttributes::ExplicitLayout) {
+            RawLayoutKind::Union
+        } else {
+            RawLayoutKind::Unknown
+        };
+        let (packing, declared_size) =
+            definition
+                .class_layout()
+                .map_or((RawPacking::Default, None), |layout| {
+                    (
+                        if layout.packing_size() == 0 {
+                            RawPacking::Default
+                        } else {
+                            RawPacking::Explicit(layout.packing_size())
+                        },
+                        (layout.class_size() != 0).then_some(layout.class_size() as usize),
+                    )
+                });
+        let fields = definition
+            .fields()
+            .filter(|field| field.name() != "value__" && field.constant().is_none())
+            .map(|field| {
+                let (sig_type, fixed_count) = parse_field_signature(index, field);
+                let typ =
+                    map_field_sig_type(index, &sig_type, enclosing_root, layout_stack, row_stack);
+                RawNativeField {
+                    name: field.name().to_string(),
+                    typ,
+                    fixed_count,
+                    bitfield: field.has_attribute("NativeBitfieldAttribute"),
+                    flexible_array: field.has_attribute("FlexibleArrayAttribute"),
                 }
-                map_named(index, &name.namespace, &name.name, layout_stack)
+            })
+            .collect();
+        RawNativeLayout {
+            architectures: variant_architectures,
+            kind,
+            packing,
+            declared_size,
+            forced_alignment: definition.find_attribute("AlignmentAttribute").and_then(
+                |attribute| match attribute.value().first() {
+                    Some((_, windows_metadata::Value::I32(value))) if *value > 0 => {
+                        Some(*value as usize)
+                    }
+                    _ => None,
+                },
+            ),
+            fields,
+        }
+    }
+
+    fn map_field_sig_type<'a>(
+        index: &'a MetadataContext,
+        sig: &FieldSigType<'a>,
+        enclosing_root: reader::TypeDef<'a>,
+        layout_stack: &mut Vec<(String, String)>,
+        row_stack: &mut Vec<(usize, usize)>,
+    ) -> RawType {
+        match sig {
+            FieldSigType::TypeDefOrRef(token) => {
+                map_type_def_or_ref(index, token, enclosing_root, layout_stack, row_stack)
             }
-            windows_metadata::Type::PtrMut(inner, depth) => {
-                let mut mapped = map_layout_field_type(index, inner, enclosing_chain, layout_stack);
-                mapped.pointer_depth = mapped
-                    .pointer_depth
-                    .saturating_add(u8::try_from(*depth).unwrap_or(u8::MAX));
-                mapped.constness = RawConstness::Mutable;
+            FieldSigType::Pointer {
+                inner,
+                depth,
+                constness,
+            } => {
+                let mut mapped =
+                    map_field_sig_type(index, inner, enclosing_root, layout_stack, row_stack);
+                mapped.pointer_depth = mapped.pointer_depth.saturating_add(*depth);
+                mapped.constness = *constness;
                 mapped
             }
-            windows_metadata::Type::PtrConst(inner, depth) => {
-                let mut mapped = map_layout_field_type(index, inner, enclosing_chain, layout_stack);
-                mapped.pointer_depth = mapped
-                    .pointer_depth
-                    .saturating_add(u8::try_from(*depth).unwrap_or(u8::MAX));
-                mapped.constness = RawConstness::Const;
-                mapped
-            }
-            windows_metadata::Type::Void => raw_base(RawBaseType::Void),
-            windows_metadata::Type::Bool => raw_scalar(RawScalar::Bool8),
-            windows_metadata::Type::Char => raw_scalar(RawScalar::Char16),
-            windows_metadata::Type::I8 => raw_scalar(RawScalar::I8),
-            windows_metadata::Type::U8 => raw_scalar(RawScalar::U8),
-            windows_metadata::Type::I16 => raw_scalar(RawScalar::I16),
-            windows_metadata::Type::U16 => raw_scalar(RawScalar::U16),
-            windows_metadata::Type::I32 => raw_scalar(RawScalar::I32),
-            windows_metadata::Type::U32 => raw_scalar(RawScalar::U32),
-            windows_metadata::Type::I64 => raw_scalar(RawScalar::I64),
-            windows_metadata::Type::U64 => raw_scalar(RawScalar::U64),
-            windows_metadata::Type::F32 => raw_scalar(RawScalar::F32),
-            windows_metadata::Type::F64 => raw_scalar(RawScalar::F64),
-            windows_metadata::Type::ISize => raw_scalar(RawScalar::NativeIsize),
-            windows_metadata::Type::USize => raw_scalar(RawScalar::NativeUsize),
-            other => RawType {
-                base: RawBaseType::Unknown(format!("{other:?}")),
+            FieldSigType::Void => raw_base(RawBaseType::Void),
+            FieldSigType::Scalar(scalar) => raw_scalar(*scalar),
+            FieldSigType::Unknown(reason) => RawType {
+                base: RawBaseType::Unknown(reason.clone()),
                 pointer_depth: 0,
                 constness: RawConstness::Unspecified,
             },
+        }
+    }
+
+    fn map_type_def_or_ref<'a>(
+        index: &'a MetadataContext,
+        token: &reader::TypeDefOrRef<'a>,
+        enclosing_root: reader::TypeDef<'a>,
+        layout_stack: &mut Vec<(String, String)>,
+        row_stack: &mut Vec<(usize, usize)>,
+    ) -> RawType {
+        match *token {
+            reader::TypeDefOrRef::TypeDef(target) => {
+                if let Some(chain) = index.enclosing_chain_of(target) {
+                    return map_nested_typedef_chain(index, &chain, layout_stack, row_stack);
+                }
+                if target.namespace().is_empty() || target.flags().is_nested() {
+                    return named("", target.name(), RawNamedKind::Unknown);
+                }
+                map_named(index, target.namespace(), target.name(), layout_stack)
+            }
+            reader::TypeDefOrRef::TypeRef(type_ref) => {
+                let ref_chain = match index.type_ref_chain(type_ref) {
+                    Ok(chain) => chain,
+                    Err(reason) => return raw_base(RawBaseType::Unknown(reason)),
+                };
+                let root_namespace = ref_chain[0].namespace();
+                let path = ref_chain
+                    .iter()
+                    .map(|entry| entry.name())
+                    .collect::<Vec<_>>();
+                if root_namespace.is_empty() {
+                    return named("", &path.join("+"), RawNamedKind::Unknown);
+                }
+                if path.len() == 1 {
+                    return map_named(index, root_namespace, path[0], layout_stack);
+                }
+                let mut resolved = Vec::new();
+                for root_def in index.get(root_namespace, path[0]) {
+                    let mut current = root_def;
+                    let mut chain = vec![root_def];
+                    let mut matched = true;
+                    for segment in &path[1..] {
+                        let children = index
+                            .nested(current)
+                            .filter(|child| child.name() == *segment)
+                            .collect::<Vec<_>>();
+                        match children.as_slice() {
+                            [] => {
+                                matched = false;
+                                break;
+                            }
+                            [only] => {
+                                current = *only;
+                                chain.push(current);
+                            }
+                            _ => {
+                                // Ambiguous same-named nested children under one enclosing TypeDef: fail closed.
+                                return named(
+                                    root_namespace,
+                                    &path.join("+"),
+                                    RawNamedKind::Unknown,
+                                );
+                            }
+                        }
+                    }
+                    if matched {
+                        resolved.push(chain);
+                    }
+                }
+                match resolved.as_slice() {
+                    [] => {
+                        if path.len() == 2
+                            && enclosing_root.namespace() == root_namespace
+                            && enclosing_root.name() == path[0]
+                            && let Some(known) = contract_anonymous_layout(
+                                index,
+                                enclosing_root,
+                                path[1],
+                                layout_stack,
+                            )
+                        {
+                            return known;
+                        }
+                        named(root_namespace, &path.join("+"), RawNamedKind::Unknown)
+                    }
+                    [chain] => map_nested_typedef_chain(index, chain, layout_stack, row_stack),
+                    chains => map_nested_typedef_variants(
+                        index,
+                        root_namespace,
+                        &path.join("+"),
+                        chains,
+                        layout_stack,
+                        row_stack,
+                    ),
+                }
+            }
+            reader::TypeDefOrRef::TypeSpec(_) => raw_base(RawBaseType::Unknown(
+                "unsupported TypeSpec field type".into(),
+            )),
         }
     }
 
@@ -1269,17 +1851,31 @@ fn map_named(
         )
     }
 
-    fn map_nested_layout<'a>(
+    fn chain_effective_architectures(chain: &[reader::TypeDef<'_>]) -> RawArchitectures {
+        chain
+            .iter()
+            .fold(RawArchitectures::all(), |acc, definition| {
+                intersect_architectures(acc, architectures(definition))
+            })
+    }
+
+    fn map_nested_typedef_chain<'a>(
         index: &'a MetadataContext,
-        enclosing_chain: &[EnclosingLayout<'a>],
-        nested: reader::TypeDef<'a>,
+        chain: &[reader::TypeDef<'a>],
         layout_stack: &mut Vec<(String, String)>,
+        row_stack: &mut Vec<(usize, usize)>,
     ) -> RawType {
-        let enclosing = enclosing_chain
-            .last()
-            .expect("nested layout requires an enclosing definition");
-        let namespace = enclosing.namespace;
-        let identity = format!("{}+{}", enclosing.identity, nested.name());
+        let root = chain[0];
+        let nested = *chain.last().expect("nonempty nested chain");
+        let namespace = root.namespace();
+        let identity = chain
+            .iter()
+            .map(|definition| definition.name())
+            .collect::<Vec<_>>()
+            .join("+");
+        if namespace.is_empty() {
+            return named("", &identity, RawNamedKind::Unknown);
+        }
         let Some(extends) = nested.extends() else {
             return named(namespace, &identity, RawNamedKind::Unknown);
         };
@@ -1298,8 +1894,8 @@ fn map_named(
         if extends.namespace() != "System" || extends.name() != "ValueType" {
             return named(namespace, &identity, RawNamedKind::Unknown);
         }
-        let key = (namespace.to_string(), identity.clone());
-        if layout_stack.contains(&key) {
+        let row_key = (nested.to_row().file, nested.to_row().pos);
+        if row_stack.contains(&row_key) {
             return named(
                 namespace,
                 &identity,
@@ -1312,82 +1908,16 @@ fn map_named(
                 },
             );
         }
-        layout_stack.push(key);
-        let flags = nested.flags();
-        let kind = if flags.contains(windows_metadata::TypeAttributes::SequentialLayout) {
-            RawLayoutKind::Sequential
-        } else if flags.contains(windows_metadata::TypeAttributes::ExplicitLayout) {
-            RawLayoutKind::Union
-        } else {
-            RawLayoutKind::Unknown
-        };
-        let (packing, declared_size) =
-            nested
-                .class_layout()
-                .map_or((RawPacking::Default, None), |layout| {
-                    (
-                        if layout.packing_size() == 0 {
-                            RawPacking::Default
-                        } else {
-                            RawPacking::Explicit(layout.packing_size())
-                        },
-                        (layout.class_size() != 0).then_some(layout.class_size() as usize),
-                    )
-                });
-        let own_architectures = architectures(&nested);
-        let nested_architectures = RawArchitectures {
-            x86: enclosing.architectures.x86 && own_architectures.x86,
-            x64: enclosing.architectures.x64 && own_architectures.x64,
-            arm64: enclosing.architectures.arm64 && own_architectures.arm64,
-        };
-        let mut child_chain = Vec::with_capacity(enclosing_chain.len() + 1);
-        child_chain.extend_from_slice(enclosing_chain);
-        child_chain.push(EnclosingLayout {
-            definition: nested,
-            namespace,
-            identity: &identity,
-            architectures: nested_architectures,
-        });
-        let fields = nested
-            .fields()
-            .filter(|field| field.name() != "value__" && field.constant().is_none())
-            .map(|field| {
-                let field_type = field.ty();
-                let (typ, fixed_count) = match field_type {
-                    windows_metadata::Type::ArrayFixed(ref element, count) => (
-                        map_layout_field_type(index, element, &child_chain, layout_stack),
-                        Some(count),
-                    ),
-                    _ => (
-                        map_layout_field_type(index, &field_type, &child_chain, layout_stack),
-                        None,
-                    ),
-                };
-                RawNativeField {
-                    name: field.name().to_string(),
-                    typ,
-                    fixed_count,
-                    bitfield: field.has_attribute("NativeBitfieldAttribute"),
-                    flexible_array: field.has_attribute("FlexibleArrayAttribute"),
-                }
-            })
-            .collect();
-        let layout = RawNativeLayout {
-            architectures: nested_architectures,
-            kind,
-            packing,
-            declared_size,
-            forced_alignment: nested
-                .find_attribute("AlignmentAttribute")
-                .and_then(|attribute| match attribute.value().first() {
-                    Some((_, windows_metadata::Value::I32(value))) if *value > 0 => {
-                        Some(*value as usize)
-                    }
-                    _ => None,
-                }),
-            fields,
-        };
-        layout_stack.pop();
+        row_stack.push(row_key);
+        let layout = parse_typedef_layout(
+            index,
+            nested,
+            chain_effective_architectures(chain),
+            root,
+            layout_stack,
+            row_stack,
+        );
+        row_stack.pop();
         named(
             namespace,
             &identity,
@@ -1395,6 +1925,75 @@ fn map_named(
                 layout: Box::new(RawNativeLayoutSet {
                     recursive: false,
                     variants: vec![layout],
+                    evidence: None,
+                }),
+            },
+        )
+    }
+
+    fn map_nested_typedef_variants<'a>(
+        index: &'a MetadataContext,
+        namespace: &str,
+        identity: &str,
+        chains: &[Vec<reader::TypeDef<'a>>],
+        layout_stack: &mut Vec<(String, String)>,
+        row_stack: &mut Vec<(usize, usize)>,
+    ) -> RawType {
+        let mut effective = Vec::with_capacity(chains.len());
+        for chain in chains {
+            let nested = *chain.last().expect("nonempty nested chain");
+            if !nested
+                .extends()
+                .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
+            {
+                return named(namespace, identity, RawNamedKind::Unknown);
+            }
+            let arch = chain_effective_architectures(chain);
+            if effective
+                .iter()
+                .any(|&existing| architectures_overlap(existing, arch))
+            {
+                // Ambiguous nested TypeRef matching multiple overlapping TypeDefs: fail closed.
+                return named(namespace, identity, RawNamedKind::Unknown);
+            }
+            effective.push(arch);
+        }
+        let mut variants = Vec::with_capacity(chains.len());
+        for (chain, arch) in chains.iter().zip(effective) {
+            let root = chain[0];
+            let nested = *chain.last().expect("nonempty nested chain");
+            let row_key = (nested.to_row().file, nested.to_row().pos);
+            if row_stack.contains(&row_key) {
+                return named(
+                    namespace,
+                    identity,
+                    RawNamedKind::NativeStruct {
+                        layout: Box::new(RawNativeLayoutSet {
+                            recursive: true,
+                            variants: Vec::new(),
+                            evidence: None,
+                        }),
+                    },
+                );
+            }
+            row_stack.push(row_key);
+            variants.push(parse_typedef_layout(
+                index,
+                nested,
+                arch,
+                root,
+                layout_stack,
+                row_stack,
+            ));
+            row_stack.pop();
+        }
+        named(
+            namespace,
+            identity,
+            RawNamedKind::NativeStruct {
+                layout: Box::new(RawNativeLayoutSet {
+                    recursive: false,
+                    variants,
                     evidence: None,
                 }),
             },
@@ -1899,16 +2498,575 @@ mod tests {
         }
     }
 
+    struct WinmdFixture {
+        strings: Vec<u8>,
+        blobs: Vec<u8>,
+        type_refs: Vec<(u16, u16, u16)>,
+        type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
+        fields: Vec<(u16, u16, u16)>,
+        nested_classes: Vec<(u16, u16)>,
+    }
+
+    impl WinmdFixture {
+        fn new() -> Self {
+            let mut fixture = Self {
+                strings: vec![0],
+                blobs: vec![0],
+                type_refs: Vec::new(),
+                type_defs: Vec::new(),
+                fields: Vec::new(),
+                nested_classes: Vec::new(),
+            };
+            let module_name = fixture.add_string("<Module>");
+            fixture.type_defs.push((0, module_name, 0, 0, 1, 1));
+            fixture
+        }
+
+        fn add_string(&mut self, value: &str) -> u16 {
+            if value.is_empty() {
+                return 0;
+            }
+            let offset = u16::try_from(self.strings.len()).expect("string heap offset");
+            self.strings.extend_from_slice(value.as_bytes());
+            self.strings.push(0);
+            offset
+        }
+
+        fn add_blob(&mut self, data: &[u8]) -> u16 {
+            let offset = u16::try_from(self.blobs.len()).expect("blob heap offset");
+            assert!(data.len() < 0x80, "test blob fits 1-byte compressed length");
+            self.blobs.push(data.len() as u8);
+            self.blobs.extend_from_slice(data);
+            offset
+        }
+
+        fn add_type_ref(&mut self, scope: u16, namespace: &str, name: &str) -> u16 {
+            let ns = self.add_string(namespace);
+            let nm = self.add_string(name);
+            self.type_refs.push((scope, nm, ns));
+            self.type_refs.len() as u16
+        }
+
+        fn add_type_def(
+            &mut self,
+            flags: u32,
+            namespace: &str,
+            name: &str,
+            extends_code: u16,
+            fields: &[(&str, Vec<u8>)],
+        ) -> u16 {
+            let ns = self.add_string(namespace);
+            let nm = self.add_string(name);
+            let field_list = (self.fields.len() + 1) as u16;
+            for (field_name, signature) in fields {
+                let fnm = self.add_string(field_name);
+                let sig = self.add_blob(signature);
+                self.fields.push((0x0006, fnm, sig));
+            }
+            self.type_defs
+                .push((flags, nm, ns, extends_code, field_list, 1));
+            self.type_defs.len() as u16
+        }
+
+        fn add_nested(&mut self, inner_rid: u16, outer_rid: u16) {
+            self.nested_classes.push((inner_rid, outer_rid));
+        }
+
+        fn encode_typedef_or_ref_def(rid: u16) -> u8 {
+            let code = (rid << 2) | 0;
+            assert!(code < 0x80);
+            code as u8
+        }
+
+        fn encode_typedef_or_ref_ref(rid: u16) -> u8 {
+            let code = (rid << 2) | 1;
+            assert!(code < 0x80);
+            code as u8
+        }
+
+        fn encode_scope_typeref(rid: u16) -> u16 {
+            (rid << 2) | 3
+        }
+
+        fn build_tables_stream(&self) -> Vec<u8> {
+            let mut valid = 0u64;
+            valid |= 1u64 << 0x00; // Module
+            if !self.type_refs.is_empty() {
+                valid |= 1u64 << 0x01;
+            }
+            if !self.type_defs.is_empty() {
+                valid |= 1u64 << 0x02;
+            }
+            if !self.fields.is_empty() {
+                valid |= 1u64 << 0x04;
+            }
+            if !self.nested_classes.is_empty() {
+                valid |= 1u64 << 0x29;
+            }
+            let mut out = Vec::new();
+            out.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+            out.push(2); // MajorVersion
+            out.push(0); // MinorVersion
+            out.push(0); // HeapSizes (2-byte indices)
+            out.push(1); // Reserved
+            out.extend_from_slice(&valid.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes()); // Sorted
+
+            // Row counts in table-id order.
+            out.extend_from_slice(&1u32.to_le_bytes()); // Module
+            if !self.type_refs.is_empty() {
+                out.extend_from_slice(&(self.type_refs.len() as u32).to_le_bytes());
+            }
+            if !self.type_defs.is_empty() {
+                out.extend_from_slice(&(self.type_defs.len() as u32).to_le_bytes());
+            }
+            if !self.fields.is_empty() {
+                out.extend_from_slice(&(self.fields.len() as u32).to_le_bytes());
+            }
+            if !self.nested_classes.is_empty() {
+                out.extend_from_slice(&(self.nested_classes.len() as u32).to_le_bytes());
+            }
+
+            // Module row (10 bytes).
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+
+            // TypeRef rows.
+            for &(scope, name, namespace) in &self.type_refs {
+                out.extend_from_slice(&scope.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&namespace.to_le_bytes());
+            }
+            // TypeDef rows.
+            for &(flags, name, namespace, extends, field_list, method_list) in &self.type_defs {
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&namespace.to_le_bytes());
+                out.extend_from_slice(&extends.to_le_bytes());
+                out.extend_from_slice(&field_list.to_le_bytes());
+                out.extend_from_slice(&method_list.to_le_bytes());
+            }
+            // Field rows.
+            for &(flags, name, sig) in &self.fields {
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&sig.to_le_bytes());
+            }
+            // NestedClass rows.
+            for &(inner, outer) in &self.nested_classes {
+                out.extend_from_slice(&inner.to_le_bytes());
+                out.extend_from_slice(&outer.to_le_bytes());
+            }
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        }
+
+        fn build_pe_with_streams(streams: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
+            let mut md = Vec::new();
+            md.extend_from_slice(&0x424A_5342u32.to_le_bytes()); // BSJB
+            md.extend_from_slice(&1u16.to_le_bytes());
+            md.extend_from_slice(&1u16.to_le_bytes());
+            md.extend_from_slice(&0u32.to_le_bytes());
+            let version = b"v4.0.30319\0\0";
+            md.extend_from_slice(&(version.len() as u32).to_le_bytes());
+            md.extend_from_slice(version);
+            md.extend_from_slice(&0u16.to_le_bytes()); // Flags
+            md.extend_from_slice(&(streams.len() as u16).to_le_bytes());
+
+            let header_bytes: usize = streams
+                .iter()
+                .map(|(name, _)| 8 + ((name.len() + 4) & !3))
+                .sum();
+            let mut data_offset = md.len() + header_bytes;
+            let mut aligned_payloads = Vec::with_capacity(streams.len());
+            for (name, payload) in streams {
+                let mut padded = payload.clone();
+                while padded.len() % 4 != 0 {
+                    padded.push(0);
+                }
+                md.extend_from_slice(&(data_offset as u32).to_le_bytes());
+                md.extend_from_slice(&(padded.len() as u32).to_le_bytes());
+                md.extend_from_slice(name);
+                let pad_len = ((name.len() + 4) & !3) - name.len();
+                md.resize(md.len() + pad_len, 0);
+                data_offset += padded.len();
+                aligned_payloads.push(padded);
+            }
+            for payload in aligned_payloads {
+                md.extend_from_slice(&payload);
+            }
+
+            let mut section = Vec::with_capacity(72 + md.len());
+            section.extend_from_slice(&72u32.to_le_bytes()); // IMAGE_COR20_HEADER.cb
+            section.extend_from_slice(&2u16.to_le_bytes());
+            section.extend_from_slice(&5u16.to_le_bytes());
+            section.extend_from_slice(&(0x2000u32 + 72).to_le_bytes()); // MetaData.VirtualAddress
+            section.extend_from_slice(&(md.len() as u32).to_le_bytes()); // MetaData.Size
+            section.resize(72, 0);
+            section.extend_from_slice(&md);
+
+            let mut pe = vec![0u8; 0x200];
+            pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+            pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+            // COFF File Header at 0x84.
+            pe[0x84..0x86].copy_from_slice(&0x014Cu16.to_le_bytes());
+            pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+            pe[0x94..0x96].copy_from_slice(&224u16.to_le_bytes()); // SizeOfOptionalHeader
+            pe[0x96..0x98].copy_from_slice(&0x2102u16.to_le_bytes());
+            // Optional Header PE32 at 0x98.
+            pe[0x98..0x9A].copy_from_slice(&0x010Bu16.to_le_bytes());
+            pe[0x98 + 92..0x98 + 96].copy_from_slice(&16u32.to_le_bytes());
+            let com_dir = 0x98 + 96 + 14 * 8;
+            pe[com_dir..com_dir + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+            pe[com_dir + 4..com_dir + 8].copy_from_slice(&72u32.to_le_bytes());
+            // Section header at 0x178.
+            pe[0x178..0x17E].copy_from_slice(b".text\0");
+            pe[0x178 + 8..0x178 + 12].copy_from_slice(&(section.len() as u32).to_le_bytes());
+            pe[0x178 + 12..0x178 + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+            pe[0x178 + 16..0x178 + 20].copy_from_slice(&(section.len() as u32).to_le_bytes());
+            pe[0x178 + 20..0x178 + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            pe.extend_from_slice(&section);
+            pe
+        }
+
+        fn build_pe(&self) -> Vec<u8> {
+            let mut strings = self.strings.clone();
+            while strings.len() % 4 != 0 {
+                strings.push(0);
+            }
+            let mut blobs = self.blobs.clone();
+            while blobs.len() % 4 != 0 {
+                blobs.push(0);
+            }
+            Self::build_pe_with_streams(&[
+                (b"#~", self.build_tables_stream()),
+                (b"#Strings", strings),
+                (b"#Blob", blobs),
+                (b"#GUID", vec![0u8; 16]),
+            ])
+        }
+    }
+
+    #[test]
+    fn nested_field_signatures_resolve_exact_typedef_and_typeref_across_shadowed_names() {
+        let mut fixture = WinmdFixture::new();
+        let value_type_ref = fixture.add_type_ref(0, "System", "ValueType");
+        let extends_value_type = (value_type_ref << 2) | 1;
+        let outer_ref = fixture.add_type_ref(0, "Test", "Outer");
+        let outer_union_ref = fixture.add_type_ref(
+            WinmdFixture::encode_scope_typeref(outer_ref),
+            "",
+            "_Anonymous_e__Union",
+        );
+        let inner_ref =
+            fixture.add_type_ref(WinmdFixture::encode_scope_typeref(outer_ref), "", "Inner");
+        let inner_union_ref = fixture.add_type_ref(
+            WinmdFixture::encode_scope_typeref(inner_ref),
+            "",
+            "_Anonymous_e__Union",
+        );
+
+        let amb_outer_ref = fixture.add_type_ref(0, "Test", "AmbiguousOuter");
+        let amb_dup_ref =
+            fixture.add_type_ref(WinmdFixture::encode_scope_typeref(amb_outer_ref), "", "Dup");
+
+        let seq_public = 0x0000_0009u32; // Public | SequentialLayout
+        let seq_nested = 0x0000_000Au32; // NestedPublic | SequentialLayout
+        let exp_nested = 0x0000_0012u32; // NestedPublic | ExplicitLayout
+
+        // Pre-allocate exact RIDs:
+        // RID 2: Test.Outer
+        // RID 3: Test.Outer+_Anonymous_e__Union { outer_u64: U64 }
+        // RID 4: Test.Outer+Inner { inner_by_def, outer_by_def, outer_by_ref, inner_by_ref }
+        // RID 5: Test.Outer+Inner+_Anonymous_e__Union { inner_u8: U8 }
+        let outer_rid = fixture.add_type_def(
+            seq_public,
+            "Test",
+            "Outer",
+            extends_value_type,
+            &[(
+                "inner",
+                vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_def(4)],
+            )],
+        );
+        assert_eq!(outer_rid, 2);
+        let outer_union_rid = fixture.add_type_def(
+            exp_nested,
+            "",
+            "_Anonymous_e__Union",
+            extends_value_type,
+            &[("outer_u64", vec![0x06, 0x0B])], // ELEMENT_TYPE_U8
+        );
+        assert_eq!(outer_union_rid, 3);
+        let inner_rid = fixture.add_type_def(
+            seq_nested,
+            "",
+            "Inner",
+            extends_value_type,
+            &[
+                (
+                    "inner_by_def",
+                    vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_def(5)],
+                ),
+                (
+                    "outer_by_def",
+                    vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_def(3)],
+                ),
+                (
+                    "outer_by_ref",
+                    vec![
+                        0x06,
+                        0x11,
+                        WinmdFixture::encode_typedef_or_ref_ref(outer_union_ref),
+                    ],
+                ),
+                (
+                    "inner_by_ref",
+                    vec![
+                        0x06,
+                        0x11,
+                        WinmdFixture::encode_typedef_or_ref_ref(inner_union_ref),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(inner_rid, 4);
+        let inner_union_rid = fixture.add_type_def(
+            exp_nested,
+            "",
+            "_Anonymous_e__Union",
+            extends_value_type,
+            &[("inner_u8", vec![0x06, 0x05])], // ELEMENT_TYPE_U1
+        );
+        assert_eq!(inner_union_rid, 5);
+        fixture.add_nested(outer_union_rid, outer_rid);
+        fixture.add_nested(inner_rid, outer_rid);
+        fixture.add_nested(inner_union_rid, inner_rid);
+
+        // Ambiguous outer with two same-named nested children referenced via TypeRef.
+        let amb_outer_rid = fixture.add_type_def(
+            seq_public,
+            "Test",
+            "AmbiguousOuter",
+            extends_value_type,
+            &[(
+                "amb",
+                vec![
+                    0x06,
+                    0x11,
+                    WinmdFixture::encode_typedef_or_ref_ref(amb_dup_ref),
+                ],
+            )],
+        );
+        let dup1_rid = fixture.add_type_def(
+            seq_nested,
+            "",
+            "Dup",
+            extends_value_type,
+            &[("a", vec![0x06, 0x08])],
+        );
+        let dup2_rid = fixture.add_type_def(
+            seq_nested,
+            "",
+            "Dup",
+            extends_value_type,
+            &[("b", vec![0x06, 0x0B])],
+        );
+        fixture.add_nested(dup1_rid, amb_outer_rid);
+        fixture.add_nested(dup2_rid, amb_outer_rid);
+
+        let context = MetadataContext::from_bytes(vec![fixture.build_pe()]).unwrap();
+        let mapped = map_named(&context, "Test", "Outer", &mut Vec::new());
+        let RawBaseType::Named {
+            kind: RawNamedKind::NativeStruct {
+                layout: outer_layout,
+            },
+            ..
+        } = mapped.base
+        else {
+            panic!("Test.Outer must parse as NativeStruct");
+        };
+        let RawBaseType::Named {
+            name: inner_name,
+            kind: RawNamedKind::NativeStruct {
+                layout: inner_layout,
+            },
+            ..
+        } = &outer_layout.variants[0].fields[0].typ.base
+        else {
+            panic!("Outer.inner must resolve to Test.Outer+Inner");
+        };
+        assert_eq!(inner_name, "Outer+Inner");
+        let inner_fields = &inner_layout.variants[0].fields;
+
+        let check_field = |field_name: &str,
+                           expected_identity: &str,
+                           expected_member: &str,
+                           expected_scalar: RawScalar| {
+            let field = inner_fields
+                .iter()
+                .find(|candidate| candidate.name == field_name)
+                .unwrap_or_else(|| panic!("missing field {field_name}"));
+            let RawBaseType::Named {
+                namespace,
+                name,
+                kind: RawNamedKind::NativeStruct { layout },
+            } = &field.typ.base
+            else {
+                panic!(
+                    "{field_name} must resolve to NativeStruct, got {:?}",
+                    field.typ
+                );
+            };
+            assert_eq!(namespace, "Test", "{field_name}");
+            assert_eq!(name, expected_identity, "{field_name}");
+            assert_eq!(layout.variants[0].fields.len(), 1, "{field_name}");
+            assert_eq!(
+                layout.variants[0].fields[0].name, expected_member,
+                "{field_name}"
+            );
+            assert_eq!(
+                layout.variants[0].fields[0].typ.base,
+                RawBaseType::Scalar(expected_scalar),
+                "{field_name}"
+            );
+        };
+
+        check_field(
+            "inner_by_def",
+            "Outer+Inner+_Anonymous_e__Union",
+            "inner_u8",
+            RawScalar::U8,
+        );
+        check_field(
+            "outer_by_def",
+            "Outer+_Anonymous_e__Union",
+            "outer_u64",
+            RawScalar::U64,
+        );
+        check_field(
+            "outer_by_ref",
+            "Outer+_Anonymous_e__Union",
+            "outer_u64",
+            RawScalar::U64,
+        );
+        check_field(
+            "inner_by_ref",
+            "Outer+Inner+_Anonymous_e__Union",
+            "inner_u8",
+            RawScalar::U8,
+        );
+
+        // Ambiguous same-named nested TypeRef must fail closed to Unknown.
+        let amb_mapped = map_named(&context, "Test", "AmbiguousOuter", &mut Vec::new());
+        let RawBaseType::Named {
+            kind: RawNamedKind::NativeStruct { layout: amb_layout },
+            ..
+        } = amb_mapped.base
+        else {
+            panic!("Test.AmbiguousOuter must parse as NativeStruct");
+        };
+        assert!(matches!(
+            amb_layout.variants[0].fields[0].typ.base,
+            RawBaseType::Named {
+                kind: RawNamedKind::Unknown,
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn pe_metadata_table_count_parser_rejects_malformed_inputs_without_panicking() {
-        assert_eq!(parse_pe_metadata_table_counts(&[]), None);
-        assert_eq!(parse_pe_metadata_table_counts(b"MZ"), None);
-        assert_eq!(parse_pe_metadata_table_counts(&vec![0u8; 256]), None);
+        assert!(parse_pe_metadata_table_counts(&[]).is_err());
+        assert!(parse_pe_metadata_table_counts(b"MZ").is_err());
+        assert!(parse_pe_metadata_table_counts(&vec![0u8; 256]).is_err());
         let mut fake_mz = vec![0u8; 128];
         fake_mz[0] = b'M';
         fake_mz[1] = b'Z';
         fake_mz[0x3C..0x40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        assert_eq!(parse_pe_metadata_table_counts(&fake_mz), None);
+        assert!(parse_pe_metadata_table_counts(&fake_mz).is_err());
+
+        let base = WinmdFixture::new();
+        let tables = base.build_tables_stream();
+
+        // 1. Uncompressed `#-` stream is rejected cleanly instead of panicking in reader::File::new.
+        let minus_pe = WinmdFixture::build_pe_with_streams(&[
+            (b"#-", tables.clone()),
+            (b"#Strings", vec![0u8; 4]),
+            (b"#Blob", vec![0u8; 4]),
+            (b"#GUID", vec![0u8; 16]),
+        ]);
+        let err = MetadataContext::from_bytes(vec![minus_pe]).err().unwrap();
+        assert!(err.contains("#-"), "{err}");
+
+        // 2. Duplicate `#~` streams are rejected cleanly.
+        let dup_pe = WinmdFixture::build_pe_with_streams(&[
+            (b"#~", tables.clone()),
+            (b"#~", tables.clone()),
+            (b"#Strings", vec![0u8; 4]),
+            (b"#Blob", vec![0u8; 4]),
+            (b"#GUID", vec![0u8; 16]),
+        ]);
+        let err = MetadataContext::from_bytes(vec![dup_pe]).err().unwrap();
+        assert!(err.contains("duplicate #~"), "{err}");
+
+        // 3. Truncated `#~` stream is rejected cleanly.
+        let trunc_pe = WinmdFixture::build_pe_with_streams(&[
+            (b"#~", tables[..16].to_vec()),
+            (b"#Strings", vec![0u8; 4]),
+            (b"#Blob", vec![0u8; 4]),
+            (b"#GUID", vec![0u8; 16]),
+        ]);
+        let err = MetadataContext::from_bytes(vec![trunc_pe]).err().unwrap();
+        assert!(err.contains("truncated #~"), "{err}");
+
+        // 4. Out-of-bounds stream extent exceeding CLR metadata directory size is rejected.
+        let mut oob_stream = base.build_pe();
+        // First stream header is at section(0x200) + clr(72) + bsjb(32) = 0x268; +4 is stream_len.
+        let stream_len_off = 0x200 + 72 + 32 + 4;
+        oob_stream[stream_len_off..stream_len_off + 4]
+            .copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        let err = MetadataContext::from_bytes(vec![oob_stream]).err().unwrap();
+        assert!(err.contains("beyond CLR metadata directory"), "{err}");
+
+        // 5. Out-of-bounds CLR metadata directory exceeding section/file size is rejected.
+        let mut oob_dir = base.build_pe();
+        let md_size_off = 0x200 + 12;
+        oob_dir[md_size_off..md_size_off + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        let err = MetadataContext::from_bytes(vec![oob_dir]).err().unwrap();
+        assert!(err.contains("exceeds section/file bounds"), "{err}");
+
+        // 6. Malformed NestedClass rows (zero RID, out-of-range RID, self-enclosing, duplicate, cycle)
+        //    all return explicit Err instead of silently skipping rows.
+        for (label, rows) in [
+            ("zero inner RID", vec![(0u16, 1u16)]),
+            ("zero outer RID", vec![(2u16, 0u16)]),
+            ("out-of-range inner RID", vec![(99u16, 2u16)]),
+            ("out-of-range outer RID", vec![(2u16, 99u16)]),
+            ("self-enclosing", vec![(2u16, 2u16)]),
+            ("duplicate inner", vec![(3u16, 2u16), (3u16, 2u16)]),
+            ("cyclic hierarchy", vec![(2u16, 3u16), (3u16, 2u16)]),
+        ] {
+            let mut bad = WinmdFixture::new();
+            let vt = bad.add_type_ref(0, "System", "ValueType");
+            let ext = (vt << 2) | 1;
+            bad.add_type_def(0x09, "Test", "A", ext, &[]);
+            bad.add_type_def(0x0A, "", "B", ext, &[]);
+            for (inner, outer) in rows {
+                bad.add_nested(inner, outer);
+            }
+            let result = MetadataContext::from_bytes(vec![bad.build_pe()]);
+            assert!(
+                result.is_err(),
+                "{label} must fail closed instead of silently skipping NestedClass rows"
+            );
+        }
     }
 
     #[test]
