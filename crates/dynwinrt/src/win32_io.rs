@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
-use windows::Win32::Foundation::{GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE, ReadDirectoryChangesW, ReadFile, WriteFile,
 };
@@ -21,6 +21,7 @@ use windows::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
     GetQueuedCompletionStatus, OVERLAPPED, OVERLAPPED_0_0, PostQueuedCompletionStatus,
 };
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
 
 use super::{Cleanup, OwnedResource, OwnedResourceAsyncLease};
@@ -285,6 +286,45 @@ impl IoBuffer {
     }
 }
 
+/// Owned manual-reset Win32 event handle attached to `OVERLAPPED.hEvent` for
+/// `WaitCommEvent` (with low bit 0 so IOCP completion packets still queue) and
+/// closed strictly after IOCP retirement.
+struct ManualResetEvent(HANDLE);
+
+// Win32 event HANDLEs are process-wide kernel handles safe to transfer across threads.
+unsafe impl Send for ManualResetEvent {}
+
+impl ManualResetEvent {
+    fn new() -> IoResult<Self> {
+        let handle = unsafe { CreateEventW(None, true, false, None) }.map_err(|error| {
+            IoError::new(format!(
+                "CreateEventW failed for WaitCommEvent OVERLAPPED.hEvent: {error}"
+            ))
+        })?;
+        if handle.is_invalid() || ((handle.0 as usize) & 1) != 0 {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err(IoError::new(
+                "CreateEventW returned an invalid manual-reset event handle",
+            ));
+        }
+        Ok(Self(handle))
+    }
+
+    fn handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for ManualResetEvent {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { CloseHandle(self.0) } {
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] WaitCommEvent OVERLAPPED.hEvent CloseHandle failed: {error}"
+            );
+        }
+    }
+}
+
 enum IoParams {
     ReadWrite,
     ConnectNamedPipe,
@@ -296,7 +336,9 @@ enum IoParams {
         watch_subtree: bool,
         notify_filter: u32,
     },
-    WaitCommEvent,
+    WaitCommEvent {
+        event: ManualResetEvent,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -788,7 +830,17 @@ impl IocpRuntime {
 
     /// Prepares an overlapped `DeviceIoControl` with pinned private snapshots
     /// of both input and output buffers retained until IOCP retirement.
-    pub fn prepare_device_io_control(
+    ///
+    /// # Safety
+    ///
+    /// Generic `DeviceIoControl` accepts arbitrary driver-defined IOCTL codes
+    /// whose input/output layouts may embed nested user-mode pointers or handle
+    /// contracts that top-level byte copying cannot validate or pin. The caller
+    /// must ensure `io_control_code`, `input`, and `output_length` satisfy the
+    /// target device driver's ABI contract and that `input` does not contain
+    /// embedded user-mode pointers whose pointees could be invalidated before
+    /// the returned `IoCompletion` is received.
+    pub unsafe fn prepare_device_io_control(
         self: &Arc<Self>,
         resource: &Arc<OwnedResource>,
         io_control_code: u32,
@@ -830,7 +882,12 @@ impl IocpRuntime {
 
     /// Submits an overlapped `DeviceIoControl` operation with pinned input and
     /// output buffers.
-    pub fn submit_device_io_control(
+    ///
+    /// # Safety
+    ///
+    /// Same IOCTL buffer contract and nested-pointer lifetime obligations as
+    /// [`Self::prepare_device_io_control`].
+    pub unsafe fn submit_device_io_control(
         self: &Arc<Self>,
         resource: &Arc<OwnedResource>,
         io_control_code: u32,
@@ -839,8 +896,9 @@ impl IocpRuntime {
         token: u64,
         completions: Sender<IoCompletion>,
     ) -> IoResult<(Submission, IoCancellation)> {
-        let prepared =
-            self.prepare_device_io_control(resource, io_control_code, input, output_length)?;
+        let prepared = unsafe {
+            self.prepare_device_io_control(resource, io_control_code, input, output_length)
+        }?;
         let cancellation = prepared.cancellation();
         let submission = prepared.submit(token, completions)?;
         Ok((submission, cancellation))
@@ -911,19 +969,21 @@ impl IocpRuntime {
     }
 
     /// Prepares an overlapped `WaitCommEvent` with pinned `u32` event mask
-    /// storage retained inside the native operation until IOCP retirement.
+    /// storage and a dedicated manual-reset `OVERLAPPED.hEvent` retained until
+    /// IOCP retirement.
     pub fn prepare_wait_comm_event(
         self: &Arc<Self>,
         resource: &Arc<OwnedResource>,
     ) -> IoResult<PreparedIo> {
         let (lease, permit) = self.acquire_handle_and_permit(resource, 0)?;
+        let event = ManualResetEvent::new()?;
         Ok(PreparedIo {
             runtime: Arc::clone(self),
             storage: IoStorage {
                 kind: IoKind::WaitCommEvent,
                 lease,
                 buffer: IoBuffer::Bytes(Vec::new()),
-                params: IoParams::WaitCommEvent,
+                params: IoParams::WaitCommEvent { event },
                 event_mask: 0,
                 _permit: permit,
             },
@@ -1144,6 +1204,11 @@ impl IocpCore {
             Offset: task.offset as u32,
             OffsetHigh: (task.offset >> 32) as u32,
         };
+        if let IoParams::WaitCommEvent { event } = &task.storage.params {
+            // WaitCommEvent requires a valid manual-reset event in OVERLAPPED.hEvent;
+            // low bit stays 0 so IOCP completion packets continue to queue normally.
+            overlapped.hEvent = event.handle();
+        }
         let cancellation = task.cancellation.clone();
         let mut operation = Box::new(NativeOperation {
             overlapped,
@@ -1181,7 +1246,7 @@ impl IocpCore {
                     watch_subtree: *watch_subtree,
                     notify_filter: *notify_filter,
                 },
-                IoParams::WaitCommEvent => SyscallParams::WaitCommEvent,
+                IoParams::WaitCommEvent { .. } => SyscallParams::WaitCommEvent,
             };
             (
                 buf_ptr,

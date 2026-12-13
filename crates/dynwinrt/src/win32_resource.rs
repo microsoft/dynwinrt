@@ -4,18 +4,20 @@
 //! Win32 owner identity and access coordination, independent of projections.
 
 use core::ffi::c_void;
-use std::ops::{Deref, DerefMut};
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::ThreadId;
 
 use windows::Win32::Foundation::HANDLE;
 use windows_core::HRESULT;
 
+use super::subsystem::{SubsystemKind, SubsystemRetention};
 use super::{Cleanup, invalid_argument};
 use crate::result::{Error, Result};
 
 const RPC_E_WRONG_THREAD: HRESULT = HRESULT(0x8001010Eu32 as i32);
+const ERROR_BUSY_HR: HRESULT = HRESULT(0x800700AAu32 as i32);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceAccess {
@@ -24,32 +26,230 @@ pub enum ResourceAccess {
     MutateState(&'static str),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResourceActivity {
+    Idle,
+    Borrowed { count: usize },
+    Closing { thread: ThreadId },
+    ExclusiveCall { thread: ThreadId },
+}
+
+#[derive(Debug)]
+struct ResourceState {
+    value: usize,
+    activity: ResourceActivity,
+    borrow_threads: Vec<ThreadId>,
+    subsystem_retention: Option<SubsystemRetention>,
+}
+
 #[derive(Debug)]
 struct ResourceControl {
-    value: Mutex<usize>,
+    state: Mutex<ResourceState>,
+    state_changed: Condvar,
     retained: AtomicUsize,
     active: AtomicUsize,
 }
 
 impl ResourceControl {
-    fn lock(&self, access: ResourceAccess) -> Result<MutexGuard<'_, usize>> {
-        let value = self.value.lock().unwrap_or_else(|error| error.into_inner());
-        if self.retained.load(Ordering::Acquire) != 0 {
-            match access {
-                ResourceAccess::Borrow => {}
-                ResourceAccess::Consume => {
+    fn new(value: usize, subsystem_retention: Option<SubsystemRetention>) -> Self {
+        Self {
+            state: Mutex::new(ResourceState {
+                value,
+                activity: ResourceActivity::Idle,
+                borrow_threads: Vec::new(),
+                subsystem_retention,
+            }),
+            state_changed: Condvar::new(),
+            retained: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+        }
+    }
+
+    fn acquire_borrow(&self) -> Result<usize> {
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            match state.activity {
+                ResourceActivity::Idle => {
+                    let raw = state.value;
+                    if raw == 0 {
+                        drop(state);
+                        return Err(invalid_argument("cannot lease a closed Win32 resource"));
+                    }
+                    if state.borrow_threads.try_reserve(1).is_err() {
+                        drop(state);
+                        return Err(super::out_of_memory("Win32 resource borrow tracking"));
+                    }
+                    state.activity = ResourceActivity::Borrowed { count: 1 };
+                    state.borrow_threads.push(current);
+                    return Ok(raw);
+                }
+                ResourceActivity::Borrowed { count } => {
+                    let raw = state.value;
+                    if raw == 0 {
+                        drop(state);
+                        return Err(invalid_argument("cannot lease a closed Win32 resource"));
+                    }
+                    let Some(next) = count.checked_add(1) else {
+                        drop(state);
+                        return Err(invalid_argument("Win32 resource borrow count overflow"));
+                    };
+                    if state.borrow_threads.try_reserve(1).is_err() {
+                        drop(state);
+                        return Err(super::out_of_memory("Win32 resource borrow tracking"));
+                    }
+                    state.activity = ResourceActivity::Borrowed { count: next };
+                    state.borrow_threads.push(current);
+                    return Ok(raw);
+                }
+                ResourceActivity::Closing { thread } if thread == current => {
+                    drop(state);
                     return Err(invalid_argument(
-                        "cannot consume a Win32 resource while asynchronous I/O is pending",
+                        "cannot lease a Win32 resource while cleanup is in progress on this thread",
                     ));
                 }
-                ResourceAccess::MutateState(state) => {
-                    return Err(invalid_argument(&format!(
-                        "cannot change {state} while asynchronous I/O is pending"
-                    )));
+                ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "cannot reentrantly borrow a Win32 resource during an exclusive native call on this thread",
+                    ));
+                }
+                ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
+                    state = self
+                        .state_changed
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
                 }
             }
         }
-        Ok(value)
+    }
+
+    fn release_borrow(&self, owner_thread: ThreadId) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(pos) = state
+            .borrow_threads
+            .iter()
+            .position(|thread| *thread == owner_thread)
+        {
+            state.borrow_threads.swap_remove(pos);
+        }
+        if let ResourceActivity::Borrowed { count } = state.activity {
+            if count <= 1 {
+                state.activity = ResourceActivity::Idle;
+                self.state_changed.notify_all();
+            } else {
+                state.activity = ResourceActivity::Borrowed { count: count - 1 };
+            }
+        }
+    }
+
+    fn acquire_call(&self, access: ResourceAccess) -> Result<usize> {
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            match access {
+                ResourceAccess::Borrow => match state.activity {
+                    ResourceActivity::Idle => {
+                        if state.borrow_threads.try_reserve(1).is_err() {
+                            drop(state);
+                            return Err(super::out_of_memory("Win32 resource borrow tracking"));
+                        }
+                        state.activity = ResourceActivity::Borrowed { count: 1 };
+                        state.borrow_threads.push(current);
+                        return Ok(state.value);
+                    }
+                    ResourceActivity::Borrowed { count } => {
+                        let Some(next) = count.checked_add(1) else {
+                            drop(state);
+                            return Err(invalid_argument("Win32 resource borrow count overflow"));
+                        };
+                        if state.borrow_threads.try_reserve(1).is_err() {
+                            drop(state);
+                            return Err(super::out_of_memory("Win32 resource borrow tracking"));
+                        }
+                        state.activity = ResourceActivity::Borrowed { count: next };
+                        state.borrow_threads.push(current);
+                        return Ok(state.value);
+                    }
+                    ResourceActivity::Closing { thread } if thread == current => {
+                        drop(state);
+                        return Err(invalid_argument(
+                            "cannot borrow a Win32 resource while cleanup is in progress on this thread",
+                        ));
+                    }
+                    ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                        drop(state);
+                        return Err(invalid_argument(
+                            "cannot reentrantly borrow a Win32 resource during an exclusive native call on this thread",
+                        ));
+                    }
+                    ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
+                        state = self
+                            .state_changed
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                },
+                ResourceAccess::Consume | ResourceAccess::MutateState(_) => {
+                    if self.retained.load(Ordering::Acquire) != 0 {
+                        drop(state);
+                        return Err(match access {
+                            ResourceAccess::Consume => invalid_argument(
+                                "cannot consume a Win32 resource while asynchronous I/O is pending",
+                            ),
+                            ResourceAccess::MutateState(label) => invalid_argument(&format!(
+                                "cannot change {label} while asynchronous I/O is pending"
+                            )),
+                            ResourceAccess::Borrow => unreachable!(),
+                        });
+                    }
+                    match state.activity {
+                        ResourceActivity::Idle => {
+                            state.activity = ResourceActivity::ExclusiveCall { thread: current };
+                            return Ok(state.value);
+                        }
+                        ResourceActivity::Borrowed { .. }
+                            if state.borrow_threads.contains(&current) =>
+                        {
+                            drop(state);
+                            return Err(invalid_argument(
+                                "cannot exclusively access a Win32 resource while this thread holds a borrow lease",
+                            ));
+                        }
+                        ResourceActivity::Closing { thread } if thread == current => {
+                            drop(state);
+                            return Err(invalid_argument(
+                                "cannot access a Win32 resource while cleanup is in progress on this thread",
+                            ));
+                        }
+                        ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                            drop(state);
+                            return Err(invalid_argument(
+                                "cannot reentrantly access a Win32 resource during an exclusive native call on this thread",
+                            ));
+                        }
+                        ResourceActivity::Borrowed { .. }
+                        | ResourceActivity::Closing { .. }
+                        | ResourceActivity::ExclusiveCall { .. } => {
+                            state = self
+                                .state_changed
+                                .wait(state)
+                                .unwrap_or_else(|error| error.into_inner());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn release_exclusive(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        debug_assert!(matches!(
+            state.activity,
+            ResourceActivity::ExclusiveCall { .. }
+        ));
+        state.activity = ResourceActivity::Idle;
+        self.state_changed.notify_all();
     }
 }
 
@@ -172,31 +372,75 @@ pub struct OwnedResource {
 #[derive(Debug)]
 pub(super) struct OwnedResourceCallGuard<'a> {
     owner: &'a OwnedResource,
-    value: MutexGuard<'a, usize>,
-}
-
-impl Deref for OwnedResourceCallGuard<'_> {
-    type Target = usize;
-
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
-impl DerefMut for OwnedResourceCallGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.value
-    }
+    access: ResourceAccess,
+    owner_thread: ThreadId,
+    value: usize,
+    _not_send: PhantomData<MutexGuard<'a, ()>>,
 }
 
 impl OwnedResourceCallGuard<'_> {
+    pub(super) fn raw(&self) -> usize {
+        self.value
+    }
+
+    pub(super) fn mark_consumed(&mut self) {
+        debug_assert_eq!(self.access, ResourceAccess::Consume);
+        let retention = {
+            let mut state = self
+                .owner
+                .control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.value = 0;
+            state.subsystem_retention.take()
+        };
+        self.value = 0;
+        drop(retention);
+    }
+
     pub(super) fn close(&mut self) -> windows_core::Result<()> {
-        self.owner.close_locked(&mut self.value)
+        debug_assert_eq!(self.access, ResourceAccess::Consume);
+        let raw = self.value;
+        if raw == 0 {
+            return Ok(());
+        }
+        if self.owner.has_async_leases() {
+            return Err(windows_core::Error::new(
+                ERROR_BUSY_HR,
+                "cannot close a Win32 resource while asynchronous I/O is pending",
+            ));
+        }
+        self.owner.ensure_owner_thread("close")?;
+        // No mutex is held across the native cleanup syscall.
+        unsafe { self.owner.cleanup.run(raw) }?;
+        self.mark_consumed();
+        Ok(())
+    }
+}
+
+impl Drop for OwnedResourceCallGuard<'_> {
+    fn drop(&mut self) {
+        match self.access {
+            ResourceAccess::Borrow => self.owner.control.release_borrow(self.owner_thread),
+            ResourceAccess::Consume | ResourceAccess::MutateState(_) => {
+                self.owner.control.release_exclusive();
+            }
+        }
     }
 }
 
 pub struct OwnedResourceLease<'a> {
-    value: MutexGuard<'a, usize>,
+    owner: &'a OwnedResource,
+    owner_thread: ThreadId,
+    value: usize,
+    _not_send: PhantomData<MutexGuard<'a, ()>>,
+}
+
+impl Drop for OwnedResourceLease<'_> {
+    fn drop(&mut self) {
+        self.owner.control.release_borrow(self.owner_thread);
+    }
 }
 
 pub struct OwnedResourceAsyncLease {
@@ -247,26 +491,49 @@ impl Drop for OwnedResourceAsyncLease {
 
 impl OwnedResourceLease<'_> {
     pub fn raw(&self) -> usize {
-        *self.value
+        self.value
+    }
+}
+
+struct CloseReservationGuard<'a> {
+    control: &'a ResourceControl,
+    armed: bool,
+}
+
+impl Drop for CloseReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self
+                .control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if matches!(state.activity, ResourceActivity::Closing { .. }) {
+                state.activity = ResourceActivity::Idle;
+                self.control.state_changed.notify_all();
+            }
+        }
     }
 }
 
 impl OwnedResource {
-    pub(super) fn new(value: usize, cleanup: Cleanup) -> Self {
+    pub(super) fn try_new(value: usize, cleanup: Cleanup) -> Result<Self> {
         debug_assert!(!cleanup.is_invalid_sentinel(value));
         debug_assert!(cleanup.owns_resource());
-        Self {
-            control: ResourceControl {
-                value: Mutex::new(value),
-                retained: AtomicUsize::new(0),
-                active: AtomicUsize::new(0),
-            },
+        let subsystem_retention = match cleanup {
+            Cleanup::CloseSocket => {
+                Some(SubsystemRetention::acquire_active(SubsystemKind::Winsock)?)
+            }
+            _ => None,
+        };
+        Ok(Self {
+            control: ResourceControl::new(value, subsystem_retention),
             cleanup,
             owner_thread: cleanup
                 .is_thread_affine()
                 .then(|| std::thread::current().id()),
             capabilities: ResourceCapabilities::default(),
-        }
+        })
     }
 
     /// Adopts a native resource whose exact ownership and cleanup were
@@ -277,15 +544,15 @@ impl OwnedResource {
                 "owned Win32 resource requires a valid non-sentinel value and cleanup",
             ));
         }
-        Ok(Arc::new(Self::new(value, cleanup)))
+        Ok(Arc::new(Self::try_new(value, cleanup)?))
     }
 
     pub fn raw(&self) -> usize {
-        *self
-            .control
-            .value
+        self.control
+            .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .value
     }
 
     pub fn is_closed(&self) -> bool {
@@ -333,11 +600,13 @@ impl OwnedResource {
                 "managed Win32 resource cleanup kind does not match",
             ));
         }
-        let value = self.control.lock(ResourceAccess::Borrow)?;
-        if *value == 0 {
-            return Err(invalid_argument("cannot lease a closed Win32 resource"));
-        }
-        Ok(OwnedResourceLease { value })
+        let value = self.control.acquire_borrow()?;
+        Ok(OwnedResourceLease {
+            owner: self,
+            owner_thread: std::thread::current().id(),
+            value,
+            _not_send: PhantomData,
+        })
     }
 
     pub(super) fn lock_for_call(
@@ -348,9 +617,13 @@ impl OwnedResource {
             self.ensure_owner_thread("consume")
                 .map_err(Error::WindowsError)?;
         }
+        let value = self.control.acquire_call(access)?;
         Ok(OwnedResourceCallGuard {
             owner: self,
-            value: self.control.lock(access)?,
+            access,
+            owner_thread: std::thread::current().id(),
+            value,
+            _not_send: PhantomData,
         })
     }
 
@@ -363,41 +636,142 @@ impl OwnedResource {
                 "managed Win32 resource cleanup kind does not match",
             ));
         }
-        let value = self.control.lock(ResourceAccess::Borrow)?;
-        if *value == 0 {
-            return Err(invalid_argument("cannot lease a closed Win32 resource"));
+        let current = std::thread::current().id();
+        let mut state = self
+            .control
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            match state.activity {
+                ResourceActivity::Idle | ResourceActivity::Borrowed { .. } => {
+                    let raw = state.value;
+                    if raw == 0 {
+                        drop(state);
+                        return Err(invalid_argument("cannot lease a closed Win32 resource"));
+                    }
+                    self.control.retained.fetch_add(1, Ordering::AcqRel);
+                    return Ok(OwnedResourceAsyncLease {
+                        resource: Arc::clone(self),
+                        value: raw,
+                        active: false,
+                    });
+                }
+                ResourceActivity::Closing { thread } if thread == current => {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "cannot acquire an async lease while cleanup is in progress on this thread",
+                    ));
+                }
+                ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "cannot acquire an async lease during an exclusive native call on this thread",
+                    ));
+                }
+                ResourceActivity::Closing { .. } | ResourceActivity::ExclusiveCall { .. } => {
+                    state = self
+                        .control
+                        .state_changed
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
+                }
+            }
         }
-        self.control.retained.fetch_add(1, Ordering::AcqRel);
-        Ok(OwnedResourceAsyncLease {
-            resource: Arc::clone(self),
-            value: *value,
-            active: false,
-        })
     }
 
     pub fn close(&self) -> windows_core::Result<()> {
-        let mut value = self
-            .control
-            .value
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        self.close_locked(&mut value)
-    }
+        let current = std::thread::current().id();
+        let raw = {
+            let mut state = self
+                .control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            loop {
+                if state.value == 0 {
+                    return Ok(());
+                }
+                match state.activity {
+                    ResourceActivity::Idle => {
+                        if self.has_async_leases() {
+                            drop(state);
+                            return Err(windows_core::Error::new(
+                                ERROR_BUSY_HR,
+                                "cannot close a Win32 resource while asynchronous I/O is pending",
+                            ));
+                        }
+                        if self.owner_thread.is_some_and(|owner| owner != current) {
+                            drop(state);
+                            return self.ensure_owner_thread("close");
+                        }
+                        state.activity = ResourceActivity::Closing { thread: current };
+                        break state.value;
+                    }
+                    ResourceActivity::Borrowed { .. }
+                        if state.borrow_threads.contains(&current) =>
+                    {
+                        drop(state);
+                        return Err(windows_core::Error::new(
+                            ERROR_BUSY_HR,
+                            "cannot close a Win32 resource while this thread holds an active borrow lease",
+                        ));
+                    }
+                    ResourceActivity::Closing { thread } if thread == current => {
+                        drop(state);
+                        return Err(windows_core::Error::new(
+                            ERROR_BUSY_HR,
+                            "cannot reentrantly close a Win32 resource while cleanup is in progress",
+                        ));
+                    }
+                    ResourceActivity::ExclusiveCall { thread } if thread == current => {
+                        drop(state);
+                        return Err(windows_core::Error::new(
+                            ERROR_BUSY_HR,
+                            "cannot close a Win32 resource during an exclusive native call on this thread",
+                        ));
+                    }
+                    ResourceActivity::Borrowed { .. }
+                    | ResourceActivity::Closing { .. }
+                    | ResourceActivity::ExclusiveCall { .. } => {
+                        state = self
+                            .control
+                            .state_changed
+                            .wait(state)
+                            .unwrap_or_else(|error| error.into_inner());
+                    }
+                }
+            }
+        };
 
-    fn close_locked(&self, value: &mut usize) -> windows_core::Result<()> {
-        if *value == 0 {
-            return Ok(());
-        }
-        if self.has_async_leases() {
-            return Err(windows_core::Error::new(
-                HRESULT(0x800700AAu32 as i32),
-                "cannot close a Win32 resource while asynchronous I/O is pending",
-            ));
-        }
-        self.ensure_owner_thread("close")?;
-        unsafe { self.cleanup.run(*value) }?;
-        *value = 0;
-        Ok(())
+        // Run native cleanup outside the resource mutex so synchronous Win32
+        // callbacks (such as WM_DESTROY during DestroyWindow) never deadlock.
+        let mut guard = CloseReservationGuard {
+            control: &self.control,
+            armed: true,
+        };
+        let result = unsafe { self.cleanup.run(raw) };
+        let retention = {
+            let mut state = self
+                .control
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.armed = false;
+            state.activity = ResourceActivity::Idle;
+            let retention = if result.is_ok() {
+                state.value = 0;
+                state.subsystem_retention.take()
+            } else {
+                None
+            };
+            self.control.state_changed.notify_all();
+            retention
+        };
+        // Release subsystem retention strictly after native cleanup succeeded
+        // and outside the resource mutex.
+        drop(retention);
+        result
     }
 
     #[cfg(test)]
@@ -413,29 +787,30 @@ impl OwnedResource {
 
 impl Drop for OwnedResource {
     fn drop(&mut self) {
-        let value = *self
+        let state = self
             .control
-            .value
+            .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        if value == 0 {
-            return;
+        let value = state.value;
+        let retention = state.subsystem_retention.take();
+        if value != 0 {
+            if let Some(owner) = self.owner_thread
+                && owner != std::thread::current().id()
+            {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] thread-affine Win32 resource cleanup ({:?}) skipped on non-owner OS thread",
+                    self.cleanup
+                );
+            } else if let Err(error) = unsafe { self.cleanup.run(value) } {
+                crate::diagnostics::stderr_ln!(
+                    "[dynwinrt] Win32 resource cleanup failed ({:?}): {error}",
+                    self.cleanup
+                );
+            }
         }
-        if let Some(owner) = self.owner_thread
-            && owner != std::thread::current().id()
-        {
-            crate::diagnostics::stderr_ln!(
-                "[dynwinrt] thread-affine Win32 resource cleanup ({:?}) skipped on non-owner OS thread",
-                self.cleanup
-            );
-            return;
-        }
-        if let Err(error) = unsafe { self.cleanup.run(value) } {
-            crate::diagnostics::stderr_ln!(
-                "[dynwinrt] Win32 resource cleanup failed ({:?}): {error}",
-                self.cleanup
-            );
-        }
+        // Drop subsystem retention strictly after native cleanup has completed.
+        drop(retention);
     }
 }
 
@@ -467,7 +842,7 @@ mod tests {
             assert!(alias.lock_for_call(access).is_err());
         }
         let borrow = alias.lock_for_call(ResourceAccess::Borrow).unwrap();
-        assert_eq!(*borrow, first.raw());
+        assert_eq!(borrow.raw(), first.raw());
         drop(borrow);
         assert!(owner.close().is_err());
         drop(first);

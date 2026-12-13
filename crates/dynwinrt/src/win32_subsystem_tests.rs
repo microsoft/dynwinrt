@@ -976,3 +976,57 @@ fn installed_native_lifecycle_tables_initialize_and_reinitialize() {
         assert_eq!(lease_count(kind), 0);
     }
 }
+
+#[test]
+fn subsystem_retention_rejects_uninitialized_and_defers_wsacleanup_until_release() {
+    let _serial = MOCK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = MockFixture::new(SubsystemKind::Winsock);
+    let registry = mock_registry();
+
+    // Retaining Winsock before initialization fails closed without calling WSAStartup.
+    assert!(
+        SubsystemRetention::acquire_active_in(Arc::clone(&registry), SubsystemKind::Winsock)
+            .is_err()
+    );
+    assert!(fixture.events().is_empty());
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+
+    let context =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    assert_eq!(
+        fixture.events(),
+        vec![Event::Startup(u32::from(WINSOCK_VERSION_2_2), 0)]
+    );
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 1);
+
+    let retention =
+        SubsystemRetention::acquire_active_in(Arc::clone(&registry), SubsystemKind::Winsock)
+            .unwrap();
+    assert_eq!(
+        fixture.events(),
+        vec![Event::Startup(u32::from(WINSOCK_VERSION_2_2), 0)]
+    );
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 2);
+
+    // Closing the user context while a socket retention is live must NOT run WSACleanup.
+    context.close().unwrap();
+    assert!(context.closed());
+    assert_eq!(
+        fixture.events(),
+        vec![Event::Startup(u32::from(WINSOCK_VERSION_2_2), 0)]
+    );
+    assert!(registry.is_active(SubsystemKind::Winsock));
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 1);
+
+    // Dropping the last retention runs WSACleanup exactly once.
+    drop(retention);
+    assert_eq!(
+        fixture.events(),
+        vec![
+            Event::Startup(u32::from(WINSOCK_VERSION_2_2), 0),
+            Event::Shutdown(0),
+        ]
+    );
+    assert!(!registry.is_active(SubsystemKind::Winsock));
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+}

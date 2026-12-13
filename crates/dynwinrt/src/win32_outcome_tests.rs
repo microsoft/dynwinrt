@@ -518,6 +518,8 @@ fn heterogeneous_output_cleanup_plans_do_not_share_allocator_policy() {
     }
 }
 
+static WINSOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
     let (resource, context) = allocated_resource_with_context(kind);
     assert!(
@@ -527,9 +529,14 @@ fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
     resource
 }
 
+struct TestResourceContext {
+    _subsystem: Option<subsystem::SubsystemContext>,
+    _winsock_lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
 fn allocated_resource_with_context(
     kind: Cleanup,
-) -> (Arc<OwnedResource>, Option<subsystem::SubsystemContext>) {
+) -> (Arc<OwnedResource>, Option<TestResourceContext>) {
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Security::Credentials::{
         CredMarshalCredentialW, USERNAME_TARGET_CREDENTIAL_INFO, UsernameTargetCredential,
@@ -593,6 +600,9 @@ fn allocated_resource_with_context(
             text.0 as usize
         }
         Cleanup::CloseSocket => {
+            let lock = WINSOCK_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let ws =
                 subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
             let module = unsafe { SystemModule::cached("ws2_32.dll") }.unwrap();
@@ -601,7 +611,10 @@ fn allocated_resource_with_context(
             // AF_INET (2), SOCK_STREAM (1), IPPROTO_TCP (6)
             let s = unsafe { socket_fn(2, 1, 6) };
             assert_ne!(s, usize::MAX);
-            context = Some(ws);
+            context = Some(TestResourceContext {
+                _subsystem: Some(ws),
+                _winsock_lock: Some(lock),
+            });
             s
         }
         Cleanup::FindClose => {
@@ -974,6 +987,9 @@ fn destroy_window_enforces_owner_thread_and_retains_handle_for_owner_retry() {
 
 #[test]
 fn fallible_new_cleanups_retain_handle_on_failure_for_retry() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let _ws = subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
     for kind in [
         Cleanup::CloseSocket,
@@ -995,6 +1011,161 @@ fn fallible_new_cleanups_retain_handle_on_failure_for_retry() {
         // Disarm Drop by manually clearing via a valid failure log check: Drop logs best-effort.
         drop(resource);
     }
+}
+
+#[test]
+fn close_socket_resource_retains_winsock_until_closed_after_context_close() {
+    let _ws_lock = WINSOCK_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 0);
+    // Adopting an owned SOCKET without an active Winsock subsystem fails closed.
+    assert!(
+        unsafe { OwnedResource::adopt(0x1234, Cleanup::CloseSocket) }
+            .unwrap_err()
+            .message()
+            .contains("Winsock")
+    );
+
+    let context =
+        subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::Winsock).unwrap();
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 1);
+
+    let module = unsafe { SystemModule::cached("ws2_32.dll") }.unwrap();
+    let socket_fn: unsafe extern "system" fn(i32, i32, i32) -> usize =
+        unsafe { std::mem::transmute(module.export(c"socket").unwrap()) };
+    let raw = unsafe { socket_fn(2, 1, 6) };
+    assert_ne!(raw, usize::MAX);
+    let socket = unsafe { OwnedResource::adopt(raw, Cleanup::CloseSocket) }.unwrap();
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 2);
+
+    // Closing SubsystemContext while the owned socket is live keeps Winsock active.
+    context.close().unwrap();
+    assert!(context.closed());
+    assert!(subsystem::is_active(subsystem::SubsystemKind::Winsock));
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 1);
+
+    // Closing the socket succeeds while Winsock is still retained, then runs WSACleanup.
+    reset();
+    socket.close().unwrap();
+    assert!(socket.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::CloseSocket,
+            value: raw,
+            succeeded: true,
+        }]
+    );
+    assert!(!subsystem::is_active(subsystem::SubsystemKind::Winsock));
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::Winsock), 0);
+}
+
+#[test]
+fn destroy_window_close_releases_lock_before_synchronous_wm_destroy_callback() {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WNDCLASSEXW};
+    use windows::core::{PCWSTR, w};
+
+    thread_local! {
+        static ACTIVE_RESOURCE: RefCell<Option<Arc<OwnedResource>>> = const { RefCell::new(None) };
+        static WM_DESTROY_OBSERVED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        if msg == WM_DESTROY {
+            ACTIVE_RESOURCE.with(|slot| {
+                if let Some(resource) = slot.borrow().as_ref() {
+                    // Synchronous callback during DestroyWindow must not deadlock on OwnedResource.
+                    assert!(!resource.is_closed());
+                    assert_eq!(resource.raw(), hwnd as usize);
+                    let reentrant_close = resource.close().unwrap_err();
+                    assert_eq!(reentrant_close.code(), HRESULT(0x800700AAu32 as i32));
+                    assert!(resource.lease(Cleanup::DestroyWindow).is_err());
+                    WM_DESTROY_OBSERVED.set(true);
+                }
+            });
+        }
+        let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+        let def_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize =
+            unsafe { std::mem::transmute(module.export(c"DefWindowProcW").unwrap()) };
+        unsafe { def_proc(hwnd, msg, wparam, lparam) }
+    }
+
+    let user32 = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+    type RegisterClassExWFn = unsafe extern "system" fn(*const WNDCLASSEXW) -> u16;
+    type UnregisterClassWFn = unsafe extern "system" fn(*const u16, *mut c_void) -> i32;
+    type CreateWindowExWFn = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        u32,
+        i32,
+        i32,
+        i32,
+        i32,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *const c_void,
+    ) -> *mut c_void;
+    let register: RegisterClassExWFn =
+        unsafe { std::mem::transmute(user32.export(c"RegisterClassExW").unwrap()) };
+    let unregister: UnregisterClassWFn =
+        unsafe { std::mem::transmute(user32.export(c"UnregisterClassW").unwrap()) };
+    let create: CreateWindowExWFn =
+        unsafe { std::mem::transmute(user32.export(c"CreateWindowExW").unwrap()) };
+
+    let class_name: Vec<u16> = format!(
+        "DynWinRtDestroyReentry_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    )
+    .encode_utf16()
+    .chain(Some(0))
+    .collect();
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(unsafe { std::mem::transmute(wnd_proc as *const ()) }),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    let atom = unsafe { register(&wc) };
+    assert_ne!(atom, 0, "RegisterClassExW failed");
+
+    let hwnd = unsafe {
+        create(
+            0,
+            class_name.as_ptr(),
+            w!("reentry-test").as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            (-3isize) as *mut c_void, // HWND_MESSAGE
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+
+    let resource = unsafe { OwnedResource::adopt(hwnd as usize, Cleanup::DestroyWindow) }.unwrap();
+    WM_DESTROY_OBSERVED.set(false);
+    ACTIVE_RESOURCE.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&resource)));
+
+    resource.close().unwrap();
+
+    ACTIVE_RESOURCE.with(|slot| *slot.borrow_mut() = None);
+    unsafe { unregister(class_name.as_ptr(), std::ptr::null_mut()) };
+    assert!(WM_DESTROY_OBSERVED.get(), "WM_DESTROY callback did not run");
+    assert!(resource.is_closed());
+    assert_eq!(resource.raw(), 0);
 }
 
 struct CloseProtection(Arc<OwnedResource>);

@@ -1604,7 +1604,7 @@ impl CallPlan {
                     let resource_bits = resource_guard_by_arg
                         .get(index)
                         .and_then(|slot| *slot)
-                        .map(|guard_index| *resource_guards[guard_index]);
+                        .map(|guard_index| resource_guards[guard_index].raw());
                     let aggregate_pointer = aggregate_by_arg
                         .get(index)
                         .and_then(|slot| *slot)
@@ -1663,7 +1663,7 @@ impl CallPlan {
                     let resource_bits = resource_guard_by_arg
                         .get(input_index)
                         .and_then(|slot| *slot)
-                        .map(|guard_index| *resource_guards[guard_index]);
+                        .map(|guard_index| resource_guards[guard_index].raw());
                     let aggregate_pointer = aggregate_by_arg
                         .get(input_index)
                         .and_then(|slot| *slot)
@@ -1952,14 +1952,18 @@ impl CallPlan {
                     .input_index
                     .expect("consuming parameter is an input");
                 if let Some(guard_index) = resource_guard_by_arg[input_index] {
-                    *resource_guards[guard_index] = 0;
+                    resource_guards[guard_index].mark_consumed();
                 }
             }
         }
         if let Some(value) = &return_storage.value {
             unsafe {
-                result_owners.capture(ResultTarget::Return {}, value, &mut return_storage.cleanup)
-            };
+                result_owners.capture(
+                    ResultTarget::Return {},
+                    value,
+                    &mut return_storage.cleanup,
+                )?;
+            }
         }
         if self.output_count != 0 {
             let values = output_storage.values.as_slice();
@@ -1971,8 +1975,8 @@ impl CallPlan {
                             ResultTarget::Parameter { index },
                             &values[output],
                             &mut cleanup[output],
-                        )
-                    };
+                        )?;
+                    }
                 }
             }
         }
@@ -2930,7 +2934,7 @@ mod tests {
     #[test]
     fn failed_resource_close_retains_exact_value_for_retry() {
         // RegCloseKey validates invalid HKEY bits without dereferencing them.
-        let resource = OwnedResource::new(0x1234_567b, Cleanup::RegCloseKey);
+        let resource = OwnedResource::try_new(0x1234_567b, Cleanup::RegCloseKey).unwrap();
         for _ in 0..2 {
             let error = resource.close().unwrap_err();
             assert_eq!(error.code(), hresult_from_win32(6));
@@ -3202,7 +3206,7 @@ mod tests {
         use windows::Win32::System::Memory::{GMEM_FIXED, GlobalAlloc};
 
         let allocation = unsafe { GlobalAlloc(GMEM_FIXED, 32) }.unwrap();
-        let resource = OwnedResource::new(allocation.0 as usize, Cleanup::GlobalFree);
+        let resource = OwnedResource::try_new(allocation.0 as usize, Cleanup::GlobalFree).unwrap();
         assert!(!resource.is_closed());
         resource.close().unwrap();
         assert!(resource.is_closed());
@@ -3222,7 +3226,7 @@ mod tests {
         drop(lease);
 
         let guard = resource.lock_for_call(ResourceAccess::Consume).unwrap();
-        assert_eq!(*guard, allocation.0 as usize);
+        assert_eq!(guard.raw(), allocation.0 as usize);
         drop(guard);
         resource.close().unwrap();
     }
@@ -3242,8 +3246,8 @@ mod tests {
         });
         ready.recv().unwrap();
         assert!(!resource.has_async_leases());
-        unsafe { Cleanup::GlobalFree.run(*consuming) }.unwrap();
-        *consuming = 0;
+        unsafe { Cleanup::GlobalFree.run(consuming.raw()) }.unwrap();
+        consuming.mark_consumed();
         drop(consuming);
         let result = acquiring.join().unwrap();
         assert!(result.is_err());

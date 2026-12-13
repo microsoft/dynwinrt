@@ -1684,9 +1684,11 @@ fn overlapped_device_io_control_and_wait_comm_event_pin_storage_and_retire_clean
             .unwrap();
         }
         let (tx, rx) = channel();
-        let (submission, _cancel) = runtime
-            .submit_device_io_control(&file.resource, FSCTL_GET_COMPRESSION, &[], 2, 301, tx)
-            .unwrap();
+        // SAFETY: FSCTL_GET_COMPRESSION takes no input buffer and writes a plain u16 compression state.
+        let (submission, _cancel) = unsafe {
+            runtime.submit_device_io_control(&file.resource, FSCTL_GET_COMPRESSION, &[], 2, 301, tx)
+        }
+        .unwrap();
         assert_eq!(
             submission,
             if modes & 1 == 0 {
@@ -1709,9 +1711,9 @@ fn overlapped_device_io_control_and_wait_comm_event_pin_storage_and_retire_clean
     {
         let file = LocalFile::new(false);
         let mut input = vec![0xAAu8; 32];
-        let prepared = runtime
-            .prepare_device_io_control(&file.resource, 0, &input, 64)
-            .unwrap();
+        // SAFETY: IOCTL code 0 is rejected synchronously by the OS; input contains plain bytes with no pointers.
+        let prepared =
+            unsafe { runtime.prepare_device_io_control(&file.resource, 0, &input, 64) }.unwrap();
         input.fill(0);
         assert_eq!(
             runtime.capacity_usage(),
@@ -1727,8 +1729,12 @@ fn overlapped_device_io_control_and_wait_comm_event_pin_storage_and_retire_clean
         assert_idle(&runtime, &file.resource);
     }
 
-    // WaitCommEvent pins u32 mask storage, balances capacity on drop, and fails cleanly on non-COM handle.
+    // WaitCommEvent creates a real manual-reset OVERLAPPED.hEvent (low bit 0), pins u32 mask
+    // storage, attaches hEvent to OVERLAPPED before dispatch, and closes hEvent cleanly on drop.
     {
+        use windows::Win32::Foundation::{GetHandleInformation, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{ResetEvent, SetEvent, WaitForSingleObject};
+
         let file = LocalFile::new(false);
         let prepared = runtime.prepare_wait_comm_event(&file.resource).unwrap();
         assert_eq!(
@@ -1739,15 +1745,66 @@ fn overlapped_device_io_control_and_wait_comm_event_pin_storage_and_retire_clean
             }
         );
         assert!(file.resource.has_async_leases());
+
+        // Inspect the allocated manual-reset event and verify manual-reset semantics.
+        let prepared_event = match &prepared.storage.params {
+            IoParams::WaitCommEvent { event } => event.handle(),
+            _ => unreachable!("WaitCommEvent prepared params"),
+        };
+        assert!(!prepared_event.is_invalid());
+        assert_eq!((prepared_event.0 as usize) & 1, 0);
+        unsafe { SetEvent(prepared_event) }.unwrap();
+        // Two consecutive zero-timeout waits both observe WAIT_OBJECT_0 only on a manual-reset event.
+        assert_eq!(
+            unsafe { WaitForSingleObject(prepared_event, 0) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(prepared_event, 0) },
+            WAIT_OBJECT_0
+        );
+        unsafe { ResetEvent(prepared_event) }.unwrap();
+
         drop(prepared);
         assert_idle(&runtime, &file.resource);
+        // Dropping PreparedIo closed the manual-reset hEvent handle.
+        let mut flags = 0u32;
+        assert!(unsafe { GetHandleInformation(prepared_event, &mut flags) }.is_err());
 
+        // Submit WaitCommEvent and verify OVERLAPPED.hEvent is populated before kernel call
+        // and closed cleanly after synchronous failure retirement.
+        let observed_event = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_event);
+        install_submit_hooks(
+            &runtime,
+            303,
+            None,
+            Some(Box::new(move |entry| {
+                let h_event = unsafe { (*entry.raw).overlapped.hEvent.0 as usize };
+                observed_for_hook.store(h_event, Ordering::SeqCst);
+            })),
+        );
         let (tx, rx) = channel();
         let err = runtime
             .submit_wait_comm_event(&file.resource, 303, tx)
             .unwrap_err();
         assert!(err.to_string().contains("WaitCommEvent"), "{err}");
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        let h_event = observed_event.load(Ordering::SeqCst);
+        assert_ne!(
+            h_event, 0,
+            "WaitCommEvent must attach a non-null OVERLAPPED.hEvent"
+        );
+        assert_eq!(
+            h_event & 1,
+            0,
+            "OVERLAPPED.hEvent low bit must be 0 for IOCP delivery"
+        );
+        let mut flags = 0u32;
+        assert!(
+            unsafe { GetHandleInformation(HANDLE(h_event as *mut c_void), &mut flags) }.is_err(),
+            "OVERLAPPED.hEvent must be closed on operation retirement"
+        );
         assert_idle(&runtime, &file.resource);
     }
 }

@@ -1234,42 +1234,41 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
         Cleanup::UnmapViewOfFile
     );
 
-    // Certificates: CertOpenSystemStoreW -> CertCloseStore (non-nullable consuming resource).
+    // Certificates: CertOpenSystemStoreW returns an owned CertCloseStore resource;
+    // direct flat CertCloseStore is intentionally omitted so callers always close via
+    // resource.close() -> CertCloseStore(handle, 0) without unsafe CHECK/FORCE flags.
     let cert_open = project_one(metadata_function(
         &path,
         "Windows.Win32.Security.Cryptography",
         "CertOpenSystemStoreW",
     ));
     assert_eq!(cert_open.runtime.return_cleanup, Cleanup::CertCloseStore);
-    let cert_close = project_one(metadata_function(
+    let cert_close = metadata_function(
         &path,
         "Windows.Win32.Security.Cryptography",
         "CertCloseStore",
-    ));
-    assert!(cert_close.runtime.parameters[0].consumes_resource);
-    assert!(!cert_close.runtime.parameters[0].nullable);
-    assert_eq!(
-        cert_close.runtime.parameters[0].resource_cleanup,
-        Cleanup::CertCloseStore
+    );
+    assert!(
+        crate::codegen::win32::validate_function(&cert_close)
+            .unwrap_err()
+            .contains("DynWin32Resource.close()")
     );
 
-    // Window & Icon: CreateWindowExW/DestroyWindow and CopyIcon/DestroyIcon.
+    // Icon: CopyIcon/DestroyIcon use owned DestroyIcon resources; general safe HWND
+    // ownership (CreateWindowExW/DestroyWindow) remains withheld until parent/child
+    // invalidation trees are modeled.
     let create_wnd = project_one(metadata_function(
         &path,
         "Windows.Win32.UI.WindowsAndMessaging",
         "CreateWindowExW",
     ));
-    assert_eq!(create_wnd.runtime.return_cleanup, Cleanup::DestroyWindow);
+    assert_eq!(create_wnd.runtime.return_cleanup, Cleanup::None);
     let destroy_wnd = project_one(metadata_function(
         &path,
         "Windows.Win32.UI.WindowsAndMessaging",
         "DestroyWindow",
     ));
-    assert!(destroy_wnd.runtime.parameters[0].consumes_resource);
-    assert_eq!(
-        destroy_wnd.runtime.parameters[0].resource_cleanup,
-        Cleanup::DestroyWindow
-    );
+    assert!(!destroy_wnd.runtime.parameters[0].consumes_resource);
     let copy_icon = project_one(metadata_function(
         &path,
         "Windows.Win32.UI.WindowsAndMessaging",

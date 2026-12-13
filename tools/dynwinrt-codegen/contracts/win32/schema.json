@@ -465,6 +465,22 @@
               ]
             }
           }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cleanup"
+          ],
+          "properties": {
+            "kind": {
+              "const": "managed-resource-cleanup"
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            }
+          }
         }
       ]
     },

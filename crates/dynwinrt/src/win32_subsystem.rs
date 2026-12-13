@@ -487,6 +487,81 @@ impl SubsystemRegistry {
         }
     }
 
+    fn retain_active(&self, kind: SubsystemKind) -> Result<()> {
+        match kind {
+            SubsystemKind::Winsock => {
+                let _guard = self.winsock.begin_transition(SubsystemKind::Winsock)?;
+                let mut state = self.winsock.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "Winsock subsystem must be initialized before adopting an owned SOCKET",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("Winsock context count overflow"));
+                };
+                state.inner.leases = next;
+                self.winsock.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::GdiPlus => {
+                let _guard = self.gdiplus.begin_transition(SubsystemKind::GdiPlus)?;
+                let mut state = self.gdiplus.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument("GDI+ subsystem is not initialized"));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("GDI+ context count overflow"));
+                };
+                state.inner.leases = next;
+                self.gdiplus.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::MediaFoundation => {
+                let _guard = self
+                    .media_foundation
+                    .begin_transition(SubsystemKind::MediaFoundation)?;
+                let mut state = self.media_foundation.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "Media Foundation subsystem is not initialized",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("Media Foundation context count overflow"));
+                };
+                state.inner.leases = next;
+                self.media_foundation.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::MapiUtilities => {
+                let _guard = self
+                    .mapi_utilities
+                    .begin_transition(SubsystemKind::MapiUtilities)?;
+                let mut state = self.mapi_utilities.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "MAPI utility subsystem is not initialized",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("MAPI utility context count overflow"));
+                };
+                state.inner.leases = next;
+                self.mapi_utilities.publish_leases(next);
+                Ok(())
+            }
+        }
+    }
+
     fn acquire(&self, kind: SubsystemKind) -> Result<()> {
         match kind {
             SubsystemKind::Winsock => self.acquire_winsock(),
@@ -1039,6 +1114,46 @@ impl Drop for SubsystemContext {
                 );
             }
             state.closed = true;
+        }
+    }
+}
+
+/// Owned reference-counted retention of an already-active Win32 subsystem.
+/// Keeps the subsystem initialized (preventing final `WSACleanup`, etc.) while
+/// an owned resource depending on that subsystem remains open.
+pub(crate) struct SubsystemRetention {
+    registry: Arc<SubsystemRegistry>,
+    kind: SubsystemKind,
+}
+
+impl std::fmt::Debug for SubsystemRetention {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubsystemRetention")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl SubsystemRetention {
+    pub(crate) fn acquire_active(kind: SubsystemKind) -> Result<Self> {
+        Self::acquire_active_in(Arc::clone(&GLOBAL_REGISTRY), kind)
+    }
+
+    fn acquire_active_in(registry: Arc<SubsystemRegistry>, kind: SubsystemKind) -> Result<Self> {
+        registry.retain_active(kind)?;
+        Ok(Self { registry, kind })
+    }
+}
+
+impl Drop for SubsystemRetention {
+    fn drop(&mut self) {
+        if let Err(error) = self.registry.release(self.kind) {
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] {} subsystem retention release failed: {}",
+                self.kind.name(),
+                error.message()
+            );
         }
     }
 }

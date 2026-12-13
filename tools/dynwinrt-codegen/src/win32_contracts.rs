@@ -231,6 +231,10 @@ pub(crate) enum FunctionEffect {
         #[serde(deserialize_with = "string_enum")]
         subsystem: Subsystem,
     },
+    ManagedResourceCleanup {
+        #[serde(deserialize_with = "string_enum")]
+        cleanup: Cleanup,
+    },
 }
 
 impl FunctionEffect {
@@ -259,6 +263,7 @@ impl FunctionEffect {
             Self::Subsystem { .. } | Self::SubsystemExempt {} | Self::ManagedLifecycle { .. } => {
                 "subsystem".into()
             }
+            Self::ManagedResourceCleanup { .. } => "managed-resource-cleanup".into(),
         }
     }
 }
@@ -707,7 +712,8 @@ impl FunctionPolicy<'_> {
                 | FunctionEffect::OverlappedIo { .. }
                 | FunctionEffect::Subsystem { .. }
                 | FunctionEffect::SubsystemExempt {}
-                | FunctionEffect::ManagedLifecycle { .. } => {}
+                | FunctionEffect::ManagedLifecycle { .. }
+                | FunctionEffect::ManagedResourceCleanup { .. } => {}
             }
         }
         Ok(result)
@@ -994,6 +1000,8 @@ impl Registry {
                     } | FunctionEffect::BorrowedResourceInput {
                         cleanup: Cleanup::None,
                         ..
+                    } | FunctionEffect::ManagedResourceCleanup {
+                        cleanup: Cleanup::None,
                     }
                 ) {
                     return Err(format!(
@@ -1364,7 +1372,8 @@ impl Registry {
                     .all(|p| *p < raw.parameters.len()),
                     FunctionEffect::Subsystem { .. }
                     | FunctionEffect::SubsystemExempt {}
-                    | FunctionEffect::ManagedLifecycle { .. } => true,
+                    | FunctionEffect::ManagedLifecycle { .. }
+                    | FunctionEffect::ManagedResourceCleanup { .. } => true,
                 };
                 if !valid {
                     return Err(format!("win32.contract-shape-conflict: {}", entry.id));
@@ -1388,6 +1397,11 @@ impl Registry {
                 FunctionEffect::ManagedLifecycle { subsystem } => {
                     return Err(format!(
                         "{subsystem:?} lifecycle is managed by the generated initialization adapter"
+                    ));
+                }
+                FunctionEffect::ManagedResourceCleanup { cleanup } => {
+                    return Err(format!(
+                        "{cleanup:?} cleanup is managed by DynWin32Resource.close() because direct flag-controlled closing is unsafe"
                     ));
                 }
                 _ => {}

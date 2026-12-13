@@ -183,6 +183,17 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
                 )
             },
         ),
+        (
+            json!({"kind":"managed-resource-cleanup","cleanup":"cert-close-store"}),
+            |e| {
+                matches!(
+                    e,
+                    FunctionEffect::ManagedResourceCleanup {
+                        cleanup: Cleanup::CertCloseStore
+                    }
+                )
+            },
+        ),
     ];
     let schema: Value = serde_json::from_str(SCHEMA).unwrap();
     for (value, accepts) in cases {
@@ -460,6 +471,9 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
         ],
         vec![FunctionEffect::BorrowedResourceInput {
             parameter: 0,
+            cleanup: Cleanup::None,
+        }],
+        vec![FunctionEffect::ManagedResourceCleanup {
             cleanup: Cleanup::None,
         }],
         vec![FunctionEffect::OwnedReturn {

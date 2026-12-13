@@ -767,8 +767,7 @@
       },
       "contracts": [
         {
-          "kind": "consumed-input",
-          "parameter": 0,
+          "kind": "managed-resource-cleanup",
           "cleanup": "cert-close-store"
         }
       ],
@@ -3830,104 +3829,6 @@
       ]
     },
     {
-      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexa.v1",
-      "selector": {
-        "architectures": 7,
-        "callingConvention": "system",
-        "container": "Apis",
-        "dll": "USER32.dll",
-        "entryPoint": "CreateWindowExA",
-        "name": "CreateWindowExA",
-        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
-        "sourceFingerprint": "5FD1DF68FF7F6B9B3E82DB8896016555CDC7250556DD355F40DA20BA578E911C"
-      },
-      "contracts": [
-        {
-          "kind": "owned-return",
-          "cleanup": "destroy-window"
-        },
-        {
-          "kind": "result-contract",
-          "contract": {
-            "target": {
-              "kind": "return"
-            },
-            "onSuccess": {
-              "kind": "defined",
-              "ownership": {
-                "kind": "owned",
-                "cleanup": "destroy-window"
-              },
-              "delivery": "deliver"
-            },
-            "onFailure": {
-              "kind": "undefined"
-            },
-            "overrides": []
-          }
-        }
-      ],
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexa"
-        },
-        {
-          "kind": "sdk-header",
-          "file": "winuser.h"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexw.v1",
-      "selector": {
-        "architectures": 7,
-        "callingConvention": "system",
-        "container": "Apis",
-        "dll": "USER32.dll",
-        "entryPoint": "CreateWindowExW",
-        "name": "CreateWindowExW",
-        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
-        "sourceFingerprint": "D6C7960C921056D6E54E9D6E4597EB8A2A67A631CDEA457CFACCCD8D7693729E"
-      },
-      "contracts": [
-        {
-          "kind": "owned-return",
-          "cleanup": "destroy-window"
-        },
-        {
-          "kind": "result-contract",
-          "contract": {
-            "target": {
-              "kind": "return"
-            },
-            "onSuccess": {
-              "kind": "defined",
-              "ownership": {
-                "kind": "owned",
-                "cleanup": "destroy-window"
-              },
-              "delivery": "deliver"
-            },
-            "onFailure": {
-              "kind": "undefined"
-            },
-            "overrides": []
-          }
-        }
-      ],
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexw"
-        },
-        {
-          "kind": "sdk-header",
-          "file": "winuser.h"
-        }
-      ]
-    },
-    {
       "id": "windows.win32.ui.windowsandmessaging.apis.destroyicon.v1",
       "selector": {
         "architectures": 7,
@@ -3950,36 +3851,6 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroyicon"
-        },
-        {
-          "kind": "sdk-header",
-          "file": "winuser.h"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.ui.windowsandmessaging.apis.destroywindow.v1",
-      "selector": {
-        "architectures": 7,
-        "callingConvention": "system",
-        "container": "Apis",
-        "dll": "USER32.dll",
-        "entryPoint": "DestroyWindow",
-        "name": "DestroyWindow",
-        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
-        "sourceFingerprint": "E717DC15F7824E236B1284347D00D4153A7F534772E8036EF9798721C127C860"
-      },
-      "contracts": [
-        {
-          "kind": "consumed-input",
-          "parameter": 0,
-          "cleanup": "destroy-window"
-        }
-      ],
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroywindow"
         },
         {
           "kind": "sdk-header",

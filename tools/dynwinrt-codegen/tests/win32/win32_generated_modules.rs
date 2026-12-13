@@ -141,7 +141,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
     );
     assert_eq!(
         (complete_functions, eligible_functions, namespace_count),
-        (9_291, 18_321, 182),
+        (9_290, 18_321, 182),
         "the pinned Win32Metadata complete-export census must not regress"
     );
     eprintln!(
@@ -245,7 +245,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 11139, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 11138, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -295,10 +295,8 @@ import {{ ENUM_DISPLAY_SETTINGS_MODE }} from {display_mode:?}
 import {{ wlanSetProfileEapUserData, createEAP_METHOD_TYPE }} from {wifi:?}
 import {{ socket, accept, wsaSocketW, closesocket }} from {winsock:?}
 import {{ WINSOCK_SOCKET_TYPE }} from {socket_type:?}
-import {{ certOpenSystemStoreW, certCloseStore }} from {crypto:?}
-import {{ createWindowExW, destroyWindow, copyIcon, destroyIcon }} from {windowing:?}
-import {{ WINDOW_EX_STYLE }} from {window_ex_style:?}
-import {{ WINDOW_STYLE }} from {window_style:?}
+import {{ certOpenSystemStoreW }} from {crypto:?}
+import {{ copyIcon, destroyIcon }} from {windowing:?}
 
 const access: REG_SAM_FLAGS = REG_SAM_FLAGS.KEY_QUERY_VALUE | REG_SAM_FLAGS.KEY_SET_VALUE
 const flags: REG_ROUTINE_FLAGS = REG_ROUTINE_FLAGS.RRF_RT_REG_DWORD | REG_ROUTINE_FLAGS.RRF_ZEROONFAILURE
@@ -369,10 +367,8 @@ if (mapping) {{
 }}
 
 const store: DynWin32Resource | null = certOpenSystemStoreW(0n, 'MY').result
-if (store) certCloseStore(store, 0)
+if (store) store.close()
 
-const hwnd: DynWin32Resource | null = createWindowExW(WINDOW_EX_STYLE.WS_EX_LEFT, 'STATIC', 'title', WINDOW_STYLE.WS_OVERLAPPED, 0, 0, 0, 0, null, null, null).result
-if (hwnd) destroyWindow(hwnd)
 const iconCopy: DynWin32Resource | null = copyIcon(0n).result
 if (iconCopy) destroyIcon(iconCopy)
 
@@ -400,10 +396,6 @@ deleteDC(1n)
 deleteObject(1n)
 // @ts-expect-error unmapViewOfFile requires a managed DynWin32Resource, not a raw bigint
 unmapViewOfFile(1n)
-// @ts-expect-error certCloseStore requires a non-null managed DynWin32Resource
-certCloseStore(null, 0)
-// @ts-expect-error destroyWindow requires a managed DynWin32Resource, not a raw bigint
-destroyWindow(1n)
 // @ts-expect-error destroyIcon requires a managed DynWin32Resource, not a raw bigint
 destroyIcon(1n)
 "#,
@@ -426,8 +418,6 @@ destroyIcon(1n)
             socket_type = module("Windows.Win32.Networking.WinSock", "WINSOCK_SOCKET_TYPE"),
             crypto = module("Windows.Win32.Security.Cryptography", "Apis"),
             windowing = module("Windows.Win32.UI.WindowsAndMessaging", "Apis"),
-            window_ex_style = module("Windows.Win32.UI.WindowsAndMessaging", "WINDOW_EX_STYLE"),
-            window_style = module("Windows.Win32.UI.WindowsAndMessaging", "WINDOW_STYLE"),
         ),
     )
     .unwrap();
