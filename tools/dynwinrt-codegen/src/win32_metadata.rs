@@ -1714,7 +1714,10 @@ fn field_signature_valid(index: &MetadataContext, field: &reader::Field) -> bool
         let Some(coded) = read_compressed_u32(&bytes, &mut cursor) else {
             return false;
         };
-        if index.decode_type_def_or_ref(file_pos, coded).is_err() {
+        if !matches!(
+            index.decode_type_def_or_ref(file_pos, coded),
+            Ok(reader::TypeDefOrRef::TypeDef(_) | reader::TypeDefOrRef::TypeRef(_))
+        ) {
             return false;
         }
     }
@@ -3658,6 +3661,7 @@ mod tests {
         type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
         fields: Vec<(u16, u16, u16)>,
         constants: Vec<(u8, u16, u16)>, // (element_type, HasConstant parent coded index, blob)
+        type_specs: Vec<u16>,
         nested_classes: Vec<(u16, u16)>,
     }
 
@@ -3674,6 +3678,7 @@ mod tests {
                 type_defs: Vec::new(),
                 fields: Vec::new(),
                 constants: Vec::new(),
+                type_specs: Vec::new(),
                 nested_classes: Vec::new(),
             };
             let module_name = fixture.add_string("<Module>");
@@ -3851,6 +3856,9 @@ mod tests {
             if !self.module_refs.is_empty() {
                 valid |= 1u64 << 0x1A;
             }
+            if !self.type_specs.is_empty() {
+                valid |= 1u64 << 0x1B;
+            }
             if self.assembly.is_some() {
                 valid |= 1u64 << 0x20;
             }
@@ -3890,6 +3898,9 @@ mod tests {
             }
             if !self.module_refs.is_empty() {
                 out.extend_from_slice(&(self.module_refs.len() as u32).to_le_bytes());
+            }
+            if !self.type_specs.is_empty() {
+                out.extend_from_slice(&(self.type_specs.len() as u32).to_le_bytes());
             }
             if self.assembly.is_some() {
                 out.extend_from_slice(&1u32.to_le_bytes());
@@ -3939,6 +3950,10 @@ mod tests {
             // ModuleRef rows (2 bytes each).
             for &name in &self.module_refs {
                 out.extend_from_slice(&name.to_le_bytes());
+            }
+            // TypeSpec rows (2 bytes each: Signature #Blob index).
+            for &sig in &self.type_specs {
+                out.extend_from_slice(&sig.to_le_bytes());
             }
             // Assembly row (22 bytes: HashAlgId(4), Version(8), Flags(4), PublicKey(2), Name(2), Culture(2)).
             if let Some(((major, minor, build, rev), pk, name, culture)) = self.assembly {
@@ -5168,6 +5183,10 @@ mod tests {
         let object_ref =
             fixture.add_type_ref(WinmdFixture::encode_scope_module(1), "System", "Object");
         let extends_object = u16::from(WinmdFixture::encode_typedef_or_ref_ref(object_ref));
+        let ts_sig = fixture.add_blob(&[0x09]);
+        fixture.type_specs.push(ts_sig);
+        // TypeDefOrRef coded token for TypeSpec RID 1: (1 << 2) | 2 = 0x06
+        let cmod_typespec_sig = vec![0x06, 0x20, 0x06, 0x09];
         // Public (0x0006) | Static (0x0010) | Literal (0x0040) | HasDefault (0x8000) = 0x8056
         let const_flags = 0x8056u16;
         let (_apis_rid, first_field_rid) = fixture.add_type_def_with_field_flags(
@@ -5188,6 +5207,7 @@ mod tests {
                 (const_flags, "OOB_VALUETYPE_RID", vec![0x06, 0x11, 0x7C]),
                 (const_flags, "TRAILING_SIG_BYTES", vec![0x06, 0x09, 0x00]),
                 (const_flags, "TRUNCATED_CMOD", vec![0x06, 0x20, 0x80]),
+                (const_flags, "CMOD_TYPESPEC", cmod_typespec_sig),
                 (const_flags, "VALID_U32", vec![0x06, 0x09]),
                 (const_flags, "VALID_STR", vec![0x06, 0x0E]),
             ],
@@ -5200,8 +5220,9 @@ mod tests {
         fixture.add_field_constant(0x08, first_field_rid + 5, &3i32.to_le_bytes());
         fixture.add_field_constant(0x09, first_field_rid + 6, &4u32.to_le_bytes());
         fixture.add_field_constant(0x09, first_field_rid + 7, &5u32.to_le_bytes());
-        fixture.add_field_constant(0x09, first_field_rid + 8, &260u32.to_le_bytes());
-        fixture.add_field_constant(0x0E, first_field_rid + 9, &[b'O', 0x00, b'K', 0x00]);
+        fixture.add_field_constant(0x09, first_field_rid + 8, &6u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 9, &260u32.to_le_bytes());
+        fixture.add_field_constant(0x0E, first_field_rid + 10, &[b'O', 0x00, b'K', 0x00]);
 
         let bytes = fixture.build_pe();
         let dir =
