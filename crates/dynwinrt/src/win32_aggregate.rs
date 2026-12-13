@@ -100,12 +100,37 @@ impl NativeAggregatePointerLayout {
 #[derive(Debug)]
 pub struct NativeAggregateBuffer {
     layout: Arc<NativeAggregatePointerLayout>,
-    pointer: usize,
     state: Mutex<AggregateBufferState>,
 }
 
+/// Exclusive lock token over a [`NativeAggregateBuffer`]'s backing storage.
+/// Raw pointer access requires holding an active lease so callers cannot bypass
+/// synchronization with concurrent reads, writes, cleanup, or native calls.
+///
+/// ```compile_fail,E0599
+/// use dynwinrt::win32::{NativeAggregateBuffer, NativeAggregatePointerLayout};
+///
+/// fn unlocked_pointer_is_unavailable(buffer: &NativeAggregateBuffer) {
+///     let _ = buffer.pointer();
+/// }
+/// ```
 pub struct NativeAggregateLease<'a> {
-    _state: MutexGuard<'a, AggregateBufferState>,
+    state: MutexGuard<'a, AggregateBufferState>,
+}
+
+impl NativeAggregateLease<'_> {
+    /// Returns a read-only pointer to the locked aggregate backing bytes.
+    /// The pointer is valid only while this lease remains held.
+    pub fn as_ptr(&self) -> *const c_void {
+        self.state.as_ptr()
+    }
+
+    /// Returns a writable pointer to the locked aggregate backing bytes.
+    /// Fails closed while any owned result field still awaits raw cleanup so
+    /// callers cannot overwrite pending cleanup targets.
+    pub fn as_mut_ptr(&mut self) -> Result<*mut c_void> {
+        self.state.as_mut_ptr()
+    }
 }
 
 #[derive(Debug)]
@@ -138,11 +163,9 @@ impl NativeAggregateBuffer {
                 );
             }
         }
-        let pointer = words.as_mut_ptr() as usize;
         let count = layout.fields.len();
         Ok(Arc::new(Self {
             layout,
-            pointer,
             state: Mutex::new(AggregateBufferState {
                 words,
                 results: vec![None; count],
@@ -157,17 +180,22 @@ impl NativeAggregateBuffer {
     pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
         &self.layout
     }
-    pub fn pointer(&self) -> *mut c_void {
-        self.pointer as *mut c_void
-    }
 
     pub(super) fn lock(&self) -> MutexGuard<'_, AggregateBufferState> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     pub fn lease(&self) -> NativeAggregateLease<'_> {
-        NativeAggregateLease {
-            _state: self.lock(),
+        NativeAggregateLease { state: self.lock() }
+    }
+
+    pub fn try_lease(&self) -> Option<NativeAggregateLease<'_>> {
+        match self.state.try_lock() {
+            Ok(state) => Some(NativeAggregateLease { state }),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(NativeAggregateLease {
+                state: error.into_inner(),
+            }),
+            Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
 
@@ -389,6 +417,25 @@ impl NativeAggregateBuffer {
 }
 
 impl AggregateBufferState {
+    pub(super) fn as_ptr(&self) -> *const c_void {
+        self.words.as_ptr().cast()
+    }
+
+    pub(super) fn as_mut_ptr(&mut self) -> Result<*mut c_void> {
+        if self.has_pending_raw_cleanup() {
+            return Err(invalid_argument(
+                "Cannot obtain writable pointer to aggregate storage while an owned result awaits cleanup",
+            ));
+        }
+        Ok(self.words.as_mut_ptr().cast())
+    }
+
+    pub(super) fn has_pending_raw_cleanup(&self) -> bool {
+        self.raw_cleanup
+            .iter()
+            .any(|cleanup| cleanup.owns_resource())
+    }
+
     fn owned_resource(&self, index: usize) -> Option<&Arc<OwnedResource>> {
         if matches!(
             self.policies[index],

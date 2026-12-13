@@ -823,3 +823,205 @@ fn undescribed_aggregate_calls_keep_the_legacy_registration_path() {
     assert_eq!(owned, [true; 2]);
     assert_eq!(counts, [(1, 1); 2]);
 }
+
+#[test]
+fn aggregate_lease_guards_pointer_access_and_blocks_concurrent_mutations() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let layout = NativeAggregatePointerLayout::new(
+        "Tests.LeaseGuard".into(),
+        16,
+        8,
+        vec![AggregateResultField {
+            name: "value".into(),
+            offset: 0,
+            typ: Type::U32,
+            cleanup: Cleanup::None,
+        }],
+    )
+    .unwrap();
+    let buffer = NativeAggregateBuffer::new(layout, None).unwrap();
+
+    let mut lease = buffer.lease();
+    assert!(buffer.try_lease().is_none());
+    let read_ptr = lease.as_ptr();
+    let write_ptr = lease.as_mut_ptr().unwrap();
+    assert_eq!(read_ptr as usize % 8, 0);
+    assert_eq!(read_ptr, write_ptr.cast_const());
+    unsafe { write_ptr.cast::<u32>().write(0x1122_3344) };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let writer_buffer = Arc::clone(&buffer);
+    let writer = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        writer_buffer
+            .write(0, &0x5566_7788u32.to_ne_bytes())
+            .unwrap();
+        finished_tx.send(()).unwrap();
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        finished_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(unsafe { read_ptr.cast::<u32>().read() }, 0x1122_3344);
+
+    drop(lease);
+    finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.join().unwrap();
+    assert_eq!(u32::from_ne_bytes(buffer.read(0).unwrap()), 0x5566_7788);
+    assert!(buffer.try_lease().is_some());
+}
+
+#[test]
+fn aggregate_lease_rejects_writable_pointer_while_raw_cleanup_is_pending() {
+    outcome_tests::reset();
+    let layout = layout();
+    let buffer = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    outcome_tests::fail_decode(ResultTarget::AggregateField {
+        parameter: 0,
+        field: 1,
+    });
+    assert!(
+        unsafe { planned(layout).invoke(&[Value::AggregatePointer(Arc::clone(&buffer))]) }.is_err()
+    );
+    let handles = WRITTEN.get();
+
+    {
+        let mut lease = buffer.lease();
+        assert_eq!(lease.as_ptr() as usize % 8, 0);
+        let error = lease.as_mut_ptr().unwrap_err();
+        assert!(
+            error.message().contains("owned result awaits cleanup"),
+            "{error:?}"
+        );
+    }
+
+    buffer.prepare().unwrap();
+    for handle in handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+    {
+        let mut lease = buffer.lease();
+        assert_eq!(lease.as_mut_ptr().unwrap(), lease.as_ptr().cast_mut());
+    }
+}
+
+#[test]
+fn untyped_pointer_dispatch_fails_closed_while_raw_cleanup_is_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn overwrite(info: *mut NativeInfo) -> i32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            *info = NativeInfo {
+                process: 0,
+                thread: 0,
+                process_id: 0,
+                thread_id: 0,
+            };
+        }
+        1
+    }
+
+    unsafe extern "system" fn two_buffers(typed: *mut NativeInfo, untyped: *mut NativeInfo) -> i32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            produce(typed);
+            (*untyped).process_id = 7;
+        }
+        1
+    }
+
+    // Case 1: Single untyped pointer parameter rejects pending raw cleanup before dispatch.
+    outcome_tests::reset();
+    CALLS.store(0, Ordering::SeqCst);
+    let layout = layout();
+    let pending = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    outcome_tests::fail_decode(ResultTarget::AggregateField {
+        parameter: 0,
+        field: 1,
+    });
+    assert!(
+        unsafe {
+            planned(Arc::clone(&layout)).invoke(&[Value::AggregatePointer(Arc::clone(&pending))])
+        }
+        .is_err()
+    );
+    let pending_handles = WRITTEN.get();
+    let snapshot = pending.bytes().unwrap();
+
+    let mut untyped_plan = Arc::try_unwrap(unsafe { CallPlan::new(spec()) }.unwrap()).unwrap();
+    untyped_plan.function = overwrite as *const () as usize;
+    let error = unsafe { untyped_plan.invoke(&[Value::AggregatePointer(Arc::clone(&pending))]) }
+        .unwrap_err();
+    assert!(
+        error.message().contains("owned result awaits cleanup"),
+        "{error:?}"
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.bytes().unwrap(), snapshot);
+
+    // Case 2: Mixed typed output + untyped pointer fails preflight before retiring typed outputs.
+    let typed = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    drop(
+        unsafe {
+            planned(Arc::clone(&layout)).invoke(&[Value::AggregatePointer(Arc::clone(&typed))])
+        }
+        .unwrap(),
+    );
+    let typed_handles = WRITTEN.get();
+    let typed_owner = Arc::clone(typed.field_value(0).unwrap().resource().unwrap());
+    let mut mixed_spec = spec();
+    mixed_spec
+        .parameters
+        .push(Parameter::input(Type::Pointer, false));
+    mixed_spec.parameter_aggregates.push(None);
+    let pointees = vec![Some(Arc::clone(&layout)), None];
+    let mixed_contract = CallContract::default()
+        .upgrade_metadata(&contract::shape_with_pointees(&mixed_spec, &pointees))
+        .unwrap();
+    let mut mixed_plan = Arc::try_unwrap(
+        unsafe { CallPlan::new_with_contract_and_pointees(mixed_spec, mixed_contract, pointees) }
+            .unwrap(),
+    )
+    .unwrap();
+    mixed_plan.function = two_buffers as *const () as usize;
+    let error = unsafe {
+        mixed_plan.invoke(&[
+            Value::AggregatePointer(Arc::clone(&typed)),
+            Value::AggregatePointer(Arc::clone(&pending)),
+        ])
+    }
+    .unwrap_err();
+    assert!(
+        error.message().contains("owned result awaits cleanup"),
+        "{error:?}"
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    assert!(!typed_owner.is_closed());
+    assert_eq!(pending.bytes().unwrap(), snapshot);
+
+    // Once pending raw cleanup is retired, untyped pointer dispatch succeeds normally.
+    pending.prepare().unwrap();
+    for handle in pending_handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+    assert!(
+        unsafe { untyped_plan.invoke(&[Value::AggregatePointer(Arc::clone(&pending))]) }
+            .unwrap()
+            .succeeded
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    drop(typed_owner);
+    drop(typed);
+    drop(pending);
+    for handle in typed_handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+}
