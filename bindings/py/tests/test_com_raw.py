@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import sysconfig
 import threading
 import uuid
 from pathlib import Path
@@ -1260,7 +1261,7 @@ def test_raw_struct_and_union_layouts_and_live_by_value_invocation():
     with pytest.raises(ValueError):
         u_layout.create_value("missing_field")
 
-    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    is_arm64 = sysconfig.get_platform().lower() == "win-arm64"
 
     # Live native COM vtable invocation exercising `to_com_type()` / `by_value_type()`
     # for raw structs (and complete raw unions on non-ARM64 where by-value unions are enabled).
