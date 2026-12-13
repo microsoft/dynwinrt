@@ -664,3 +664,316 @@ fn unsupported_strings_callbacks_com_outputs_and_architectures_fail_before_rende
     invalid.architectures.arm64 = false;
     assert!(validate_function(&invalid).unwrap_err().contains("ARM64"));
 }
+
+#[test]
+fn pointer_sized_buffer_counts_lower_to_bigint_and_preserve_nullable_void_buffers() {
+    let mut usize_in = synthetic_function("WriteSized");
+    let mut buf = parameter(
+        "data",
+        pointer(
+            RawType {
+                base: RawBaseType::Void,
+                pointer_depth: 0,
+                constness: RawConstness::Const,
+            },
+            1,
+            RawConstness::Const,
+        ),
+        RawDirection::In,
+    );
+    buf.nullable = true;
+    buf.buffer = Some(RawBuffer {
+        element: RawType {
+            base: RawBaseType::Void,
+            pointer_depth: 0,
+            constness: RawConstness::Unspecified,
+        },
+        size: RawBufferSize::ByteCountParam(1),
+    });
+    usize_in.parameters = vec![
+        buf,
+        parameter("cbData", scalar(RawScalar::NativeUsize), RawDirection::In),
+    ];
+
+    let mut isize_inout = synthetic_function("ReadSignedCount");
+    let mut elem_buf = parameter(
+        "items",
+        pointer(scalar(RawScalar::U32), 1, RawConstness::Mutable),
+        RawDirection::Out,
+    );
+    elem_buf.nullable = true;
+    elem_buf.buffer = Some(RawBuffer {
+        element: scalar(RawScalar::U32),
+        size: RawBufferSize::ElementCountParam(1),
+    });
+    isize_inout.parameters = vec![
+        elem_buf,
+        parameter(
+            "count",
+            pointer(scalar(RawScalar::NativeIsize), 1, RawConstness::Mutable),
+            RawDirection::InOut,
+        ),
+    ];
+
+    let (generated, omitted) =
+        generate_apis_files(&apis(vec![usize_in, isize_inout]), "@test/runtime/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(
+        generated
+            .js
+            .contains("DynWin32.u64(BigInt(_bufferCount(data, 1)))")
+    );
+    assert!(
+        generated
+            .js
+            .contains("DynWin32.i64(BigInt(_bufferCount(items, 4)))")
+    );
+    assert!(
+        generated.dts.contains(
+            "export declare function writeSized(data: Buffer | Uint8Array | null): number"
+        )
+    );
+    assert!(generated.dts.contains(
+        "export declare function readSignedCount(items: Buffer | Uint8Array | null): { readonly result: number; readonly count: bigint }"
+    ));
+
+    run_js(
+        &generated,
+        r#"
+const assert = require('node:assert/strict')
+const calls = []
+const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength').get
+const runtime = {
+  DynWin32: {
+    byteLength(value) { return Reflect.apply(byteLength, value, []) },
+    alignedDataPointer(value, alignment, nullable) { return { value, alignment, nullable } },
+    u64(value) {
+      assert.equal(typeof value, 'bigint', 'DynWin32.u64 requires bigint')
+      return { u64: value }
+    },
+    i64(value) {
+      assert.equal(typeof value, 'bigint', 'DynWin32.i64 requires bigint')
+      return { i64: value }
+    },
+    toNumber: Number,
+    toBigint: BigInt,
+  },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke(args) {
+          calls.push({ spec, args })
+          return { returnValue: 1, outputs: [12n] }
+        },
+        invokeU32(args) {
+          calls.push({ spec, args, direct: true })
+          return 1
+        },
+        invokeI32: () => 0,
+        invokeBool32: () => false,
+        invokeVoid: () => {},
+      }
+    },
+  },
+}
+"#,
+        r#"
+assert.equal(projected.writeSized(Buffer.alloc(24)), 1)
+assert.equal(calls.at(-1).args[1].u64, 24n)
+assert.equal(projected.writeSized(null), 1)
+assert.equal(calls.at(-1).args[0].value, null)
+assert.equal(calls.at(-1).args[1].u64, 0n)
+
+const res = projected.readSignedCount(Buffer.alloc(16))
+assert.equal(res.result, 1)
+assert.equal(res.count, 12n)
+assert.equal(calls.at(-1).args[1].i64, 4n)
+assert.throws(() => projected.readSignedCount(Buffer.alloc(6)), /divisible/)
+"#,
+    );
+}
+
+#[test]
+fn handle_and_enum_buffer_elements_preserve_abi_and_reject_writable_handle_arrays() {
+    let handle_type = |cleanup: Option<&str>| RawType {
+        base: RawBaseType::Named {
+            namespace: "Windows.Win32.Foundation".into(),
+            name: "HANDLE".into(),
+            kind: RawNamedKind::Handle {
+                cleanup: cleanup.map(str::to_owned),
+            },
+        },
+        pointer_depth: 0,
+        constness: RawConstness::Unspecified,
+    };
+    let enum_type = |name: &str, underlying: RawScalar| RawType {
+        base: RawBaseType::Named {
+            namespace: "Tests.Enums".into(),
+            name: name.into(),
+            kind: RawNamedKind::Enum {
+                underlying,
+                members: vec![RawEnumMember {
+                    name: "FIRST".into(),
+                    value: 1,
+                }],
+                is_flags: false,
+            },
+        },
+        pointer_depth: 0,
+        constness: RawConstness::Unspecified,
+    };
+
+    // Borrowed In HANDLE[] array succeeds with element size 8 and alignment 8.
+    let mut wait_handles = synthetic_function("WaitHandles");
+    let mut handles_param = parameter(
+        "lpHandles",
+        pointer(handle_type(Some("CloseHandle")), 1, RawConstness::Const),
+        RawDirection::In,
+    );
+    handles_param.buffer = Some(RawBuffer {
+        element: handle_type(Some("CloseHandle")),
+        size: RawBufferSize::ElementCountParam(0),
+    });
+    wait_handles.parameters = vec![
+        parameter("nCount", scalar(RawScalar::U32), RawDirection::In),
+        handles_param,
+    ];
+    let projected = project_one(wait_handles);
+    assert_eq!(projected.parameters[0].alignment, Some(8));
+    assert_eq!(
+        projected.inputs[0],
+        InputExpression::BufferLength {
+            parameter_index: 0,
+            divisor: 8,
+            abi: AbiType::U32,
+        }
+    );
+
+    // Enum[] arrays (both In and Out, across I8/U16/I32/U32) compute exact element width and alignment.
+    for (name, underlying, expected_size) in [
+        ("E8", RawScalar::I8, 1usize),
+        ("E16", RawScalar::U16, 2),
+        ("E32", RawScalar::I32, 4),
+        ("EU32", RawScalar::U32, 4),
+    ] {
+        for direction in [RawDirection::In, RawDirection::Out] {
+            let et = enum_type(name, underlying);
+            let mut fn_enum = synthetic_function("UseEnumArray");
+            let mut ep = parameter(
+                "values",
+                pointer(et.clone(), 1, RawConstness::Mutable),
+                direction,
+            );
+            ep.buffer = Some(RawBuffer {
+                element: et,
+                size: RawBufferSize::ElementCountParam(1),
+            });
+            fn_enum.parameters = vec![
+                ep,
+                parameter("count", scalar(RawScalar::U32), RawDirection::In),
+            ];
+            let projected = project_one(fn_enum);
+            assert_eq!(projected.parameters[0].alignment, Some(expected_size));
+            assert_eq!(
+                projected.inputs[1],
+                InputExpression::BufferLength {
+                    parameter_index: 0,
+                    divisor: expected_size,
+                    abi: AbiType::U32,
+                }
+            );
+        }
+    }
+
+    // Fail-closed negative cases: writable Handle[] outputs (Out/InOut, with or without RAIIFree,
+    // element-counted or byte-counted), 64-bit Enum[], and pointer-to-handle elements.
+    for (label, direction, cleanup, size) in [
+        (
+            "owned out element-counted",
+            RawDirection::Out,
+            Some("CloseHandle"),
+            RawBufferSize::ElementCountParam(1),
+        ),
+        (
+            "owned inout element-counted",
+            RawDirection::InOut,
+            Some("CloseHandle"),
+            RawBufferSize::ElementCountParam(1),
+        ),
+        (
+            "owned out byte-counted",
+            RawDirection::Out,
+            Some("CloseHandle"),
+            RawBufferSize::ByteCountParam(1),
+        ),
+        (
+            "unowned out handle array",
+            RawDirection::Out,
+            None,
+            RawBufferSize::ElementCountParam(1),
+        ),
+    ] {
+        let ht = handle_type(cleanup);
+        let mut bad = synthetic_function("WritableHandleArray");
+        let mut p = parameter(
+            "outHandles",
+            pointer(ht.clone(), 1, RawConstness::Mutable),
+            direction,
+        );
+        p.buffer = Some(RawBuffer { element: ht, size });
+        bad.parameters = vec![
+            p,
+            parameter("count", scalar(RawScalar::U32), RawDirection::In),
+        ];
+        let result = project_apis(&apis(vec![bad]));
+        assert!(result.projected.functions.is_empty(), "{label}");
+        assert!(
+            result.omitted[0].reason.contains("writable handle array"),
+            "{label}: {:?}",
+            result.omitted[0]
+        );
+    }
+
+    let wide_enum = enum_type("E64", RawScalar::I64);
+    let mut bad_enum = synthetic_function("WideEnumArray");
+    let mut ep = parameter(
+        "values",
+        pointer(wide_enum.clone(), 1, RawConstness::Const),
+        RawDirection::In,
+    );
+    ep.buffer = Some(RawBuffer {
+        element: wide_enum,
+        size: RawBufferSize::ElementCountParam(1),
+    });
+    bad_enum.parameters = vec![
+        ep,
+        parameter("count", scalar(RawScalar::U32), RawDirection::In),
+    ];
+    assert!(
+        project_apis(&apis(vec![bad_enum]))
+            .projected
+            .functions
+            .is_empty()
+    );
+
+    let mut bad_ptr_handle = synthetic_function("HandlePtrArray");
+    let mut pp = parameter(
+        "handles",
+        pointer(handle_type(Some("CloseHandle")), 2, RawConstness::Const),
+        RawDirection::In,
+    );
+    pp.buffer = Some(RawBuffer {
+        element: pointer(handle_type(Some("CloseHandle")), 1, RawConstness::Const),
+        size: RawBufferSize::ElementCountParam(1),
+    });
+    bad_ptr_handle.parameters = vec![
+        pp,
+        parameter("count", scalar(RawScalar::U32), RawDirection::In),
+    ];
+    assert!(
+        project_apis(&apis(vec![bad_ptr_handle]))
+            .projected
+            .functions
+            .is_empty()
+    );
+}

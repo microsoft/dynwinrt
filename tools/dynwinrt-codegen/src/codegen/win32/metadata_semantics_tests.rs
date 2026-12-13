@@ -613,3 +613,265 @@ fn borrowed_module_returns_keep_numeric_handles_and_do_not_acquire_cleanup() {
         } if name == "HMODULE" && outputs.is_empty()));
     }
 }
+
+#[test]
+fn nested_anonymous_metadata_layouts_match_windows_sdk_across_architectures() {
+    let Some(path) = metadata() else { return };
+
+    // INPUT (via SendInput): x86=(28,4) type@0 Anonymous@4; x64/arm64=(40,8) type@0 Anonymous@8.
+    let send_input = metadata_function(
+        &path,
+        "Windows.Win32.UI.Input.KeyboardAndMouse",
+        "SendInput",
+    );
+    let send_input_projected = project_one(send_input.clone());
+    assert_eq!(send_input_projected.parameters[0].alignment, Some(8));
+    assert_eq!(
+        send_input_projected.inputs[0],
+        InputExpression::BufferLength {
+            parameter_index: 0,
+            divisor: 40,
+            abi: AbiType::U32,
+        }
+    );
+    let RawBaseType::Named {
+        namespace,
+        name,
+        kind: RawNamedKind::NativeStruct { layout: input_raw },
+    } = &send_input.parameters[1]
+        .buffer
+        .as_ref()
+        .unwrap()
+        .element
+        .base
+    else {
+        panic!("SendInput buffer element must be INPUT");
+    };
+    let mut input_fn = synthetic_function("CheckInput");
+    input_fn.parameters.push(parameter(
+        "input",
+        RawType {
+            base: RawBaseType::Named {
+                namespace: namespace.clone(),
+                name: name.clone(),
+                kind: RawNamedKind::NativeStruct {
+                    layout: input_raw.clone(),
+                },
+            },
+            pointer_depth: 1,
+            constness: RawConstness::Const,
+        },
+        RawDirection::In,
+    ));
+    let input_projected = project_one(input_fn);
+    let InputExpression::NativeAggregate {
+        layout: input_layout,
+        ..
+    } = &input_projected.inputs[0]
+    else {
+        panic!("expected INPUT NativeAggregate");
+    };
+    assert!(!input_layout.by_value_compatible);
+    assert_eq!((input_layout.x86.size, input_layout.x86.alignment), (28, 4));
+    assert_eq!((input_layout.x64.size, input_layout.x64.alignment), (40, 8));
+    assert_eq!(
+        (input_layout.arm64.size, input_layout.arm64.alignment),
+        (40, 8)
+    );
+    assert_eq!(input_layout.x86.fields[1].offset, 4);
+    assert_eq!(input_layout.x64.fields[1].offset, 8);
+    assert_eq!(input_layout.arm64.fields[1].offset, 8);
+
+    // DEVMODEW (via EnumDisplaySettingsW): x86/x64/arm64=(220,4).
+    let enum_display =
+        metadata_function(&path, "Windows.Win32.Graphics.Gdi", "EnumDisplaySettingsW");
+    let enum_display_projected = project_one(enum_display);
+    let InputExpression::NativeAggregate {
+        layout: devmodew, ..
+    } = &enum_display_projected.inputs[2]
+    else {
+        panic!("expected DEVMODEW NativeAggregate");
+    };
+    assert!(!devmodew.by_value_compatible);
+    for arch in [&devmodew.x86, &devmodew.x64, &devmodew.arm64] {
+        assert_eq!((arch.size, arch.alignment), (220, 4));
+        let offset_of = |name: &str| {
+            arch.fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("missing DEVMODEW field {name}"))
+                .offset
+        };
+        assert_eq!(offset_of("dmDeviceName"), 0);
+        assert_eq!(offset_of("dmSpecVersion"), 64);
+        assert_eq!(offset_of("dmFields"), 72);
+        assert_eq!(offset_of("Anonymous1"), 76);
+        assert_eq!(offset_of("dmColor"), 92);
+        assert_eq!(offset_of("dmFormName"), 102);
+        assert_eq!(offset_of("dmLogPixels"), 166);
+        assert_eq!(offset_of("dmBitsPerPel"), 168);
+        assert_eq!(offset_of("Anonymous2"), 180);
+        assert_eq!(offset_of("dmDisplayFrequency"), 184);
+        assert_eq!(offset_of("dmPanningHeight"), 216);
+    }
+
+    // IN_ADDR (via inet_ntoa's raw param): x86/x64/arm64=(4,4), union at offset 0.
+    let inet_ntoa = metadata_function(&path, "Windows.Win32.Networking.WinSock", "inet_ntoa");
+    let mut in_addr_fn = synthetic_function("CheckInAddr");
+    let mut in_addr_param = inet_ntoa.parameters[0].typ.clone();
+    in_addr_param.pointer_depth = 1;
+    in_addr_fn
+        .parameters
+        .push(parameter("addr", in_addr_param, RawDirection::In));
+    let in_addr_projected = project_one(in_addr_fn);
+    let InputExpression::NativeAggregate {
+        layout: in_addr, ..
+    } = &in_addr_projected.inputs[0]
+    else {
+        panic!("expected IN_ADDR NativeAggregate");
+    };
+    assert!(!in_addr.by_value_compatible);
+    for arch in [&in_addr.x86, &in_addr.x64, &in_addr.arm64] {
+        assert_eq!((arch.size, arch.alignment), (4, 4));
+        assert_eq!(arch.fields[0].offset, 0);
+        assert!(matches!(
+            &arch.fields[0].typ,
+            NativeFieldType::Union {
+                layout,
+                by_value_compatible: false,
+                ..
+            } if layout.size == 4
+                && layout.alignment == 4
+                && layout.fields.iter().all(|f| f.offset == 0)
+        ));
+    }
+
+    // OVERLAPPED and SYSTEM_INFO resolve nested anonymous unions cleanly and fail closed
+    // strictly on pointer/handle field ownership (never on missing nested layout!).
+    for (ns, name) in [
+        ("Windows.Win32.System.IO", "CancelIoEx"),
+        ("Windows.Win32.System.IO", "DeviceIoControl"),
+        ("Windows.Win32.System.SystemInformation", "GetSystemInfo"),
+    ] {
+        let raw = metadata_function(&path, ns, name);
+        let projection = project_apis(&apis(vec![raw]));
+        assert!(projection.projected.functions.is_empty(), "{ns}::{name}");
+        assert_eq!(projection.omitted.len(), 1, "{ns}::{name}");
+        assert!(
+            projection.omitted[0]
+                .reason
+                .contains("pointer-bearing native aggregate requires retained pointee ownership"),
+            "{ns}::{name}: {:?}",
+            projection.omitted[0]
+        );
+    }
+}
+
+#[test]
+fn real_metadata_size_t_handle_array_and_nested_pod_by_value_regressions() {
+    let Some(path) = metadata() else { return };
+
+    // 1. SIZE_T buffer counts: VirtualQuery, HeapSetInformation (nullable void* + SIZE_T),
+    //    and WSCGetProviderInfo (InOut SIZE_T*).
+    let virtual_query = metadata_function(&path, "Windows.Win32.System.Memory", "VirtualQuery");
+    let (vq_gen, vq_omitted) =
+        generate_apis_files(&apis(vec![virtual_query]), "@test/runtime/win32");
+    assert!(vq_omitted.is_empty(), "{vq_omitted:?}");
+    assert!(vq_gen.js.contains("DynWin32.u64(BigInt(_bufferCount("));
+
+    let heap_set = metadata_function(&path, "Windows.Win32.System.Memory", "HeapSetInformation");
+    let (hs_gen, hs_omitted) = generate_apis_files(&apis(vec![heap_set]), "@test/runtime/win32");
+    assert!(hs_omitted.is_empty(), "{hs_omitted:?}");
+    assert!(
+        hs_gen
+            .js
+            .contains("DynWin32.u64(BigInt(_bufferCount(heapInformation, 1)))")
+    );
+    assert!(
+        hs_gen
+            .dts
+            .contains("heapInformation: Buffer | Uint8Array | null")
+    );
+
+    let wsc_get = metadata_function(
+        &path,
+        "Windows.Win32.Networking.WinSock",
+        "WSCGetProviderInfo",
+    );
+    let wsc_projected = project_one(wsc_get);
+    assert!(matches!(
+        wsc_projected
+            .inputs
+            .iter()
+            .find(|i| matches!(i, InputExpression::BufferLength { .. })),
+        Some(InputExpression::BufferLength {
+            divisor: 1,
+            abi: AbiType::U64,
+            ..
+        })
+    ));
+
+    // 2. Borrowed HANDLE[] input: WaitForMultipleObjects (element size 8, alignment 8).
+    let wait_multi = metadata_function(
+        &path,
+        "Windows.Win32.System.Threading",
+        "WaitForMultipleObjects",
+    );
+    let (wm_gen, wm_omitted) = generate_apis_files(&apis(vec![wait_multi]), "@test/runtime/win32");
+    assert!(wm_omitted.is_empty(), "{wm_omitted:?}");
+    assert!(
+        wm_gen
+            .js
+            .contains("DynWin32.alignedDataPointer(handles, 8, false)")
+    );
+    assert!(wm_gen.js.contains("DynWin32.u32(_bufferCount(handles, 8))"));
+
+    // 3. Writable handle array outputs remain fail-closed (ExtractIconExW, GetProcessHeaps).
+    for (ns, name) in [
+        ("Windows.Win32.UI.Shell", "ExtractIconExW"),
+        ("Windows.Win32.System.Memory", "GetProcessHeaps"),
+    ] {
+        let raw = metadata_function(&path, ns, name);
+        let projection = project_apis(&apis(vec![raw]));
+        assert!(projection.projected.functions.is_empty(), "{ns}::{name}");
+        assert!(
+            projection.omitted[0]
+                .reason
+                .contains("writable handle array"),
+            "{ns}::{name}: {:?}",
+            projection.omitted[0]
+        );
+    }
+
+    // 4. Nested POD by-value struct: WlanSetProfileEapUserData (EAP_METHOD_TYPE containing EAP_TYPE).
+    let wlan_eap = metadata_function(
+        &path,
+        "Windows.Win32.NetworkManagement.WiFi",
+        "WlanSetProfileEapUserData",
+    );
+    let wlan_projected = project_one(wlan_eap);
+    let eap_layout = wlan_projected
+        .inputs
+        .iter()
+        .find_map(|input| match input {
+            InputExpression::NativeAggregate {
+                layout,
+                by_value: true,
+                ..
+            } if layout.name == "EAP_METHOD_TYPE" => Some(layout),
+            _ => None,
+        })
+        .expect("EAP_METHOD_TYPE must project by value");
+    assert!(eap_layout.by_value_compatible);
+    for arch in [&eap_layout.x86, &eap_layout.x64, &eap_layout.arm64] {
+        assert_eq!((arch.size, arch.alignment), (16, 4));
+        assert!(matches!(
+            &arch.fields[0].typ,
+            NativeFieldType::Struct {
+                by_value_compatible: true,
+                layout,
+                ..
+            } if layout.size == 12 && layout.alignment == 4
+        ));
+    }
+}

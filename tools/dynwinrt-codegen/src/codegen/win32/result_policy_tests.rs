@@ -475,6 +475,7 @@ fn scalar_and_resource_non_delivery_is_guarded_for_direct_status_and_output_slot
             class_name: "Apis".into(),
             functions,
             enums: Vec::new(),
+            native_layouts: std::collections::BTreeMap::new(),
             native_builders: Vec::new(),
             async_functions: Vec::new(),
         },

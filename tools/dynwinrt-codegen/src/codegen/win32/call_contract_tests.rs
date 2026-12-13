@@ -180,6 +180,7 @@ fn native_call_rules_keep_native_indices_through_hidden_inputs_and_output_slots(
             class_name: "Apis".into(),
             functions: vec![projected],
             enums: Vec::new(),
+            native_layouts: std::collections::BTreeMap::new(),
             native_builders: Vec::new(),
             async_functions: Vec::new(),
         },
