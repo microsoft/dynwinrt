@@ -1,0 +1,3557 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+//! Python Flat Win32 runtime (`dynwinrt.dynwinrt._win32` private submodule).
+//!
+//! Exposed strictly through the Option A 3-layer Python package architecture:
+//! - `dynwinrt.win32` (safe user surface)
+//! - `dynwinrt.win32.abi` (safe generated codegen ABI plumbing)
+//! - `dynwinrt.win32.unsafe` (manual unsafe escape hatch)
+//!
+//! Zero symbols leak onto the root `dynwinrt` WinRT surface or `dynwinrt.com`.
+//! All `#[pyclass]` types are `frozen` and safe under free-threaded CPython
+//! (`gil_used = false`), and all native Win32 calls, handle cleanups, and
+//! subsystem transitions run under `py.detach(...)` (releasing the GIL).
+
+use std::collections::BTreeMap;
+use std::ffi::{CString, c_char, c_int, c_void};
+use std::marker::PhantomData;
+use std::mem::{ManuallyDrop, MaybeUninit, size_of};
+use std::ptr;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use dynwinrt::win32::descriptor::{
+    self, AggregateDescriptor, FieldDescriptor, FieldKind, FieldValue, FunctionSpec,
+    MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH, MAX_WIN32_NAME_LENGTH, MAX_WIN32_PARAMETERS,
+    ParameterSpec,
+};
+use dynwinrt::win32::subsystem::SubsystemKind;
+use dynwinrt::win32::{CallPlan, Cleanup, NativeAggregateBuffer, OwnedResource};
+use pyo3::exceptions::{
+    PyBufferError, PyIndexError, PyKeyError, PyMemoryError, PyOverflowError, PyRuntimeError,
+    PyTypeError, PyValueError,
+};
+use pyo3::ffi;
+use pyo3::prelude::*;
+use pyo3::types::{
+    PyBool, PyBytes, PyDict, PyFloat, PyInt, PyMapping, PyMemoryView, PySequence, PyString, PyTuple,
+};
+use windows::core::{GUID, IUnknown, Interface as _};
+
+use crate::com::map_com_error;
+use crate::com_automation::{NativeSend, drop_detached_if_attached};
+use crate::com_borrowed::OwnedContextSlot;
+use crate::com_input::{
+    extract_index, parse_bool_strict, parse_f32_strict, parse_f64_strict, parse_guid, parse_i8,
+    parse_i16, parse_i32, parse_i64, parse_isize, parse_u8, parse_u16, parse_u32, parse_u64,
+    parse_usize,
+};
+use crate::com_value::{ComInvocationPin, DynComValue, RawComPtr};
+use crate::runtime::{DynWinRTValue, WinGUID, detach_native};
+use crate::win32_error::{
+    map_win32_error, map_win32_windows_error, raise_call_error, register_error_types,
+};
+use crate::win32_io::{DynWin32OverlappedOperation, register_io_types};
+use crate::win32_subsystem::{
+    DynWin32SubsystemContext, init_gdi_plus, init_media_foundation, init_winsock, require_subsystem,
+};
+
+pub(crate) const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DESCRIPTOR_JSON_DEPTH: usize = 128;
+
+// ======================================================================
+// 8-byte aligned owned buffer snapshots & RAII Py_buffer pinning
+// ======================================================================
+
+pub(crate) struct AlignedSnapshot {
+    words: Vec<u64>,
+    byte_len: usize,
+}
+
+impl AlignedSnapshot {
+    fn from_slice(src: &[u8]) -> PyResult<Self> {
+        let word_len = src.len().div_ceil(size_of::<u64>()).max(1);
+        let mut words = Vec::new();
+        words
+            .try_reserve_exact(word_len)
+            .map_err(|_| PyMemoryError::new_err("Unable to allocate Win32 buffer snapshot"))?;
+        words.resize(word_len, 0u64);
+        if !src.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), words.as_mut_ptr().cast::<u8>(), src.len());
+            }
+        }
+        Ok(Self {
+            words,
+            byte_len: src.len(),
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.byte_len) }
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.words.as_ptr() as *mut c_void
+    }
+}
+
+/// RAII wrapper over a CPython PEP 3118 `Py_buffer`, pinned to the attached
+/// `Python<'py>` scope so `PyBuffer_Release` always runs on-GIL.
+pub(crate) struct PyBufferGuard<'py> {
+    view: ffi::Py_buffer,
+    _py: PhantomData<Python<'py>>,
+}
+
+impl<'py> PyBufferGuard<'py> {
+    fn acquire(obj: &Bound<'py, PyAny>, flags: c_int, name: &str) -> PyResult<Self> {
+        let mut view = MaybeUninit::<ffi::Py_buffer>::zeroed();
+        let rc = unsafe { ffi::PyObject_GetBuffer(obj.as_ptr(), view.as_mut_ptr(), flags) };
+        if rc != 0 {
+            let py = obj.py();
+            let err = PyErr::fetch(py);
+            if (flags & ffi::PyBUF_WRITABLE) != 0 && err.is_instance_of::<PyTypeError>(py) {
+                return Err(PyTypeError::new_err(format!(
+                    "{name}: expected a writable 1D contiguous byte buffer (bytearray or writable memoryview), not {}",
+                    obj.get_type().name()?
+                )));
+            }
+            return Err(err);
+        }
+        Ok(Self {
+            view: unsafe { view.assume_init() },
+            _py: PhantomData,
+        })
+    }
+
+    fn validate_1d_contiguous_bytes(
+        &self,
+        name: &str,
+        max_bytes: usize,
+        require_writable: bool,
+    ) -> PyResult<usize> {
+        if require_writable && self.view.readonly != 0 {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: expected a writable buffer, got a read-only buffer"
+            )));
+        }
+        if self.view.ndim != 1 {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: expected a 1-dimensional byte buffer, got {} dimensions",
+                self.view.ndim
+            )));
+        }
+        if self.view.itemsize != 1 {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: expected 1-byte itemsize, got {} bytes",
+                self.view.itemsize
+            )));
+        }
+        let contiguous = unsafe { ffi::PyBuffer_IsContiguous(&self.view, b'C' as c_char) };
+        if contiguous == 0 {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: expected a C-contiguous buffer (non-contiguous/strided views are unsupported)"
+            )));
+        }
+        if self.view.len < 0 {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: buffer length cannot be negative"
+            )));
+        }
+        let len = self.view.len as usize;
+        if len > max_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{name}: buffer exceeds the {max_bytes} byte safety limit (got {len} bytes)"
+            )));
+        }
+        if len > 0 && self.view.buf.is_null() {
+            return Err(PyBufferError::new_err(format!(
+                "{name}: non-empty buffer has a null backing pointer"
+            )));
+        }
+        Ok(len)
+    }
+
+    fn buf_ptr(&self) -> *mut c_void {
+        self.view.buf
+    }
+}
+
+impl Drop for PyBufferGuard<'_> {
+    fn drop(&mut self) {
+        unsafe { ffi::PyBuffer_Release(&mut self.view) };
+    }
+}
+
+fn with_buffer_critical_section<R>(obj: &Bound<'_, PyAny>, f: impl FnOnce() -> R) -> R {
+    let backing: Option<Bound<'_, PyAny>> = if obj.is_instance_of::<PyMemoryView>() {
+        obj.getattr("obj").ok().filter(|inner| !inner.is_none())
+    } else {
+        None
+    };
+    match backing.as_ref() {
+        Some(target) if !target.is(obj) => {
+            pyo3::sync::critical_section::with_critical_section2(obj, target, f)
+        }
+        _ => pyo3::sync::critical_section::with_critical_section(obj, f),
+    }
+}
+
+/// Safely snapshots a read-only 1D contiguous byte buffer (`bytes`, `bytearray`,
+/// or `memoryview`) inside a free-threaded critical section into an 8-byte
+/// aligned owned Rust buffer.
+pub(crate) fn snapshot_readonly_buffer(
+    _py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    max_bytes: usize,
+) -> PyResult<AlignedSnapshot> {
+    if let Ok(bytes) = obj.cast_exact::<PyBytes>() {
+        let slice = bytes.as_bytes();
+        if slice.len() > max_bytes {
+            return Err(PyValueError::new_err(format!(
+                "{name}: buffer exceeds the {max_bytes} byte safety limit (got {} bytes)",
+                slice.len()
+            )));
+        }
+        return AlignedSnapshot::from_slice(slice);
+    }
+    let guard = PyBufferGuard::acquire(obj, ffi::PyBUF_ND | ffi::PyBUF_STRIDES, name)?;
+    let len = guard.validate_1d_contiguous_bytes(name, max_bytes, false)?;
+    with_buffer_critical_section(obj, || {
+        let slice = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(guard.buf_ptr().cast::<u8>(), len) }
+        };
+        AlignedSnapshot::from_slice(slice)
+    })
+}
+
+/// Validates a writable 1D contiguous byte buffer (`bytearray` or writable
+/// `memoryview`) eagerly at value construction time.
+pub(crate) fn validate_writable_buffer(
+    obj: &Bound<'_, PyAny>,
+    name: &str,
+    alignment: usize,
+    reject_null_if_non_nullable: bool,
+) -> PyResult<usize> {
+    let guard = PyBufferGuard::acquire(
+        obj,
+        ffi::PyBUF_WRITABLE | ffi::PyBUF_ND | ffi::PyBUF_STRIDES,
+        name,
+    )?;
+    let len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, true)?;
+    let ptr = guard.buf_ptr();
+    if reject_null_if_non_nullable && ptr.is_null() {
+        return Err(PyValueError::new_err(format!(
+            "{name}: non-nullable writable buffer requires non-empty backing storage"
+        )));
+    }
+    if alignment > 1 && !ptr.is_null() && !(ptr as usize).is_multiple_of(alignment) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: writable buffer address is not aligned to {alignment} bytes"
+        )));
+    }
+    Ok(len)
+}
+
+/// Pins a writable buffer with `PyObject_GetBuffer(PyBUF_WRITABLE | ...)` for
+/// the duration of a detached Win32 invocation so Python cannot resize or
+/// reallocate the buffer while native code writes into it.
+fn pin_writable_buffer<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+    alignment: usize,
+    nullable: bool,
+) -> PyResult<(*mut c_void, PyBufferGuard<'py>)> {
+    let guard = PyBufferGuard::acquire(
+        obj,
+        ffi::PyBUF_WRITABLE | ffi::PyBUF_ND | ffi::PyBUF_STRIDES,
+        name,
+    )?;
+    let _len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, true)?;
+    let ptr = guard.buf_ptr();
+    if !nullable && ptr.is_null() {
+        return Err(PyValueError::new_err(format!(
+            "{name}: non-nullable writable buffer requires non-empty backing storage"
+        )));
+    }
+    if alignment > 1 && !ptr.is_null() && !(ptr as usize).is_multiple_of(alignment) {
+        return Err(PyValueError::new_err(format!(
+            "{name}: writable buffer address is not aligned to {alignment} bytes"
+        )));
+    }
+    Ok((ptr, guard))
+}
+
+fn pin_any_buffer<'py>(
+    obj: &Bound<'py, PyAny>,
+    name: &str,
+) -> PyResult<(*mut c_void, PyBufferGuard<'py>)> {
+    let guard = PyBufferGuard::acquire(obj, ffi::PyBUF_ND | ffi::PyBUF_STRIDES, name)?;
+    let _len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, false)?;
+    Ok((guard.buf_ptr(), guard))
+}
+
+/// Copies completed OVERLAPPED read bytes into a caller-provided writable
+/// Python buffer inside a free-threaded critical section.
+pub(crate) fn copy_into_writable_buffer(
+    _py: Python<'_>,
+    target: &Bound<'_, PyAny>,
+    src: &[u8],
+    name: &str,
+) -> PyResult<()> {
+    let guard = PyBufferGuard::acquire(
+        target,
+        ffi::PyBUF_WRITABLE | ffi::PyBUF_ND | ffi::PyBUF_STRIDES,
+        name,
+    )?;
+    let len = guard.validate_1d_contiguous_bytes(name, MAX_BUFFER_BYTES, true)?;
+    if src.len() > len {
+        return Err(PyBufferError::new_err(format!(
+            "{name}: transferred {} bytes exceeds current buffer capacity ({len} bytes)",
+            src.len()
+        )));
+    }
+    with_buffer_critical_section(target, || {
+        if !src.is_empty() {
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), guard.buf_ptr().cast::<u8>(), src.len());
+            }
+        }
+    });
+    Ok(())
+}
+
+// ======================================================================
+// Owned byte/string retention & string encoding
+// ======================================================================
+
+pub(crate) enum Win32OwnedBytes {
+    Snapshot(AlignedSnapshot),
+    Wide(Box<[u16]>),
+    Ansi(Box<[u8]>),
+}
+
+impl Win32OwnedBytes {
+    fn as_ptr(&self) -> *mut c_void {
+        match self {
+            Self::Snapshot(snap) => snap.as_ptr(),
+            Self::Wide(units) => units.as_ptr() as *mut c_void,
+            Self::Ansi(bytes) => bytes.as_ptr() as *mut c_void,
+        }
+    }
+}
+
+// Safety: `Win32OwnedBytes` holds immutable owned Rust buffers only.
+unsafe impl Send for Win32OwnedBytes {}
+unsafe impl Sync for Win32OwnedBytes {}
+
+fn check_utf16_text(text: &str, name: &str) -> PyResult<Vec<u16>> {
+    if text.contains('\0') {
+        return Err(PyValueError::new_err(format!(
+            "{name}: Win32 string input must not contain embedded NUL characters"
+        )));
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    if units.len() >= MAX_BUFFER_BYTES / 2 {
+        return Err(PyValueError::new_err(format!(
+            "{name}: Win32 UTF-16 string exceeds the 64 MiB limit"
+        )));
+    }
+    Ok(units)
+}
+
+fn push_utf16_units(storage: &mut Vec<u16>, units: &[u16], name: &str) -> PyResult<()> {
+    let additional = units
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| PyValueError::new_err(format!("{name}: string length overflow")))?;
+    let total = storage
+        .len()
+        .checked_add(additional)
+        .filter(|len| *len < MAX_BUFFER_BYTES / 2)
+        .ok_or_else(|| {
+            PyValueError::new_err(format!("{name}: Win32 string exceeds the 64 MiB limit"))
+        })?;
+    storage
+        .try_reserve_exact(additional)
+        .map_err(|_| PyMemoryError::new_err("Unable to allocate Win32 string storage"))?;
+    storage.extend_from_slice(units);
+    storage.resize(total, 0);
+    Ok(())
+}
+
+fn validate_terminated_string_bytes(
+    bytes: &[u8],
+    wide: bool,
+    multi: bool,
+    name: &str,
+) -> PyResult<()> {
+    let terminator = if wide { 2 } else { 1 } * if multi { 2 } else { 1 };
+    if bytes.len() < terminator
+        || (wide && !bytes.len().is_multiple_of(2))
+        || bytes[bytes.len() - terminator..].iter().any(|b| *b != 0)
+    {
+        return Err(PyValueError::new_err(if multi && wide {
+            format!(
+                "{name}: Win32 wide multi-string buffer must have even byte length and end in two UTF-16 NUL code units"
+            )
+        } else if multi {
+            format!("{name}: Win32 ANSI multi-string buffer must end in two NUL bytes")
+        } else if wide {
+            format!(
+                "{name}: Win32 UTF-16 string buffer must have even byte length and end in a UTF-16 NUL code unit"
+            )
+        } else {
+            format!("{name}: Win32 ANSI string buffer must end in a NUL byte")
+        }));
+    }
+    Ok(())
+}
+
+fn encode_string_storage(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    nullable: bool,
+    wide: bool,
+    multi: bool,
+    name: &str,
+) -> PyResult<(dynwinrt::win32::Value, Option<Win32ValueOwner>)> {
+    if value.is_none() {
+        return if nullable {
+            Ok((dynwinrt::win32::Value::Null, None))
+        } else {
+            Err(PyValueError::new_err(format!(
+                "{name}: None requires an explicitly nullable string parameter"
+            )))
+        };
+    }
+
+    let is_str = value.is_instance_of::<PyString>();
+    let is_multi_seq = multi
+        && !is_str
+        && !value.is_instance_of::<PyBytes>()
+        && !value.is_instance_of::<pyo3::types::PyByteArray>()
+        && !value.is_instance_of::<PyMemoryView>()
+        && value.cast::<PySequence>().is_ok();
+
+    if is_str || is_multi_seq {
+        let mut units = Vec::new();
+        if is_multi_seq {
+            let seq = value.cast::<PySequence>()?;
+            let len = seq.len()?;
+            if len > MAX_BUFFER_BYTES / 2 - 2 {
+                return Err(PyValueError::new_err(format!(
+                    "{name}: Win32 multi-string sequence exceeds the storage limit"
+                )));
+            }
+            for index in 0..len {
+                let item = seq.get_item(index)?;
+                let item_str = item.cast::<PyString>().map_err(|_| {
+                    PyTypeError::new_err(format!(
+                        "{name}: multi-string sequence elements must be str, not {}",
+                        item.get_type()
+                            .name()
+                            .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                    ))
+                })?;
+                let item_units = check_utf16_text(item_str.to_str()?, name)?;
+                if item_units.is_empty() && len > 1 {
+                    return Err(PyValueError::new_err(format!(
+                        "{name}: empty multi-string entries would truncate the list"
+                    )));
+                }
+                push_utf16_units(&mut units, &item_units, name)?;
+            }
+            if len == 0 {
+                push_utf16_units(&mut units, &[], name)?;
+            }
+        } else {
+            let text = value.cast::<PyString>()?.to_str()?;
+            let text_units = check_utf16_text(text, name)?;
+            push_utf16_units(&mut units, &text_units, name)?;
+        }
+        if multi {
+            push_utf16_units(&mut units, &[], name)?;
+        }
+
+        let owned = if wide {
+            Arc::new(Win32OwnedBytes::Wide(units.into_boxed_slice()))
+        } else {
+            if units.iter().any(|u| *u > 0x7f) {
+                return Err(PyValueError::new_err(format!(
+                    "{name}: ANSI strings must be ASCII; pass explicitly encoded NUL-terminated bytes for another code page"
+                )));
+            }
+            let bytes: Box<[u8]> = units.into_iter().map(|u| u as u8).collect();
+            Arc::new(Win32OwnedBytes::Ansi(bytes))
+        };
+        let ptr = owned.as_ptr();
+        return Ok((
+            dynwinrt::win32::Value::Pointer(ptr),
+            Some(Win32ValueOwner::OwnedBytes(owned)),
+        ));
+    }
+
+    let snapshot = snapshot_readonly_buffer(py, value, name, MAX_BUFFER_BYTES)?;
+    validate_terminated_string_bytes(snapshot.as_bytes(), wide, multi, name)?;
+    let owned = Arc::new(Win32OwnedBytes::Snapshot(snapshot));
+    let ptr = owned.as_ptr();
+    Ok((
+        dynwinrt::win32::Value::Pointer(ptr),
+        Some(Win32ValueOwner::OwnedBytes(owned)),
+    ))
+}
+
+fn encode_string_pointer_pointer(
+    py: Python<'_>,
+    value: &Bound<'_, PyAny>,
+    nullable: bool,
+    wide: bool,
+    name: &str,
+) -> PyResult<DynWin32Value> {
+    if value.is_none() {
+        return if nullable {
+            Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+        } else {
+            Err(PyValueError::new_err(format!(
+                "{name}: None requires an explicitly nullable string pointer-slot parameter"
+            )))
+        };
+    }
+    let (inner_val, inner_owner) = encode_string_storage(py, value, false, wide, false, name)?;
+    let (dynwinrt::win32::Value::Pointer(inner_ptr), Some(Win32ValueOwner::OwnedBytes(inner))) =
+        (inner_val, inner_owner)
+    else {
+        return Err(PyRuntimeError::new_err(
+            "Internal error: string storage did not produce an owned pointer",
+        ));
+    };
+    let slot = Arc::new(inner_ptr as usize);
+    let slot_ptr = Arc::as_ptr(&slot) as *mut c_void;
+    Ok(DynWin32Value::with_owner(
+        dynwinrt::win32::Value::Pointer(slot_ptr),
+        Some(Win32ValueOwner::PointerSlot { inner, slot }),
+    ))
+}
+
+// ======================================================================
+// Descriptor JSON & strict closed-key FunctionSpec parsing
+// ======================================================================
+
+fn py_any_to_json(value: &Bound<'_, PyAny>, depth: usize) -> PyResult<serde_json::Value> {
+    if depth > MAX_DESCRIPTOR_JSON_DEPTH {
+        return Err(PyValueError::new_err(
+            "Win32 native descriptor exceeds maximum nesting depth",
+        ));
+    }
+    if value.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(b) = value.cast::<PyBool>() {
+        return Ok(serde_json::Value::Bool(b.is_true()));
+    }
+    if let Ok(i) = value.cast::<PyInt>() {
+        if let Ok(u) = i.extract::<u64>() {
+            return Ok(serde_json::Value::Number(u.into()));
+        }
+        if let Ok(s) = i.extract::<i64>() {
+            return Ok(serde_json::Value::Number(s.into()));
+        }
+        return Err(PyOverflowError::new_err(
+            "Integer in Win32 native descriptor overflows 64 bits",
+        ));
+    }
+    if let Ok(f) = value.cast::<PyFloat>() {
+        let num = f.value();
+        let Some(n) = serde_json::Number::from_f64(num) else {
+            return Err(PyValueError::new_err(
+                "Non-finite float in Win32 native descriptor",
+            ));
+        };
+        return Ok(serde_json::Value::Number(n));
+    }
+    if let Ok(s) = value.cast::<PyString>() {
+        return Ok(serde_json::Value::String(s.to_str()?.to_owned()));
+    }
+    if let Ok(dict) = value.cast::<PyDict>() {
+        let mut map = serde_json::Map::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let key = k
+                .cast::<PyString>()
+                .map_err(|_| {
+                    PyTypeError::new_err("Win32 native descriptor mapping keys must be str")
+                })?
+                .to_str()?
+                .to_owned();
+            map.insert(key, py_any_to_json(&v, depth + 1)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    if let Ok(mapping) = value.cast::<PyMapping>() {
+        let items = mapping.items()?;
+        let mut map = serde_json::Map::with_capacity(items.len());
+        for pair in items.iter() {
+            let tuple = pair.cast::<PyTuple>()?;
+            let k = tuple.get_item(0)?;
+            let v = tuple.get_item(1)?;
+            let key = k
+                .cast::<PyString>()
+                .map_err(|_| {
+                    PyTypeError::new_err("Win32 native descriptor mapping keys must be str")
+                })?
+                .to_str()?
+                .to_owned();
+            map.insert(key, py_any_to_json(&v, depth + 1)?);
+        }
+        return Ok(serde_json::Value::Object(map));
+    }
+    if let Ok(seq) = value.cast::<PySequence>() {
+        let len = seq.len()?;
+        let mut items = Vec::with_capacity(len);
+        for index in 0..len {
+            items.push(py_any_to_json(&seq.get_item(index)?, depth + 1)?);
+        }
+        return Ok(serde_json::Value::Array(items));
+    }
+    Err(PyTypeError::new_err(format!(
+        "Unsupported value type {} inside Win32 native descriptor",
+        value.get_type().name()?
+    )))
+}
+
+fn descriptor_to_json_str(descriptor: &Bound<'_, PyAny>) -> PyResult<String> {
+    if let Ok(text) = descriptor.cast::<PyString>() {
+        let raw = text.to_str()?;
+        if raw.len() > MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH {
+            return Err(PyValueError::new_err(format!(
+                "Win32 native descriptor exceeds the {MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH} byte safety limit"
+            )));
+        }
+        return Ok(raw.to_owned());
+    }
+    if descriptor.cast::<PyMapping>().is_ok() {
+        let root = py_any_to_json(descriptor, 0)?;
+        let serialized = serde_json::to_string(&root).map_err(|err| {
+            PyValueError::new_err(format!(
+                "Failed to serialize Win32 native descriptor: {err}"
+            ))
+        })?;
+        if serialized.len() > MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH {
+            return Err(PyValueError::new_err(format!(
+                "Win32 native descriptor exceeds the {MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH} byte safety limit"
+            )));
+        }
+        return Ok(serialized);
+    }
+    Err(PyTypeError::new_err(format!(
+        "Win32 native descriptor must be a JSON str or Mapping, not {}",
+        descriptor.get_type().name()?
+    )))
+}
+
+fn extract_mapping_entries<'py>(
+    obj: &Bound<'py, PyAny>,
+    context: &str,
+) -> PyResult<Vec<(String, Bound<'py, PyAny>)>> {
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut entries = Vec::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let key = k
+                .cast::<PyString>()
+                .map_err(|_| PyTypeError::new_err(format!("{context} keys must be str")))?
+                .to_str()?
+                .to_owned();
+            entries.push((key, v));
+        }
+        return Ok(entries);
+    }
+    let mapping = obj
+        .cast::<PyMapping>()
+        .map_err(|_| PyTypeError::new_err(format!("{context} must be a Mapping")))?;
+    let items = mapping.items()?;
+    let mut entries = Vec::with_capacity(items.len());
+    for pair in items.iter() {
+        let tuple = pair.cast::<PyTuple>()?;
+        let k = tuple.get_item(0)?;
+        let v = tuple.get_item(1)?;
+        let key = k
+            .cast::<PyString>()
+            .map_err(|_| PyTypeError::new_err(format!("{context} keys must be str")))?
+            .to_str()?
+            .to_owned();
+        entries.push((key, v));
+    }
+    Ok(entries)
+}
+
+fn extract_spec_str(val: &Bound<'_, PyAny>, field: &str, limit: usize) -> PyResult<String> {
+    let text = val
+        .cast::<PyString>()
+        .map_err(|_| PyTypeError::new_err(format!("Win32 spec field `{field}` must be str")))?
+        .to_str()?;
+    if text.len() > limit {
+        return Err(PyValueError::new_err(format!(
+            "Win32 spec field `{field}` exceeds the {limit} byte safety limit"
+        )));
+    }
+    Ok(text.to_owned())
+}
+
+fn extract_spec_opt_str(
+    val: &Bound<'_, PyAny>,
+    field: &str,
+    limit: usize,
+) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(extract_spec_str(val, field, limit)?))
+    }
+}
+
+fn extract_spec_opt_descriptor(val: &Bound<'_, PyAny>, field: &str) -> PyResult<Option<String>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        descriptor_to_json_str(val).map(Some).map_err(|err| {
+            PyValueError::new_err(format!("Invalid Win32 spec field `{field}`: {err}"))
+        })
+    }
+}
+
+fn extract_spec_opt_bool(val: &Bound<'_, PyAny>, field: &str) -> PyResult<Option<bool>> {
+    if val.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(parse_bool_strict(val, field)?))
+    }
+}
+
+fn set_once<T>(slot: &mut Option<T>, value: T, field: &str) -> PyResult<()> {
+    if slot.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "Duplicate Win32 specification field `{field}`"
+        )));
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_py_parameter_spec(obj: &Bound<'_, PyAny>) -> PyResult<ParameterSpec> {
+    let entries = extract_mapping_entries(obj, "Win32 parameter specification")?;
+    let mut typ: Option<String> = None;
+    let mut direction: Option<String> = None;
+    let mut nullable: Option<Option<bool>> = None;
+    let mut cleanup: Option<Option<String>> = None;
+    let mut consumes_resource: Option<Option<bool>> = None;
+    let mut resource_cleanup: Option<Option<String>> = None;
+    let mut aggregate_descriptor: Option<Option<String>> = None;
+    let mut pointee_descriptor: Option<Option<String>> = None;
+
+    for (key, value) in entries {
+        match key.as_str() {
+            "type" => set_once(
+                &mut typ,
+                extract_spec_str(&value, "type", MAX_WIN32_NAME_LENGTH)?,
+                "type",
+            )?,
+            "direction" => set_once(
+                &mut direction,
+                extract_spec_str(&value, "direction", MAX_WIN32_NAME_LENGTH)?,
+                "direction",
+            )?,
+            "nullable" => set_once(
+                &mut nullable,
+                extract_spec_opt_bool(&value, "nullable")?,
+                "nullable",
+            )?,
+            "cleanup" => set_once(
+                &mut cleanup,
+                extract_spec_opt_str(&value, "cleanup", MAX_WIN32_NAME_LENGTH)?,
+                "cleanup",
+            )?,
+            "consumesResource" | "consumes_resource" => set_once(
+                &mut consumes_resource,
+                extract_spec_opt_bool(&value, &key)?,
+                "consumes_resource",
+            )?,
+            "resourceCleanup" | "resource_cleanup" => set_once(
+                &mut resource_cleanup,
+                extract_spec_opt_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "resource_cleanup",
+            )?,
+            "aggregateDescriptor" | "aggregate_descriptor" => set_once(
+                &mut aggregate_descriptor,
+                extract_spec_opt_descriptor(&value, &key)?,
+                "aggregate_descriptor",
+            )?,
+            "pointeeDescriptor" | "pointee_descriptor" => set_once(
+                &mut pointee_descriptor,
+                extract_spec_opt_descriptor(&value, &key)?,
+                "pointee_descriptor",
+            )?,
+            unknown => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown Win32 parameter specification field `{unknown}`"
+                )));
+            }
+        }
+    }
+
+    Ok(ParameterSpec {
+        typ: typ.ok_or_else(|| {
+            PyValueError::new_err("Win32 parameter specification is missing required field `type`")
+        })?,
+        direction: direction.ok_or_else(|| {
+            PyValueError::new_err(
+                "Win32 parameter specification is missing required field `direction`",
+            )
+        })?,
+        nullable: nullable.flatten(),
+        cleanup: cleanup.flatten(),
+        consumes_resource: consumes_resource.flatten(),
+        resource_cleanup: resource_cleanup.flatten(),
+        aggregate_descriptor: aggregate_descriptor.flatten(),
+        pointee_descriptor: pointee_descriptor.flatten(),
+    })
+}
+
+fn parse_py_function_spec(obj: &Bound<'_, PyAny>) -> PyResult<FunctionSpec> {
+    let entries = extract_mapping_entries(obj, "Win32 function specification")?;
+    let mut dll: Option<String> = None;
+    let mut entry_point: Option<String> = None;
+    let mut parameters: Option<Vec<ParameterSpec>> = None;
+    let mut return_type: Option<Option<String>> = None;
+    let mut return_cleanup: Option<Option<String>> = None;
+    let mut success_rule: Option<Option<String>> = None;
+    let mut capture_last_error: Option<Option<bool>> = None;
+    let mut calling_convention: Option<Option<String>> = None;
+    let mut return_aggregate_descriptor: Option<Option<String>> = None;
+    let mut call_contract_descriptor: Option<Option<String>> = None;
+
+    for (key, value) in entries {
+        match key.as_str() {
+            "dll" => set_once(
+                &mut dll,
+                extract_spec_str(&value, "dll", MAX_WIN32_NAME_LENGTH)?,
+                "dll",
+            )?,
+            "entryPoint" | "entry_point" => set_once(
+                &mut entry_point,
+                extract_spec_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "entry_point",
+            )?,
+            "parameters" => {
+                if value.is_instance_of::<PyString>()
+                    || value.is_instance_of::<PyBytes>()
+                    || value.is_instance_of::<pyo3::types::PyByteArray>()
+                {
+                    return Err(PyTypeError::new_err(
+                        "Win32 spec field `parameters` must be a sequence of parameter specs",
+                    ));
+                }
+                let seq = value.cast::<PySequence>().map_err(|_| {
+                    PyTypeError::new_err(
+                        "Win32 spec field `parameters` must be a sequence of parameter specs",
+                    )
+                })?;
+                let len = seq.len()?;
+                if len > MAX_WIN32_PARAMETERS {
+                    return Err(PyValueError::new_err(format!(
+                        "Win32 parameter count exceeds the {MAX_WIN32_PARAMETERS} limit"
+                    )));
+                }
+                let mut parsed = Vec::new();
+                parsed
+                    .try_reserve_exact(len)
+                    .map_err(|_| PyMemoryError::new_err("Unable to allocate Win32 parameters"))?;
+                for index in 0..len {
+                    parsed.push(parse_py_parameter_spec(&seq.get_item(index)?)?);
+                }
+                set_once(&mut parameters, parsed, "parameters")?;
+            }
+            "returnType" | "return_type" => set_once(
+                &mut return_type,
+                extract_spec_opt_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "return_type",
+            )?,
+            "returnCleanup" | "return_cleanup" => set_once(
+                &mut return_cleanup,
+                extract_spec_opt_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "return_cleanup",
+            )?,
+            "successRule" | "success_rule" => set_once(
+                &mut success_rule,
+                extract_spec_opt_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "success_rule",
+            )?,
+            "captureLastError" | "capture_last_error" => set_once(
+                &mut capture_last_error,
+                extract_spec_opt_bool(&value, &key)?,
+                "capture_last_error",
+            )?,
+            "callingConvention" | "calling_convention" => set_once(
+                &mut calling_convention,
+                extract_spec_opt_str(&value, &key, MAX_WIN32_NAME_LENGTH)?,
+                "calling_convention",
+            )?,
+            "returnAggregateDescriptor" | "return_aggregate_descriptor" => set_once(
+                &mut return_aggregate_descriptor,
+                extract_spec_opt_descriptor(&value, &key)?,
+                "return_aggregate_descriptor",
+            )?,
+            "callContractDescriptor" | "call_contract_descriptor" => set_once(
+                &mut call_contract_descriptor,
+                extract_spec_opt_descriptor(&value, &key)?,
+                "call_contract_descriptor",
+            )?,
+            unknown => {
+                return Err(PyValueError::new_err(format!(
+                    "Unknown Win32 function specification field `{unknown}`"
+                )));
+            }
+        }
+    }
+
+    Ok(FunctionSpec {
+        dll: dll.ok_or_else(|| {
+            PyValueError::new_err("Win32 function specification is missing required field `dll`")
+        })?,
+        entry_point: entry_point.ok_or_else(|| {
+            PyValueError::new_err(
+                "Win32 function specification is missing required field `entry_point`",
+            )
+        })?,
+        parameters: parameters.unwrap_or_default(),
+        return_type: return_type.flatten(),
+        return_cleanup: return_cleanup.flatten(),
+        success_rule: success_rule.flatten(),
+        capture_last_error: capture_last_error.flatten(),
+        calling_convention: calling_convention.flatten(),
+        return_aggregate_descriptor: return_aggregate_descriptor.flatten(),
+        call_contract_descriptor: call_contract_descriptor.flatten(),
+    })
+}
+
+fn cleanup_name(cleanup: Cleanup) -> &'static str {
+    match cleanup {
+        Cleanup::None => "none",
+        Cleanup::CloseHandle => "closeHandle",
+        Cleanup::RegCloseKey => "regCloseKey",
+        Cleanup::LocalFree => "localFree",
+        Cleanup::GlobalFree => "globalFree",
+        Cleanup::FreeLibrary => "freeLibrary",
+        Cleanup::CloseServiceHandle => "closeServiceHandle",
+        Cleanup::CoTaskMemFree => "coTaskMemFree",
+        Cleanup::CredFree => "credFree",
+    }
+}
+
+fn parse_win32_handle_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
+    let idx = extract_index(value, name)?;
+    if let Ok(unsigned) = idx.extract::<usize>() {
+        return Ok(unsigned);
+    }
+    if let Ok(signed) = idx.extract::<isize>() {
+        return Ok(signed as usize);
+    }
+    Err(PyOverflowError::new_err(format!(
+        "{name}: handle integer does not fit this process pointer width"
+    )))
+}
+
+// ======================================================================
+// DynWin32Resource
+// ======================================================================
+
+/// Owned native Win32 resource handle with deterministic `close()` and `with`
+/// context-manager support. Preserves handle ownership on fallible `close()`
+/// failure so callers can resolve the failure and retry.
+#[pyclass(frozen, module = "dynwinrt.win32")]
+pub(crate) struct DynWin32Resource {
+    inner: ManuallyDrop<Arc<OwnedResource>>,
+}
+
+impl Drop for DynWin32Resource {
+    fn drop(&mut self) {
+        let inner = unsafe { ManuallyDrop::take(&mut self.inner) };
+        drop_detached_if_attached(NativeSend(inner));
+    }
+}
+
+impl DynWin32Resource {
+    pub(crate) fn from_arc(inner: Arc<OwnedResource>) -> Self {
+        Self {
+            inner: ManuallyDrop::new(inner),
+        }
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<OwnedResource> {
+        &self.inner
+    }
+
+    fn close_detached(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = Arc::clone(&*self.inner);
+        py.detach(move || inner.close())
+            .map_err(map_win32_windows_error)
+    }
+}
+
+#[pymethods]
+impl DynWin32Resource {
+    #[getter]
+    fn value(&self) -> usize {
+        self.inner.raw()
+    }
+
+    #[getter]
+    fn closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    #[getter]
+    fn busy(&self) -> bool {
+        self.inner.has_async_leases()
+    }
+
+    #[getter]
+    fn active(&self) -> bool {
+        self.inner.has_active_async_io()
+    }
+
+    #[getter]
+    fn cleanup(&self) -> &'static str {
+        cleanup_name(self.inner.cleanup())
+    }
+
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.close_detached(py)
+    }
+
+    fn __bool__(&self) -> bool {
+        !self.inner.is_closed()
+    }
+
+    fn __enter__(slf: Py<Self>, py: Python<'_>) -> PyResult<Py<Self>> {
+        if slf.borrow(py).inner.is_closed() {
+            return Err(PyRuntimeError::new_err(
+                "This DynWin32Resource has already been closed",
+            ));
+        }
+        Ok(slf)
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: &Bound<'_, PyAny>,
+        exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        match self.close_detached(py) {
+            Ok(()) => Ok(false),
+            Err(cleanup_error) if !exc_value.is_none() => {
+                if let Ok(module) = py.import("dynwinrt.dynwinrt")
+                    && let Ok(append) = module.getattr("_dynwinrt_append_exception_cause")
+                {
+                    let _ = append.call1((exc_value, cleanup_error.value(py)));
+                }
+                Ok(false)
+            }
+            Err(cleanup_error) => Err(cleanup_error),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DynWin32Resource(value={:#x}, cleanup={:?}, closed={})",
+            self.inner.raw(),
+            self.cleanup(),
+            self.inner.is_closed(),
+        )
+    }
+}
+
+// ======================================================================
+// DynWin32NativeStruct & PEP 3118 read-only buffer export
+// ======================================================================
+
+pub(crate) struct NativeAggregateStorage {
+    backing: Arc<NativeAggregateBuffer>,
+    owners: Mutex<BTreeMap<usize, Arc<Win32OwnedBytes>>>,
+    buffer_exports: Arc<AtomicUsize>,
+    /// Atomic RW invocation lease: 0 = idle, > 0 = shared by-value read, -1 = exclusive pointer call.
+    in_flight_calls: AtomicIsize,
+}
+
+impl NativeAggregateStorage {
+    fn from_descriptor(
+        descriptor: &AggregateDescriptor,
+        bytes: Option<&[u8]>,
+    ) -> PyResult<Arc<Self>> {
+        let backing = descriptor.create_buffer(bytes).map_err(map_win32_error)?;
+        Ok(Arc::new(Self {
+            backing,
+            owners: Mutex::new(BTreeMap::new()),
+            buffer_exports: Arc::new(AtomicUsize::new(0)),
+            in_flight_calls: AtomicIsize::new(0),
+        }))
+    }
+
+    fn active_buffer_exports(&self) -> usize {
+        self.buffer_exports.load(Ordering::Acquire)
+    }
+
+    fn ensure_no_buffer_exports(&self, name: &str, action: &str) -> PyResult<()> {
+        let count = self.active_buffer_exports();
+        if count > 0 {
+            return Err(PyBufferError::new_err(format!(
+                "Cannot {action} DynWin32NativeStruct `{name}` while {count} exported memoryview(s) are still active; release all memoryviews and retry"
+            )));
+        }
+        Ok(())
+    }
+
+    fn acquire_shared_guard(
+        self: &Arc<Self>,
+        name: &str,
+        action: &str,
+    ) -> PyResult<AggregateCallLease> {
+        let mut current = self.in_flight_calls.load(Ordering::Acquire);
+        loop {
+            if current < 0 {
+                return Err(PyRuntimeError::new_err(format!(
+                    "Cannot {action} DynWin32NativeStruct `{name}` while an exclusive operation or native Win32 invocation is in flight"
+                )));
+            }
+            let next = current.checked_add(1).ok_or_else(|| {
+                PyRuntimeError::new_err("DynWin32NativeStruct invocation lease count overflow")
+            })?;
+            match self.in_flight_calls.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(AggregateCallLease {
+                        storage: Arc::clone(self),
+                        exclusive: false,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn acquire_exclusive_guard(
+        self: &Arc<Self>,
+        name: &str,
+        action: &str,
+    ) -> PyResult<AggregateCallLease> {
+        self.ensure_no_buffer_exports(name, action)?;
+        if self
+            .in_flight_calls
+            .compare_exchange(0, -1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(PyRuntimeError::new_err(format!(
+                "Cannot {action} DynWin32NativeStruct `{name}` while another operation or native Win32 invocation is in flight"
+            )));
+        }
+        let lease = AggregateCallLease {
+            storage: Arc::clone(self),
+            exclusive: true,
+        };
+        // Re-check buffer exports after publishing exclusive lease.
+        self.ensure_no_buffer_exports(name, action)?;
+        Ok(lease)
+    }
+
+    fn acquire_call_lease(self: &Arc<Self>, exclusive: bool) -> PyResult<AggregateCallLease> {
+        if exclusive {
+            self.acquire_exclusive_guard("aggregate", "pass by pointer")
+        } else {
+            self.acquire_shared_guard("aggregate", "pass by value")
+        }
+    }
+
+    fn reserve_buffer_export(
+        self: &Arc<Self>,
+        descriptor: &AggregateDescriptor,
+    ) -> PyResult<(*mut c_void, usize, Arc<AtomicUsize>)> {
+        if descriptor.contains_pointers() {
+            return Err(PyBufferError::new_err(
+                "raw buffer views are unavailable for pointer-bearing native aggregates",
+            ));
+        }
+        if self.in_flight_calls.load(Ordering::Acquire) < 0 {
+            return Err(PyBufferError::new_err(format!(
+                "Cannot export memoryview of DynWin32NativeStruct `{}` while an exclusive native Win32 invocation is in flight",
+                descriptor.name()
+            )));
+        }
+        self.buffer_exports.fetch_add(1, Ordering::AcqRel);
+        if self.in_flight_calls.load(Ordering::Acquire) < 0 {
+            self.buffer_exports.fetch_sub(1, Ordering::Release);
+            return Err(PyBufferError::new_err(format!(
+                "Cannot export memoryview of DynWin32NativeStruct `{}` while an exclusive native Win32 invocation is in flight",
+                descriptor.name()
+            )));
+        }
+        let ptr = self.backing.lease().as_ptr().cast_mut();
+        Ok((ptr, descriptor.size(), Arc::clone(&self.buffer_exports)))
+    }
+}
+
+struct AggregateCallLease {
+    storage: Arc<NativeAggregateStorage>,
+    exclusive: bool,
+}
+
+impl Drop for AggregateCallLease {
+    fn drop(&mut self) {
+        if self.exclusive {
+            self.storage.in_flight_calls.store(0, Ordering::Release);
+        } else {
+            self.storage.in_flight_calls.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct ExportedWin32StructBuffer {
+    _storage: Arc<NativeAggregateStorage>,
+    exports: Arc<AtomicUsize>,
+    format: CString,
+    shape: ffi::Py_ssize_t,
+    stride: ffi::Py_ssize_t,
+}
+
+struct ExportReserveGuard(Option<Arc<AtomicUsize>>);
+
+impl Drop for ExportReserveGuard {
+    fn drop(&mut self) {
+        if let Some(exports) = self.0.take() {
+            exports.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+fn resolve_field_index(
+    descriptor: &AggregateDescriptor,
+    field: &Bound<'_, PyAny>,
+) -> PyResult<usize> {
+    if let Ok(name) = field.cast::<PyString>() {
+        let name_str = name.to_str()?;
+        return descriptor.field_index(name_str).ok_or_else(|| {
+            PyKeyError::new_err(format!(
+                "Native struct `{}` has no field `{name_str}`",
+                descriptor.name()
+            ))
+        });
+    }
+    let idx = extract_index(field, "field")?.extract::<isize>()?;
+    let len = descriptor.fields().len() as isize;
+    let normalized = if idx < 0 { idx + len } else { idx };
+    if normalized < 0 || normalized >= len {
+        return Err(PyIndexError::new_err(format!(
+            "Native struct `{}` field index {idx} out of range (len {len})",
+            descriptor.name()
+        )));
+    }
+    Ok(normalized as usize)
+}
+
+fn read_scalar_element(
+    py: Python<'_>,
+    backing: &NativeAggregateBuffer,
+    kind: &FieldKind,
+    offset: usize,
+    field_name: &str,
+) -> PyResult<Py<PyAny>> {
+    let val: Py<PyAny> = match kind {
+        FieldKind::I8 => i8::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::U8 => u8::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::I16 => i16::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::U16 => u16::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::I32 => i32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::U32 => u32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::I64 => i64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::U64 => u64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::Isize => isize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::Usize => usize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::F32 => f32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::F64 => f64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::Guid => {
+            let raw: [u8; 16] = backing.read(offset).map_err(map_win32_error)?;
+            Py::new(py, WinGUID(guid_from_le_bytes(raw)))?.into_any()
+        }
+        FieldKind::Handle {
+            cleanup: Cleanup::None,
+        } => usize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+            .into_pyobject(py)?
+            .into_any()
+            .unbind(),
+        FieldKind::Handle { .. } => {
+            return Err(PyTypeError::new_err(format!(
+                "Owned handle field `{field_name}` must be retrieved with take_result_resource()"
+            )));
+        }
+        FieldKind::Pointer => {
+            return Err(PyTypeError::new_err(format!(
+                "Pointer field `{field_name}` cannot be read as a raw address through safe get_field()"
+            )));
+        }
+        FieldKind::Struct { .. } | FieldKind::Union { .. } => {
+            return Err(PyTypeError::new_err(format!(
+                "Nested aggregate field `{field_name}` is not a scalar field"
+            )));
+        }
+    };
+    Ok(val)
+}
+
+fn guid_from_le_bytes(raw: [u8; 16]) -> GUID {
+    let data1 = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    let data2 = u16::from_le_bytes([raw[4], raw[5]]);
+    let data3 = u16::from_le_bytes([raw[6], raw[7]]);
+    let mut data4 = [0u8; 8];
+    data4.copy_from_slice(&raw[8..16]);
+    GUID::from_values(data1, data2, data3, data4)
+}
+
+fn guid_to_le_bytes(guid: GUID) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&guid.data1.to_le_bytes());
+    out[4..6].copy_from_slice(&guid.data2.to_le_bytes());
+    out[6..8].copy_from_slice(&guid.data3.to_le_bytes());
+    out[8..16].copy_from_slice(&guid.data4);
+    out
+}
+
+fn stage_scalar_bytes(
+    kind: &FieldKind,
+    value: &Bound<'_, PyAny>,
+    field_name: &str,
+) -> PyResult<Vec<u8>> {
+    Ok(match kind {
+        FieldKind::I8 => parse_i8(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::U8 => parse_u8(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::I16 => parse_i16(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::U16 => parse_u16(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::I32 => parse_i32(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::U32 => parse_u32(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::I64 => parse_i64(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::U64 => parse_u64(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::Isize => parse_isize(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::Usize => parse_usize(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::F32 => parse_f32_strict(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::F64 => parse_f64_strict(value, field_name)?.to_le_bytes().to_vec(),
+        FieldKind::Guid => guid_to_le_bytes(parse_guid(value, field_name)?).to_vec(),
+        FieldKind::Handle {
+            cleanup: Cleanup::None,
+        } => {
+            if let Ok(res) = value.cast::<DynWin32Resource>() {
+                if res.get().inner.is_closed() {
+                    return Err(PyValueError::new_err(format!(
+                        "{field_name}: cannot write a closed DynWin32Resource into a handle field"
+                    )));
+                }
+                res.get().inner.raw().to_le_bytes().to_vec()
+            } else {
+                parse_win32_handle_int(value, field_name)?
+                    .to_le_bytes()
+                    .to_vec()
+            }
+        }
+        FieldKind::Handle { .. } => {
+            return Err(PyTypeError::new_err(format!(
+                "Owned handle field `{field_name}` cannot be overwritten via set_field()"
+            )));
+        }
+        FieldKind::Pointer => {
+            return Err(PyTypeError::new_err(format!(
+                "Pointer field `{field_name}` must be set via set_pointer_field()"
+            )));
+        }
+        FieldKind::Struct { .. } | FieldKind::Union { .. } => {
+            return Err(PyTypeError::new_err(format!(
+                "Nested aggregate field `{field_name}` cannot be written via scalar set_field()"
+            )));
+        }
+    })
+}
+
+fn field_value_to_py(py: Python<'_>, value: FieldValue) -> PyResult<Py<PyAny>> {
+    Ok(match value {
+        FieldValue::I8(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::U8(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::I16(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::U16(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::I32(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::U32(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::I64(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::U64(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::Isize(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::Usize(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::F32(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::F64(v) => v.into_pyobject(py)?.into_any().unbind(),
+        FieldValue::Guid(raw) => Py::new(py, WinGUID(guid_from_le_bytes(raw)))?.into_any(),
+    })
+}
+
+/// Caller-owned native Win32 struct or union storage validated against an
+/// immutable [`AggregateDescriptor`] with O(1) indexed and cached named field
+/// codecs, inline UTF-16 helpers, and read-only PEP 3118 buffer export.
+#[pyclass(frozen, module = "dynwinrt.win32")]
+pub(crate) struct DynWin32NativeStruct {
+    descriptor: Arc<AggregateDescriptor>,
+    storage: ManuallyDrop<Arc<NativeAggregateStorage>>,
+}
+
+impl Drop for DynWin32NativeStruct {
+    fn drop(&mut self) {
+        let storage = unsafe { ManuallyDrop::take(&mut self.storage) };
+        drop_detached_if_attached(NativeSend(storage));
+    }
+}
+
+impl DynWin32NativeStruct {
+    fn from_parts(
+        descriptor: Arc<AggregateDescriptor>,
+        storage: Arc<NativeAggregateStorage>,
+    ) -> Self {
+        Self {
+            descriptor,
+            storage: ManuallyDrop::new(storage),
+        }
+    }
+
+    fn storage_arc(&self) -> &Arc<NativeAggregateStorage> {
+        &self.storage
+    }
+
+    fn verify_descriptor(&self, descriptor_json: &str) -> PyResult<()> {
+        if self.descriptor.raw_descriptor() == descriptor_json {
+            Ok(())
+        } else {
+            Err(PyTypeError::new_err("native aggregate type mismatch"))
+        }
+    }
+
+    fn field_at_checked(&self, field: &Bound<'_, PyAny>) -> PyResult<(usize, &FieldDescriptor)> {
+        let index = resolve_field_index(&self.descriptor, field)?;
+        let meta = self.descriptor.field_at(index).map_err(map_win32_error)?;
+        Ok((index, meta))
+    }
+}
+
+#[pymethods]
+impl DynWin32NativeStruct {
+    #[new]
+    #[pyo3(signature = (descriptor, data = None))]
+    fn py_new(
+        py: Python<'_>,
+        descriptor: &Bound<'_, PyAny>,
+        data: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let raw_descriptor = descriptor_to_json_str(descriptor)?;
+        let parsed = AggregateDescriptor::cached(&raw_descriptor).map_err(map_win32_error)?;
+        let snapshot = data
+            .map(|buf| {
+                snapshot_readonly_buffer(
+                    py,
+                    buf,
+                    "DynWin32NativeStruct data",
+                    dynwinrt::win32::MAX_NATIVE_AGGREGATE_SIZE,
+                )
+            })
+            .transpose()?;
+        let storage = NativeAggregateStorage::from_descriptor(
+            &parsed,
+            snapshot.as_ref().map(AlignedSnapshot::as_bytes),
+        )?;
+        Ok(Self::from_parts(parsed, storage))
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        self.descriptor.name()
+    }
+
+    #[getter]
+    fn descriptor(&self) -> &str {
+        self.descriptor.raw_descriptor()
+    }
+
+    #[getter]
+    fn byte_size(&self) -> usize {
+        self.descriptor.size()
+    }
+
+    #[getter]
+    fn alignment(&self) -> usize {
+        self.descriptor.alignment()
+    }
+
+    #[getter]
+    fn contains_pointers(&self) -> bool {
+        self.descriptor.contains_pointers()
+    }
+
+    #[getter]
+    fn active_buffer_exports(&self) -> usize {
+        self.storage.active_buffer_exports()
+    }
+
+    #[getter]
+    fn field_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.descriptor.fields().iter().map(|f| f.name.as_str()))
+    }
+
+    fn field_index(&self, name: &str) -> PyResult<usize> {
+        self.descriptor.field_index(name).ok_or_else(|| {
+            PyKeyError::new_err(format!(
+                "Native struct `{}` has no field `{name}`",
+                self.descriptor.name()
+            ))
+        })
+    }
+
+    fn get_field(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let (index, meta) = self.field_at_checked(field)?;
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.descriptor.name(), "read")?;
+        if meta.count == 1 {
+            if matches!(
+                meta.kind,
+                FieldKind::I8
+                    | FieldKind::U8
+                    | FieldKind::I16
+                    | FieldKind::U16
+                    | FieldKind::I32
+                    | FieldKind::U32
+                    | FieldKind::I64
+                    | FieldKind::U64
+                    | FieldKind::Isize
+                    | FieldKind::Usize
+                    | FieldKind::F32
+                    | FieldKind::F64
+                    | FieldKind::Guid
+            ) {
+                let value = self
+                    .descriptor
+                    .read_scalar_at(&self.storage.backing, index)
+                    .map_err(map_win32_error)?;
+                return field_value_to_py(py, value);
+            }
+            return read_scalar_element(
+                py,
+                &self.storage.backing,
+                &meta.kind,
+                meta.offset,
+                &meta.name,
+            );
+        }
+        let mut items = Vec::with_capacity(meta.count);
+        for i in 0..meta.count {
+            let elem_offset = meta
+                .offset
+                .checked_add(i * meta.element_size)
+                .ok_or_else(|| PyOverflowError::new_err("native field offset overflow"))?;
+            items.push(read_scalar_element(
+                py,
+                &self.storage.backing,
+                &meta.kind,
+                elem_offset,
+                &meta.name,
+            )?);
+        }
+        Ok(PyTuple::new(py, items)?.into_any().unbind())
+    }
+
+    fn set_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        // Stage and validate all Python coercions outside storage locks.
+        let staged = if meta.count == 1 {
+            stage_scalar_bytes(&meta.kind, value, &meta.name)?
+        } else {
+            if value.is_instance_of::<PyString>() {
+                return Err(PyTypeError::new_err(format!(
+                    "Array field `{}` requires a sequence of {} elements (use write_utf16_field for UTF-16 strings)",
+                    meta.name, meta.count
+                )));
+            }
+            let seq = value.cast::<PySequence>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "Array field `{}` requires a sequence of {} elements",
+                    meta.name, meta.count
+                ))
+            })?;
+            let len = seq.len()?;
+            if len != meta.count {
+                return Err(PyValueError::new_err(format!(
+                    "Array field `{}` expects {} elements, got {len}",
+                    meta.name, meta.count
+                )));
+            }
+            let mut bytes = Vec::with_capacity(meta.count * meta.element_size);
+            for i in 0..meta.count {
+                let item = seq.get_item(i)?;
+                bytes.extend_from_slice(&stage_scalar_bytes(&meta.kind, &item, &meta.name)?);
+            }
+            bytes
+        };
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+        self.storage
+            .backing
+            .write(meta.offset, &staged)
+            .map_err(map_win32_error)
+    }
+
+    fn set_bool32_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (index, meta) = self.field_at_checked(field)?;
+        let flag = parse_bool_strict(value, &meta.name)?;
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+        self.descriptor
+            .write_bool32_at(&self.storage.backing, index, flag)
+            .map_err(map_win32_error)
+    }
+
+    fn set_pointer_field(
+        &self,
+        field: &Bound<'_, PyAny>,
+        pointer: Option<&DynWin32Value>,
+    ) -> PyResult<()> {
+        let (index, meta) = self.field_at_checked(field)?;
+        let _ = self
+            .descriptor
+            .pointer_field_at(index)
+            .map_err(map_win32_error)?;
+        let offset = meta.offset;
+        let (bits, retained): (usize, Option<Arc<Win32OwnedBytes>>) = match pointer {
+            None => (0, None),
+            Some(val) => match (&*val.value, &val.owner) {
+                (dynwinrt::win32::Value::Null, _) => (0, None),
+                (dynwinrt::win32::Value::Pointer(ptr), _) if ptr.is_null() => (0, None),
+                (
+                    dynwinrt::win32::Value::Pointer(ptr),
+                    Some(Win32ValueOwner::OwnedBytes(owned)),
+                ) => (*ptr as usize, Some(Arc::clone(owned))),
+                (dynwinrt::win32::Value::Pointer(_), _) => {
+                    return Err(PyValueError::new_err(
+                        "native struct pointer fields require retained read-only buffer or string storage (or None)",
+                    ));
+                }
+                _ => {
+                    return Err(PyTypeError::new_err(
+                        "native struct pointer field value is not a data pointer",
+                    ));
+                }
+            },
+        };
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+        let mut owners = self
+            .storage
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        self.descriptor
+            .write_pointer_bits_at(&self.storage.backing, index, bits)
+            .map_err(map_win32_error)?;
+        owners.remove(&offset);
+        if let Some(retained) = retained {
+            owners.insert(offset, retained);
+        }
+        Ok(())
+    }
+
+    fn get_result_u32(&self, field: &Bound<'_, PyAny>) -> PyResult<u32> {
+        let (index, _) = self.field_at_checked(field)?;
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.descriptor.name(), "read")?;
+        self.descriptor
+            .read_result_u32_at(&self.storage.backing, index)
+            .map_err(map_win32_error)
+    }
+
+    fn take_result_resource(
+        &self,
+        field: &Bound<'_, PyAny>,
+        cleanup: &str,
+    ) -> PyResult<Option<DynWin32Resource>> {
+        let (index, meta) = self.field_at_checked(field)?;
+        let parsed_cleanup = descriptor::parse_cleanup(cleanup).map_err(|_| {
+            PyValueError::new_err(format!(
+                "native field `{}` does not have cleanup `{cleanup}`",
+                meta.name
+            ))
+        })?;
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "take resource from")?;
+        self.descriptor
+            .take_result_resource_at(&self.storage.backing, index, parsed_cleanup, cleanup)
+            .map(|res| res.map(DynWin32Resource::from_arc))
+            .map_err(map_win32_error)
+    }
+
+    fn prepare_call(&self, py: Python<'_>) -> PyResult<()> {
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "prepare")?;
+        let backing = Arc::clone(&self.storage.backing);
+        py.detach(move || backing.prepare())
+            .map_err(map_win32_error)
+    }
+
+    fn read_utf16_field(&self, field: &Bound<'_, PyAny>) -> PyResult<String> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        if meta.kind != FieldKind::U16 || meta.count == 0 {
+            return Err(PyTypeError::new_err(format!(
+                "read_utf16_field() requires a u16 field, got `{}`",
+                meta.name
+            )));
+        }
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.descriptor.name(), "read")?;
+        let mut units = Vec::with_capacity(meta.count);
+        for i in 0..meta.count {
+            let raw: [u8; 2] = self
+                .storage
+                .backing
+                .read(meta.offset + i * 2)
+                .map_err(map_win32_error)?;
+            let code_unit = u16::from_le_bytes(raw);
+            if code_unit == 0 {
+                break;
+            }
+            units.push(code_unit);
+        }
+        String::from_utf16(&units).map_err(|_| {
+            PyValueError::new_err(format!(
+                "Field `{}` contains ill-formed UTF-16 data",
+                meta.name
+            ))
+        })
+    }
+
+    fn write_utf16_field(&self, field: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        if meta.kind != FieldKind::U16 || meta.count == 0 {
+            return Err(PyTypeError::new_err(format!(
+                "write_utf16_field() requires a u16 field, got `{}`",
+                meta.name
+            )));
+        }
+        if text.contains('\0') {
+            return Err(PyValueError::new_err(format!(
+                "write_utf16_field(`{}`): string must not contain embedded NUL characters",
+                meta.name
+            )));
+        }
+        let units: Vec<u16> = text.encode_utf16().collect();
+        if units.len() >= meta.count {
+            return Err(PyValueError::new_err(format!(
+                "write_utf16_field(`{}`): {} UTF-16 code units exceed capacity {} (1 unit reserved for NUL terminator)",
+                meta.name,
+                units.len(),
+                meta.count - 1
+            )));
+        }
+        let mut bytes = vec![0u8; meta.count * 2];
+        for (i, unit) in units.into_iter().enumerate() {
+            bytes[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+        self.storage
+            .backing
+            .write(meta.offset, &bytes)
+            .map_err(map_win32_error)
+    }
+
+    fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.descriptor.name(), "read")?;
+        let bytes = self
+            .descriptor
+            .read_bytes(&self.storage.backing)
+            .map_err(map_win32_error)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn clone(&self) -> PyResult<Self> {
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.descriptor.name(), "clone")?;
+        let bytes = self
+            .descriptor
+            .read_bytes(&self.storage.backing)
+            .map_err(map_win32_error)?;
+        let storage = NativeAggregateStorage::from_descriptor(&self.descriptor, Some(&bytes))?;
+        Ok(Self::from_parts(Arc::clone(&self.descriptor), storage))
+    }
+
+    fn __getitem__(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.get_field(py, field)
+    }
+
+    fn __setitem__(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        self.set_field(field, value)
+    }
+
+    fn __len__(&self) -> usize {
+        self.descriptor.size()
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __exit__(
+        &self,
+        py: Python<'_>,
+        _exc_type: &Bound<'_, PyAny>,
+        exc_value: &Bound<'_, PyAny>,
+        _traceback: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        if self.descriptor.pointer_layout().fields().is_empty() {
+            return Ok(false);
+        }
+        match self.prepare_call(py) {
+            Ok(()) => Ok(false),
+            Err(cleanup_error) if !exc_value.is_none() => {
+                if let Ok(module) = py.import("dynwinrt.dynwinrt")
+                    && let Ok(append) = module.getattr("_dynwinrt_append_exception_cause")
+                {
+                    let _ = append.call1((exc_value, cleanup_error.value(py)));
+                }
+                Ok(false)
+            }
+            Err(cleanup_error) => Err(cleanup_error),
+        }
+    }
+
+    unsafe fn __getbuffer__(
+        slf: Bound<'_, Self>,
+        view: *mut ffi::Py_buffer,
+        flags: c_int,
+    ) -> PyResult<()> {
+        if view.is_null() {
+            return Err(PyBufferError::new_err("null Py_buffer pointer"));
+        }
+        unsafe {
+            (*view).obj = ptr::null_mut();
+            (*view).internal = ptr::null_mut();
+        }
+        if (flags & ffi::PyBUF_WRITABLE) != 0 {
+            return Err(PyBufferError::new_err(
+                "DynWin32NativeStruct buffer is read-only; writable views are not supported",
+            ));
+        }
+
+        let this = slf.get();
+        let (buf_ptr, total_bytes, exports) =
+            this.storage_arc().reserve_buffer_export(&this.descriptor)?;
+        let mut reserve = ExportReserveGuard(Some(exports));
+
+        let byte_len = ffi::Py_ssize_t::try_from(total_bytes)
+            .map_err(|_| PyBufferError::new_err("DynWin32NativeStruct size exceeds Py_ssize_t"))?;
+        let format = CString::new("B").expect("valid format");
+        let exports = reserve.0.take().expect("buffer export reserved");
+        let exported = Box::new(ExportedWin32StructBuffer {
+            _storage: Arc::clone(this.storage_arc()),
+            exports,
+            format,
+            shape: byte_len,
+            stride: 1,
+        });
+        let raw = Box::into_raw(exported);
+
+        let shape_ptr = if (flags & ffi::PyBUF_ND) == ffi::PyBUF_ND {
+            unsafe { ptr::addr_of_mut!((*raw).shape) }
+        } else {
+            ptr::null_mut()
+        };
+        let strides_ptr = if (flags & ffi::PyBUF_STRIDES) == ffi::PyBUF_STRIDES {
+            unsafe { ptr::addr_of_mut!((*raw).stride) }
+        } else {
+            ptr::null_mut()
+        };
+        let format_ptr = if (flags & ffi::PyBUF_FORMAT) == ffi::PyBUF_FORMAT {
+            unsafe { (*raw).format.as_ptr().cast_mut() }
+        } else {
+            ptr::null_mut()
+        };
+
+        unsafe {
+            let exporter = slf.as_ptr();
+            ffi::Py_INCREF(exporter);
+            (*view).buf = buf_ptr;
+            (*view).obj = exporter;
+            (*view).len = byte_len;
+            (*view).itemsize = 1;
+            (*view).readonly = 1;
+            (*view).ndim = 1;
+            (*view).format = format_ptr;
+            (*view).shape = shape_ptr;
+            (*view).strides = strides_ptr;
+            (*view).suboffsets = ptr::null_mut();
+            (*view).internal = raw.cast::<c_void>();
+        }
+        Ok(())
+    }
+
+    unsafe fn __releasebuffer__(&self, view: *mut ffi::Py_buffer) {
+        if view.is_null() {
+            return;
+        }
+        let internal = unsafe { (*view).internal };
+        if internal.is_null() {
+            return;
+        }
+        unsafe {
+            (*view).internal = ptr::null_mut();
+            (*view).shape = ptr::null_mut();
+            (*view).strides = ptr::null_mut();
+            (*view).format = ptr::null_mut();
+            let exported = Box::from_raw(internal.cast::<ExportedWin32StructBuffer>());
+            exported.exports.fetch_sub(1, Ordering::Release);
+            drop(exported);
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DynWin32NativeStruct(name={:?}, byte_size={}, alignment={})",
+            self.descriptor.name(),
+            self.descriptor.size(),
+            self.descriptor.alignment(),
+        )
+    }
+}
+
+// ======================================================================
+// DynWin32Value
+// ======================================================================
+
+pub(crate) enum Win32ValueOwner {
+    OwnedBytes(Arc<Win32OwnedBytes>),
+    PointerSlot {
+        inner: Arc<Win32OwnedBytes>,
+        slot: Arc<usize>,
+    },
+    WritableBuffer {
+        buffer: Py<PyAny>,
+        alignment: usize,
+        nullable: bool,
+    },
+    UnsafeBuffer {
+        buffer: Py<PyAny>,
+    },
+    Aggregate(Arc<NativeAggregateStorage>),
+    Com(Py<DynComValue>),
+}
+
+/// Typed flat Win32 ABI value carrier retaining any backing storage, buffer
+/// pin reference, aggregate storage, or managed COM reference needed across
+/// native dispatch.
+#[pyclass(frozen, module = "dynwinrt.win32")]
+pub(crate) struct DynWin32Value {
+    pub(crate) value: ManuallyDrop<dynwinrt::win32::Value>,
+    pub(crate) owner: Option<Win32ValueOwner>,
+}
+
+impl Drop for DynWin32Value {
+    fn drop(&mut self) {
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        if matches!(
+            value,
+            dynwinrt::win32::Value::Resource(_) | dynwinrt::win32::Value::AggregatePointer(_)
+        ) {
+            drop_detached_if_attached(NativeSend(value));
+        }
+    }
+}
+
+impl DynWin32Value {
+    fn plain(value: dynwinrt::win32::Value) -> Self {
+        Self {
+            value: ManuallyDrop::new(value),
+            owner: None,
+        }
+    }
+
+    fn with_owner(value: dynwinrt::win32::Value, owner: Option<Win32ValueOwner>) -> Self {
+        Self {
+            value: ManuallyDrop::new(value),
+            owner,
+        }
+    }
+}
+
+#[pymethods]
+impl DynWin32Value {
+    fn __repr__(&self) -> String {
+        format!("DynWin32Value({:?})", &*self.value)
+    }
+}
+
+// ======================================================================
+// DynWin32CallResult & DynWin32Function
+// ======================================================================
+
+/// Structured result returned by `DynWin32Function.invoke()` and
+/// `invoke_with_subsystem()`.
+#[pyclass(frozen, module = "dynwinrt.win32.abi")]
+pub(crate) struct DynWin32CallResult {
+    return_value: ManuallyDrop<Option<dynwinrt::win32::Value>>,
+    outputs: ManuallyDrop<Vec<dynwinrt::win32::Value>>,
+    last_error: Option<u32>,
+    succeeded: bool,
+}
+
+impl Drop for DynWin32CallResult {
+    fn drop(&mut self) {
+        let return_value = unsafe { ManuallyDrop::take(&mut self.return_value) };
+        let outputs = unsafe { ManuallyDrop::take(&mut self.outputs) };
+        let has_native_owner = matches!(
+            &return_value,
+            Some(dynwinrt::win32::Value::Resource(_) | dynwinrt::win32::Value::AggregatePointer(_))
+        ) || outputs.iter().any(|v| {
+            matches!(
+                v,
+                dynwinrt::win32::Value::Resource(_) | dynwinrt::win32::Value::AggregatePointer(_)
+            )
+        });
+        if has_native_owner {
+            drop_detached_if_attached(NativeSend((return_value, outputs)));
+        }
+    }
+}
+
+impl DynWin32CallResult {
+    fn from_core(result: dynwinrt::win32::CallResult) -> Self {
+        Self {
+            return_value: ManuallyDrop::new(result.return_value),
+            outputs: ManuallyDrop::new(result.outputs),
+            last_error: result.last_error,
+            succeeded: result.succeeded,
+        }
+    }
+}
+
+#[pymethods]
+impl DynWin32CallResult {
+    #[getter]
+    fn return_value(&self) -> Option<DynWin32Value> {
+        (*self.return_value).clone().map(DynWin32Value::plain)
+    }
+
+    #[getter]
+    fn outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let mut items = Vec::with_capacity(self.outputs.len());
+        for value in self.outputs.iter() {
+            items.push(Py::new(py, DynWin32Value::plain(value.clone()))?);
+        }
+        PyTuple::new(py, items)
+    }
+
+    #[getter]
+    fn last_error(&self) -> Option<u32> {
+        self.last_error
+    }
+
+    #[getter]
+    fn succeeded(&self) -> bool {
+        self.succeeded
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DynWin32CallResult(succeeded={}, outputs={}, last_error={:?})",
+            self.succeeded,
+            self.outputs.len(),
+            self.last_error,
+        )
+    }
+}
+
+/// Immutable compiled flat Win32 native call plan (`dynwinrt.win32.abi`).
+///
+/// All `invoke*` methods release the Python GIL (`py.detach(...)`) while
+/// executing native Win32 syscalls and pin writable Python buffers via
+/// `PyBuffer` across the detached call boundary.
+#[pyclass(frozen, module = "dynwinrt.win32.abi")]
+pub(crate) struct DynWin32Function {
+    plan: Arc<CallPlan>,
+    return_type: Option<dynwinrt::win32::Type>,
+    has_return_aggregate: bool,
+    capture_last_error: bool,
+    return_delivery_guaranteed: bool,
+}
+
+impl DynWin32Function {
+    pub(crate) fn bind_from_py(py: Python<'_>, spec: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let core_spec = parse_py_function_spec(spec)?;
+        let parsed = descriptor::parse_function_spec(core_spec).map_err(map_win32_error)?;
+        let return_type = parsed.plan_spec.return_type;
+        let has_return_aggregate = parsed.plan_spec.return_aggregate.is_some();
+        let capture_last_error = parsed.plan_spec.capture_last_error;
+        let return_delivery_guaranteed = parsed.return_delivery_guaranteed;
+        let plan = py
+            .detach(move || unsafe { parsed.bind() })
+            .map_err(map_win32_error)?;
+        Ok(Self {
+            plan,
+            return_type,
+            has_return_aggregate,
+            capture_last_error,
+            return_delivery_guaranteed,
+        })
+    }
+
+    fn context_prefix(&self) -> String {
+        format!(
+            "DynWin32Function {}!{}: ",
+            self.plan.dll(),
+            self.plan.entry_point()
+        )
+    }
+
+    fn validate_direct_scalar_plan(
+        &self,
+        method: &str,
+        expected_return: Option<dynwinrt::win32::Type>,
+        expected_label: &str,
+    ) -> PyResult<()> {
+        if self.plan.output_count() != 0 {
+            return Err(PyValueError::new_err(format!(
+                "{}{method} requires a zero-output Win32 function plan (found {} outputs)",
+                self.context_prefix(),
+                self.plan.output_count(),
+            )));
+        }
+        if self.capture_last_error {
+            return Err(PyValueError::new_err(format!(
+                "{}{method} cannot be used when capture_last_error is enabled; use invoke() to inspect last_error",
+                self.context_prefix(),
+            )));
+        }
+        if self.has_return_aggregate || self.return_type != expected_return {
+            return Err(PyValueError::new_err(format!(
+                "{}{method} requires a {expected_label} return type",
+                self.context_prefix(),
+            )));
+        }
+        if !self.return_delivery_guaranteed {
+            return Err(PyValueError::new_err(format!(
+                "{}{method} requires a call contract that guarantees direct scalar return delivery; use invoke() instead",
+                self.context_prefix(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn extract_args<'py>(
+        args: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Vec<PyRef<'py, DynWin32Value>>> {
+        let Some(args) = args else {
+            return Ok(Vec::new());
+        };
+        if args.is_instance_of::<PyString>()
+            || args.is_instance_of::<PyBytes>()
+            || args.is_instance_of::<pyo3::types::PyByteArray>()
+        {
+            return Err(PyTypeError::new_err(
+                "Win32 invocation arguments must be a sequence of DynWin32Value",
+            ));
+        }
+        let seq = args.cast::<PySequence>().map_err(|_| {
+            PyTypeError::new_err("Win32 invocation arguments must be a sequence of DynWin32Value")
+        })?;
+        let len = seq.len()?;
+        if len > MAX_WIN32_PARAMETERS {
+            return Err(PyValueError::new_err(format!(
+                "Win32 argument count exceeds the {MAX_WIN32_PARAMETERS} limit"
+            )));
+        }
+        let mut extracted = Vec::with_capacity(len);
+        for index in 0..len {
+            let item = seq.get_item(index)?;
+            let borrowed = item.extract::<PyRef<'py, DynWin32Value>>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "Win32 argument {index} must be DynWin32Value, not {}",
+                    item.get_type()
+                        .name()
+                        .map_or_else(|_| "unknown".to_string(), |n| n.to_string())
+                ))
+            })?;
+            extracted.push(borrowed);
+        }
+        Ok(extracted)
+    }
+
+    fn invoke_core(
+        &self,
+        py: Python<'_>,
+        args: Option<&Bound<'_, PyAny>>,
+        subsystem: Option<(
+            Arc<dynwinrt::win32::subsystem::SubsystemContext>,
+            SubsystemKind,
+        )>,
+    ) -> PyResult<dynwinrt::win32::CallResult> {
+        let arg_refs = Self::extract_args(args)?;
+
+        // Fast path: pure scalar/handle/resource arguments with zero owners.
+        if !arg_refs.iter().any(|v| v.owner.is_some()) {
+            let values: Vec<dynwinrt::win32::Value> =
+                arg_refs.iter().map(|v| (*v.value).clone()).collect();
+            drop(arg_refs);
+            let plan = Arc::clone(&self.plan);
+            let outcome = py.detach(move || {
+                let _sub_guard = match &subsystem {
+                    Some((ctx, kind)) => match ctx.call_guard(*kind) {
+                        Ok(guard) => Some(guard),
+                        Err(err) => return Err(Err(err)),
+                    },
+                    None => None,
+                };
+                unsafe { plan.invoke(&values) }.map_err(Ok)
+            });
+            return match outcome {
+                Ok(result) => Ok(result),
+                Err(Ok(call_err)) => Err(raise_call_error(py, &self.context_prefix(), call_err)),
+                Err(Err(sub_err)) => Err(map_win32_error(sub_err)),
+            };
+        }
+
+        // General path: pin writable/unsafe PyBuffers, pin COM inputs, retain
+        // owned byte/string Arcs, and acquire atomic aggregate call leases
+        // BEFORE dropping all PyRef borrows and detaching from Python.
+        let mut pinned_buffers: Vec<PyBufferGuard<'_>> = Vec::new();
+        let mut retained_bytes: Vec<Arc<Win32OwnedBytes>> = Vec::new();
+        let mut retained_slots: Vec<Arc<usize>> = Vec::new();
+        let mut aggregate_leases: Vec<AggregateCallLease> = Vec::new();
+        let mut seen_aggregates: Vec<usize> = Vec::new();
+        let mut by_value_aggregates: Vec<(usize, Arc<NativeAggregateBuffer>)> = Vec::new();
+        let mut com_pins: Vec<(RawComPtr, ComInvocationPin, OwnedContextSlot)> = Vec::new();
+        let mut values: Vec<dynwinrt::win32::Value> = Vec::with_capacity(arg_refs.len());
+
+        for (index, arg) in arg_refs.iter().enumerate() {
+            match &arg.owner {
+                None => {
+                    values.push((*arg.value).clone());
+                }
+                Some(Win32ValueOwner::OwnedBytes(owned)) => {
+                    retained_bytes.push(Arc::clone(owned));
+                    values.push((*arg.value).clone());
+                }
+                Some(Win32ValueOwner::PointerSlot { inner, slot }) => {
+                    retained_bytes.push(Arc::clone(inner));
+                    retained_slots.push(Arc::clone(slot));
+                    values.push((*arg.value).clone());
+                }
+                Some(Win32ValueOwner::WritableBuffer {
+                    buffer,
+                    alignment,
+                    nullable,
+                }) => {
+                    let (ptr, guard) = pin_writable_buffer(
+                        buffer.bind(py),
+                        "writable_data_pointer()",
+                        *alignment,
+                        *nullable,
+                    )?;
+                    pinned_buffers.push(guard);
+                    values.push(dynwinrt::win32::Value::Pointer(ptr));
+                }
+                Some(Win32ValueOwner::UnsafeBuffer { buffer }) => {
+                    let (ptr, guard) = pin_any_buffer(buffer.bind(py), "raw_pointer()")?;
+                    pinned_buffers.push(guard);
+                    values.push(dynwinrt::win32::Value::Pointer(ptr));
+                }
+                Some(Win32ValueOwner::Aggregate(storage)) => {
+                    let identity = Arc::as_ptr(storage) as usize;
+                    if seen_aggregates.contains(&identity) {
+                        return Err(PyValueError::new_err(
+                            "the same native aggregate cannot occupy multiple parameters in one call",
+                        ));
+                    }
+                    seen_aggregates.push(identity);
+                    let exclusive =
+                        matches!(&*arg.value, dynwinrt::win32::Value::AggregatePointer(_));
+                    aggregate_leases.push(storage.acquire_call_lease(exclusive)?);
+                    if matches!(&*arg.value, dynwinrt::win32::Value::Aggregate { .. }) {
+                        by_value_aggregates.push((index, Arc::clone(&storage.backing)));
+                    }
+                    values.push((*arg.value).clone());
+                }
+                Some(Win32ValueOwner::Com(com_obj)) => {
+                    let (raw_ptr, pin, slot) = com_obj
+                        .bind(py)
+                        .get()
+                        .pin_receiver_with_context("DynWin32Function.invoke()")?;
+                    com_pins.push((RawComPtr(raw_ptr), pin, slot));
+                    values.push(dynwinrt::win32::Value::Pointer(raw_ptr));
+                }
+            }
+        }
+
+        // Drop all PyRef borrows before detaching from Python; backing storage
+        // remains alive via `retained_bytes`, `retained_slots`, `pinned_buffers`,
+        // `aggregate_leases`, and `com_pins`.
+        drop(arg_refs);
+        by_value_aggregates.sort_by_key(|(_, backing)| Arc::as_ptr(backing) as usize);
+
+        let plan = Arc::clone(&self.plan);
+        let outcome = if com_pins.is_empty() {
+            py.detach(move || {
+                let _retained = (retained_bytes, retained_slots);
+                let _sub_guard = match &subsystem {
+                    Some((ctx, kind)) => match ctx.call_guard(*kind) {
+                        Ok(guard) => Some(guard),
+                        Err(err) => return Err(Err(err)),
+                    },
+                    None => None,
+                };
+                let mut by_value_guards = Vec::with_capacity(by_value_aggregates.len());
+                for (index, backing) in &by_value_aggregates {
+                    let lease = backing.lease();
+                    let ptr = lease.as_ptr().cast_mut();
+                    if let dynwinrt::win32::Value::Aggregate { pointer, .. } = &mut values[*index] {
+                        *pointer = ptr;
+                    }
+                    by_value_guards.push(lease);
+                }
+                let res = unsafe { plan.invoke(&values) }.map_err(Ok);
+                drop(by_value_guards);
+                res
+            })
+        } else {
+            detach_native(
+                py,
+                NativeSend((
+                    plan,
+                    values,
+                    by_value_aggregates,
+                    com_pins,
+                    subsystem,
+                    retained_bytes,
+                    retained_slots,
+                )),
+                |NativeSend((
+                    plan,
+                    mut values,
+                    by_value_aggregates,
+                    com_pins,
+                    subsystem,
+                    _retained_bytes,
+                    _retained_slots,
+                ))| {
+                    let _sub_guard = match &subsystem {
+                        Some((ctx, kind)) => match ctx.call_guard(*kind) {
+                            Ok(guard) => Some(guard),
+                            Err(err) => {
+                                drop(com_pins);
+                                return NativeSend(Err(Err(err)));
+                            }
+                        },
+                        None => None,
+                    };
+                    for (raw_ptr, _pin, slot) in &com_pins {
+                        let borrowed = unsafe { IUnknown::from_raw_borrowed(&raw_ptr.0) };
+                        let Some(borrowed) = borrowed else {
+                            drop(com_pins);
+                            return NativeSend(Err(Err(dynwinrt::Error::WindowsError(
+                                windows::core::Error::from_hresult(
+                                    windows::Win32::Foundation::E_POINTER,
+                                ),
+                            ))));
+                        };
+                        if let Err(err) = slot.ensure_tracked_idle_off_gil(borrowed) {
+                            drop(com_pins);
+                            return NativeSend(Err(Err(err)));
+                        }
+                    }
+                    let mut by_value_guards = Vec::with_capacity(by_value_aggregates.len());
+                    for (index, backing) in &by_value_aggregates {
+                        let lease = backing.lease();
+                        let ptr = lease.as_ptr().cast_mut();
+                        if let dynwinrt::win32::Value::Aggregate { pointer, .. } =
+                            &mut values[*index]
+                        {
+                            *pointer = ptr;
+                        }
+                        by_value_guards.push(lease);
+                    }
+                    let res = unsafe { plan.invoke(&values) }.map_err(Ok);
+                    drop(by_value_guards);
+                    drop(com_pins);
+                    NativeSend(res)
+                },
+            )
+            .0
+        };
+
+        // Release PyBuffer exports & aggregate leases on-GIL before returning.
+        drop(pinned_buffers);
+        drop(aggregate_leases);
+
+        match outcome {
+            Ok(result) => Ok(result),
+            Err(Ok(call_err)) => Err(raise_call_error(py, &self.context_prefix(), call_err)),
+            Err(Err(err)) => Err(map_win32_error(err)),
+        }
+    }
+}
+
+#[pymethods]
+impl DynWin32Function {
+    #[staticmethod]
+    fn bind(py: Python<'_>, spec: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::bind_from_py(py, spec)
+    }
+
+    #[getter]
+    fn dll(&self) -> &str {
+        self.plan.dll()
+    }
+
+    #[getter]
+    fn entry_point(&self) -> &str {
+        self.plan.entry_point()
+    }
+
+    #[pyo3(signature = (args = None))]
+    fn invoke(
+        &self,
+        py: Python<'_>,
+        args: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<DynWin32CallResult> {
+        let result = self.invoke_core(py, args, None)?;
+        Ok(DynWin32CallResult::from_core(result))
+    }
+
+    #[pyo3(signature = (args = None))]
+    fn invoke_u32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<u32> {
+        self.validate_direct_scalar_plan("invoke_u32", Some(dynwinrt::win32::Type::U32), "u32")?;
+        let result = self.invoke_core(py, args, None)?;
+        match result.return_value {
+            Some(dynwinrt::win32::Value::U32(v)) => Ok(v),
+            other => Err(PyRuntimeError::new_err(format!(
+                "{}invoke_u32 expected a u32 return value, got {other:?}",
+                self.context_prefix()
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (args = None))]
+    fn invoke_i32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<i32> {
+        self.validate_direct_scalar_plan("invoke_i32", Some(dynwinrt::win32::Type::I32), "i32")?;
+        let result = self.invoke_core(py, args, None)?;
+        match result.return_value {
+            Some(dynwinrt::win32::Value::I32(v)) => Ok(v),
+            other => Err(PyRuntimeError::new_err(format!(
+                "{}invoke_i32 expected an i32 return value, got {other:?}",
+                self.context_prefix()
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (args = None))]
+    fn invoke_bool32(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
+        self.validate_direct_scalar_plan(
+            "invoke_bool32",
+            Some(dynwinrt::win32::Type::Bool32),
+            "bool32",
+        )?;
+        let result = self.invoke_core(py, args, None)?;
+        match result.return_value {
+            Some(dynwinrt::win32::Value::Bool(v)) => Ok(v),
+            other => Err(PyRuntimeError::new_err(format!(
+                "{}invoke_bool32 expected a bool32 return value, got {other:?}",
+                self.context_prefix()
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (args = None))]
+    fn invoke_void(&self, py: Python<'_>, args: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+        self.validate_direct_scalar_plan("invoke_void", None, "void")?;
+        let result = self.invoke_core(py, args, None)?;
+        match result.return_value {
+            None => Ok(()),
+            Some(other) => Err(PyRuntimeError::new_err(format!(
+                "{}invoke_void expected no return value, got {other:?}",
+                self.context_prefix()
+            ))),
+        }
+    }
+
+    #[pyo3(signature = (context, subsystem, args = None))]
+    fn invoke_with_subsystem(
+        &self,
+        py: Python<'_>,
+        context: &DynWin32SubsystemContext,
+        subsystem: &str,
+        args: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<DynWin32CallResult> {
+        let kind = SubsystemKind::parse(subsystem).map_err(map_win32_error)?;
+        let result = self.invoke_core(py, args, Some((context.clone_inner(), kind)))?;
+        Ok(DynWin32CallResult::from_core(result))
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DynWin32Function({:?}, {:?})",
+            self.plan.dll(),
+            self.plan.entry_point(),
+        )
+    }
+}
+
+// ======================================================================
+// DynWin32 (safe static user facade — ZERO unsafe methods!)
+// ======================================================================
+
+/// Safe flat Win32 value, buffer, string, subsystem, and OVERLAPPED I/O
+/// runtime helpers (`dynwinrt.win32`).
+///
+/// Strictly excludes `bind_unsafe`, `raw_pointer`, `pointer_address`,
+/// `mark_legacy`, and `initialize_mapi_utilities`.
+#[pyclass(frozen, module = "dynwinrt.win32")]
+pub(crate) struct DynWin32;
+
+#[pymethods]
+impl DynWin32 {
+    #[staticmethod]
+    fn initialize_winsock(py: Python<'_>) -> PyResult<DynWin32SubsystemContext> {
+        init_winsock(py)
+    }
+
+    #[staticmethod]
+    fn initialize_gdi_plus(py: Python<'_>) -> PyResult<DynWin32SubsystemContext> {
+        init_gdi_plus(py)
+    }
+
+    #[staticmethod]
+    fn initialize_media_foundation(py: Python<'_>) -> PyResult<DynWin32SubsystemContext> {
+        init_media_foundation(py)
+    }
+
+    #[staticmethod]
+    fn require_subsystem(context: &DynWin32SubsystemContext, subsystem: &str) -> PyResult<()> {
+        require_subsystem(context, subsystem)
+    }
+
+    #[staticmethod]
+    fn bool8(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::U8(u8::from(
+            parse_bool_strict(value, "bool8")?,
+        ))))
+    }
+
+    #[staticmethod]
+    fn bool32(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::Bool(
+            parse_bool_strict(value, "bool32")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn i8(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::I8(parse_i8(
+            value, "i8",
+        )?)))
+    }
+
+    #[staticmethod]
+    fn u8(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::U8(parse_u8(
+            value, "u8",
+        )?)))
+    }
+
+    #[staticmethod]
+    fn i16(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::I16(
+            parse_i16(value, "i16")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn u16(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::U16(
+            parse_u16(value, "u16")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn i32(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::I32(
+            parse_i32(value, "i32")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn u32(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::U32(
+            parse_u32(value, "u32")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn i64(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::I64(
+            parse_i64(value, "i64")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn u64(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::U64(
+            parse_u64(value, "u64")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn isize(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        let v = parse_isize(value, "isize")?;
+        #[cfg(target_pointer_width = "64")]
+        let core_val = dynwinrt::win32::Value::I64(v as i64);
+        #[cfg(target_pointer_width = "32")]
+        let core_val = dynwinrt::win32::Value::I32(v as i32);
+        Ok(DynWin32Value::plain(core_val))
+    }
+
+    #[staticmethod]
+    fn usize(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        let v = parse_usize(value, "usize")?;
+        #[cfg(target_pointer_width = "64")]
+        let core_val = dynwinrt::win32::Value::U64(v as u64);
+        #[cfg(target_pointer_width = "32")]
+        let core_val = dynwinrt::win32::Value::U32(v as u32);
+        Ok(DynWin32Value::plain(core_val))
+    }
+
+    #[staticmethod]
+    fn f32(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::F32(
+            parse_f32_strict(value, "f32")?,
+        )))
+    }
+
+    #[staticmethod]
+    fn f64(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::F64(
+            parse_f64_strict(value, "f64")?,
+        )))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn handle(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<DynWin32Value> {
+        if let Ok(resource) = value.cast::<DynWin32Resource>() {
+            if resource.get().inner.is_closed() {
+                return Err(PyValueError::new_err(
+                    "Cannot use a closed flat Win32 resource",
+                ));
+            }
+            return Ok(DynWin32Value::plain(dynwinrt::win32::Value::Resource(
+                Arc::clone(&resource.get().inner),
+            )));
+        }
+        if value.is_none() {
+            return if nullable {
+                Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+            } else {
+                Err(PyValueError::new_err(
+                    "DynWin32.handle(): None requires an explicitly nullable handle parameter",
+                ))
+            };
+        }
+        let bits = parse_win32_handle_int(value, "DynWin32.handle()")?;
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::Handle(bits)))
+    }
+
+    #[staticmethod]
+    fn resource(value: &DynWin32Resource, cleanup: &str) -> PyResult<DynWin32Value> {
+        let parsed = descriptor::parse_cleanup(cleanup).map_err(map_win32_error)?;
+        if parsed == Cleanup::None || value.inner.cleanup() != parsed {
+            return Err(PyValueError::new_err(
+                "Managed Win32 resource cleanup does not match the consuming API",
+            ));
+        }
+        if value.inner.is_closed() {
+            return Err(PyValueError::new_err(
+                "Cannot consume a closed flat Win32 resource",
+            ));
+        }
+        Ok(DynWin32Value::plain(dynwinrt::win32::Value::Resource(
+            Arc::clone(&value.inner),
+        )))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, iid, nullable = false))]
+    fn com_object(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        iid: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        if value.is_none() {
+            return if nullable {
+                Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+            } else {
+                Err(PyValueError::new_err(
+                    "DynWin32.com_object(): None requires an explicitly nullable interface",
+                ))
+            };
+        }
+        if value.is_instance_of::<DynWin32Resource>()
+            || value.is_instance_of::<DynWin32NativeStruct>()
+            || value.is_instance_of::<DynWin32Value>()
+        {
+            return Err(PyTypeError::new_err(
+                "Win32 handles, values, and structs are not managed COM references",
+            ));
+        }
+        let target_iid = parse_guid(iid, "iid")?;
+
+        let base_com: Py<DynComValue> = if let Ok(com_val) = value.cast::<DynComValue>() {
+            com_val.clone().unbind()
+        } else if let Ok(winrt_val) = value.cast::<DynWinRTValue>() {
+            let (unk, slot) = winrt_val
+                .get()
+                .extract_com_iunknown_with_context(py, "DynWin32.com_object()")?;
+            let wrapped = match slot {
+                Some(slot) => DynComValue::from_com_object_with_slot(unk, slot)?,
+                None => DynComValue::from_com_object(unk)?,
+            };
+            Py::new(py, wrapped)?
+        } else if let Some(inner) = value.getattr_opt("_obj")? {
+            if let Ok(com_val) = inner.cast::<DynComValue>() {
+                com_val.clone().unbind()
+            } else if let Ok(winrt_val) = inner.cast::<DynWinRTValue>() {
+                let (unk, slot) = winrt_val
+                    .get()
+                    .extract_com_iunknown_with_context(py, "DynWin32.com_object()")?;
+                let wrapped = match slot {
+                    Some(slot) => DynComValue::from_com_object_with_slot(unk, slot)?,
+                    None => DynComValue::from_com_object(unk)?,
+                };
+                Py::new(py, wrapped)?
+            } else {
+                return Err(PyTypeError::new_err(format!(
+                    "DynWin32.com_object() requires a managed COM or WinRT object, not {}",
+                    value.get_type().name()?
+                )));
+            }
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "DynWin32.com_object() requires a managed COM or WinRT object, not {}",
+                value.get_type().name()?
+            )));
+        };
+
+        let (raw_obj, pin, slot) = base_com
+            .bind(py)
+            .get()
+            .pin_receiver_with_context("DynWin32.com_object()")?;
+        let (queried, slot) = detach_native(
+            py,
+            (RawComPtr(raw_obj), pin, slot),
+            move |(ptr, pin, slot)| {
+                let res = (|| {
+                    let object =
+                        unsafe { IUnknown::from_raw_borrowed(&ptr.0) }.ok_or_else(|| {
+                            dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(
+                                windows::Win32::Foundation::E_POINTER,
+                            ))
+                        })?;
+                    slot.ensure_tracked_idle_off_gil(object)?;
+                    let queried = dynwinrt::com::query_interface(object, &target_iid)?;
+                    Ok::<NativeSend<(dynwinrt::ComObject, OwnedContextSlot)>, dynwinrt::Error>(
+                        NativeSend((queried, slot)),
+                    )
+                })();
+                drop(pin);
+                res
+            },
+        )
+        .map_err(map_com_error)?
+        .0;
+
+        let raw_ptr = queried.as_raw();
+        let owner = Py::new(py, DynComValue::from_com_object_with_slot(queried, slot)?)?;
+        Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::Pointer(raw_ptr),
+            Some(Win32ValueOwner::Com(owner)),
+        ))
+    }
+
+    #[staticmethod]
+    fn null_pointer() -> DynWin32Value {
+        DynWin32Value::plain(dynwinrt::win32::Value::Null)
+    }
+
+    /// Read-only buffer pointer input (`bytes`, `bytearray`, or 1D contiguous `memoryview`).
+    /// Safely snapshots the buffer inside a free-threaded critical section.
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn data_pointer(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        if value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(
+                "arbitrary numeric addresses require dynwinrt.win32.unsafe",
+            ));
+        }
+        if value.is_none() {
+            return if nullable {
+                Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+            } else {
+                Err(PyValueError::new_err(
+                    "DynWin32.data_pointer(): None requires an explicitly nullable parameter",
+                ))
+            };
+        }
+        let snapshot =
+            snapshot_readonly_buffer(py, value, "DynWin32.data_pointer()", MAX_BUFFER_BYTES)?;
+        let owned = Arc::new(Win32OwnedBytes::Snapshot(snapshot));
+        let ptr = owned.as_ptr();
+        Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::Pointer(ptr),
+            Some(Win32ValueOwner::OwnedBytes(owned)),
+        ))
+    }
+
+    /// Writable output buffer pointer input (`bytearray` or 1D contiguous writable `memoryview`).
+    /// Pinned via `PyBuffer` across the detached Win32 call so Python cannot resize/reallocate it.
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn writable_data_pointer(value: &Bound<'_, PyAny>, nullable: bool) -> PyResult<DynWin32Value> {
+        if value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(
+                "arbitrary numeric addresses require dynwinrt.win32.unsafe",
+            ));
+        }
+        if value.is_none() {
+            return if nullable {
+                Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+            } else {
+                Err(PyValueError::new_err(
+                    "DynWin32.writable_data_pointer(): None requires an explicitly nullable parameter",
+                ))
+            };
+        }
+        validate_writable_buffer(value, "DynWin32.writable_data_pointer()", 1, !nullable)?;
+        Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::Pointer(ptr::null_mut()),
+            Some(Win32ValueOwner::WritableBuffer {
+                buffer: value.clone().unbind(),
+                alignment: 1,
+                nullable,
+            }),
+        ))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, alignment, nullable = false))]
+    fn aligned_data_pointer(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        alignment: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let align = parse_usize(alignment, "alignment")?;
+        if !matches!(align, 1 | 2 | 4 | 8) {
+            return Err(PyValueError::new_err(
+                "DynWin32.aligned_data_pointer(): alignment must be 1, 2, 4, or 8",
+            ));
+        }
+        Self::data_pointer(py, value, nullable)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, alignment, nullable = false))]
+    fn aligned_writable_data_pointer(
+        value: &Bound<'_, PyAny>,
+        alignment: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let align = parse_usize(alignment, "alignment")?;
+        if !matches!(align, 1 | 2 | 4 | 8) {
+            return Err(PyValueError::new_err(
+                "DynWin32.aligned_writable_data_pointer(): alignment must be 1, 2, 4, or 8",
+            ));
+        }
+        if value.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(
+                "arbitrary numeric addresses require dynwinrt.win32.unsafe",
+            ));
+        }
+        if value.is_none() {
+            return if nullable {
+                Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+            } else {
+                Err(PyValueError::new_err(
+                    "DynWin32.aligned_writable_data_pointer(): None requires an explicitly nullable parameter",
+                ))
+            };
+        }
+        validate_writable_buffer(
+            value,
+            "DynWin32.aligned_writable_data_pointer()",
+            align,
+            !nullable,
+        )?;
+        Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::Pointer(ptr::null_mut()),
+            Some(Win32ValueOwner::WritableBuffer {
+                buffer: value.clone().unbind(),
+                alignment: align,
+                nullable,
+            }),
+        ))
+    }
+
+    #[staticmethod]
+    fn buffer_length(value: &Bound<'_, PyAny>) -> PyResult<usize> {
+        let guard = PyBufferGuard::acquire(
+            value,
+            ffi::PyBUF_ND | ffi::PyBUF_STRIDES,
+            "DynWin32.buffer_length()",
+        )?;
+        guard.validate_1d_contiguous_bytes("DynWin32.buffer_length()", MAX_BUFFER_BYTES, false)
+    }
+
+    #[staticmethod]
+    fn allocate_buffer<'py>(
+        py: Python<'py>,
+        length: &Bound<'_, PyAny>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyByteArray>> {
+        let len = parse_usize(length, "length")?;
+        if len > MAX_BUFFER_BYTES {
+            return Err(PyValueError::new_err(format!(
+                "Win32 buffer length exceeds the {MAX_BUFFER_BYTES} byte safety limit"
+            )));
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| PyMemoryError::new_err("Unable to allocate Win32 native buffer"))?;
+        bytes.resize(len, 0);
+        Ok(pyo3::types::PyByteArray::new(py, &bytes))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, actual_length = None))]
+    fn copy_buffer<'py>(
+        py: Python<'py>,
+        value: &Bound<'_, PyAny>,
+        actual_length: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let snapshot =
+            snapshot_readonly_buffer(py, value, "DynWin32.copy_buffer()", MAX_BUFFER_BYTES)?;
+        let len = match actual_length {
+            Some(actual) => {
+                let requested = parse_usize(actual, "actual_length")?;
+                if requested > snapshot.len() {
+                    return Err(PyValueError::new_err(
+                        "Successful Win32 output length exceeds native buffer capacity",
+                    ));
+                }
+                requested
+            }
+            None => snapshot.len(),
+        };
+        Ok(PyBytes::new(py, &snapshot.as_bytes()[..len]))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn wide_string(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let (val, owner) =
+            encode_string_storage(py, value, nullable, true, false, "DynWin32.wide_string()")?;
+        Ok(DynWin32Value::with_owner(val, owner))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn ansi_string(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let (val, owner) =
+            encode_string_storage(py, value, nullable, false, false, "DynWin32.ansi_string()")?;
+        Ok(DynWin32Value::with_owner(val, owner))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn wide_multi_string(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let (val, owner) = encode_string_storage(
+            py,
+            value,
+            nullable,
+            true,
+            true,
+            "DynWin32.wide_multi_string()",
+        )?;
+        Ok(DynWin32Value::with_owner(val, owner))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn ansi_multi_string(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        let (val, owner) = encode_string_storage(
+            py,
+            value,
+            nullable,
+            false,
+            true,
+            "DynWin32.ansi_multi_string()",
+        )?;
+        Ok(DynWin32Value::with_owner(val, owner))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn wide_string_pointer_pointer(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        encode_string_pointer_pointer(
+            py,
+            value,
+            nullable,
+            true,
+            "DynWin32.wide_string_pointer_pointer()",
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (value, nullable = false))]
+    fn ansi_string_pointer_pointer(
+        py: Python<'_>,
+        value: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<DynWin32Value> {
+        encode_string_pointer_pointer(
+            py,
+            value,
+            nullable,
+            false,
+            "DynWin32.ansi_string_pointer_pointer()",
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (file, buffer, offset = None))]
+    fn begin_read_file(
+        py: Python<'_>,
+        file: &DynWin32Resource,
+        buffer: &Bound<'_, PyAny>,
+        offset: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<DynWin32OverlappedOperation> {
+        let offset = offset
+            .map(|v| parse_u64(v, "offset"))
+            .transpose()?
+            .unwrap_or(0);
+        DynWin32OverlappedOperation::prepare(
+            py,
+            dynwinrt::win32::io::IoKind::Read,
+            file,
+            buffer,
+            offset,
+        )
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (file, buffer, offset = None))]
+    fn begin_write_file(
+        py: Python<'_>,
+        file: &DynWin32Resource,
+        buffer: &Bound<'_, PyAny>,
+        offset: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<DynWin32OverlappedOperation> {
+        let offset = offset
+            .map(|v| parse_u64(v, "offset"))
+            .transpose()?
+            .unwrap_or(0);
+        DynWin32OverlappedOperation::prepare(
+            py,
+            dynwinrt::win32::io::IoKind::Write,
+            file,
+            buffer,
+            offset,
+        )
+    }
+
+    #[staticmethod]
+    fn to_int(py: Python<'_>, value: &DynWin32Value) -> PyResult<Py<PyAny>> {
+        let obj: Py<PyAny> = match &*value.value {
+            dynwinrt::win32::Value::Bool(v) => i32::from(*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::I8(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::U8(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::I16(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::U16(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::I32(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::U32(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::I64(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::U64(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::FunctionPointer(v) => {
+                (*v).into_pyobject(py)?.into_any().unbind()
+            }
+            dynwinrt::win32::Value::Handle(v) => (*v).into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::Resource(v) => v.raw().into_pyobject(py)?.into_any().unbind(),
+            dynwinrt::win32::Value::Null => 0usize.into_pyobject(py)?.into_any().unbind(),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "Win32 value is not an integer or handle",
+                ));
+            }
+        };
+        Ok(obj)
+    }
+
+    #[staticmethod]
+    fn to_float(value: &DynWin32Value) -> PyResult<f64> {
+        match &*value.value {
+            dynwinrt::win32::Value::F32(v) => Ok(f64::from(*v)),
+            dynwinrt::win32::Value::F64(v) => Ok(*v),
+            _ => Err(PyTypeError::new_err(
+                "Win32 value is not a floating-point number",
+            )),
+        }
+    }
+
+    #[staticmethod]
+    fn to_bool(value: &DynWin32Value) -> PyResult<bool> {
+        match &*value.value {
+            dynwinrt::win32::Value::Bool(v) => Ok(*v),
+            dynwinrt::win32::Value::U8(v) => Ok(*v != 0),
+            _ => Err(PyTypeError::new_err("Win32 value is not a BOOL")),
+        }
+    }
+
+    #[staticmethod]
+    fn to_resource(value: &DynWin32Value) -> PyResult<Option<DynWin32Resource>> {
+        if matches!(
+            &*value.value,
+            dynwinrt::win32::Value::Handle(0)
+                | dynwinrt::win32::Value::Null
+                | dynwinrt::win32::Value::Discarded
+        ) {
+            return Ok(None);
+        }
+        value
+            .value
+            .resource()
+            .cloned()
+            .map(DynWin32Resource::from_arc)
+            .map(Some)
+            .ok_or_else(|| PyTypeError::new_err("Win32 value is not an owned resource"))
+    }
+
+    #[staticmethod]
+    fn to_resource_or_handle(py: Python<'_>, value: &DynWin32Value) -> PyResult<Py<PyAny>> {
+        match &*value.value {
+            dynwinrt::win32::Value::Resource(resource) => {
+                Ok(Py::new(py, DynWin32Resource::from_arc(Arc::clone(resource)))?.into_any())
+            }
+            dynwinrt::win32::Value::Handle(0)
+            | dynwinrt::win32::Value::Null
+            | dynwinrt::win32::Value::Discarded => Ok(py.None()),
+            dynwinrt::win32::Value::Handle(bits) => {
+                Ok((*bits).into_pyobject(py)?.into_any().unbind())
+            }
+            _ => Err(PyTypeError::new_err(
+                "Win32 value is not a resource or borrowed handle",
+            )),
+        }
+    }
+
+    #[staticmethod]
+    fn is_unavailable(value: &DynWin32Value) -> bool {
+        matches!(
+            &*value.value,
+            dynwinrt::win32::Value::Unavailable | dynwinrt::win32::Value::Discarded
+        )
+    }
+}
+
+// ======================================================================
+// dynwinrt.win32.abi helpers (safe generated codegen plumbing)
+// ======================================================================
+
+#[pyfunction]
+fn bind(py: Python<'_>, spec: &Bound<'_, PyAny>) -> PyResult<DynWin32Function> {
+    DynWin32Function::bind_from_py(py, spec)
+}
+
+#[pyfunction]
+#[pyo3(signature = (value, descriptor, nullable = false))]
+fn native_struct(
+    value: Option<&DynWin32NativeStruct>,
+    descriptor: &Bound<'_, PyAny>,
+    nullable: bool,
+) -> PyResult<DynWin32Value> {
+    let raw_descriptor = descriptor_to_json_str(descriptor)?;
+    let Some(value) = value else {
+        return if nullable {
+            Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null))
+        } else {
+            Err(PyValueError::new_err(
+                "native_struct(): None requires an explicitly nullable aggregate pointer",
+            ))
+        };
+    };
+    value.verify_descriptor(&raw_descriptor)?;
+    Ok(DynWin32Value::with_owner(
+        dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
+        Some(Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))),
+    ))
+}
+
+#[pyfunction]
+fn native_struct_value(
+    value: &DynWin32NativeStruct,
+    descriptor: &Bound<'_, PyAny>,
+) -> PyResult<DynWin32Value> {
+    let raw_descriptor = descriptor_to_json_str(descriptor)?;
+    value.verify_descriptor(&raw_descriptor)?;
+    let layout = value
+        .descriptor
+        .by_value_layout()
+        .map_err(map_win32_error)?;
+    Ok(DynWin32Value::with_owner(
+        dynwinrt::win32::Value::Aggregate {
+            layout,
+            // Populated from a locked `NativeAggregateLease` inside `invoke_core`.
+            pointer: ptr::null_mut(),
+        },
+        Some(Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))),
+    ))
+}
+
+#[pyfunction]
+fn to_native_struct(
+    value: &DynWin32Value,
+    descriptor: &Bound<'_, PyAny>,
+) -> PyResult<DynWin32NativeStruct> {
+    let raw_descriptor = descriptor_to_json_str(descriptor)?;
+    let dynwinrt::win32::Value::OwnedAggregate { layout, bytes } = &*value.value else {
+        return Err(PyTypeError::new_err(
+            "Win32 value is not an owned native aggregate",
+        ));
+    };
+    if layout.identity() != raw_descriptor {
+        return Err(PyTypeError::new_err(
+            "native aggregate return identity mismatch",
+        ));
+    }
+    let parsed = AggregateDescriptor::cached(&raw_descriptor).map_err(map_win32_error)?;
+    let storage = NativeAggregateStorage::from_descriptor(&parsed, Some(bytes))?;
+    Ok(DynWin32NativeStruct::from_parts(parsed, storage))
+}
+
+#[pyfunction]
+fn validate_aggregate_descriptor(descriptor: &Bound<'_, PyAny>) -> PyResult<String> {
+    let raw = descriptor_to_json_str(descriptor)?;
+    let parsed = AggregateDescriptor::cached(&raw).map_err(map_win32_error)?;
+    Ok(parsed.raw_descriptor().to_owned())
+}
+
+#[pyfunction]
+fn host_architecture() -> PyResult<&'static str> {
+    descriptor::host_architecture().map_err(map_win32_error)
+}
+
+// ======================================================================
+// DynWin32Unsafe (manual unsafe escape hatch — dynwinrt.win32.unsafe ONLY!)
+// ======================================================================
+
+/// Strictly manual unsafe flat Win32 escape hatch (`dynwinrt.win32.unsafe`).
+///
+/// Safe generated Win32 bindings and `dynwinrt.win32` NEVER import this class.
+#[pyclass(frozen, module = "dynwinrt.win32.unsafe")]
+pub(crate) struct DynWin32Unsafe;
+
+#[pymethods]
+impl DynWin32Unsafe {
+    #[staticmethod]
+    fn bind_unsafe(py: Python<'_>, spec: &Bound<'_, PyAny>) -> PyResult<DynWin32Function> {
+        DynWin32Function::bind_from_py(py, spec)
+    }
+
+    #[staticmethod]
+    fn raw_pointer(value: &Bound<'_, PyAny>) -> PyResult<DynWin32Value> {
+        if value.is_none() {
+            return Ok(DynWin32Value::plain(dynwinrt::win32::Value::Null));
+        }
+        if value.is_instance_of::<PyBool>() {
+            return Err(PyTypeError::new_err(
+                "DynWin32Unsafe.raw_pointer(): expected int, buffer, or None (not bool)",
+            ));
+        }
+        if unsafe { ffi::PyIndex_Check(value.as_ptr()) } != 0 {
+            let bits = parse_usize(value, "DynWin32Unsafe.raw_pointer()")?;
+            return Ok(DynWin32Value::plain(dynwinrt::win32::Value::Pointer(
+                bits as *mut c_void,
+            )));
+        }
+        let guard = PyBufferGuard::acquire(
+            value,
+            ffi::PyBUF_ND | ffi::PyBUF_STRIDES,
+            "DynWin32Unsafe.raw_pointer()",
+        )?;
+        let _len = guard.validate_1d_contiguous_bytes(
+            "DynWin32Unsafe.raw_pointer()",
+            MAX_BUFFER_BYTES,
+            false,
+        )?;
+        Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::Pointer(ptr::null_mut()),
+            Some(Win32ValueOwner::UnsafeBuffer {
+                buffer: value.clone().unbind(),
+            }),
+        ))
+    }
+
+    #[staticmethod]
+    fn pointer_address(py: Python<'_>, value: &DynWin32Value) -> PyResult<usize> {
+        match (&*value.value, &value.owner) {
+            (
+                _,
+                Some(Win32ValueOwner::WritableBuffer {
+                    buffer,
+                    alignment,
+                    nullable,
+                }),
+            ) => {
+                let (ptr, _guard) = pin_writable_buffer(
+                    buffer.bind(py),
+                    "DynWin32Unsafe.pointer_address()",
+                    *alignment,
+                    *nullable,
+                )?;
+                Ok(ptr as usize)
+            }
+            (_, Some(Win32ValueOwner::UnsafeBuffer { buffer })) => {
+                let (ptr, _guard) =
+                    pin_any_buffer(buffer.bind(py), "DynWin32Unsafe.pointer_address()")?;
+                Ok(ptr as usize)
+            }
+            (dynwinrt::win32::Value::Pointer(pointer), _) => Ok(*pointer as usize),
+            (dynwinrt::win32::Value::AggregatePointer(buffer), _) => {
+                Ok(buffer.lease().as_ptr() as usize)
+            }
+            (dynwinrt::win32::Value::Null, _) => Ok(0),
+            _ => Err(PyTypeError::new_err(
+                "DynWin32Unsafe.pointer_address(): value is not a data pointer",
+            )),
+        }
+    }
+
+    /// Manually adopts legacy raw aggregate result fields after an external
+    /// native call. Caller must prove native writes completed and every owned
+    /// handle field transfers exclusive ownership with its declared cleanup.
+    #[staticmethod]
+    fn mark_legacy(
+        value: &DynWin32NativeStruct,
+        descriptor: &Bound<'_, PyAny>,
+        succeeded: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let raw_descriptor = descriptor_to_json_str(descriptor)?;
+        let succeeded = parse_bool_strict(succeeded, "succeeded")?;
+        value.verify_descriptor(&raw_descriptor)?;
+        let _guard = value
+            .storage_arc()
+            .acquire_exclusive_guard(value.descriptor.name(), "mark_legacy on")?;
+        unsafe { value.storage.backing.mark_legacy(succeeded) }.map_err(map_win32_error)
+    }
+
+    /// Initializes the optional Extended MAPI utility subsystem (`mapi32.dll`).
+    /// Requires a configured MAPI provider matching the process architecture.
+    #[staticmethod]
+    fn initialize_mapi_utilities(py: Python<'_>) -> PyResult<DynWin32SubsystemContext> {
+        DynWin32SubsystemContext::initialize_kind(py, SubsystemKind::MapiUtilities)
+    }
+}
+
+// ======================================================================
+// Private submodule registration (`dynwinrt.dynwinrt._win32`)
+// ======================================================================
+
+pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = parent.py();
+    let m = PyModule::new(py, "_win32")?;
+
+    m.add_class::<DynWin32>()?;
+    m.add_class::<DynWin32Unsafe>()?;
+    m.add_class::<DynWin32Resource>()?;
+    m.add_class::<DynWin32NativeStruct>()?;
+    m.add_class::<DynWin32Value>()?;
+    m.add_class::<DynWin32Function>()?;
+    m.add_class::<DynWin32CallResult>()?;
+    m.add_class::<DynWin32SubsystemContext>()?;
+
+    m.add_function(wrap_pyfunction!(init_winsock, &m)?)?;
+    m.add_function(wrap_pyfunction!(init_gdi_plus, &m)?)?;
+    m.add_function(wrap_pyfunction!(init_media_foundation, &m)?)?;
+    m.add_function(wrap_pyfunction!(require_subsystem, &m)?)?;
+    m.add_function(wrap_pyfunction!(bind, &m)?)?;
+    m.add_function(wrap_pyfunction!(native_struct, &m)?)?;
+    m.add_function(wrap_pyfunction!(native_struct_value, &m)?)?;
+    m.add_function(wrap_pyfunction!(to_native_struct, &m)?)?;
+    m.add_function(wrap_pyfunction!(validate_aggregate_descriptor, &m)?)?;
+    m.add_function(wrap_pyfunction!(host_architecture, &m)?)?;
+
+    register_error_types(&m)?;
+    register_io_types(&m)?;
+
+    parent.add_submodule(&m)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_and_unavailable_value_conversions_fail_closed() {
+        Python::initialize();
+        Python::attach(|py| {
+            let discarded = DynWin32Value::plain(dynwinrt::win32::Value::Discarded);
+            assert!(DynWin32::is_unavailable(&discarded));
+            assert!(DynWin32::to_resource(&discarded).unwrap().is_none());
+            assert!(
+                DynWin32::to_resource_or_handle(py, &discarded)
+                    .unwrap()
+                    .is_none(py)
+            );
+
+            let unavailable = DynWin32Value::plain(dynwinrt::win32::Value::Unavailable);
+            assert!(DynWin32::is_unavailable(&unavailable));
+            assert!(DynWin32::to_resource(&unavailable).is_err());
+            assert!(DynWin32::to_resource_or_handle(py, &unavailable).is_err());
+
+            let integer = DynWin32Value::plain(dynwinrt::win32::Value::I32(42));
+            assert!(!DynWin32::is_unavailable(&integer));
+            assert_eq!(
+                DynWin32::to_int(py, &integer)
+                    .unwrap()
+                    .extract::<i32>(py)
+                    .unwrap(),
+                42
+            );
+            assert!(DynWin32::to_resource(&integer).is_err());
+            assert!(DynWin32::to_bool(&integer).is_err());
+            assert!(DynWin32::to_float(&integer).is_err());
+        });
+    }
+
+    #[test]
+    fn closed_spec_parser_rejects_unknown_keys_and_duplicate_aliases() {
+        Python::initialize();
+        Python::attach(|py| {
+            let bad_unknown = PyDict::new(py);
+            bad_unknown.set_item("dll", "kernel32.dll").unwrap();
+            bad_unknown
+                .set_item("entry_point", "GetCurrentProcessId")
+                .unwrap();
+            bad_unknown.set_item("bogusKey", true).unwrap();
+            let err = parse_py_function_spec(bad_unknown.as_any()).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("bogusKey"));
+
+            let bad_dup = PyDict::new(py);
+            bad_dup.set_item("dll", "kernel32.dll").unwrap();
+            bad_dup
+                .set_item("entryPoint", "GetCurrentProcessId")
+                .unwrap();
+            bad_dup
+                .set_item("entry_point", "GetCurrentProcessId")
+                .unwrap();
+            let err = parse_py_function_spec(bad_dup.as_any()).unwrap_err();
+            assert!(err.is_instance_of::<PyValueError>(py));
+            assert!(err.to_string().contains("Duplicate"));
+        });
+    }
+}
