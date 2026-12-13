@@ -440,6 +440,7 @@ if ("com-py" -in $Lang) {
         "Windows.Win32.Graphics.Imaging.IWICStream",
         "Windows.Win32.Graphics.Imaging.IWICBitmapLock",
         "Windows.Win32.Graphics.Imaging.IWICBitmapEncoder",
+        "Windows.Win32.Graphics.Direct3D11.ID3DX11FFT",
         "Windows.Win32.System.Ole.ICreateErrorInfo",
         "Windows.Win32.System.Ole.IDropTarget",
         "Windows.Win32.Media.Audio.IAudioClient",

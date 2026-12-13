@@ -233,6 +233,7 @@ import {
   IWinMLEvaluationContextUnsafe,
   IShellItem2Unsafe,
   IDXGIObjectUnsafe,
+  ID3DX11FFTUnsafe,
   IExtractImageUnsafe,
   IDWriteFontFaceUnsafe,
   IStillImageWUnsafe,
@@ -256,9 +257,10 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
 {
   using shellItem2 = IShellItem2Unsafe.from(existingShellItem2);
 
-  // CoTaskMem-allocated PWSTR -> UnsafeOwnedPointer with anchored, lease-checked .view()
+  // CoTaskMem-allocated NUL-terminated PWSTR -> UnsafeOwnedPointer with anchored, lease-checked .view()
   using ownedStr = shellItem2.getString(pkeyMemory, { ownership: "coTaskMem" });
-  using view = ownedStr.view(64, 2); // Invalidated automatically when `ownedStr` is released!
+  // Only the first UTF-16 code unit (2 bytes, e.g. "" -> 0x0000) is guaranteed without measuring length first.
+  using view = ownedStr.view(2, 2); // Invalidated automatically when `ownedStr` is released!
   const firstCodeUnit = view.readU16(0);
 
   // COM-owned output projected directly to a registered safe interface wrapper via `as:`
@@ -292,8 +294,9 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
   using fontFace = IDWriteFontFaceUnsafe.from(existingFontFace);
   using tableSize = DynComRawMemory.allocate(4, 4);
   using exists = DynComRawMemory.allocate(4, 4);
+  const TAG_HEAD = 0x64616568; // DWRITE_MAKE_OPENTYPE_TAG('h', 'e', 'a', 'd') (little-endian)
   const { tableData, tableContext } = fontFace.tryGetFontTable(
-    0x68656164,
+    TAG_HEAD,
     tableSize,
     exists,
     {
@@ -303,12 +306,17 @@ const IID_IDXGIFactory = WinGuid.parse("7b7166ec-21c7-44ae-b21a-c9ae321ae369");
       },
     },
   );
-  if (exists.readI32(0) !== 0 && tableContext !== null) {
+  if (exists.readI32(0) !== 0) {
     try {
-      // Read `tableSize.readU32(0)` bytes from `tableData` while `tableContext` is live.
+      // Read `tableSize.readU32(0)` bytes from `tableData` while the font table lock is active.
       void tableData;
     } finally {
-      fontFace.releaseFontTable(tableContext);
+      // DirectWrite requires calling ReleaseFontTable whenever exists != 0, even if a custom
+      // font loader returns a NULL context (Win32Metadata omits [Optional] on ReleaseFontTable,
+      // so a NULL context must be passed via raw DynComUnsafe slot 13 rather than the wrapper).
+      if (tableContext !== null) {
+        fontFace.releaseFontTable(tableContext);
+      }
     }
   }
 }
@@ -325,6 +333,7 @@ from dynwinrt.com import DynComOwnedHandle
 from dynwinrt.com.unsafe import DynComRawMemory
 from generated_py.com import IPropertyStore
 from generated_py.com.unsafe import (
+    ID3DX11FFTUnsafe,
     IDWriteFontFaceUnsafe,
     IDXGIObjectUnsafe,
     IExtractImageUnsafe,
@@ -346,9 +355,10 @@ with (
 
 # 2. Documented CoTaskMem output (`IShellItem2::GetString`) + COM output (`GetPropertyStore` / `IDXGIObject::GetParent`)
 with IShellItem2Unsafe.from_value(existing_shell_item2) as shell_item2:
-    # CoTaskMem-allocated PWSTR -> UnsafeOwnedPointer with anchored UnsafeOwnedMemoryView
+    # CoTaskMem-allocated NUL-terminated PWSTR -> UnsafeOwnedPointer with anchored UnsafeOwnedMemoryView
     with shell_item2.get_string(pkey_memory, ownership="co_task_mem") as owned_str:
-        with owned_str.view(64, 2) as view:
+        # Only the first UTF-16 code unit (2 bytes) is guaranteed without measuring string length first.
+        with owned_str.view(2, 2) as view:
             first_code_unit = view.read_u16(0)
 
     # COM-owned output projected to a registered safe wrapper via as_type=
@@ -381,53 +391,60 @@ with (
     DynComRawMemory.allocate(4, 4) as table_size,
     DynComRawMemory.allocate(4, 4) as exists,
 ):
+    TAG_HEAD = 0x64616568  # DWRITE_MAKE_OPENTYPE_TAG('h', 'e', 'a', 'd') (little-endian)
     res = font_face.try_get_font_table(
-        0x68656164,
+        TAG_HEAD,
         table_size,
         exists,
         table_data=PointerOutput.borrowed(nullable=True),
         table_context=PointerOutput.raw(nullable=True),
     )
     table_data, table_context = res  # NamedTuple supports unpacking & res.table_data
-    if exists.read_i32(0) != 0 and table_context is not None:
+    if exists.read_i32(0) != 0:
         try:
-            # Read `table_size.read_u32(0)` bytes from `table_data` while `table_context` is live.
+            # Read `table_size.read_u32(0)` bytes from `table_data` while the font table lock is active.
             _ = table_data
         finally:
-            font_face.release_font_table(table_context)
+            # DirectWrite requires calling ReleaseFontTable whenever exists != 0, even if a custom
+            # font loader returns a NULL context (Win32Metadata omits [Optional] on ReleaseFontTable,
+            # so a NULL context must be passed via raw DynComInterface/MethodHandle dispatch).
+            if table_context is not None:
+                font_face.release_font_table(table_context)
 ```
 
 #### `UnsafeOwnedPointer`, JS `UnsafeOwnedHandle` vs Python `DynComOwnedHandle`, and `InterfaceReplacement`
 
 - **`UnsafeOwnedPointer`** (JS and Python): owns `coTaskMem`/`co_task_mem`, `bstr`, `localAlloc`/`local_alloc`, `globalAlloc`/`global_alloc`, and `safeArray`/`safe_array` outputs. Calling `.view(size, alignment)` creates a bounded external view anchored to the owner (`DynComRawMemory` tracked by `DynComRawMemoryInvalidator` + `RawStorageProbe` in JS; `UnsafeOwnedMemoryView` in Python). Releasing or finalizing the owner invalidates every derived view and pointer via `RawAllocation::invalidate_external_if_unleased` before freeing native memory (refusing invalidation if an active native invocation lease still pins the storage). Explicit `release()` is idempotent and remains retryable if native cleanup fails.
 - **Owned handle outputs**: JS returns dedicated **`UnsafeOwnedHandle`** (`.value`, `.pointer`, `.cleanup`, `.released`, `.release()`, `dispose()`, `[Symbol.dispose]()`, deliberately **no `.view()`** so Win32 handles cannot be dereferenced as memory), supporting all 6 Win32 handle cleanups (`closeHandle`, `destroyIcon`, `deleteObject`, `regCloseKey`, `deleteDC`, `destroyMenu`). Python returns the unified **`DynComOwnedHandle`** (`"CloseHandle"`, `"DestroyIcon"`, `"DeleteObject"`, `"RegCloseKey"`, `"DeleteDC"`, `"DestroyMenu"`).
-- **`InterfaceReplacement` with pre-dispatch in-place rollback**: emitted only for `missing_interface_replacement_contract` on exact `InOut IFoo**` parameters (`iid` defaults to the exact metadata IID). Pass one independent `+1` `DynComRawOwnedComPointer` per replacement slot (aliasing one owner across two slots is rejected before dispatch). Match `mode` to the callee's documented contract:
-  - Use `preservesOld` / `preserves_old` when the callee overwrites the slot without releasing any prior pointer (for example, `IWICBitmapEncoder::CreateNewFrame`, which writes a new `IPropertyBag2*` into `ppIEncoderOptions` without releasing a prior pointer; `result.previous` retains and releases the caller's old `+1`, and `result.current` owns the new `+1`).
+- **`InterfaceReplacement` with pre-dispatch in-place rollback**: emitted only for `missing_interface_replacement_contract` on exact `InOut IFoo**` parameters (`iid` defaults to the exact metadata IID). Because `InterfaceReplacement` writes `owner.pointer()` into the native slot before dispatch, use it only for APIs whose documented `[in, out]` contract accepts a pre-populated interface pointer — do **not** pass an initialized `IPropertyBag2*` via `InterfaceReplacement` to live `IWICBitmapEncoder::CreateNewFrame`, whose Win32 contract requires `NULL` (opt out) or a pointer to `NULL` (invoke that slot via raw `DynComUnsafe` + `DynComRawMemory` for live calls). Pass one independent `+1` `DynComRawOwnedComPointer` per replacement slot (aliasing one owner across two slots is rejected before dispatch), and match `mode` to the callee's documented contract:
+  - Use `unchanged` when the callee uses the caller's incoming `+1` and leaves the slot unchanged (for example, `ID3DX11FFT::ForwardTransform` when `*ppOutputBuffer` is a caller-supplied `ID3D11UnorderedAccessView*`).
+  - Use `preservesOld` / `preserves_old` when the callee replaces the slot with a new `+1` without releasing the caller's incoming `+1` (`result.previous` retains and releases the old `+1`; `result.current` owns the new `+1`).
   - Use `consumesOld` / `consumes_old` **only** when the callee is documented to release the incoming `+1` reference before replacing the slot. If any pre-dispatch check fails before the core native dispatch boundary, the runtime rolls back the transfer **in place** on the caller's exact `DynComRawOwnedComPointer`, zeroes the slot, and leaves it live and retryable.
-  - Use `unchanged` when the callee leaves the incoming `+1` in the slot without AddRef/Release.
 
 ```ts
-// JavaScript / TypeScript — IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions
-// without releasing any prior pointer, so use mode: "preservesOld".
-using owner = DynComRawOwnedComPointer.addRef(existingPropBag);
-using result = encoder.createNewFrame(frameSlot, {
-  owner,
-  mode: "preservesOld",
+// JavaScript / TypeScript — ID3DX11FFT::ForwardTransform accepts a caller-supplied
+// ID3D11UnorderedAccessView* in *ppOutputBuffer and leaves the slot unchanged.
+using fft = ID3DX11FFTUnsafe.from(existingFft);
+using outputUavOwner = DynComRawOwnedComPointer.addRef(existingOutputUav);
+using result = fft.forwardTransform(existingInputUav, {
+  owner: outputUavOwner,
+  mode: "unchanged",
 });
-// result.previous owns the preserved caller +1; result.current owns the new IPropertyBag2 +1.
+// result.current owns the surviving +1 reference.
 ```
 
 ```python
-# Python — IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions
-# without releasing any prior pointer, so use mode="preserves_old".
+# Python — ID3DX11FFT::ForwardTransform accepts a caller-supplied
+# ID3D11UnorderedAccessView* in *ppOutputBuffer and leaves the slot unchanged.
 with (
-    DynComRawOwnedComPointer.add_ref(existing_prop_bag) as owner,
-    encoder.create_new_frame(
-        frame_slot,
-        InterfaceReplacement(owner, mode="preserves_old"),
+    ID3DX11FFTUnsafe.from_value(existing_fft) as fft,
+    DynComRawOwnedComPointer.add_ref(existing_output_uav) as output_uav_owner,
+    fft.forward_transform(
+        existing_input_uav,
+        InterfaceReplacement(output_uav_owner, mode="unchanged"),
     ) as result,
 ):
-    _ = (result.previous, result.current)
+    _ = result.current
 ```
 
 #### Failure recovery: one-shot `UnsafeFailureOutput.take()` & Python `UnsafeFailedHandle.take()`

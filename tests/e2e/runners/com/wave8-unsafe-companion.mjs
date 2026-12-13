@@ -191,10 +191,10 @@ try {
     stream.initializeFromFilename(join(tmpDir, 'out.png'), GENERIC_WRITE);
     encoder.initialize(rawStream, WIC_BITMAP_ENCODER_NO_CACHE);
 
-    // Pre-dispatch InterfaceReplacement rollback: overlapping frame/options slots must fail
-    // BEFORE native IWICBitmapEncoder::CreateNewFrame is ever entered (WIC itself overwrites
-    // ppIEncoderOptions without releasing prior refs, so live calls use `preservesOld`; here
-    // `consumesOld` intentionally exercises pre-dispatch in-place rollback of `owner`).
+    // Pre-dispatch InterfaceReplacement rollback check ONLY: overlapping frame/options slots
+    // intentionally reject BEFORE native IWICBitmapEncoder::CreateNewFrame is ever entered.
+    // Do not call live CreateNewFrame with a populated InterfaceReplacement owner — WIC requires
+    // ppIEncoderOptions to be NULL or a pointer to NULL.
     const ptrSize = DynComRaw.pointerSize();
     using owner = DynComRawOwnedComPointer.addRef(rawStream);
     const originalAddr = owner.address;

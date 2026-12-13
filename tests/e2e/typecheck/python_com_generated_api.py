@@ -96,6 +96,7 @@ from com import (
     create_win32_find_dataw,
 )
 from com.unsafe import (
+    ID3DX11FFTUnsafe,
     IShellItem2Unsafe,
     IWICBitmapEncoderUnsafe,
     IWICBitmapLockUnsafe,
@@ -348,6 +349,9 @@ def check_wave8_pod_handles_and_unsafe(
     raw_shell_item2: DynComValue,
     raw_encoder: DynComValue,
     raw_stream: DynComValue,
+    raw_fft: DynComValue,
+    raw_input_uav: DynComValue,
+    raw_output_uav: DynComValue,
     bind_ctx: IBindCtx,
     owned_bmp: DynComOwnedHandle[HBITMAP],
 ) -> None:
@@ -397,17 +401,23 @@ def check_wave8_pod_handles_and_unsafe(
         assert_type(prop_store, IPropertyStore)
         prop_store.release()
 
-    # IWICBitmapEncoder::CreateNewFrame overwrites ppIEncoderOptions without releasing prior refs.
+    # IWICBitmapEncoderUnsafe metadata-complete outbound methods.
     with (
         IWICBitmapEncoderUnsafe.from_value(raw_encoder) as enc_unsafe,
         IWICStream.from_value(raw_stream) as stream,
-        DynComRawOwnedComPointer.add_ref(raw_stream) as owner,
-        DynComRawMemory.allocate(8, 8) as slot,
     ):
         enc_unsafe.initialize(stream, 2)
-        rep = enc_unsafe.create_new_frame(
-            slot,
-            InterfaceReplacement(owner, mode="preserves_old"),
+        enc_unsafe.commit()
+
+    # ID3DX11FFT::ForwardTransform accepts a caller-supplied ID3D11UnorderedAccessView* in
+    # *ppOutputBuffer and leaves the slot unchanged (genuine InOut IFoo** replacement contract).
+    with (
+        ID3DX11FFTUnsafe.from_value(raw_fft) as fft_unsafe,
+        DynComRawOwnedComPointer.add_ref(raw_output_uav) as uav_owner,
+    ):
+        rep = fft_unsafe.forward_transform(
+            raw_input_uav,
+            InterfaceReplacement(uav_owner, mode="unchanged"),
         )
         assert_type(rep, UnsafeInterfaceReplacementResult)
         rep.release()

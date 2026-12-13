@@ -219,8 +219,8 @@ using ownedStr = shellItem2.getString(pkeyMemory, { ownership: 'coTaskMem' });
 using propStore = shellItem2.getPropertyStore(0, iidPropStoreMemory, { ownership: 'com', as: IPropertyStore });
 const dxgiParent = dxgiObject.getParent(iidFactoryMemory, { ownership: 'com', iid: IID_IDXGIFactory });
 using bitmap = extractImage.extract({ cleanup: 'deleteObject' });
-// WIC CreateNewFrame overwrites ppIEncoderOptions without releasing any prior ref -> preservesOld
-using replaced = encoder.createNewFrame(frameSlot, { owner: propBagOwner, mode: 'preservesOld' });
+// ID3DX11FFT::ForwardTransform uses a caller-supplied *ppOutputBuffer UAV unchanged
+using replaced = fft.forwardTransform(inputUav, { owner: outputUavOwner, mode: 'unchanged' });
 ```
 
 Each parameter requirement is derived independently from the shared classifier.
