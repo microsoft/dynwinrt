@@ -47,7 +47,8 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
             for field in &builder.outputs {
                 let prefix = match field.kind {
                     NativeOutputFieldKind::U32 => "get",
-                    NativeOutputFieldKind::Resource { .. } => "take",
+                    NativeOutputFieldKind::Resource { .. }
+                    | NativeOutputFieldKind::OwnedBytes { .. } => "take",
                 };
                 result.insert(format!(
                     "{prefix}{}{}",
@@ -143,6 +144,10 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
             render_native_builder_js(&mut output, symbol, builder);
         } else if let Some(pod) = apis.pod_structs.get(symbol) {
             render_pod_struct_js(&mut output, symbol, layout, pod);
+        } else if super::project::layout_contains_pointers(layout) {
+            output.push_str(&format!(
+                "function create{symbol}() {{ return DynWin32.createNativeStruct(_nativeLayout_{symbol}) }}\nexports.create{symbol} = create{symbol}\n\n"
+            ));
         } else {
             output.push_str(&format!(
                 "function create{symbol}(bytes) {{ return DynWin32.createNativeStruct(_nativeLayout_{symbol}, bytes) }}\nexports.create{symbol} = create{symbol}\n\n"
@@ -172,16 +177,70 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                 size_field
             ));
         }
-        for field in &builder.fields {
-            match field.kind {
+        for (index, field) in builder.fields.iter().enumerate() {
+            let local = format!("_field_{index}");
+            output.push_str(&format!("  const {local} = init.{}\n", field.surface_name));
+            match &field.kind {
                 NativeBuilderFieldKind::Boolean => output.push_str(&format!(
-                    "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean(init.{}))\n",
-                    field.native_name, field.surface_name
+                    "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean({local}))\n",
+                    field.native_name
+                )),
+                NativeBuilderFieldKind::U16 => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.setNativeStructU16(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
+                )),
+                NativeBuilderFieldKind::I32 => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.setNativeStructI32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
+                )),
+                NativeBuilderFieldKind::U32 { allowed_bits: None } => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
+                )),
+                NativeBuilderFieldKind::U32 {
+                    allowed_bits: Some(allowed),
+                } => output.push_str(&format!(
+                    "  if ({local} !== undefined) {{\n\
+                     \x20   if (typeof {local} !== 'number' || !Number.isInteger({local}) || {local} < 0 || {local} > 0xffffffff) throw new RangeError('{1}.{2} must be an unsigned 32-bit integer')\n\
+                     \x20   if ((({local} >>> 0) & (~{3:#010x} >>> 0)) !== 0) throw new RangeError('{1}.{2} contains unsupported flag bits outside {3:#010x}')\n\
+                     \x20   DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {0:?}, {local})\n\
+                     \x20 }}\n",
+                    field.native_name, builder.js_name, field.surface_name, allowed
                 )),
                 NativeBuilderFieldKind::DataPointer { nullable } => output.push_str(&format!(
-                    "  DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer(init.{} ?? null, {}))\n",
-                    field.native_name, field.surface_name, nullable
+                    "  DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer({local} ?? null, {}))\n",
+                    field.native_name, nullable
                 )),
+                NativeBuilderFieldKind::String { encoding, nullable } => {
+                    let helper = match encoding {
+                        StringEncoding::Wide => "wideString",
+                        StringEncoding::Ansi => "ansiString",
+                    };
+                    output.push_str(&format!(
+                        "  if ({local} !== undefined) DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.{helper}({local} ?? null, {nullable}))\n",
+                        field.native_name
+                    ));
+                }
+                NativeBuilderFieldKind::CountedBuffer {
+                    length_field,
+                    nullable,
+                } => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.setNativeStructCountedBuffer(value, _nativeLayout_{layout_symbol}, {:?}, {:?}, {local} ?? null, {nullable})\n",
+                    field.native_name, length_field
+                )),
+                NativeBuilderFieldKind::BorrowedHandle {
+                    cleanup, nullable, ..
+                } => {
+                    let cleanup_arg = if *cleanup == Cleanup::None {
+                        "null".to_string()
+                    } else {
+                        format!("{:?}", cleanup_name(*cleanup))
+                    };
+                    output.push_str(&format!(
+                        "  if ({local} !== undefined) DynWin32.setNativeStructHandle(value, _nativeLayout_{layout_symbol}, {:?}, {local} ?? null, {cleanup_arg}, {nullable})\n",
+                        field.native_name
+                    ));
+                }
             }
         }
         output.push_str(&format!(
@@ -193,7 +252,8 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                 NativeOutputFieldKind::U32 => {
                     format!("get{}{}", builder.js_name, upper_first(&field.surface_name))
                 }
-                NativeOutputFieldKind::Resource { .. } => {
+                NativeOutputFieldKind::Resource { .. }
+                | NativeOutputFieldKind::OwnedBytes { .. } => {
                     format!(
                         "take{}{}",
                         builder.js_name,
@@ -209,6 +269,15 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                 NativeOutputFieldKind::Resource { cleanup, .. } => format!(
                     "DynWin32.takeNativeStructResource(value, _nativeLayout_{layout_symbol}, {:?}, {:?})",
                     field.native_name,
+                    cleanup_name(*cleanup)
+                ),
+                NativeOutputFieldKind::OwnedBytes {
+                    length_field,
+                    cleanup,
+                } => format!(
+                    "DynWin32.takeNativeStructBytes(value, _nativeLayout_{layout_symbol}, {:?}, {:?}, {:?})",
+                    field.native_name,
+                    length_field,
                     cleanup_name(*cleanup)
                 ),
             };
@@ -1039,6 +1108,7 @@ fn render_input(
                 Conversion::Number
                 | Conversion::Resource
                 | Conversion::ResourceOrHandle
+                | Conversion::OwnedString
                 | Conversion::NativeAggregate => {
                     unreachable!("result conversion cannot be an input")
                 }
@@ -1131,6 +1201,7 @@ fn render_output_conversion(conversion: Conversion, value: &str) -> String {
         Conversion::BigInt => format!("DynWin32.toBigint({value})"),
         Conversion::Resource => format!("DynWin32.toResource({value})"),
         Conversion::ResourceOrHandle => format!("DynWin32.toResourceOrHandle({value})"),
+        Conversion::OwnedString => format!("DynWin32.toStringValue({value})"),
         Conversion::NativeAggregate => {
             unreachable!("native aggregate output requires its descriptor")
         }
@@ -1208,6 +1279,15 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
         }
     }
     for builder in &apis.native_builders {
+        for field in &builder.fields {
+            if let NativeBuilderFieldKind::BorrowedHandle {
+                handle_name: Some(name),
+                ..
+            } = &field.kind
+            {
+                handles.insert(name.clone());
+            }
+        }
         for field in &builder.outputs {
             if let NativeOutputFieldKind::Resource {
                 handle_name: Some(name),
@@ -1244,13 +1324,39 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             }
             output.push_str(&format!("export interface {}Init {{\n", builder.js_name));
             for field in &builder.fields {
-                let typ = match field.kind {
-                    NativeBuilderFieldKind::Boolean => "boolean",
-                    NativeBuilderFieldKind::DataPointer { nullable: true } => {
-                        "Buffer | Uint8Array | null"
+                let typ = match &field.kind {
+                    NativeBuilderFieldKind::Boolean => "boolean".to_string(),
+                    NativeBuilderFieldKind::U16
+                    | NativeBuilderFieldKind::I32
+                    | NativeBuilderFieldKind::U32 { .. } => "number".to_string(),
+                    NativeBuilderFieldKind::DataPointer { nullable: true }
+                    | NativeBuilderFieldKind::CountedBuffer { nullable: true, .. } => {
+                        "Buffer | Uint8Array | null".to_string()
                     }
-                    NativeBuilderFieldKind::DataPointer { nullable: false } => {
-                        "Buffer | Uint8Array"
+                    NativeBuilderFieldKind::DataPointer { nullable: false }
+                    | NativeBuilderFieldKind::CountedBuffer {
+                        nullable: false, ..
+                    } => "Buffer | Uint8Array".to_string(),
+                    NativeBuilderFieldKind::String { nullable: true, .. } => {
+                        "string | Buffer | Uint8Array | null".to_string()
+                    }
+                    NativeBuilderFieldKind::String {
+                        nullable: false, ..
+                    } => "string | Buffer | Uint8Array".to_string(),
+                    NativeBuilderFieldKind::BorrowedHandle {
+                        handle_name,
+                        nullable,
+                        ..
+                    } => {
+                        let base = match handle_name {
+                            Some(name) => handle_input_dts_type(name),
+                            None => "bigint | number | DynWin32Resource".to_string(),
+                        };
+                        if *nullable {
+                            format!("{base} | null")
+                        } else {
+                            base
+                        }
                     }
                 };
                 output.push_str(&format!(
@@ -1274,6 +1380,9 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     NativeOutputFieldKind::Resource {
                         handle_name: None, ..
                     } => ("take", "DynWin32Resource | null".to_string()),
+                    NativeOutputFieldKind::OwnedBytes { .. } => {
+                        ("take", "Buffer | null".to_string())
+                    }
                 };
                 output.push_str(&format!(
                     "export declare function {prefix}{}{}(value: {symbol}): {typ}\n",
@@ -1283,6 +1392,11 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             }
         } else if let Some(pod) = apis.pod_structs.get(symbol) {
             render_pod_struct_dts(&mut output, symbol, layout, pod);
+        } else if super::project::layout_contains_pointers(layout) {
+            output.push_str(&format!(
+                "export type {symbol} = DynWin32BrandedNativeStruct<'{}.{}'>\nexport declare function create{symbol}(): {symbol}\n",
+                layout.namespace, layout.name
+            ));
         } else {
             output.push_str(&format!(
                 "export type {symbol} = DynWin32BrandedNativeStruct<'{}.{}'>\nexport declare function create{symbol}(bytes?: Buffer | Uint8Array): {symbol}\n",
@@ -1430,7 +1544,9 @@ fn pod_field_single_dts(field: &ProjectedPodField) -> (String, String) {
             NativeFieldType::Struct { .. } | NativeFieldType::Union { .. } => {
                 ("DynWin32NativeStruct".into(), "DynWin32NativeStruct".into())
             }
-            NativeFieldType::Pointer => unreachable!("pointer field excluded from POD fields"),
+            NativeFieldType::Pointer { .. } => {
+                unreachable!("pointer field excluded from POD fields")
+            }
         },
     }
 }
@@ -1533,6 +1649,15 @@ fn handle_input_tag_union(name: &str) -> String {
             "'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'".into()
         }
         "HMODULE" | "HINSTANCE" => "'HMODULE' | 'HINSTANCE'".into(),
+        "GpImage" => "'GpImage' | 'GpBitmap' | 'GpMetafile'".into(),
+        "GpBrush" => {
+            "'GpBrush' | 'GpSolidFill' | 'GpHatch' | 'GpTexture' | 'GpLineGradient' | 'GpPathGradient'"
+                .into()
+        }
+        "GpCustomLineCap" => "'GpCustomLineCap' | 'GpAdjustableArrowCap'".into(),
+        "GpFontCollection" => {
+            "'GpFontCollection' | 'GpInstalledFontCollection' | 'GpPrivateFontCollection'".into()
+        }
         _ => format!("'{name}'"),
     }
 }
@@ -1637,7 +1762,9 @@ fn dts_result_type(
     if may_be_unavailable
         && !matches!(
             typ,
-            SurfaceType::Resource(_) | SurfaceType::ResourceOrHandle(_)
+            SurfaceType::Resource(_)
+                | SurfaceType::ResourceOrHandle(_)
+                | SurfaceType::OwnedString { nullable: true }
         )
     {
         result.push_str(" | null");
@@ -1655,6 +1782,8 @@ fn dts_type(typ: &SurfaceType) -> String {
         SurfaceType::String(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | Buffer | Uint8Array".into()
         }
+        SurfaceType::OwnedString { nullable: true } => "string | null".into(),
+        SurfaceType::OwnedString { nullable: false } => "string".into(),
         SurfaceType::MultiString(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | readonly string[] | Buffer | Uint8Array".into()
         }
@@ -1686,7 +1815,9 @@ fn render_zero(abi: AbiType) -> String {
         AbiType::U64 => "DynWin32.u64(0n)".into(),
         AbiType::F32 => "DynWin32.f32(0)".into(),
         AbiType::F64 => "DynWin32.f64(0)".into(),
-        AbiType::Pointer => "DynWin32.nullPointer()".into(),
+        AbiType::Pointer | AbiType::OwnedWideString | AbiType::OwnedAnsiString => {
+            "DynWin32.nullPointer()".into()
+        }
         AbiType::FunctionPointer | AbiType::Handle => "DynWin32.handle(0n, true)".into(),
     }
 }
@@ -1915,7 +2046,13 @@ fn native_field_type_json(typ: &NativeFieldType) -> String {
             format!("{{\"kind\":\"{}\"}}", native_scalar_name(*scalar))
         }
         NativeFieldType::Guid => "{\"kind\":\"guid\"}".into(),
-        NativeFieldType::Pointer => "{\"kind\":\"pointer\"}".into(),
+        NativeFieldType::Pointer { cleanup } if *cleanup == Cleanup::None => {
+            "{\"kind\":\"pointer\"}".into()
+        }
+        NativeFieldType::Pointer { cleanup } => format!(
+            "{{\"kind\":\"pointer\",\"cleanup\":\"{}\"}}",
+            cleanup_name(*cleanup)
+        ),
         NativeFieldType::Handle { cleanup } => format!(
             "{{\"kind\":\"handle\",\"cleanup\":\"{}\"}}",
             cleanup_name(*cleanup)
@@ -2045,6 +2182,8 @@ fn abi_name(typ: AbiType) -> &'static str {
         AbiType::Pointer => "pointer",
         AbiType::FunctionPointer => "functionPointer",
         AbiType::Handle => "handle",
+        AbiType::OwnedWideString => "ownedWideString",
+        AbiType::OwnedAnsiString => "ownedAnsiString",
     }
 }
 
@@ -2076,6 +2215,21 @@ fn cleanup_name(cleanup: Cleanup) -> &'static str {
         Cleanup::CertCloseStore => "certCloseStore",
         Cleanup::UnmapViewOfFile => "unmapViewOfFile",
         Cleanup::NetApiBufferFree => "netApiBufferFree",
+        Cleanup::GdipDeleteGraphics => "gdipDeleteGraphics",
+        Cleanup::GdipDisposeImage => "gdipDisposeImage",
+        Cleanup::GdipDeletePen => "gdipDeletePen",
+        Cleanup::GdipDeleteBrush => "gdipDeleteBrush",
+        Cleanup::GdipDeletePath => "gdipDeletePath",
+        Cleanup::GdipDeletePathIter => "gdipDeletePathIter",
+        Cleanup::GdipDeleteMatrix => "gdipDeleteMatrix",
+        Cleanup::GdipDeleteRegion => "gdipDeleteRegion",
+        Cleanup::GdipDeleteFont => "gdipDeleteFont",
+        Cleanup::GdipDeleteFontFamily => "gdipDeleteFontFamily",
+        Cleanup::GdipDeleteStringFormat => "gdipDeleteStringFormat",
+        Cleanup::GdipDisposeImageAttributes => "gdipDisposeImageAttributes",
+        Cleanup::GdipDeleteCustomLineCap => "gdipDeleteCustomLineCap",
+        Cleanup::GdipDeleteCachedBitmap => "gdipDeleteCachedBitmap",
+        Cleanup::GdipDeleteEffect => "gdipDeleteEffect",
     }
 }
 

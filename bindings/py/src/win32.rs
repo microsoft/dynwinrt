@@ -1147,6 +1147,21 @@ fn cleanup_name(cleanup: Cleanup) -> &'static str {
         Cleanup::CertCloseStore => "certCloseStore",
         Cleanup::UnmapViewOfFile => "unmapViewOfFile",
         Cleanup::NetApiBufferFree => "netApiBufferFree",
+        Cleanup::GdipDeleteGraphics => "gdipDeleteGraphics",
+        Cleanup::GdipDisposeImage => "gdipDisposeImage",
+        Cleanup::GdipDeletePen => "gdipDeletePen",
+        Cleanup::GdipDeleteBrush => "gdipDeleteBrush",
+        Cleanup::GdipDeletePath => "gdipDeletePath",
+        Cleanup::GdipDeletePathIter => "gdipDeletePathIter",
+        Cleanup::GdipDeleteMatrix => "gdipDeleteMatrix",
+        Cleanup::GdipDeleteRegion => "gdipDeleteRegion",
+        Cleanup::GdipDeleteFont => "gdipDeleteFont",
+        Cleanup::GdipDeleteFontFamily => "gdipDeleteFontFamily",
+        Cleanup::GdipDeleteStringFormat => "gdipDeleteStringFormat",
+        Cleanup::GdipDisposeImageAttributes => "gdipDisposeImageAttributes",
+        Cleanup::GdipDeleteCustomLineCap => "gdipDeleteCustomLineCap",
+        Cleanup::GdipDeleteCachedBitmap => "gdipDeleteCachedBitmap",
+        Cleanup::GdipDeleteEffect => "gdipDeleteEffect",
     }
 }
 
@@ -1547,7 +1562,7 @@ fn read_scalar_element(
                 "Owned handle field `{field_name}` must be retrieved with take_result_resource()"
             )));
         }
-        FieldKind::Pointer => {
+        FieldKind::Pointer { .. } => {
             return Err(PyTypeError::new_err(format!(
                 "Pointer field `{field_name}` cannot be read as a raw address through safe get_field()"
             )));
@@ -1619,7 +1634,7 @@ fn stage_scalar_bytes(
                 "Owned handle field `{field_name}` cannot be overwritten via set_field()"
             )));
         }
-        FieldKind::Pointer => {
+        FieldKind::Pointer { .. } => {
             return Err(PyTypeError::new_err(format!(
                 "Pointer field `{field_name}` must be set via set_pointer_field()"
             )));
@@ -3638,6 +3653,18 @@ impl DynWin32 {
             dynwinrt::win32::Value::Bool(v) => Ok(*v),
             dynwinrt::win32::Value::U8(v) => Ok(*v != 0),
             _ => Err(PyTypeError::new_err("Win32 value is not a BOOL")),
+        }
+    }
+
+    #[staticmethod]
+    fn to_string_value(value: &DynWin32Value) -> PyResult<Option<String>> {
+        value.ensure_live()?;
+        match &*value.value {
+            dynwinrt::win32::Value::String(text) => Ok(Some(text.clone())),
+            dynwinrt::win32::Value::Null
+            | dynwinrt::win32::Value::Discarded
+            | dynwinrt::win32::Value::Unavailable => Ok(None),
+            _ => Err(PyTypeError::new_err("Win32 value is not a string")),
         }
     }
 

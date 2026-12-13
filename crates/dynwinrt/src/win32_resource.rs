@@ -534,6 +534,9 @@ impl OwnedResource {
             Cleanup::CloseSocket => {
                 Some(SubsystemRetention::acquire_active(SubsystemKind::Winsock)?)
             }
+            c if c.requires_gdiplus_subsystem() => {
+                Some(SubsystemRetention::acquire_active(SubsystemKind::GdiPlus)?)
+            }
             _ => None,
         };
         Ok(Self {

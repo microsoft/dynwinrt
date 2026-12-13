@@ -49,6 +49,14 @@ pub fn validate_function(function: &crate::win32_metadata::RawFunction) -> Resul
     model::validate_function(function).map(|_| ())
 }
 
+#[cfg(test)]
+pub(crate) fn validate_function_with_policy(
+    function: &crate::win32_metadata::RawFunction,
+    policy: &crate::win32_contracts::FunctionPolicy<'_>,
+) -> Result<(), String> {
+    model::validate_function_with_policy(function, policy).map(|_| ())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OmittedExport {
     pub name: String,

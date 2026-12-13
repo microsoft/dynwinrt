@@ -139,8 +139,111 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_290, 18_321, 182, 71_626, 518),
+        (9_473, 18_321, 182, 71_626, 522),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
+    );
+    let gdiplus_dts = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.Graphics.GdiPlus", "Apis").unwrap())
+            .with_extension("d.ts"),
+    )
+    .unwrap();
+    for withheld in [
+        "gdipCreateFromHDC",
+        "gdipCreateFromHDC2",
+        "gdipCreateFromHWND",
+        "gdipCreateFromHWNDICM",
+        "gdipGetImageGraphicsContext",
+        "gdipCreateBitmapFromHBITMAP",
+        "gdipCreateCachedBitmap",
+        "gdipCreateBitmapFromStream",
+        "gdipGetGenericFontFamilySansSerif",
+        "gdipStringFormatGetGenericDefault",
+        "gdipCreateMatrix3",
+        "gdipGetMatrixElements",
+        "gdipGetLineColors",
+        "gdipBitmapGetHistogram",
+        "gdipPathIterCopyData",
+        "gdipGetPathData",
+        "gdipGetPathPoints",
+        "gdipGetRegionScans",
+        "gdipTransformMatrixPoints",
+        "gdipWarpPath",
+        "gdipImageGetFrameDimensionsList",
+        "gdipDrawLines",
+        "gdipDrawString",
+        "gdipComment",
+    ] {
+        assert!(
+            !gdiplus_dts.contains(&format!("function {withheld}(")),
+            "{withheld} must stay withheld from generated GdiPlus bindings"
+        );
+    }
+    let shell_js = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.UI.Shell", "Apis").unwrap())
+            .with_extension("js"),
+    )
+    .unwrap();
+    assert!(
+        shell_js.contains("0x0690c740") && shell_js.contains("0x06908740"),
+        "ShellExecuteInfoW/A builders must enforce explicit fMask allowlists before dispatch"
+    );
+    // SHGetKnownFolderPath explicitly discards on failure; ConvertSidToStringSidW & StringFromCLSID stay undefined.
+    let sh_start = shell_js
+        .find("function _bindSHGetKnownFolderPathPlan()")
+        .expect("SHGetKnownFolderPath plan");
+    let sh_slice = &shell_js[sh_start..shell_js.len().min(sh_start + 2400)];
+    assert!(
+        sh_slice.contains(r#"\"onFailure\":{\"kind\":\"defined\",\"ownership\":{\"kind\":\"owned\",\"cleanup\":\"co-task-mem-free\"},\"delivery\":\"discard\"}"#),
+        "SHGetKnownFolderPath must emit explicit DiscardOwned on failure"
+    );
+    let auth_js = fs::read_to_string(
+        scratch
+            .0
+            .join(
+                com::canonical_module_path("Windows.Win32.Security.Authorization", "Apis").unwrap(),
+            )
+            .with_extension("js"),
+    )
+    .unwrap();
+    let sid_start = auth_js
+        .find("function _bindConvertSidToStringSidWPlan()")
+        .expect("ConvertSidToStringSidW plan");
+    let sid_slice = &auth_js[sid_start..auth_js.len().min(sid_start + 2000)];
+    assert!(
+        sid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
+            && !sid_slice.contains(r#"\"delivery\":\"discard\""#),
+        "ConvertSidToStringSidW must default to Undefined on failure"
+    );
+    let com_js = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.System.Com", "Apis").unwrap())
+            .with_extension("js"),
+    )
+    .unwrap();
+    let clsid_start = com_js
+        .find("function _bindStringFromCLSIDPlan()")
+        .expect("StringFromCLSID plan");
+    let clsid_slice = &com_js[clsid_start..com_js.len().min(clsid_start + 2000)];
+    assert!(
+        clsid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
+            && !clsid_slice.contains(r#"\"delivery\":\"discard\""#),
+        "StringFromCLSID must default to Undefined on failure"
+    );
+    let winsock_dts = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.Networking.WinSock", "Apis").unwrap())
+            .with_extension("d.ts"),
+    )
+    .unwrap();
+    assert!(
+        winsock_dts.contains("export declare function createQOS(): QOS"),
+        "pointer-bearing non-builder struct factories must omit bytes? in .d.ts"
     );
     eprintln!(
         "Validated {complete_functions}/{eligible_functions} exports, {total_constants} constants, {total_pod_structs} POD structs across {namespace_count} namespaces"
@@ -259,7 +362,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84408, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 84633, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -298,7 +401,7 @@ import {{ REG_ROUTINE_FLAGS }} from {routine:?}
 import {{ REG_VALUE_TYPE }} from {value_type:?}
 import {{ FILE_FLAGS_AND_ATTRIBUTES }} from {file_flags:?}
 import {{ setFileAttributes, createWIN32_FIND_DATAW, findFirstFileW, findNextFileW, findClose }} from {files:?}
-import {{ INFINITE, createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId, waitForMultipleObjects, openProcessToken }} from {threading:?}
+import {{ INFINITE, createStartupInfoW, createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId, waitForMultipleObjects, openProcessToken }} from {threading:?}
 import {{ TOKEN_ACCESS_MASK }} from {token_access:?}
 import {{ virtualQuery, heapSetInformation, createFileMappingW, mapViewOfFile, unmapViewOfFile }} from {memory:?}
 import {{ HEAP_INFORMATION_CLASS }} from {heap_class:?}
@@ -307,11 +410,17 @@ import {{ FILE_MAP }} from {file_map:?}
 import {{ DEVMODEW, POINT, RECT, RECT_SIZE, RECT_ALIGNMENT, enumDisplaySettingsW, createDEVMODEW, createPOINT, createRECT, ptInRect, getMonitorInfoW, createMONITORINFO, createCompatibleDC, deleteDC, createCompatibleBitmap, createBitmap, deleteObject }} from {gdi:?}
 import {{ ENUM_DISPLAY_SETTINGS_MODE }} from {display_mode:?}
 import {{ wlanSetProfileEapUserData, createEAP_METHOD_TYPE }} from {wifi:?}
-import {{ socket, accept, wsaSocketW, closesocket }} from {winsock:?}
+import {{ socket, accept, wsaSocketW, closesocket, createWsaBuf, wsaSendDisconnect }} from {winsock:?}
 import {{ WINSOCK_SOCKET_TYPE }} from {socket_type:?}
-import {{ certOpenSystemStoreW }} from {crypto:?}
+import {{ certOpenSystemStoreW, createCryptIntegerBlob, takeCryptIntegerBlobData, getCryptIntegerBlobCbData, createCryptProtectPromptStruct, cryptProtectData, cryptUnprotectData }} from {crypto:?}
 import {{ HWND_TOP, showWindow, copyIcon, destroyIcon, type HWND }} from {windowing:?}
 import {{ SHOW_WINDOW_CMD }} from {show_cmd:?}
+import {{ shGetKnownFolderPath, createShellExecuteInfoW, shellExecuteExW, takeShellExecuteInfoWProcess }} from {shell:?}
+import {{ convertSidToStringSidW }} from {auth:?}
+import {{ stringFromCLSID }} from {com_mod:?}
+import {{ gdipCreateMatrix, gdipIsMatrixIdentity, gdipDeleteMatrix, gdipCreatePath, gdipAddPathLine, gdipGetPointCount, gdipDeletePath, gdipCreateSolidFill, gdipGetSolidFillColor, gdipDeleteBrush, gdipCreatePen1, gdipDeletePen, gdipCreateBitmapFromScan0, gdipGetImageWidth, gdipDisposeImage, gdipCreateFontFamilyFromName, gdipDeleteFontFamily, gdipDeleteGraphics }} from {gdiplus:?}
+import {{ FillMode }} from {fill_mode:?}
+import {{ Unit }} from {gdip_unit:?}
 
 const access: REG_SAM_FLAGS = REG_SAM_FLAGS.KEY_QUERY_VALUE | REG_SAM_FLAGS.KEY_SET_VALUE
 const flags: REG_ROUTINE_FLAGS = REG_ROUTINE_FLAGS.RRF_RT_REG_DWORD | REG_ROUTINE_FLAGS.RRF_ZEROONFAILURE
@@ -407,6 +516,77 @@ if (store) store.close()
 const iconCopy: DynWin32Resource<'HICON'> | null = copyIcon(0n).result
 if (iconCopy) destroyIcon(iconCopy)
 
+// W9-7b: Expanded builders, FreeWith PWSTR* outputs, and GDI+ opaque marker-struct pointer handles
+declare const pipeHandle: DynWin32Resource<'HANDLE'>
+declare const gdiplusContext: DynWin32SubsystemContext
+const startup = createStartupInfoW({{
+  flags: 0x100,
+  showWindow: 0,
+  title: 'worker',
+  stdInput: null,
+  stdOutput: pipeHandle,
+  stdError: pipeHandle,
+}})
+const blobIn = createCryptIntegerBlob({{ data: new Uint8Array(6) }})
+const blobOut = createCryptIntegerBlob()
+const promptStruct = createCryptProtectPromptStruct({{ promptFlags: 0, hwndApp: HWND_TOP, prompt: 'Confirm' }})
+const protectedOk: boolean = cryptProtectData(blobIn, 'desc', null, promptStruct, 0, blobOut).result
+const encryptedBytes: Buffer | null = takeCryptIntegerBlobData(blobOut)
+const encryptedLen: number = getCryptIntegerBlobCbData(blobOut)
+const unprotected = cryptUnprotectData(blobIn, null, null, 0, blobOut)
+const recoveredDescr: string | null = unprotected.dataDescr
+const wsaBuf = createWsaBuf({{ buf: new Uint8Array(4) }})
+if (sock) wsaSendDisconnect(winsockContext, sock, wsaBuf)
+const sei = createShellExecuteInfoW({{ mask: 0x40, hwnd: HWND_TOP, verb: 'open', file: 'cmd.exe', parameters: '/c exit 0', directory: null, show: 0 }})
+const seiOk: boolean = shellExecuteExW(sei).result
+const seiProc: DynWin32Resource<'HANDLE'> | null = takeShellExecuteInfoWProcess(sei)
+const knownPathRes = shGetKnownFolderPath(new Uint8Array(16), 0, null)
+const knownPath: string | null = knownPathRes.path
+const sidRes = convertSidToStringSidW(new Uint8Array(16))
+const sidText: string | null = sidRes.stringSid
+const clsidText: string | null = stringFromCLSID(new Uint8Array(16)).value
+const mxRes = gdipCreateMatrix(gdiplusContext)
+if (mxRes.matrix) {{
+  const isId: boolean | null = gdipIsMatrixIdentity(gdiplusContext, mxRes.matrix, false).value
+  gdipDeleteMatrix(gdiplusContext, mxRes.matrix)
+  void isId
+}}
+const pathRes = gdipCreatePath(gdiplusContext, FillMode.FillModeAlternate)
+if (pathRes.path) {{
+  gdipAddPathLine(gdiplusContext, pathRes.path, 0, 0, 10, 10)
+  const ptCount: number | null = gdipGetPointCount(gdiplusContext, pathRes.path, 0).count
+  gdipDeletePath(gdiplusContext, pathRes.path)
+  void ptCount
+}}
+const fillRes = gdipCreateSolidFill(gdiplusContext, 0xff0000ff)
+if (fillRes.brush) {{
+  const fillColor: number | null = gdipGetSolidFillColor(gdiplusContext, fillRes.brush, 0).color
+  gdipDeleteBrush(gdiplusContext, fillRes.brush)
+  void fillColor
+}}
+const penRes = gdipCreatePen1(gdiplusContext, 0xff0000ff, 1, Unit.UnitPixel)
+const fontFamilyRes = gdipCreateFontFamilyFromName(gdiplusContext, 'Segoe UI')
+if (fontFamilyRes.fontFamily) gdipDeleteFontFamily(gdiplusContext, fontFamilyRes.fontFamily)
+const bmpRes = gdipCreateBitmapFromScan0(gdiplusContext, 16, 16, 64, 0x0026200a)
+if (bmpRes.bitmap) {{
+  const bmpWidth: number | null = gdipGetImageWidth(gdiplusContext, bmpRes.bitmap, 0).width
+  gdipDisposeImage(gdiplusContext, bmpRes.bitmap)
+  void bmpWidth
+}}
+void [startup, protectedOk, encryptedBytes, encryptedLen, recoveredDescr, seiOk, seiProc, knownPath, sidText, clsidText, penRes]
+
+// @ts-expect-error STARTUPINFOW stdOutput rejects mismatched HKEY brand
+createStartupInfoW({{ stdOutput: HKEY_LOCAL_MACHINE }})
+// @ts-expect-error SHGetKnownFolderPath output path remains nullable on failure
+const nonNullKnownPath: string = knownPathRes.path
+// @ts-expect-error GdipDeletePath requires managed DynWin32Resource<'GpPath'>, not raw bigint
+gdipDeletePath(gdiplusContext, 1n)
+// @ts-expect-error GdipGetImageWidth rejects GpPen where GpImage hierarchy is expected
+if (penRes.pen) gdipGetImageWidth(gdiplusContext, penRes.pen, 0)
+// @ts-expect-error GdipDeleteGraphics rejects GpBitmap where GpGraphics is expected
+if (bmpRes.bitmap) gdipDeleteGraphics(gdiplusContext, bmpRes.bitmap)
+if (penRes.pen) gdipDeletePen(gdiplusContext, penRes.pen)
+
 // @ts-expect-error native unavailable output remains nullable
 const invalidGetCount: number = get.dataSize
 // @ts-expect-error taking an absent native field resource remains nullable
@@ -464,6 +644,12 @@ ptInRect(rect, rect)
             crypto = module("Windows.Win32.Security.Cryptography", "Apis"),
             windowing = module("Windows.Win32.UI.WindowsAndMessaging", "Apis"),
             show_cmd = module("Windows.Win32.UI.WindowsAndMessaging", "SHOW_WINDOW_CMD"),
+            shell = module("Windows.Win32.UI.Shell", "Apis"),
+            auth = module("Windows.Win32.Security.Authorization", "Apis"),
+            com_mod = module("Windows.Win32.System.Com", "Apis"),
+            gdiplus = module("Windows.Win32.Graphics.GdiPlus", "Apis"),
+            fill_mode = module("Windows.Win32.Graphics.GdiPlus", "FillMode"),
+            gdip_unit = module("Windows.Win32.Graphics.GdiPlus", "Unit"),
         ),
     )
     .unwrap();

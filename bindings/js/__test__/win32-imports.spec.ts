@@ -14,7 +14,9 @@ const dist = fileURLToPath(new URL('../dist/', import.meta.url))
 
 test('Win32 addon PE ordinary imports exclude optional subsystem DLLs', (t) => {
   const hostAddon = `dynwinrt.win32-${process.arch}-msvc.node`
-  const imports = readPeImports(readFileSync(join(dist, hostAddon)))
+  const bytes = readFileSync(join(dist, hostAddon))
+  const imports = readPeImports(bytes)
+  const allImports = readPeImports(bytes, { includeDelayImports: true })
   const hasMediaFixture = imports.some(
     ({ dll, symbols }) => dll.toLowerCase() === 'mfplat.dll' && symbols.includes('MFCreateSample'),
   )
@@ -25,6 +27,21 @@ test('Win32 addon PE ordinary imports exclude optional subsystem DLLs', (t) => {
   const checked = verifyAddonImports(dist, { testHooksAddon })
   t.true(checked.includes(hostAddon))
   t.true(imports.length > 0, 'The actual addon has ordinary imports; this is not a source or loaded-module scan')
+  const forbiddenOptionalDlls = new Set([
+    'gdiplus.dll',
+    'gdi32.dll',
+    'user32.dll',
+    'shell32.dll',
+    'crypt32.dll',
+    'ws2_32.dll',
+    'netapi32.dll',
+  ])
+  for (const { dll } of allImports) {
+    t.false(
+      forbiddenOptionalDlls.has(dll.toLowerCase()),
+      `Addon must not statically or delay-load import optional DLL ${dll}`,
+    )
+  }
   if (testHooksAddon) t.log('test-hooks: only mfplat.dll!MFCreateSample is permitted for the COM media fixture')
 })
 

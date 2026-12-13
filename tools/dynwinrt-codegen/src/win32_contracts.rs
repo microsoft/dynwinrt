@@ -207,6 +207,9 @@ pub(crate) enum FunctionEffect {
     MutableString {
         parameter: usize,
     },
+    NullPointerOnly {
+        parameter: usize,
+    },
     CallContract {
         contract: CallContract,
     },
@@ -251,6 +254,7 @@ impl FunctionEffect {
             }
             Self::ReturnStatus { .. } => "return-status".into(),
             Self::MutableString { parameter } => format!("mutable-string:{parameter}"),
+            Self::NullPointerOnly { parameter } => format!("null-pointer:{parameter}"),
             Self::CallContract { .. } => "call-contract".into(),
             Self::ResultContract { contract } => match contract.target {
                 ResultTarget::Return {} => "result:return".into(),
@@ -288,6 +292,7 @@ pub(crate) enum TypeMeaning {
         scalar: RawScalar,
     },
     Handle {},
+    OpaquePointerHandle {},
     DataPointer {},
     StringPointer {
         #[serde(deserialize_with = "string_enum")]
@@ -312,30 +317,77 @@ pub(crate) enum BuilderKind {
     StartupInfoAnsi,
     StartupInfoWide,
     ProcessInformation,
+    CryptIntegerBlob,
+    CryptProtectPromptStruct,
+    WsaBuf,
+    ShellExecuteInfoAnsi,
+    ShellExecuteInfoWide,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum FieldContract {
     RetainedPointer {
         nullable: bool,
         optional: bool,
     },
+    RetainedString {
+        #[serde(deserialize_with = "string_enum")]
+        encoding: Encoding,
+        nullable: bool,
+        optional: bool,
+    },
+    RetainedCountedBuffer {
+        #[serde(rename = "lengthField")]
+        length_field: String,
+        nullable: bool,
+        optional: bool,
+    },
     NullPointer {},
+    ZeroedPointerUnion {},
     BorrowedHandle {},
+    NullHandle {},
     OwnedHandle {
         #[serde(deserialize_with = "string_enum")]
         cleanup: Cleanup,
     },
+    OwnedBytesPointer {
+        #[serde(rename = "lengthField")]
+        length_field: String,
+        #[serde(deserialize_with = "string_enum")]
+        cleanup: Cleanup,
+        #[serde(rename = "inputNullable")]
+        input_nullable: bool,
+        #[serde(rename = "inputOptional")]
+        input_optional: bool,
+    },
     BooleanInput {
+        optional: bool,
+    },
+    U16Input {
+        optional: bool,
+    },
+    U32Input {
+        optional: bool,
+        #[serde(
+            default,
+            rename = "allowedBits",
+            skip_serializing_if = "Option::is_none"
+        )]
+        allowed_bits: Option<u32>,
+    },
+    I32Input {
         optional: bool,
     },
     OutputU32 {},
 }
 
 impl FieldContract {
-    pub fn is_output(self) -> bool {
-        matches!(self, Self::OwnedHandle { .. } | Self::OutputU32 {})
+    pub fn is_output(&self) -> bool {
+        matches!(
+            self,
+            Self::OwnedHandle { .. } | Self::OwnedBytesPointer { .. } | Self::OutputU32 {}
+        )
     }
 }
 
@@ -391,6 +443,8 @@ pub(crate) struct AggregateContract {
     #[serde(deserialize_with = "optional_string_enum")]
     pub builder: Option<BuilderKind>,
     pub size_field: Option<String>,
+    #[serde(default)]
+    pub require_explicit_output_contract: bool,
     pub fields: Vec<FieldPolicy>,
     pub anonymous_layouts: Vec<LayoutRecipe>,
 }
@@ -463,6 +517,8 @@ pub(crate) enum DomainPolicy {
         #[serde(deserialize_with = "string_enum")]
         subsystem: Subsystem,
         default_dlls: Vec<String>,
+        #[serde(default)]
+        require_explicit_function_contract: bool,
         evidence: Vec<Citation>,
     },
     ProviderLifecycle {
@@ -537,6 +593,7 @@ pub(crate) struct Registry {
 pub(crate) struct FunctionPolicy<'a> {
     pub entry: Option<&'a FunctionEntry>,
     pub subsystem: Option<Subsystem>,
+    pub require_explicit_function_contract: bool,
 }
 
 impl FunctionPolicy<'_> {
@@ -618,6 +675,10 @@ impl FunctionPolicy<'_> {
 
     pub fn mutable_string(&self, index: usize) -> bool {
         self.effects().any(|effect|matches!(effect,FunctionEffect::MutableString { parameter } if *parameter == index))
+    }
+
+    pub fn null_pointer_only(&self, index: usize) -> bool {
+        self.effects().any(|effect|matches!(effect,FunctionEffect::NullPointerOnly { parameter } if *parameter == index))
     }
 
     pub fn call_contract(&self) -> CallContract {
@@ -707,6 +768,7 @@ impl FunctionPolicy<'_> {
                 | FunctionEffect::BorrowedResourceInput { .. }
                 | FunctionEffect::ReturnStatus { .. }
                 | FunctionEffect::MutableString { .. }
+                | FunctionEffect::NullPointerOnly { .. }
                 | FunctionEffect::CallContract { .. }
                 | FunctionEffect::ResultContract { .. }
                 | FunctionEffect::OverlappedIo { .. }
@@ -962,7 +1024,8 @@ impl Registry {
                     | FunctionEffect::OwnedOutput { parameter, .. }
                     | FunctionEffect::ConsumedInput { parameter, .. }
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
-                    | FunctionEffect::MutableString { parameter } => vec![*parameter],
+                    | FunctionEffect::MutableString { parameter }
+                    | FunctionEffect::NullPointerOnly { parameter } => vec![*parameter],
                     FunctionEffect::OverlappedIo {
                         file_parameter,
                         buffer_parameter,
@@ -1034,8 +1097,10 @@ impl Registry {
                 ));
             }
             if let Some(handle_cleanup) = entry.handle_cleanup {
-                if !matches!(entry.meaning, Some(TypeMeaning::Handle {}))
-                    || !handle_cleanup.cleanup().owns_resource()
+                if !matches!(
+                    entry.meaning,
+                    Some(TypeMeaning::Handle {} | TypeMeaning::OpaquePointerHandle {})
+                ) || !handle_cleanup.cleanup().owns_resource()
                 {
                     return Err(format!(
                         "win32.contract-conflict: handle cleanup {}",
@@ -1064,6 +1129,9 @@ impl Registry {
                             field.contract,
                             FieldContract::OwnedHandle {
                                 cleanup: Cleanup::None
+                            } | FieldContract::OwnedBytesPointer {
+                                cleanup: Cleanup::None,
+                                ..
                             }
                         )
                     {
@@ -1071,6 +1139,32 @@ impl Registry {
                             "win32.contract-conflict: aggregate fields {}",
                             entry.id
                         ));
+                    }
+                    match &field.contract {
+                        FieldContract::RetainedCountedBuffer { length_field, .. } => {
+                            if !native_identifier(length_field) || length_field == &field.name {
+                                return Err(format!(
+                                    "win32.contract-conflict: counted buffer length field {}",
+                                    entry.id
+                                ));
+                            }
+                        }
+                        FieldContract::OwnedBytesPointer { length_field, .. } => {
+                            let has_output_u32 = aggregate.fields.iter().any(|candidate| {
+                                candidate.name == *length_field
+                                    && matches!(candidate.contract, FieldContract::OutputU32 {})
+                            });
+                            if !native_identifier(length_field)
+                                || length_field == &field.name
+                                || !has_output_u32
+                            {
+                                return Err(format!(
+                                    "win32.contract-conflict: owned bytes length field {}",
+                                    entry.id
+                                ));
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 let mut names = BTreeSet::new();
@@ -1106,6 +1200,7 @@ impl Registry {
                     namespace,
                     subsystem,
                     default_dlls,
+                    require_explicit_function_contract: _,
                     evidence,
                 } if native_namespace(namespace)
                     && citations(evidence)
@@ -1262,9 +1357,9 @@ impl Registry {
                                 }
                             )
                     }
-                    FunctionEffect::OwnedOutput { parameter, .. } => {
+                    FunctionEffect::OwnedOutput { parameter, cleanup } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {
-                            p.direction == RawDirection::Out
+                            let handle_out = p.direction == RawDirection::Out
                                 && p.typ.pointer_depth == 1
                                 && matches!(
                                     p.typ.base,
@@ -1272,13 +1367,36 @@ impl Registry {
                                         kind: RawNamedKind::Handle { .. },
                                         ..
                                     }
-                                )
+                                );
+                            let string_out = p.direction == RawDirection::Out
+                                && p.typ.pointer_depth == 1
+                                && p.buffer.is_none()
+                                && matches!(cleanup, Cleanup::CoTaskMemFree | Cleanup::LocalFree)
+                                && matches!(
+                                    p.typ.base,
+                                    RawBaseType::Named {
+                                        kind: RawNamedKind::StringPointer { .. },
+                                        ..
+                                    }
+                                );
+                            let opaque_handle_out =
+                                matches!(p.direction, RawDirection::Out | RawDirection::InOut)
+                                    && p.typ.pointer_depth == 2
+                                    && p.buffer.is_none()
+                                    && matches!(
+                                        p.typ.base,
+                                        RawBaseType::Named {
+                                            kind: RawNamedKind::OpaquePointerHandle,
+                                            ..
+                                        }
+                                    );
+                            handle_out || string_out || opaque_handle_out
                         })
                     }
                     FunctionEffect::ConsumedInput { parameter, .. }
                     | FunctionEffect::BorrowedResourceInput { parameter, .. } => {
                         raw.parameters.get(*parameter).is_some_and(|p| {
-                            p.direction != RawDirection::Out
+                            let direct_handle = p.direction != RawDirection::Out
                                 && p.typ.pointer_depth == 0
                                 && matches!(
                                     p.typ.base,
@@ -1286,7 +1404,18 @@ impl Registry {
                                         kind: RawNamedKind::Handle { .. },
                                         ..
                                     }
-                                )
+                                );
+                            let opaque_handle = p.direction != RawDirection::Out
+                                && p.typ.pointer_depth == 1
+                                && p.buffer.is_none()
+                                && matches!(
+                                    p.typ.base,
+                                    RawBaseType::Named {
+                                        kind: RawNamedKind::OpaquePointerHandle,
+                                        ..
+                                    }
+                                );
+                            direct_handle || opaque_handle
                         })
                     }
                     FunctionEffect::ReturnStatus { status } => {
@@ -1324,6 +1453,32 @@ impl Registry {
                                         ..
                                     }
                                 )
+                        })
+                    }
+                    FunctionEffect::NullPointerOnly { parameter } => {
+                        raw.parameters.get(*parameter).is_some_and(|p| {
+                            let standard_null = p.direction == RawDirection::In
+                                && p.nullable
+                                && (p.typ.pointer_depth > 0
+                                    || matches!(
+                                        p.typ.base,
+                                        RawBaseType::Named {
+                                            kind: RawNamedKind::DataPointer
+                                                | RawNamedKind::StringPointer { .. }
+                                                | RawNamedKind::FunctionPointer
+                                                | RawNamedKind::ComInterface { .. },
+                                            ..
+                                        }
+                                    ));
+                            let opaque_borrowed = matches!(
+                                p.typ.base,
+                                RawBaseType::Named {
+                                    kind: RawNamedKind::OpaquePointerHandle,
+                                    ..
+                                }
+                            ) && p.typ.pointer_depth == 1
+                                && matches!(p.direction, RawDirection::In | RawDirection::InOut);
+                            p.buffer.is_none() && (standard_null || opaque_borrowed)
                         })
                     }
                     FunctionEffect::CountedBuffer {
@@ -1417,15 +1572,20 @@ impl Registry {
                 );
             }
         }
+        let mut require_explicit_function_contract = false;
         for domain in &self.domains {
             if let DomainPolicy::Subsystem {
                 namespace,
                 subsystem: required,
                 default_dlls,
+                require_explicit_function_contract: domain_requires_explicit,
                 ..
             } = domain
                 && *namespace == raw.namespace
             {
+                if *domain_requires_explicit {
+                    require_explicit_function_contract = true;
+                }
                 if exempt {
                     continue;
                 }
@@ -1460,7 +1620,11 @@ impl Registry {
                 }
             }
         }
-        Ok(FunctionPolicy { entry, subsystem })
+        Ok(FunctionPolicy {
+            entry,
+            subsystem,
+            require_explicit_function_contract,
+        })
     }
 
     pub fn layout_contract<'a>(

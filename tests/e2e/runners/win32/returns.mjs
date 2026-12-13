@@ -26,22 +26,41 @@ import {
   createProcessInformation,
   createStartupInfoW,
   createProcessW,
+  getExitCodeProcess,
   getProcessInformationProcessId,
   getProcessInformationThreadId,
   openProcess,
   takeProcessInformationProcess,
   takeProcessInformationThread,
+  waitForSingleObject,
 } from "../../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
 import {
   createSecurityAttributes,
   createPipe,
+  peekNamedPipe,
 } from "../../e2e_generated/win32/win32/windows/win32/system/pipes/Apis.js";
 import {
   createFileW,
   readFileAsync,
   writeFileAsync,
 } from "../../e2e_generated/win32/win32/windows/win32/storage/file-system/Apis.js";
-import { coIsHandlerConnected } from "../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js";
+import {
+  coIsHandlerConnected,
+  stringFromCLSID,
+} from "../../e2e_generated/win32/win32/windows/win32/system/com/Apis.js";
+import {
+  createCryptIntegerBlob,
+  cryptProtectData,
+  cryptUnprotectData,
+  takeCryptIntegerBlobData,
+} from "../../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
+import {
+  createShellExecuteInfoA,
+  createShellExecuteInfoW,
+  shGetKnownFolderPath,
+} from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
+import { convertSidToStringSidW } from "../../e2e_generated/win32/win32/windows/win32/security/authorization/Apis.js";
+import { existsSync } from "node:fs";
 import {
   DynWinRtValue,
   roInitialize,
@@ -466,5 +485,230 @@ const activationFactory = DynWinRtValue.activationFactory(
 assert.equal(typeof coIsHandlerConnected(activationFactory), "boolean");
 activationFactory.release();
 console.log("[win32-e2e] WinRT compatibility assertion passed");
+
+// W9-7b: Live CreateProcessW with piped stdout redirection via STARTUPINFOW builder
+{
+  const pipeSec = createSecurityAttributes({
+    securityDescriptor: null,
+    inheritHandle: true,
+  });
+  const stdioPipe = createPipe(pipeSec, 0);
+  assert.equal(stdioPipe.result, true);
+  assert(stdioPipe.hReadPipe);
+  assert(stdioPipe.hWritePipe);
+  try {
+    const redirectedStartup = createStartupInfoW({
+      flags: 0x100, // STARTF_USESTDHANDLES
+      showWindow: 0,
+      title: "dynwinrt-w9-7b-pipe",
+      stdOutput: stdioPipe.hWritePipe,
+      stdError: stdioPipe.hWritePipe,
+    });
+    const redirectedProcInfo = createProcessInformation();
+    const cmd = `"${process.env.ComSpec}" /d /c echo dynwinrt-w9-7b-stdout`;
+    const spawned = createProcessW(
+      null,
+      cmd,
+      null,
+      null,
+      true,
+      0x08000000,
+      null,
+      redirectedStartup,
+      redirectedProcInfo,
+    );
+    assert.equal(
+      spawned.result,
+      true,
+      `Redirected CreateProcessW failed: ${spawned.lastError}`,
+    );
+    const proc = takeProcessInformationProcess(redirectedProcInfo);
+    const thread = takeProcessInformationThread(redirectedProcInfo);
+    assert(proc);
+    assert(thread);
+    try {
+      const waitStatus = waitForSingleObject(proc, 10000);
+      assert.equal(waitStatus.result, 0);
+      const exitCode = getExitCodeProcess(proc);
+      assert.equal(exitCode.result, true);
+      assert.equal(exitCode.exitCode, 0);
+      const outBuf = Buffer.alloc(256);
+      const peek = peekNamedPipe(stdioPipe.hReadPipe, outBuf);
+      assert.equal(peek.result, true);
+      assert(peek.bytesRead > 0);
+      const captured = outBuf.subarray(0, peek.bytesRead).toString("utf8");
+      assert(
+        captured.includes("dynwinrt-w9-7b-stdout"),
+        `Unexpected redirected stdout: ${JSON.stringify(captured)}`,
+      );
+    } finally {
+      thread.close();
+      proc.close();
+    }
+    // Verify closing a borrowed handle retained by STARTUPINFOW fails closed before dispatch.
+    stdioPipe.hWritePipe.close();
+    const afterCloseProcInfo = createProcessInformation();
+    assert.throws(
+      () =>
+        createProcessW(
+          null,
+          cmd,
+          null,
+          null,
+          true,
+          0x08000000,
+          null,
+          redirectedStartup,
+          afterCloseProcInfo,
+        ),
+      /closed/i,
+    );
+  } finally {
+    if (!stdioPipe.hWritePipe.closed) stdioPipe.hWritePipe.close();
+    stdioPipe.hReadPipe.close();
+  }
+  console.log("[win32-e2e] CreateProcessW piped stdout redirection passed");
+}
+
+// W9-7b: Live DPAPI CryptProtectData -> CryptUnprotectData round-trip
+{
+  const plaintext = Buffer.from("dynwinrt-dpapi-secret-payload-w9-7b", "utf8");
+  const entropy = Buffer.from("dynwinrt-entropy-salt", "utf8");
+  const dataIn = createCryptIntegerBlob({ data: plaintext });
+  const entropyBlob = createCryptIntegerBlob({ data: entropy });
+  const cipherOut = createCryptIntegerBlob();
+  const protectedCall = cryptProtectData(
+    dataIn,
+    "dynwinrt-dpapi-test",
+    entropyBlob,
+    null,
+    0x1, // CRYPTPROTECT_UI_FORBIDDEN
+    cipherOut,
+  );
+  assert.equal(
+    protectedCall.result,
+    true,
+    `CryptProtectData failed: ${protectedCall.lastError}`,
+  );
+  const ciphertext = takeCryptIntegerBlobData(cipherOut);
+  assert(Buffer.isBuffer(ciphertext) && ciphertext.length > 0);
+  assert.equal(takeCryptIntegerBlobData(cipherOut), null);
+
+  const cipherIn = createCryptIntegerBlob({ data: ciphertext });
+  const plainOut = createCryptIntegerBlob();
+  const unprotectedCall = cryptUnprotectData(
+    cipherIn,
+    entropyBlob,
+    null,
+    0x1,
+    plainOut,
+  );
+  assert.equal(
+    unprotectedCall.result,
+    true,
+    `CryptUnprotectData failed: ${unprotectedCall.lastError}`,
+  );
+  assert.equal(unprotectedCall.dataDescr, "dynwinrt-dpapi-test");
+  const recovered = takeCryptIntegerBlobData(plainOut);
+  assert(Buffer.isBuffer(recovered));
+  assert.deepEqual(recovered, plaintext);
+  assert.equal(takeCryptIntegerBlobData(plainOut), null);
+  console.log("[win32-e2e] DPAPI CryptProtectData/CryptUnprotectData round-trip passed");
+}
+
+// W9-7b: Live SHGetKnownFolderPath & StringFromCLSID (FreeWith CoTaskMemFree PWSTR*)
+{
+  function guidToBuffer(guidStr) {
+    const clean = guidStr.replace(/[{}]/g, "").split("-");
+    const buf = Buffer.alloc(16);
+    buf.writeUInt32LE(parseInt(clean[0], 16), 0);
+    buf.writeUInt16LE(parseInt(clean[1], 16), 4);
+    buf.writeUInt16LE(parseInt(clean[2], 16), 6);
+    const tail = Buffer.from(clean[3] + clean[4], "hex");
+    tail.copy(buf, 8);
+    return buf;
+  }
+  const folderIdWindows = guidToBuffer("{F38BF404-1D43-42F2-9305-67DE0B28FC23}");
+  const folderIdSystem = guidToBuffer("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}");
+  const winFolder = shGetKnownFolderPath(folderIdWindows, 0, null);
+  assert.equal(winFolder.status, 0);
+  assert.equal(typeof winFolder.path, "string");
+  assert(existsSync(winFolder.path), `Expected existing Windows folder: ${winFolder.path}`);
+  if (process.env.SystemRoot) {
+    assert.equal(
+      winFolder.path.toLowerCase(),
+      process.env.SystemRoot.toLowerCase(),
+    );
+  }
+  const sysFolder = shGetKnownFolderPath(folderIdSystem, 0, null);
+  assert.equal(sysFolder.status, 0);
+  assert.equal(typeof sysFolder.path, "string");
+  assert(existsSync(sysFolder.path), `Expected existing System32 folder: ${sysFolder.path}`);
+
+  const clsidCall = stringFromCLSID(folderIdWindows);
+  assert.equal(clsidCall.status, 0);
+  assert.equal(clsidCall.value, "{F38BF404-1D43-42F2-9305-67DE0B28FC23}");
+
+  // Well-known Everyone SID (S-1-1-0): Revision=1, SubAuthorityCount=1, Authority=1 (World), SubAuth[0]=0
+  const everyoneSid = Buffer.from([
+    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+  ]);
+  const sidCall = convertSidToStringSidW(everyoneSid);
+  assert.equal(sidCall.result, true);
+  assert.equal(sidCall.stringSid, "S-1-1-0");
+  console.log(
+    `[win32-e2e] SHGetKnownFolderPath (${winFolder.path}, ${sysFolder.path}), StringFromCLSID, and ConvertSidToStringSidW (S-1-1-0) passed`,
+  );
+}
+
+// W9-7b: SHELLEXECUTEINFOW/A fMask allowlist fails closed before dispatch
+{
+  const validWide = createShellExecuteInfoW({
+    mask: 0x40 | 0x400 | 0x4000, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_UNICODE
+    verb: "open",
+    file: "cmd.exe",
+    show: 0,
+  });
+  assert(validWide);
+  const validAnsi = createShellExecuteInfoA({
+    mask: 0x40 | 0x400, // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI
+    verb: "open",
+    file: "cmd.exe",
+    show: 0,
+  });
+  assert(validAnsi);
+  assert.throws(
+    () => createShellExecuteInfoA({ mask: 0x4000 }), // SEE_MASK_UNICODE disallowed on ANSI
+    RangeError,
+  );
+  for (const badMask of [
+    0x00000001, // SEE_MASK_CLASSNAME
+    0x00000003, // SEE_MASK_CLASSKEY
+    0x00000004, // SEE_MASK_IDLIST
+    0x0000000c, // SEE_MASK_INVOKEIDLIST
+    0x00000010, // SEE_MASK_ICON
+    0x00000020, // SEE_MASK_HOTKEY
+    0x00200000, // SEE_MASK_HMONITOR
+    0x08000000, // SEE_MASK_FLAG_HINST_IS_SITE
+    0x80000000,
+    -1,
+  ]) {
+    assert.throws(
+      () => createShellExecuteInfoW({ mask: badMask }),
+      RangeError,
+      `Expected createShellExecuteInfoW({ mask: ${badMask} }) to fail closed`,
+    );
+  }
+  let maskReads = 0;
+  const singleReadStruct = createShellExecuteInfoW({
+    get mask() {
+      maskReads += 1;
+      return maskReads === 1 ? 0 : 0x00000004; // SEE_MASK_IDLIST on 2nd read if TOCTOU existed
+    },
+  });
+  assert(singleReadStruct);
+  assert.equal(maskReads, 1);
+  console.log("[win32-e2e] SHELLEXECUTEINFOW/A fMask allowlist enforcement passed");
+}
 
 console.log("PASS");

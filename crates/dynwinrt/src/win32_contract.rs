@@ -157,7 +157,9 @@ fn native_type(typ: Type) -> protocol::NativeType {
         Type::U64 => protocol::NativeType::U64,
         Type::F32 => protocol::NativeType::F32,
         Type::F64 => protocol::NativeType::F64,
-        Type::Pointer => protocol::NativeType::Pointer,
+        Type::Pointer | Type::OwnedWideString | Type::OwnedAnsiString => {
+            protocol::NativeType::Pointer
+        }
         Type::FunctionPointer => protocol::NativeType::FunctionPointer,
         Type::Handle => protocol::NativeType::Handle,
     }
@@ -184,6 +186,21 @@ impl From<Cleanup> for protocol::Cleanup {
             Cleanup::CertCloseStore => Self::CertCloseStore,
             Cleanup::UnmapViewOfFile => Self::UnmapViewOfFile,
             Cleanup::NetApiBufferFree => Self::NetApiBufferFree,
+            Cleanup::GdipDeleteGraphics => Self::GdipDeleteGraphics,
+            Cleanup::GdipDisposeImage => Self::GdipDisposeImage,
+            Cleanup::GdipDeletePen => Self::GdipDeletePen,
+            Cleanup::GdipDeleteBrush => Self::GdipDeleteBrush,
+            Cleanup::GdipDeletePath => Self::GdipDeletePath,
+            Cleanup::GdipDeletePathIter => Self::GdipDeletePathIter,
+            Cleanup::GdipDeleteMatrix => Self::GdipDeleteMatrix,
+            Cleanup::GdipDeleteRegion => Self::GdipDeleteRegion,
+            Cleanup::GdipDeleteFont => Self::GdipDeleteFont,
+            Cleanup::GdipDeleteFontFamily => Self::GdipDeleteFontFamily,
+            Cleanup::GdipDeleteStringFormat => Self::GdipDeleteStringFormat,
+            Cleanup::GdipDisposeImageAttributes => Self::GdipDisposeImageAttributes,
+            Cleanup::GdipDeleteCustomLineCap => Self::GdipDeleteCustomLineCap,
+            Cleanup::GdipDeleteCachedBitmap => Self::GdipDeleteCachedBitmap,
+            Cleanup::GdipDeleteEffect => Self::GdipDeleteEffect,
         }
     }
 }
@@ -209,6 +226,21 @@ impl From<protocol::Cleanup> for Cleanup {
             protocol::Cleanup::CertCloseStore => Self::CertCloseStore,
             protocol::Cleanup::UnmapViewOfFile => Self::UnmapViewOfFile,
             protocol::Cleanup::NetApiBufferFree => Self::NetApiBufferFree,
+            protocol::Cleanup::GdipDeleteGraphics => Self::GdipDeleteGraphics,
+            protocol::Cleanup::GdipDisposeImage => Self::GdipDisposeImage,
+            protocol::Cleanup::GdipDeletePen => Self::GdipDeletePen,
+            protocol::Cleanup::GdipDeleteBrush => Self::GdipDeleteBrush,
+            protocol::Cleanup::GdipDeletePath => Self::GdipDeletePath,
+            protocol::Cleanup::GdipDeletePathIter => Self::GdipDeletePathIter,
+            protocol::Cleanup::GdipDeleteMatrix => Self::GdipDeleteMatrix,
+            protocol::Cleanup::GdipDeleteRegion => Self::GdipDeleteRegion,
+            protocol::Cleanup::GdipDeleteFont => Self::GdipDeleteFont,
+            protocol::Cleanup::GdipDeleteFontFamily => Self::GdipDeleteFontFamily,
+            protocol::Cleanup::GdipDeleteStringFormat => Self::GdipDeleteStringFormat,
+            protocol::Cleanup::GdipDisposeImageAttributes => Self::GdipDisposeImageAttributes,
+            protocol::Cleanup::GdipDeleteCustomLineCap => Self::GdipDeleteCustomLineCap,
+            protocol::Cleanup::GdipDeleteCachedBitmap => Self::GdipDeleteCachedBitmap,
+            protocol::Cleanup::GdipDeleteEffect => Self::GdipDeleteEffect,
         }
     }
 }

@@ -338,6 +338,24 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "parameter"
+          ],
+          "properties": {
+            "kind": {
+              "const": "null-pointer-only"
+            },
+            "parameter": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1023
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "contract"
           ],
           "properties": {
@@ -538,6 +556,18 @@
           ],
           "properties": {
             "kind": {
+              "const": "opaque-pointer-handle"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
               "const": "data-pointer"
             }
           }
@@ -617,6 +647,58 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "kind",
+            "encoding",
+            "nullable",
+            "optional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "retained-string"
+            },
+            "encoding": {
+              "enum": [
+                "utf16",
+                "ansi"
+              ]
+            },
+            "nullable": {
+              "type": "boolean"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "lengthField",
+            "nullable",
+            "optional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "retained-counted-buffer"
+            },
+            "lengthField": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "nullable": {
+              "type": "boolean"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "kind"
           ],
           "properties": {
@@ -633,7 +715,31 @@
           ],
           "properties": {
             "kind": {
+              "const": "zeroed-pointer-union"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
               "const": "borrowed-handle"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "null-handle"
             }
           }
         },
@@ -658,11 +764,93 @@
           "additionalProperties": false,
           "required": [
             "kind",
+            "lengthField",
+            "cleanup",
+            "inputNullable",
+            "inputOptional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "owned-bytes-pointer"
+            },
+            "lengthField": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            },
+            "inputNullable": {
+              "type": "boolean"
+            },
+            "inputOptional": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
             "optional"
           ],
           "properties": {
             "kind": {
               "const": "boolean-input"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "optional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "u16-input"
+            },
+            "optional": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "optional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "u32-input"
+            },
+            "optional": {
+              "type": "boolean"
+            },
+            "allowedBits": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "optional"
+          ],
+          "properties": {
+            "kind": {
+              "const": "i32-input"
             },
             "optional": {
               "type": "boolean"
@@ -835,7 +1023,12 @@
                 "security-attributes",
                 "startup-info-ansi",
                 "startup-info-wide",
-                "process-information"
+                "process-information",
+                "crypt-integer-blob",
+                "crypt-protect-prompt-struct",
+                "wsa-buf",
+                "shell-execute-info-ansi",
+                "shell-execute-info-wide"
               ]
             },
             {
@@ -853,6 +1046,9 @@
               "type": "null"
             }
           ]
+        },
+        "requireExplicitOutputContract": {
+          "type": "boolean"
         },
         "fields": {
           "type": "array",
@@ -1043,6 +1239,9 @@
                 "type": "string",
                 "pattern": "^[A-Za-z0-9_.-]+\\.([dD][lL][lL]|[dD][rR][vV])$"
               }
+            },
+            "requireExplicitFunctionContract": {
+              "type": "boolean"
             },
             "evidence": {
               "type": "array",

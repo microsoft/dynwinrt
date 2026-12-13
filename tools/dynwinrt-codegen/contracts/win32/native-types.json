@@ -752,6 +752,717 @@
       ]
     },
     {
+      "id": "windows.win32.graphics.gdiplus.cgpeffect.native-type.v1",
+      "selector": {
+        "name": "CGpEffect",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7F9DE255C0080CC6CA2B5C18CAB9910EEC4CEE7D7914C81945AAC6C2A02EF3C0"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-effect"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpadjustablearrowcap.native-type.v1",
+      "selector": {
+        "name": "GpAdjustableArrowCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "C0C011982DECD59FB2DE8976379BD2F14214931257D397E7517BB046D10A2756"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-custom-line-cap"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpbitmap.native-type.v1",
+      "selector": {
+        "name": "GpBitmap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "DD5D528E7FA532FBCD3C7620C7049B48969D9870A9290292FEDF270CDDE54B8F"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-dispose-image"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpbrush.native-type.v1",
+      "selector": {
+        "name": "GpBrush",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "A2AFAB88016779D198568E94A2C0CBF92388AD168833EE91DD7BAB944F338F74"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpcachedbitmap.native-type.v1",
+      "selector": {
+        "name": "GpCachedBitmap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "F286FCE38118D63E76B387D21E2B61AE9669020ECCD584606A19EA8A82AA369E"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-cached-bitmap"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpcustomlinecap.native-type.v1",
+      "selector": {
+        "name": "GpCustomLineCap",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "692FDF0DA3A38F3AB3C7496175F6EFC42FE3DEDC1C89CEB785CFB111E2049CBB"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-custom-line-cap"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpfont.native-type.v1",
+      "selector": {
+        "name": "GpFont",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "4B6A47AEB15212D2BA6A8539963D8544365FC133771F9B1745D170129F03253A"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-font"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpfontcollection.native-type.v1",
+      "selector": {
+        "name": "GpFontCollection",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "DADE36D2CDE387DC6B33BA9A317A7E151F7666A5EDE22BD2ABF7267FD9A57697"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpfontfamily.native-type.v1",
+      "selector": {
+        "name": "GpFontFamily",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "9CC055A3EAF664D555C850CCF43E6FA0E3C880BC8D05FFC15E2E0876D8798715"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-font-family"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpgraphics.native-type.v1",
+      "selector": {
+        "name": "GpGraphics",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "15A19902A8AAE00534CCEE0CA84C88D1B23BE2C3A6AE693D2444DF7412F606DA"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-graphics"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gphatch.native-type.v1",
+      "selector": {
+        "name": "GpHatch",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "945FB1CCCD82913E510D5D8C64BDB84D6B6630B9CDC0AE918CB3623D9C50EB3B"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpimage.native-type.v1",
+      "selector": {
+        "name": "GpImage",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7AE93B9721ECB656AB2FECD801931E23C182FAAADC01821775693BB7696E7157"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-dispose-image"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpimageattributes.native-type.v1",
+      "selector": {
+        "name": "GpImageAttributes",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D088C4F9D49B0C0459E293C1D2EA8B53DE3F0A7202B60D691B66621C924509C6"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-dispose-image-attributes"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpinstalledfontcollection.native-type.v1",
+      "selector": {
+        "name": "GpInstalledFontCollection",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "783D09F69CF725F051F4968B2263BD47CC33F1F55201173914AA7DA6E88F1E5A"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gplinegradient.native-type.v1",
+      "selector": {
+        "name": "GpLineGradient",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "AA17414CCADDD76A9336D7D3A0DD6D20B28E4BF5B29ABB0F22F81B791C2011FF"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpmetafile.native-type.v1",
+      "selector": {
+        "name": "GpMetafile",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "7026D84BBF32DCDA87C682B6CDCBD74BCC9BA72FBFC3FE28D49417313210FBDA"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-dispose-image"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gppath.native-type.v1",
+      "selector": {
+        "name": "GpPath",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "2E6315BEE5142B622B5C499341710D35358FA2A6EC3A38A44BC60D5A0D626254"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-path"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gppathgradient.native-type.v1",
+      "selector": {
+        "name": "GpPathGradient",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "D2FD777A6565676EA5C96068002FC6F8854506B210DD9A76CC7D7F39BA08224D"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gppathiterator.native-type.v1",
+      "selector": {
+        "name": "GpPathIterator",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "6BCF05AEF197FB168103443786D36A0167B15E17B9BBCC080296BE17BE650C5B"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-path-iter"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gppen.native-type.v1",
+      "selector": {
+        "name": "GpPen",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "4E07E88AEF01598290F2893895F4AB8531E3674AAE267A15D51B51B6F1161167"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-pen"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpprivatefontcollection.native-type.v1",
+      "selector": {
+        "name": "GpPrivateFontCollection",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "12DD6571BA3B16A76AB512AE19CB9BE6965E1C843C0ECEA165C9B8371301094E"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpregion.native-type.v1",
+      "selector": {
+        "name": "GpRegion",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "867CBF957C8A9D6060AB428455F231F9AE04C5892D764AA196E2EEE506CAF40D"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-region"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpsolidfill.native-type.v1",
+      "selector": {
+        "name": "GpSolidFill",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "BCABA2DA4C1987E7C5F4611C5E8151108175B0F20DAE1E9ECCA6031EF0E6F706"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gpstringformat.native-type.v1",
+      "selector": {
+        "name": "GpStringFormat",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "F3D24BD6615F2267154063E8A8C2ADB51743369305471E165DD3C7F8C399F1B2"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-string-format"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.gptexture.native-type.v1",
+      "selector": {
+        "name": "GpTexture",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "1BB9AD1A05091293EAF7172AF6D23D2F9E179A0D8AE89C23AF109A3FE42B3B08"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-brush"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.matrix.native-type.v1",
+      "selector": {
+        "name": "Matrix",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "C1BBBA8BB86F0E74BF3D5FC00E54D66FCA404303D979022FCD1F91376D9ED9BD"
+      },
+      "meaning": {
+        "kind": "opaque-pointer-handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusgpstubs.h"
+        }
+      ],
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "gdip-delete-matrix"
+      }
+    },
+    {
+      "id": "windows.win32.graphics.gdiplus.status.native-type.v1",
+      "selector": {
+        "name": "Status",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "sourceFingerprint": "B0F790A869616E481D66DF73FCFB2D348EDC4D39B39071D0F5CDB52D5C4F56A8"
+      },
+      "meaning": null,
+      "status": "zero",
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/gdiplustypes/ne-gdiplustypes-status"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplustypes.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.graphics.opengl.hglrc.native-type.v1",
       "selector": {
         "name": "HGLRC",
@@ -985,82 +1696,6 @@
         "name": "HIC",
         "namespace": "Windows.Win32.Media.Multimedia",
         "sourceFingerprint": "C43CBBC2B2F15DB872256FF2BF39C564F5A0A26DBE684C4EAE7CD8A1A760BB49"
-      },
-      "meaning": {
-        "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.networking.httpserver.http_request_queue_handle.native-type.v1",
-      "selector": {
-        "name": "HTTP_REQUEST_QUEUE_HANDLE",
-        "namespace": "Windows.Win32.Networking.HttpServer",
-        "sourceFingerprint": "5984B12FE3645DF88F5E42B521FE8A07E867937221381F4CCF7E1553E1D27709"
-      },
-      "meaning": {
-        "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.networking.websocket.web_socket_handle.native-type.v1",
-      "selector": {
-        "name": "WEB_SOCKET_HANDLE",
-        "namespace": "Windows.Win32.Networking.WebSocket",
-        "sourceFingerprint": "606CCAACFDDE65878A6E9EBE232D4C1CE295B2CDCE2415B9B844ADEB5E0FD865"
-      },
-      "meaning": {
-        "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.networking.winsock.socket.native-type.v1",
-      "selector": {
-        "name": "SOCKET",
-        "namespace": "Windows.Win32.Networking.WinSock",
-        "sourceFingerprint": "35057FC3AF4B596814EE4325520B39C4DF40F06CFAEE5D6C9426B93156E659CB"
-      },
-      "meaning": {
-        "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.networking.winsock.wsaevent.native-type.v1",
-      "selector": {
-        "name": "WSAEVENT",
-        "namespace": "Windows.Win32.Networking.WinSock",
-        "sourceFingerprint": "B9C42B692F5E36012CEF4CE0E52CDBA69B3498854198E46F91E367D22409C387"
       },
       "meaning": {
         "kind": "handle"
@@ -1349,6 +1984,120 @@
       },
       "meaning": {
         "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.httpserver.http_request_queue_handle.native-type.v1",
+      "selector": {
+        "name": "HTTP_REQUEST_QUEUE_HANDLE",
+        "namespace": "Windows.Win32.Networking.HttpServer",
+        "sourceFingerprint": "5984B12FE3645DF88F5E42B521FE8A07E867937221381F4CCF7E1553E1D27709"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.websocket.web_socket_handle.native-type.v1",
+      "selector": {
+        "name": "WEB_SOCKET_HANDLE",
+        "namespace": "Windows.Win32.Networking.WebSocket",
+        "sourceFingerprint": "606CCAACFDDE65878A6E9EBE232D4C1CE295B2CDCE2415B9B844ADEB5E0FD865"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.socket.native-type.v1",
+      "selector": {
+        "name": "SOCKET",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "35057FC3AF4B596814EE4325520B39C4DF40F06CFAEE5D6C9426B93156E659CB"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.wsaevent.native-type.v1",
+      "selector": {
+        "name": "WSAEVENT",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "B9C42B692F5E36012CEF4CE0E52CDBA69B3498854198E46F91E367D22409C387"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.psecurity_descriptor.native-type.v1",
+      "selector": {
+        "name": "PSECURITY_DESCRIPTOR",
+        "namespace": "Windows.Win32.Security",
+        "sourceFingerprint": "AD6991F1B7C0A1DF898C0EA65B6D4164EA4FFF02C2633B1CADA1BEFBE94D0C1D"
+      },
+      "meaning": {
+        "kind": "data-pointer"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.psid.native-type.v1",
+      "selector": {
+        "name": "PSID",
+        "namespace": "Windows.Win32.Security",
+        "sourceFingerprint": "9B1E6B1F77CF017E33F7A3AE470815BED786AD2820839F1F3671325A28C96721"
+      },
+      "meaning": {
+        "kind": "data-pointer"
       },
       "status": null,
       "aggregate": null,
@@ -1775,44 +2524,6 @@
       },
       "meaning": {
         "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.security.psecurity_descriptor.native-type.v1",
-      "selector": {
-        "name": "PSECURITY_DESCRIPTOR",
-        "namespace": "Windows.Win32.Security",
-        "sourceFingerprint": "AD6991F1B7C0A1DF898C0EA65B6D4164EA4FFF02C2633B1CADA1BEFBE94D0C1D"
-      },
-      "meaning": {
-        "kind": "data-pointer"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.security.psid.native-type.v1",
-      "selector": {
-        "name": "PSID",
-        "namespace": "Windows.Win32.Security",
-        "sourceFingerprint": "9B1E6B1F77CF017E33F7A3AE470815BED786AD2820839F1F3671325A28C96721"
-      },
-      "meaning": {
-        "kind": "data-pointer"
       },
       "status": null,
       "aggregate": null,
@@ -2723,25 +3434,6 @@
       ]
     },
     {
-      "id": "windows.win32.system.windowsprogramming.feature_state_change_subscription.native-type.v1",
-      "selector": {
-        "name": "FEATURE_STATE_CHANGE_SUBSCRIPTION",
-        "namespace": "Windows.Win32.System.WindowsProgramming",
-        "sourceFingerprint": "94463D9C0E3ED3A7C998A6DC5B91054CDB82B15EBBE12C6903D61E57A720EF46"
-      },
-      "meaning": {
-        "kind": "handle"
-      },
-      "status": null,
-      "aggregate": null,
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
-        }
-      ]
-    },
-    {
       "id": "windows.win32.system.winrt.hstring.native-type.v1",
       "selector": {
         "name": "HSTRING",
@@ -2785,6 +3477,25 @@
         "name": "ROPARAMIIDHANDLE",
         "namespace": "Windows.Win32.System.WinRT.Metadata",
         "sourceFingerprint": "EBC5BA41CD20A7DC64ADED937430057D0CCDA4AD96669AE5D0C6DEE0EB8015D1"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.windowsprogramming.feature_state_change_subscription.native-type.v1",
+      "selector": {
+        "name": "FEATURE_STATE_CHANGE_SUBSCRIPTION",
+        "namespace": "Windows.Win32.System.WindowsProgramming",
+        "sourceFingerprint": "94463D9C0E3ED3A7C998A6DC5B91054CDB82B15EBBE12C6903D61E57A720EF46"
       },
       "meaning": {
         "kind": "handle"

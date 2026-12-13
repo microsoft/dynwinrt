@@ -26,6 +26,8 @@ pub enum AbiType {
     Pointer,
     FunctionPointer,
     Handle,
+    OwnedWideString,
+    OwnedAnsiString,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,7 +127,9 @@ pub enum NativeAggregateKind {
 pub enum NativeFieldType {
     Scalar(NativeScalar),
     Guid,
-    Pointer,
+    Pointer {
+        cleanup: Cleanup,
+    },
     Handle {
         cleanup: Cleanup,
     },
@@ -162,6 +166,7 @@ pub struct NativeLayout {
     pub name: String,
     pub kind: NativeAggregateKind,
     pub by_value_compatible: bool,
+    pub require_explicit_output_contract: bool,
     pub output_fields: Vec<String>,
     pub x86: NativeArchitectureLayout,
     pub x64: NativeArchitectureLayout,
@@ -186,11 +191,11 @@ impl NativeLayout {
                     .expect("validated native result field");
                 let (typ, cleanup) = match field.typ {
                     NativeFieldType::Handle { cleanup } => (NativeType::Handle, cleanup),
+                    NativeFieldType::Pointer { cleanup } => (NativeType::Pointer, cleanup),
                     NativeFieldType::Scalar(scalar) => {
                         (scalar.native_type(pointer_width), Cleanup::None)
                     }
                     NativeFieldType::Guid
-                    | NativeFieldType::Pointer
                     | NativeFieldType::Struct { .. }
                     | NativeFieldType::Union { .. } => {
                         unreachable!("validated native result field type")
@@ -258,6 +263,7 @@ pub enum ValueType {
         iid: String,
     },
     StringPointerPointer(StringEncoding),
+    OwnedStringOut(StringEncoding),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +327,7 @@ pub enum SurfaceType {
     Handle(String),
     Buffer,
     String(StringEncoding),
+    OwnedString { nullable: bool },
     MultiString(StringEncoding),
     ManagedResource(Option<String>),
     Resource(Option<String>),
@@ -400,6 +407,7 @@ pub enum Conversion {
     BigInt,
     Resource,
     ResourceOrHandle,
+    OwnedString,
     NativeAggregate,
 }
 
@@ -487,7 +495,7 @@ impl AbiType {
             Self::U64 => NativeType::U64,
             Self::F32 => NativeType::F32,
             Self::F64 => NativeType::F64,
-            Self::Pointer => NativeType::Pointer,
+            Self::Pointer | Self::OwnedWideString | Self::OwnedAnsiString => NativeType::Pointer,
             Self::FunctionPointer => NativeType::FunctionPointer,
             Self::Handle => NativeType::Handle,
         }
@@ -633,10 +641,30 @@ pub struct ProjectedNativeBuilder {
     pub emit_alignment_const: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeBuilderFieldKind {
     Boolean,
-    DataPointer { nullable: bool },
+    U16,
+    I32,
+    U32 {
+        allowed_bits: Option<u32>,
+    },
+    DataPointer {
+        nullable: bool,
+    },
+    String {
+        encoding: StringEncoding,
+        nullable: bool,
+    },
+    CountedBuffer {
+        length_field: String,
+        nullable: bool,
+    },
+    BorrowedHandle {
+        handle_name: Option<String>,
+        cleanup: Cleanup,
+        nullable: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -653,6 +681,10 @@ pub enum NativeOutputFieldKind {
     Resource {
         cleanup: Cleanup,
         handle_name: Option<String>,
+    },
+    OwnedBytes {
+        length_field: String,
+        cleanup: Cleanup,
     },
 }
 

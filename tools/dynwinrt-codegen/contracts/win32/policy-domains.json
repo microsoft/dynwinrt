@@ -30,14 +30,23 @@
       "defaultDlls": [
         "gdiplus.dll"
       ],
+      "requireExplicitFunctionContract": true,
       "evidence": [
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup"
         },
         {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+        },
+        {
           "kind": "sdk-header",
           "file": "gdiplusinit.h"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusflat.h"
         }
       ]
     },
