@@ -1651,6 +1651,108 @@ and system-returned classes without public activation metadata. Named Python
 XAML registration does not support generic names, collection or dictionary
 bases, markup-extension bases, or Python-defined XAML members.
 
+## Flat Win32 DLL exports
+
+Flat Win32 support (experimental) invokes native DLL exports described by
+`Windows.Win32.winmd` while keeping the `dynwinrt` root WinRT-only across three
+isolated layers:
+
+| Module | Purpose |
+| --- | --- |
+| `dynwinrt.win32` | Safe user-facing API: `DynWin32`, `DynWin32Resource` (`with` context manager + idempotent `close()`), `DynWin32NativeStruct` (typed POD storage with live nested sub-views, UTF-16/ANSI helpers, and Python 3.12+ PEP 688 `__buffer__` / `memoryview`), `DynWin32SubsystemContext`, `DynWin32OverlappedOperation` (`asyncio` awaitable + `.cancel()` + `.wait()`), `DynWin32CallError` (`.cleanup_failures`, `.retry_cleanup()`), `Win32Subsystem`, `init_winsock` / `init_gdi_plus` / `init_media_foundation`, and 37 shared `NewType` Win32 handle brands (`HANDLE`, `HWND`, `HKEY`, `SOCKET`, ...) shared with `dynwinrt.com` via `dynwinrt._handles`. Never imports `dynwinrt.win32.unsafe`. |
+| `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
+| `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
+
+### Generating and packaging Python Flat Win32 bindings
+
+Generate snake_case `.py` + strict `.pyi` bindings (`mypy --strict` and strict
+`pyright` clean, `WIN32_PY_MANIFEST_VERSION = 1`) from `Windows.Win32.winmd`
+with `--lang py` (add `--emit-wheel` to emit a ready-to-install PEP 427 wheel
+under `<output>/dist/`):
+
+```powershell
+dynwinrt-codegen generate `
+  --winmd $env:DYNWINRT_WIN32_WINMD `
+  --class-name "Windows.Win32.System.Registry.Apis,Windows.Win32.System.SystemInformation.Apis,Windows.Win32.Graphics.Gdi.Apis,Windows.Win32.Storage.FileSystem.Apis" `
+  --lang py `
+  --emit-wheel `
+  --output generated_win32
+
+python -m pip install (Get-ChildItem .\generated_win32\dist\*.whl).FullName
+```
+
+Generated modules expose `IntEnum`/`IntFlag` enums, `Apis` constants, Unicode
+aliases (`reg_open_key_ex is reg_open_key_ex_w`), typed POD wrapper classes
+(`SYSTEMTIME`, `RECT`, `POINT`, `MONITORINFO`, `DEVMODEW`) with PEP 688
+read-only `memoryview`, shared `NewType` handle brands, data-driven struct
+builders (`create_startup_info_w`, `create_process_information`,
+`create_crypt_integer_blob` + `take_crypt_integer_blob_data`,
+`create_shell_execute_info_w` with `allowed_bits` flag validation),
+`FreeWith`-owned double-pointer string outputs (`sh_get_known_folder_path`,
+`string_from_clsid`, `convert_sid_to_string_sid_w`), lazy-loaded subsystem
+contexts (`init_winsock`, `init_gdi_plus`, `init_media_foundation`), and
+`asyncio`-compatible overlapped file I/O:
+
+```python
+import asyncio
+from dynwinrt.win32 import DynWin32Resource
+from generated_win32.win32.windows.win32.graphics.gdi import (
+    MONITORINFO,
+    POINT,
+    RECT,
+    pt_in_rect,
+)
+from generated_win32.win32.windows.win32.storage.file_system import (
+    create_file_w,
+    read_file_async,
+    write_file_async,
+)
+from generated_win32.win32.windows.win32.system.registry import (
+    HKEY_LOCAL_MACHINE,
+    REG_SAM_FLAGS,
+    reg_open_key_ex_w,
+    reg_query_value_ex_w,
+)
+
+# Registry query with deterministic `with` cleanup
+opened = reg_open_key_ex_w(
+    HKEY_LOCAL_MACHINE,
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+    0,
+    REG_SAM_FLAGS.KEY_READ,
+)
+if opened.status == 0 and isinstance(opened.key, DynWin32Resource):
+    with opened.key as key:
+        probe = reg_query_value_ex_w(key, "ProductName", None)
+        buf = bytearray(probe.data_size or 0)
+        read = reg_query_value_ex_w(key, "ProductName", buf)
+        print(bytes(buf[: read.data_size or 0]).decode("utf-16-le").rstrip("\x00"))
+
+# Typed POD structs, live nested sub-views, and Python 3.12+ PEP 688 memoryview
+rect = RECT(left=0, top=0, right=20, bottom=20)
+point = POINT(x=10, y=15)
+assert pt_in_rect(rect, point) is True
+mon = MONITORINFO()
+mon.rc_monitor.left = 42  # live sub-view mutates parent storage in place
+
+# IOCP-backed asyncio overlapped file I/O (supports Task.cancel() and EOF -> 0)
+async def roundtrip(path: str) -> bytes:
+    opened_file = create_file_w(path, 0xC0000000, 0, None, 2, 0x40000080, None)
+    assert opened_file.result is not None
+    with opened_file.result as handle:
+        await write_file_async(handle, b"hello win32", 0)
+        out = bytearray(11)
+        n = await read_file_async(handle, out, 0)
+        return bytes(out[:n])
+```
+
+When a call fails and cannot retire an owned native result, the runtime raises
+`DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
+exposes each failed cleanup target and retained `DynWin32Resource`; call
+`err.retry_cleanup()` after resolving the native condition. See the
+[Flat Win32 contract architecture](../../docs/architecture/flat-win32-contracts.md)
+for coverage, subsystem retention, and ownership details.
+
 ## Develop
 
 From `bindings\py`:

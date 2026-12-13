@@ -224,7 +224,7 @@ class NameChecker:
             ast.increment_lineno(parsed, node.lineno - 1)
             self.type_expression(parsed, scopes)
         elif isinstance(node, ast.Subscript) and (
-            (isinstance(node.value, ast.Name) and node.value.id == "Literal")
+            (isinstance(node.value, ast.Name) and node.value.id in ("Literal", "_dw_Literal"))
             or (isinstance(node.value, ast.Attribute) and node.value.attr == "Literal")
         ):
             self.expression(node.value, scopes)
@@ -506,9 +506,10 @@ def main():
         if not (
             os.path.isfile(os.path.join(checker.root, "_runtime.py"))
             or os.path.isfile(os.path.join(checker.root, "_com_runtime.py"))
+            or os.path.isfile(os.path.join(checker.root, ".dynwinrt-win32-py-manifest.json"))
         ):
             print(
-                f"{package}: not a generated Python package (no _runtime.py or _com_runtime.py)",
+                f"{package}: not a generated Python package (no _runtime.py, _com_runtime.py, or .dynwinrt-win32-py-manifest.json)",
                 file=sys.stderr,
             )
             return 2

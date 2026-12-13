@@ -591,7 +591,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("npm test", commands)
         self.assertIn("npm run test:collection-factories", commands)
         self.assertIn(
-            r".\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py",
+            r".\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py,win32-py",
             commands,
         )
 

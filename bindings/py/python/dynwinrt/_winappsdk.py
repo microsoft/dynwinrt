@@ -7,12 +7,15 @@ from dataclasses import dataclass
 from enum import IntFlag
 import hashlib
 from importlib import import_module as _import_module
-from importlib.metadata import entry_points
 import os
 from pathlib import Path
 import re
 import sys
 import sysconfig
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from importlib.metadata import EntryPoints
 
 from dynwinrt import WinAppSDKContext
 
@@ -22,6 +25,14 @@ _ENVIRONMENT = "WINAPPSDK_BOOTSTRAP_DLL_PATH"
 _GROUP = "dynwinrt.winappsdk"
 _DLL = "Microsoft.WindowsAppRuntime.Bootstrap.dll"
 _MISSING = object()
+
+
+def entry_points(*, group: str) -> "EntryPoints":
+    # Defer importlib.metadata until discovery so importing dynwinrt never
+    # eagerly imports socket/_socket (which triggers WSAStartup on CPython 3.11-3.12).
+    from importlib.metadata import entry_points as _entry_points
+
+    return _entry_points(group=group)
 
 
 @dataclass(frozen=True)
