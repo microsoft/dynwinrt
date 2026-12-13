@@ -197,6 +197,8 @@ class DynWin32CallError(OSError):
 
 @final
 class DynWin32Value:
+    @property
+    def byte_length(self) -> int | None: ...
     def __repr__(self) -> str: ...
 
 
@@ -263,23 +265,27 @@ class DynWin32:
     def data_pointer(
         value: _Buffer | None,
         nullable: bool = ...,
+        expected_length: SupportsIndex | None = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def writable_data_pointer(
         value: _WritableBuffer | None,
         nullable: bool = ...,
+        expected_length: SupportsIndex | None = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def aligned_data_pointer(
         value: _Buffer | None,
         alignment: SupportsIndex,
         nullable: bool = ...,
+        expected_length: SupportsIndex | None = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def aligned_writable_data_pointer(
         value: _WritableBuffer | None,
         alignment: SupportsIndex,
         nullable: bool = ...,
+        expected_length: SupportsIndex | None = ...,
     ) -> DynWin32Value: ...
     @staticmethod
     def buffer_length(value: _Buffer) -> int: ...

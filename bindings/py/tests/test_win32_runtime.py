@@ -9,6 +9,8 @@ from __future__ import annotations
 import array
 import asyncio
 import concurrent.futures
+import ctypes
+import gc
 import importlib.util
 import json
 import os
@@ -19,6 +21,8 @@ import sys
 import threading
 import time
 import uuid
+import warnings
+import weakref
 
 import pytest
 
@@ -1457,15 +1461,18 @@ def test_fail_closed_negative_validations():
             DynWin32.data_pointer(view_2d)
         with pytest.raises(BufferError, match="1-dimensional"):
             DynWin32.writable_data_pointer(view_2d)
-    arr_u32 = array.array("I", [1, 2, 3, 4])
-    with memoryview(arr_u32) as view_u32:
+    with memoryview(raw).cast("I") as view_u32:
         with pytest.raises(BufferError, match="1-byte itemsize"):
             DynWin32.data_pointer(view_u32)
+        with pytest.raises(BufferError, match="1-byte itemsize"):
+            DynWin32.writable_data_pointer(view_u32)
 
-    # Unaligned writable view rejected when alignment > 1
-    with memoryview(raw)[1:] as unaligned:
-        with pytest.raises(ValueError, match="aligned"):
-            DynWin32.aligned_writable_data_pointer(unaligned, 4)
+    # Invalid alignments rejected (owned 8-byte-aligned staging handles any valid 1/2/4/8 alignment)
+    for bad_align in (0, 3, 16):
+        with pytest.raises(ValueError, match="alignment"):
+            DynWin32.aligned_writable_data_pointer(raw, bad_align)
+        with pytest.raises(ValueError, match="alignment"):
+            DynWin32.aligned_data_pointer(raw, bad_align)
 
     # Non-nullable None checks
     with pytest.raises(ValueError, match="nullable"):
@@ -1599,6 +1606,243 @@ def test_multithreaded_concurrent_win32_invocations():
             fut.result()
 
 
+def test_writable_buffer_shrink_before_dispatch_fails_closed():
+    get_sys_dir = win32_abi.bind(
+        {
+            "dll": "kernel32.dll",
+            "entry_point": "GetSystemDirectoryW",
+            "parameters": [
+                {"type": "pointer", "direction": "in"},
+                {"type": "u32", "direction": "in"},
+            ],
+            "return_type": "u32",
+            "success_rule": "returnNonZero",
+            "capture_last_error": True,
+        }
+    )
+
+    # Case A: shrinking bytearray after constructing writable_data_pointer fails before Win32 dispatch
+    buf = DynWin32.allocate_buffer(520)
+    ptr = DynWin32.writable_data_pointer(buf)
+    assert ptr.byte_length == 520
+    assert DynWin32.u32(1).byte_length is None
+    buf.clear()
+    with pytest.raises(ValueError, match="shrank from 520 bytes to 0 bytes"):
+        get_sys_dir.invoke([ptr, DynWin32.u32(260)])
+
+    # Case B: shrinking bytearray between buffer_length() and writable_data_pointer(expected_length=...)
+    buf2 = DynWin32.allocate_buffer(520)
+    measured = DynWin32.buffer_length(buf2)
+    assert measured == 520
+    del buf2[4:]
+    with pytest.raises(ValueError, match="smaller than expected_length"):
+        DynWin32.writable_data_pointer(buf2, expected_length=measured)
+    with pytest.raises(ValueError, match="smaller than expected_length"):
+        DynWin32.aligned_writable_data_pointer(buf2, 2, expected_length=measured)
+
+    # Case C: read-only data_pointer enforces expected_length
+    with pytest.raises(ValueError, match="smaller than expected_length"):
+        DynWin32.data_pointer(b"tiny", expected_length=16)
+
+
+def test_nested_memoryview_peeling_and_writable_staging_copyback():
+    get_sys_dir = win32_abi.bind(
+        {
+            "dll": "kernel32.dll",
+            "entry_point": "GetSystemDirectoryW",
+            "parameters": [
+                {"type": "pointer", "direction": "in"},
+                {"type": "u32", "direction": "in"},
+            ],
+            "return_type": "u32",
+            "success_rule": "returnNonZero",
+            "capture_last_error": True,
+        }
+    )
+
+    # Reference output
+    ref_buf = bytearray(520)
+    ref_res = get_sys_dir.invoke(
+        [DynWin32.writable_data_pointer(ref_buf), DynWin32.u32(260)]
+    )
+    assert ref_res.succeeded is True
+    assert ref_res.return_value is not None
+    expected_chars = DynWin32.to_int(ref_res.return_value)
+    expected_dir = bytes(ref_buf[: expected_chars * 2]).decode("utf-16-le")
+
+    # 3-level nested memoryview over an odd-offset slice of bytearray
+    backing = bytearray(b"\xaa" * 600)
+    with memoryview(backing) as mv1:
+        with memoryview(mv1[7:555]) as mv2:
+            with memoryview(mv2[2:522]) as mv3:
+                ptr = DynWin32.aligned_writable_data_pointer(mv3, 4)
+                assert ptr.byte_length == 520
+                res = get_sys_dir.invoke([ptr, DynWin32.u32(260)])
+                assert res.succeeded is True
+                assert res.return_value is not None
+                chars = DynWin32.to_int(res.return_value)
+                assert chars == expected_chars
+                assert bytes(mv3[: chars * 2]).decode("utf-16-le") == expected_dir
+
+    # Surrounding guard bytes untouched; exact slice [9:9+chars*2] received copy-back
+    assert backing[:9] == b"\xaa" * 9
+    assert backing[529:] == b"\xaa" * 71
+    assert bytes(backing[9 : 9 + expected_chars * 2]).decode("utf-16-le") == expected_dir
+
+    # Nested memoryview over bytes for read-only helpers + overlapped pipe I/O
+    raw_ro = b"0123456789abcdef"
+    with memoryview(raw_ro) as ro1:
+        with memoryview(ro1[2:12]) as ro2:
+            ro_ptr = DynWin32.data_pointer(ro2)
+            assert ro_ptr.byte_length == 10
+            assert DynWin32.buffer_length(ro2) == 10
+            assert DynWin32.copy_buffer(ro2, 4) == b"2345"
+
+            server, client = _create_connected_overlapped_pipe_pair()
+            try:
+                rx_backing = bytearray(b"\x55" * 40)
+                with memoryview(rx_backing) as rx1:
+                    with memoryview(rx1[4:24]) as rx2:
+                        read_op = DynWin32.begin_read_file(server, rx2)
+                        write_op = DynWin32.begin_write_file(client, ro2)
+                        assert write_op.wait() == 10
+                        assert read_op.wait() == 10
+                assert rx_backing[:4] == b"\x55" * 4
+                assert bytes(rx_backing[4:14]) == b"23456789ab"
+                assert rx_backing[24:] == b"\x55" * 16
+            finally:
+                client.close()
+                server.close()
+
+
+def test_third_party_pep3118_exporter_rejected_on_safe_paths():
+    exporters: list[object] = [
+        array.array("B", [1, 2, 3, 4, 5, 6, 7, 8]),
+        ctypes.create_string_buffer(16),
+    ]
+    if sys.version_info >= (3, 12):
+
+        class CustomExporter:
+            def __init__(self) -> None:
+                self._buf = bytearray(16)
+
+            def __buffer__(self, flags: int) -> memoryview:
+                return memoryview(self._buf)
+
+        exporters.append(CustomExporter())
+
+    create_event = _bind_create_event(owned=True)
+    ev = DynWin32.to_resource(
+        create_event.invoke(
+            [
+                DynWin32.null_pointer(),
+                DynWin32.bool32(True),
+                DynWin32.bool32(False),
+                DynWin32.null_pointer(),
+            ]
+        ).return_value
+    )
+    assert ev is not None
+
+    with ev:
+        for exporter in exporters:
+            with pytest.raises(TypeError):
+                DynWin32.data_pointer(exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.writable_data_pointer(exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.aligned_data_pointer(exporter, 4)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.aligned_writable_data_pointer(exporter, 4)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.buffer_length(exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.copy_buffer(exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.begin_read_file(ev, exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32.begin_write_file(ev, exporter)  # type: ignore[arg-type]
+            with pytest.raises(TypeError):
+                DynWin32NativeStruct(POINT_DESCRIPTOR, exporter)  # type: ignore[arg-type]
+            # Even wrapped in nested memoryviews, third-party root is still rejected
+            with memoryview(exporter) as mv1:  # type: ignore[arg-type]
+                with memoryview(mv1) as mv2:
+                    with pytest.raises(TypeError):
+                        DynWin32.data_pointer(mv2)
+                    with pytest.raises(TypeError):
+                        DynWin32.writable_data_pointer(mv2)
+
+
+def test_gc_breaks_carrier_cycles_for_value_and_overlapped_op():
+    class CyclicByteArray(bytearray):
+        carrier: object
+
+    # 1. bytearray subclass holding its own DynWin32.writable_data_pointer carrier
+    ba1 = CyclicByteArray(32)
+    ba1.carrier = DynWin32.writable_data_pointer(ba1)
+    ref1 = weakref.ref(ba1)
+    del ba1
+    gc.collect()
+    assert ref1() is None
+
+    # 2. bytearray subclass holding its own DynWin32Unsafe.raw_pointer carrier
+    ba2 = CyclicByteArray(32)
+    ba2.carrier = DynWin32Unsafe.raw_pointer(ba2)
+    ref2 = weakref.ref(ba2)
+    del ba2
+    gc.collect()
+    assert ref2() is None
+
+    # 3. bytearray subclass holding its own unstarted DynWin32OverlappedOperation
+    server, client = _create_connected_overlapped_pipe_pair()
+    try:
+        ba3 = CyclicByteArray(32)
+        ba3.carrier = DynWin32.begin_read_file(server, ba3)
+        assert server.busy is True
+        ref3 = weakref.ref(ba3)
+        del ba3
+        gc.collect()
+        assert ref3() is None
+        assert server.busy is False
+    finally:
+        client.close()
+        server.close()
+
+
+def test_unclosed_event_loop_dropped_after_overlapped_completion_is_gc_collected():
+    server, client = _create_connected_overlapped_pipe_pair()
+    try:
+        loop = asyncio.new_event_loop()
+        rx = bytearray(64)
+        read_op = DynWin32.begin_read_file(server, rx)
+        fut = read_op.to_future(loop=loop)
+        assert server.busy is True
+
+        # Trigger real IOCP completion so the relay thread posts the delivery
+        # callback onto `loop._ready` via `call_soon_threadsafe`.
+        assert DynWin32.begin_write_file(client, b"queued-on-unclosed-loop").wait() == 23
+        deadline = time.monotonic() + 3.0
+        while not getattr(loop, "_ready", None) and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert len(getattr(loop, "_ready")) >= 1
+
+        # Drop the unclosed loop and future without running or closing the loop.
+        loop_ref = weakref.ref(loop)
+        fut_ref = weakref.ref(fut)
+        del fut, read_op, rx, loop
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            for _ in range(3):
+                gc.collect()
+
+        assert loop_ref() is None, "Unclosed asyncio event loop was retained by IOCP callback"
+        assert fut_ref() is None
+        assert server.busy is False, "File async lease remained busy after loop GC"
+    finally:
+        client.close()
+        server.close()
+
+
 # ======================================================================
 # 7. Strict mypy & optional pyright typing checks
 # ======================================================================
@@ -1659,8 +1903,10 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
     _unsafe_fn: win32_abi.DynWin32Function = win32_unsafe.DynWin32Unsafe.bind_unsafe({})
 
     buf = bytearray(16)
-    _ro: win32.DynWin32Value = win32.DynWin32.data_pointer(b"abc")
-    _rw: win32.DynWin32Value = win32.DynWin32.writable_data_pointer(buf)
+    ro: win32.DynWin32Value = win32.DynWin32.data_pointer(b"abc", expected_length=3)
+    rw: win32.DynWin32Value = win32.DynWin32.writable_data_pointer(buf, expected_length=16)
+    _ro_len: int | None = ro.byte_length
+    _rw_len: int | None = rw.byte_length
 
     loop = asyncio.get_running_loop()
     op: win32.DynWin32OverlappedOperation = win32.DynWin32.begin_read_file(

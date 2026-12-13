@@ -26,6 +26,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use dynwinrt::win32::io::{IoCancellation, IoCompletion, IoError, IoKind, IocpRuntime, PreparedIo};
 use pyo3::exceptions::{PyBufferError, PyOSError, PyRuntimeError, PyValueError};
+use pyo3::gc::{PyTraverseError, PyVisit};
 use pyo3::prelude::*;
 
 use crate::com_automation::{NativeSend, drop_detached_if_attached};
@@ -57,7 +58,6 @@ fn map_io_error(error: IoError) -> PyErr {
 }
 
 struct PendingAsyncIo {
-    event_loop: Py<PyAny>,
     future: Py<PyAny>,
     target_buffer: Option<Py<PyAny>>,
     expected_len: usize,
@@ -172,17 +172,24 @@ fn deliver_to_event_loop(completion: IoCompletion, record: PendingAsyncIo) {
     let mut deferred = Some((completion, record));
     let delivered = crate::runtime::with_python_terminal_callback(|py| {
         let (completion, record) = deferred.take().expect("pending completion");
-        let is_closed = record
-            .event_loop
+        let event_loop = match record.future.call_method0(py, "get_loop") {
+            Ok(loop_obj) => loop_obj,
+            Err(_) => {
+                drop_detached_if_attached(NativeSend(completion));
+                drop(record);
+                return;
+            }
+        };
+        let is_closed = event_loop
             .call_method0(py, "is_closed")
             .and_then(|value| value.extract::<bool>(py))
             .unwrap_or(true);
         if is_closed {
             drop_detached_if_attached(NativeSend(completion));
             drop(record);
+            drop(event_loop);
             return;
         }
-        let event_loop = record.event_loop.clone_ref(py);
         let payload = Arc::new(Mutex::new(Some((completion, record))));
         let callback = match Py::new(
             py,
@@ -200,6 +207,7 @@ fn deliver_to_event_loop(completion: IoCompletion, record: PendingAsyncIo) {
                     drop_detached_if_attached(NativeSend(completion));
                     drop(record);
                 }
+                drop(event_loop);
                 return;
             }
         };
@@ -218,6 +226,7 @@ fn deliver_to_event_loop(completion: IoCompletion, record: PendingAsyncIo) {
                 drop(record);
             }
         }
+        drop(event_loop);
     });
     if delivered.is_none()
         && let Some((completion, record)) = deferred.take()
@@ -250,6 +259,30 @@ impl Drop for _Win32OverlappedDeliverCallback {
 
 #[pymethods]
 impl _Win32OverlappedDeliverCallback {
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.payload.try_lock()
+            && let Some((_, record)) = guard.as_ref()
+        {
+            visit.call(&record.future)?;
+            if let Some(target_buffer) = record.target_buffer.as_ref() {
+                visit.call(target_buffer)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let taken = self
+            .payload
+            .try_lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((completion, record)) = taken {
+            drop_detached_if_attached(NativeSend(completion));
+            drop(record);
+        }
+    }
+
     fn __call__(&self, py: Python<'_>) -> PyResult<()> {
         let taken = self
             .payload
@@ -377,6 +410,24 @@ pub(crate) struct DynWin32OverlappedOperation {
     cancellation: IoCancellation,
 }
 
+impl Drop for DynWin32OverlappedOperation {
+    fn drop(&mut self) {
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        if let OverlappedOpState::Prepared {
+            native,
+            target_buffer,
+            ..
+        } = std::mem::replace(state, OverlappedOpState::CancelledBeforeStart)
+        {
+            drop(target_buffer);
+            drop_detached_if_attached(NativeSend(native));
+        }
+    }
+}
+
 impl DynWin32OverlappedOperation {
     pub(crate) fn prepare(
         py: Python<'_>,
@@ -478,7 +529,15 @@ impl DynWin32OverlappedOperation {
                 None
             }
         };
-        drop(dropped_prepared);
+        if let Some(OverlappedOpState::Prepared {
+            native,
+            target_buffer,
+            ..
+        }) = dropped_prepared
+        {
+            drop(target_buffer);
+            drop_detached_if_attached(NativeSend(native));
+        }
         let cancel = self.cancellation.clone();
         py.detach(move || cancel.cancel());
         Ok(())
@@ -560,7 +619,6 @@ impl DynWin32OverlappedOperation {
         relay.register(
             token,
             PendingAsyncIo {
-                event_loop: event_loop.unbind(),
                 future: future.clone().unbind(),
                 target_buffer,
                 expected_len,
@@ -577,6 +635,40 @@ impl DynWin32OverlappedOperation {
         }
 
         Ok(future.unbind())
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Ok(guard) = self.state.try_lock()
+            && let OverlappedOpState::Prepared {
+                target_buffer: Some(buf),
+                ..
+            } = &*guard
+        {
+            visit.call(buf)?;
+        }
+        Ok(())
+    }
+
+    fn __clear__(&self) {
+        let taken = self.state.try_lock().ok().and_then(|mut guard| {
+            if matches!(*guard, OverlappedOpState::Prepared { .. }) {
+                Some(std::mem::replace(
+                    &mut *guard,
+                    OverlappedOpState::CancelledBeforeStart,
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some(OverlappedOpState::Prepared {
+            native,
+            target_buffer,
+            ..
+        }) = taken
+        {
+            drop(target_buffer);
+            drop_detached_if_attached(NativeSend(native));
+        }
     }
 
     fn __await__(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
