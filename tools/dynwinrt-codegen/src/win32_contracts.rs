@@ -380,7 +380,7 @@ pub(crate) struct AggregateContract {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
-enum Citation {
+pub(crate) enum Citation {
     MicrosoftLearn { url: String },
     SdkHeader { file: String },
 }
@@ -407,12 +407,19 @@ pub(crate) struct TypeEntry {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub(crate) enum DomainPolicy {
     Subsystem {
         namespace: String,
         #[serde(deserialize_with = "string_enum")]
         subsystem: Subsystem,
+        default_dlls: Vec<String>,
+        evidence: Vec<Citation>,
     },
     ProviderLifecycle {
         dll: String,
@@ -1006,18 +1013,112 @@ impl Registry {
             }
         }
         let mut seen = BTreeSet::new();
+        let mut subsystem_domains = BTreeMap::<String, (Subsystem, BTreeSet<String>)>::new();
+        let mut provider_lifecycle_dlls = BTreeSet::<String>::new();
         for domain in &domains {
             let key = match domain {
-                DomainPolicy::Subsystem { namespace, .. } if native_namespace(namespace) => {
+                DomainPolicy::Subsystem {
+                    namespace,
+                    subsystem,
+                    default_dlls,
+                    evidence,
+                } if native_namespace(namespace)
+                    && citations(evidence)
+                    && !default_dlls.is_empty() =>
+                {
+                    let mut normalized_dlls = BTreeSet::new();
+                    for dll in default_dlls {
+                        if !dll_name(dll) {
+                            return Err("win32.contract-evidence: invalid policy domain".into());
+                        }
+                        if !normalized_dlls.insert(dll.to_ascii_lowercase()) {
+                            return Err(format!(
+                                "win32.contract-conflict: duplicate default DLL {dll} in {namespace}"
+                            ));
+                        }
+                    }
+                    subsystem_domains.insert(namespace.clone(), (*subsystem, normalized_dlls));
                     format!("namespace:{namespace}")
                 }
                 DomainPolicy::ProviderLifecycle { dll } if dll_name(dll) => {
-                    format!("dll:{}", dll.to_ascii_lowercase())
+                    let normalized = dll.to_ascii_lowercase();
+                    provider_lifecycle_dlls.insert(normalized.clone());
+                    format!("dll:{normalized}")
                 }
                 _ => return Err("win32.contract-evidence: invalid policy domain".into()),
             };
             if !seen.insert(key) {
                 return Err("win32.contract-conflict: duplicate policy domain".into());
+            }
+        }
+        for (namespace, (_, default_dlls)) in &subsystem_domains {
+            for dll in default_dlls {
+                if provider_lifecycle_dlls.contains(dll) {
+                    return Err(format!(
+                        "win32.contract-conflict: subsystem domain {namespace} default DLL {dll} conflicts with provider-lifecycle"
+                    ));
+                }
+            }
+        }
+        for entry in functions.values() {
+            let dll_lower = entry.selector.dll.to_ascii_lowercase();
+            let domain = subsystem_domains.get(&entry.selector.namespace);
+            for effect in &entry.contracts {
+                match effect {
+                    FunctionEffect::Subsystem { subsystem } => {
+                        if provider_lifecycle_dlls.contains(&dll_lower) {
+                            return Err(format!(
+                                "win32.contract-conflict: subsystem override {} conflicts with provider-lifecycle DLL {}",
+                                entry.id, entry.selector.dll
+                            ));
+                        }
+                        if let Some((domain_subsystem, default_dlls)) = domain {
+                            if subsystem != domain_subsystem {
+                                return Err(format!(
+                                    "win32.contract-conflict: subsystem override {} contradicts domain subsystem for {}",
+                                    entry.id, entry.selector.namespace
+                                ));
+                            }
+                            if default_dlls.contains(&dll_lower) {
+                                return Err(format!(
+                                    "win32.contract-conflict: redundant subsystem override {} duplicates domain default for {} ({})",
+                                    entry.id, entry.selector.namespace, entry.selector.dll
+                                ));
+                            }
+                        }
+                    }
+                    FunctionEffect::SubsystemExempt {} => {
+                        if provider_lifecycle_dlls.contains(&dll_lower) {
+                            return Err(format!(
+                                "win32.contract-conflict: subsystem-exempt override {} conflicts with provider-lifecycle DLL {}",
+                                entry.id, entry.selector.dll
+                            ));
+                        }
+                        if domain.is_none() {
+                            return Err(format!(
+                                "win32.contract-conflict: redundant subsystem-exempt override {} outside any subsystem domain",
+                                entry.id
+                            ));
+                        }
+                    }
+                    FunctionEffect::ManagedLifecycle { subsystem } => {
+                        if provider_lifecycle_dlls.contains(&dll_lower) {
+                            return Err(format!(
+                                "win32.contract-conflict: managed-lifecycle override {} conflicts with provider-lifecycle DLL {}",
+                                entry.id, entry.selector.dll
+                            ));
+                        }
+                        if let Some((domain_subsystem, _)) = domain
+                            && subsystem != domain_subsystem
+                        {
+                            return Err(format!(
+                                "win32.contract-conflict: managed-lifecycle override {} contradicts domain subsystem for {}",
+                                entry.id, entry.selector.namespace
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         Ok(Self {
@@ -1168,9 +1269,11 @@ impl Registry {
         }
 
         let mut subsystem = None;
+        let mut exempt = false;
         for effect in entry.into_iter().flat_map(|entry| entry.contracts.iter()) {
             match effect {
                 FunctionEffect::Subsystem { subsystem: value } => subsystem = Some(*value),
+                FunctionEffect::SubsystemExempt {} => exempt = true,
                 FunctionEffect::ManagedLifecycle { subsystem } => {
                     return Err(format!(
                         "{subsystem:?} lifecycle is managed by the generated initialization adapter"
@@ -1180,28 +1283,56 @@ impl Registry {
             }
         }
         for domain in &self.domains {
-            match domain {
-                DomainPolicy::Subsystem {
-                    namespace,
-                    subsystem: required,
-                } if *namespace == raw.namespace => {
-                    let exempt = entry.is_some_and(|entry| {
-                        entry
-                            .contracts
-                            .iter()
-                            .any(|e| matches!(e, FunctionEffect::SubsystemExempt {}))
-                    });
-                    if !exempt && subsystem != Some(*required) {
-                        return Err("win32.missing-subsystem-evidence".into());
+            if let DomainPolicy::ProviderLifecycle { dll } = domain
+                && dll.eq_ignore_ascii_case(&raw.dll)
+            {
+                return Err(
+                    "MAPI exports require a separately classified provider lifecycle contract"
+                        .into(),
+                );
+            }
+        }
+        for domain in &self.domains {
+            if let DomainPolicy::Subsystem {
+                namespace,
+                subsystem: required,
+                default_dlls,
+                ..
+            } = domain
+                && *namespace == raw.namespace
+            {
+                if exempt {
+                    continue;
+                }
+                if let Some(explicit) = subsystem {
+                    if explicit != *required {
+                        return Err("win32.contract-conflict: subsystem domain mismatch".into());
                     }
+                    continue;
                 }
-                DomainPolicy::ProviderLifecycle { dll } if dll.eq_ignore_ascii_case(&raw.dll) => {
-                    return Err(
-                        "MAPI exports require a separately classified provider lifecycle contract"
-                            .into(),
-                    );
+                if default_dlls
+                    .iter()
+                    .any(|dll| dll.eq_ignore_ascii_case(&raw.dll))
+                {
+                    let proof = raw.evidence.as_ref().ok_or("win32.missing-raw-evidence")?;
+                    if proof.metadata_sha256 != METADATA_SHA256 {
+                        return Err("win32.metadata-hash-mismatch".into());
+                    }
+                    if proof.selector.namespace != raw.namespace
+                        || proof.selector.container != raw.container
+                        || proof.selector.name != raw.name
+                        || proof.selector.dll != raw.dll
+                        || proof.selector.entry_point != raw.entry_point
+                    {
+                        return Err(
+                            "win32.signature-drift: domain policy evidence selector mismatch"
+                                .into(),
+                        );
+                    }
+                    subsystem = Some(*required);
+                } else {
+                    return Err("win32.missing-subsystem-evidence".into());
                 }
-                DomainPolicy::Subsystem { .. } | DomainPolicy::ProviderLifecycle { .. } => {}
             }
         }
         Ok(FunctionPolicy { entry, subsystem })

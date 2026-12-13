@@ -34,6 +34,18 @@ fn win32_contracts_are_strict_and_integrity_checked() {
     for entry in registry.functions.values() {
         assert!(dll_pattern.is_match(&entry.selector.dll), "{}", entry.id);
     }
+    for domain in &registry.domains {
+        if let DomainPolicy::Subsystem {
+            namespace,
+            default_dlls,
+            ..
+        } = domain
+        {
+            for dll in default_dlls {
+                assert!(dll_pattern.is_match(dll), "{namespace}: {dll}");
+            }
+        }
+    }
     assert!(registry.functions.contains_key(&(
         "Windows.Win32.Foundation".into(),
         "Apis".into(),
@@ -149,6 +161,168 @@ fn win32_contracts_pin_every_official_selector() {
             entry.selector.source_fingerprint,
             "{}",
             entry.id
+        );
+    }
+}
+
+#[test]
+fn win32_subsystem_domain_defaults_preserve_exact_metadata_equivalence() {
+    use crate::win32_metadata::{RawFunctionEvidence, function_shape_fingerprint};
+    use std::sync::Arc;
+
+    let Some(path) = metadata() else {
+        return;
+    };
+    let registry = Registry::builtin().unwrap();
+
+    // subsystem-policies.json must contain strictly the non-default overrides (0 default Subsystem entries).
+    let override_entries: Vec<FunctionEntry> = group(
+        FILES
+            .iter()
+            .find(|(n, _)| *n == "subsystem-policies.json")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    assert_eq!(override_entries.len(), 9);
+    assert!(override_entries.iter().all(|entry| {
+        entry.contracts.iter().all(|effect| {
+            matches!(
+                effect,
+                FunctionEffect::ManagedLifecycle { .. } | FunctionEffect::SubsystemExempt {}
+            )
+        })
+    }));
+
+    let all_functions = crate::win32_metadata::parse_all_functions(&path).unwrap();
+    assert_eq!(all_functions.len(), 18_321);
+
+    let expected_managed = BTreeSet::from([
+        ("Windows.Win32.Graphics.GdiPlus", "GdiplusNotificationHook"),
+        (
+            "Windows.Win32.Graphics.GdiPlus",
+            "GdiplusNotificationUnhook",
+        ),
+        ("Windows.Win32.Graphics.GdiPlus", "GdiplusShutdown"),
+        ("Windows.Win32.Graphics.GdiPlus", "GdiplusStartup"),
+        ("Windows.Win32.Media.MediaFoundation", "MFShutdown"),
+        ("Windows.Win32.Media.MediaFoundation", "MFStartup"),
+        ("Windows.Win32.Networking.WinSock", "WSACleanup"),
+        ("Windows.Win32.Networking.WinSock", "WSAStartup"),
+    ]);
+    let expected_exempt = BTreeSet::from([("Windows.Win32.Networking.WinSock", "WSAGetLastError")]);
+    let expected_domains = BTreeMap::from([
+        (
+            "Windows.Win32.Graphics.GdiPlus",
+            (Subsystem::GdiPlus, 625usize),
+        ),
+        (
+            "Windows.Win32.Media.MediaFoundation",
+            (Subsystem::MediaFoundation, 243usize),
+        ),
+        (
+            "Windows.Win32.Networking.WinSock",
+            (Subsystem::Winsock, 200usize),
+        ),
+    ]);
+
+    let mut seen_managed = BTreeSet::new();
+    let mut seen_exempt = BTreeSet::new();
+    let mut default_counts = BTreeMap::<&str, usize>::new();
+    let mut sample_per_domain = BTreeMap::<&str, RawFunction>::new();
+    let mut display_dxva2_count = 0usize;
+    let mut wfp_fwpuclnt_count = 0usize;
+    let mut mfplat_upper_count = 0usize;
+
+    for raw in &all_functions {
+        let key = (raw.namespace.as_str(), raw.name.as_str());
+        if let Some(&(expected_subsystem, _)) = expected_domains.get(raw.namespace.as_str()) {
+            if expected_managed.contains(&key) {
+                let err = registry.function_policy(raw).err().unwrap_or_else(|| {
+                    panic!(
+                        "managed-lifecycle function {}::{} must remain blocked",
+                        raw.namespace, raw.name
+                    )
+                });
+                assert!(err.contains("lifecycle"), "{key:?}: {err}");
+                assert!(seen_managed.insert(key));
+            } else if expected_exempt.contains(&key) {
+                let policy = registry.function_policy(raw).unwrap();
+                assert_eq!(policy.subsystem, None, "{key:?} must remain exempt");
+                assert!(seen_exempt.insert(key));
+            } else {
+                let policy = registry.function_policy(raw).unwrap_or_else(|err| {
+                    panic!(
+                        "default subsystem function {}::{} ({}) failed: {err}",
+                        raw.namespace, raw.name, raw.dll
+                    )
+                });
+                assert_eq!(policy.subsystem, Some(expected_subsystem), "{key:?}");
+                *default_counts
+                    .entry(
+                        expected_domains
+                            .get_key_value(raw.namespace.as_str())
+                            .unwrap()
+                            .0,
+                    )
+                    .or_default() += 1;
+                if raw.dll == "MFPlat.DLL" {
+                    mfplat_upper_count += 1;
+                }
+                sample_per_domain
+                    .entry(
+                        expected_domains
+                            .get_key_value(raw.namespace.as_str())
+                            .unwrap()
+                            .0,
+                    )
+                    .or_insert_with(|| raw.clone());
+            }
+        } else {
+            // Non-subsystem namespaces sharing DLL names (dxva2.dll, fwpuclnt.dll) must stay unaffected.
+            if raw.namespace == "Windows.Win32.Devices.Display"
+                && raw.dll.eq_ignore_ascii_case("dxva2.dll")
+            {
+                let policy = registry.function_policy(raw).unwrap();
+                assert_eq!(policy.subsystem, None);
+                display_dxva2_count += 1;
+            } else if raw.namespace == "Windows.Win32.NetworkManagement.WindowsFilteringPlatform"
+                && raw.dll.eq_ignore_ascii_case("fwpuclnt.dll")
+            {
+                let policy = registry.function_policy(raw).unwrap();
+                assert_eq!(policy.subsystem, None);
+                wfp_fwpuclnt_count += 1;
+            }
+        }
+    }
+
+    assert_eq!(seen_managed, expected_managed);
+    assert_eq!(seen_exempt, expected_exempt);
+    for (namespace, (_, expected_count)) in &expected_domains {
+        assert_eq!(
+            default_counts.get(namespace).copied().unwrap_or(0),
+            *expected_count,
+            "{namespace}"
+        );
+    }
+    assert_eq!(mfplat_upper_count, 2);
+    assert_eq!(display_dxva2_count, 32);
+    assert_eq!(wfp_fwpuclnt_count, 188);
+
+    // Any function in a subsystem namespace from an unlisted DLL must still fail closed.
+    for (namespace, mut sample) in sample_per_domain {
+        sample.dll = "UnlistedSubsystem.dll".into();
+        let mut selector = sample.evidence.as_ref().unwrap().selector.clone();
+        selector.dll = sample.dll.clone();
+        sample.evidence = Some(Arc::new(RawFunctionEvidence {
+            selector,
+            metadata_sha256: METADATA_SHA256.into(),
+            shape_fingerprint: function_shape_fingerprint(&sample),
+        }));
+        assert_eq!(
+            registry.function_policy(&sample).err().unwrap(),
+            "win32.missing-subsystem-evidence",
+            "{namespace} unlisted DLL must fail closed"
         );
     }
 }

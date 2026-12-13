@@ -4,17 +4,69 @@
     {
       "kind": "subsystem",
       "namespace": "Windows.Win32.Networking.WinSock",
-      "subsystem": "winsock"
+      "subsystem": "winsock",
+      "defaultDlls": [
+        "MSWSOCK.dll",
+        "WS2_32.dll",
+        "Windows.Networking.dll",
+        "fwpuclnt.dll",
+        "ntdll.dll"
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winsock/nf-winsock-wsastartup"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winsock2.h"
+        }
+      ]
     },
     {
       "kind": "subsystem",
       "namespace": "Windows.Win32.Graphics.GdiPlus",
-      "subsystem": "gdi-plus"
+      "subsystem": "gdi-plus",
+      "defaultDlls": [
+        "gdiplus.dll"
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/gdiplusinit/nf-gdiplusinit-gdiplusstartup"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "gdiplusinit.h"
+        }
+      ]
     },
     {
       "kind": "subsystem",
       "namespace": "Windows.Win32.Media.MediaFoundation",
-      "subsystem": "media-foundation"
+      "subsystem": "media-foundation",
+      "defaultDlls": [
+        "EVR.dll",
+        "MF.dll",
+        "MFCORE.dll",
+        "MFPlat.dll",
+        "MFPlay.dll",
+        "MFReadWrite.dll",
+        "MFSENSORGROUP.dll",
+        "OPMXbox.dll",
+        "dxva2.dll",
+        "mfsrcsnk.dll"
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/mfapi/nf-mfapi-mfstartup"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "mfapi.h"
+        }
+      ]
     },
     {
       "kind": "provider-lifecycle",
