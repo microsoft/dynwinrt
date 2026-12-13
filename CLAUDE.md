@@ -6,11 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `dynwinrt` is a Rust-based runtime library that enables dynamic invocation of Windows Runtime (WinRT) APIs. Unlike static projections (PyWinRT, C++/WinRT), this library uses runtime metadata (.winmd files) and FFI (libffi) to call arbitrary WinRT methods without native code generation. It provides JavaScript (napi-rs) and Python (PyO3) bindings, plus a code generation tool (`dynwinrt-codegen`) that produces typed wrappers from .winmd files.
 
-Classic COM and flat Win32 have separate JavaScript/TypeScript projections and
-runtime subpaths. Flat Win32 DLL exports use an independent native ABI and
-contract model; see [the Win32 architecture](docs/architecture/flat-win32-contracts.md).
-Run `.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32` for its E2E suite with
-`DYNWINRT_WIN32_WINMD` pointing to the pinned Win32 metadata.
+Classic COM and flat Win32 have separate JavaScript/TypeScript and Python
+projections and isolated 3-layer runtime subpaths (`@microsoft/dynwinrt/com{,/abi,/unsafe}`,
+`dynwinrt.com{,.abi,.unsafe}`, `@microsoft/dynwinrt/win32{,/abi,/unsafe}`, and
+`dynwinrt.win32{,.abi,.unsafe}`). Flat Win32 DLL exports use an independent
+native ABI and contract model; see [the Win32 architecture](docs/architecture/flat-win32-contracts.md).
+Run `.\tests\e2e\e2e_test.ps1 -SkipBuild -Lang win32,win32-py` for its JS and
+Python E2E suites with `DYNWINRT_WIN32_WINMD` pointing to the pinned Win32
+metadata.
 
 ## Repository Structure
 
@@ -125,6 +128,7 @@ Key codegen modules:
 - **codegen/winrt/javascript/render/**: Render CommonJS `.js` and `.d.ts` declarations
 - **codegen/winrt/javascript/generator.rs**: Index-file generation and ESM/CommonJS facades
 - **codegen/winrt/python/generator/** + **stubs.rs**: Python `.py` and `.pyi` generation
+- **codegen/win32/{shared,javascript,python}/**: Language-neutral Flat Win32 lowering plus JS/TS and Python projections/renderers
 - **meta.rs**: WinMD parsing — classes, interfaces, enums, methods, parameters, vtable indices
 - **types.rs**: `TypeMeta` enum describing WinRT types extracted from metadata
 - **xml_doc.rs**: Loads sibling `.xml` files (C# /doc format) to inject JSDoc/docstrings

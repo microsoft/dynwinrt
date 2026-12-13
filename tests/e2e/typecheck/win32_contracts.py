@@ -1,0 +1,255 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+"""Strict mypy + pyright consumer verification for generated Python Flat Win32 bindings."""
+
+from __future__ import annotations
+
+from typing import assert_type
+
+from dynwinrt import DynWinRTValue
+from dynwinrt.win32 import (
+    DynWin32Resource,
+    DynWin32SubsystemContext,
+    HANDLE,
+    HKEY,
+    SOCKET,
+)
+from win32.windows.win32.graphics.gdi import (
+    DEVMODEA,
+    DEVMODEW,
+    MONITORINFO,
+    POINT,
+    RECT,
+    RECT_ALIGNMENT,
+    RECT_SIZE,
+    create_devmodea,
+    create_devmodew,
+    create_monitorinfo,
+    create_point,
+    create_rect,
+    pt_in_rect,
+)
+from win32.windows.win32.graphics.gdi_plus import (
+    GpBitmap,
+    GpPath,
+    gdip_create_bitmap_from_scan0,
+    gdip_create_path,
+    gdip_delete_path,
+    gdip_dispose_image,
+    gdip_get_image_width,
+    init_gdi_plus,
+)
+from win32.windows.win32.networking.win_sock import (
+    WINSOCK_SOCKET_TYPE,
+    closesocket,
+    init_winsock,
+    socket,
+)
+from win32.windows.win32.security.authorization import convert_sid_to_string_sid_w
+from win32.windows.win32.security.cryptography import (
+    create_crypt_integer_blob,
+    crypt_protect_data,
+    crypt_unprotect_data,
+    take_crypt_integer_blob_data,
+)
+from win32.windows.win32.storage.file_system import (
+    WIN32_FIND_DATAW,
+    find_close,
+    find_first_file_w,
+    read_file_async,
+    write_file_async,
+)
+from win32.windows.win32.system.com import co_is_handler_connected, string_from_clsid
+from win32.windows.win32.system.registry import (
+    HKEY_LOCAL_MACHINE,
+    REG_SAM_FLAGS,
+    reg_close_key,
+    reg_open_key_ex,
+    reg_open_key_ex_w,
+    reg_query_value_ex_w,
+)
+from win32.windows.win32.system.system_information import (
+    SYSTEMTIME,
+    SYSTEMTIME_SIZE,
+    create_systemtime,
+    get_system_time,
+    get_tick_count,
+    get_tick_count64,
+)
+from win32.windows.win32.system.threading import (
+    create_process_information,
+    create_startup_info_w,
+    take_process_information_process,
+)
+from win32.windows.win32.ui.shell import (
+    create_shell_execute_info_w,
+    sh_get_known_folder_path,
+    shell_execute_ex_w,
+    take_shell_execute_info_w_process,
+)
+
+
+def check_scalars_and_pod() -> None:
+    ticks = get_tick_count()
+    ticks64 = get_tick_count64()
+    assert_type(ticks, int)
+    assert_type(ticks64, int)
+
+    time = create_systemtime()
+    assert_type(time, SYSTEMTIME)
+    assert_type(SYSTEMTIME.SIZE, int)
+    assert_type(SYSTEMTIME_SIZE, int)
+    get_system_time(time)
+    assert_type(time.w_year, int)
+
+    rect = RECT(left=0, top=0, right=10, bottom=10)
+    rect2 = create_rect(left=0, top=0, right=10, bottom=10)
+    point = create_point(x=5, y=5)
+    assert_type(rect, RECT)
+    assert_type(rect2, RECT)
+    assert_type(point, POINT)
+    assert_type(RECT.SIZE, int)
+    assert_type(RECT_SIZE, int)
+    assert_type(RECT_ALIGNMENT, int)
+    inside = pt_in_rect(rect, point)
+    assert_type(inside, bool)
+
+    mon_info = create_monitorinfo()
+    assert_type(mon_info, MONITORINFO)
+    mon_info.rc_monitor.left = 42
+    assert_type(mon_info.rc_monitor, RECT)
+
+    devmode_w = create_devmodew()
+    assert_type(devmode_w, DEVMODEW)
+    assert_type(devmode_w.dm_device_name_text, str)
+    devmode_w.dm_device_name_text = "DISPLAY1"
+
+    devmode_a = create_devmodea()
+    assert_type(devmode_a, DEVMODEA)
+    devmode_a.write_ansi_field("dmDeviceName", "VGA0")
+    assert_type(devmode_a.read_ansi_field("dmDeviceName"), str)
+
+
+def check_registry() -> None:
+    hklm: HKEY = HKEY_LOCAL_MACHINE
+    opened = reg_open_key_ex_w(hklm, "SOFTWARE", 0, REG_SAM_FLAGS.KEY_READ)
+    opened_alias = reg_open_key_ex(hklm, "SOFTWARE", 0, REG_SAM_FLAGS.KEY_READ)
+    assert_type(opened.status, int)
+    assert_type(opened_alias.status, int)
+    if isinstance(opened.key, DynWin32Resource):
+        key: DynWin32Resource[HKEY] = opened.key
+        result = reg_query_value_ex_w(key, None, bytearray(16))
+        assert_type(result.data_size, int | None)
+        closed = reg_close_key(key)
+        assert_type(closed.status, int)
+
+
+async def check_async_io(file: DynWin32Resource[HANDLE], data: bytearray) -> tuple[int, int]:
+    written = await write_file_async(file, data, 0)
+    read = await read_file_async(file, data, 0)
+    assert_type(written, int)
+    assert_type(read, int)
+    return written, read
+
+
+def check_builders_freewith_subsystems_and_com(
+    pipe_write: DynWin32Resource[HANDLE],
+    winrt_obj: DynWinRTValue,
+) -> None:
+    si = create_startup_info_w(
+        flags=0x100,
+        show_window=0,
+        title="pipe",
+        std_output=pipe_write,
+        std_error=pipe_write,
+    )
+    pi = create_process_information()
+    proc = take_process_information_process(pi)
+    assert_type(proc, DynWin32Resource[HANDLE] | None)
+    _ = si
+
+    plain = create_crypt_integer_blob(data=b"a")
+    cipher = create_crypt_integer_blob()
+    ok = crypt_protect_data(plain, "d", None, None, 0, cipher).result
+    assert_type(ok, bool)
+    data = take_crypt_integer_blob_data(cipher)
+    assert_type(data, bytes | None)
+    unp = crypt_unprotect_data(plain, None, None, 0, cipher)
+    assert_type(unp.data_descr, str | None)
+
+    kf = sh_get_known_folder_path(bytes(16), 0, None)
+    assert_type(kf.path, str | None)
+    clsid_res = string_from_clsid(bytes(16))
+    assert_type(clsid_res.value, str | None)
+    sid_res = convert_sid_to_string_sid_w(bytes(12))
+    assert_type(sid_res.string_sid, str | None)
+    assert_type(co_is_handler_connected(winrt_obj), bool)
+
+    sei = create_shell_execute_info_w(verb="open", file="cmd.exe", show=0)
+    sei_ok = shell_execute_ex_w(sei).result
+    assert_type(sei_ok, bool)
+    sei_proc = take_shell_execute_info_w_process(sei)
+    assert_type(sei_proc, DynWin32Resource[HANDLE] | None)
+
+    find_data = WIN32_FIND_DATAW()
+    found = find_first_file_w("C:\\*", find_data)
+    if found.result is not None:
+        assert_type(find_close(found.result).result, bool)
+
+    with init_winsock() as ws:
+        assert_type(ws, DynWin32SubsystemContext)
+        sock_res = socket(ws, 2, WINSOCK_SOCKET_TYPE.SOCK_STREAM, 6)
+        if sock_res.result is not None:
+            assert_type(sock_res.result, DynWin32Resource[SOCKET])
+            assert_type(closesocket(ws, sock_res.result).status, int)
+
+    with init_gdi_plus() as gdip:
+        assert_type(gdip, DynWin32SubsystemContext)
+        bmp = gdip_create_bitmap_from_scan0(gdip, 8, 8, 32, 0x0026200A)
+        if bmp.bitmap is not None:
+            assert_type(bmp.bitmap, DynWin32Resource[GpBitmap])
+            w = gdip_get_image_width(gdip, bmp.bitmap, 0).width
+            assert_type(w, int | None)
+            gdip_dispose_image(gdip, bmp.bitmap)
+        path_obj = gdip_create_path(gdip, 0)
+        if path_obj.path is not None:
+            assert_type(path_obj.path, DynWin32Resource[GpPath])
+            gdip_delete_path(gdip, path_obj.path)
+
+
+def check_negative_contracts() -> None:
+    rect = RECT(left=0, top=0, right=10, bottom=10)
+    point = POINT(x=5, y=5)
+    si = create_startup_info_w()
+    gdip = init_gdi_plus()
+    ws = init_winsock()
+
+    # Raw handles cannot be consumed as managed resources
+    reg_close_key(0x80000002)  # type: ignore[arg-type]
+    # Branded HKEY constant cannot be consumed as a managed resource
+    reg_close_key(HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
+    # Byte storage is not a numeric HKEY value
+    reg_open_key_ex_w(bytes(8), None, 0, REG_SAM_FLAGS.KEY_READ)  # type: ignore[arg-type]
+    # Unbranded raw int is rejected where branded HKEY is required
+    reg_open_key_ex_w(0x80000002, "SOFTWARE", 0, REG_SAM_FLAGS.KEY_READ)  # type: ignore[arg-type]
+    # Raw addresses cannot supply writable byte storage
+    reg_query_value_ex_w(HKEY_LOCAL_MACHINE, None, 123)  # type: ignore[arg-type]
+    # Immutable bytes cannot supply a writable output buffer
+    reg_query_value_ex_w(HKEY_LOCAL_MACHINE, None, b"readonly")  # type: ignore[arg-type]
+    # POINT must be rejected where RECT is expected
+    pt_in_rect(point, point)  # type: ignore[arg-type]
+    # RECT must be rejected where POINT is expected
+    pt_in_rect(rect, rect)  # type: ignore[arg-type]
+    # STARTUPINFOW std_output rejects mismatched HKEY brand
+    create_startup_info_w(std_output=HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
+    # PROCESS_INFORMATION extractor rejects STARTUPINFOW layout
+    take_process_information_process(si)  # type: ignore[arg-type]
+    # CRYPT_INTEGER_BLOB input requires immutable bytes/memoryview, not bytearray
+    create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
+    # GdipDeletePath rejects raw int handle
+    gdip_delete_path(gdip, 1)  # type: ignore[arg-type]
+    # FindClose rejects branded non-resource HANDLE
+    find_close(HANDLE(1))  # type: ignore[arg-type]
+    # closesocket rejects branded non-resource SOCKET
+    closesocket(ws, SOCKET(1))  # type: ignore[arg-type]

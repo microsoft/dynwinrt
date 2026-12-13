@@ -31,8 +31,8 @@ and asyncio-compatible operations. Both support async progress and cancellation.
 | API surface | Languages | Scope |
 | --- | --- | --- |
 | **WinRT (preview)** | JS/TS, Python | Typed bindings for Windows SDK, Windows App SDK, and custom WinRT APIs. |
-| **Classic COM (experimental)** | JS/TS | A validated subset of interfaces from `Windows.Win32.winmd`, through `@microsoft/dynwinrt/com`. |
-| **Flat Win32 APIs (experimental)** | JS/TS | Partial support for native functions and associated types from `Windows.Win32.winmd`, through `@microsoft/dynwinrt/win32`. |
+| **Classic COM (experimental)** | JS/TS, Python | A validated subset of interfaces from `Windows.Win32.winmd`, through `@microsoft/dynwinrt/com` and `dynwinrt.com`. |
+| **Flat Win32 APIs (experimental)** | JS/TS, Python | Contract-driven native DLL exports and associated types from `Windows.Win32.winmd`, through `@microsoft/dynwinrt/win32` and `dynwinrt.win32`. |
 
 WinUI 3 application and window hosting is **experimental** and requires
 application-managed UI threads and lifecycle.

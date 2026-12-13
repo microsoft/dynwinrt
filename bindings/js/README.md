@@ -632,19 +632,58 @@ codegen, coverage, POD/handle branding, `using` disposal, Automation, and
 
 ### Flat Win32 DLL exports
 
-Generated Win32 wrappers use `@microsoft/dynwinrt/win32` to invoke DLL exports
-described by `Windows.Win32.winmd`. They support validated native structures,
-counted buffers, managed handle cleanup, and IOCP-backed asynchronous file I/O.
-Manual raw ABI operations remain isolated under
-`@microsoft/dynwinrt/win32/unsafe`; the package root stays WinRT-only.
+Flat Win32 bindings invoke DLL exports described by `Windows.Win32.winmd` while
+keeping the `@microsoft/dynwinrt` package root WinRT-only across three isolated
+subpaths:
+
+- **`@microsoft/dynwinrt/win32`** (Tier 1 safe): `DynWin32`,
+  `DynWin32Resource`, `DynWin32NativeStruct`, `DynWin32SubsystemContext`,
+  `DynWin32CallError`, branded handle helpers, and subsystem initializers.
+  Both `DynWin32Resource` and `DynWin32SubsystemContext` implement
+  `[Symbol.dispose]()` (`using`) alongside idempotent `close()`.
+- **`@microsoft/dynwinrt/win32/abi`** (Tier 2 codegen ABI): validated call-plan
+  binding (`DynWin32Function`, `DynWin32CallResult`, layout/struct plumbing)
+  imported internally by safe generated Win32 modules. Never exposes raw
+  pointers or manual unsafe binding.
+- **`@microsoft/dynwinrt/win32/unsafe`** (Tier 3 strictly unsafe):
+  `DynWin32Unsafe` (`bind`, `pointer`, `pointerAddress` for data/struct
+  pointers only, rejecting by-value `nativeStructValue` aggregates) and MAPI
+  utility initialization. Never imported by Tier 1 or safe generated Win32
+  modules.
+
+Generated `Apis` modules (`WIN32_MANIFEST_VERSION = 4`) emit:
+
+- **Constants and enums** (`HKEY_LOCAL_MACHINE`, `KEY_READ`, bitwise flags,
+  typed enums) and Unicode aliases (`regOpenKeyEx === regOpenKeyExW`).
+- **Typed POD struct classes** (`SYSTEMTIME`, `RECT`, `POINT`, `MONITORINFO`,
+  `DEVMODEW`, ...) with named field getters/setters, live nested sub-views
+  (`monInfo.rcMonitor.left = 42`), inline UTF-16/ANSI text accessors
+  (`devmode.dmDeviceNameText`), `byteSize`/`alignment` constants, and layout
+  validation on `_fromNative()`.
+- **Branded handle types** (`HKEY`, `HANDLE`, `SOCKET`, and audited GDI+ opaque
+  marker-struct pointer handles such as `GpBitmap`, `GpSolidFill`, `GpPath`) so
+  distinct handle families and managed `DynWin32Resource<Brand>` owners cannot
+  be confused at compile time or runtime.
+- **Data-driven struct builders** (`createStartupInfoW` with stdio handle
+  leases, `createProcessInformation`, DPAPI `createCryptIntegerBlob` +
+  `takeCryptIntegerBlobData`, `createShellExecuteInfoW/A` with pre-dispatch
+  `allowedBits` `fMask` validation, `createSecurityAttributes`, `WSABUF`).
+- **`FreeWith`-owned double-pointer string outputs** (`shGetKnownFolderPath`,
+  `stringFromCLSID`, `convertSidToStringSidW`), decoded and freed immediately
+  with `CoTaskMemFree` / `LocalFree`.
+- **IOCP-backed asynchronous file I/O** (`readFileAsync` / `writeFileAsync`
+  returning Promises with `AbortSignal` cancellation and EOF support).
 
 Winsock, GDI+, and Media Foundation functions that require initialization take
-an explicit subsystem context. Keep that context for the required native
-lifetime and call `close()` when finished. Lifecycle DLLs load on initialization,
-not package import; missing components fail the requested initialization without
-adding an eager dependency to ordinary WinRT/COM imports. MAPI utility
-initialization is available only on the unsafe subpath and requires a configured
-provider.
+an explicit subsystem context (`initializeWinsock()`, `initializeGdiPlus()`,
+`initializeMediaFoundation()`). Keep that context for the required native
+lifetime and close it via `using` or `close()` when finished; owned subsystem
+resources (such as live `SOCKET` and GDI+ `GpBitmap`/`GpPen`/`GpFontFamily`
+handles) retain subsystem activation until their own cleanup completes.
+Lifecycle DLLs load on initialization, not package import; missing components
+fail the requested initialization without adding an eager dependency to
+ordinary WinRT/COM imports. MAPI utility initialization is available only on
+the unsafe subpath and requires a configured provider.
 
 When a failed call cannot close an owned result, both Win32 entrypoints throw
 `DynWin32CallError`, an `Error` with the original invocation message.

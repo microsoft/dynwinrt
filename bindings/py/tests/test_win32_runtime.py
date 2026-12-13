@@ -2599,3 +2599,59 @@ def test_builder_primitives_handle_counted_buffer_and_dpapi_bytes():
         assert encrypted_2 is not None
         assert _decrypt(encrypted_2) == payload
     del _heap_churn
+
+
+def test_pointer_address_accepts_native_struct_and_rejects_by_value_aggregate():
+    nested_arch = {
+        "size": 24,
+        "alignment": 4,
+        "fields": [
+            {
+                "name": "bounds",
+                "offset": 0,
+                "count": 1,
+                "type": {
+                    "kind": "struct",
+                    "name": "Windows.Win32.Foundation.RECT",
+                    "layout": json.loads(RECT_DESCRIPTOR)["x64"],
+                },
+            },
+            {
+                "name": "origin",
+                "offset": 16,
+                "count": 1,
+                "type": {
+                    "kind": "struct",
+                    "name": "Windows.Win32.Foundation.POINT",
+                    "layout": json.loads(POINT_DESCRIPTOR)["x64"],
+                },
+            },
+        ],
+    }
+    outer_desc = json.dumps(
+        {
+            "name": "Test.PointerAddrOuter",
+            "kind": "struct",
+            "outputFields": [],
+            "x86": nested_arch,
+            "x64": nested_arch,
+            "arm64": nested_arch,
+        }
+    )
+
+    outer = DynWin32NativeStruct(outer_desc)
+    origin = outer.get_nested_view("origin")
+
+    root_ptr = win32_abi.native_struct(outer, outer_desc)
+    sub_ptr = win32_abi.native_struct(origin, POINT_DESCRIPTOR)
+    root_addr = DynWin32Unsafe.pointer_address(root_ptr)
+    sub_addr = DynWin32Unsafe.pointer_address(sub_ptr)
+    assert root_addr != 0
+    assert sub_addr == root_addr + 16
+
+    root_val = win32_abi.native_struct_value(outer, outer_desc)
+    sub_val = win32_abi.native_struct_value(origin, POINT_DESCRIPTOR)
+    with pytest.raises(TypeError, match="value is not a data pointer"):
+        DynWin32Unsafe.pointer_address(root_val)
+    with pytest.raises(TypeError, match="value is not a data pointer"):
+        DynWin32Unsafe.pointer_address(sub_val)

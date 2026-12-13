@@ -23,9 +23,11 @@ on `format` (`format` still strictly gates `test`, `e2e`, and `ci-success`):
 | `build-bindings-x64`       | Production release x64 JS distribution and CPython 3.12 x64 development-profile wheel                |
 | `build-js-test-hooks`      | Separate release x64 JS distribution with native test fixtures                                       |
 | `build-arm64`              | Release ARM64 generator/runtime and the ARM64 C-oracle compile check                                 |
-| `e2e-runtime`              | Production JS/Python tests, generated WinRT/COM/Win32/implementation E2E, long paths, and dispatcher |
+| `build-python-arm64`       | Native ARM64 production CPython 3.12 wheel build on `windows-11-arm`                                 |
+| `e2e-runtime`              | Production x64 JS/Python tests, WinRT/COM/Win32 (`py,ts,com,com-py,win32,win32-py`), long paths, dispatcher |
 | `e2e-python-codegen`       | Runtime-backed Python codegen integration tests and packaging/src-layout checks                      |
 | `e2e-native`               | TSFN, generated unsafe COM, native completion, borrowed copies, and Win32 cleanup fixtures           |
+| `e2e-arm64`                | Native ARM64 JS/Python tests and full E2E (`-Lang ts,com,win32,py,com-py,win32-py`) on `windows-11-arm` |
 
 The E2E consumers (`e2e-runtime`, `e2e-python-codegen`, `e2e-native`) depend
 only on their x64 producers, not the ARM64 lane or Rust test jobs. The `test`

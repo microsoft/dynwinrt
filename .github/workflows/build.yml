@@ -368,14 +368,25 @@ jobs:
       - name: Enforce flat Win32 coverage baseline
         shell: pwsh
         run: |
-          $json = & $env:DYNWINRT_CODEGEN win32-census `
-            --winmd $env:DYNWINRT_WIN32_WINMD --json
+          $firstPath = Join-Path $env:RUNNER_TEMP 'win32-census-1.json'
+          $secondPath = Join-Path $env:RUNNER_TEMP 'win32-census-2.json'
+          & $env:DYNWINRT_CODEGEN win32-census `
+            --winmd $env:DYNWINRT_WIN32_WINMD --json > $firstPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $result = $json | ConvertFrom-Json
-          if ($result.eligible_functions -ne 18321 -or $result.complete_functions -lt 8936) {
+          & $env:DYNWINRT_CODEGEN win32-census `
+            --winmd $env:DYNWINRT_WIN32_WINMD --json > $secondPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (
+            (Get-FileHash $firstPath -Algorithm SHA256).Hash -ne
+            (Get-FileHash $secondPath -Algorithm SHA256).Hash
+          ) {
+            throw 'Flat Win32 census JSON drifted across consecutive runs'
+          }
+          $result = Get-Content $firstPath -Raw | ConvertFrom-Json
+          if ($result.eligible_functions -ne 18321 -or $result.complete_functions -lt 9473) {
             throw "Flat Win32 coverage regressed: $($result.complete_functions)/$($result.eligible_functions)"
           }
-          Write-Host "Flat Win32 coverage: $($result.complete_functions)/$($result.eligible_functions)"
+          Write-Host "Flat Win32 coverage: $($result.complete_functions)/$($result.eligible_functions) (deterministic)"
       - name: Enforce Classic COM coverage baseline
         shell: pwsh
         run: |
@@ -1282,7 +1293,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py
+          .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py,win32-py
 
   # Stable check identities also complete on intentional documentation-only skips.
   test:

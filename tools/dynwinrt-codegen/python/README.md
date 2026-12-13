@@ -393,9 +393,10 @@ closed identity, even when their local projection names differ.
   `py3-none-win_arm64` wheels for Python 3.8+.
 - Generated bindings and the `dynwinrt` runtime require CPython 3.11–3.15
   (including free-threaded 3.14t and 3.15t) on Windows x64 or ARM64.
-- Python generation currently supports WinRT metadata. Classic COM and flat
-  Win32 DLL-export generation from `Windows.Win32.winmd` are available only
-  for JavaScript and TypeScript.
+- Python generation supports WinRT metadata as well as experimental Classic COM
+  (`dynwinrt.com`, isolated under `com/`) and contract-driven flat Win32
+  DLL-export generation (`dynwinrt.win32`, isolated under `win32/`) from
+  `Windows.Win32.winmd` (including `--emit-wheel`).
 - Some APIs require their Windows component, package identity, or framework
   bootstrap to be present at runtime.
 

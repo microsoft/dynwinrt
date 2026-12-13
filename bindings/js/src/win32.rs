@@ -2279,32 +2279,7 @@ impl DynWin32 {
       };
     }
     let value = unsafe { <&DynWin32NativeStruct>::from_napi_value(env, raw) }?;
-    let matched = value.view.matches_descriptor(&descriptor).map_err(|_| {
-      napi::Error::from_reason("DynWin32.nativeStruct(): native aggregate type mismatch")
-    })?;
-    if !value.view.is_subview() {
-      return Ok(DynWin32Value {
-        value: dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
-        pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
-      });
-    }
-    if value.storage.contains_pointers
-      || value.view.contains_pointers()
-      || !matched.pointer_layout().fields().is_empty()
-    {
-      return Err(napi::Error::from_reason(
-        "DynWin32.nativeStruct(): pointer-bearing or owned-output sub-views are not supported",
-      ));
-    }
-    Ok(DynWin32Value {
-      // Resolved from an active writable `NativeAggregateLease` inside `invoke_validated`.
-      value: dynwinrt::win32::Value::Pointer(std::ptr::null_mut()),
-      pointer_owner: Some(Win32PointerOwner::AggregateSubView {
-        storage: Rc::clone(&value.storage),
-        base_offset: value.base_offset,
-        byte_length: value.view.size(),
-      }),
-    })
+    native_struct_pointer(value, &descriptor)
   }
 
   #[napi]
@@ -2312,27 +2287,7 @@ impl DynWin32 {
     value: &DynWin32NativeStruct,
     #[napi(ts_arg_type = "string")] descriptor: specification::Descriptor,
   ) -> napi::Result<DynWin32Value> {
-    let matched = value.view.matches_descriptor(&descriptor).map_err(|_| {
-      napi::Error::from_reason("DynWin32.nativeStructValue(): native aggregate type mismatch")
-    })?;
-    let layout = matched.by_value_layout().map_err(map_win32_error)?;
-    let pointer_owner = if value.view.is_subview() {
-      Win32PointerOwner::AggregateSubView {
-        storage: Rc::clone(&value.storage),
-        base_offset: value.base_offset,
-        byte_length: value.view.size(),
-      }
-    } else {
-      Win32PointerOwner::Aggregate(Rc::clone(&value.storage))
-    };
-    Ok(DynWin32Value {
-      value: dynwinrt::win32::Value::Aggregate {
-        layout,
-        // Resolved from an active `NativeAggregateLease` inside `invoke_validated`.
-        pointer: std::ptr::null_mut(),
-      },
-      pointer_owner: Some(pointer_owner),
-    })
+    native_struct_by_value(value, &descriptor)
   }
 
   #[napi]
@@ -3218,34 +3173,98 @@ impl DynWin32Unsafe {
   #[napi]
   pub fn pointer_address(value: &DynWin32Value) -> napi::Result<BigInt> {
     value.validate()?;
-    if let Some(Win32PointerOwner::AggregateSubView {
-      storage,
-      base_offset,
-      ..
-    }) = &value.pointer_owner
-    {
-      let _state = storage.try_lock_state()?;
-      let lease = storage.backing.lease();
-      let address = unsafe { lease.as_ptr().cast::<u8>().add(*base_offset) } as usize as u64;
-      return Ok(BigInt::from(address));
-    }
-    if let Some(Win32PointerOwner::Aggregate(storage)) = &value.pointer_owner {
-      let _state = storage.try_lock_state()?;
-      return Ok(BigInt::from(
-        storage.backing.lease().as_ptr() as usize as u64
-      ));
-    }
-    match &value.value {
-      dynwinrt::win32::Value::Pointer(pointer) => Ok(BigInt::from(*pointer as usize as u64)),
-      dynwinrt::win32::Value::AggregatePointer(buffer) => {
+    match (&value.value, &value.pointer_owner) {
+      (
+        dynwinrt::win32::Value::Pointer(_),
+        Some(Win32PointerOwner::AggregateSubView {
+          storage,
+          base_offset,
+          ..
+        }),
+      ) => {
+        let _state = storage.try_lock_state()?;
+        let lease = storage.backing.lease();
+        let address = unsafe { lease.as_ptr().cast::<u8>().add(*base_offset) } as usize as u64;
+        Ok(BigInt::from(address))
+      }
+      (
+        dynwinrt::win32::Value::AggregatePointer(_),
+        Some(Win32PointerOwner::Aggregate(storage)),
+      ) => {
+        let _state = storage.try_lock_state()?;
+        Ok(BigInt::from(
+          storage.backing.lease().as_ptr() as usize as u64
+        ))
+      }
+      (dynwinrt::win32::Value::Pointer(pointer), _) => Ok(BigInt::from(*pointer as usize as u64)),
+      (dynwinrt::win32::Value::AggregatePointer(buffer), _) => {
         Ok(BigInt::from(buffer.lease().as_ptr() as usize as u64))
       }
-      dynwinrt::win32::Value::Null => Ok(BigInt::from(0u64)),
+      (dynwinrt::win32::Value::Null, _) => Ok(BigInt::from(0u64)),
       _ => Err(napi::Error::from_reason(
         "DynWin32Unsafe.pointerAddress(): value is not a data pointer",
       )),
     }
   }
+}
+
+fn native_struct_pointer(
+  value: &DynWin32NativeStruct,
+  descriptor: &str,
+) -> napi::Result<DynWin32Value> {
+  let matched = value.view.matches_descriptor(descriptor).map_err(|_| {
+    napi::Error::from_reason("DynWin32.nativeStruct(): native aggregate type mismatch")
+  })?;
+  if !value.view.is_subview() {
+    return Ok(DynWin32Value {
+      value: dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
+      pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
+    });
+  }
+  if value.storage.contains_pointers
+    || value.view.contains_pointers()
+    || !matched.pointer_layout().fields().is_empty()
+  {
+    return Err(napi::Error::from_reason(
+      "DynWin32.nativeStruct(): pointer-bearing or owned-output sub-views are not supported",
+    ));
+  }
+  Ok(DynWin32Value {
+    // Resolved from an active writable `NativeAggregateLease` inside `invoke_validated`.
+    value: dynwinrt::win32::Value::Pointer(std::ptr::null_mut()),
+    pointer_owner: Some(Win32PointerOwner::AggregateSubView {
+      storage: Rc::clone(&value.storage),
+      base_offset: value.base_offset,
+      byte_length: value.view.size(),
+    }),
+  })
+}
+
+fn native_struct_by_value(
+  value: &DynWin32NativeStruct,
+  descriptor: &str,
+) -> napi::Result<DynWin32Value> {
+  let matched = value.view.matches_descriptor(descriptor).map_err(|_| {
+    napi::Error::from_reason("DynWin32.nativeStructValue(): native aggregate type mismatch")
+  })?;
+  let layout = matched.by_value_layout().map_err(map_win32_error)?;
+  let pointer_owner = if value.view.is_subview() {
+    Win32PointerOwner::AggregateSubView {
+      storage: Rc::clone(&value.storage),
+      base_offset: value.base_offset,
+      byte_length: value.view.size(),
+    }
+  } else {
+    Win32PointerOwner::Aggregate(Rc::clone(&value.storage))
+  };
+  Ok(DynWin32Value {
+    value: dynwinrt::win32::Value::Aggregate {
+      layout,
+      // Resolved from an active `NativeAggregateLease` inside `invoke_validated`.
+      pointer: std::ptr::null_mut(),
+    },
+    pointer_owner: Some(pointer_owner),
+  })
 }
 
 fn bind_function(spec: DynWin32FunctionSpec) -> napi::Result<DynWin32Function> {
@@ -3723,5 +3742,59 @@ mod tests {
     unsafe { unregister(class_name.as_ptr(), std::ptr::null_mut()) };
     assert!(WM_DESTROY_RAN.get(), "WM_DESTROY callback did not run");
     assert_eq!(u32::from_le_bytes(storage.read_field::<4>(0).unwrap()), 77);
+  }
+
+  #[test]
+  fn pointer_address_accepts_native_struct_and_rejects_by_value_aggregate() {
+    let inner_desc_json = r#"{"name":"Tests.Inner","kind":"struct","outputFields":[],"x86":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]},"x64":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]},"arm64":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]}}"#;
+    let outer_desc_json = r#"{"name":"Tests.Outer","kind":"struct","outputFields":[],"x86":{"size":8,"alignment":4,"fields":[{"name":"pad","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"inner","offset":4,"count":1,"type":{"kind":"struct","name":"Tests.Inner","layout":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]}}}] },"x64":{"size":8,"alignment":4,"fields":[{"name":"pad","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"inner","offset":4,"count":1,"type":{"kind":"struct","name":"Tests.Inner","layout":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]}}}] },"arm64":{"size":8,"alignment":4,"fields":[{"name":"pad","offset":0,"count":1,"type":{"kind":"u32"}},{"name":"inner","offset":4,"count":1,"type":{"kind":"struct","name":"Tests.Inner","layout":{"size":4,"alignment":4,"fields":[{"name":"x","offset":0,"count":1,"type":{"kind":"i32"}}]}}}] }}"#;
+
+    let outer_descriptor = AggregateDescriptor::parse(outer_desc_json).unwrap();
+    let storage =
+      Rc::new(NativeAggregateStorage::from_descriptor(&outer_descriptor, None).unwrap());
+    let expected_root_addr = storage.backing.lease().as_ptr() as usize as u64;
+    let root = DynWin32NativeStruct {
+      view: StructView::Root(Arc::clone(&outer_descriptor)),
+      storage: Rc::clone(&storage),
+      base_offset: 0,
+    };
+    let inner_index = outer_descriptor.field_index("inner").unwrap();
+    let inner_field = outer_descriptor.field_at(inner_index).unwrap();
+    let FieldKind::Struct { name, layout } = &inner_field.kind else {
+      panic!("expected nested struct field");
+    };
+    let subview = DynWin32NativeStruct::subview(
+      Rc::clone(&storage),
+      name.clone(),
+      Arc::clone(layout),
+      inner_field.offset,
+    )
+    .unwrap();
+
+    // `nativeStruct` (AggregatePointer / AggregateSubView pointer) returns the backing address.
+    let root_ptr = native_struct_pointer(&root, outer_desc_json).unwrap();
+    let root_addr = DynWin32Unsafe::pointer_address(&root_ptr).unwrap();
+    assert_eq!(root_addr.get_u64(), (false, expected_root_addr, true));
+
+    let sub_ptr = native_struct_pointer(&subview, inner_desc_json).unwrap();
+    let sub_addr = DynWin32Unsafe::pointer_address(&sub_ptr).unwrap();
+    assert_eq!(sub_addr.get_u64(), (false, expected_root_addr + 4, true));
+
+    // `nativeStructValue` (Value::Aggregate by-value) must reject as not a data pointer.
+    let root_val = native_struct_by_value(&root, outer_desc_json).unwrap();
+    let root_err = DynWin32Unsafe::pointer_address(&root_val).unwrap_err();
+    assert!(
+      root_err.reason.contains("value is not a data pointer"),
+      "unexpected error: {}",
+      root_err.reason
+    );
+
+    let sub_val = native_struct_by_value(&subview, inner_desc_json).unwrap();
+    let sub_err = DynWin32Unsafe::pointer_address(&sub_val).unwrap_err();
+    assert!(
+      sub_err.reason.contains("value is not a data pointer"),
+      "unexpected error: {}",
+      sub_err.reason
+    );
   }
 }
