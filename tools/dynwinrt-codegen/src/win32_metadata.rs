@@ -220,7 +220,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             .map(str::to_owned)
             .map_err(|_| "win32.metadata: invalid UTF-8 in #Strings entry".to_string())
     };
-    let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
+    fn blob_slice<'a>(heap: &'a [u8], offset: usize) -> Result<&'a [u8], String> {
         let tail = heap
             .get(offset..)
             .ok_or_else(|| "win32.metadata: #Blob heap index out of bounds".to_string())?;
@@ -251,10 +251,11 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         let end = header_len
             .checked_add(len)
             .ok_or_else(|| "win32.metadata: #Blob entry length overflow".to_string())?;
-        let payload = tail
-            .get(header_len..end)
-            .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())?;
-        Ok(payload.to_vec())
+        tail.get(header_len..end)
+            .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())
+    }
+    let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
+        blob_slice(heap, offset).map(<[u8]>::to_vec)
     };
     let err = |reason: &str| format!("win32.metadata: {reason}");
 
@@ -632,6 +633,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let mut module_table: Option<(usize, usize)> = None;
     let mut type_ref_table: Option<(usize, usize)> = None;
     let mut type_def_table: Option<(usize, usize)> = None;
+    let mut field_table: Option<(usize, usize)> = None;
+    let mut constant_table: Option<(usize, usize)> = None;
+    let mut custom_attribute_table: Option<(usize, usize)> = None;
     let mut module_ref_table: Option<(usize, usize)> = None;
     let mut assembly_table: Option<(usize, usize)> = None;
     let mut assembly_ref_table: Option<(usize, usize)> = None;
@@ -656,6 +660,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             0x00 => module_table = Some((table_cursor, row_width)),
             0x01 => type_ref_table = Some((table_cursor, row_width)),
             0x02 => type_def_table = Some((table_cursor, row_width)),
+            0x04 => field_table = Some((table_cursor, row_width)),
+            0x0B => constant_table = Some((table_cursor, row_width)),
+            0x0C => custom_attribute_table = Some((table_cursor, row_width)),
             0x1A => module_ref_table = Some((table_cursor, row_width)),
             0x20 => assembly_table = Some((table_cursor, row_width)),
             0x23 => assembly_ref_table = Some((table_cursor, row_width)),
@@ -747,6 +754,44 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             let name_idx = read_index(tables, row_offset, string_index_size)
                 .ok_or_else(|| err("truncated ModuleRef.Name index"))?;
             let _ = read_cstr(heap, name_idx)?;
+        }
+    }
+
+    // Validate all Field.Name/#Blob Field.Signature, Constant.Value, and
+    // CustomAttribute.Value #Blob entries up front so `windows_metadata::File::blob()`
+    // cannot panic on out-of-bounds offsets, truncated compressed lengths, or
+    // entries extending past the #Blob stream.
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (field_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x04] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 2, string_index_size)
+                .ok_or_else(|| err("truncated Field.Name index"))?;
+            let sig_idx = read_index(tables, row_offset + 2 + string_index_size, blob_index_size)
+                .ok_or_else(|| err("truncated Field.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (constant_table, blobs_heap) {
+        for row in 0..row_counts[0x0B] {
+            let row_offset = offset + row * width;
+            let value_idx = read_index(tables, row_offset + 2 + has_constant, blob_index_size)
+                .ok_or_else(|| err("truncated Constant.Value index"))?;
+            let _ = blob_slice(blobs, value_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (custom_attribute_table, blobs_heap) {
+        for row in 0..row_counts[0x0C] {
+            let row_offset = offset + row * width;
+            let value_idx = read_index(
+                tables,
+                row_offset + has_custom_attribute + custom_attribute_type,
+                blob_index_size,
+            )
+            .ok_or_else(|| err("truncated CustomAttribute.Value index"))?;
+            let _ = blob_slice(blobs, value_idx)?;
         }
     }
 
@@ -1629,9 +1674,72 @@ fn drain_blob(mut blob: reader::Blob<'_>) -> Vec<u8> {
     bytes
 }
 
-fn field_signature_valid(field: &reader::Field) -> bool {
+fn read_compressed_u32(bytes: &[u8], cursor: &mut usize) -> Option<usize> {
+    let &b0 = bytes.get(*cursor)?;
+    if (b0 & 0x80) == 0 {
+        *cursor += 1;
+        Some(usize::from(b0))
+    } else if (b0 & 0xC0) == 0x80 {
+        let &b1 = bytes.get(*cursor + 1)?;
+        *cursor += 2;
+        Some(((usize::from(b0 & 0x3F)) << 8) | usize::from(b1))
+    } else if (b0 & 0xE0) == 0xC0 {
+        let tail = bytes.get(*cursor + 1..*cursor + 4)?;
+        *cursor += 4;
+        Some(
+            ((usize::from(b0 & 0x1F)) << 24)
+                | (usize::from(tail[0]) << 16)
+                | (usize::from(tail[1]) << 8)
+                | usize::from(tail[2]),
+        )
+    } else {
+        None
+    }
+}
+
+/// Validates the full ECMA-335 field-signature byte shape (prolog `0x06`,
+/// optional `CMOD_REQD`/`CMOD_OPT` modifiers with in-bounds TypeDefOrRef tokens,
+/// and exact primitive or `VALUETYPE`/`CLASS` TypeDef/TypeRef token with no
+/// trailing bytes) before invoking `field.ty()`.
+fn field_signature_valid(index: &MetadataContext, field: &reader::Field) -> bool {
     let bytes = drain_blob(field.blob(2));
-    bytes.len() >= 2 && bytes[0] == 0x06
+    let file_pos = field.to_row().file;
+    let mut cursor = 0usize;
+    if bytes.get(cursor) != Some(&0x06) {
+        return false;
+    }
+    cursor += 1;
+    while matches!(bytes.get(cursor), Some(0x1F | 0x20)) {
+        cursor += 1;
+        let Some(coded) = read_compressed_u32(&bytes, &mut cursor) else {
+            return false;
+        };
+        if index.decode_type_def_or_ref(file_pos, coded).is_err() {
+            return false;
+        }
+    }
+    let Some(&tag) = bytes.get(cursor) else {
+        return false;
+    };
+    cursor += 1;
+    match tag {
+        // Supported 1-byte ECMA-335 primitive & string element types.
+        0x02..=0x0E | 0x18 | 0x19 => cursor == bytes.len(),
+        // ELEMENT_TYPE_VALUETYPE (0x11) / ELEMENT_TYPE_CLASS (0x12) + TypeDef/TypeRef token.
+        0x11 | 0x12 => {
+            let Some(coded) = read_compressed_u32(&bytes, &mut cursor) else {
+                return false;
+            };
+            if cursor != bytes.len() {
+                return false;
+            }
+            matches!(
+                index.decode_type_def_or_ref(file_pos, coded),
+                Ok(reader::TypeDefOrRef::TypeDef(_) | reader::TypeDefOrRef::TypeRef(_))
+            )
+        }
+        _ => false,
+    }
 }
 
 fn decode_ecma_constant_bytes(element_type: usize, bytes: &[u8]) -> Option<RawConstantValue> {
@@ -1761,7 +1869,7 @@ fn parse_ecma_constant(
     let bytes = drain_blob(constant.blob(2));
     let raw_value = decode_ecma_constant_bytes(constant.usize(0), &bytes)?;
 
-    if !field_signature_valid(field) {
+    if !field_signature_valid(index, field) {
         return None;
     }
     // Preserve handle branding if a literal field is explicitly typed as a handle.
@@ -1892,7 +2000,7 @@ fn parse_constant_attribute(
     if trimmed.is_empty() || trimmed.contains(',') || trimmed.contains('{') {
         return None;
     }
-    if !field_signature_valid(field) {
+    if !field_signature_valid(index, field) {
         return None;
     }
     let mapped = map_type(index, &field.ty());
@@ -5054,7 +5162,8 @@ mod tests {
             Some("-1".to_string())
         );
 
-        // End-to-end synthetic WinMD with truncated Constant #Blob rows alongside valid constants.
+        // End-to-end synthetic WinMD with truncated Constant #Blob rows and
+        // truncated/malformed Field signatures alongside valid constants.
         let mut fixture = WinmdFixture::new();
         let object_ref =
             fixture.add_type_ref(WinmdFixture::encode_scope_module(1), "System", "Object");
@@ -5070,6 +5179,15 @@ mod tests {
                 (const_flags, "TRUNCATED_I32", vec![0x06, 0x08]),
                 (const_flags, "TRUNCATED_U64", vec![0x06, 0x0B]),
                 (const_flags, "ODD_UTF16", vec![0x06, 0x0E]),
+                (const_flags, "TRUNCATED_VALUETYPE", vec![0x06, 0x11]),
+                (
+                    const_flags,
+                    "TRUNCATED_VALUETYPE_TOKEN",
+                    vec![0x06, 0x11, 0x80],
+                ),
+                (const_flags, "OOB_VALUETYPE_RID", vec![0x06, 0x11, 0x7C]),
+                (const_flags, "TRAILING_SIG_BYTES", vec![0x06, 0x09, 0x00]),
+                (const_flags, "TRUNCATED_CMOD", vec![0x06, 0x20, 0x80]),
                 (const_flags, "VALID_U32", vec![0x06, 0x09]),
                 (const_flags, "VALID_STR", vec![0x06, 0x0E]),
             ],
@@ -5077,8 +5195,13 @@ mod tests {
         fixture.add_field_constant(0x08, first_field_rid, &[0x01, 0x02]);
         fixture.add_field_constant(0x0B, first_field_rid + 1, &[0x01, 0x02, 0x03, 0x04]);
         fixture.add_field_constant(0x0E, first_field_rid + 2, &[b'A', 0x00, b'B']);
-        fixture.add_field_constant(0x09, first_field_rid + 3, &260u32.to_le_bytes());
-        fixture.add_field_constant(0x0E, first_field_rid + 4, &[b'O', 0x00, b'K', 0x00]);
+        fixture.add_field_constant(0x08, first_field_rid + 3, &1i32.to_le_bytes());
+        fixture.add_field_constant(0x08, first_field_rid + 4, &2i32.to_le_bytes());
+        fixture.add_field_constant(0x08, first_field_rid + 5, &3i32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 6, &4u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 7, &5u32.to_le_bytes());
+        fixture.add_field_constant(0x09, first_field_rid + 8, &260u32.to_le_bytes());
+        fixture.add_field_constant(0x0E, first_field_rid + 9, &[b'O', 0x00, b'K', 0x00]);
 
         let bytes = fixture.build_pe();
         let dir =
@@ -5090,11 +5213,77 @@ mod tests {
         let context = MetadataContext::load(winmd_path.to_str().unwrap()).unwrap();
         let apis = context.get("Tests.Malformed", "Apis").next().unwrap();
         let constants = parse_container_constants(&context, &apis);
-        let _ = std::fs::remove_dir_all(&dir);
 
         let names: Vec<_> = constants.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["VALID_STR", "VALID_U32"]);
         assert_eq!(constants[0].value, RawConstantValue::String("OK".into()));
         assert_eq!(constants[1].value, RawConstantValue::U32(260));
+
+        // OOB #Blob offset on Constant.Value fails cleanly in parse_pe_metadata_info before File::blob().
+        let mut oob_const_fixture = WinmdFixture::new();
+        let obj = oob_const_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let (_, rid) = oob_const_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.BadBlob",
+            "Apis",
+            ext,
+            &[(const_flags, "BAD_CONST_BLOB", vec![0x06, 0x09])],
+        );
+        oob_const_fixture.constants.push((0x09, rid << 2, 0x7FFF));
+        let oob_const_err = parse_pe_metadata_info(&oob_const_fixture.build_pe())
+            .expect_err("OOB Constant.Value #Blob index must return Err");
+        assert!(oob_const_err.contains("#Blob"), "{oob_const_err}");
+
+        // Truncated #Blob entry (compressed length extending beyond #Blob heap) on Constant.Value fails cleanly.
+        let mut trunc_blob_fixture = WinmdFixture::new();
+        let obj = trunc_blob_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let (_, rid) = trunc_blob_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.TruncBlob",
+            "Apis",
+            ext,
+            &[(const_flags, "TRUNC_CONST_BLOB", vec![0x06, 0x09])],
+        );
+        let bad_blob_offset = trunc_blob_fixture.blobs.len() as u16;
+        trunc_blob_fixture.blobs.push(0x40); // claims 64 bytes, only 2 follow
+        trunc_blob_fixture.blobs.extend_from_slice(&[0x01, 0x02]);
+        trunc_blob_fixture
+            .constants
+            .push((0x09, rid << 2, bad_blob_offset));
+        let trunc_blob_err = parse_pe_metadata_info(&trunc_blob_fixture.build_pe())
+            .expect_err("truncated Constant.Value #Blob payload must return Err");
+        assert!(trunc_blob_err.contains("#Blob"), "{trunc_blob_err}");
+
+        // OOB #Blob offset on Field.Signature fails cleanly in parse_pe_metadata_info before File::blob().
+        let mut oob_field_fixture = WinmdFixture::new();
+        let obj = oob_field_fixture.add_type_ref(
+            WinmdFixture::encode_scope_module(1),
+            "System",
+            "Object",
+        );
+        let ext = u16::from(WinmdFixture::encode_typedef_or_ref_ref(obj));
+        let _ = oob_field_fixture.add_type_def_with_field_flags(
+            0x0000_0001,
+            "Tests.BadFieldSig",
+            "Apis",
+            ext,
+            &[(const_flags, "BAD_SIG_BLOB", vec![0x06, 0x09])],
+        );
+        oob_field_fixture.fields[0].2 = 0x7FFF;
+        let oob_field_err = parse_pe_metadata_info(&oob_field_fixture.build_pe())
+            .expect_err("OOB Field.Signature #Blob index must return Err");
+        assert!(oob_field_err.contains("#Blob"), "{oob_field_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
