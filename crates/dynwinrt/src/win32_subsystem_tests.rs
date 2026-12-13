@@ -121,6 +121,7 @@ struct MockState {
     load_failed: bool,
     startup_status: i32,
     shutdown_status: i32,
+    winsock_last_error: i32,
     version: u16,
     token: usize,
     events: Vec<Event>,
@@ -140,6 +141,7 @@ impl MockFixture {
             load_failed: false,
             startup_status: 0,
             shutdown_status: 0,
+            winsock_last_error: WSANOTINITIALISED,
             version: WINSOCK_VERSION_2_2,
             token: 17,
             events: Vec::new(),
@@ -213,7 +215,7 @@ unsafe extern "system" fn mock_winsock_cleanup() -> i32 {
 unsafe extern "system" fn mock_winsock_last_error() -> i32 {
     mock_native(SubsystemKind::Winsock, |state| {
         state.events.push(Event::LastError);
-        10093
+        state.winsock_last_error
     })
 }
 
@@ -875,8 +877,12 @@ fn failed_final_retention_cleanup_releases_lease_and_retries_on_next_context() {
     assert_eq!(registry.lease_count(SubsystemKind::Winsock), 1);
     assert_eq!(fixture.events(), [Event::Startup(0x0202, 0)]);
 
-    // Simulate WSACleanup failure when the last socket retention drops.
-    fixture.update(|state| state.shutdown_status = -1);
+    // Simulate retryable WSACleanup failure (WSAEINPROGRESS = 10036) when the
+    // last socket retention drops.
+    fixture.update(|state| {
+        state.shutdown_status = -1;
+        state.winsock_last_error = 10036;
+    });
     drop(retention);
 
     // No phantom lease remains; pending_teardown records that OS Winsock is still live.
@@ -935,10 +941,14 @@ fn failed_final_retention_cleanup_releases_lease_and_retries_on_next_context() {
         [Event::Startup(0x0202, 0), Event::Shutdown(0)]
     );
 
-    // Dropping a SubsystemContext directly on failed WSACleanup also avoids a phantom lease.
+    // Dropping a SubsystemContext directly on retryable WSACleanup failure (WSAEINPROGRESS)
+    // also avoids a phantom lease and reuses the live OS startup.
     let fourth =
         SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
-    fixture.update(|state| state.shutdown_status = -1);
+    fixture.update(|state| {
+        state.shutdown_status = -1;
+        state.winsock_last_error = 10036;
+    });
     drop(fourth);
     assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
     assert!(registry.winsock.lock_state().inner.pending_teardown);
@@ -948,6 +958,38 @@ fn failed_final_retention_cleanup_releases_lease_and_retries_on_next_context() {
     fifth.close().unwrap();
     assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
     assert!(!registry.winsock.lock_state().inner.pending_teardown);
+
+    // When WSACleanup fails with WSANOTINITIALISED (10093), Winsock has no live
+    // OS startup left; pending_teardown must stay false so the next initialize()
+    // performs a fresh WSAStartup instead of adopting a nonexistent startup.
+    let sixth =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    let retention_not_init =
+        SubsystemRetention::acquire_active_in(Arc::clone(&registry), SubsystemKind::Winsock)
+            .unwrap();
+    sixth.close().unwrap();
+    fixture.update(|state| {
+        state.shutdown_status = -1;
+        state.winsock_last_error = WSANOTINITIALISED;
+    });
+    drop(retention_not_init);
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
+    assert!(!registry.is_active(SubsystemKind::Winsock));
+    assert!(!registry.winsock.lock_state().inner.pending_teardown);
+
+    let events_before_fresh = fixture.events().len();
+    fixture.update(|state| state.shutdown_status = 0);
+    let seventh =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    assert_eq!(
+        &fixture.events()[events_before_fresh..],
+        [Event::Startup(0x0202, 0)]
+    );
+    seventh.close().unwrap();
+    assert_eq!(
+        &fixture.events()[events_before_fresh..],
+        [Event::Startup(0x0202, 0), Event::Shutdown(0)]
+    );
 }
 
 #[test]

@@ -211,11 +211,11 @@ impl ResourceControl {
                             return Ok(state.value);
                         }
                         ResourceActivity::Borrowed { .. }
-                            if state.borrow_threads.contains(&current) =>
+                            if state.borrow_threads.contains(&current) || thread_affine =>
                         {
                             drop(state);
                             return Err(invalid_argument(
-                                "cannot exclusively access a Win32 resource while this thread holds a borrow lease",
+                                "cannot exclusively access a Win32 resource while an active borrow lease is held",
                             ));
                         }
                         ResourceActivity::Closing { thread }
@@ -733,12 +733,13 @@ impl OwnedResource {
                         break raw;
                     }
                     ResourceActivity::Borrowed { .. }
-                        if state.borrow_threads.contains(&current) =>
+                        if state.borrow_threads.contains(&current)
+                            || self.owner_thread.is_some() =>
                     {
                         drop(state);
                         return Err(windows_core::Error::new(
                             ERROR_BUSY_HR,
-                            "cannot close a Win32 resource while this thread holds an active borrow lease",
+                            "cannot close a Win32 resource while an active borrow lease is held",
                         ));
                     }
                     ResourceActivity::Closing { thread }

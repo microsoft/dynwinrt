@@ -34,6 +34,7 @@ use crate::result::{Error, Result};
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const WINSOCK_VERSION_2_2: u16 = 0x0202;
+const WSANOTINITIALISED: i32 = 10093;
 const MF_SDK_VERSION: u32 = 0x0002;
 const MF_API_VERSION: u32 = 0x0070;
 const MF_VERSION: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
@@ -679,21 +680,23 @@ impl SubsystemRegistry {
                 return Ok(());
             }
         }
-        let result = match self.winsock_functions() {
+        let (result, still_initialized) = match self.winsock_functions() {
             Ok(functions) => {
                 let status = unsafe { (functions.cleanup)() };
                 if status == 0 {
-                    Ok(())
+                    (Ok(()), false)
                 } else {
-                    Err(subsystem_failure(
+                    let wsa_error = unsafe { (functions.last_error)() };
+                    let error = subsystem_failure(
                         E_FAIL,
-                        format!("WSACleanup failed with Winsock error {}", unsafe {
-                            (functions.last_error)()
-                        }),
-                    ))
+                        format!("WSACleanup failed with Winsock error {wsa_error}"),
+                    );
+                    // WSANOTINITIALISED (10093) means Winsock has no live OS startup
+                    // left, so the next initialize() must call WSAStartup fresh.
+                    (Err(error), wsa_error != WSANOTINITIALISED)
                 }
             }
-            Err(error) => Err(error),
+            Err(error) => (Err(error), true),
         };
         let mut state = self.winsock.lock_state();
         match result {
@@ -706,7 +709,7 @@ impl SubsystemRegistry {
             Err(error) => {
                 if drop_on_failure {
                     state.inner.leases = 0;
-                    state.inner.pending_teardown = true;
+                    state.inner.pending_teardown = still_initialized;
                     self.winsock.publish_leases(0);
                 }
                 Err(error)

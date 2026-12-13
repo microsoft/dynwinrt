@@ -1125,6 +1125,57 @@ fn destroy_window_enforces_owner_thread_and_retains_handle_for_owner_retry() {
 }
 
 #[test]
+fn destroy_window_close_and_exclusive_call_fail_fast_while_worker_holds_lease() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (resource, _) = allocated_resource_with_context(Cleanup::DestroyWindow);
+    let raw = resource.raw();
+    let (leased_tx, leased_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let worker_resource = Arc::clone(&resource);
+    let worker = std::thread::spawn(move || {
+        let lease = worker_resource.lease(Cleanup::DestroyWindow).unwrap();
+        assert_eq!(lease.raw(), raw);
+        leased_tx.send(()).unwrap();
+        let _ = release_rx.recv();
+        drop(lease);
+    });
+
+    leased_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Owner thread must fail fast instead of blocking on the condvar while a
+    // worker holds a shared lease (e.g., across synchronous SendMessageW).
+    let close_err = resource.close().unwrap_err();
+    assert_eq!(close_err.code(), HRESULT(0x800700AAu32 as i32));
+    assert!(!resource.is_closed());
+    assert_eq!(resource.raw(), raw);
+
+    let consume_err = resource.lock_for_call(ResourceAccess::Consume).unwrap_err();
+    assert!(
+        consume_err.message().contains("borrow lease"),
+        "{}",
+        consume_err.message()
+    );
+
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+
+    reset();
+    resource.close().unwrap();
+    assert!(resource.is_closed());
+    assert_eq!(
+        cleanups(),
+        vec![CleanupCall {
+            kind: Cleanup::DestroyWindow,
+            value: raw,
+            succeeded: true
+        }]
+    );
+}
+
+#[test]
 fn fallible_new_cleanups_retain_handle_on_failure_for_retry() {
     let _ws_lock = WINSOCK_TEST_LOCK
         .lock()
