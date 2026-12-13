@@ -953,7 +953,9 @@
           "required": [
             "kind",
             "namespace",
-            "subsystem"
+            "subsystem",
+            "defaultDlls",
+            "evidence"
           ],
           "properties": {
             "kind": {
@@ -969,6 +971,22 @@
                 "gdi-plus",
                 "media-foundation"
               ]
+            },
+            "defaultDlls": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]+\\.([dD][lL][lL]|[dD][rR][vV])$"
+              }
+            },
+            "evidence": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/citation"
+              }
             }
           }
         },
