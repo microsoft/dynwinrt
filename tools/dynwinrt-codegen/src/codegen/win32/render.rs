@@ -6,9 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::ir::{
     AbiType, AsyncIoKind, Cleanup, Conversion, Delivery, Direction, EnumDefinition,
     InputExpression, NativeArchitectureLayout, NativeBuilderFieldKind, NativeFieldType,
-    NativeLayout, NativeOutputFieldKind, NativeScalar, ProjectedApis, ProjectedAsyncFunction,
-    ProjectedFunction, ProjectedNativeBuilder, ResultOwnership, ResultPolicy, ResultTarget,
-    ReturnShape, RuntimePlan, StringEncoding, Subsystem, SurfaceType,
+    NativeLayout, NativeOutputFieldKind, NativeScalar, PodFieldKey, PodFieldSemantics,
+    ProjectedApis, ProjectedAsyncFunction, ProjectedConstant, ProjectedConstantValue,
+    ProjectedFunction, ProjectedNativeBuilder, ProjectedPodField, ProjectedPodStruct,
+    ResultOwnership, ResultPolicy, ResultTarget, ReturnShape, RuntimePlan, StringEncoding,
+    Subsystem, SurfaceType,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +37,12 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
     let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
     for (symbol, layout) in &native_layouts.entries {
         if let Some(builder) = find_native_builder(apis, layout) {
+            if builder.emit_size_const {
+                result.insert(format!("{symbol}_SIZE"));
+            }
+            if builder.emit_alignment_const {
+                result.insert(format!("{symbol}_ALIGNMENT"));
+            }
             result.insert(format!("create{}", builder.js_name));
             for field in &builder.outputs {
                 let prefix = match field.kind {
@@ -47,9 +55,21 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
                     upper_first(&field.surface_name)
                 ));
             }
+        } else if let Some(pod) = apis.pod_structs.get(symbol) {
+            if pod.emit_size_const {
+                result.insert(format!("{symbol}_SIZE"));
+            }
+            if pod.emit_alignment_const {
+                result.insert(format!("{symbol}_ALIGNMENT"));
+            }
+            result.insert(symbol.clone());
+            result.insert(format!("create{symbol}"));
         } else {
             result.insert(format!("create{symbol}"));
         }
+    }
+    for constant in &apis.constants {
+        result.insert(constant.name.clone());
     }
     result.into_iter().collect()
 }
@@ -89,6 +109,14 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
         output.push('\n');
     }
     let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
+    if !apis.pod_structs.is_empty() {
+        output.push_str(
+            "function _unwrapNativeStruct(value) {\n\
+             \x20 if (value != null && typeof value === 'object' && '_struct' in value) return value._struct\n\
+             \x20 return value\n\
+             }\n\n",
+        );
+    }
     for (symbol, layout) in &native_layouts.entries {
         let builder = find_native_builder(apis, layout);
         output.push_str(&format!(
@@ -96,12 +124,37 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
             native_layout_descriptor_js(layout)
         ));
         if let Some(builder) = builder {
+            if builder.emit_size_const {
+                output.push_str(&format!(
+                    "exports.{symbol}_SIZE = {}\n",
+                    arch_metric_js(layout.x86.size, layout.x64.size, layout.arm64.size)
+                ));
+            }
+            if builder.emit_alignment_const {
+                output.push_str(&format!(
+                    "exports.{symbol}_ALIGNMENT = {}\n",
+                    arch_metric_js(
+                        layout.x86.alignment,
+                        layout.x64.alignment,
+                        layout.arm64.alignment
+                    )
+                ));
+            }
             render_native_builder_js(&mut output, symbol, builder);
+        } else if let Some(pod) = apis.pod_structs.get(symbol) {
+            render_pod_struct_js(&mut output, symbol, layout, pod);
         } else {
             output.push_str(&format!(
                 "function create{symbol}(bytes) {{ return DynWin32.createNativeStruct(_nativeLayout_{symbol}, bytes) }}\nexports.create{symbol} = create{symbol}\n\n"
             ));
         }
+    }
+    if !apis.constants.is_empty() {
+        for constant in &apis.constants {
+            let expr = render_constant_js(&constant.value);
+            output.push_str(&format!("exports.{} = {expr}\n", constant.name));
+        }
+        output.push('\n');
     }
 
     fn render_native_builder_js(
@@ -148,15 +201,15 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                     )
                 }
             };
-            let expression = match field.kind {
+            let expression = match &field.kind {
                 NativeOutputFieldKind::U32 => format!(
                     "DynWin32.getNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?})",
                     field.native_name
                 ),
-                NativeOutputFieldKind::Resource { cleanup } => format!(
+                NativeOutputFieldKind::Resource { cleanup, .. } => format!(
                     "DynWin32.takeNativeStructResource(value, _nativeLayout_{layout_symbol}, {:?}, {:?})",
                     field.native_name,
-                    cleanup_name(cleanup)
+                    cleanup_name(*cleanup)
                 ),
             };
             output.push_str(&format!(
@@ -249,7 +302,7 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
         );
     }
     for function in &apis.functions {
-        render_function_js(&mut output, function, &native_layouts);
+        render_function_js(&mut output, function, &native_layouts, &apis.pod_structs);
         output.push('\n');
     }
     for function in &apis.async_functions {
@@ -270,9 +323,244 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
     for function in &apis.async_functions {
         output.push_str(&format!("  {}: {},\n", function.js_name, function.js_name));
     }
+    for constant in &apis.constants {
+        output.push_str(&format!("  {0}: exports.{0},\n", constant.name));
+    }
 
     output.push_str("})\nexports.Apis = Apis\n");
     output
+}
+
+fn arch_metric_js(x86: usize, x64: usize, arm64: usize) -> String {
+    if x86 == x64 && x64 == arm64 {
+        x64.to_string()
+    } else if x64 == arm64 {
+        format!(
+            "(typeof process === 'object' && process !== null && process.arch === 'ia32' ? {x86} : {x64})"
+        )
+    } else {
+        format!(
+            "(typeof process === 'object' && process !== null ? (process.arch === 'ia32' ? {x86} : process.arch === 'arm64' ? {arm64} : {x64}) : {x64})"
+        )
+    }
+}
+
+fn arch_metric_dts(x86: usize, x64: usize, arm64: usize) -> String {
+    if x86 == x64 && x64 == arm64 {
+        x64.to_string()
+    } else {
+        "number".into()
+    }
+}
+
+fn render_constant_js(value: &ProjectedConstantValue) -> String {
+    match value {
+        ProjectedConstantValue::Boolean(v) => v.to_string(),
+        ProjectedConstantValue::Integer(v) => v.to_string(),
+        ProjectedConstantValue::Float32Bits(bits) => f64::from(f32::from_bits(*bits)).to_string(),
+        ProjectedConstantValue::Float64Bits(bits) => f64::from_bits(*bits).to_string(),
+        ProjectedConstantValue::SignedBigInt(v) => format!("{v}n"),
+        ProjectedConstantValue::UnsignedBigInt(v) => format!("{v}n"),
+        ProjectedConstantValue::String(s) => {
+            serde_json::to_string(s).expect("valid JSON string literal")
+        }
+        ProjectedConstantValue::BrandedHandle {
+            signed, unsigned, ..
+        } => {
+            if let Some(v) = signed {
+                format!("{v}n")
+            } else {
+                format!("{}n", unsigned.expect("branded handle value"))
+            }
+        }
+    }
+}
+
+fn render_constant_dts(constant: &ProjectedConstant) -> String {
+    let typ = match &constant.value {
+        ProjectedConstantValue::Boolean(v) => v.to_string(),
+        ProjectedConstantValue::Integer(v) => v.to_string(),
+        ProjectedConstantValue::Float32Bits(_) | ProjectedConstantValue::Float64Bits(_) => {
+            "number".into()
+        }
+        ProjectedConstantValue::SignedBigInt(v) => format!("{v}n"),
+        ProjectedConstantValue::UnsignedBigInt(v) => format!("{v}n"),
+        ProjectedConstantValue::String(_) => "string".into(),
+        ProjectedConstantValue::BrandedHandle { handle_name, .. } => handle_name.clone(),
+    };
+    format!("export declare const {}: {typ}\n", constant.name)
+}
+
+fn pod_field_key_js(key: &PodFieldKey) -> String {
+    match key {
+        PodFieldKey::Index(index) => index.to_string(),
+        PodFieldKey::Name(name) => serde_json::to_string(name).expect("field name string"),
+    }
+}
+
+fn render_pod_struct_js(
+    output: &mut String,
+    symbol: &str,
+    layout: &NativeLayout,
+    pod: &ProjectedPodStruct,
+) {
+    let size_expr = arch_metric_js(layout.x86.size, layout.x64.size, layout.arm64.size);
+    let align_expr = arch_metric_js(
+        layout.x86.alignment,
+        layout.x64.alignment,
+        layout.arm64.alignment,
+    );
+    if pod.emit_size_const {
+        output.push_str(&format!("exports.{symbol}_SIZE = {size_expr}\n"));
+    }
+    if pod.emit_alignment_const {
+        output.push_str(&format!("exports.{symbol}_ALIGNMENT = {align_expr}\n"));
+    }
+
+    let mut init_checks = String::new();
+    let mut init_assigns = String::new();
+    let mut props = String::new();
+    let layout_var = format!("_nativeLayout_{symbol}");
+
+    for field in &pod.fields {
+        let prop = &field.js_name;
+        let key = pod_field_key_js(&field.key);
+        if field.readonly {
+            init_checks.push_str(&format!(
+                "      if (Object.prototype.hasOwnProperty.call(init, {prop:?}) && init.{prop} !== undefined) throw new TypeError(\"{symbol}.{prop} is read-only (sizeOfLayout)\")\n"
+            ));
+            props.push_str(&format!(
+                "  get {prop}() {{ return DynWin32.getNativeStructField(this._struct, {layout_var}, {key}) }}\n"
+            ));
+            continue;
+        }
+        init_assigns.push_str(&format!(
+            "      if (init.{prop} !== undefined) this.{prop} = init.{prop}\n"
+        ));
+        if field.count == 1 {
+            match &field.semantics {
+                PodFieldSemantics::Bool8 | PodFieldSemantics::Bool32 => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return DynWin32.getNativeStructField(this._struct, {layout_var}, {key}) !== 0 }}\n\
+                         \x20 set {prop}(value) {{ if (typeof value !== 'boolean') throw new TypeError('{symbol}.{prop} must be a boolean'); DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, value ? 1 : 0) }}\n"
+                    ));
+                }
+                PodFieldSemantics::Enum {
+                    is_flags: true,
+                    is_64bit: false,
+                    ..
+                } if matches!(field.typ, NativeFieldType::Scalar(NativeScalar::U32)) => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return DynWin32.getNativeStructField(this._struct, {layout_var}, {key}) }}\n\
+                         \x20 set {prop}(value) {{ if (typeof value !== 'number' || !Number.isInteger(value) || value < -0x80000000 || value > 0xffffffff) throw new RangeError('Expected a 32-bit flags value'); DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, value >>> 0) }}\n"
+                    ));
+                }
+                PodFieldSemantics::NestedStruct { symbol: nested } => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return {nested}._fromNative(DynWin32.getNativeStructNestedView(this._struct, {layout_var}, {key})) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, _unwrapNativeStruct(value)) }}\n"
+                    ));
+                }
+                PodFieldSemantics::AnonymousNestedAggregate => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return DynWin32.getNativeStructNestedView(this._struct, {layout_var}, {key}) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, _unwrapNativeStruct(value)) }}\n"
+                    ));
+                }
+                PodFieldSemantics::Scalar
+                | PodFieldSemantics::Char16
+                | PodFieldSemantics::Enum { .. }
+                | PodFieldSemantics::Handle { .. }
+                | PodFieldSemantics::Guid => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return DynWin32.getNativeStructField(this._struct, {layout_var}, {key}) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, value) }}\n"
+                    ));
+                }
+            }
+        } else {
+            match &field.semantics {
+                PodFieldSemantics::NestedStruct { symbol: nested } => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return Object.freeze(DynWin32.getNativeStructField(this._struct, {layout_var}, {key}).map((v) => {nested}._fromNative(v))) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, Array.from(value, _unwrapNativeStruct)) }}\n"
+                    ));
+                }
+                PodFieldSemantics::Bool8 | PodFieldSemantics::Bool32 => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return Object.freeze(DynWin32.getNativeStructField(this._struct, {layout_var}, {key}).map((v) => v !== 0)) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, Array.from(value, (v) => {{ if (typeof v !== 'boolean') throw new TypeError('{symbol}.{prop} elements must be booleans'); return v ? 1 : 0 }})) }}\n"
+                    ));
+                }
+                PodFieldSemantics::Scalar
+                | PodFieldSemantics::Char16
+                | PodFieldSemantics::Enum { .. }
+                | PodFieldSemantics::Handle { .. }
+                | PodFieldSemantics::Guid
+                | PodFieldSemantics::AnonymousNestedAggregate => {
+                    props.push_str(&format!(
+                        "  get {prop}() {{ return Object.freeze(DynWin32.getNativeStructField(this._struct, {layout_var}, {key})) }}\n\
+                         \x20 set {prop}(value) {{ DynWin32.setNativeStructField(this._struct, {layout_var}, {key}, value) }}\n"
+                    ));
+                }
+            }
+            if let Some(text_prop) = &field.text_js_name {
+                init_assigns.push_str(&format!(
+                    "      if (init.{text_prop} !== undefined) this.{text_prop} = init.{text_prop}\n"
+                ));
+                props.push_str(&format!(
+                    "  get {text_prop}() {{ return DynWin32.readNativeStructUtf16Field(this._struct, {layout_var}, {key}) }}\n\
+                     \x20 set {text_prop}(value) {{ DynWin32.writeNativeStructUtf16Field(this._struct, {layout_var}, {key}, value) }}\n"
+                ));
+            }
+        }
+    }
+
+    output.push_str(&format!(
+        "class {symbol} {{\n\
+         \x20 _struct\n\
+         \x20 constructor(init) {{\n\
+         \x20   this._struct = DynWin32.createNativeStruct({layout_var})\n"
+    ));
+    if let Some(size_field) = &pod.size_field {
+        output.push_str(&format!(
+            "    DynWin32.setNativeStructU32(this._struct, {layout_var}, {size_field:?}, this._struct.length)\n"
+        ));
+    }
+    output.push_str(&format!(
+        "    if (init !== undefined) {{\n\
+         \x20     if (init === null || typeof init !== 'object' || Array.isArray(init) || Buffer.isBuffer(init) || init instanceof Uint8Array) {{\n\
+         \x20       throw new TypeError('{symbol} initializer must be a plain object')\n\
+         \x20     }}\n\
+         {init_checks}{init_assigns}\
+         \x20   }}\n\
+         \x20 }}\n\
+         \x20 static get byteSize() {{ return {size_expr} }}\n\
+         \x20 static get alignment() {{ return {align_expr} }}\n\
+         \x20 static zeroed() {{ return new {symbol}() }}\n\
+         \x20 static fromBytes(bytes) {{ return {symbol}._fromNative(DynWin32.createNativeStruct({layout_var}, bytes)) }}\n\
+         \x20 static _fromNative(native) {{\n\
+         \x20   DynWin32.assertNativeStructLayout(native, {layout_var})\n\
+         \x20   const instance = Object.create({symbol}.prototype)\n\
+         \x20   instance._struct = native\n\
+         \x20   return instance\n\
+         \x20 }}\n\
+         \x20 get nativeStruct() {{ return this._struct }}\n\
+         \x20 get length() {{ return this._struct.length }}\n\
+         \x20 get byteSize() {{ return this._struct.length }}\n\
+         \x20 get alignment() {{ return this._struct.alignment }}\n\
+         \x20 get bytes() {{ return this._struct.bytes }}\n\
+         {props}\
+         \x20 clone() {{ return {symbol}._fromNative(DynWin32.cloneNativeStruct(this._struct, {layout_var})) }}\n\
+         }}\n\
+         exports.{symbol} = {symbol}\n\
+         function create{symbol}(initOrBytes) {{\n\
+         \x20 if (initOrBytes === undefined) return new {symbol}()\n\
+         \x20 if (Buffer.isBuffer(initOrBytes) || initOrBytes instanceof Uint8Array) return {symbol}.fromBytes(initOrBytes)\n\
+         \x20 return new {symbol}(initOrBytes)\n\
+         }}\n\
+         exports.create{symbol} = create{symbol}\n\n"
+    ));
 }
 
 fn upper_first(value: &str) -> String {
@@ -504,6 +792,7 @@ fn render_function_js(
     output: &mut String,
     function: &ProjectedFunction,
     native_layouts: &CollectedNativeLayouts,
+    pod_structs: &BTreeMap<String, ProjectedPodStruct>,
 ) {
     let plan_name = format!("_{}Plan", function.js_name);
     let bind_name = format!("_bind{}Plan", function.metadata_name);
@@ -546,7 +835,7 @@ fn render_function_js(
     let arguments = function
         .inputs
         .iter()
-        .map(|input| render_input(input, function, native_layouts))
+        .map(|input| render_input(input, function, native_layouts, pod_structs))
         .collect::<Vec<_>>()
         .join(", ");
     let plan = format!("{bind_name}()");
@@ -597,6 +886,7 @@ fn render_function_js(
                         "_return",
                         *may_be_unavailable,
                         return_layout_symbol,
+                        pod_structs,
                     )
                 ));
             }
@@ -626,6 +916,7 @@ fn render_function_js(
                             "_return",
                             *return_may_be_unavailable,
                             return_layout_symbol,
+                            pod_structs,
                         )
                     ));
                 }
@@ -637,6 +928,7 @@ fn render_function_js(
                         &value,
                         result.may_be_unavailable,
                         None,
+                        pod_structs,
                     );
                     output.push_str(&format!("    {}: {},\n", result.name, converted,));
                 }
@@ -671,10 +963,16 @@ fn render_result_conversion(
     value: &str,
     may_be_unavailable: bool,
     layout_symbol: Option<&str>,
+    pod_structs: &BTreeMap<String, ProjectedPodStruct>,
 ) -> String {
     let converted = if let SurfaceType::NativeStruct(name) = typ {
         let symbol = layout_symbol.unwrap_or(name);
-        format!("DynWin32.toNativeStruct({value}, _nativeLayout_{symbol})")
+        let native_expr = format!("DynWin32.toNativeStruct({value}, _nativeLayout_{symbol})");
+        if pod_structs.contains_key(symbol) {
+            format!("{symbol}._fromNative({native_expr})")
+        } else {
+            native_expr
+        }
     } else {
         render_output_conversion(conversion, value)
     };
@@ -685,6 +983,7 @@ fn render_input(
     input: &InputExpression,
     function: &ProjectedFunction,
     native_layouts: &CollectedNativeLayouts,
+    pod_structs: &BTreeMap<String, ProjectedPodStruct>,
 ) -> String {
     match input {
         InputExpression::Surface {
@@ -769,10 +1068,15 @@ fn render_input(
         } => {
             let value = &function.parameters[*parameter_index].name;
             let symbol = native_layouts.symbol(layout);
-            if *by_value {
-                format!("DynWin32.nativeStructValue({value}, _nativeLayout_{symbol})")
+            let expr = if pod_structs.contains_key(symbol) {
+                format!("_unwrapNativeStruct({value})")
             } else {
-                format!("DynWin32.nativeStruct({value}, _nativeLayout_{symbol}, {nullable})")
+                value.clone()
+            };
+            if *by_value {
+                format!("DynWin32.nativeStructValue({expr}, _nativeLayout_{symbol})")
+            } else {
+                format!("DynWin32.nativeStruct({expr}, _nativeLayout_{symbol}, {nullable})")
             }
         }
         InputExpression::ScalarPointer {
@@ -856,7 +1160,7 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
     let mut output = String::new();
     output.push_str("// Generated by dynwinrt-codegen - do not edit\n");
     output.push_str(&format!(
-        "import type {{ DynWin32NativeStruct, DynWin32Resource, DynWin32SubsystemContext, DynWinRtValue }} from {runtime_import:?}\n"
+        "import type {{ DynWin32BrandedNativeStruct, DynWin32Handle, DynWin32HandleInput, DynWin32NativeStruct, DynWin32Resource, DynWin32SubsystemContext, DynWinRtValue }} from {runtime_import:?}\n"
     ));
     for definition in &apis.enums {
         output.push_str(&format!(
@@ -891,14 +1195,53 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             ReturnShape::Void => {}
         }
     }
+    for constant in &apis.constants {
+        if let ProjectedConstantValue::BrandedHandle { handle_name, .. } = &constant.value {
+            handles.insert(handle_name.clone());
+        }
+    }
+    for pod in apis.pod_structs.values() {
+        for field in &pod.fields {
+            if let PodFieldSemantics::Handle { name } = &field.semantics {
+                handles.insert(name.clone());
+            }
+        }
+    }
+    for builder in &apis.native_builders {
+        for field in &builder.outputs {
+            if let NativeOutputFieldKind::Resource {
+                handle_name: Some(name),
+                ..
+            } = &field.kind
+            {
+                handles.insert(name.clone());
+            }
+        }
+    }
     for handle in handles {
         output.push_str(&format!(
-            "export type {handle} = bigint | number | DynWin32Resource\n"
+            "export type {handle} = DynWin32Handle<'{handle}'>\n"
         ));
     }
     let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
     for (symbol, layout) in &native_layouts.entries {
         if let Some(builder) = find_native_builder(apis, layout) {
+            if builder.emit_size_const {
+                output.push_str(&format!(
+                    "export declare const {symbol}_SIZE: {}\n",
+                    arch_metric_dts(layout.x86.size, layout.x64.size, layout.arm64.size)
+                ));
+            }
+            if builder.emit_alignment_const {
+                output.push_str(&format!(
+                    "export declare const {symbol}_ALIGNMENT: {}\n",
+                    arch_metric_dts(
+                        layout.x86.alignment,
+                        layout.x64.alignment,
+                        layout.arm64.alignment
+                    )
+                ));
+            }
             output.push_str(&format!("export interface {}Init {{\n", builder.js_name));
             for field in &builder.fields {
                 let typ = match field.kind {
@@ -918,13 +1261,19 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                 ));
             }
             output.push_str(&format!(
-                "}}\nexport type {symbol} = DynWin32NativeStruct\nexport declare function create{0}(init?: {0}Init): {symbol}\n",
-                builder.js_name
+                "}}\nexport type {symbol} = DynWin32BrandedNativeStruct<'{1}.{2}'>\nexport declare function create{0}(init?: {0}Init): {symbol}\n",
+                builder.js_name, layout.namespace, layout.name
             ));
             for field in &builder.outputs {
-                let (prefix, typ) = match field.kind {
-                    NativeOutputFieldKind::U32 => ("get", "number"),
-                    NativeOutputFieldKind::Resource { .. } => ("take", "DynWin32Resource | null"),
+                let (prefix, typ) = match &field.kind {
+                    NativeOutputFieldKind::U32 => ("get", "number".to_string()),
+                    NativeOutputFieldKind::Resource {
+                        handle_name: Some(name),
+                        ..
+                    } => ("take", format!("DynWin32Resource<'{name}'> | null")),
+                    NativeOutputFieldKind::Resource {
+                        handle_name: None, ..
+                    } => ("take", "DynWin32Resource | null".to_string()),
                 };
                 output.push_str(&format!(
                     "export declare function {prefix}{}{}(value: {symbol}): {typ}\n",
@@ -932,10 +1281,19 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     upper_first(&field.surface_name),
                 ));
             }
+        } else if let Some(pod) = apis.pod_structs.get(symbol) {
+            render_pod_struct_dts(&mut output, symbol, layout, pod);
         } else {
             output.push_str(&format!(
-                "export type {symbol} = DynWin32NativeStruct\nexport declare function create{symbol}(bytes?: Buffer | Uint8Array): {symbol}\n"
+                "export type {symbol} = DynWin32BrandedNativeStruct<'{}.{}'>\nexport declare function create{symbol}(bytes?: Buffer | Uint8Array): {symbol}\n",
+                layout.namespace, layout.name
             ));
+        }
+    }
+    if !apis.constants.is_empty() {
+        output.push('\n');
+        for constant in &apis.constants {
+            output.push_str(&render_constant_dts(constant));
         }
     }
     if !apis.functions.is_empty() {
@@ -959,6 +1317,7 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     parameter_index,
                     &parameter.typ,
                     &native_layouts,
+                    &apis.pod_structs,
                 );
                 if parameter.nullable {
                     typ.push_str(" | null");
@@ -989,7 +1348,7 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
     }
     for function in &apis.async_functions {
         output.push_str(&format!(
-            "export declare function {}(file: DynWin32Resource, buffer: Buffer, offset?: bigint, signal?: AbortSignal): Promise<number>\n",
+            "export declare function {}(file: DynWin32Resource<'HANDLE'>, buffer: Buffer, offset?: bigint, signal?: AbortSignal): Promise<number>\n",
             function.js_name
         ));
     }
@@ -1013,13 +1372,181 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             function.js_name, function.js_name
         ));
     }
+    for constant in &apis.constants {
+        output.push_str(&format!("  {0}: typeof {0}\n", constant.name));
+    }
     output.push_str("}>\n");
     output
 }
 
+fn pod_scalar_dts(scalar: NativeScalar) -> &'static str {
+    match scalar {
+        NativeScalar::I8
+        | NativeScalar::U8
+        | NativeScalar::I16
+        | NativeScalar::U16
+        | NativeScalar::I32
+        | NativeScalar::U32
+        | NativeScalar::F32
+        | NativeScalar::F64 => "number",
+        NativeScalar::I64
+        | NativeScalar::U64
+        | NativeScalar::NativeIsize
+        | NativeScalar::NativeUsize => "bigint",
+    }
+}
+
+fn pod_field_single_dts(field: &ProjectedPodField) -> (String, String) {
+    match &field.semantics {
+        PodFieldSemantics::Bool8 | PodFieldSemantics::Bool32 => {
+            ("boolean".into(), "boolean".into())
+        }
+        PodFieldSemantics::Char16 => ("number".into(), "number".into()),
+        PodFieldSemantics::Guid => ("string".into(), "string".into()),
+        PodFieldSemantics::Handle { name } => (name.clone(), handle_input_dts_type(name)),
+        PodFieldSemantics::Enum {
+            name,
+            is_flags,
+            is_64bit,
+        } => {
+            if *is_flags {
+                let raw = if *is_64bit { "bigint" } else { "number" };
+                (format!("{name} | {raw}"), format!("{name} | {raw}"))
+            } else {
+                (name.clone(), name.clone())
+            }
+        }
+        PodFieldSemantics::NestedStruct { symbol } => (symbol.clone(), symbol.clone()),
+        PodFieldSemantics::AnonymousNestedAggregate => {
+            ("DynWin32NativeStruct".into(), "DynWin32NativeStruct".into())
+        }
+        PodFieldSemantics::Scalar => match &field.typ {
+            NativeFieldType::Scalar(scalar) => {
+                let t = pod_scalar_dts(*scalar);
+                (t.into(), t.into())
+            }
+            NativeFieldType::Guid => ("string".into(), "string".into()),
+            NativeFieldType::Handle { .. } => ("bigint".into(), "bigint | number".into()),
+            NativeFieldType::Struct { .. } | NativeFieldType::Union { .. } => {
+                ("DynWin32NativeStruct".into(), "DynWin32NativeStruct".into())
+            }
+            NativeFieldType::Pointer => unreachable!("pointer field excluded from POD fields"),
+        },
+    }
+}
+
+fn render_pod_struct_dts(
+    output: &mut String,
+    symbol: &str,
+    layout: &NativeLayout,
+    pod: &ProjectedPodStruct,
+) {
+    let size_dts = arch_metric_dts(layout.x86.size, layout.x64.size, layout.arm64.size);
+    let align_dts = arch_metric_dts(
+        layout.x86.alignment,
+        layout.x64.alignment,
+        layout.arm64.alignment,
+    );
+    if pod.emit_size_const {
+        output.push_str(&format!("export declare const {symbol}_SIZE: {size_dts}\n"));
+    }
+    if pod.emit_alignment_const {
+        output.push_str(&format!(
+            "export declare const {symbol}_ALIGNMENT: {align_dts}\n"
+        ));
+    }
+
+    let mut init_fields = String::new();
+    let mut class_props = String::new();
+    for field in &pod.fields {
+        let prop = &field.js_name;
+        let (elem_read, elem_write) = pod_field_single_dts(field);
+        if field.readonly {
+            class_props.push_str(&format!("  readonly {prop}: {elem_read}\n"));
+            continue;
+        }
+        if field.count == 1 {
+            init_fields.push_str(&format!("  readonly {prop}?: {elem_write}\n"));
+            if elem_read == elem_write {
+                class_props.push_str(&format!("  {prop}: {elem_read}\n"));
+            } else {
+                class_props.push_str(&format!(
+                    "  get {prop}(): {elem_read}\n  set {prop}(value: {elem_write})\n"
+                ));
+            }
+        } else {
+            let is_u8_array = matches!(field.typ, NativeFieldType::Scalar(NativeScalar::U8));
+            let fmt_arr = |elem: &str| {
+                if elem.contains('|') || elem.contains(' ') {
+                    format!("readonly ({elem})[]")
+                } else {
+                    format!("readonly {elem}[]")
+                }
+            };
+            let read_arr = fmt_arr(&elem_read);
+            let write_arr = if is_u8_array {
+                "readonly number[] | Buffer | Uint8Array".to_string()
+            } else {
+                fmt_arr(&elem_write)
+            };
+            init_fields.push_str(&format!("  readonly {prop}?: {write_arr}\n"));
+            if read_arr == write_arr {
+                class_props.push_str(&format!("  {prop}: {read_arr}\n"));
+            } else {
+                class_props.push_str(&format!(
+                    "  get {prop}(): {read_arr}\n  set {prop}(value: {write_arr})\n"
+                ));
+            }
+            if let Some(text_prop) = &field.text_js_name {
+                init_fields.push_str(&format!("  readonly {text_prop}?: string\n"));
+                class_props.push_str(&format!("  {text_prop}: string\n"));
+            }
+        }
+    }
+
+    output.push_str(&format!(
+        "export interface {symbol}Init {{\n{init_fields}}}\n\
+         export declare class {symbol} {{\n\
+         \x20 private readonly __dynWin32NativeStructLayout: '{}.{}'\n\
+         \x20 static readonly byteSize: {size_dts}\n\
+         \x20 static readonly alignment: {align_dts}\n\
+         \x20 constructor(init?: {symbol}Init)\n\
+         \x20 static zeroed(): {symbol}\n\
+         \x20 static fromBytes(bytes: Buffer | Uint8Array): {symbol}\n\
+         \x20 static _fromNative(native: DynWin32NativeStruct): {symbol}\n\
+         \x20 readonly nativeStruct: DynWin32NativeStruct\n\
+         \x20 readonly length: number\n\
+         \x20 readonly byteSize: number\n\
+         \x20 readonly alignment: number\n\
+         \x20 readonly bytes: Buffer\n\
+         {class_props}\
+         \x20 clone(): {symbol}\n\
+         }}\n\
+         export declare function create{symbol}(initOrBytes?: Buffer | Uint8Array | {symbol}Init): {symbol}\n",
+        layout.namespace, layout.name
+    ));
+}
+
+fn handle_input_dts_type(name: &str) -> String {
+    match name {
+        "HGDIOBJ" => {
+            "DynWin32HandleInput<'HGDIOBJ' | 'HBITMAP' | 'HBRUSH' | 'HFONT' | 'HPEN' | 'HRGN' | 'HPALETTE'>"
+                .into()
+        }
+        "HMODULE" | "HINSTANCE" => "DynWin32HandleInput<'HMODULE' | 'HINSTANCE'>".into(),
+        _ => format!("DynWin32HandleInput<'{name}'>"),
+    }
+}
+
 fn collect_handle_alias(typ: &SurfaceType, handles: &mut BTreeSet<String>) {
-    if let SurfaceType::Handle(name) = typ {
-        handles.insert(name.clone());
+    match typ {
+        SurfaceType::Handle(name)
+        | SurfaceType::ManagedResource(Some(name))
+        | SurfaceType::Resource(Some(name))
+        | SurfaceType::ResourceOrHandle(Some(name)) => {
+            handles.insert(name.clone());
+        }
+        _ => {}
     }
 }
 
@@ -1028,7 +1555,11 @@ fn function_parameter_dts_type(
     parameter_index: usize,
     typ: &SurfaceType,
     native_layouts: &CollectedNativeLayouts,
+    pod_structs: &BTreeMap<String, ProjectedPodStruct>,
 ) -> String {
+    if let SurfaceType::Handle(name) = typ {
+        return handle_input_dts_type(name);
+    }
     if matches!(
         typ,
         SurfaceType::NativeStruct(_) | SurfaceType::NativeUnion(_)
@@ -1040,7 +1571,12 @@ fn function_parameter_dts_type(
         } if *index == parameter_index => Some(layout),
         _ => None,
     }) {
-        return native_layouts.symbol(layout).to_string();
+        let symbol = native_layouts.symbol(layout);
+        return if pod_structs.contains_key(symbol) {
+            format!("{symbol} | DynWin32NativeStruct")
+        } else {
+            symbol.to_string()
+        };
     }
     dts_type(typ)
 }
@@ -1095,7 +1631,12 @@ fn dts_result_type(
             .unwrap_or_else(|| dts_type(typ)),
         _ => dts_type(typ),
     };
-    if may_be_unavailable && !matches!(typ, SurfaceType::Resource | SurfaceType::ResourceOrHandle) {
+    if may_be_unavailable
+        && !matches!(
+            typ,
+            SurfaceType::Resource(_) | SurfaceType::ResourceOrHandle(_)
+        )
+    {
         result.push_str(" | null");
     }
     result
@@ -1114,9 +1655,14 @@ fn dts_type(typ: &SurfaceType) -> String {
         SurfaceType::MultiString(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | readonly string[] | Buffer | Uint8Array".into()
         }
-        SurfaceType::ManagedResource => "DynWin32Resource".into(),
-        SurfaceType::Resource => "DynWin32Resource | null".into(),
-        SurfaceType::ResourceOrHandle => "DynWin32Resource | bigint | null".into(),
+        SurfaceType::ManagedResource(Some(name)) => format!("DynWin32Resource<'{name}'>"),
+        SurfaceType::ManagedResource(None) => "DynWin32Resource".into(),
+        SurfaceType::Resource(Some(name)) => format!("DynWin32Resource<'{name}'> | null"),
+        SurfaceType::Resource(None) => "DynWin32Resource | null".into(),
+        SurfaceType::ResourceOrHandle(Some(name)) => {
+            format!("DynWin32Resource<'{name}'> | {name} | null")
+        }
+        SurfaceType::ResourceOrHandle(None) => "DynWin32Resource | bigint | null".into(),
         SurfaceType::NativeStruct(name) | SurfaceType::NativeUnion(name) => name.clone(),
         SurfaceType::ComInterface(_) => "DynWinRtValue".into(),
     }

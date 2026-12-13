@@ -103,6 +103,7 @@ pub(crate) fn apis(functions: Vec<RawFunction>) -> RawApis {
         namespace: "Tests".into(),
         class_name: "Apis".into(),
         functions,
+        constants: Vec::new(),
     }
 }
 
