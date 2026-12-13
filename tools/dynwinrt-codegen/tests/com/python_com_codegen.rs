@@ -724,7 +724,8 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
             .is_file()
     );
 
-    // 3. Unsupported safe interface (ITypeInfo) fails closed without falling back to *Unsafe.
+    // 3. Report-only interface (MFASYNCRESULT) fails closed with non-zero exit code
+    //    and persists only its support.json report without emitting a callable class.
     let fail_out = tmp.path().join("unsupported");
     let unsupported = Command::new(codegen_bin())
         .args([
@@ -732,25 +733,29 @@ fn cli_supports_no_pyi_and_dry_run_and_rejects_unsupported_python_com_targets() 
             "--winmd",
             winmd.to_str().unwrap(),
             "--namespace",
-            "Windows.Win32.System.Com",
+            "Windows.Win32.Media.MediaFoundation",
             "--class-name",
-            "ITypeInfo",
+            "MFASYNCRESULT",
             "--lang",
             "py",
             "--output",
             fail_out.to_str().unwrap(),
         ])
         .output()
-        .expect("run unsupported interface");
+        .expect("run report-only interface");
     assert!(!unsupported.status.success());
     let stderr = String::from_utf8_lossy(&unsupported.stderr);
     assert!(
-        stderr.contains("*Unsafe") && stderr.contains("ITypeInfo"),
-        "expected clear fail-closed message for ITypeInfo:\n{stderr}"
+        stderr.contains("emitted a support report but no callable class")
+            && stderr.contains("MFASYNCRESULT"),
+        "expected clear report-only fail-closed message for MFASYNCRESULT:\n{stderr}"
     );
+    assert!(fail_out.join("com/unsafe/support.json").is_file());
     assert!(
-        !fail_out.exists(),
-        "failed batch must not leave partial output"
+        !fail_out
+            .join("com/unsafe/windows/win32/media/media_foundation/mfasyn_cresult_unsafe.py")
+            .exists(),
+        "report-only interface must not emit a callable Python class"
     );
 
     // 4. Flat Win32 stays rejected for --lang py.
@@ -3210,8 +3215,26 @@ fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_
     assert!(wic_bmp_py.contains("def read_locked_bgra8_copy("));
     assert!(wic_bmp_py.contains("def lock("));
 
-    // 3. Verify IMF2DBuffer / IMF2DBuffer2 still fail closed.
+    // 3. Verify IMF2DBuffer / IMF2DBuffer2 still fail closed for SAFE Python COM
+    //    (CLI emits only under com/unsafe/, never safe com/windows/ or com/__init__.py).
+    let mf_session = com_metadata::ComMetadataSession::open(win32_winmd.to_str().unwrap())
+        .expect("open Win32 metadata session");
     for blocked in ["IMF2DBuffer", "IMF2DBuffer2"] {
+        let meta = com_metadata::parse_com_interface_with_com_session(
+            &mf_session,
+            "Windows.Win32.Media.MediaFoundation",
+            blocked,
+        )
+        .expect("parse MF buffer interface");
+        assert!(
+            com::generate_py_com_interface_files_with_session(
+                &meta,
+                win32_winmd.to_str().unwrap(),
+                &mf_session,
+            )
+            .is_err(),
+            "{blocked} must still fail closed for safe Python COM"
+        );
         let blocked_out = tmp.path().join(format!("blocked_{blocked}"));
         let res = Command::new(codegen_bin())
             .args([
@@ -3228,11 +3251,22 @@ fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_
                 blocked_out.to_str().unwrap(),
             ])
             .output()
-            .expect("run blocked MF buffer");
+            .expect("run unsafe fallback for MF buffer");
         assert!(
-            !res.status.success(),
-            "{blocked} must fail closed for Python COM"
+            res.status.success(),
+            "{blocked} unsafe fallback failed:\n{}",
+            String::from_utf8_lossy(&res.stderr)
         );
+        assert!(
+            !blocked_out.join("com/windows").exists(),
+            "{blocked} must not emit into safe com/windows/"
+        );
+        let safe_init = fs::read_to_string(blocked_out.join("com/__init__.py")).unwrap();
+        assert!(
+            !safe_init.contains(blocked),
+            "safe com/__init__.py must never export {blocked}"
+        );
+        assert!(blocked_out.join("com/unsafe/support.json").is_file());
     }
 
     // 4. Strict mypy + pyright positive & negative verification of all Phase 3 surfaces.

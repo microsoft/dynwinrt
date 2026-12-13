@@ -169,7 +169,7 @@ pub(crate) fn emit_wheel(
             &com_rel,
             &com_prefix,
             &[COM_PY_MANIFEST_FILE],
-            &["unsafe"],
+            &[],
             &mut files,
             &mut seen_ci,
         )?;

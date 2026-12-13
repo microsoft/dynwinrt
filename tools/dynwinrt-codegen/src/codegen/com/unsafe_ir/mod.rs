@@ -6,6 +6,7 @@
 
 pub mod javascript;
 pub mod plan;
+pub mod python;
 
 use std::collections::BTreeMap;
 
@@ -24,6 +25,11 @@ pub use plan::{
     UnsafeOutputKind, UnsafeOutputPlan, UnsafeOutputSource, UnsafeParamDirection, UnsafeParamKind,
     UnsafeParamPlan, UnsafePointeePlan, UnsafePointerOwnershipKind, UnsafeReplacementPlan,
     UnsafeReturnKind, plan_unsafe_interface, plan_unsafe_interface_with_metadata,
+};
+pub use python::{
+    PY_UNSAFE_RUNTIME_PUBLIC_EXPORTS, PyUnsafeGeneratedOutput, generate_py_unsafe_interface_files,
+    generate_py_unsafe_interface_files_with_metadata, py_unsafe_module_path,
+    render_py_unsafe_interface_plan, render_py_unsafe_runtime_files, validate_py_unsafe_supports,
 };
 
 pub const UNSAFE_SUPPORT_SCHEMA_VERSION: u32 = 14;

@@ -10,4 +10,5 @@ mod com_explicit_overload;
 mod com_parallel_determinism;
 mod com_sink_tsc_check;
 mod python_com_codegen;
+mod python_com_unsafe_codegen;
 mod win32_com_interop;

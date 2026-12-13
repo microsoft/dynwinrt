@@ -24,10 +24,14 @@ pub use javascript::layout::{canonical_module_file_path, canonical_module_path};
 pub use javascript::render::ComGeneratedOutput;
 pub use python::{PyComGeneratedOutput, canonical_py_module_file_path, canonical_py_module_path};
 pub use unsafe_ir::{
-    Stage2Coverage, UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeGeneratedOutput, UnsafeInterfaceSupport,
+    PY_UNSAFE_RUNTIME_PUBLIC_EXPORTS, PyUnsafeGeneratedOutput, Stage2Coverage,
+    UNSAFE_SUPPORT_SCHEMA_VERSION, UnsafeGeneratedOutput, UnsafeInterfaceSupport,
+    generate_py_unsafe_interface_files, generate_py_unsafe_interface_files_with_metadata,
     generate_unsafe_interface_files, generate_unsafe_interface_files_with_metadata,
     measure_stage2_coverage, plan_unsafe_interface, plan_unsafe_interface_with_metadata,
-    render_unsafe_package_files, validate_unsafe_supports, windows_relative_path_key,
+    py_unsafe_module_path, render_py_unsafe_interface_plan, render_py_unsafe_runtime_files,
+    render_unsafe_package_files, validate_py_unsafe_supports, validate_unsafe_supports,
+    windows_relative_path_key,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
