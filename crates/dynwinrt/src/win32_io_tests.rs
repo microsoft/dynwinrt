@@ -1247,3 +1247,101 @@ fn concurrent_submissions_completions_and_cancellations_retire_cleanly() {
     assert!(registry.entries.is_empty());
     assert_eq!(registry.active_submits, 0);
 }
+
+#[test]
+fn runtime_shutdown_exits_workers_when_wake_post_fails() {
+    for (fail_after, via_drop) in [(0, false), (1, true)] {
+        let runtime = IocpRuntime::new().unwrap();
+        // Exercise one real completion-packet read so workers are active and parked
+        // inside `GetQueuedCompletionStatus(..., INFINITE)` before shutdown.
+        let pipe = Pipe::new(0);
+        pipe.write(b"wake");
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let (tx, rx) = channel();
+        assert_eq!(task.submit(50, tx).unwrap(), Submission::CompletionPacket);
+        let completed = receive(&rx);
+        assert_eq!(completed.buffer(), b"wake");
+        drop(completed);
+        assert_idle(&runtime, &pipe.client);
+
+        *runtime.core.fail_wake_after.lock().unwrap() = Some(fail_after);
+        let (done_tx, done_rx) = channel();
+        let shutdown_thread = if via_drop {
+            let weak = Arc::downgrade(&runtime);
+            std::thread::spawn(move || {
+                drop(runtime);
+                done_tx.send(weak.upgrade().is_none()).unwrap();
+            })
+        } else {
+            std::thread::spawn(move || {
+                runtime.shutdown();
+                assert_eq!(runtime.core.port.load(Ordering::Acquire), 0);
+                assert!(runtime.workers.lock().unwrap().is_empty());
+                done_tx.send(true).unwrap();
+            })
+        };
+        let finished = done_rx
+            .recv_timeout(TIMEOUT)
+            .expect("shutdown hung after PostQueuedCompletionStatus failure");
+        assert!(finished);
+        shutdown_thread.join().unwrap();
+        pipe.client.close().unwrap();
+    }
+}
+
+#[test]
+fn submitting_panic_cleans_up_entry_so_shutdown_never_hangs() {
+    // Case 1: Panic before ReadFile/WriteFile runs.
+    {
+        let runtime = IocpRuntime::new().unwrap();
+        let pipe = Pipe::new(0);
+        install_submit_hooks(
+            &runtime,
+            60,
+            Some(Box::new(|| panic!("injected before_io panic"))),
+            None,
+        );
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let (tx, rx) = channel();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = task.submit(60, tx);
+        }));
+        assert!(panicked.is_err());
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_idle(&runtime, &pipe.client);
+        runtime.shutdown();
+        pipe.client.close().unwrap();
+    }
+
+    // Case 2: Panic after ReadFile returned ERROR_IO_PENDING.
+    {
+        let runtime = IocpRuntime::new().unwrap();
+        let pipe = Pipe::new(0);
+        install_submit_hooks(
+            &runtime,
+            61,
+            None,
+            Some(Box::new(|_| panic!("injected after_io panic"))),
+        );
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let (tx, rx) = channel();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = task.submit(61, tx);
+        }));
+        assert!(panicked.is_err());
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 61);
+        assert_eq!(
+            completed.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert_idle(&runtime, &pipe.client);
+        runtime.shutdown();
+        pipe.client.close().unwrap();
+    }
+}

@@ -385,9 +385,12 @@ struct IocpCore {
     idle: Condvar,
     capacity: Arc<Mutex<CapacityUsage>>,
     shutting_down: AtomicBool,
+    stopping: AtomicBool,
     worker_count: usize,
     #[cfg(test)]
     hooks: Mutex<Option<SubmitTestHooks>>,
+    #[cfg(test)]
+    fail_wake_after: Mutex<Option<usize>>,
 }
 
 struct ActiveSubmitGuard<'a> {
@@ -403,6 +406,66 @@ impl Drop for ActiveSubmitGuard<'_> {
             .expect("IOCP active submit accounting remains balanced");
         if registry.entries.is_empty() && registry.active_submits == 0 {
             self.core.idle.notify_all();
+        }
+    }
+}
+
+/// Cleans up a `Submitting` entry if `submit()` unwinds before transitioning
+/// ownership, preventing leaked registry entries or shutdown hangs while never
+/// freeing `OVERLAPPED` while an OS IRP may still reference it.
+struct SubmittingGuard<'a> {
+    core: &'a IocpCore,
+    key: usize,
+    entry: Arc<RegisteredOperation>,
+    expects_packet: bool,
+    armed: bool,
+}
+
+impl SubmittingGuard<'_> {
+    fn set_expects_packet(&mut self, expects_packet: bool) {
+        self.expects_packet = expects_packet;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SubmittingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self.expects_packet {
+            let mut phase = self.entry.lock_phase();
+            *phase = OperationPhase::Taken;
+            drop(phase);
+            self.core.remove_entry(self.key, &self.entry);
+            let mut operation = unsafe { self.entry.reclaim() };
+            operation.deactivate();
+            return;
+        }
+        let stashed = {
+            let mut phase = self.entry.lock_phase();
+            match &mut *phase {
+                OperationPhase::Submitting { stashed } => {
+                    if let Some(completed) = stashed.take() {
+                        *phase = OperationPhase::Taken;
+                        Some(completed)
+                    } else {
+                        *phase = OperationPhase::Pending;
+                        None
+                    }
+                }
+                OperationPhase::Pending | OperationPhase::Taken => None,
+            }
+        };
+        if let Some(completed) = stashed {
+            self.core.remove_entry(self.key, &self.entry);
+            let operation = unsafe { self.entry.reclaim() };
+            operation.deliver(completed.transferred, completed.error);
+        } else {
+            self.entry.cancellation.cancel();
         }
     }
 }
@@ -453,9 +516,12 @@ impl IocpRuntime {
             idle: Condvar::new(),
             capacity: Arc::new(Mutex::new(CapacityUsage::default())),
             shutting_down: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             worker_count,
             #[cfg(test)]
             hooks: Mutex::new(None),
+            #[cfg(test)]
+            fail_wake_after: Mutex::new(None),
         });
         let mut workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
@@ -523,28 +589,34 @@ impl IocpRuntime {
             .workers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        self.core.stopping.store(true, Ordering::Release);
         let workers = std::mem::take(&mut *guard);
+        let current = std::thread::current().id();
+        let has_self = workers.iter().any(|handle| handle.thread().id() == current);
         let port = self.core.port();
+        let mut all_posted = true;
         if !workers.is_empty() && !port.0.is_null() {
             for _ in 0..workers.len() {
-                let _ = unsafe { PostQueuedCompletionStatus(port, 0, 0, None) };
+                if self.core.post_wake(port).is_err() {
+                    all_posted = false;
+                    break;
+                }
             }
         }
-        let current = std::thread::current().id();
-        let mut joined_all = true;
+        // All operations are drained and `stopping` is published. If any wake
+        // packet failed to post, close the completion port immediately so
+        // waiting workers wake with ERROR_ABANDONED_WAIT_0 instead of hanging.
+        if !all_posted && !has_self {
+            self.core.close_port();
+        }
         for handle in workers {
             if handle.thread().id() == current {
-                joined_all = false;
                 continue;
             }
             let _ = handle.join();
         }
-        if joined_all {
-            let raw = self.core.port.swap(0, Ordering::AcqRel);
-            if raw != 0 {
-                let _ =
-                    unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(raw as *mut c_void)) };
-            }
+        if !has_self {
+            self.core.close_port();
         }
     }
 
@@ -638,6 +710,32 @@ impl IocpCore {
 
     fn port(&self) -> HANDLE {
         HANDLE(self.port.load(Ordering::Acquire) as *mut c_void)
+    }
+
+    fn close_port(&self) {
+        let raw = self.port.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(raw as *mut c_void)) };
+        }
+    }
+
+    fn post_wake(&self, port: HANDLE) -> windows_core::Result<()> {
+        #[cfg(test)]
+        {
+            let mut fail_after = self
+                .fail_wake_after
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(remaining) = fail_after.as_mut() {
+                if *remaining == 0 {
+                    return Err(windows_core::Error::from_hresult(windows_core::HRESULT(
+                        0x8007_000E_u32 as i32,
+                    )));
+                }
+                *remaining -= 1;
+            }
+        }
+        unsafe { PostQueuedCompletionStatus(port, 0, 0, None) }
     }
 
     fn remove_entry(&self, key: usize, expected: &Arc<RegisteredOperation>) {
@@ -769,6 +867,13 @@ impl IocpCore {
             }
             registry.entries.insert(key, Arc::clone(&entry));
         }
+        let mut submitting_guard = SubmittingGuard {
+            core: self,
+            key,
+            entry: Arc::clone(&entry),
+            expects_packet: false,
+            armed: true,
+        };
 
         #[cfg(test)]
         self.run_before_io_hook(token);
@@ -789,11 +894,17 @@ impl IocpCore {
                 ),
             }
         };
+        let error = result.err().map(|error| win32_error_code(&error));
+        let expects_packet = match error {
+            Some(code) if code != ERROR_IO_PENDING => false,
+            None if completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 => false,
+            _ => true,
+        };
+        submitting_guard.set_expects_packet(expects_packet);
 
         #[cfg(test)]
         self.run_after_io_hook(token, &entry);
 
-        let error = result.err().map(|error| win32_error_code(&error));
         if let Some(error) = error.filter(|error| *error != ERROR_IO_PENDING) {
             let stashed = {
                 let mut phase = entry.lock_phase();
@@ -804,6 +915,7 @@ impl IocpCore {
                     }
                 }
             };
+            submitting_guard.disarm();
             debug_assert!(
                 stashed.is_none(),
                 "synchronous ReadFile/WriteFile failure must not queue an IOCP packet"
@@ -848,6 +960,7 @@ impl IocpCore {
                     }
                 }
             };
+            submitting_guard.disarm();
             debug_assert!(
                 stashed.is_none(),
                 "FILE_SKIP_COMPLETION_PORT_ON_SUCCESS inline success must not queue an IOCP packet"
@@ -884,6 +997,7 @@ impl IocpCore {
                 }
             }
         };
+        submitting_guard.disarm();
         if let Some(completed) = stashed {
             self.remove_entry(key, &entry);
             let operation = unsafe { entry.reclaim() };
@@ -900,12 +1014,19 @@ impl IocpCore {
 
     fn completion_loop(self: &Arc<Self>) {
         loop {
+            if self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let port = self.port();
+            if port.0.is_null() {
+                return;
+            }
             let mut transferred = 0;
             let mut completion_key = 0;
             let mut overlapped = std::ptr::null_mut();
             let result = unsafe {
                 GetQueuedCompletionStatus(
-                    self.port(),
+                    port,
                     &mut transferred,
                     &mut completion_key,
                     &mut overlapped,
@@ -913,7 +1034,7 @@ impl IocpCore {
                 )
             };
             if overlapped.is_null() {
-                if self.shutting_down.load(Ordering::Acquire) {
+                if self.stopping.load(Ordering::Acquire) {
                     return;
                 }
                 if let Err(error) = result {

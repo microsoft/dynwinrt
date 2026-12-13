@@ -1437,6 +1437,23 @@ impl CallPlan {
         if self.owned_result_capacity != 0 {
             result_owners.reserve(self.owned_result_capacity)?;
         }
+        // Fail closed before retiring any typed output buffer if an untyped
+        // aggregate pointer argument still holds pending raw cleanup targets.
+        if !aggregate_guards.is_empty() {
+            for (parameter_index, parameter) in self.parameters.iter().enumerate() {
+                if self.parameter_pointees[parameter_index].is_some() {
+                    continue;
+                }
+                if let Some(input_index) = parameter.input_index
+                    && let Some(guard_index) = aggregate_by_arg[input_index]
+                    && aggregate_guards[guard_index].has_pending_raw_cleanup()
+                {
+                    return Err(invalid_argument(
+                        "Cannot obtain writable pointer to aggregate storage while an owned result awaits cleanup",
+                    ));
+                }
+            }
+        }
         if self.has_aggregates {
             for (index, layout) in self.parameter_pointees.iter().enumerate() {
                 let Some(layout) = layout else {
@@ -1461,7 +1478,8 @@ impl CallPlan {
 
         // Refresh AggregatePointer ABI slots from the held guards after any
         // `prepare_with_owned_cleanup` mutations complete so pointer provenance
-        // remains strictly valid across the native call.
+        // remains strictly valid across the native call and every pointer
+        // parameter enforces the pending raw-cleanup guard.
         if !aggregate_guards.is_empty() {
             let slots = input_storage.as_mut_slice();
             let out_slots = output_storage.values.as_mut_slice();
@@ -1469,11 +1487,7 @@ impl CallPlan {
                 if let Some(input_index) = parameter.input_index
                     && let Some(guard_index) = aggregate_by_arg[input_index]
                 {
-                    debug_assert!(
-                        self.parameter_pointees[parameter_index].is_none()
-                            || !aggregate_guards[guard_index].has_pending_raw_cleanup()
-                    );
-                    let pointer = aggregate_guards[guard_index].as_mut_ptr();
+                    let pointer = aggregate_guards[guard_index].as_mut_ptr()?;
                     if let Some(slot) = slots[parameter_index].as_mut() {
                         *slot = AbiValue::Pointer(pointer);
                     }

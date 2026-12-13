@@ -129,12 +129,7 @@ impl NativeAggregateLease<'_> {
     /// Fails closed while any owned result field still awaits raw cleanup so
     /// callers cannot overwrite pending cleanup targets.
     pub fn as_mut_ptr(&mut self) -> Result<*mut c_void> {
-        if self.state.has_pending_raw_cleanup() {
-            return Err(invalid_argument(
-                "Cannot obtain writable pointer to aggregate storage while an owned result awaits cleanup",
-            ));
-        }
-        Ok(self.state.as_mut_ptr())
+        self.state.as_mut_ptr()
     }
 }
 
@@ -426,8 +421,13 @@ impl AggregateBufferState {
         self.words.as_ptr().cast()
     }
 
-    pub(super) fn as_mut_ptr(&mut self) -> *mut c_void {
-        self.words.as_mut_ptr().cast()
+    pub(super) fn as_mut_ptr(&mut self) -> Result<*mut c_void> {
+        if self.has_pending_raw_cleanup() {
+            return Err(invalid_argument(
+                "Cannot obtain writable pointer to aggregate storage while an owned result awaits cleanup",
+            ));
+        }
+        Ok(self.words.as_mut_ptr().cast())
     }
 
     pub(super) fn has_pending_raw_cleanup(&self) -> bool {

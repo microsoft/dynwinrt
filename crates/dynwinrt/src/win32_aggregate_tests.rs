@@ -909,3 +909,119 @@ fn aggregate_lease_rejects_writable_pointer_while_raw_cleanup_is_pending() {
         assert_eq!(lease.as_mut_ptr().unwrap(), lease.as_ptr().cast_mut());
     }
 }
+
+#[test]
+fn untyped_pointer_dispatch_fails_closed_while_raw_cleanup_is_pending() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn overwrite(info: *mut NativeInfo) -> i32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            *info = NativeInfo {
+                process: 0,
+                thread: 0,
+                process_id: 0,
+                thread_id: 0,
+            };
+        }
+        1
+    }
+
+    unsafe extern "system" fn two_buffers(typed: *mut NativeInfo, untyped: *mut NativeInfo) -> i32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        unsafe {
+            produce(typed);
+            (*untyped).process_id = 7;
+        }
+        1
+    }
+
+    // Case 1: Single untyped pointer parameter rejects pending raw cleanup before dispatch.
+    outcome_tests::reset();
+    CALLS.store(0, Ordering::SeqCst);
+    let layout = layout();
+    let pending = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    outcome_tests::fail_decode(ResultTarget::AggregateField {
+        parameter: 0,
+        field: 1,
+    });
+    assert!(
+        unsafe {
+            planned(Arc::clone(&layout)).invoke(&[Value::AggregatePointer(Arc::clone(&pending))])
+        }
+        .is_err()
+    );
+    let pending_handles = WRITTEN.get();
+    let snapshot = pending.bytes().unwrap();
+
+    let mut untyped_plan = Arc::try_unwrap(unsafe { CallPlan::new(spec()) }.unwrap()).unwrap();
+    untyped_plan.function = overwrite as *const () as usize;
+    let error = unsafe { untyped_plan.invoke(&[Value::AggregatePointer(Arc::clone(&pending))]) }
+        .unwrap_err();
+    assert!(
+        error.message().contains("owned result awaits cleanup"),
+        "{error:?}"
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(pending.bytes().unwrap(), snapshot);
+
+    // Case 2: Mixed typed output + untyped pointer fails preflight before retiring typed outputs.
+    let typed = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    drop(
+        unsafe {
+            planned(Arc::clone(&layout)).invoke(&[Value::AggregatePointer(Arc::clone(&typed))])
+        }
+        .unwrap(),
+    );
+    let typed_handles = WRITTEN.get();
+    let typed_owner = Arc::clone(typed.field_value(0).unwrap().resource().unwrap());
+    let mut mixed_spec = spec();
+    mixed_spec
+        .parameters
+        .push(Parameter::input(Type::Pointer, false));
+    mixed_spec.parameter_aggregates.push(None);
+    let pointees = vec![Some(Arc::clone(&layout)), None];
+    let mixed_contract = CallContract::default()
+        .upgrade_metadata(&contract::shape_with_pointees(&mixed_spec, &pointees))
+        .unwrap();
+    let mut mixed_plan = Arc::try_unwrap(
+        unsafe { CallPlan::new_with_contract_and_pointees(mixed_spec, mixed_contract, pointees) }
+            .unwrap(),
+    )
+    .unwrap();
+    mixed_plan.function = two_buffers as *const () as usize;
+    let error = unsafe {
+        mixed_plan.invoke(&[
+            Value::AggregatePointer(Arc::clone(&typed)),
+            Value::AggregatePointer(Arc::clone(&pending)),
+        ])
+    }
+    .unwrap_err();
+    assert!(
+        error.message().contains("owned result awaits cleanup"),
+        "{error:?}"
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    assert!(!typed_owner.is_closed());
+    assert_eq!(pending.bytes().unwrap(), snapshot);
+
+    // Once pending raw cleanup is retired, untyped pointer dispatch succeeds normally.
+    pending.prepare().unwrap();
+    for handle in pending_handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+    assert!(
+        unsafe { untyped_plan.invoke(&[Value::AggregatePointer(Arc::clone(&pending))]) }
+            .unwrap()
+            .succeeded
+    );
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    drop(typed_owner);
+    drop(typed);
+    drop(pending);
+    for handle in typed_handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+}
