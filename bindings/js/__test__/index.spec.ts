@@ -57,6 +57,7 @@ import {
   DynComRawUnionLayout,
 } from '../dist/com-unsafe-raw.js'
 import { DynWin32, DynWin32Function, DynWin32Unsafe } from '../dist/win32-unsafe.js'
+import * as win32AbiRuntime from '../dist/win32-abi.js'
 import * as win32Runtime from '../dist/win32.js'
 
 const requireFromTest = createRequire(import.meta.url)
@@ -67,6 +68,7 @@ const comAbiCjsRuntime = requireFromTest('../dist/com-abi.js') as Record<string,
 const unsafeComRuntime = requireFromTest('../dist/com-unsafe.js') as Record<string, unknown>
 const rawComRuntime = requireFromTest('../dist/com-unsafe-raw.js') as Record<string, unknown>
 const win32CjsRuntime = requireFromTest('../dist/win32.js') as Record<string, unknown>
+const win32AbiCjsRuntime = requireFromTest('../dist/win32-abi.js') as Record<string, unknown>
 const unsafeWin32Runtime = requireFromTest('../dist/win32-unsafe.js') as Record<string, unknown>
 
 const moduleKeys = (value: object) =>
@@ -378,6 +380,16 @@ test('package facades exactly partition native exports', (t) => {
   )
   t.deepEqual(rawComKeys, unsafeComKeys)
   t.is(rawComRuntime, unsafeComRuntime)
+  const safeWin32Names = [
+    'DynWin32', 'DynWin32CallError', 'DynWin32NativeStruct', 'DynWin32OverlappedOperation', 'DynWin32Resource',
+    'DynWin32SubsystemContext', 'DynWin32Value', 'DynWinRtValue',
+  ]
+  const abiWin32Names = [
+    ...safeWin32Names, 'DynWin32CallResult', 'DynWin32Function',
+  ]
+  const unsafeWin32Names = [
+    ...abiWin32Names, 'DynWin32Unsafe',
+  ]
   for (const facade of [
     winrtCjsRuntime,
     comCjsRuntime,
@@ -388,14 +400,42 @@ test('package facades exactly partition native exports', (t) => {
     for (const name of win32NativeNames) {
       t.false(Object.prototype.hasOwnProperty.call(facade, name))
     }
-    const safeWin32Names = [
-      'DynWin32', 'DynWin32CallError', 'DynWin32NativeStruct', 'DynWin32OverlappedOperation', 'DynWin32Resource',
-      'DynWin32SubsystemContext', 'DynWin32Value', 'DynWinRtValue',
-    ]
-    t.deepEqual(moduleKeys(win32CjsRuntime), safeWin32Names.sort())
-    t.deepEqual(moduleKeys(unsafeWin32Runtime), [
-      ...safeWin32Names, 'DynWin32CallResult', 'DynWin32Function', 'DynWin32Unsafe',
-    ].sort())
+  }
+  const win32Keys = moduleKeys(win32CjsRuntime)
+  const win32AbiKeys = moduleKeys(win32AbiCjsRuntime)
+  const unsafeWin32Keys = moduleKeys(unsafeWin32Runtime)
+  t.deepEqual(win32Keys, [...safeWin32Names].sort())
+  t.deepEqual(win32AbiKeys, [...abiWin32Names].sort())
+  t.deepEqual(unsafeWin32Keys, [...unsafeWin32Names].sort())
+  t.true(win32Keys.length < win32AbiKeys.length)
+  t.true(win32AbiKeys.length < unsafeWin32Keys.length)
+  for (const name of safeWin32Names) {
+    if (name === 'DynWin32') continue
+    t.is(win32CjsRuntime[name], win32AbiCjsRuntime[name])
+    t.is(win32AbiCjsRuntime[name], unsafeWin32Runtime[name])
+  }
+  t.is(win32AbiCjsRuntime.DynWin32Function, unsafeWin32Runtime.DynWin32Function)
+  t.is(win32AbiCjsRuntime.DynWin32CallResult, unsafeWin32Runtime.DynWin32CallResult)
+  t.false(Object.prototype.hasOwnProperty.call(win32AbiCjsRuntime, 'DynWin32Unsafe'))
+  const win32SafeMethods = Object.getOwnPropertyNames(win32CjsRuntime.DynWin32 as object).sort()
+  const win32AbiMethods = Object.getOwnPropertyNames(win32AbiCjsRuntime.DynWin32 as object).sort()
+  const win32UnsafeMethods = Object.getOwnPropertyNames(unsafeWin32Runtime.DynWin32 as object).sort()
+  t.true(win32SafeMethods.length < win32AbiMethods.length)
+  t.true(win32AbiMethods.length < win32UnsafeMethods.length)
+  for (const method of win32SafeMethods) {
+    t.true(win32AbiMethods.includes(method), `DynWin32.${method} must remain on /win32/abi`)
+  }
+  for (const method of win32AbiMethods) {
+    t.true(win32UnsafeMethods.includes(method), `DynWin32.${method} must remain on /win32/unsafe`)
+  }
+  for (const unsafeOnly of [
+    'initializeMapiUtilities',
+    'markNativeStructCallResult',
+    'prepareNativeStructCall',
+  ]) {
+    t.false(win32SafeMethods.includes(unsafeOnly))
+    t.false(win32AbiMethods.includes(unsafeOnly))
+    t.true(win32UnsafeMethods.includes(unsafeOnly))
   }
 
   t.is(winrtCjsRuntime.WinGuid, comCjsRuntime.WinGuid)
@@ -426,13 +466,21 @@ test('package facades exactly partition native exports', (t) => {
 })
 
 test('flat Win32 is isolated and raw addresses require the unsafe entrypoint', (t) => {
-  for (const facade of [winrtRuntime, comRuntime]) {
+  for (const facade of [winrtRuntime, comRuntime, comAbiRuntime]) {
     t.false(Object.prototype.hasOwnProperty.call(facade, 'DynWin32'))
   }
   t.false(Object.prototype.hasOwnProperty.call(win32Runtime, 'DynWin32Unsafe'))
   t.false(Object.prototype.hasOwnProperty.call(win32Runtime, 'DynWin32Function'))
+  t.false(Object.prototype.hasOwnProperty.call(win32Runtime, 'DynWin32CallResult'))
   t.false(Object.prototype.hasOwnProperty.call(win32Runtime.DynWin32, 'createNativeStruct'))
   t.false(Object.prototype.hasOwnProperty.call(win32Runtime.DynWin32, 'initializeMapiUtilities'))
+  t.false(Object.prototype.hasOwnProperty.call(win32AbiRuntime, 'DynWin32Unsafe'))
+  t.is(typeof win32AbiRuntime.DynWin32Function, 'function')
+  t.is(typeof win32AbiRuntime.DynWin32CallResult, 'function')
+  t.is(typeof win32AbiRuntime.DynWin32.createNativeStruct, 'function')
+  t.false(Object.prototype.hasOwnProperty.call(win32AbiRuntime.DynWin32, 'initializeMapiUtilities'))
+  t.false(Object.prototype.hasOwnProperty.call(win32AbiRuntime.DynWin32, 'markNativeStructCallResult'))
+  t.false(Object.prototype.hasOwnProperty.call(win32AbiRuntime.DynWin32, 'prepareNativeStructCall'))
   t.is(typeof DynWin32.dataPointer, 'function')
   t.is(typeof win32Runtime.DynWin32Value, 'function')
   t.throws(() => DynWin32.dataPointer(0x1234n as never), { message: /arbitrary numeric addresses/ })
@@ -444,6 +492,56 @@ test('flat Win32 is isolated and raw addresses require the unsafe entrypoint', (
   t.throws(() => DynWin32.handle(null), { message: /explicitly nullable/ })
   t.throws(() => DynWin32.dataPointer(Buffer.alloc(0)), { message: /non-empty backing storage/ })
   t.truthy(DynWin32.dataPointer(Buffer.alloc(0), true))
+
+  const cjsCheck =
+    "const assert = require('node:assert/strict');" +
+    "const safe = require('@microsoft/dynwinrt/win32');" +
+    "const abi = require('@microsoft/dynwinrt/win32/abi');" +
+    "const unsafe = require('@microsoft/dynwinrt/win32/unsafe');" +
+    "assert.equal(Object.hasOwn(safe, 'DynWin32Function'), false);" +
+    "assert.equal(Object.hasOwn(safe, 'DynWin32Unsafe'), false);" +
+    "assert.equal(Object.hasOwn(abi, 'DynWin32Unsafe'), false);" +
+    "assert.equal(Object.hasOwn(abi.DynWin32, 'initializeMapiUtilities'), false);" +
+    "assert.equal(Object.hasOwn(abi.DynWin32, 'markNativeStructCallResult'), false);" +
+    "assert.equal(Object.hasOwn(abi.DynWin32, 'prepareNativeStructCall'), false);" +
+    "assert.equal(typeof abi.DynWin32.createNativeStruct, 'function');" +
+    "assert.equal(typeof abi.DynWin32Function.bind, 'function');" +
+    "assert.equal(abi.DynWin32Resource, safe.DynWin32Resource);" +
+    "assert.equal(abi.DynWin32Resource, unsafe.DynWin32Resource);" +
+    "assert.equal(abi.DynWin32Function, unsafe.DynWin32Function);" +
+    "assert.equal(typeof unsafe.DynWin32Unsafe.pointer, 'function');" +
+    "console.log('win32-3layer-cjs-ok')"
+  const cjs = spawnSync(process.execPath, ['--eval', cjsCheck], {
+    cwd: resolve(process.cwd()),
+    encoding: 'utf8',
+    windowsHide: true,
+  })
+  t.is(cjs.status, 0, cjs.stderr)
+  t.regex(cjs.stdout, /win32-3layer-cjs-ok/)
+
+  const esmCheck =
+    "import assert from 'node:assert/strict';" +
+    "import * as safe from '@microsoft/dynwinrt/win32';" +
+    "import * as abi from '@microsoft/dynwinrt/win32/abi';" +
+    "import { DynWin32 as AbiDynWin32, DynWin32Function as AbiDynWin32Function, DynWin32CallResult } from '@microsoft/dynwinrt/win32/abi';" +
+    "import * as unsafe from '@microsoft/dynwinrt/win32/unsafe';" +
+    "assert.equal(Object.hasOwn(safe, 'DynWin32Function'), false);" +
+    "assert.equal(Object.hasOwn(abi, 'DynWin32Unsafe'), false);" +
+    "assert.equal(Object.hasOwn(AbiDynWin32, 'initializeMapiUtilities'), false);" +
+    "assert.equal(Object.hasOwn(AbiDynWin32, 'markNativeStructCallResult'), false);" +
+    "assert.equal(Object.hasOwn(AbiDynWin32, 'prepareNativeStructCall'), false);" +
+    "assert.equal(typeof AbiDynWin32.createNativeStruct, 'function');" +
+    "assert.equal(AbiDynWin32Function, unsafe.DynWin32Function);" +
+    "assert.equal(DynWin32CallResult, unsafe.DynWin32CallResult);" +
+    "assert.equal(abi.DynWin32Resource, safe.DynWin32Resource);" +
+    "console.log('win32-3layer-esm-ok')"
+  const esm = spawnSync(process.execPath, ['--input-type=module', '--eval', esmCheck], {
+    cwd: resolve(process.cwd()),
+    encoding: 'utf8',
+    windowsHide: true,
+  })
+  t.is(esm.status, 0, esm.stderr)
+  t.regex(esm.stdout, /win32-3layer-esm-ok/)
 })
 
 test('flat Win32 immutable plans validate ABI before native dispatch', (t) => {

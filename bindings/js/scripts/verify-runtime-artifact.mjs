@@ -69,13 +69,25 @@ if (!testHooksAddon) {
     'Production /com/unsafe must not expose DynCom.createTestHwnd',
   )
 }
-const { DynWin32, DynWin32Function } = modules.get('./win32/unsafe')
-const tickCount = DynWin32Function.bind({
+const win32Safe = modules.get('./win32')
+const win32Abi = modules.get('./win32/abi')
+const win32Unsafe = modules.get('./win32/unsafe')
+assert.equal(win32Safe.DynWin32Function, undefined)
+assert.equal(win32Safe.DynWin32Unsafe, undefined)
+assert.equal(win32Safe.DynWin32.initializeMapiUtilities, undefined)
+assert.equal(win32Safe.DynWin32.createNativeStruct, undefined)
+assert.equal(typeof win32Abi.DynWin32.createNativeStruct, 'function')
+assert.equal(win32Abi.DynWin32Unsafe, undefined)
+assert.equal(win32Abi.DynWin32.initializeMapiUtilities, undefined)
+assert.equal(win32Abi.DynWin32.markNativeStructCallResult, undefined)
+assert.equal(win32Abi.DynWin32.prepareNativeStructCall, undefined)
+assert.equal(typeof win32Unsafe.DynWin32Unsafe, 'function')
+assert.equal(typeof win32Unsafe.DynWin32.initializeMapiUtilities, 'function')
+const tickCount = win32Abi.DynWin32Function.bind({
   dll: 'kernel32.dll',
   entryPoint: 'GetTickCount',
   parameters: [],
   returnType: 'u32',
 }).invoke([])
-assert.ok(Number.isInteger(DynWin32.toNumber(tickCount.returnValue)))
-assert.equal(modules.get('./win32').DynWin32.initializeMapiUtilities, undefined)
+assert.ok(Number.isInteger(win32Abi.DynWin32.toNumber(tickCount.returnValue)))
 console.log(`Verified ${modules.size} downloaded runtime entrypoints through CommonJS, ESM and native dispatch`)

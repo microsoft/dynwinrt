@@ -129,11 +129,51 @@ fn win32_namespace_and_class_modes_are_identical_and_incremental() {
         "./win32/windows/win32/system/registry/index.js"
     );
     assert!(package["exports"].get("./win32").is_some());
-    assert!(
-        String::from_utf8(original)
-            .unwrap()
-            .contains("@microsoft/dynwinrt/win32")
-    );
+    let original_text = String::from_utf8(original).unwrap();
+    assert!(original_text.contains(r#"require("@microsoft/dynwinrt/win32/abi")"#));
+    assert!(!original_text.contains("win32/unsafe"));
+    assert!(!original_text.contains("win32-unsafe"));
+    let dts_text =
+        fs::read_to_string(output.join(r"win32\windows\win32\system\registry\Apis.d.ts")).unwrap();
+    assert!(dts_text.contains(r#"from "@microsoft/dynwinrt/win32""#));
+    assert!(!dts_text.contains("/win32/abi"));
+    assert!(!dts_text.contains("/win32/unsafe"));
+}
+
+#[test]
+fn win32_older_manifest_versions_fail_closed_without_mutation() {
+    let Some(winmd) = metadata() else { return };
+    let scratch = Scratch::new();
+    let output = scratch.output();
+    success(generate(&winmd, &output, &["--namespace", REGISTRY]));
+    let manifest_path = output.join(r"win32\.dynwinrt-win32-manifest.json");
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(current["version"], 3);
+
+    for older_version in [1_u32, 2_u32] {
+        let mut stale = current.clone();
+        stale["version"] = older_version.into();
+        if older_version == 1 {
+            stale["namespaces"][REGISTRY]["extra_files"] = serde_json::json!({});
+        }
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+        let before = files(&output);
+        let result = generate(&winmd, &output, &["--namespace", SYSTEM]);
+        assert!(
+            !result.status.success(),
+            "older manifest v{older_version} must be rejected"
+        );
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "Unsupported Win32 generation manifest version {older_version} (expected 3)"
+            )),
+            "v{older_version}: {stderr}"
+        );
+        assert!(stderr.contains("delete and regenerate"), "{stderr}");
+        assert_eq!(files(&output), before, "v{older_version} mutated output");
+    }
 }
 
 #[test]
@@ -532,15 +572,24 @@ fn win32_relative_runtime_imports_load_cjs_esm_and_enum_subpaths() {
         ));
         let runtime = output.join("runtime helpers");
         fs::create_dir(&runtime).unwrap();
-        let stub = r#"
+        let abi_stub = r#"
 globalThis.win32RuntimeLoads = (globalThis.win32RuntimeLoads ?? 0) + 1;
 module.exports = {
   DynWin32: {},
   DynWin32Function: { bind() { throw new Error('import must not dispatch a native function'); } },
 };
 "#;
-        fs::write(runtime.join("win32.js"), stub).unwrap();
-        fs::write(runtime.join("win32-unsafe.js"), stub).unwrap();
+        fs::write(
+            runtime.join("win32.js"),
+            "throw new Error('safe generated Apis.js must not require win32.js at runtime');\n",
+        )
+        .unwrap();
+        fs::write(runtime.join("win32-abi.js"), abi_stub).unwrap();
+        fs::write(
+            runtime.join("win32-unsafe.js"),
+            "throw new Error('safe generated Apis.js must never require win32-unsafe.js');\n",
+        )
+        .unwrap();
         let script = r#"
 const assert = require('node:assert/strict');
 const { createRequire } = require('node:module');
@@ -577,7 +626,7 @@ const fs = require('node:fs');
   const barrel = req('@winapp/bindings/win32');
   assert.equal(barrel.Windows_Win32_System_Registry, registry);
   assert.equal(typeof barrel.Windows_Win32_System_SystemInformation.getTickCount64, 'function');
-  assert.equal(globalThis.win32RuntimeLoads, 2);
+  assert.equal(globalThis.win32RuntimeLoads, 1);
   console.log('module-contracts-ok');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
