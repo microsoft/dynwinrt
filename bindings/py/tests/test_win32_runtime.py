@@ -448,7 +448,46 @@ def test_three_layer_export_partition_and_zero_leakage():
     assert "_win32" not in dynwinrt.__all__
 
     # Layer 1: dynwinrt.win32 (strictly safe user surface)
-    expected_safe = {
+    expected_handles = {
+        "HANDLE",
+        "HWND",
+        "HACCEL",
+        "HBITMAP",
+        "HBRUSH",
+        "HCERTSTORE",
+        "HCURSOR",
+        "HDC",
+        "HDESK",
+        "HDWP",
+        "HENHMETAFILE",
+        "HFILE",
+        "HFONT",
+        "HGDIOBJ",
+        "HGLOBAL",
+        "HHOOK",
+        "HICON",
+        "HIMAGELIST",
+        "HINSTANCE",
+        "HKEY",
+        "HKL",
+        "HLOCAL",
+        "HMENU",
+        "HMETAFILE",
+        "HMODULE",
+        "HMONITOR",
+        "HPALETTE",
+        "HPEN",
+        "HRAWINPUT",
+        "HRGN",
+        "HRSRC",
+        "HTHEME",
+        "HWINSTA",
+        "SC_HANDLE",
+        "SERVICE_STATUS_HANDLE",
+        "DPI_AWARENESS_CONTEXT",
+        "SOCKET",
+    }
+    expected_safe = expected_handles | {
         "Win32Subsystem",
         "DynWin32",
         "DynWin32Resource",
@@ -464,6 +503,9 @@ def test_three_layer_export_partition_and_zero_leakage():
         "require_subsystem",
     }
     assert set(win32.__all__) == expected_safe
+    assert win32.HANDLE is com.HANDLE
+    assert win32.HWND is com.HWND
+    assert win32.HKEY is com.HKEY
     for forbidden in (
         "DynWin32Unsafe",
         "DynWin32Function",
@@ -485,6 +527,7 @@ def test_three_layer_export_partition_and_zero_leakage():
         "DynWin32Function",
         "DynWin32CallResult",
         "bind",
+        "assert_native_struct_layout",
         "native_struct",
         "native_struct_value",
         "to_native_struct",
@@ -1995,13 +2038,21 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
         _ = pid
 
     s = win32.DynWin32NativeStruct("{}")
+    win32_abi.assert_native_struct_layout(s, "{}")
     _size: int = s.byte_size
     _names: tuple[str, ...] = s.field_names
     _raw: bytes = s.to_bytes()
+    _sub: win32.DynWin32NativeStruct = s.get_nested_view(0)
+    _ansi: str = s.read_ansi_field(0)
+    s.write_ansi_field(0, "ascii")
+    s.set_handle_field("h", res_handle, "closeHandle", True)
+    s.set_counted_buffer_field("p", "n", b"abc", True)
+    _out_bytes: bytes | None = s.take_result_bytes("p", "n", "localFree")
     _ptr: win32.DynWin32Value = win32_abi.native_struct(s, "{}")
     _byval: win32.DynWin32Value = win32_abi.native_struct_value(s, "{}")
     _addr: int = win32_unsafe.DynWin32Unsafe.pointer_address(_ptr)
     _unsafe_fn: win32_abi.DynWin32Function = win32_unsafe.DynWin32Unsafe.bind_unsafe({})
+    _ = (_sub, _ansi, _out_bytes)
 
     buf = bytearray(16)
     ro: win32.DynWin32Value = win32.DynWin32.data_pointer(b"abc", expected_length=3)
@@ -2122,3 +2173,334 @@ def test_win32_stubs_pyright_strict(tmp_path: Path):
         timeout=60,
     )
     assert result.returncode == 0, f"pyright strict failed:\n{result.stdout}\n{result.stderr}"
+
+
+# ======================================================================
+# 10. W9-9 POD sub-views, ANSI fields, layout assertions, & builder primitives
+# ======================================================================
+
+
+def test_nested_struct_live_subview_locking_and_native_dispatch():
+    nested_arch = {
+        "size": 24,
+        "alignment": 4,
+        "fields": [
+            {
+                "name": "bounds",
+                "offset": 0,
+                "count": 1,
+                "type": {
+                    "kind": "struct",
+                    "name": "Windows.Win32.Foundation.RECT",
+                    "layout": json.loads(RECT_DESCRIPTOR)["x64"],
+                },
+            },
+            {
+                "name": "origin",
+                "offset": 16,
+                "count": 1,
+                "type": {
+                    "kind": "struct",
+                    "name": "Windows.Win32.Foundation.POINT",
+                    "layout": json.loads(POINT_DESCRIPTOR)["x64"],
+                },
+            },
+        ],
+    }
+    outer_desc = json.dumps(
+        {
+            "name": "Test.BoxWithOrigin",
+            "kind": "struct",
+            "outputFields": [],
+            "x86": nested_arch,
+            "x64": nested_arch,
+            "arm64": nested_arch,
+        }
+    )
+
+    outer = DynWin32NativeStruct(outer_desc)
+    bounds = outer.get_nested_view("bounds")
+    origin = outer.get_nested_view("origin")
+    win32_abi.assert_native_struct_layout(bounds, RECT_DESCRIPTOR)
+    win32_abi.assert_native_struct_layout(origin, POINT_DESCRIPTOR)
+    with pytest.raises(TypeError, match="layout mismatch"):
+        win32_abi.assert_native_struct_layout(bounds, POINT_DESCRIPTOR)
+    with pytest.raises(TypeError, match="Expected a DynWin32NativeStruct"):
+        win32_abi.assert_native_struct_layout("not-a-struct", RECT_DESCRIPTOR)
+
+    # Live sub-view mutations are reflected immediately in parent and sibling views.
+    bounds.set_field("left", 10)
+    bounds.set_field("top", 20)
+    bounds.set_field("right", 100)
+    bounds.set_field("bottom", 200)
+    origin.set_field("x", 50)
+    origin.set_field("y", 60)
+    assert outer.get_field("bounds").get_field("right") == 100
+    assert outer.get_field("origin").get_field("y") == 60
+
+    # Self-copy must not deadlock.
+    outer.set_field("bounds", bounds)
+    assert outer.get_nested_view("bounds").get_field("bottom") == 200
+
+    # Shared AggregateAccessState locking across parent and nested sub-views.
+    with memoryview(bounds) as mv:
+        assert outer.active_buffer_exports == 1
+        assert bounds.active_buffer_exports == 1
+        assert len(mv) == 16
+        with pytest.raises(BufferError):
+            outer.set_field("origin", origin.clone())
+        with pytest.raises(BufferError):
+            origin.set_field("x", 1)
+    assert outer.active_buffer_exports == 0
+
+    # Live sub-views pass exact offset pointers and by-value copies to real Win32 APIs.
+    pt_in_rect = win32_abi.bind(
+        {
+            "dll": "user32.dll",
+            "entry_point": "PtInRect",
+            "parameters": [
+                {"type": "pointer", "direction": "in", "nullable": False},
+                {
+                    "type": "pointer",
+                    "direction": "in",
+                    "nullable": False,
+                    "aggregate_descriptor": POINT_DESCRIPTOR,
+                },
+            ],
+            "return_type": "bool32",
+            "success_rule": "always",
+        }
+    )
+    # Note: passing two sub-views of the SAME backing storage in one call fails closed.
+    with pytest.raises(ValueError, match="same native aggregate"):
+        pt_in_rect.invoke_bool32(
+            [
+                win32_abi.native_struct(bounds, RECT_DESCRIPTOR),
+                win32_abi.native_struct_value(origin, POINT_DESCRIPTOR),
+            ]
+        )
+    # Cloning origin detaches its storage so PtInRect executes cleanly against bounds sub-view.
+    detached_origin = origin.clone()
+    assert (
+        pt_in_rect.invoke_bool32(
+            [
+                win32_abi.native_struct(bounds, RECT_DESCRIPTOR),
+                win32_abi.native_struct_value(detached_origin, POINT_DESCRIPTOR),
+            ]
+        )
+        is True
+    )
+    detached_origin.set_field("x", 5)
+    assert (
+        pt_in_rect.invoke_bool32(
+            [
+                win32_abi.native_struct(bounds, RECT_DESCRIPTOR),
+                win32_abi.native_struct_value(detached_origin, POINT_DESCRIPTOR),
+            ]
+        )
+        is False
+    )
+
+
+def test_ansi_field_read_write_and_validation():
+    ansi_arch = {
+        "size": 12,
+        "alignment": 4,
+        "fields": [
+            {"name": "tag", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+            {"name": "label", "offset": 4, "count": 8, "type": {"kind": "u8"}},
+        ],
+    }
+    ansi_desc = json.dumps(
+        {
+            "name": "Test.AnsiLabel",
+            "kind": "struct",
+            "outputFields": [],
+            "x86": ansi_arch,
+            "x64": ansi_arch,
+            "arm64": ansi_arch,
+        }
+    )
+    s = DynWin32NativeStruct(ansi_desc)
+    assert s.read_ansi_field("label") == ""
+    s.write_ansi_field("label", "hello")
+    assert s.read_ansi_field("label") == "hello"
+    assert s.read_ansi_field(1) == "hello"
+    # Overwriting with shorter text zero-pads remaining bytes cleanly.
+    s.write_ansi_field(1, "hi")
+    assert s.read_ansi_field("label") == "hi"
+    assert s.get_field("label") == (ord("h"), ord("i"), 0, 0, 0, 0, 0, 0)
+
+    with pytest.raises(ValueError, match="embedded NUL"):
+        s.write_ansi_field("label", "a\0b")
+    with pytest.raises(ValueError, match="ASCII"):
+        s.write_ansi_field("label", "café")
+    with pytest.raises(ValueError, match="exceed capacity"):
+        s.write_ansi_field("label", "12345678")
+    with pytest.raises(TypeError, match="u8/i8"):
+        s.read_ansi_field("tag")
+    with pytest.raises(TypeError, match="u8/i8"):
+        s.write_ansi_field("tag", "x")
+
+
+def test_builder_primitives_handle_counted_buffer_and_dpapi_bytes():
+    # 1. set_handle_field with borrowed resource, bool rejection, cleanup check, and nullability.
+    ptr_size = ctypes.sizeof(ctypes.c_void_p)
+    handle_arch = {
+        "size": ptr_size,
+        "alignment": ptr_size,
+        "fields": [
+            {
+                "name": "hStdOut",
+                "offset": 0,
+                "count": 1,
+                "type": {"kind": "handle", "cleanup": "none"},
+            }
+        ],
+    }
+    handle_desc = json.dumps(
+        {
+            "name": "Test.HandleHolder",
+            "kind": "struct",
+            "outputFields": [],
+            "x86": handle_arch,
+            "x64": handle_arch,
+            "arm64": handle_arch,
+        }
+    )
+    holder = DynWin32NativeStruct(handle_desc)
+    with pytest.raises(TypeError, match="not bool"):
+        holder.set_handle_field("hStdOut", True)
+    with pytest.raises(ValueError, match="nullable"):
+        holder.set_handle_field("hStdOut", None, None, False)
+    holder.set_handle_field("hStdOut", None, None, True)
+    holder.set_handle_field("hStdOut", 0x1234)
+    assert holder.get_field("hStdOut") == 0x1234
+
+    create_event = win32_abi.bind(
+        {
+            "dll": "kernel32.dll",
+            "entry_point": "CreateEventW",
+            "parameters": [
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "bool32", "direction": "in"},
+                {"type": "bool32", "direction": "in"},
+                {"type": "pointer", "direction": "in", "nullable": True},
+            ],
+            "return_type": "handle",
+            "return_cleanup": "closeHandle",
+            "success_rule": "nonnull",
+        }
+    )
+    ev_val = create_event.invoke(
+        [
+            DynWin32.null_pointer(),
+            DynWin32.bool32(True),
+            DynWin32.bool32(False),
+            DynWin32.null_pointer(),
+        ]
+    ).return_value
+    assert ev_val is not None
+    ev = DynWin32.to_resource(ev_val)
+    assert ev is not None
+    with ev:
+        with pytest.raises(ValueError, match="cleanup does not match"):
+            holder.set_handle_field("hStdOut", ev, "regCloseKey", True)
+        holder.set_handle_field("hStdOut", ev, "closeHandle", True)
+        assert holder.get_field("hStdOut") == ev.value
+        holder.set_handle_field("hStdOut", None, "closeHandle", True)
+    with pytest.raises(ValueError, match="closed"):
+        holder.set_handle_field("hStdOut", ev, "closeHandle", True)
+
+    # 2. set_counted_buffer_field + take_result_bytes live DPAPI round-trip.
+    blob_x86 = {
+        "size": 8,
+        "alignment": 4,
+        "fields": [
+            {"name": "cbData", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+            {
+                "name": "pbData",
+                "offset": 4,
+                "count": 1,
+                "type": {"kind": "pointer", "cleanup": "localFree"},
+            },
+        ],
+    }
+    blob_x64 = {
+        "size": 16,
+        "alignment": 8,
+        "fields": [
+            {"name": "cbData", "offset": 0, "count": 1, "type": {"kind": "u32"}},
+            {
+                "name": "pbData",
+                "offset": 8,
+                "count": 1,
+                "type": {"kind": "pointer", "cleanup": "localFree"},
+            },
+        ],
+    }
+    blob_desc = json.dumps(
+        {
+            "name": "Windows.Win32.Security.Cryptography.CRYPT_INTEGER_BLOB",
+            "kind": "struct",
+            "outputFields": ["cbData", "pbData"],
+            "x86": blob_x86,
+            "x64": blob_x64,
+            "arm64": blob_x64,
+        }
+    )
+    blob_in = DynWin32NativeStruct(blob_desc)
+    with pytest.raises(TypeError, match="dynwinrt.win32.unsafe"):
+        blob_in.set_counted_buffer_field("pbData", "cbData", 0x1000)
+    with pytest.raises(TypeError, match="dynwinrt.win32.unsafe"):
+        blob_in.set_counted_buffer_field("pbData", "cbData", True)
+    with pytest.raises(ValueError, match="nullable"):
+        blob_in.set_counted_buffer_field("pbData", "cbData", None, False)
+    blob_in.set_counted_buffer_field("pbData", "cbData", None, True)
+    payload = b"python-runtime-counted-buffer-secret"
+    blob_in.set_counted_buffer_field("pbData", "cbData", payload, False)
+
+    protect = win32_abi.bind(
+        {
+            "dll": "crypt32.dll",
+            "entry_point": "CryptProtectData",
+            "parameters": [
+                {"type": "pointer", "direction": "in", "nullable": False},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "pointer", "direction": "in", "nullable": True},
+                {"type": "u32", "direction": "in"},
+                {
+                    "type": "pointer",
+                    "direction": "in",
+                    "nullable": False,
+                    "pointee_descriptor": blob_desc,
+                },
+            ],
+            "return_type": "bool32",
+            "success_rule": "nonzero",
+            "capture_last_error": True,
+        }
+    )
+    with DynWin32NativeStruct(blob_desc) as blob_out:
+        protect.invoke(
+            [
+                win32_abi.native_struct(blob_in, blob_desc),
+                DynWin32.wide_string("test", True),
+                DynWin32.null_pointer(),
+                DynWin32.null_pointer(),
+                DynWin32.null_pointer(),
+                DynWin32.u32(0x1),
+                win32_abi.native_struct(blob_out, blob_desc),
+            ]
+        )
+        # Cannot overwrite un-taken owned output buffer until taken or prepared.
+        with pytest.raises(RuntimeError, match="not been taken"):
+            blob_out.set_counted_buffer_field("pbData", "cbData", b"clobber")
+        out_len = blob_out.get_result_u32("cbData")
+        assert out_len > len(payload)
+        encrypted = blob_out.take_result_bytes("pbData", "cbData", "localFree")
+        assert encrypted is not None and len(encrypted) == out_len
+        # Second take returns None (already zeroed & freed).
+        assert blob_out.take_result_bytes("pbData", "cbData", "localFree") is None

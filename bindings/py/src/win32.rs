@@ -27,18 +27,18 @@
 //! `bytearray`/`memoryview` and `file.readinto` semantics); callers must not
 //! mutate aliased views while a Win32 call on that buffer is in flight.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit, size_of};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dynwinrt::win32::descriptor::{
-    self, AggregateDescriptor, FieldDescriptor, FieldKind, FieldValue, FunctionSpec,
+    self, AggregateDescriptor, AggregateKind, FieldDescriptor, FieldKind, FieldValue, FunctionSpec,
     MAX_NATIVE_AGGREGATE_DESCRIPTOR_LENGTH, MAX_WIN32_NAME_LENGTH, MAX_WIN32_PARAMETERS,
-    ParameterSpec,
+    NestedAggregateLayout, ParameterSpec,
 };
 use dynwinrt::win32::subsystem::SubsystemKind;
 use dynwinrt::win32::{CallPlan, Cleanup, NativeAggregateBuffer, OwnedResource};
@@ -1303,6 +1303,8 @@ struct AggregateAccessState {
 
 pub(crate) struct NativeAggregateStorage {
     backing: Arc<NativeAggregateBuffer>,
+    byte_length: usize,
+    contains_pointers: bool,
     owners: Mutex<BTreeMap<usize, Arc<Win32OwnedBytes>>>,
     /// Single short-lived mutex linearizing `in_flight_calls` and
     /// `buffer_exports` (never held across native syscalls or Python calls).
@@ -1317,12 +1319,61 @@ impl NativeAggregateStorage {
         let backing = descriptor.create_buffer(bytes).map_err(map_win32_error)?;
         Ok(Arc::new(Self {
             backing,
+            byte_length: descriptor.size(),
+            contains_pointers: descriptor.contains_pointers(),
             owners: Mutex::new(BTreeMap::new()),
             access: Mutex::new(AggregateAccessState {
                 in_flight_calls: 0,
                 buffer_exports: 0,
             }),
         }))
+    }
+
+    fn from_nested(
+        name: Option<&str>,
+        layout: &NestedAggregateLayout,
+        bytes: &[u8],
+    ) -> PyResult<Arc<Self>> {
+        let identity = name.unwrap_or("<anonymous>").to_owned();
+        let pointer_layout = dynwinrt::win32::NativeAggregatePointerLayout::new(
+            identity,
+            layout.size,
+            layout.alignment,
+            Vec::new(),
+        )
+        .map_err(map_win32_error)?;
+        let backing = dynwinrt::win32::NativeAggregateBuffer::new(pointer_layout, Some(bytes))
+            .map_err(map_win32_error)?;
+        Ok(Arc::new(Self {
+            backing,
+            byte_length: layout.size,
+            contains_pointers: false,
+            owners: Mutex::new(BTreeMap::new()),
+            access: Mutex::new(AggregateAccessState {
+                in_flight_calls: 0,
+                buffer_exports: 0,
+            }),
+        }))
+    }
+
+    /// Removes retained input buffer owners whose slot overlaps any declared
+    /// native output field after a native call or `prepare_call()` overwrites
+    /// those slots.
+    fn clear_output_owners(&self) {
+        let fields = self.backing.layout().fields();
+        if fields.is_empty() {
+            return;
+        }
+        let mut owners = self
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        owners.retain(|&offset, _| {
+            !fields.iter().any(|field| {
+                let end = offset.saturating_add(size_of::<usize>());
+                offset < field.offset.saturating_add(size_of::<usize>()) && field.offset < end
+            })
+        });
     }
 
     fn active_buffer_exports(&self) -> usize {
@@ -1394,11 +1445,21 @@ impl NativeAggregateStorage {
 
     fn reserve_buffer_export(
         self: &Arc<Self>,
-        descriptor: &AggregateDescriptor,
+        view: &StructView,
+        base_offset: usize,
     ) -> PyResult<(*mut c_void, usize)> {
-        if descriptor.contains_pointers() {
+        if self.contains_pointers || view.contains_pointers() {
             return Err(PyBufferError::new_err(
                 "raw buffer views are unavailable for pointer-bearing native aggregates",
+            ));
+        }
+        let size = view.size();
+        let end = base_offset.checked_add(size).ok_or_else(|| {
+            PyBufferError::new_err("native aggregate buffer view offset overflow")
+        })?;
+        if end > self.byte_length {
+            return Err(PyBufferError::new_err(
+                "native aggregate buffer view exceeds backing storage",
             ));
         }
         {
@@ -1409,15 +1470,18 @@ impl NativeAggregateStorage {
             if state.in_flight_calls < 0 {
                 return Err(PyBufferError::new_err(format!(
                     "Cannot export memoryview of DynWin32NativeStruct `{}` while an exclusive native Win32 invocation is in flight",
-                    descriptor.name()
+                    view.name()
                 )));
             }
             state.buffer_exports = state.buffer_exports.checked_add(1).ok_or_else(|| {
                 PyBufferError::new_err("DynWin32NativeStruct buffer export count overflow")
             })?;
         }
-        let ptr = self.backing.lease().as_ptr().cast_mut();
-        Ok((ptr, descriptor.size()))
+        let base_ptr = self.backing.lease().as_ptr().cast::<u8>();
+        let ptr = unsafe { base_ptr.add(base_offset) }
+            .cast_mut()
+            .cast::<c_void>();
+        Ok((ptr, size))
     }
 
     fn release_buffer_export(&self) {
@@ -1466,94 +1530,326 @@ impl Drop for ExportReserveGuard {
     }
 }
 
-fn resolve_field_index(
-    descriptor: &AggregateDescriptor,
-    field: &Bound<'_, PyAny>,
-) -> PyResult<usize> {
+fn serialize_nested_layout_json(layout: &NestedAggregateLayout) -> String {
+    let fields = layout
+        .fields
+        .iter()
+        .map(|field| {
+            let typ = match &field.kind {
+                FieldKind::I8 => r#"{"kind":"i8"}"#.to_owned(),
+                FieldKind::U8 => r#"{"kind":"u8"}"#.to_owned(),
+                FieldKind::I16 => r#"{"kind":"i16"}"#.to_owned(),
+                FieldKind::U16 => r#"{"kind":"u16"}"#.to_owned(),
+                FieldKind::I32 => r#"{"kind":"i32"}"#.to_owned(),
+                FieldKind::U32 => r#"{"kind":"u32"}"#.to_owned(),
+                FieldKind::I64 => r#"{"kind":"i64"}"#.to_owned(),
+                FieldKind::U64 => r#"{"kind":"u64"}"#.to_owned(),
+                FieldKind::Isize => r#"{"kind":"isize"}"#.to_owned(),
+                FieldKind::Usize => r#"{"kind":"usize"}"#.to_owned(),
+                FieldKind::F32 => r#"{"kind":"f32"}"#.to_owned(),
+                FieldKind::F64 => r#"{"kind":"f64"}"#.to_owned(),
+                FieldKind::Guid => r#"{"kind":"guid"}"#.to_owned(),
+                FieldKind::Pointer { cleanup } if *cleanup == Cleanup::None => {
+                    r#"{"kind":"pointer"}"#.to_owned()
+                }
+                FieldKind::Pointer { cleanup } => format!(
+                    r#"{{"kind":"pointer","cleanup":"{}"}}"#,
+                    cleanup_name(*cleanup)
+                ),
+                FieldKind::Handle { cleanup } => format!(
+                    r#"{{"kind":"handle","cleanup":"{}"}}"#,
+                    cleanup_name(*cleanup)
+                ),
+                FieldKind::Struct { name, layout } => format!(
+                    r#"{{"kind":"struct","name":{},"layout":{}}}"#,
+                    serde_json::to_string(name.as_deref().unwrap_or("<anonymous>"))
+                        .unwrap_or_else(|_| "\"<anonymous>\"".to_owned()),
+                    serialize_nested_layout_json(layout)
+                ),
+                FieldKind::Union { name, layout } => format!(
+                    r#"{{"kind":"union","name":{},"layout":{}}}"#,
+                    serde_json::to_string(name.as_deref().unwrap_or("<anonymous>"))
+                        .unwrap_or_else(|_| "\"<anonymous>\"".to_owned()),
+                    serialize_nested_layout_json(layout)
+                ),
+            };
+            format!(
+                r#"{{"name":{},"offset":{},"count":{},"type":{}}}"#,
+                serde_json::to_string(&field.name).unwrap_or_else(|_| "\"\"".to_owned()),
+                field.offset,
+                field.count,
+                typ
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"size":{},"alignment":{},"fields":[{}]}}"#,
+        layout.size, layout.alignment, fields
+    )
+}
+
+enum StructView {
+    Root(Arc<AggregateDescriptor>),
+    Nested {
+        name: Option<String>,
+        layout: Arc<NestedAggregateLayout>,
+        field_indices: Arc<HashMap<String, usize>>,
+        canonical_descriptor: OnceLock<String>,
+    },
+}
+
+impl StructView {
+    fn nested(name: Option<String>, layout: Arc<NestedAggregateLayout>) -> Self {
+        let field_indices = layout
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(index, field)| (field.name.clone(), index))
+            .collect::<HashMap<_, _>>();
+        Self::Nested {
+            name,
+            layout,
+            field_indices: Arc::new(field_indices),
+            canonical_descriptor: OnceLock::new(),
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Root(descriptor) => descriptor.name(),
+            Self::Nested { name, .. } => name.as_deref().unwrap_or("<anonymous>"),
+        }
+    }
+
+    fn opt_name(&self) -> Option<&str> {
+        match self {
+            Self::Root(descriptor) => Some(descriptor.name()),
+            Self::Nested { name, .. } => name.as_deref(),
+        }
+    }
+
+    fn raw_descriptor(&self) -> &str {
+        match self {
+            Self::Root(descriptor) => descriptor.raw_descriptor(),
+            Self::Nested {
+                name,
+                layout,
+                canonical_descriptor,
+                ..
+            } => canonical_descriptor.get_or_init(|| {
+                let kind = match layout.kind {
+                    AggregateKind::Struct => "struct",
+                    AggregateKind::Union => "union",
+                };
+                let arch = serialize_nested_layout_json(layout);
+                let escaped_name = serde_json::to_string(name.as_deref().unwrap_or("<anonymous>"))
+                    .unwrap_or_else(|_| "\"<anonymous>\"".to_owned());
+                format!(
+                    r#"{{"name":{escaped_name},"kind":"{kind}","outputFields":[],"x86":{arch},"x64":{arch},"arm64":{arch}}}"#
+                )
+            }),
+        }
+    }
+
+    fn kind(&self) -> AggregateKind {
+        match self {
+            Self::Root(descriptor) => descriptor.kind(),
+            Self::Nested { layout, .. } => layout.kind,
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Root(descriptor) => descriptor.size(),
+            Self::Nested { layout, .. } => layout.size,
+        }
+    }
+
+    fn alignment(&self) -> usize {
+        match self {
+            Self::Root(descriptor) => descriptor.alignment(),
+            Self::Nested { layout, .. } => layout.alignment,
+        }
+    }
+
+    fn contains_pointers(&self) -> bool {
+        match self {
+            Self::Root(descriptor) => descriptor.contains_pointers(),
+            Self::Nested { layout, .. } => layout.contains_pointers,
+        }
+    }
+
+    fn contains_union(&self) -> bool {
+        match self {
+            Self::Root(descriptor) => descriptor.contains_union(),
+            Self::Nested { layout, .. } => layout.contains_union,
+        }
+    }
+
+    fn fields(&self) -> &[FieldDescriptor] {
+        match self {
+            Self::Root(descriptor) => descriptor.fields(),
+            Self::Nested { layout, .. } => &layout.fields,
+        }
+    }
+
+    fn field_index(&self, name: &str) -> Option<usize> {
+        match self {
+            Self::Root(descriptor) => descriptor.field_index(name),
+            Self::Nested { field_indices, .. } => field_indices.get(name).copied(),
+        }
+    }
+
+    fn is_subview(&self) -> bool {
+        matches!(self, Self::Nested { .. })
+    }
+
+    fn root_descriptor(&self) -> Option<&Arc<AggregateDescriptor>> {
+        match self {
+            Self::Root(descriptor) => Some(descriptor),
+            Self::Nested { .. } => None,
+        }
+    }
+
+    fn matches_descriptor(&self, expected_raw: &str) -> PyResult<Arc<AggregateDescriptor>> {
+        match self {
+            Self::Root(descriptor) => {
+                if descriptor.raw_descriptor() == expected_raw {
+                    Ok(Arc::clone(descriptor))
+                } else {
+                    Err(PyTypeError::new_err("native aggregate type mismatch"))
+                }
+            }
+            Self::Nested { name, layout, .. } => {
+                let expected =
+                    AggregateDescriptor::cached(expected_raw).map_err(map_win32_error)?;
+                if name.as_deref() == Some(expected.name())
+                    && layout.kind == expected.kind()
+                    && layout.size == expected.size()
+                    && layout.alignment == expected.alignment()
+                    && layout.contains_pointers == expected.contains_pointers()
+                    && layout.contains_union == expected.contains_union()
+                    && layout.fields.as_slice() == expected.fields()
+                    && expected.pointer_layout().fields().is_empty()
+                {
+                    Ok(expected)
+                } else {
+                    Err(PyTypeError::new_err("native aggregate type mismatch"))
+                }
+            }
+        }
+    }
+
+    fn matches_nested_layout(
+        &self,
+        expected_name: Option<&str>,
+        expected_layout: &NestedAggregateLayout,
+    ) -> bool {
+        if let Some(expected_name) = expected_name
+            && self.opt_name() != Some(expected_name)
+        {
+            return false;
+        }
+        self.kind() == expected_layout.kind
+            && self.size() == expected_layout.size
+            && self.alignment() == expected_layout.alignment
+            && self.contains_pointers() == expected_layout.contains_pointers
+            && self.contains_union() == expected_layout.contains_union
+            && self.fields() == expected_layout.fields.as_slice()
+    }
+}
+
+fn resolve_field_index(view: &StructView, field: &Bound<'_, PyAny>) -> PyResult<usize> {
     if let Ok(name) = field.cast::<PyString>() {
         let name_str = name.to_str()?;
-        return descriptor.field_index(name_str).ok_or_else(|| {
+        return view.field_index(name_str).ok_or_else(|| {
             PyKeyError::new_err(format!(
                 "Native struct `{}` has no field `{name_str}`",
-                descriptor.name()
+                view.name()
             ))
         });
     }
     let idx = extract_index(field, "field")?.extract::<isize>()?;
-    let len = descriptor.fields().len() as isize;
+    let len = view.fields().len() as isize;
     let normalized = if idx < 0 { idx + len } else { idx };
     if normalized < 0 || normalized >= len {
         return Err(PyIndexError::new_err(format!(
             "Native struct `{}` field index {idx} out of range (len {len})",
-            descriptor.name()
+            view.name()
         )));
     }
     Ok(normalized as usize)
 }
 
-fn read_scalar_element(
+fn read_field_element(
     py: Python<'_>,
-    backing: &NativeAggregateBuffer,
+    storage: &Arc<NativeAggregateStorage>,
     kind: &FieldKind,
-    offset: usize,
+    abs_offset: usize,
     field_name: &str,
 ) -> PyResult<Py<PyAny>> {
+    let backing = &storage.backing;
     let val: Py<PyAny> = match kind {
-        FieldKind::I8 => i8::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::I8 => i8::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::U8 => u8::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::U8 => u8::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::I16 => i16::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::I16 => i16::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::U16 => u16::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::U16 => u16::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::I32 => i32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::I32 => i32::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::U32 => u32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::U32 => u32::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::I64 => i64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::I64 => i64::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::U64 => u64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::U64 => u64::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::Isize => isize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::Isize => {
+            isize::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind()
+        }
+        FieldKind::Usize => {
+            usize::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
+                .into_pyobject(py)?
+                .into_any()
+                .unbind()
+        }
+        FieldKind::F32 => f32::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
-        FieldKind::Usize => usize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
-            .into_pyobject(py)?
-            .into_any()
-            .unbind(),
-        FieldKind::F32 => f32::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
-            .into_pyobject(py)?
-            .into_any()
-            .unbind(),
-        FieldKind::F64 => f64::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        FieldKind::F64 => f64::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
         FieldKind::Guid => {
-            let raw: [u8; 16] = backing.read(offset).map_err(map_win32_error)?;
+            let raw: [u8; 16] = backing.read(abs_offset).map_err(map_win32_error)?;
             Py::new(py, WinGUID(guid_from_le_bytes(raw)))?.into_any()
         }
         FieldKind::Handle {
             cleanup: Cleanup::None,
-        } => usize::from_le_bytes(backing.read(offset).map_err(map_win32_error)?)
+        } => usize::from_le_bytes(backing.read(abs_offset).map_err(map_win32_error)?)
             .into_pyobject(py)?
             .into_any()
             .unbind(),
@@ -1567,10 +1863,19 @@ fn read_scalar_element(
                 "Pointer field `{field_name}` cannot be read as a raw address through safe get_field()"
             )));
         }
-        FieldKind::Struct { .. } | FieldKind::Union { .. } => {
-            return Err(PyTypeError::new_err(format!(
-                "Nested aggregate field `{field_name}` is not a scalar field"
-            )));
+        FieldKind::Struct { name, layout } | FieldKind::Union { name, layout } => {
+            if layout.contains_pointers {
+                return Err(PyTypeError::new_err(format!(
+                    "Nested aggregate field `{field_name}` contains pointers and cannot be exposed as a POD sub-view"
+                )));
+            }
+            let sub = DynWin32NativeStruct::subview(
+                Arc::clone(storage),
+                name.clone(),
+                Arc::clone(layout),
+                abs_offset,
+            )?;
+            Py::new(py, sub)?.into_any()
         }
     };
     Ok(val)
@@ -1594,7 +1899,7 @@ fn guid_to_le_bytes(guid: GUID) -> [u8; 16] {
     out
 }
 
-fn stage_scalar_bytes(
+fn stage_field_element(
     kind: &FieldKind,
     value: &Bound<'_, PyAny>,
     field_name: &str,
@@ -1639,10 +1944,31 @@ fn stage_scalar_bytes(
                 "Pointer field `{field_name}` must be set via set_pointer_field()"
             )));
         }
-        FieldKind::Struct { .. } | FieldKind::Union { .. } => {
-            return Err(PyTypeError::new_err(format!(
-                "Nested aggregate field `{field_name}` cannot be written via scalar set_field()"
-            )));
+        FieldKind::Struct { name, layout } | FieldKind::Union { name, layout } => {
+            if layout.contains_pointers {
+                return Err(PyTypeError::new_err(format!(
+                    "Nested aggregate field `{field_name}` contains pointers and cannot be written via safe POD set_field()"
+                )));
+            }
+            let src = value.cast::<DynWin32NativeStruct>().map_err(|_| {
+                PyTypeError::new_err(format!(
+                    "Nested aggregate field `{field_name}` expects a DynWin32NativeStruct, not {}",
+                    value
+                        .get_type()
+                        .name()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|_| "<unknown>".to_owned())
+                ))
+            })?;
+            let src_ref = src.get();
+            if !src_ref.view.matches_nested_layout(name.as_deref(), layout) {
+                return Err(PyTypeError::new_err(format!(
+                    "Nested aggregate layout mismatch for `{field_name}`: expected `{}`, received `{}`",
+                    name.as_deref().unwrap_or("<anonymous>"),
+                    src_ref.view.name()
+                )));
+            }
+            src_ref.snapshot_bytes_guarded()?
         }
     })
 }
@@ -1667,11 +1993,13 @@ fn field_value_to_py(py: Python<'_>, value: FieldValue) -> PyResult<Py<PyAny>> {
 
 /// Caller-owned native Win32 struct or union storage validated against an
 /// immutable [`AggregateDescriptor`] with O(1) indexed and cached named field
-/// codecs, inline UTF-16 helpers, and read-only PEP 3118 buffer export.
+/// codecs, live nested POD sub-views, inline UTF-16/ANSI helpers, struct
+/// builder primitives, and read-only PEP 3118 buffer export.
 #[pyclass(frozen, module = "dynwinrt.win32")]
 pub(crate) struct DynWin32NativeStruct {
-    descriptor: Arc<AggregateDescriptor>,
+    view: StructView,
     storage: ManuallyDrop<Arc<NativeAggregateStorage>>,
+    base_offset: usize,
 }
 
 impl Drop for DynWin32NativeStruct {
@@ -1682,32 +2010,128 @@ impl Drop for DynWin32NativeStruct {
 }
 
 impl DynWin32NativeStruct {
-    fn from_parts(
+    fn from_root(
         descriptor: Arc<AggregateDescriptor>,
         storage: Arc<NativeAggregateStorage>,
     ) -> Self {
         Self {
-            descriptor,
+            view: StructView::Root(descriptor),
             storage: ManuallyDrop::new(storage),
+            base_offset: 0,
         }
+    }
+
+    fn subview(
+        storage: Arc<NativeAggregateStorage>,
+        name: Option<String>,
+        layout: Arc<NestedAggregateLayout>,
+        base_offset: usize,
+    ) -> PyResult<Self> {
+        let end = base_offset
+            .checked_add(layout.size)
+            .ok_or_else(|| PyOverflowError::new_err("native aggregate sub-view offset overflow"))?;
+        if end > storage.byte_length {
+            return Err(PyValueError::new_err(
+                "native aggregate sub-view exceeds backing storage",
+            ));
+        }
+        Ok(Self {
+            view: StructView::nested(name, layout),
+            storage: ManuallyDrop::new(storage),
+            base_offset,
+        })
     }
 
     fn storage_arc(&self) -> &Arc<NativeAggregateStorage> {
         &self.storage
     }
 
-    fn verify_descriptor(&self, descriptor_json: &str) -> PyResult<()> {
-        if self.descriptor.raw_descriptor() == descriptor_json {
-            Ok(())
-        } else {
-            Err(PyTypeError::new_err("native aggregate type mismatch"))
+    fn require_root(&self, action: &str) -> PyResult<&Arc<AggregateDescriptor>> {
+        self.view.root_descriptor().ok_or_else(|| {
+            PyTypeError::new_err(format!(
+                "{action}() is only supported on root DynWin32NativeStruct instances, not nested sub-views"
+            ))
+        })
+    }
+
+    fn ensure_no_untaken_result(&self, meta: &FieldDescriptor) -> PyResult<()> {
+        if let Some(result_index) = meta.result_field_index
+            && matches!(
+                self.storage.backing.field_value(result_index),
+                Ok(dynwinrt::win32::Value::Resource(_))
+            )
+        {
+            return Err(PyRuntimeError::new_err(format!(
+                "Cannot overwrite native output field `{}` while its owned result has not been taken or prepared",
+                meta.name
+            )));
         }
+        Ok(())
     }
 
     fn field_at_checked(&self, field: &Bound<'_, PyAny>) -> PyResult<(usize, &FieldDescriptor)> {
-        let index = resolve_field_index(&self.descriptor, field)?;
-        let meta = self.descriptor.field_at(index).map_err(map_win32_error)?;
+        let index = resolve_field_index(&self.view, field)?;
+        let meta =
+            self.view.fields().get(index).ok_or_else(|| {
+                PyIndexError::new_err("native aggregate field index out of range")
+            })?;
         Ok((index, meta))
+    }
+
+    fn abs_field_offset(&self, field_offset: usize, byte_len: usize) -> PyResult<usize> {
+        let local_end = field_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| PyOverflowError::new_err("native struct field offset overflow"))?;
+        if local_end > self.view.size() {
+            return Err(PyValueError::new_err(
+                "native struct field exceeds aggregate storage",
+            ));
+        }
+        let abs_offset = self
+            .base_offset
+            .checked_add(field_offset)
+            .ok_or_else(|| PyOverflowError::new_err("native struct field offset overflow"))?;
+        let abs_end = abs_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| PyOverflowError::new_err("native struct field end overflow"))?;
+        if abs_end > self.storage.byte_length {
+            return Err(PyValueError::new_err(
+                "native struct field exceeds backing storage",
+            ));
+        }
+        Ok(abs_offset)
+    }
+
+    fn read_raw_bytes_unlocked(&self, abs_offset: usize, byte_len: usize) -> PyResult<Vec<u8>> {
+        let abs_end = abs_offset
+            .checked_add(byte_len)
+            .ok_or_else(|| PyOverflowError::new_err("native struct byte range overflow"))?;
+        if abs_end > self.storage.byte_length {
+            return Err(PyValueError::new_err(
+                "native struct read exceeds backing storage",
+            ));
+        }
+        let lease = self.storage.backing.lease();
+        let mut out = Vec::new();
+        out.try_reserve_exact(byte_len)
+            .map_err(|_| PyMemoryError::new_err("Unable to allocate native struct bytes"))?;
+        let slice = unsafe {
+            std::slice::from_raw_parts(lease.as_ptr().cast::<u8>().add(abs_offset), byte_len)
+        };
+        out.extend_from_slice(slice);
+        Ok(out)
+    }
+
+    fn snapshot_bytes_guarded(&self) -> PyResult<Vec<u8>> {
+        if self.storage.contains_pointers || self.view.contains_pointers() {
+            return Err(PyValueError::new_err(
+                "raw bytes are unavailable for pointer-bearing native aggregates",
+            ));
+        }
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.view.name(), "read")?;
+        self.read_raw_bytes_unlocked(self.base_offset, self.view.size())
     }
 }
 
@@ -1736,32 +2160,32 @@ impl DynWin32NativeStruct {
             &parsed,
             snapshot.as_ref().map(AlignedSnapshot::as_bytes),
         )?;
-        Ok(Self::from_parts(parsed, storage))
+        Ok(Self::from_root(parsed, storage))
     }
 
     #[getter]
     fn name(&self) -> &str {
-        self.descriptor.name()
+        self.view.name()
     }
 
     #[getter]
     fn descriptor(&self) -> &str {
-        self.descriptor.raw_descriptor()
+        self.view.raw_descriptor()
     }
 
     #[getter]
     fn byte_size(&self) -> usize {
-        self.descriptor.size()
+        self.view.size()
     }
 
     #[getter]
     fn alignment(&self) -> usize {
-        self.descriptor.alignment()
+        self.view.alignment()
     }
 
     #[getter]
     fn contains_pointers(&self) -> bool {
-        self.descriptor.contains_pointers()
+        self.view.contains_pointers()
     }
 
     #[getter]
@@ -1771,63 +2195,86 @@ impl DynWin32NativeStruct {
 
     #[getter]
     fn field_names<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.descriptor.fields().iter().map(|f| f.name.as_str()))
+        PyTuple::new(py, self.view.fields().iter().map(|f| f.name.as_str()))
     }
 
     fn field_index(&self, name: &str) -> PyResult<usize> {
-        self.descriptor.field_index(name).ok_or_else(|| {
+        self.view.field_index(name).ok_or_else(|| {
             PyKeyError::new_err(format!(
                 "Native struct `{}` has no field `{name}`",
-                self.descriptor.name()
+                self.view.name()
             ))
         })
     }
 
     fn get_field(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         let (index, meta) = self.field_at_checked(field)?;
+        if let Some(result_index) = meta.result_field_index {
+            if meta.kind == FieldKind::U32 && meta.count == 1 {
+                let _guard = self
+                    .storage_arc()
+                    .acquire_shared_guard(self.view.name(), "read")?;
+                return match self
+                    .storage
+                    .backing
+                    .field_value(result_index)
+                    .map_err(map_win32_error)?
+                {
+                    dynwinrt::win32::Value::U32(value) => {
+                        Ok(value.into_pyobject(py)?.into_any().unbind())
+                    }
+                    _ => Err(PyTypeError::new_err(
+                        "Native aggregate result field is not u32",
+                    )),
+                };
+            }
+            return Err(PyTypeError::new_err(format!(
+                "Native output field `{}` cannot be read via generic get_field()",
+                meta.name
+            )));
+        }
+        let total_bytes = meta
+            .element_size
+            .checked_mul(meta.count)
+            .ok_or_else(|| PyOverflowError::new_err("native field size overflow"))?;
+        let abs_offset = self.abs_field_offset(meta.offset, total_bytes)?;
         let _guard = self
             .storage_arc()
-            .acquire_shared_guard(self.descriptor.name(), "read")?;
+            .acquire_shared_guard(self.view.name(), "read")?;
         if meta.count == 1 {
-            if matches!(
-                meta.kind,
-                FieldKind::I8
-                    | FieldKind::U8
-                    | FieldKind::I16
-                    | FieldKind::U16
-                    | FieldKind::I32
-                    | FieldKind::U32
-                    | FieldKind::I64
-                    | FieldKind::U64
-                    | FieldKind::Isize
-                    | FieldKind::Usize
-                    | FieldKind::F32
-                    | FieldKind::F64
-                    | FieldKind::Guid
-            ) {
-                let value = self
-                    .descriptor
+            if let Some(root) = self.view.root_descriptor()
+                && matches!(
+                    meta.kind,
+                    FieldKind::I8
+                        | FieldKind::U8
+                        | FieldKind::I16
+                        | FieldKind::U16
+                        | FieldKind::I32
+                        | FieldKind::U32
+                        | FieldKind::I64
+                        | FieldKind::U64
+                        | FieldKind::Isize
+                        | FieldKind::Usize
+                        | FieldKind::F32
+                        | FieldKind::F64
+                        | FieldKind::Guid
+                )
+            {
+                let value = root
                     .read_scalar_at(&self.storage.backing, index)
                     .map_err(map_win32_error)?;
                 return field_value_to_py(py, value);
             }
-            return read_scalar_element(
-                py,
-                &self.storage.backing,
-                &meta.kind,
-                meta.offset,
-                &meta.name,
-            );
+            return read_field_element(py, self.storage_arc(), &meta.kind, abs_offset, &meta.name);
         }
         let mut items = Vec::with_capacity(meta.count);
         for i in 0..meta.count {
-            let elem_offset = meta
-                .offset
+            let elem_offset = abs_offset
                 .checked_add(i * meta.element_size)
                 .ok_or_else(|| PyOverflowError::new_err("native field offset overflow"))?;
-            items.push(read_scalar_element(
+            items.push(read_field_element(
                 py,
-                &self.storage.backing,
+                self.storage_arc(),
                 &meta.kind,
                 elem_offset,
                 &meta.name,
@@ -1836,15 +2283,82 @@ impl DynWin32NativeStruct {
         Ok(PyTuple::new(py, items)?.into_any().unbind())
     }
 
-    fn set_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn get_nested_view(&self, field: &Bound<'_, PyAny>) -> PyResult<DynWin32NativeStruct> {
         let (_index, meta) = self.field_at_checked(field)?;
-        // Stage and validate all Python coercions outside storage locks.
+        if meta.count != 1 {
+            return Err(PyTypeError::new_err(format!(
+                "get_nested_view() requires a single nested struct/union field, got `{}`[{}]",
+                meta.name, meta.count
+            )));
+        }
+        let (nested_name, nested_layout) = match &meta.kind {
+            FieldKind::Struct { name, layout } | FieldKind::Union { name, layout } => {
+                (name.clone(), Arc::clone(layout))
+            }
+            _ => {
+                return Err(PyTypeError::new_err(format!(
+                    "get_nested_view() requires a nested struct/union field, got `{}`",
+                    meta.name
+                )));
+            }
+        };
+        if nested_layout.contains_pointers {
+            return Err(PyTypeError::new_err(format!(
+                "Nested native aggregate `{}` contains pointers and cannot be exposed as a POD sub-view",
+                meta.name
+            )));
+        }
+        let abs_offset = self.abs_field_offset(meta.offset, nested_layout.size)?;
+        Self::subview(
+            Arc::clone(self.storage_arc()),
+            nested_name,
+            nested_layout,
+            abs_offset,
+        )
+    }
+
+    fn set_field(
+        &self,
+        py: Python<'_>,
+        field: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        if meta.result_field_index.is_some() {
+            return Err(PyTypeError::new_err(format!(
+                "Native output field `{}` cannot be overwritten via safe POD set_field()",
+                meta.name
+            )));
+        }
+        let total_bytes = meta
+            .element_size
+            .checked_mul(meta.count)
+            .ok_or_else(|| PyOverflowError::new_err("native field size overflow"))?;
+        let abs_offset = self.abs_field_offset(meta.offset, total_bytes)?;
+        // Stage and validate all Python conversions outside storage locks so
+        // self-copies (outer.set_field("inner", outer.get_nested_view("inner")))
+        // never deadlock.
         let staged = if meta.count == 1 {
-            stage_scalar_bytes(&meta.kind, value, &meta.name)?
+            stage_field_element(&meta.kind, value, &meta.name)?
+        } else if meta.kind == FieldKind::U8
+            && (value.is_exact_instance_of::<PyBytes>()
+                || value.is_exact_instance_of::<PyByteArray>()
+                || value.is_exact_instance_of::<PyMemoryView>())
+        {
+            let snap = snapshot_readonly_buffer(py, value, &meta.name, MAX_BUFFER_BYTES)?;
+            if snap.len() != meta.count {
+                return Err(PyValueError::new_err(format!(
+                    "Array field `{}` expects {} elements, got {}",
+                    meta.name,
+                    meta.count,
+                    snap.len()
+                )));
+            }
+            snap.as_bytes().to_vec()
         } else {
             if value.is_instance_of::<PyString>() {
                 return Err(PyTypeError::new_err(format!(
-                    "Array field `{}` requires a sequence of {} elements (use write_utf16_field for UTF-16 strings)",
+                    "Array field `{}` requires a sequence of {} elements (use write_utf16_field/write_ansi_field for strings)",
                     meta.name, meta.count
                 )));
             }
@@ -1861,30 +2375,36 @@ impl DynWin32NativeStruct {
                     meta.name, meta.count
                 )));
             }
-            let mut bytes = Vec::with_capacity(meta.count * meta.element_size);
+            let mut bytes = Vec::with_capacity(total_bytes);
             for i in 0..meta.count {
                 let item = seq.get_item(i)?;
-                bytes.extend_from_slice(&stage_scalar_bytes(&meta.kind, &item, &meta.name)?);
+                bytes.extend_from_slice(&stage_field_element(&meta.kind, &item, &meta.name)?);
             }
             bytes
         };
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
         self.storage
             .backing
-            .write(meta.offset, &staged)
+            .write(abs_offset, &staged)
             .map_err(map_win32_error)
     }
 
     fn set_bool32_field(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let root = self.require_root("set_bool32_field")?;
         let (index, meta) = self.field_at_checked(field)?;
+        if meta.result_field_index.is_some() {
+            return Err(PyTypeError::new_err(format!(
+                "Native output field `{}` cannot be overwritten",
+                meta.name
+            )));
+        }
         let flag = parse_bool_strict(value, &meta.name)?;
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
-        self.descriptor
-            .write_bool32_at(&self.storage.backing, index, flag)
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
+        root.write_bool32_at(&self.storage.backing, index, flag)
             .map_err(map_win32_error)
     }
 
@@ -1893,11 +2413,9 @@ impl DynWin32NativeStruct {
         field: &Bound<'_, PyAny>,
         pointer: Option<&DynWin32Value>,
     ) -> PyResult<()> {
+        let root = self.require_root("set_pointer_field")?;
         let (index, meta) = self.field_at_checked(field)?;
-        let _ = self
-            .descriptor
-            .pointer_field_at(index)
-            .map_err(map_win32_error)?;
+        let _ = root.pointer_field_at(index).map_err(map_win32_error)?;
         let offset = meta.offset;
         let (bits, retained): (usize, Option<Arc<Win32OwnedBytes>>) = match pointer {
             None => (0, None),
@@ -1926,14 +2444,123 @@ impl DynWin32NativeStruct {
         };
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
+        self.ensure_no_untaken_result(meta)?;
         let mut owners = self
             .storage
             .owners
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        self.descriptor
-            .write_pointer_bits_at(&self.storage.backing, index, bits)
+        root.write_pointer_bits_at(&self.storage.backing, index, bits)
+            .map_err(map_win32_error)?;
+        owners.remove(&offset);
+        if let Some(retained) = retained {
+            owners.insert(offset, retained);
+        }
+        Ok(())
+    }
+
+    #[pyo3(signature = (field, value, cleanup = None, nullable = false))]
+    fn set_handle_field(
+        &self,
+        field: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+        cleanup: Option<&str>,
+        nullable: bool,
+    ) -> PyResult<()> {
+        let root = self.require_root("set_handle_field")?;
+        let (_index, meta) = self.field_at_checked(field)?;
+        let expected_cleanup = match cleanup {
+            Some(name) => descriptor::parse_cleanup(name).map_err(map_win32_error)?,
+            None => Cleanup::None,
+        };
+        let (bits, owner): (usize, Option<Arc<OwnedResource>>) = if value.is_none() {
+            if !nullable {
+                return Err(PyValueError::new_err(format!(
+                    "set_handle_field(`{}`): None requires an explicitly nullable handle field",
+                    meta.name
+                )));
+            }
+            (0, None)
+        } else if let Ok(res) = value.cast::<DynWin32Resource>() {
+            let inner = res.get().inner();
+            if expected_cleanup != Cleanup::None && inner.cleanup() != expected_cleanup {
+                return Err(PyValueError::new_err(
+                    "Managed Win32 resource cleanup does not match native struct handle field",
+                ));
+            }
+            let Some(live) = inner.raw_value() else {
+                return Err(PyValueError::new_err(
+                    "Cannot store a closed flat Win32 resource in a native struct handle field",
+                ));
+            };
+            (live, Some(Arc::clone(inner)))
+        } else {
+            (parse_win32_handle_int(value, &meta.name)?, None)
+        };
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
+        self.ensure_no_untaken_result(meta)?;
+        root.write_borrowed_handle(&self.storage.backing, &meta.name, bits, owner)
+            .map_err(map_win32_error)
+    }
+
+    #[pyo3(signature = (pointer_field, length_field, data, nullable = false))]
+    fn set_counted_buffer_field(
+        &self,
+        py: Python<'_>,
+        pointer_field: &Bound<'_, PyAny>,
+        length_field: &Bound<'_, PyAny>,
+        data: &Bound<'_, PyAny>,
+        nullable: bool,
+    ) -> PyResult<()> {
+        let root = self.require_root("set_counted_buffer_field")?;
+        let (_ptr_idx, ptr_meta) = self.field_at_checked(pointer_field)?;
+        let (_len_idx, len_meta) = self.field_at_checked(length_field)?;
+        if data.is_instance_of::<PyInt>() {
+            return Err(PyTypeError::new_err(
+                "arbitrary numeric addresses require dynwinrt.win32.unsafe",
+            ));
+        }
+        let (bits, length_u32, retained): (usize, u32, Option<Arc<Win32OwnedBytes>>) = if data
+            .is_none()
+        {
+            if !nullable {
+                return Err(PyValueError::new_err(format!(
+                    "set_counted_buffer_field(`{}`): None requires an explicitly nullable buffer field",
+                    ptr_meta.name
+                )));
+            }
+            (0, 0, None)
+        } else {
+            let snapshot =
+                snapshot_readonly_buffer(py, data, "set_counted_buffer_field()", MAX_BUFFER_BYTES)?;
+            let length_u32 = u32::try_from(snapshot.len()).map_err(|_| {
+                PyOverflowError::new_err("native struct counted buffer length exceeds u32::MAX")
+            })?;
+            let owned = Arc::new(Win32OwnedBytes::Snapshot(snapshot));
+            let ptr_bits = owned.as_ptr() as usize;
+            (ptr_bits, length_u32, Some(owned))
+        };
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
+        self.ensure_no_untaken_result(ptr_meta)?;
+        self.ensure_no_untaken_result(len_meta)?;
+        let mut owners = self
+            .storage
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (_, offset) = root
+            .write_counted_buffer_bits(
+                &self.storage.backing,
+                &ptr_meta.name,
+                &len_meta.name,
+                bits,
+                length_u32,
+            )
             .map_err(map_win32_error)?;
         owners.remove(&offset);
         if let Some(retained) = retained {
@@ -1943,12 +2570,12 @@ impl DynWin32NativeStruct {
     }
 
     fn get_result_u32(&self, field: &Bound<'_, PyAny>) -> PyResult<u32> {
+        let root = self.require_root("get_result_u32")?;
         let (index, _) = self.field_at_checked(field)?;
         let _guard = self
             .storage_arc()
-            .acquire_shared_guard(self.descriptor.name(), "read")?;
-        self.descriptor
-            .read_result_u32_at(&self.storage.backing, index)
+            .acquire_shared_guard(self.view.name(), "read")?;
+        root.read_result_u32_at(&self.storage.backing, index)
             .map_err(map_win32_error)
     }
 
@@ -1957,6 +2584,7 @@ impl DynWin32NativeStruct {
         field: &Bound<'_, PyAny>,
         cleanup: &str,
     ) -> PyResult<Option<DynWin32Resource>> {
+        let root = self.require_root("take_result_resource")?;
         let (index, meta) = self.field_at_checked(field)?;
         let parsed_cleanup = descriptor::parse_cleanup(cleanup).map_err(|_| {
             PyValueError::new_err(format!(
@@ -1966,20 +2594,53 @@ impl DynWin32NativeStruct {
         })?;
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "take resource from")?;
-        self.descriptor
-            .take_result_resource_at(&self.storage.backing, index, parsed_cleanup, cleanup)
+            .acquire_exclusive_guard(self.view.name(), "take resource from")?;
+        root.take_result_resource_at(&self.storage.backing, index, parsed_cleanup, cleanup)
             .map(|res| res.map(DynWin32Resource::from_arc))
             .map_err(map_win32_error)
     }
 
-    fn prepare_call(&self, py: Python<'_>) -> PyResult<()> {
+    fn take_result_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        pointer_field: &Bound<'_, PyAny>,
+        length_field: &Bound<'_, PyAny>,
+        cleanup: &str,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let root = Arc::clone(self.require_root("take_result_bytes")?);
+        let (_ptr_idx, ptr_meta) = self.field_at_checked(pointer_field)?;
+        let (_len_idx, len_meta) = self.field_at_checked(length_field)?;
+        let ptr_name = ptr_meta.name.clone();
+        let ptr_offset = ptr_meta.offset;
+        let len_name = len_meta.name.clone();
+        let cleanup_owned = cleanup.to_owned();
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "prepare")?;
+            .acquire_exclusive_guard(self.view.name(), "take bytes from")?;
+        let backing = Arc::clone(&self.storage.backing);
+        let bytes = py
+            .detach(move || {
+                root.take_result_owned_bytes(&backing, &ptr_name, &len_name, &cleanup_owned)
+            })
+            .map_err(map_win32_error)?;
+        self.storage
+            .owners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&ptr_offset);
+        Ok(bytes.map(|buf| PyBytes::new(py, &buf)))
+    }
+
+    fn prepare_call(&self, py: Python<'_>) -> PyResult<()> {
+        let _ = self.require_root("prepare_call")?;
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.view.name(), "prepare")?;
         let backing = Arc::clone(&self.storage.backing);
         py.detach(move || backing.prepare())
-            .map_err(map_win32_error)
+            .map_err(map_win32_error)?;
+        self.storage.clear_output_owners();
+        Ok(())
     }
 
     fn read_utf16_field(&self, field: &Bound<'_, PyAny>) -> PyResult<String> {
@@ -1990,17 +2651,18 @@ impl DynWin32NativeStruct {
                 meta.name
             )));
         }
+        let byte_len = meta
+            .count
+            .checked_mul(2)
+            .ok_or_else(|| PyOverflowError::new_err("UTF-16 field size overflow"))?;
+        let abs_offset = self.abs_field_offset(meta.offset, byte_len)?;
         let _guard = self
             .storage_arc()
-            .acquire_shared_guard(self.descriptor.name(), "read")?;
+            .acquire_shared_guard(self.view.name(), "read")?;
+        let raw = self.read_raw_bytes_unlocked(abs_offset, byte_len)?;
         let mut units = Vec::with_capacity(meta.count);
-        for i in 0..meta.count {
-            let raw: [u8; 2] = self
-                .storage
-                .backing
-                .read(meta.offset + i * 2)
-                .map_err(map_win32_error)?;
-            let code_unit = u16::from_le_bytes(raw);
+        for chunk in raw.chunks_exact(2) {
+            let code_unit = u16::from_le_bytes([chunk[0], chunk[1]]);
             if code_unit == 0 {
                 break;
             }
@@ -2016,6 +2678,12 @@ impl DynWin32NativeStruct {
 
     fn write_utf16_field(&self, field: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
         let (_index, meta) = self.field_at_checked(field)?;
+        if meta.result_field_index.is_some() {
+            return Err(PyTypeError::new_err(format!(
+                "Native output field `{}` cannot be overwritten",
+                meta.name
+            )));
+        }
         if meta.kind != FieldKind::U16 || meta.count == 0 {
             return Err(PyTypeError::new_err(format!(
                 "write_utf16_field() requires a u16 field, got `{}`",
@@ -2037,52 +2705,153 @@ impl DynWin32NativeStruct {
                 meta.count - 1
             )));
         }
-        let mut bytes = vec![0u8; meta.count * 2];
+        let byte_len = meta
+            .count
+            .checked_mul(2)
+            .ok_or_else(|| PyOverflowError::new_err("UTF-16 field size overflow"))?;
+        let abs_offset = self.abs_field_offset(meta.offset, byte_len)?;
+        let mut bytes = vec![0u8; byte_len];
         for (i, unit) in units.into_iter().enumerate() {
             bytes[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
         }
         let _guard = self
             .storage_arc()
-            .acquire_exclusive_guard(self.descriptor.name(), "mutate")?;
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
         self.storage
             .backing
-            .write(meta.offset, &bytes)
+            .write(abs_offset, &bytes)
+            .map_err(map_win32_error)
+    }
+
+    fn read_ansi_field(&self, field: &Bound<'_, PyAny>) -> PyResult<String> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        if !matches!(meta.kind, FieldKind::U8 | FieldKind::I8) || meta.count == 0 {
+            return Err(PyTypeError::new_err(format!(
+                "read_ansi_field() requires a u8/i8 field, got `{}`",
+                meta.name
+            )));
+        }
+        let abs_offset = self.abs_field_offset(meta.offset, meta.count)?;
+        let _guard = self
+            .storage_arc()
+            .acquire_shared_guard(self.view.name(), "read")?;
+        let bytes = self.read_raw_bytes_unlocked(abs_offset, meta.count)?;
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        std::str::from_utf8(&bytes[..end])
+            .map(str::to_owned)
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "Field `{}` does not contain valid UTF-8/ASCII data",
+                    meta.name
+                ))
+            })
+    }
+
+    fn write_ansi_field(&self, field: &Bound<'_, PyAny>, text: &str) -> PyResult<()> {
+        let (_index, meta) = self.field_at_checked(field)?;
+        if meta.result_field_index.is_some() {
+            return Err(PyTypeError::new_err(format!(
+                "Native output field `{}` cannot be overwritten",
+                meta.name
+            )));
+        }
+        if !matches!(meta.kind, FieldKind::U8 | FieldKind::I8) || meta.count == 0 {
+            return Err(PyTypeError::new_err(format!(
+                "write_ansi_field() requires a u8/i8 field, got `{}`",
+                meta.name
+            )));
+        }
+        if text.contains('\0') {
+            return Err(PyValueError::new_err(format!(
+                "write_ansi_field(`{}`): string must not contain embedded NUL characters",
+                meta.name
+            )));
+        }
+        if !text.is_ascii() {
+            return Err(PyValueError::new_err(format!(
+                "write_ansi_field(`{}`): accepts ASCII text only",
+                meta.name
+            )));
+        }
+        if text.len() >= meta.count {
+            return Err(PyValueError::new_err(format!(
+                "write_ansi_field(`{}`): {} bytes exceed capacity {} (1 byte reserved for NUL terminator)",
+                meta.name,
+                text.len(),
+                meta.count - 1
+            )));
+        }
+        let abs_offset = self.abs_field_offset(meta.offset, meta.count)?;
+        let mut bytes = vec![0u8; meta.count];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        let _guard = self
+            .storage_arc()
+            .acquire_exclusive_guard(self.view.name(), "mutate")?;
+        self.storage
+            .backing
+            .write(abs_offset, &bytes)
             .map_err(map_win32_error)
     }
 
     fn to_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let _guard = self
-            .storage_arc()
-            .acquire_shared_guard(self.descriptor.name(), "read")?;
-        let bytes = self
-            .descriptor
-            .read_bytes(&self.storage.backing)
-            .map_err(map_win32_error)?;
+        let bytes = self.snapshot_bytes_guarded()?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     fn clone(&self) -> PyResult<Self> {
-        let _guard = self
-            .storage_arc()
-            .acquire_shared_guard(self.descriptor.name(), "clone")?;
-        let bytes = self
-            .descriptor
-            .read_bytes(&self.storage.backing)
-            .map_err(map_win32_error)?;
-        let storage = NativeAggregateStorage::from_descriptor(&self.descriptor, Some(&bytes))?;
-        Ok(Self::from_parts(Arc::clone(&self.descriptor), storage))
+        if self.storage.contains_pointers
+            || self.view.contains_pointers()
+            || !self.storage.backing.layout().fields().is_empty()
+        {
+            return Err(PyValueError::new_err(
+                "pointer-bearing or owned-output native aggregates cannot be cloned",
+            ));
+        }
+        let bytes = self.snapshot_bytes_guarded()?;
+        match &self.view {
+            StructView::Root(descriptor) => {
+                let storage = NativeAggregateStorage::from_descriptor(descriptor, Some(&bytes))?;
+                Ok(Self::from_root(Arc::clone(descriptor), storage))
+            }
+            StructView::Nested {
+                name,
+                layout,
+                field_indices,
+                ..
+            } => {
+                let storage = NativeAggregateStorage::from_nested(name.as_deref(), layout, &bytes)?;
+                Ok(Self {
+                    view: StructView::Nested {
+                        name: name.clone(),
+                        layout: Arc::clone(layout),
+                        field_indices: Arc::clone(field_indices),
+                        canonical_descriptor: OnceLock::new(),
+                    },
+                    storage: ManuallyDrop::new(storage),
+                    base_offset: 0,
+                })
+            }
+        }
     }
 
     fn __getitem__(&self, py: Python<'_>, field: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
         self.get_field(py, field)
     }
 
-    fn __setitem__(&self, field: &Bound<'_, PyAny>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.set_field(field, value)
+    fn __setitem__(
+        &self,
+        py: Python<'_>,
+        field: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.set_field(py, field, value)
     }
 
     fn __len__(&self) -> usize {
-        self.descriptor.size()
+        self.view.size()
     }
 
     fn __enter__(slf: Py<Self>) -> Py<Self> {
@@ -2096,7 +2865,10 @@ impl DynWin32NativeStruct {
         exc_value: &Bound<'_, PyAny>,
         _traceback: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if self.descriptor.pointer_layout().fields().is_empty() {
+        let Some(root) = self.view.root_descriptor() else {
+            return Ok(false);
+        };
+        if root.pointer_layout().fields().is_empty() {
             return Ok(false);
         }
         match self.prepare_call(py) {
@@ -2132,7 +2904,9 @@ impl DynWin32NativeStruct {
         }
 
         let this = slf.get();
-        let (buf_ptr, total_bytes) = this.storage_arc().reserve_buffer_export(&this.descriptor)?;
+        let (buf_ptr, total_bytes) = this
+            .storage_arc()
+            .reserve_buffer_export(&this.view, this.base_offset)?;
         let mut reserve = ExportReserveGuard(Some(Arc::clone(this.storage_arc())));
 
         let byte_len = ffi::Py_ssize_t::try_from(total_bytes)
@@ -2203,9 +2977,9 @@ impl DynWin32NativeStruct {
     fn __repr__(&self) -> String {
         format!(
             "DynWin32NativeStruct(name={:?}, byte_size={}, alignment={})",
-            self.descriptor.name(),
-            self.descriptor.size(),
-            self.descriptor.alignment(),
+            self.view.name(),
+            self.view.size(),
+            self.view.alignment(),
         )
     }
 }
@@ -2228,6 +3002,10 @@ pub(crate) enum Win32ValueOwner {
         buffer: Py<PyAny>,
     },
     Aggregate(Arc<NativeAggregateStorage>),
+    AggregateSubView {
+        storage: Arc<NativeAggregateStorage>,
+        base_offset: usize,
+    },
     Com(Py<DynComValue>),
 }
 
@@ -2248,10 +3026,12 @@ impl Drop for DynWin32Value {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
             .take();
-        if let Some(Win32ValueOwner::Aggregate(storage)) = owner {
-            drop_detached_if_attached(NativeSend(storage));
-        } else {
-            drop(owner);
+        match owner {
+            Some(Win32ValueOwner::Aggregate(storage))
+            | Some(Win32ValueOwner::AggregateSubView { storage, .. }) => {
+                drop_detached_if_attached(NativeSend(storage));
+            }
+            other => drop(other),
         }
         let value = unsafe { ManuallyDrop::take(&mut self.value) };
         if matches!(
@@ -2333,10 +3113,12 @@ impl DynWin32Value {
             .try_lock()
             .ok()
             .and_then(|mut guard| guard.take());
-        if let Some(Win32ValueOwner::Aggregate(storage)) = dropped {
-            drop_detached_if_attached(NativeSend(storage));
-        } else {
-            drop(dropped);
+        match dropped {
+            Some(Win32ValueOwner::Aggregate(storage))
+            | Some(Win32ValueOwner::AggregateSubView { storage, .. }) => {
+                drop_detached_if_attached(NativeSend(storage));
+            }
+            other => drop(other),
         }
     }
 
@@ -2594,7 +3376,9 @@ impl DynWin32Function {
         let mut retained_slots: Vec<Arc<usize>> = Vec::new();
         let mut aggregate_leases: Vec<AggregateCallLease> = Vec::new();
         let mut seen_aggregates: Vec<usize> = Vec::new();
-        let mut by_value_aggregates: Vec<(usize, Arc<NativeAggregateBuffer>)> = Vec::new();
+        let mut leased_aggregates: Vec<(usize, Arc<NativeAggregateBuffer>, usize, bool)> =
+            Vec::new();
+        let mut mutated_root_aggregates: Vec<Arc<NativeAggregateStorage>> = Vec::new();
         let mut com_pins: Vec<(RawComPtr, ComInvocationPin, OwnedContextSlot)> = Vec::new();
         let mut values: Vec<dynwinrt::win32::Value> = Vec::with_capacity(arg_refs.len());
 
@@ -2608,6 +3392,7 @@ impl DynWin32Function {
                 WritableBuffer(Py<PyAny>, usize),
                 UnsafeBuffer(Py<PyAny>),
                 Aggregate(Arc<NativeAggregateStorage>),
+                AggregateSubView(Arc<NativeAggregateStorage>, usize),
                 Com(Py<DynComValue>),
             }
 
@@ -2631,6 +3416,11 @@ impl DynWin32Function {
                     Some(Win32ValueOwner::Aggregate(storage)) => {
                         ExtractedOwner::Aggregate(Arc::clone(storage))
                     }
+                    Some(Win32ValueOwner::AggregateSubView {
+                        storage,
+                        base_offset,
+                        ..
+                    }) => ExtractedOwner::AggregateSubView(Arc::clone(storage), *base_offset),
                     Some(Win32ValueOwner::Com(com_obj)) => {
                         ExtractedOwner::Com(com_obj.clone_ref(py))
                     }
@@ -2708,9 +3498,30 @@ impl DynWin32Function {
                     let exclusive =
                         matches!(&*arg.value, dynwinrt::win32::Value::AggregatePointer(_));
                     aggregate_leases.push(storage.acquire_call_lease(exclusive)?);
-                    if matches!(&*arg.value, dynwinrt::win32::Value::Aggregate { .. }) {
-                        by_value_aggregates.push((index, Arc::clone(&storage.backing)));
+                    if exclusive {
+                        mutated_root_aggregates.push(Arc::clone(&storage));
                     }
+                    if matches!(&*arg.value, dynwinrt::win32::Value::Aggregate { .. }) {
+                        leased_aggregates.push((index, Arc::clone(&storage.backing), 0, false));
+                    }
+                    values.push((*arg.value).clone());
+                }
+                ExtractedOwner::AggregateSubView(storage, base_offset) => {
+                    let identity = Arc::as_ptr(&storage) as usize;
+                    if seen_aggregates.contains(&identity) {
+                        return Err(PyValueError::new_err(
+                            "the same native aggregate cannot occupy multiple parameters in one call",
+                        ));
+                    }
+                    seen_aggregates.push(identity);
+                    let writable = matches!(&*arg.value, dynwinrt::win32::Value::Pointer(_));
+                    aggregate_leases.push(storage.acquire_call_lease(writable)?);
+                    leased_aggregates.push((
+                        index,
+                        Arc::clone(&storage.backing),
+                        base_offset,
+                        writable,
+                    ));
                     values.push((*arg.value).clone());
                 }
                 ExtractedOwner::Com(com_obj) => {
@@ -2728,7 +3539,7 @@ impl DynWin32Function {
         // remains alive via `retained_bytes`, `retained_slots`, `staged_outputs`,
         // `staged_commits`, `pinned_unsafe_buffers`, `aggregate_leases`, and `com_pins`.
         drop(arg_refs);
-        by_value_aggregates.sort_by_key(|(_, backing)| Arc::as_ptr(backing) as usize);
+        leased_aggregates.sort_by_key(|(_, backing, _, _)| Arc::as_ptr(backing) as usize);
 
         let plan = Arc::clone(&self.plan);
         let (outcome, staged_outputs) = if com_pins.is_empty() {
@@ -2744,17 +3555,32 @@ impl DynWin32Function {
                 for (index, snapshot) in &mut staged_outputs {
                     values[*index] = dynwinrt::win32::Value::Pointer(snapshot.as_mut_ptr());
                 }
-                let mut by_value_guards = Vec::with_capacity(by_value_aggregates.len());
-                for (index, backing) in &by_value_aggregates {
-                    let lease = backing.lease();
-                    let ptr = lease.as_ptr().cast_mut();
-                    if let dynwinrt::win32::Value::Aggregate { pointer, .. } = &mut values[*index] {
-                        *pointer = ptr;
+                let mut agg_guards = Vec::with_capacity(leased_aggregates.len());
+                for (index, backing, base_offset, writable) in &leased_aggregates {
+                    let mut lease = backing.lease();
+                    let base_ptr = if *writable {
+                        match lease.as_mut_ptr() {
+                            Ok(ptr) => ptr,
+                            Err(err) => {
+                                drop(agg_guards);
+                                return (Err(Err(err)), staged_outputs);
+                            }
+                        }
+                    } else {
+                        lease.as_ptr().cast_mut()
+                    };
+                    let offset_ptr = unsafe { base_ptr.cast::<u8>().add(*base_offset) }.cast();
+                    match &mut values[*index] {
+                        dynwinrt::win32::Value::Aggregate { pointer, .. }
+                        | dynwinrt::win32::Value::Pointer(pointer) => {
+                            *pointer = offset_ptr;
+                        }
+                        _ => {}
                     }
-                    by_value_guards.push(lease);
+                    agg_guards.push(lease);
                 }
                 let res = unsafe { plan.invoke(&values) }.map_err(Ok);
-                drop(by_value_guards);
+                drop(agg_guards);
                 (res, staged_outputs)
             })
         } else {
@@ -2764,7 +3590,7 @@ impl DynWin32Function {
                     plan,
                     values,
                     staged_outputs,
-                    by_value_aggregates,
+                    leased_aggregates,
                     com_pins,
                     subsystem,
                     retained_bytes,
@@ -2774,7 +3600,7 @@ impl DynWin32Function {
                     plan,
                     mut values,
                     mut staged_outputs,
-                    by_value_aggregates,
+                    leased_aggregates,
                     com_pins,
                     subsystem,
                     _retained_bytes,
@@ -2811,25 +3637,43 @@ impl DynWin32Function {
                     for (index, snapshot) in &mut staged_outputs {
                         values[*index] = dynwinrt::win32::Value::Pointer(snapshot.as_mut_ptr());
                     }
-                    let mut by_value_guards = Vec::with_capacity(by_value_aggregates.len());
-                    for (index, backing) in &by_value_aggregates {
-                        let lease = backing.lease();
-                        let ptr = lease.as_ptr().cast_mut();
-                        if let dynwinrt::win32::Value::Aggregate { pointer, .. } =
-                            &mut values[*index]
-                        {
-                            *pointer = ptr;
+                    let mut agg_guards = Vec::with_capacity(leased_aggregates.len());
+                    for (index, backing, base_offset, writable) in &leased_aggregates {
+                        let mut lease = backing.lease();
+                        let base_ptr = if *writable {
+                            match lease.as_mut_ptr() {
+                                Ok(ptr) => ptr,
+                                Err(err) => {
+                                    drop(agg_guards);
+                                    drop(com_pins);
+                                    return NativeSend((Err(Err(err)), staged_outputs));
+                                }
+                            }
+                        } else {
+                            lease.as_ptr().cast_mut()
+                        };
+                        let offset_ptr = unsafe { base_ptr.cast::<u8>().add(*base_offset) }.cast();
+                        match &mut values[*index] {
+                            dynwinrt::win32::Value::Aggregate { pointer, .. }
+                            | dynwinrt::win32::Value::Pointer(pointer) => {
+                                *pointer = offset_ptr;
+                            }
+                            _ => {}
                         }
-                        by_value_guards.push(lease);
+                        agg_guards.push(lease);
                     }
                     let res = unsafe { plan.invoke(&values) }.map_err(Ok);
-                    drop(by_value_guards);
+                    drop(agg_guards);
                     drop(com_pins);
                     NativeSend((res, staged_outputs))
                 },
             )
             .0
         };
+
+        for storage in &mutated_root_aggregates {
+            storage.clear_output_owners();
+        }
 
         // On completion, copy staged native bytes back into target Python
         // buffers inside the root bytearray critical section before releasing
@@ -3729,6 +4573,38 @@ fn bind(py: Python<'_>, spec: &Bound<'_, PyAny>) -> PyResult<DynWin32Function> {
 }
 
 #[pyfunction]
+fn assert_native_struct_layout(
+    value: &Bound<'_, PyAny>,
+    descriptor: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let raw_descriptor = descriptor_to_json_str(descriptor)?;
+    let expected = AggregateDescriptor::cached(&raw_descriptor).map_err(map_win32_error)?;
+    let actual = value.cast::<DynWin32NativeStruct>().map_err(|_| {
+        PyTypeError::new_err(format!(
+            "Expected a DynWin32NativeStruct for layout `{}`, got {}",
+            expected.name(),
+            value
+                .get_type()
+                .name()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|_| "<unknown>".to_owned())
+        ))
+    })?;
+    actual
+        .get()
+        .view
+        .matches_descriptor(&raw_descriptor)
+        .map_err(|_| {
+            PyTypeError::new_err(format!(
+                "Native struct layout mismatch: expected `{}`, received `{}`",
+                expected.name(),
+                actual.get().view.name()
+            ))
+        })?;
+    Ok(())
+}
+
+#[pyfunction]
 #[pyo3(signature = (value, descriptor, nullable = false))]
 fn native_struct(
     value: Option<&DynWin32NativeStruct>,
@@ -3745,10 +4621,28 @@ fn native_struct(
             ))
         };
     };
-    value.verify_descriptor(&raw_descriptor)?;
+    let matched = value.view.matches_descriptor(&raw_descriptor)?;
+    if !value.view.is_subview() {
+        return Ok(DynWin32Value::with_owner(
+            dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
+            Some(Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))),
+        ));
+    }
+    if value.storage.contains_pointers
+        || value.view.contains_pointers()
+        || !matched.pointer_layout().fields().is_empty()
+    {
+        return Err(PyTypeError::new_err(
+            "native_struct(): pointer-bearing or owned-output sub-views are not supported",
+        ));
+    }
     Ok(DynWin32Value::with_owner(
-        dynwinrt::win32::Value::AggregatePointer(Arc::clone(&value.storage.backing)),
-        Some(Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))),
+        // Resolved from an active writable `NativeAggregateLease` inside `invoke_core`.
+        dynwinrt::win32::Value::Pointer(ptr::null_mut()),
+        Some(Win32ValueOwner::AggregateSubView {
+            storage: Arc::clone(value.storage_arc()),
+            base_offset: value.base_offset,
+        }),
     ))
 }
 
@@ -3758,18 +4652,23 @@ fn native_struct_value(
     descriptor: &Bound<'_, PyAny>,
 ) -> PyResult<DynWin32Value> {
     let raw_descriptor = descriptor_to_json_str(descriptor)?;
-    value.verify_descriptor(&raw_descriptor)?;
-    let layout = value
-        .descriptor
-        .by_value_layout()
-        .map_err(map_win32_error)?;
+    let matched = value.view.matches_descriptor(&raw_descriptor)?;
+    let layout = matched.by_value_layout().map_err(map_win32_error)?;
+    let owner = if value.view.is_subview() {
+        Win32ValueOwner::AggregateSubView {
+            storage: Arc::clone(value.storage_arc()),
+            base_offset: value.base_offset,
+        }
+    } else {
+        Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))
+    };
     Ok(DynWin32Value::with_owner(
         dynwinrt::win32::Value::Aggregate {
             layout,
             // Populated from a locked `NativeAggregateLease` inside `invoke_core`.
             pointer: ptr::null_mut(),
         },
-        Some(Win32ValueOwner::Aggregate(Arc::clone(value.storage_arc()))),
+        Some(owner),
     ))
 }
 
@@ -3792,7 +4691,7 @@ fn to_native_struct(
     }
     let parsed = AggregateDescriptor::cached(&raw_descriptor).map_err(map_win32_error)?;
     let storage = NativeAggregateStorage::from_descriptor(&parsed, Some(bytes))?;
-    Ok(DynWin32NativeStruct::from_parts(parsed, storage))
+    Ok(DynWin32NativeStruct::from_root(parsed, storage))
 }
 
 #[pyfunction]
@@ -3861,22 +4760,36 @@ impl DynWin32Unsafe {
     #[staticmethod]
     fn pointer_address(py: Python<'_>, value: &DynWin32Value) -> PyResult<usize> {
         value.ensure_live()?;
-        let buffer_ref: Option<(Py<PyAny>, bool)> = {
+        enum AddrSource {
+            Buffer(Py<PyAny>, bool),
+            SubView(Arc<NativeAggregateStorage>, usize),
+            None,
+        }
+        let source = {
             let guard = value
                 .owner
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             match guard.as_ref() {
                 Some(Win32ValueOwner::WritableBuffer { buffer, .. }) => {
-                    Some((buffer.clone_ref(py), true))
+                    AddrSource::Buffer(buffer.clone_ref(py), true)
                 }
                 Some(Win32ValueOwner::UnsafeBuffer { buffer }) => {
-                    Some((buffer.clone_ref(py), false))
+                    AddrSource::Buffer(buffer.clone_ref(py), false)
                 }
-                _ => None,
+                Some(Win32ValueOwner::AggregateSubView {
+                    storage,
+                    base_offset,
+                    ..
+                }) => AddrSource::SubView(Arc::clone(storage), *base_offset),
+                _ => AddrSource::None,
             }
         };
-        if let Some((buffer, writable)) = buffer_ref {
+        if let AddrSource::SubView(storage, base_offset) = source {
+            let lease = storage.backing.lease();
+            return Ok(unsafe { lease.as_ptr().cast::<u8>().add(base_offset) } as usize);
+        }
+        if let AddrSource::Buffer(buffer, writable) = source {
             let bound = buffer.bind(py);
             if writable {
                 let _root =
@@ -3919,10 +4832,11 @@ impl DynWin32Unsafe {
     ) -> PyResult<()> {
         let raw_descriptor = descriptor_to_json_str(descriptor)?;
         let succeeded = parse_bool_strict(succeeded, "succeeded")?;
-        value.verify_descriptor(&raw_descriptor)?;
+        let _ = value.require_root("mark_legacy")?;
+        let _ = value.view.matches_descriptor(&raw_descriptor)?;
         let _guard = value
             .storage_arc()
-            .acquire_exclusive_guard(value.descriptor.name(), "mark_legacy on")?;
+            .acquire_exclusive_guard(value.view.name(), "mark_legacy on")?;
         unsafe { value.storage.backing.mark_legacy(succeeded) }.map_err(map_win32_error)
     }
 
@@ -3956,6 +4870,7 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
     m.add_function(wrap_pyfunction!(init_media_foundation, &m)?)?;
     m.add_function(wrap_pyfunction!(require_subsystem, &m)?)?;
     m.add_function(wrap_pyfunction!(bind, &m)?)?;
+    m.add_function(wrap_pyfunction!(assert_native_struct_layout, &m)?)?;
     m.add_function(wrap_pyfunction!(native_struct, &m)?)?;
     m.add_function(wrap_pyfunction!(native_struct_value, &m)?)?;
     m.add_function(wrap_pyfunction!(to_native_struct, &m)?)?;
