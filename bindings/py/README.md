@@ -1660,7 +1660,7 @@ isolated layers:
 | Module | Purpose |
 | --- | --- |
 | `dynwinrt.win32` | Safe user-facing API: `DynWin32`, `DynWin32Resource` (`with` context manager + idempotent `close()`), `DynWin32NativeStruct` (typed POD storage with live nested sub-views, UTF-16/ANSI helpers, and Python 3.12+ PEP 688 `__buffer__` / `memoryview`), `DynWin32SubsystemContext`, `DynWin32OverlappedOperation` (`asyncio` awaitable + `.cancel()` + `.wait()`), `DynWin32CallError` (`.cleanup_failures`, `.retry_cleanup()`), `Win32Subsystem`, `init_winsock` / `init_gdi_plus` / `init_media_foundation`, and 37 shared `NewType` Win32 handle brands (`HANDLE`, `HWND`, `HKEY`, `SOCKET`, ...) shared with `dynwinrt.com` via `dynwinrt._handles`. Never imports `dynwinrt.win32.unsafe`. |
-| `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules. Never exposed in public `.pyi` stubs and never exposes raw pointers or legacy adoption. |
+| `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
 ### Generating and packaging Python Flat Win32 bindings
@@ -1678,7 +1678,7 @@ dynwinrt-codegen generate `
   --emit-wheel `
   --output generated_win32
 
-python -m pip install .\generated_win32\dist\*.whl
+python -m pip install (Get-ChildItem .\generated_win32\dist\*.whl).FullName
 ```
 
 Generated modules expose `IntEnum`/`IntFlag` enums, `Apis` constants, Unicode

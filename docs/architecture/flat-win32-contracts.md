@@ -206,7 +206,7 @@ strict three-layer boundary:
 | Layer | JavaScript / TypeScript | Python | Responsibility |
 | --- | --- | --- | --- |
 | Tier 1 (safe) | `@microsoft/dynwinrt/win32` | `dynwinrt.win32` | Safe user-facing resources (`DynWin32Resource`, `Symbol.dispose` / `with`), POD storage (`DynWin32NativeStruct`, PEP 688 `__buffer__`), subsystem contexts (`DynWin32SubsystemContext`), `DynWin32CallError`, overlapped async operations, and branded Win32 handles (`dynwinrt._handles` shared `NewType` identities in Python). |
-| Tier 2 (codegen ABI) | `@microsoft/dynwinrt/win32/abi` | `dynwinrt.win32.abi` | Validated call-plan binding (`DynWin32Function`, `DynWin32CallResult`, `native_struct` / `native_struct_value`, layout checks) imported internally by safe generated Win32 modules. Never exposed in public `.pyi` stubs and never exposes raw pointers or legacy adoption. |
+| Tier 2 (codegen ABI) | `@microsoft/dynwinrt/win32/abi` | `dynwinrt.win32.abi` | Validated call-plan binding (`DynWin32Function`, `DynWin32CallResult`, `native_struct` / `native_struct_value`, layout checks) imported internally by safe generated Win32 modules (not re-exported by Tier 1 or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | Tier 3 (unsafe) | `@microsoft/dynwinrt/win32/unsafe` | `dynwinrt.win32.unsafe` | Raw pointers, `pointerAddress` / `pointer_address`, manual unsafe binding, legacy aggregate marking, and MAPI utility initialization. Never imported by Tier 1 or safe generated Win32 modules. |
 
 Existing WinRT and COM entrypoints remain unchanged. Sharing behavior-neutral
