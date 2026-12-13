@@ -9,7 +9,8 @@
     "raw-constructibility.ts",
     "desktop-interop.ts",
     "com-hardening.ts",
-    "pod-and-handles.ts"
+    "pod-and-handles.ts",
+    "win32-boundary-and-disposal.ts"
   ],
   "exclude": []
 }
