@@ -26,6 +26,10 @@ mod runtime;
 mod tracking;
 mod utf16;
 mod values;
+mod win32;
+mod win32_error;
+mod win32_io;
+mod win32_subsystem;
 #[cfg(feature = "test-hooks")]
 mod winui_test_hooks;
 
@@ -1332,6 +1336,7 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         )?)?;
         m.add_function(wrap_pyfunction!(super::runtime::get_computer_name, m)?)?;
         super::com::register_com_submodule(m)?;
+        super::win32::register_win32_submodule(m)?;
         #[cfg(feature = "test-hooks")]
         {
             m.add_class::<super::winui_test_hooks::TestSlowCancelResource>()?;
