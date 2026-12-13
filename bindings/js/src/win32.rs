@@ -194,10 +194,6 @@ impl NativeAggregateStorage {
     })
   }
 
-  fn pointer(&self) -> *mut std::ffi::c_void {
-    self.backing.pointer()
-  }
-
   fn bytes(&self) -> napi::Result<Vec<u8>> {
     if self.contains_pointers {
       return Err(napi::Error::from_reason(
@@ -551,20 +547,40 @@ impl DynWin32Function {
         owner.validate()?;
       }
     }
-    let _by_value_guards = args
+    let mut by_value_inputs = args
       .iter()
-      .filter_map(|value| {
+      .enumerate()
+      .filter_map(|(index, value)| {
         if matches!(value.value, dynwinrt::win32::Value::Aggregate { .. }) {
           if let Some(Win32PointerOwner::Aggregate(owner)) = &value.pointer_owner {
-            return Some(owner.backing.lease());
+            return Some((index, owner));
           }
         }
         None
       })
       .collect::<Vec<_>>();
+    by_value_inputs.sort_by_key(|(_, owner)| Arc::as_ptr(&owner.backing) as usize);
+    let mut by_value_pointers = vec![None; args.len()];
+    let mut _by_value_guards = Vec::with_capacity(by_value_inputs.len());
+    for (index, owner) in by_value_inputs {
+      let lease = owner.backing.lease();
+      by_value_pointers[index] = Some(lease.as_ptr().cast_mut());
+      _by_value_guards.push(lease);
+    }
     let values = args
       .iter()
-      .map(|value| value.value.clone())
+      .enumerate()
+      .map(
+        |(index, value)| match (&value.value, by_value_pointers[index]) {
+          (dynwinrt::win32::Value::Aggregate { layout, .. }, Some(pointer)) => {
+            dynwinrt::win32::Value::Aggregate {
+              layout: Arc::clone(layout),
+              pointer,
+            }
+          }
+          _ => value.value.clone(),
+        },
+      )
       .collect::<Vec<_>>();
     validate_inputs()?;
     self.dispatch_plan(env, &values)
@@ -1243,7 +1259,8 @@ impl DynWin32 {
     Ok(DynWin32Value {
       value: dynwinrt::win32::Value::Aggregate {
         layout,
-        pointer: value.storage.pointer(),
+        // Resolved from an active `NativeAggregateLease` inside `invoke_validated`.
+        pointer: std::ptr::null_mut(),
       },
       pointer_owner: Some(Win32PointerOwner::Aggregate(Rc::clone(&value.storage))),
     })
@@ -2015,7 +2032,7 @@ impl DynWin32Unsafe {
     match &value.value {
       dynwinrt::win32::Value::Pointer(pointer) => Ok(BigInt::from(*pointer as usize as u64)),
       dynwinrt::win32::Value::AggregatePointer(buffer) => {
-        Ok(BigInt::from(buffer.pointer() as usize as u64))
+        Ok(BigInt::from(buffer.lease().as_ptr() as usize as u64))
       }
       dynwinrt::win32::Value::Null => Ok(BigInt::from(0u64)),
       _ => Err(napi::Error::from_reason(

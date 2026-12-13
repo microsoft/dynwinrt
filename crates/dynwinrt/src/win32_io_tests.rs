@@ -181,7 +181,9 @@ fn assert_idle(runtime: &IocpRuntime, resource: &OwnedResource) {
     assert!(!resource.has_async_leases());
     assert!(!resource.has_active_async_io());
     assert_eq!(runtime.capacity_usage(), CapacityUsage::default());
-    assert!(runtime.registry.lock().unwrap().is_empty());
+    let registry = runtime.core.lock_registry();
+    assert!(registry.entries.is_empty());
+    assert_eq!(registry.active_submits, 0);
 }
 
 #[test]
@@ -404,15 +406,23 @@ fn native_modes_preserve_inline_packets_pending_cancellation_and_eof() {
         {
             // Hold registry retirement, not cancellation. Even after CancelIoEx
             // returns, the OVERLAPPED, native bytes and lease remain owned.
-            let registry = runtime.registry.lock().unwrap();
-            let operation = registry.values().next().unwrap();
-            let pointer = operation.storage.buffer.as_ptr();
+            let registry = runtime.core.lock_registry();
+            let entry = registry.entries.values().next().unwrap();
+            let (pointer, len) = unsafe {
+                let buffer = &(*entry.raw).storage.buffer;
+                (buffer.as_ptr(), buffer.len())
+            };
             cancel.0.cancel();
             cancel.0.cancel();
             assert!(pipe.client.has_active_async_io());
             assert!(pipe.client.has_async_leases());
-            assert_eq!(operation.storage.buffer.as_ptr(), pointer);
-            assert_eq!(operation.storage.buffer.len(), 4);
+            let (pointer_after, len_after) = unsafe {
+                let buffer = &(*entry.raw).storage.buffer;
+                (buffer.as_ptr(), buffer.len())
+            };
+            assert_eq!(pointer_after, pointer);
+            assert_eq!(len_after, len);
+            assert_eq!(len_after, 4);
             assert_eq!(runtime.capacity_usage().operations, 1);
             assert!(pipe.client.close().is_err());
         }
@@ -576,9 +586,9 @@ fn dropped_receivers_keep_pending_storage_until_terminal_and_retire_once() {
     );
     drop(receiver);
     {
-        let registry = runtime.registry.lock().unwrap();
+        let registry = runtime.core.lock_registry();
         cancellation.0.cancel();
-        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.entries.len(), 1);
         assert!(pipe.client.has_async_leases());
         assert!(pipe.client.has_active_async_io());
         assert_eq!(runtime.capacity_usage().buffer_bytes, 4);
@@ -729,4 +739,511 @@ fn queued_completions_hold_operation_and_native_byte_quotas_until_consumed() {
     drop(runtime.prepare_read(&pipe.client, 1, 0).unwrap());
     drop(receiver);
     assert_idle(runtime, &pipe.client);
+}
+
+fn install_submit_hooks(
+    runtime: &IocpRuntime,
+    target_token: u64,
+    before_io: Option<Box<dyn FnOnce() + Send>>,
+    after_io: Option<Box<dyn FnOnce(&RegisteredOperation) + Send>>,
+) {
+    *runtime.core.hooks.lock().unwrap() = Some(SubmitTestHooks {
+        target_token,
+        before_io,
+        after_io,
+    });
+}
+
+#[test]
+fn submit_does_not_hold_registry_lock_across_native_io() {
+    let runtime = IocpRuntime::new().unwrap();
+    let pipe_a = Pipe::new(0);
+    let pipe_b = Pipe::new(0);
+
+    // Submit op A first; it remains Pending waiting for pipe A data.
+    let task_a = runtime.prepare_read(&pipe_a.client, 4, 0).unwrap();
+    let _cancel_a = CancelOnDrop(task_a.cancellation());
+    let (tx_a, rx_a) = channel();
+    assert_eq!(task_a.submit(1, tx_a).unwrap(), Submission::Pending);
+
+    // Pause op B right after releasing `registry` and before calling ReadFile.
+    let (entered_tx, entered_rx) = channel();
+    let (resume_tx, resume_rx) = channel();
+    install_submit_hooks(
+        &runtime,
+        2,
+        Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            resume_rx.recv_timeout(TIMEOUT).unwrap();
+        })),
+        None,
+    );
+
+    let task_b = runtime.prepare_read(&pipe_b.client, 4, 0).unwrap();
+    let _cancel_b = CancelOnDrop(task_b.cancellation());
+    let (tx_b, rx_b) = channel();
+    let submit_b = std::thread::spawn(move || task_b.submit(2, tx_b));
+
+    entered_rx
+        .recv_timeout(TIMEOUT)
+        .expect("op B did not enter Submitting");
+
+    // While op B is paused in Submitting, complete op A. This would deadlock if
+    // `submit()` still held `registry` across the OS syscall.
+    pipe_a.write(b"free");
+    let completed_a = receive(&rx_a);
+    assert_eq!(completed_a.token(), 1);
+    assert_eq!(completed_a.result().unwrap(), 4);
+    assert_eq!(completed_a.buffer(), b"free");
+    drop(completed_a);
+    assert!(!pipe_a.client.has_async_leases());
+    assert!(!pipe_a.client.has_active_async_io());
+    assert_eq!(runtime.capacity_usage().operations, 1);
+
+    // Release op B and finish cleanly.
+    resume_tx.send(()).unwrap();
+    assert_eq!(submit_b.join().unwrap().unwrap(), Submission::Pending);
+    pipe_b.write(b"done");
+    let completed_b = receive(&rx_b);
+    assert_eq!(completed_b.token(), 2);
+    assert_eq!(completed_b.result().unwrap(), 4);
+    assert_eq!(completed_b.buffer(), b"done");
+    drop(completed_b);
+    assert_idle(&runtime, &pipe_a.client);
+    assert_idle(&runtime, &pipe_b.client);
+}
+
+#[test]
+fn completion_packet_arriving_before_submit_returns_delivers_once() {
+    let runtime = IocpRuntime::new().unwrap();
+
+    // Case 1: Immediate success with IOCP completion packet (modes = 0).
+    // Worker dequeues and stashes the packet before `submit()` locks `phase`.
+    let pipe = Pipe::new(0);
+    pipe.write(b"fast");
+    install_submit_hooks(
+        &runtime,
+        10,
+        None,
+        Some(Box::new(|entry| {
+            wait_for(|| {
+                matches!(
+                    *entry.lock_phase(),
+                    OperationPhase::Submitting { stashed: Some(_) }
+                )
+            });
+        })),
+    );
+    let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+    let (tx, rx) = channel();
+    assert_eq!(task.submit(10, tx).unwrap(), Submission::CompletionPacket);
+    let completed = receive(&rx);
+    assert_eq!(completed.token(), 10);
+    assert_eq!(completed.result().unwrap(), 4);
+    assert_eq!(completed.buffer(), b"fast");
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+    drop(completed);
+    assert_idle(&runtime, &pipe.client);
+
+    // Case 2: Pending read completes and is stashed by worker before `submit()` returns.
+    let pipe = Pipe::new(0);
+    let peer = Arc::clone(&pipe.peer);
+    install_submit_hooks(
+        &runtime,
+        11,
+        None,
+        Some(Box::new(move |entry| {
+            let lease = peer.lease(Cleanup::CloseHandle).unwrap();
+            let mut written = 0;
+            unsafe {
+                WriteFile(
+                    HANDLE(lease.raw() as *mut c_void),
+                    Some(b"race"),
+                    Some(&mut written),
+                    None,
+                )
+            }
+            .unwrap();
+            assert_eq!(written, 4);
+            wait_for(|| {
+                matches!(
+                    *entry.lock_phase(),
+                    OperationPhase::Submitting { stashed: Some(_) }
+                )
+            });
+        })),
+    );
+    let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+    let (tx, rx) = channel();
+    assert_eq!(task.submit(11, tx).unwrap(), Submission::Pending);
+    let completed = receive(&rx);
+    assert_eq!(completed.token(), 11);
+    assert_eq!(completed.result().unwrap(), 4);
+    assert_eq!(completed.buffer(), b"race");
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    ));
+    drop(completed);
+    assert_idle(&runtime, &pipe.client);
+}
+
+#[test]
+fn cancellation_during_submitting_retires_once_without_leaks() {
+    let runtime = IocpRuntime::new().unwrap();
+
+    // Case A: cancel() fires while registered in Submitting BEFORE ReadFile enters kernel.
+    {
+        let pipe = Pipe::new(0);
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        install_submit_hooks(
+            &runtime,
+            20,
+            Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).unwrap();
+            })),
+            None,
+        );
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let cancel = task.cancellation();
+        let (tx, rx) = channel();
+        let worker = std::thread::spawn(move || task.submit(20, tx));
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+        cancel.cancel();
+        resume_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Submission::Pending);
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 20);
+        assert_eq!(
+            completed.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        cancel.cancel();
+        assert_idle(&runtime, &pipe.client);
+    }
+
+    // Case B: cancel() fires after ReadFile returns ERROR_IO_PENDING and the IOCP worker
+    // stashes the abort packet before `submit()` finishes transitioning out of Submitting.
+    {
+        let pipe = Pipe::new(0);
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        install_submit_hooks(
+            &runtime,
+            21,
+            None,
+            Some(Box::new(move |entry| {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).unwrap();
+                wait_for(|| {
+                    matches!(
+                        *entry.lock_phase(),
+                        OperationPhase::Submitting { stashed: Some(_) }
+                    )
+                });
+            })),
+        );
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let cancel = task.cancellation();
+        let (tx, rx) = channel();
+        let worker = std::thread::spawn(move || task.submit(21, tx));
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+        cancel.cancel();
+        resume_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Submission::Pending);
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 21);
+        assert_eq!(
+            completed.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert_idle(&runtime, &pipe.client);
+    }
+
+    // Case C: cancel() races an inline FILE_SKIP_COMPLETION_PORT_ON_SUCCESS read.
+    {
+        let pipe = Pipe::new(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8);
+        pipe.write(b"fast");
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        install_submit_hooks(
+            &runtime,
+            22,
+            Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).unwrap();
+            })),
+            None,
+        );
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let cancel = task.cancellation();
+        let (tx, rx) = channel();
+        let worker = std::thread::spawn(move || task.submit(22, tx));
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+        cancel.cancel();
+        resume_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap(), Submission::Inline);
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 22);
+        assert_eq!(completed.result().unwrap(), 4);
+        assert_eq!(completed.buffer(), b"fast");
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert_idle(&runtime, &pipe.client);
+    }
+
+    // Case D: cancel() races a synchronous WriteFile failure on a read-only file.
+    {
+        let file = LocalFile::new(false);
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        install_submit_hooks(
+            &runtime,
+            23,
+            Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).unwrap();
+            })),
+            None,
+        );
+        let task = runtime.prepare_write(&file.resource, b"nope", 0).unwrap();
+        let cancel = task.cancellation();
+        let (tx, rx) = channel();
+        let worker = std::thread::spawn(move || task.submit(23, tx));
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+        cancel.cancel();
+        resume_tx.send(()).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("WriteFile"));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_idle(&runtime, &file.resource);
+    }
+}
+
+#[test]
+fn runtime_shutdown_drains_submitting_and_pending_operations_cleanly() {
+    // Part 1: Explicit shutdown while one op is Pending and another is Submitting.
+    {
+        let runtime = IocpRuntime::new().unwrap();
+        let pipe_pending = Pipe::new(0);
+        let pipe_submitting = Pipe::new(0);
+        let pipe_rejected = Pipe::new(0);
+
+        let pending_task = runtime.prepare_read(&pipe_pending.client, 4, 0).unwrap();
+        let (tx_pending, rx_pending) = channel();
+        assert_eq!(
+            pending_task.submit(30, tx_pending).unwrap(),
+            Submission::Pending
+        );
+
+        let prepared_before_shutdown = runtime.prepare_read(&pipe_rejected.client, 4, 0).unwrap();
+
+        let (entered_tx, entered_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        install_submit_hooks(
+            &runtime,
+            31,
+            Some(Box::new(move || {
+                entered_tx.send(()).unwrap();
+                resume_rx.recv_timeout(TIMEOUT).unwrap();
+            })),
+            None,
+        );
+        let submitting_task = runtime.prepare_read(&pipe_submitting.client, 4, 0).unwrap();
+        let (tx_submitting, rx_submitting) = channel();
+        let submit_thread = std::thread::spawn(move || submitting_task.submit(31, tx_submitting));
+        entered_rx.recv_timeout(TIMEOUT).unwrap();
+
+        let shutdown_runtime = Arc::clone(&runtime);
+        let shutdown_thread = std::thread::spawn(move || shutdown_runtime.shutdown());
+        wait_for(|| runtime.core.shutting_down.load(Ordering::Acquire));
+
+        // New preparations and submissions fail closed during/after shutdown.
+        assert!(
+            runtime
+                .prepare_read(&pipe_rejected.client, 4, 0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("shutting down")
+        );
+        let (tx_rejected, rx_rejected) = channel();
+        let rejected_err = prepared_before_shutdown
+            .submit(32, tx_rejected)
+            .unwrap_err();
+        assert!(rejected_err.to_string().contains("shutting down"));
+        assert!(matches!(
+            rx_rejected.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+        assert!(!pipe_rejected.client.has_async_leases());
+
+        // Let the Submitting op proceed; shutdown drains both ops and joins all workers.
+        resume_tx.send(()).unwrap();
+        assert_eq!(submit_thread.join().unwrap().unwrap(), Submission::Pending);
+        shutdown_thread.join().unwrap();
+        assert_eq!(runtime.core.port.load(Ordering::Acquire), 0);
+        assert!(runtime.workers.lock().unwrap().is_empty());
+
+        let completed_pending = receive(&rx_pending);
+        assert_eq!(
+            completed_pending.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        let completed_submitting = receive(&rx_submitting);
+        assert_eq!(
+            completed_submitting.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx_pending.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        assert!(matches!(
+            rx_submitting.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed_pending);
+        drop(completed_submitting);
+        assert_idle(&runtime, &pipe_pending.client);
+        assert_idle(&runtime, &pipe_submitting.client);
+        assert_idle(&runtime, &pipe_rejected.client);
+    }
+
+    // Part 2: Dropping the last Arc<IocpRuntime> while an op is Pending cancels,
+    // drains, joins workers, and closes the IOCP handle cleanly.
+    {
+        let runtime = IocpRuntime::new().unwrap();
+        let pipe = Pipe::new(0);
+        let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+        let (tx, rx) = channel();
+        assert_eq!(task.submit(40, tx).unwrap(), Submission::Pending);
+        let weak = Arc::downgrade(&runtime);
+        drop(runtime);
+        assert!(weak.upgrade().is_none());
+
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 40);
+        assert_eq!(
+            completed.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert!(!pipe.client.has_async_leases());
+        assert!(!pipe.client.has_active_async_io());
+        pipe.client.close().unwrap();
+    }
+}
+
+#[test]
+fn concurrent_submissions_completions_and_cancellations_retire_cleanly() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 24;
+
+    let runtime = IocpRuntime::new().unwrap();
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let mut workers = Vec::with_capacity(THREADS);
+    for worker_index in 0..THREADS {
+        let runtime = Arc::clone(&runtime);
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            let modes = (worker_index % 4) as u8;
+            let pipe = Pipe::new(modes);
+            barrier.wait();
+            for round in 0..ROUNDS {
+                let token = ((worker_index as u64) << 32) | (round as u64);
+                let payload = [
+                    b'a' + (worker_index as u8),
+                    b'0' + ((round % 10) as u8),
+                    b'x',
+                    b'!',
+                ];
+                let task = runtime.prepare_read(&pipe.client, 4, 0).unwrap();
+                let cancel = task.cancellation();
+                let (tx, rx) = channel();
+                match round % 3 {
+                    0 => {
+                        // Ready read (exercises immediate inline / immediate completion packet).
+                        pipe.write(&payload);
+                        let submission = task.submit(token, tx).unwrap();
+                        assert_eq!(
+                            submission,
+                            if modes & 1 == 0 {
+                                Submission::CompletionPacket
+                            } else {
+                                Submission::Inline
+                            }
+                        );
+                        let completed = receive(&rx);
+                        assert_eq!(completed.token(), token);
+                        assert_eq!(completed.result().unwrap(), 4);
+                        assert_eq!(completed.buffer(), &payload);
+                        drop(completed);
+                    }
+                    1 => {
+                        // Pending read completed concurrently by peer write.
+                        let submission = task.submit(token, tx).unwrap();
+                        assert_eq!(submission, Submission::Pending);
+                        pipe.write(&payload);
+                        let completed = receive(&rx);
+                        assert_eq!(completed.token(), token);
+                        assert_eq!(completed.result().unwrap(), 4);
+                        assert_eq!(completed.buffer(), &payload);
+                        drop(completed);
+                    }
+                    _ => {
+                        // Pending read cancelled while other threads submit/complete.
+                        let submission = task.submit(token, tx).unwrap();
+                        assert_eq!(submission, Submission::Pending);
+                        cancel.cancel();
+                        let completed = receive(&rx);
+                        assert_eq!(completed.token(), token);
+                        assert_eq!(
+                            completed.result().unwrap_err().code(),
+                            Some(ERROR_OPERATION_ABORTED)
+                        );
+                        drop(completed);
+                    }
+                }
+                assert!(matches!(
+                    rx.recv_timeout(TIMEOUT),
+                    Err(RecvTimeoutError::Disconnected)
+                ));
+            }
+            assert!(!pipe.client.has_async_leases());
+            assert!(!pipe.client.has_active_async_io());
+            pipe.client.close().unwrap();
+        }));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(runtime.capacity_usage(), CapacityUsage::default());
+    let registry = runtime.core.lock_registry();
+    assert!(registry.entries.is_empty());
+    assert_eq!(registry.active_submits, 0);
 }

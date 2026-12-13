@@ -9,15 +9,15 @@
 use core::ffi::c_void;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
-    OVERLAPPED_0_0,
+    OVERLAPPED_0_0, PostQueuedCompletionStatus,
 };
 use windows::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
 
@@ -314,12 +314,102 @@ impl NativeOperation {
     }
 }
 
-pub struct IocpRuntime {
-    port: usize,
-    registry: Mutex<HashMap<usize, Box<NativeOperation>>>,
+struct StashedCompletion {
+    transferred: u32,
+    error: Option<u32>,
+}
+
+enum OperationPhase {
+    /// `submit()` is executing the native `ReadFile`/`WriteFile` call without
+    /// holding the global registry lock. If an IOCP worker dequeues the packet
+    /// before `submit()` returns, it stashes the completion here.
+    Submitting { stashed: Option<StashedCompletion> },
+    /// `submit()` finished and handed terminal ownership to the IOCP workers.
+    Pending,
+    /// Exclusive ownership of `raw` has been claimed by one thread.
+    Taken,
+}
+
+struct RegisteredOperation {
+    raw: *mut NativeOperation,
+    cancellation: IoCancellation,
+    phase: Mutex<OperationPhase>,
+}
+
+// SAFETY: `raw` points to a heap-allocated `NativeOperation` created via
+// `Box::into_raw`. Exclusive ownership returns via `Box::from_raw` to whichever
+// single thread transitions `phase` to `Taken`. While `Submitting`, only the
+// submitting thread and the OS touch `OVERLAPPED` and the I/O buffer; while
+// `Pending`, only the OS touches them until the IOCP worker claims `Taken`.
+// `IoCancellation::cancel` accesses `OVERLAPPED` only while `control.active` is
+// true, and `reclaim()` clears `control.active` under `control` before
+// reconstructing `Box<NativeOperation>`.
+unsafe impl Send for RegisteredOperation {}
+unsafe impl Sync for RegisteredOperation {}
+
+impl RegisteredOperation {
+    fn lock_phase(&self) -> std::sync::MutexGuard<'_, OperationPhase> {
+        self.phase.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Deactivates cancellation before reconstructing `Box<NativeOperation>` so
+    /// no concurrent `CancelIoEx` call can still be reading `OVERLAPPED`.
+    ///
+    /// # Safety
+    ///
+    /// Must be called at most once, exclusively by the thread that transitioned
+    /// `self.phase` to `OperationPhase::Taken` after the OS is done accessing
+    /// `OVERLAPPED` and the buffer.
+    unsafe fn reclaim(&self) -> Box<NativeOperation> {
+        self.cancellation.0.deactivate();
+        unsafe { Box::from_raw(self.raw) }
+    }
+}
+
+struct RegistryState {
+    entries: HashMap<usize, Arc<RegisteredOperation>>,
+    active_submits: usize,
+    shutting_down: bool,
+}
+
+#[cfg(test)]
+struct SubmitTestHooks {
+    target_token: u64,
+    before_io: Option<Box<dyn FnOnce() + Send>>,
+    after_io: Option<Box<dyn FnOnce(&RegisteredOperation) + Send>>,
+}
+
+struct IocpCore {
+    port: AtomicUsize,
+    registry: Mutex<RegistryState>,
+    idle: Condvar,
     capacity: Arc<Mutex<CapacityUsage>>,
     shutting_down: AtomicBool,
     worker_count: usize,
+    #[cfg(test)]
+    hooks: Mutex<Option<SubmitTestHooks>>,
+}
+
+struct ActiveSubmitGuard<'a> {
+    core: &'a IocpCore,
+}
+
+impl Drop for ActiveSubmitGuard<'_> {
+    fn drop(&mut self) {
+        let mut registry = self.core.lock_registry();
+        registry.active_submits = registry
+            .active_submits
+            .checked_sub(1)
+            .expect("IOCP active submit accounting remains balanced");
+        if registry.entries.is_empty() && registry.active_submits == 0 {
+            self.core.idle.notify_all();
+        }
+    }
+}
+
+pub struct IocpRuntime {
+    core: Arc<IocpCore>,
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 static RUNTIME: LazyLock<IoResult<Arc<IocpRuntime>>> = LazyLock::new(IocpRuntime::new);
@@ -353,38 +443,109 @@ impl IocpRuntime {
         let port =
             unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, None, 0, worker_count as u32) }
                 .map_err(|error| IoError::new(format!("CreateIoCompletionPort failed: {error}")))?;
-        let runtime = Arc::new(Self {
-            port: port.0 as usize,
-            registry: Mutex::new(HashMap::new()),
+        let core = Arc::new(IocpCore {
+            port: AtomicUsize::new(port.0 as usize),
+            registry: Mutex::new(RegistryState {
+                entries: HashMap::new(),
+                active_submits: 0,
+                shutting_down: false,
+            }),
+            idle: Condvar::new(),
             capacity: Arc::new(Mutex::new(CapacityUsage::default())),
             shutting_down: AtomicBool::new(false),
             worker_count,
+            #[cfg(test)]
+            hooks: Mutex::new(None),
         });
+        let mut workers = Vec::with_capacity(worker_count);
         for index in 0..worker_count {
-            let worker = Arc::clone(&runtime);
-            if let Err(error) = std::thread::Builder::new()
+            let worker = Arc::clone(&core);
+            match std::thread::Builder::new()
                 .name(format!("dynwinrt-iocp-completion-{index}"))
                 .spawn(move || worker.completion_loop())
             {
-                runtime.shutting_down.store(true, Ordering::Release);
-                let _ = unsafe { windows::Win32::Foundation::CloseHandle(port) };
-                return Err(IoError::new(format!(
-                    "Failed to create IOCP completion worker: {error}"
-                )));
+                Ok(handle) => workers.push(handle),
+                Err(error) => {
+                    let runtime = Self {
+                        core,
+                        workers: Mutex::new(workers),
+                    };
+                    runtime.shutdown();
+                    return Err(IoError::new(format!(
+                        "Failed to create IOCP completion worker: {error}"
+                    )));
+                }
             }
         }
-        Ok(runtime)
+        Ok(Arc::new(Self {
+            core,
+            workers: Mutex::new(workers),
+        }))
     }
 
     pub fn worker_count(&self) -> usize {
-        self.worker_count
+        self.core.worker_count
     }
 
     pub fn capacity_usage(&self) -> CapacityUsage {
         *self
+            .core
             .capacity
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn shutdown(&self) {
+        let cancellations = {
+            let mut registry = self.core.lock_registry();
+            self.core.shutting_down.store(true, Ordering::Release);
+            registry.shutting_down = true;
+            registry
+                .entries
+                .values()
+                .map(|entry| entry.cancellation.clone())
+                .collect::<Vec<_>>()
+        };
+        for cancellation in cancellations {
+            cancellation.cancel();
+        }
+        {
+            let mut registry = self.core.lock_registry();
+            while !registry.entries.is_empty() || registry.active_submits != 0 {
+                registry = self
+                    .core
+                    .idle
+                    .wait(registry)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+        }
+        let mut guard = self
+            .workers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let workers = std::mem::take(&mut *guard);
+        let port = self.core.port();
+        if !workers.is_empty() && !port.0.is_null() {
+            for _ in 0..workers.len() {
+                let _ = unsafe { PostQueuedCompletionStatus(port, 0, 0, None) };
+            }
+        }
+        let current = std::thread::current().id();
+        let mut joined_all = true;
+        for handle in workers {
+            if handle.thread().id() == current {
+                joined_all = false;
+                continue;
+            }
+            let _ = handle.join();
+        }
+        if joined_all {
+            let raw = self.core.port.swap(0, Ordering::AcqRel);
+            if raw != 0 {
+                let _ =
+                    unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(raw as *mut c_void)) };
+            }
+        }
     }
 
     pub fn prepare_read(
@@ -415,13 +576,16 @@ impl IocpRuntime {
         bytes: &[u8],
         offset: u64,
     ) -> IoResult<PreparedIo> {
+        if self.core.shutting_down.load(Ordering::Acquire) {
+            return Err(IoError::new("IOCP runtime is shutting down"));
+        }
         if resource.cleanup() != Cleanup::CloseHandle {
             return Err(IoError::new(
                 "OVERLAPPED I/O requires a CloseHandle resource",
             ));
         }
         validate_operation_buffer(length)?;
-        let permit = CapacityPermit::acquire(&self.capacity, length)?;
+        let permit = CapacityPermit::acquire(&self.core.capacity, length)?;
         let lease = resource
             .async_lease(Cleanup::CloseHandle)
             .map_err(|error| IoError::new(error.message()))?;
@@ -449,8 +613,73 @@ impl IocpRuntime {
         })
     }
 
+    fn submit(
+        &self,
+        task: PreparedIo,
+        token: u64,
+        completions: Sender<IoCompletion>,
+    ) -> IoResult<Submission> {
+        self.core.submit(task, token, completions)
+    }
+}
+
+impl Drop for IocpRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl IocpCore {
+    fn lock_registry(&self) -> std::sync::MutexGuard<'_, RegistryState> {
+        self.registry
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     fn port(&self) -> HANDLE {
-        HANDLE(self.port as *mut c_void)
+        HANDLE(self.port.load(Ordering::Acquire) as *mut c_void)
+    }
+
+    fn remove_entry(&self, key: usize, expected: &Arc<RegisteredOperation>) {
+        let mut registry = self.lock_registry();
+        let removed = registry.entries.remove(&key);
+        debug_assert!(
+            removed
+                .as_ref()
+                .is_some_and(|entry| Arc::ptr_eq(entry, expected)),
+            "removed IOCP operation must match claimed entry"
+        );
+        if registry.entries.is_empty() && registry.active_submits == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn run_before_io_hook(&self, token: u64) {
+        let hook = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|error| error.into_inner());
+            hooks
+                .as_mut()
+                .filter(|hook| hook.target_token == token)
+                .and_then(|hook| hook.before_io.take())
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn run_after_io_hook(&self, token: u64, entry: &RegisteredOperation) {
+        let hook = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(|error| error.into_inner());
+            hooks
+                .as_mut()
+                .filter(|hook| hook.target_token == token)
+                .and_then(|hook| hook.after_io.take())
+        };
+        if let Some(hook) = hook {
+            hook(entry);
+        }
     }
 
     fn submit(
@@ -462,12 +691,37 @@ impl IocpRuntime {
         if task.cancellation.is_cancelled() {
             return Err(IoError::new("OVERLAPPED operation was aborted"));
         }
+        let _submit_guard = {
+            let mut registry = self.lock_registry();
+            if registry.shutting_down {
+                return Err(IoError::new("IOCP runtime is shutting down"));
+            }
+            registry.active_submits += 1;
+            ActiveSubmitGuard { core: self }
+        };
+
+        let port = self.port.load(Ordering::Acquire);
+        debug_assert!(port != 0);
         let handle = task.storage.lease.raw();
+        task.storage
+            .lease
+            .associate_completion_port(port)
+            .map_err(|error| IoError::new(error.message()))?;
+        let completion_modes = task
+            .storage
+            .lease
+            .completion_modes()
+            .map_err(|error| IoError::new(error.message()))?;
+        if task.cancellation.is_cancelled() {
+            return Err(IoError::new("OVERLAPPED operation was aborted"));
+        }
+
         let mut overlapped = OVERLAPPED::default();
         overlapped.Anonymous.Anonymous = OVERLAPPED_0_0 {
             Offset: task.offset as u32,
             OffsetHigh: (task.offset >> 32) as u32,
         };
+        let cancellation = task.cancellation.clone();
         let mut operation = Box::new(NativeOperation {
             overlapped,
             storage: task.storage,
@@ -475,66 +729,105 @@ impl IocpRuntime {
             token,
             completions,
         });
-        let overlapped_ptr = &mut operation.overlapped as *mut OVERLAPPED;
-        let key = overlapped_ptr as usize;
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        operation
-            .storage
-            .lease
-            .associate_completion_port(self.port)
-            .map_err(|error| IoError::new(error.message()))?;
-        let completion_modes = operation
-            .storage
-            .lease
-            .completion_modes()
-            .map_err(|error| IoError::new(error.message()))?;
-        if registry.contains_key(&key) {
-            return Err(IoError::new("duplicate OVERLAPPED operation address"));
-        }
-        operation.cancellation.0.activate(handle, overlapped_ptr);
         operation.storage.lease.mark_active();
-        registry.insert(key, operation);
-        let operation = registry
-            .get_mut(&key)
-            .expect("operation was just registered");
+        let raw = Box::into_raw(operation);
+        let overlapped_ptr = unsafe { std::ptr::addr_of_mut!((*raw).overlapped) };
+        let (buf_ptr, buf_len, kind) = unsafe {
+            let storage = std::ptr::addr_of_mut!((*raw).storage);
+            (
+                (*storage).buffer.as_mut_ptr(),
+                (*storage).buffer.len(),
+                (*storage).kind,
+            )
+        };
+        let key = overlapped_ptr as usize;
+        let entry = Arc::new(RegisteredOperation {
+            raw,
+            cancellation: cancellation.clone(),
+            phase: Mutex::new(OperationPhase::Submitting { stashed: None }),
+        });
+
+        cancellation.0.activate(handle, overlapped_ptr);
+        {
+            let mut registry = self.lock_registry();
+            let reject = if registry.shutting_down {
+                Some(IoError::new("IOCP runtime is shutting down"))
+            } else if cancellation.is_cancelled() {
+                Some(IoError::new("OVERLAPPED operation was aborted"))
+            } else if registry.entries.contains_key(&key) {
+                Some(IoError::new("duplicate OVERLAPPED operation address"))
+            } else if registry.entries.try_reserve(1).is_err() {
+                Some(IoError::new("Unable to register OVERLAPPED operation"))
+            } else {
+                None
+            };
+            if let Some(error) = reject {
+                drop(registry);
+                let mut operation = unsafe { entry.reclaim() };
+                operation.deactivate();
+                return Err(error);
+            }
+            registry.entries.insert(key, Arc::clone(&entry));
+        }
+
+        #[cfg(test)]
+        self.run_before_io_hook(token);
+
         let result = unsafe {
-            match operation.storage.kind {
+            match kind {
                 IoKind::Read => ReadFile(
                     HANDLE(handle as *mut c_void),
-                    Some(operation.storage.buffer.as_mut_slice()),
+                    Some(std::slice::from_raw_parts_mut(buf_ptr, buf_len)),
                     None,
                     Some(overlapped_ptr),
                 ),
                 IoKind::Write => WriteFile(
                     HANDLE(handle as *mut c_void),
-                    Some(operation.storage.buffer.as_slice()),
+                    Some(std::slice::from_raw_parts(buf_ptr, buf_len)),
                     None,
                     Some(overlapped_ptr),
                 ),
             }
         };
+
+        #[cfg(test)]
+        self.run_after_io_hook(token, &entry);
+
         let error = result.err().map(|error| win32_error_code(&error));
         if let Some(error) = error.filter(|error| *error != ERROR_IO_PENDING) {
-            let mut operation = registry
-                .remove(&key)
-                .expect("failed operation was registered");
-            drop(registry);
-            if is_read_eof(operation.storage.kind, error) {
+            let stashed = {
+                let mut phase = entry.lock_phase();
+                match std::mem::replace(&mut *phase, OperationPhase::Taken) {
+                    OperationPhase::Submitting { stashed } => stashed,
+                    OperationPhase::Pending | OperationPhase::Taken => {
+                        unreachable!("only submit() exits Submitting")
+                    }
+                }
+            };
+            debug_assert!(
+                stashed.is_none(),
+                "synchronous ReadFile/WriteFile failure must not queue an IOCP packet"
+            );
+            self.remove_entry(key, &entry);
+            let mut operation = unsafe { entry.reclaim() };
+            if let Some(completed) = stashed {
+                operation.deliver(completed.transferred, completed.error);
+                return Ok(Submission::CompletionPacket);
+            }
+            if is_read_eof(kind, error) {
                 operation.deliver(0, None);
                 return Ok(Submission::Inline);
             }
             operation.deactivate();
             return Err(IoError::native(
-                match operation.storage.kind {
+                match kind {
                     IoKind::Read => "ReadFile",
                     IoKind::Write => "WriteFile",
                 },
                 error,
             ));
         }
+
         if error.is_none() && completion_modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS != 0 {
             let mut transferred = 0;
             let result = unsafe {
@@ -545,27 +838,64 @@ impl IocpRuntime {
                     false,
                 )
             };
-            let error = result.err().map(|error| win32_error_code(&error));
-            let operation = registry
-                .remove(&key)
-                .expect("inline operation was registered");
-            drop(registry);
-            operation.deliver(transferred, error);
+            let overlapped_error = result.err().map(|error| win32_error_code(&error));
+            let stashed = {
+                let mut phase = entry.lock_phase();
+                match std::mem::replace(&mut *phase, OperationPhase::Taken) {
+                    OperationPhase::Submitting { stashed } => stashed,
+                    OperationPhase::Pending | OperationPhase::Taken => {
+                        unreachable!("only submit() exits Submitting")
+                    }
+                }
+            };
+            debug_assert!(
+                stashed.is_none(),
+                "FILE_SKIP_COMPLETION_PORT_ON_SUCCESS inline success must not queue an IOCP packet"
+            );
+            self.remove_entry(key, &entry);
+            let operation = unsafe { entry.reclaim() };
+            if let Some(completed) = stashed {
+                operation.deliver(completed.transferred, completed.error);
+                return Ok(Submission::CompletionPacket);
+            }
+            operation.deliver(transferred, overlapped_error);
             return Ok(Submission::Inline);
         }
-        let operation = registry
-            .get(&key)
-            .expect("submitted operation remains registered");
-        if operation.cancellation.is_cancelled() {
-            // A request may have raced activation before ReadFile/WriteFile
-            // actually submitted the operation. Retry once after submission.
-            operation.cancellation.cancel();
-        }
-        Ok(if error.is_some() {
+
+        let submission = if error.is_some() {
             Submission::Pending
         } else {
             Submission::CompletionPacket
-        })
+        };
+        let stashed = {
+            let mut phase = entry.lock_phase();
+            match &mut *phase {
+                OperationPhase::Submitting { stashed } => {
+                    if let Some(completed) = stashed.take() {
+                        *phase = OperationPhase::Taken;
+                        Some(completed)
+                    } else {
+                        *phase = OperationPhase::Pending;
+                        None
+                    }
+                }
+                OperationPhase::Pending | OperationPhase::Taken => {
+                    unreachable!("only submit() exits Submitting")
+                }
+            }
+        };
+        if let Some(completed) = stashed {
+            self.remove_entry(key, &entry);
+            let operation = unsafe { entry.reclaim() };
+            operation.deliver(completed.transferred, completed.error);
+            return Ok(submission);
+        }
+        if cancellation.is_cancelled() || self.shutting_down.load(Ordering::Acquire) {
+            // A cancel() or shutdown() may have raced activation before
+            // ReadFile/WriteFile submitted the IRP. Retry cancellation once.
+            cancellation.cancel();
+        }
+        Ok(submission)
     }
 
     fn completion_loop(self: &Arc<Self>) {
@@ -593,20 +923,42 @@ impl IocpRuntime {
                 }
                 continue;
             }
-            let operation = self
-                .registry
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&(overlapped as usize));
-            if let Some(operation) = operation {
-                operation.deliver(
-                    transferred,
-                    result.err().map(|error| win32_error_code(&error)),
-                );
-            } else {
+            let key = overlapped as usize;
+            let error = result.err().map(|error| win32_error_code(&error));
+            let entry = self.lock_registry().entries.get(&key).cloned();
+            let Some(entry) = entry else {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] ignored completion for unknown OVERLAPPED {overlapped:p}"
                 );
+                continue;
+            };
+            let claimed = {
+                let mut phase = entry.lock_phase();
+                match &mut *phase {
+                    OperationPhase::Submitting { stashed } => {
+                        debug_assert!(
+                            stashed.is_none(),
+                            "duplicate IOCP completion packet while Submitting"
+                        );
+                        *stashed = Some(StashedCompletion { transferred, error });
+                        false
+                    }
+                    OperationPhase::Pending => {
+                        *phase = OperationPhase::Taken;
+                        true
+                    }
+                    OperationPhase::Taken => {
+                        crate::diagnostics::stderr_ln!(
+                            "[dynwinrt] ignored duplicate completion for OVERLAPPED {overlapped:p}"
+                        );
+                        false
+                    }
+                }
+            };
+            if claimed {
+                self.remove_entry(key, &entry);
+                let operation = unsafe { entry.reclaim() };
+                operation.deliver(transferred, error);
             }
         }
     }

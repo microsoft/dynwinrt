@@ -992,6 +992,7 @@ impl CallPlan {
                             parameter.spec.nullable,
                             Cleanup::None,
                             None,
+                            None,
                         )
                         .map_err(err)?;
                     }
@@ -1002,6 +1003,7 @@ impl CallPlan {
                         &args[parameter.input_index.expect("input parameter")],
                         parameter.spec.nullable,
                         Cleanup::None,
+                        None,
                         None,
                     )
                     .map_err(err)?;
@@ -1321,12 +1323,17 @@ impl CallPlan {
                         .get(index)
                         .and_then(|slot| *slot)
                         .map(|guard_index| *resource_guards[guard_index]);
+                    let aggregate_pointer = aggregate_by_arg
+                        .get(index)
+                        .and_then(|slot| *slot)
+                        .map(|guard_index| aggregate_guards[guard_index].as_ptr().cast_mut());
                     slots[parameter_index] = Some(value_to_abi(
                         parameter.spec.typ,
                         &args[index],
                         parameter.spec.nullable,
                         parameter.spec.resource_cleanup,
                         resource_bits,
+                        aggregate_pointer,
                     )?);
                 }
             }
@@ -1375,12 +1382,17 @@ impl CallPlan {
                         .get(input_index)
                         .and_then(|slot| *slot)
                         .map(|guard_index| *resource_guards[guard_index]);
+                    let aggregate_pointer = aggregate_by_arg
+                        .get(input_index)
+                        .and_then(|slot| *slot)
+                        .map(|guard_index| aggregate_guards[guard_index].as_ptr().cast_mut());
                     value_to_abi(
                         parameter.spec.typ,
                         &args[input_index],
                         parameter.spec.nullable,
                         parameter.spec.resource_cleanup,
                         resource_bits,
+                        aggregate_pointer,
                     )?
                 } else {
                     parameter.spec.typ.default_abi_value()
@@ -1394,44 +1406,23 @@ impl CallPlan {
             cleanup: InlineSlice::filled_with(self.output_count, || Cleanup::None),
         };
         debug_assert_eq!(output_storage.values.as_slice().len(), self.output_count);
-        let mut output_pointers = InlineSlice::<*mut c_void, INLINE_WIN32_OUTPUTS>::filled_with(
-            self.output_count,
-            std::ptr::null_mut,
-        );
-        for (dst, value) in output_pointers
-            .as_mut_slice()
-            .iter_mut()
-            .zip(output_storage.values.as_mut_slice().iter_mut())
-        {
-            *dst = value.as_mut_out_ptr();
-        }
-        let output_pointers_slice = output_pointers.as_slice();
-
-        let mut ffi_args = InlineWin32FfiArgs::with_capacity(self.parameters.len());
-        for (index, parameter) in self.parameters.iter().enumerate() {
-            if let Some(output_index) = parameter.output_index {
-                ffi_args.push(arg(&output_pointers_slice[output_index]));
-            } else if self.has_aggregates
-                && let Some(expected) = &self.parameter_aggregates[index]
-            {
-                let input_index = parameter.input_index.expect("aggregate input index");
-                let Value::Aggregate { layout, pointer } = &args[input_index] else {
-                    return Err(invalid_argument(
-                        "flat Win32 argument does not match native aggregate",
-                    ));
-                };
-                if layout != expected || pointer.is_null() {
-                    return Err(invalid_argument(
-                        "flat Win32 native aggregate identity mismatch",
-                    ));
+        if self.has_aggregates {
+            for (index, parameter) in self.parameters.iter().enumerate() {
+                if parameter.output_index.is_none()
+                    && let Some(expected) = &self.parameter_aggregates[index]
+                {
+                    let input_index = parameter.input_index.expect("aggregate input index");
+                    let Value::Aggregate { layout, pointer } = &args[input_index] else {
+                        return Err(invalid_argument(
+                            "flat Win32 argument does not match native aggregate",
+                        ));
+                    };
+                    if layout != expected || pointer.is_null() {
+                        return Err(invalid_argument(
+                            "flat Win32 native aggregate identity mismatch",
+                        ));
+                    }
                 }
-                ffi_args.push(Arg::new(unsafe { &*pointer.cast::<u8>() }));
-            } else {
-                ffi_args.push(abi_arg(
-                    input_storage_slice[index]
-                        .as_ref()
-                        .expect("input parameter has ABI storage"),
-                ));
             }
         }
 
@@ -1465,6 +1456,65 @@ impl CallPlan {
                         resource_guards[index].close()
                     })?;
                 }
+            }
+        }
+
+        // Refresh AggregatePointer ABI slots from the held guards after any
+        // `prepare_with_owned_cleanup` mutations complete so pointer provenance
+        // remains strictly valid across the native call.
+        if !aggregate_guards.is_empty() {
+            let slots = input_storage.as_mut_slice();
+            let out_slots = output_storage.values.as_mut_slice();
+            for (parameter_index, parameter) in self.parameters.iter().enumerate() {
+                if let Some(input_index) = parameter.input_index
+                    && let Some(guard_index) = aggregate_by_arg[input_index]
+                {
+                    debug_assert!(
+                        self.parameter_pointees[parameter_index].is_none()
+                            || !aggregate_guards[guard_index].has_pending_raw_cleanup()
+                    );
+                    let pointer = aggregate_guards[guard_index].as_mut_ptr();
+                    if let Some(slot) = slots[parameter_index].as_mut() {
+                        *slot = AbiValue::Pointer(pointer);
+                    }
+                    if parameter.spec.direction == Direction::InOut
+                        && let Some(output_index) = parameter.output_index
+                    {
+                        out_slots[output_index] = AbiValue::Pointer(pointer);
+                    }
+                }
+            }
+        }
+        let input_storage_slice = input_storage.as_slice();
+        let mut output_pointers = InlineSlice::<*mut c_void, INLINE_WIN32_OUTPUTS>::filled_with(
+            self.output_count,
+            std::ptr::null_mut,
+        );
+        for (dst, value) in output_pointers
+            .as_mut_slice()
+            .iter_mut()
+            .zip(output_storage.values.as_mut_slice().iter_mut())
+        {
+            *dst = value.as_mut_out_ptr();
+        }
+        let output_pointers_slice = output_pointers.as_slice();
+
+        let mut ffi_args = InlineWin32FfiArgs::with_capacity(self.parameters.len());
+        for (index, parameter) in self.parameters.iter().enumerate() {
+            if let Some(output_index) = parameter.output_index {
+                ffi_args.push(arg(&output_pointers_slice[output_index]));
+            } else if self.has_aggregates && self.parameter_aggregates[index].is_some() {
+                let input_index = parameter.input_index.expect("aggregate input index");
+                let Value::Aggregate { pointer, .. } = &args[input_index] else {
+                    unreachable!("validated native aggregate");
+                };
+                ffi_args.push(Arg::new(unsafe { &*pointer.cast::<u8>() }));
+            } else {
+                ffi_args.push(abi_arg(
+                    input_storage_slice[index]
+                        .as_ref()
+                        .expect("input parameter has ABI storage"),
+                ));
             }
         }
         let ffi_args_slice = ffi_args.as_slice();
@@ -2197,6 +2247,7 @@ fn value_to_abi(
     nullable: bool,
     resource_cleanup: Cleanup,
     resource_bits: Option<usize>,
+    aggregate_pointer: Option<*mut c_void>,
 ) -> Result<AbiValue> {
     let mismatch = || invalid_argument(&format!("flat Win32 argument does not match {typ:?}"));
     Ok(match (typ, value) {
@@ -2214,7 +2265,12 @@ fn value_to_abi(
         (Type::Pointer, Value::Pointer(value)) if nullable || !value.is_null() => {
             AbiValue::Pointer(*value)
         }
-        (Type::Pointer, Value::AggregatePointer(value)) => AbiValue::Pointer(value.pointer()),
+        (Type::Pointer, Value::AggregatePointer(_)) => {
+            let pointer = aggregate_pointer.ok_or_else(|| {
+                invalid_argument("native aggregate buffer has no active storage lock")
+            })?;
+            AbiValue::Pointer(pointer)
+        }
         (Type::FunctionPointer, Value::FunctionPointer(value)) if nullable || *value != 0 => {
             AbiValue::Pointer(*value as *mut c_void)
         }

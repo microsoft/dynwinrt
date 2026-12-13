@@ -748,9 +748,30 @@ test('Win32 by-value aggregate and explicit subsystem plans call real exports', 
   pointBytes.writeInt32LE(5, 0)
   pointBytes.writeInt32LE(7, 4)
   const point = DynWin32.createNativeStruct(descriptor, pointBytes)
+  const rectLayout = {
+    size: 16,
+    alignment: 4,
+    fields: [
+      { name: 'left', offset: 0, count: 1, type: { kind: 'i32' } },
+      { name: 'top', offset: 4, count: 1, type: { kind: 'i32' } },
+      { name: 'right', offset: 8, count: 1, type: { kind: 'i32' } },
+      { name: 'bottom', offset: 12, count: 1, type: { kind: 'i32' } },
+    ],
+  }
+  const rectDescriptor = JSON.stringify({
+    name: 'Tests.RECT',
+    kind: 'struct',
+    x86: rectLayout,
+    x64: rectLayout,
+    arm64: rectLayout,
+  })
   const rect = Buffer.alloc(16)
   rect.writeInt32LE(10, 8)
   rect.writeInt32LE(10, 12)
+  const rectStruct = DynWin32.createNativeStruct(rectDescriptor, rect)
+  const rectPointer = DynWin32.nativeStruct(rectStruct, rectDescriptor)
+  const rectAddress = DynWin32Unsafe.pointerAddress(rectPointer)
+  t.true(rectAddress > 0n && rectAddress % 8n === 0n)
   const contains = DynWin32Function.bind({
     dll: 'user32.dll',
     entryPoint: 'PtInRect',
@@ -763,6 +784,11 @@ test('Win32 by-value aggregate and explicit subsystem plans call real exports', 
   t.true(
     DynWin32.toBoolean(
       contains.invoke([DynWin32.dataPointer(rect), DynWin32.nativeStructValue(point, descriptor)]).returnValue!,
+    ),
+  )
+  t.true(
+    DynWin32.toBoolean(
+      contains.invoke([rectPointer, DynWin32.nativeStructValue(point, descriptor)]).returnValue!,
     ),
   )
   const context = DynWin32.initializeWinsock()

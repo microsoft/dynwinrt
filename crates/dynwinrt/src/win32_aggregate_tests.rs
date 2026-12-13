@@ -823,3 +823,89 @@ fn undescribed_aggregate_calls_keep_the_legacy_registration_path() {
     assert_eq!(owned, [true; 2]);
     assert_eq!(counts, [(1, 1); 2]);
 }
+
+#[test]
+fn aggregate_lease_guards_pointer_access_and_blocks_concurrent_mutations() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let layout = NativeAggregatePointerLayout::new(
+        "Tests.LeaseGuard".into(),
+        16,
+        8,
+        vec![AggregateResultField {
+            name: "value".into(),
+            offset: 0,
+            typ: Type::U32,
+            cleanup: Cleanup::None,
+        }],
+    )
+    .unwrap();
+    let buffer = NativeAggregateBuffer::new(layout, None).unwrap();
+
+    let mut lease = buffer.lease();
+    assert!(buffer.try_lease().is_none());
+    let read_ptr = lease.as_ptr();
+    let write_ptr = lease.as_mut_ptr().unwrap();
+    assert_eq!(read_ptr as usize % 8, 0);
+    assert_eq!(read_ptr, write_ptr.cast_const());
+    unsafe { write_ptr.cast::<u32>().write(0x1122_3344) };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let writer_buffer = Arc::clone(&buffer);
+    let writer = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        writer_buffer
+            .write(0, &0x5566_7788u32.to_ne_bytes())
+            .unwrap();
+        finished_tx.send(()).unwrap();
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(
+        finished_rx.recv_timeout(Duration::from_millis(50)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(unsafe { read_ptr.cast::<u32>().read() }, 0x1122_3344);
+
+    drop(lease);
+    finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    writer.join().unwrap();
+    assert_eq!(u32::from_ne_bytes(buffer.read(0).unwrap()), 0x5566_7788);
+    assert!(buffer.try_lease().is_some());
+}
+
+#[test]
+fn aggregate_lease_rejects_writable_pointer_while_raw_cleanup_is_pending() {
+    outcome_tests::reset();
+    let layout = layout();
+    let buffer = NativeAggregateBuffer::new(Arc::clone(&layout), None).unwrap();
+    outcome_tests::fail_decode(ResultTarget::AggregateField {
+        parameter: 0,
+        field: 1,
+    });
+    assert!(
+        unsafe { planned(layout).invoke(&[Value::AggregatePointer(Arc::clone(&buffer))]) }.is_err()
+    );
+    let handles = WRITTEN.get();
+
+    {
+        let mut lease = buffer.lease();
+        assert_eq!(lease.as_ptr() as usize % 8, 0);
+        let error = lease.as_mut_ptr().unwrap_err();
+        assert!(
+            error.message().contains("owned result awaits cleanup"),
+            "{error:?}"
+        );
+    }
+
+    buffer.prepare().unwrap();
+    for handle in handles {
+        assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
+    }
+    {
+        let mut lease = buffer.lease();
+        assert_eq!(lease.as_mut_ptr().unwrap(), lease.as_ptr().cast_mut());
+    }
+}
