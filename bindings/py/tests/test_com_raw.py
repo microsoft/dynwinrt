@@ -1260,8 +1260,10 @@ def test_raw_struct_and_union_layouts_and_live_by_value_invocation():
     with pytest.raises(ValueError):
         u_layout.create_value("missing_field")
 
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+
     # Live native COM vtable invocation exercising `to_com_type()` / `by_value_type()`
-    # for BOTH raw structs and complete raw unions!
+    # for raw structs (and complete raw unions on non-ARM64 where by-value unions are enabled).
     class _RawPoint(ctypes.Structure):
         _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
 
@@ -1274,14 +1276,17 @@ def test_raw_struct_and_union_layouts_and_live_by_value_invocation():
     ECHO_POINT_FN = ctypes.WINFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, _RawPoint, ctypes.POINTER(_RawPoint))
     ECHO_UNION_FN = ctypes.WINFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, _RawNumberUnion, ctypes.POINTER(_RawNumberUnion))
 
+    vtbl_fields: list[tuple[str, Any]] = [
+        ("QueryInterface", QI_FN),
+        ("AddRef", ADDREF_FN),
+        ("Release", RELEASE_FN),
+        ("EchoPoint", ECHO_POINT_FN),
+    ]
+    if not is_arm64:
+        vtbl_fields.append(("EchoUnion", ECHO_UNION_FN))
+
     class _RawVtbl(ctypes.Structure):
-        _fields_ = [
-            ("QueryInterface", QI_FN),
-            ("AddRef", ADDREF_FN),
-            ("Release", RELEASE_FN),
-            ("EchoPoint", ECHO_POINT_FN),
-            ("EchoUnion", ECHO_UNION_FN),
-        ]
+        _fields_ = vtbl_fields
 
     class _RawObj(ctypes.Structure):
         _fields_ = [("lpVtbl", ctypes.POINTER(_RawVtbl))]
@@ -1319,13 +1324,15 @@ def test_raw_struct_and_union_layouts_and_live_by_value_invocation():
                 u_out.contents.as_u64 = u_in.as_u64 ^ 0xFF
                 return 0
 
-            vtbl = _RawVtbl(
+            vtbl_args: list[Any] = [
                 QI_FN(qi),
                 ADDREF_FN(addref),
                 RELEASE_FN(release),
                 ECHO_POINT_FN(echo_point),
-                ECHO_UNION_FN(echo_union),
-            )
+            ]
+            if not is_arm64:
+                vtbl_args.append(ECHO_UNION_FN(echo_union))
+            vtbl = _RawVtbl(*vtbl_args)
             obj = _RawObj(ctypes.pointer(vtbl))
 
             iface = DynComInterface.register_iunknown("Tests.IRawAggregateEcho", iid)
@@ -1335,24 +1342,38 @@ def test_raw_struct_and_union_layouts_and_live_by_value_invocation():
                 .add_out(s_map.by_value_type())
                 .hresult()
             )
-            sig_u = (
-                DynComMethodSig()
-                .add_in(u_layout.to_com_type())
-                .add_out(u_layout.by_value_type())
-                .hresult()
-            )
-            iface = iface.add_method_at(3, "EchoPoint", sig_pt).add_method_at(4, "EchoUnion", sig_u)
+            iface = iface.add_method_at(3, "EchoPoint", sig_pt)
+            if is_arm64:
+                with pytest.raises(
+                    ValueError,
+                    match="Raw ARM64 by-value unions are compile-validated but disabled",
+                ):
+                    u_layout.to_com_type()
+                with pytest.raises(
+                    ValueError,
+                    match="Raw ARM64 by-value unions are compile-validated but disabled",
+                ):
+                    u_layout.by_value_type()
+            else:
+                sig_u = (
+                    DynComMethodSig()
+                    .add_in(u_layout.to_com_type())
+                    .add_out(u_layout.by_value_type())
+                    .hresult()
+                )
+                iface = iface.add_method_at(4, "EchoUnion", sig_u)
 
             with borrow_com_pointer(ctypes.addressof(obj), iid) as recv:
                 out_pt = iface.method(3).invoke(recv, [val])
                 assert out_pt is not None
                 assert struct.unpack("<ii", s_map.read_value_bytes(out_pt)) == (12, -23)
 
-                out_u = iface.method(4).invoke(recv, [u_val])
-                assert out_u is not None
-                assert struct.unpack("<Q", u_layout.read_value_bytes(out_u)) == (
-                    0x0102030405060708 ^ 0xFF,
-                )
+                if not is_arm64:
+                    out_u = iface.method(4).invoke(recv, [u_val])
+                    assert out_u is not None
+                    assert struct.unpack("<Q", u_layout.read_value_bytes(out_u)) == (
+                        0x0102030405060708 ^ 0xFF,
+                    )
             assert ref_count[0] == 1
 
     _run_in_thread(vtable_worker)

@@ -694,6 +694,59 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-python-arm64:
+    if: needs.changes.outputs.docs_only == 'false'
+    needs: [changes]
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify native ARM64 host
+        shell: pwsh
+        run: |
+          $hostArchitecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          if ($hostArchitecture -ne 'Arm64') {
+            throw "Native ARM64 Python build requires a native Arm64 host, found $hostArchitecture"
+          }
+          Write-Host "Native ARM64 Python build host: $hostArchitecture"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust-release-arm64-python
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: arm64
+          cache: pip
+      - name: Verify native ARM64 Python runtime
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -c "import platform, struct, sys; assert platform.machine().lower() in ('arm64', 'aarch64'), platform.machine(); assert struct.calcsize('P') == 8; assert sys.version_info[:2] == (3, 12), sys.version_info; print('Native ARM64 Python:', sys.version, platform.machine(), sys.executable)"
+      - name: Build production ARM64 Python binding
+        working-directory: bindings/py
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install "maturin>=1.11,<2" --quiet
+          Remove-Item ..\..\artifacts\python-arm64 -Recurse -Force -ErrorAction SilentlyContinue
+          python -m maturin build --release --locked --quiet --interpreter python --target aarch64-pc-windows-msvc `
+            --out ..\..\artifacts\python-arm64\payload
+          $wheels = @(Get-ChildItem ..\..\artifacts\python-arm64\payload -Filter *.whl -File)
+          if ($wheels.Count -ne 1) {
+            throw "Expected exactly one ARM64 Python wheel, found $($wheels.Count)"
+          }
+          ..\..\eng\ci\artifact.ps1 -Mode Write -Path ..\..\artifacts\python-arm64 `
+            -Kind python -Architecture arm64 -Profile release -PythonAbi cp312
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-python-arm64
+          path: artifacts\python-arm64
+          if-no-files-found: error
+          retention-days: 7
+
   # Production E2E never waits for the ARM64 lane or the Rust test jobs.
   e2e-runtime:
     if: needs.changes.outputs.docs_only == 'false'
@@ -1090,7 +1143,7 @@ jobs:
 
   e2e-arm64:
     if: needs.changes.outputs.docs_only == 'false'
-    needs: [changes, build-arm64]
+    needs: [changes, build-arm64, build-python-arm64]
     runs-on: windows-11-arm
     timeout-minutes: 30
     steps:
@@ -1114,6 +1167,16 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           node -e "if (process.arch !== 'arm64') { throw new Error('Expected native arm64 Node.js, got ' + process.arch) } console.log('Native ARM64 Node.js:', process.version, process.arch, process.execPath)"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          architecture: arm64
+          cache: pip
+      - name: Verify native ARM64 Python runtime
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -c "import platform, struct, sys; assert platform.machine().lower() in ('arm64', 'aarch64'), platform.machine(); assert struct.calcsize('P') == 8; assert sys.version_info[:2] == (3, 12), sys.version_info; print('Native ARM64 Python:', sys.version, platform.machine(), sys.executable)"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-codegen-arm64
@@ -1122,15 +1185,38 @@ jobs:
         with:
           name: ci-js-arm64
           path: artifacts\js-arm64
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-python-arm64
+          path: artifacts\python-arm64
       - name: Verify production ARM64 input artifacts
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\codegen-arm64 -Kind codegen -Architecture arm64
           .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\js-arm64 -Kind js -Architecture arm64
+          .\eng\ci\artifact.ps1 -Mode Verify -Path artifacts\python-arm64 -Kind python -Architecture arm64 -Profile release -PythonAbi cp312
           Copy-Item artifacts\js-arm64\payload bindings\js\dist -Recurse
           node bindings\js\scripts\verify-runtime-artifact.mjs bindings\js\dist
           "DYNWINRT_CODEGEN=$((Resolve-Path artifacts\codegen-arm64\payload\dynwinrt-codegen.exe).Path)" >> $env:GITHUB_ENV
+      - name: Cache Pyright compiler
+        id: pyright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\decl-pyright
+          key: decl-pyright-windows-1.1.408
+      - name: Configure pyright for E2E type checks
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $pyrightDir = Join-Path $env:RUNNER_TEMP 'decl-pyright'
+          $pyrightPath = Join-Path $pyrightDir 'node_modules\.bin\pyright.cmd'
+          if (-not (Test-Path -LiteralPath $pyrightPath -PathType Leaf)) {
+            npm install --prefix $pyrightDir --no-save --ignore-scripts --no-package-lock pyright@1.1.408
+          }
+          $pyright = (Resolve-Path -LiteralPath $pyrightPath).Path
+          "DYNWINRT_PYRIGHT=$pyright" >> $env:GITHUB_ENV
+          "DYNWINRT_REQUIRE_PYRIGHT=1" >> $env:GITHUB_ENV
       - name: Cache Win32 metadata
         id: win32-metadata-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1169,11 +1255,34 @@ jobs:
       - name: Test generated JS collection factories
         working-directory: bindings/js
         run: npm run test:collection-factories
+      - name: Install prebuilt Python binding
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m venv bindings\py\.venv
+          $python = '.\bindings\py\.venv\Scripts\python.exe'
+          & $python -m pip install pytest "mypy>=1.13,<2" "coverage>=7.15,<8" --quiet
+          $wheels = @(Get-ChildItem artifacts\python-arm64\payload -Filter *.whl -File)
+          if ($wheels.Count -ne 1) { throw 'Expected exactly the verified CPython 3.12 arm64 wheel' }
+          & $python -m pip install $wheels[0].FullName --no-deps --no-index --quiet
+      - name: Check prebuilt Python native imports
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $native = @(Get-ChildItem bindings\py\.venv\Lib\site-packages\dynwinrt -Filter *.pyd -File)
+          if ($native.Count -ne 1) { throw 'Expected exactly one installed production Python extension' }
+          node bindings\js\scripts\check-ui-helper-imports.mjs $native[0].FullName
+      - name: Test Python binding
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          .\bindings\py\.venv\Scripts\python.exe -m pytest bindings\py\tests -q
+          .\bindings\py\.venv\Scripts\python.exe bindings\py\tests\run_stubtest.py dynwinrt --allowlist bindings\py\stubtest_allowlist.txt --ignore-disjoint-bases
       - name: Run ARM64 E2E tests
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32
+          .\tests\e2e\e2e_test.ps1 -SkipBuild -Codegen $env:DYNWINRT_CODEGEN -Lang ts,com,win32,py,com-py
 
   # Stable check identities also complete on intentional documentation-only skips.
   test:
@@ -1212,6 +1321,7 @@ jobs:
         build-bindings-x64,
         build-js-test-hooks,
         build-arm64,
+        build-python-arm64,
         e2e-runtime,
         e2e-python-codegen,
         e2e-native,
@@ -1223,9 +1333,9 @@ jobs:
       - name: Require all E2E lanes
         env:
           NEEDS: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: changes,format,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
+          REQUIRED_JOBS: changes,format,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,build-python-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          DOCS_SKIPPABLE_JOBS: build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
+          DOCS_SKIPPABLE_JOBS: build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,build-python-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
         run: |
           .\eng\ci\assert-success.ps1 -NeedsJson $env:NEEDS -RequiredJobs ($env:REQUIRED_JOBS -split ',') `
             -DocsOnly $env:DOCS_ONLY -SkippableJobs ($env:DOCS_SKIPPABLE_JOBS -split ',')
@@ -1341,6 +1451,7 @@ jobs:
         build-bindings-x64,
         build-js-test-hooks,
         build-arm64,
+        build-python-arm64,
         e2e-runtime,
         e2e-python-codegen,
         e2e-native,
@@ -1355,9 +1466,9 @@ jobs:
       - name: Require every Build job
         env:
           NEEDS: ${{ toJSON(needs) }}
-          REQUIRED_JOBS: changes,format,test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64,e2e,dynwinrt,dynwinrt-codegen
+          REQUIRED_JOBS: changes,format,test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,test,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,build-python-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64,e2e,dynwinrt,dynwinrt-codegen
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
-          DOCS_SKIPPABLE_JOBS: test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
+          DOCS_SKIPPABLE_JOBS: test-rust-core,test-rust-codegen-lib,test-rust-codegen-tests,test-census,test-native-collections,build-codegen-x64,build-bindings-x64,build-js-test-hooks,build-arm64,build-python-arm64,e2e-runtime,e2e-python-codegen,e2e-native,e2e-arm64
         run: |
           .\eng\ci\assert-success.ps1 -NeedsJson $env:NEEDS -RequiredJobs ($env:REQUIRED_JOBS -split ',') `
             -DocsOnly $env:DOCS_ONLY -SkippableJobs ($env:DOCS_SKIPPABLE_JOBS -split ',')
