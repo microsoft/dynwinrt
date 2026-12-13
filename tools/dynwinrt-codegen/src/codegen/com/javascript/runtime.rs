@@ -198,11 +198,41 @@ function _implementCom(ctor, iidObj, handlers, additional) {{\n\
         identity.release();\n\
     }}\n\
 }}\n\
+function _registerDisposable(ctor) {{\n\
+    if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {{\n\
+        Object.defineProperty(ctor.prototype, Symbol.dispose, {{\n\
+            value() {{ this.dispose(); }},\n\
+            writable: true,\n\
+            enumerable: false,\n\
+            configurable: true,\n\
+        }});\n\
+    }}\n\
+}}\n\
+function _unwrapNativeStruct(value) {{\n\
+    return value !== null && typeof value === 'object' && '_struct' in value ? value._struct : value;\n\
+}}\n\
+function _unwrapNativeStructArray(value) {{\n\
+    return value !== null && typeof value === 'object' && '_array' in value ? value._array : value;\n\
+}}\n\
+function _unwrapNativeUnion(value) {{\n\
+    return value !== null && typeof value === 'object' && '_union' in value ? value._union : value;\n\
+}}\n\
+function _nonHwndHandleValue(value) {{\n\
+    if (typeof value !== 'bigint' && typeof value !== 'number') {{\n\
+        throw new TypeError('Handle value must be a bigint or number; Buffer/Uint8Array is only accepted for HWND');\n\
+    }}\n\
+    return DynCom.handleValue(value);\n\
+}}\n\
 exports._coCreateOwned = _coCreateOwned;\n\
 exports._abortPendingOwned = _abortPendingOwned;\n\
 exports._claimOwnedOrCast = _claimOwnedOrCast;\n\
 exports._fromNativeCast = _fromNativeCast;\n\
 exports._registerComClass = _registerComClass;\n\
+exports._registerDisposable = _registerDisposable;\n\
+exports._unwrapNativeStruct = _unwrapNativeStruct;\n\
+exports._unwrapNativeStructArray = _unwrapNativeStructArray;\n\
+exports._unwrapNativeUnion = _unwrapNativeUnion;\n\
+exports._nonHwndHandleValue = _nonHwndHandleValue;\n\
 exports._createLazyInterface = _createLazyInterface;\n\
 exports._normalizeStringBufferCount = _normalizeStringBufferCount;\n\
 exports._decodeWideString = _decodeWideString;\n\

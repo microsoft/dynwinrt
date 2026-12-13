@@ -30,6 +30,8 @@ from dynwinrt import DynWinRTValue, WinGUID
 from dynwinrt.com import (
     DynComAllocation,
     DynComNativeStruct,
+    DynComNativeStructArray,
+    DynComNativeUnion,
     DynComOwnedHandle,
     DynComSinkHandle,
     from_winrt,
@@ -69,6 +71,9 @@ __all__ = [
     "try_project_as",
     "supports_interface",
     "unwrap_com_input",
+    "unwrap_native_struct",
+    "unwrap_native_struct_array",
+    "unwrap_native_union",
     "is_strict_index",
     "native_struct_array_len",
     "require_strict_int",
@@ -252,6 +257,39 @@ def unwrap_com_input(value: object, *, nullable: bool = False) -> DynComValue:
     )
 
 
+def unwrap_native_struct(value: object) -> DynComNativeStruct:
+    if isinstance(value, DynComNativeStruct):
+        return value
+    inner = getattr(value, "_struct", None)
+    if isinstance(inner, DynComNativeStruct):
+        return inner
+    raise TypeError(
+        f"Expected a DynComNativeStruct or generated POD wrapper, not {type(value).__name__}"
+    )
+
+
+def unwrap_native_struct_array(value: object) -> DynComNativeStructArray:
+    if isinstance(value, DynComNativeStructArray):
+        return value
+    inner = getattr(value, "_array", None)
+    if isinstance(inner, DynComNativeStructArray):
+        return inner
+    raise TypeError(
+        f"Expected a DynComNativeStructArray or generated POD array wrapper, not {type(value).__name__}"
+    )
+
+
+def unwrap_native_union(value: object) -> DynComNativeUnion:
+    if isinstance(value, DynComNativeUnion):
+        return value
+    inner = getattr(value, "_union", None)
+    if isinstance(inner, DynComNativeUnion):
+        return inner
+    raise TypeError(
+        f"Expected a DynComNativeUnion or generated POD union wrapper, not {type(value).__name__}"
+    )
+
+
 def is_strict_index(value: object) -> bool:
     if isinstance(value, bool):
         return False
@@ -414,9 +452,16 @@ def unpack_enum_array(enum_cls: type[_EnumT], fmt: str, value: DynComValue) -> l
     return [coerce_enum(enum_cls, int(v)) for v in unpack_scalar_array(fmt, value)]
 
 
-def unpack_native_struct_list(value: DynComValue, descriptor: str) -> list[DynComNativeStruct]:
+def unpack_native_struct_list(
+    value: DynComValue,
+    descriptor: str,
+    wrapper_cls: Any = None,
+) -> list[Any]:
     with value.to_native_struct_array(descriptor) as arr:
-        return [arr[i] for i in range(len(arr))]
+        clones = [arr[i].clone() for i in range(len(arr))]
+    if wrapper_cls is not None:
+        return [wrapper_cls.from_native(item) for item in clones]
+    return clones
 
 
 def activate_winrt_interop(class_name: str, iid: WinGUID, interface_cls: type[_T]) -> _T:
@@ -743,7 +788,13 @@ from collections.abc import Sequence, Sized
 from typing import Any, Callable, Generic, NoReturn, SupportsIndex, TypeAlias, TypedDict, TypeVar
 
 from dynwinrt import DynWinRTValue, WinGUID
-from dynwinrt.com import DynComAllocation, DynComNativeStruct, DynComOwnedHandle
+from dynwinrt.com import (
+    DynComAllocation,
+    DynComNativeStruct,
+    DynComNativeStructArray,
+    DynComNativeUnion,
+    DynComOwnedHandle,
+)
 from dynwinrt.com.abi import (
     DynComBorrowedCopyPlan,
     DynComInterface,
@@ -773,6 +824,9 @@ __all__ = [
     "try_project_as",
     "supports_interface",
     "unwrap_com_input",
+    "unwrap_native_struct",
+    "unwrap_native_struct_array",
+    "unwrap_native_union",
     "is_strict_index",
     "native_struct_array_len",
     "require_strict_int",
@@ -841,6 +895,9 @@ def claim_owned_or_cast(obj: object, iid: WinGUID) -> DynComValue: ...
 def try_project_as(obj: DynComValue, interface_cls: type[_T]) -> _T | None: ...
 def supports_interface(obj: DynComValue, interface_cls: type[object]) -> bool: ...
 def unwrap_com_input(value: object, *, nullable: bool = ...) -> DynComValue: ...
+def unwrap_native_struct(value: object) -> DynComNativeStruct: ...
+def unwrap_native_struct_array(value: object) -> DynComNativeStructArray: ...
+def unwrap_native_union(value: object) -> DynComNativeUnion: ...
 def is_strict_index(value: object) -> bool: ...
 def native_struct_array_len(value: Sized) -> int: ...
 def require_strict_int(value: SupportsIndex, name: str) -> int: ...
@@ -862,7 +919,11 @@ def unpack_win32_bool_array(value: DynComValue) -> list[bool]: ...
 def unpack_char16_array(value: DynComValue) -> list[str]: ...
 def unpack_guid_array(value: DynComValue) -> list[WinGUID]: ...
 def unpack_enum_array(enum_cls: type[_EnumT], fmt: str, value: DynComValue) -> list[_EnumT]: ...
-def unpack_native_struct_list(value: DynComValue, descriptor: str) -> list[DynComNativeStruct]: ...
+def unpack_native_struct_list(
+    value: DynComValue,
+    descriptor: str,
+    wrapper_cls: Any = ...,
+) -> list[Any]: ...
 def activate_winrt_interop(class_name: str, iid: WinGUID, interface_cls: type[_T]) -> _T: ...
 def raise_dispatch_invoke_error(call: Any) -> NoReturn: ...
 def create_com_implementation(

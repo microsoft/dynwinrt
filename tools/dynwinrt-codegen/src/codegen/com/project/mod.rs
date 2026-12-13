@@ -12,9 +12,9 @@ use super::ir::{
     ActivationPlan, BufferCountUnit as ProjectedBufferCountUnit, ComEnumUnderlying,
     ComParamDirection, ComPrimitive, ComReturnConvention, ComScalarRepr, ComSinkPlan,
     ComSinkReturnConvention, ComType, NativePodArchitectureLayout, NativePodField,
-    NativePodFieldType, NativePodInitializer, NativePodLayout, NativePodScalar,
-    NativeUnionArchitectureLayout, NativeUnionField, NativeUnionFieldType, NativeUnionLayout,
-    OwnedHandleCleanup, PointerAliasKind, ProjectedComCoclass, ProjectedComEnum,
+    NativePodFieldSemantics, NativePodFieldType, NativePodInitializer, NativePodLayout,
+    NativePodScalar, NativeUnionArchitectureLayout, NativeUnionField, NativeUnionFieldType,
+    NativeUnionLayout, OwnedHandleCleanup, PointerAliasKind, ProjectedComCoclass, ProjectedComEnum,
     ProjectedComEnumMember, ProjectedComInterface, ProjectedComMethod, ProjectedComMethodKind,
     ProjectedComParam, ProjectedComResult, ProjectedComSinkMethod, ProjectedEnumValue,
     ProjectedInterfaceRef, ResultConversion, ResultSource, SafeArrayElement, SharedCountPlan,
@@ -1916,6 +1916,38 @@ fn project_value_type(
     }
 }
 
+fn project_enum_definition(
+    definition: &super::model::abi::ComEnumDefinition,
+) -> Result<(ProjectedComEnum, bool), String> {
+    let projected = ProjectedComEnum {
+        namespace: definition.native_name().namespace().to_string(),
+        name: definition.native_name().name().to_string(),
+        underlying: project_enum_underlying(definition.underlying())?,
+        members: definition
+            .members()
+            .iter()
+            .map(|member| ProjectedComEnumMember {
+                name: member.name().to_string(),
+                value: match member.value() {
+                    SemanticEnumValue::Signed(value) => ProjectedEnumValue::Signed(*value),
+                    SemanticEnumValue::Unsigned(value) => ProjectedEnumValue::Unsigned(*value),
+                },
+            })
+            .collect(),
+    };
+    Ok((projected, definition.is_flags()))
+}
+
+#[derive(Default)]
+struct PodDependencyCollector {
+    nested_pods: std::collections::BTreeMap<(String, String), NativePodLayout>,
+    referenced_enums: std::collections::BTreeMap<(String, String), (ProjectedComEnum, bool)>,
+}
+
+fn is_named_public_pod(namespace: &str, name: &str) -> bool {
+    !namespace.is_empty() && !name.is_empty() && !name.starts_with('_')
+}
+
 fn project_native_union_layout(
     semantic: &SemanticComInterface,
     namespace: &str,
@@ -1925,26 +1957,30 @@ fn project_native_union_layout(
     let layouts = semantic
         .layout_definition(layout_id)
         .map_err(|error| error.to_string())?;
+    let mut deps = PodDependencyCollector::default();
     let x86 = project_native_union_architecture(
         semantic,
         layouts.get(Architecture::X86),
         Architecture::X86,
+        &mut deps,
     )?;
     let x64 = project_native_union_architecture(
         semantic,
         layouts.get(Architecture::X64),
         Architecture::X64,
+        &mut deps,
     )?;
     let arm64 = project_native_union_architecture(
         semantic,
         layouts.get(Architecture::Arm64),
         Architecture::Arm64,
+        &mut deps,
     )?;
     let field_contract = |layout: &NativeUnionArchitectureLayout| {
         layout
             .fields
             .iter()
-            .map(|field| (field.name.clone(), field.count))
+            .map(|field| (field.name.clone(), field.count, field.semantics.clone()))
             .collect::<Vec<_>>()
     };
     if field_contract(&x86) != field_contract(&x64)
@@ -1960,6 +1996,8 @@ fn project_native_union_layout(
         x86,
         x64,
         arm64,
+        nested_pods: deps.nested_pods.into_values().collect(),
+        referenced_enums: deps.referenced_enums.into_values().collect(),
     })
 }
 
@@ -1999,6 +2037,7 @@ fn project_native_union_architecture(
     semantic: &SemanticComInterface,
     layout: &super::model::layout::NativeLayout,
     architecture: Architecture,
+    deps: &mut PodDependencyCollector,
 ) -> Result<NativeUnionArchitectureLayout, String> {
     if layout.kind() != super::model::layout::LayoutKind::Union {
         return Err("native union type references a non-union layout".into());
@@ -2019,10 +2058,13 @@ fn project_native_union_architecture(
                     field.name()
                 ));
             }
+            let (typ, semantics) =
+                project_native_union_field_type(semantic, field.abi_type(), architecture, deps)?;
             Ok(NativeUnionField {
                 name: field.name().into(),
                 count: field.fixed_count().map_or(1, |count| count.get()),
-                typ: project_native_union_field_type(semantic, field.abi_type(), architecture)?,
+                typ,
+                semantics,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -2033,36 +2075,63 @@ fn project_native_union_architecture(
     })
 }
 
+fn scalar_field_semantics(scalar: ScalarType) -> NativePodFieldSemantics {
+    match scalar {
+        ScalarType::Bool => NativePodFieldSemantics::Bool,
+        ScalarType::Win32Bool => NativePodFieldSemantics::Win32Bool,
+        ScalarType::Char16 => NativePodFieldSemantics::Char16,
+        ScalarType::I8
+        | ScalarType::U8
+        | ScalarType::I16
+        | ScalarType::U16
+        | ScalarType::I32
+        | ScalarType::U32
+        | ScalarType::I64
+        | ScalarType::U64
+        | ScalarType::F32
+        | ScalarType::F64
+        | ScalarType::NativeIsize
+        | ScalarType::NativeUsize
+        | ScalarType::HResult => NativePodFieldSemantics::Scalar,
+    }
+}
+
 fn project_native_union_field_type(
     semantic: &SemanticComInterface,
     type_id: super::model::ids::TypeId,
     architecture: Architecture,
-) -> Result<NativeUnionFieldType, String> {
+    deps: &mut PodDependencyCollector,
+) -> Result<(NativeUnionFieldType, NativePodFieldSemantics), String> {
     let definition = semantic
         .type_definition(type_id)
         .map_err(|error| error.to_string())?;
     match definition.abi() {
-        ComAbiType::Scalar(scalar) => Ok(NativeUnionFieldType::Scalar(match scalar {
-            ScalarType::Bool | ScalarType::I8 => NativePodScalar::I8,
-            ScalarType::U8 => NativePodScalar::U8,
-            ScalarType::I16 => NativePodScalar::I16,
-            ScalarType::U16 | ScalarType::Char16 => NativePodScalar::U16,
-            ScalarType::I32 | ScalarType::Win32Bool | ScalarType::HResult => NativePodScalar::I32,
-            ScalarType::U32 => NativePodScalar::U32,
-            ScalarType::I64 => NativePodScalar::I64,
-            ScalarType::U64 => NativePodScalar::U64,
-            ScalarType::F32 => NativePodScalar::F32,
-            ScalarType::F64 => NativePodScalar::F64,
-            ScalarType::NativeIsize => NativePodScalar::NativeIsize,
-            ScalarType::NativeUsize => NativePodScalar::NativeUsize,
-        })),
-        ComAbiType::Guid => Ok(NativeUnionFieldType::Guid),
+        ComAbiType::Scalar(scalar) => Ok((
+            NativeUnionFieldType::Scalar(match scalar {
+                ScalarType::Bool | ScalarType::I8 => NativePodScalar::I8,
+                ScalarType::U8 => NativePodScalar::U8,
+                ScalarType::I16 => NativePodScalar::I16,
+                ScalarType::U16 | ScalarType::Char16 => NativePodScalar::U16,
+                ScalarType::I32 | ScalarType::Win32Bool | ScalarType::HResult => {
+                    NativePodScalar::I32
+                }
+                ScalarType::U32 => NativePodScalar::U32,
+                ScalarType::I64 => NativePodScalar::I64,
+                ScalarType::U64 => NativePodScalar::U64,
+                ScalarType::F32 => NativePodScalar::F32,
+                ScalarType::F64 => NativePodScalar::F64,
+                ScalarType::NativeIsize => NativePodScalar::NativeIsize,
+                ScalarType::NativeUsize => NativePodScalar::NativeUsize,
+            }),
+            scalar_field_semantics(*scalar),
+        )),
+        ComAbiType::Guid => Ok((NativeUnionFieldType::Guid, NativePodFieldSemantics::Guid)),
         ComAbiType::Enum(enum_id) => {
-            let underlying = semantic
+            let enum_def = semantic
                 .enum_definition(*enum_id)
-                .map_err(|error| error.to_string())?
-                .underlying();
-            Ok(NativeUnionFieldType::Scalar(match underlying {
+                .map_err(|error| error.to_string())?;
+            let underlying = enum_def.underlying();
+            let scalar = match underlying {
                 ScalarType::I8 => NativePodScalar::I8,
                 ScalarType::U8 => NativePodScalar::U8,
                 ScalarType::I16 => NativePodScalar::I16,
@@ -2072,11 +2141,36 @@ fn project_native_union_field_type(
                 ScalarType::I64 => NativePodScalar::I64,
                 ScalarType::U64 => NativePodScalar::U64,
                 _ => return Err("native union enum has a non-integral ABI".into()),
-            }))
+            };
+            if enum_def.members().is_empty() {
+                return Ok((
+                    NativeUnionFieldType::Scalar(scalar),
+                    NativePodFieldSemantics::Scalar,
+                ));
+            }
+            let projected_underlying = project_enum_underlying(underlying)?;
+            let is_flags = enum_def.is_flags();
+            let (projected_enum, _) = project_enum_definition(enum_def)?;
+            let ns = projected_enum.namespace.clone();
+            let name = projected_enum.name.clone();
+            deps.referenced_enums
+                .entry((ns.clone(), name.clone()))
+                .or_insert((projected_enum, is_flags));
+            Ok((
+                NativeUnionFieldType::Scalar(scalar),
+                NativePodFieldSemantics::Enum {
+                    namespace: ns,
+                    name,
+                    underlying: projected_underlying,
+                    is_flags,
+                    signed_bit_pattern_input: is_flags && underlying == ScalarType::U32,
+                },
+            ))
         }
-        ComAbiType::Pointer { .. } | ComAbiType::DataPointer { .. } => {
-            Ok(NativeUnionFieldType::Pointer)
-        }
+        ComAbiType::Pointer { .. } | ComAbiType::DataPointer { .. } => Ok((
+            NativeUnionFieldType::Pointer,
+            NativePodFieldSemantics::Pointer,
+        )),
         ComAbiType::NativeStruct(layout_id) => {
             let native_name = definition
                 .native_name()
@@ -2085,15 +2179,41 @@ fn project_native_union_field_type(
                 .layout_definition(*layout_id)
                 .map_err(|error| error.to_string())?;
             let mut visiting = std::collections::HashSet::new();
-            Ok(NativeUnionFieldType::Struct {
-                name: format!("{}.{}", native_name.namespace(), native_name.name()),
-                layout: Box::new(project_native_pod_architecture(
-                    semantic,
-                    nested.get(architecture),
-                    architecture,
-                    &mut visiting,
-                )?),
-            })
+            let mut nested_arch_deps = PodDependencyCollector::default();
+            let projected = project_native_pod_architecture(
+                semantic,
+                nested.get(architecture),
+                architecture,
+                &mut visiting,
+                &mut nested_arch_deps,
+            )?;
+            let ns = native_name.namespace();
+            let n = native_name.name();
+            let semantics = if is_named_public_pod(ns, n) {
+                if !deps.nested_pods.contains_key(&(ns.into(), n.into())) {
+                    let full_nested = project_native_pod_layout_with_visiting(
+                        semantic,
+                        ns,
+                        n,
+                        *layout_id,
+                        &mut visiting,
+                    )?;
+                    deps.nested_pods.insert((ns.into(), n.into()), full_nested);
+                }
+                NativePodFieldSemantics::NestedStruct {
+                    namespace: ns.into(),
+                    name: n.into(),
+                }
+            } else {
+                NativePodFieldSemantics::AnonymousNestedStruct
+            };
+            Ok((
+                NativeUnionFieldType::Struct {
+                    name: format!("{ns}.{n}"),
+                    layout: Box::new(projected),
+                },
+                semantics,
+            ))
         }
         _ => Err(format!(
             "unsupported owned or nested union field {}",
@@ -2108,37 +2228,74 @@ fn project_native_pod_layout(
     name: &str,
     layout_id: super::model::ids::LayoutId,
 ) -> Result<NativePodLayout, String> {
+    let mut visiting = std::collections::HashSet::new();
+    project_native_pod_layout_with_visiting(semantic, namespace, name, layout_id, &mut visiting)
+}
+
+fn project_native_pod_layout_with_visiting(
+    semantic: &SemanticComInterface,
+    namespace: &str,
+    name: &str,
+    layout_id: super::model::ids::LayoutId,
+    visiting: &mut std::collections::HashSet<super::model::ids::LayoutId>,
+) -> Result<NativePodLayout, String> {
+    if !visiting.insert(layout_id) {
+        return Err("recursive native POD layout".into());
+    }
     let layouts = semantic
         .layout_definition(layout_id)
         .map_err(|error| error.to_string())?;
-    let mut visiting = std::collections::HashSet::new();
-    let x86 = project_native_pod_architecture(
-        semantic,
-        layouts.get(Architecture::X86),
-        Architecture::X86,
-        &mut visiting,
-    )?;
-    let x64 = project_native_pod_architecture(
-        semantic,
-        layouts.get(Architecture::X64),
-        Architecture::X64,
-        &mut visiting,
-    )?;
-    let arm64 = project_native_pod_architecture(
-        semantic,
-        layouts.get(Architecture::Arm64),
-        Architecture::Arm64,
-        &mut visiting,
-    )?;
-    let initializers = native_pod_initializers(namespace, name, &x86, &x64, &arm64)?;
-    Ok(NativePodLayout {
-        namespace: namespace.into(),
-        name: name.into(),
-        initializers,
-        x86,
-        x64,
-        arm64,
-    })
+    let mut deps = PodDependencyCollector::default();
+    let result = (|| {
+        let x86 = project_native_pod_architecture(
+            semantic,
+            layouts.get(Architecture::X86),
+            Architecture::X86,
+            visiting,
+            &mut deps,
+        )?;
+        let x64 = project_native_pod_architecture(
+            semantic,
+            layouts.get(Architecture::X64),
+            Architecture::X64,
+            visiting,
+            &mut deps,
+        )?;
+        let arm64 = project_native_pod_architecture(
+            semantic,
+            layouts.get(Architecture::Arm64),
+            Architecture::Arm64,
+            visiting,
+            &mut deps,
+        )?;
+        let field_contract = |layout: &NativePodArchitectureLayout| {
+            layout
+                .fields
+                .iter()
+                .map(|field| (field.name.clone(), field.count, field.semantics.clone()))
+                .collect::<Vec<_>>()
+        };
+        if field_contract(&x86) != field_contract(&x64)
+            || field_contract(&x64) != field_contract(&arm64)
+        {
+            return Err(format!(
+                "native POD `{namespace}.{name}` has architecture-dependent field semantics"
+            ));
+        }
+        let initializers = native_pod_initializers(namespace, name, &x86, &x64, &arm64)?;
+        Ok(NativePodLayout {
+            namespace: namespace.into(),
+            name: name.into(),
+            initializers,
+            x86,
+            x64,
+            arm64,
+            nested_pods: deps.nested_pods.into_values().collect(),
+            referenced_enums: deps.referenced_enums.into_values().collect(),
+        })
+    })();
+    visiting.remove(&layout_id);
+    result
 }
 
 fn native_pod_initializers(
@@ -2194,6 +2351,7 @@ fn project_native_pod_architecture(
     layout: &super::model::layout::NativeLayout,
     architecture: Architecture,
     visiting: &mut std::collections::HashSet<super::model::ids::LayoutId>,
+    deps: &mut PodDependencyCollector,
 ) -> Result<NativePodArchitectureLayout, String> {
     if layout.packing() != 8 {
         return Err(format!(
@@ -2205,16 +2363,19 @@ fn project_native_pod_architecture(
         .fields()
         .iter()
         .map(|field| {
+            let (typ, semantics) = project_native_pod_field_type(
+                semantic,
+                field.abi_type(),
+                architecture,
+                visiting,
+                deps,
+            )?;
             Ok(NativePodField {
                 name: field.name().into(),
                 offset: field.offset(),
                 count: field.fixed_count().map_or(1, |count| count.get()),
-                typ: project_native_pod_field_type(
-                    semantic,
-                    field.abi_type(),
-                    architecture,
-                    visiting,
-                )?,
+                typ,
+                semantics,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -2230,32 +2391,38 @@ fn project_native_pod_field_type(
     type_id: super::model::ids::TypeId,
     architecture: Architecture,
     visiting: &mut std::collections::HashSet<super::model::ids::LayoutId>,
-) -> Result<NativePodFieldType, String> {
+    deps: &mut PodDependencyCollector,
+) -> Result<(NativePodFieldType, NativePodFieldSemantics), String> {
     let definition = semantic
         .type_definition(type_id)
         .map_err(|error| error.to_string())?;
     match definition.abi() {
-        ComAbiType::Scalar(scalar) => Ok(NativePodFieldType::Scalar(match scalar {
-            ScalarType::Bool | ScalarType::I8 => NativePodScalar::I8,
-            ScalarType::U8 => NativePodScalar::U8,
-            ScalarType::I16 => NativePodScalar::I16,
-            ScalarType::U16 | ScalarType::Char16 => NativePodScalar::U16,
-            ScalarType::I32 | ScalarType::Win32Bool | ScalarType::HResult => NativePodScalar::I32,
-            ScalarType::U32 => NativePodScalar::U32,
-            ScalarType::I64 => NativePodScalar::I64,
-            ScalarType::U64 => NativePodScalar::U64,
-            ScalarType::F32 => NativePodScalar::F32,
-            ScalarType::F64 => NativePodScalar::F64,
-            ScalarType::NativeIsize => NativePodScalar::NativeIsize,
-            ScalarType::NativeUsize => NativePodScalar::NativeUsize,
-        })),
-        ComAbiType::Guid => Ok(NativePodFieldType::Guid),
+        ComAbiType::Scalar(scalar) => Ok((
+            NativePodFieldType::Scalar(match scalar {
+                ScalarType::Bool | ScalarType::I8 => NativePodScalar::I8,
+                ScalarType::U8 => NativePodScalar::U8,
+                ScalarType::I16 => NativePodScalar::I16,
+                ScalarType::U16 | ScalarType::Char16 => NativePodScalar::U16,
+                ScalarType::I32 | ScalarType::Win32Bool | ScalarType::HResult => {
+                    NativePodScalar::I32
+                }
+                ScalarType::U32 => NativePodScalar::U32,
+                ScalarType::I64 => NativePodScalar::I64,
+                ScalarType::U64 => NativePodScalar::U64,
+                ScalarType::F32 => NativePodScalar::F32,
+                ScalarType::F64 => NativePodScalar::F64,
+                ScalarType::NativeIsize => NativePodScalar::NativeIsize,
+                ScalarType::NativeUsize => NativePodScalar::NativeUsize,
+            }),
+            scalar_field_semantics(*scalar),
+        )),
+        ComAbiType::Guid => Ok((NativePodFieldType::Guid, NativePodFieldSemantics::Guid)),
         ComAbiType::Enum(enum_id) => {
-            let underlying = semantic
+            let enum_def = semantic
                 .enum_definition(*enum_id)
-                .map_err(|error| error.to_string())?
-                .underlying();
-            Ok(NativePodFieldType::Scalar(match underlying {
+                .map_err(|error| error.to_string())?;
+            let underlying = enum_def.underlying();
+            let scalar = match underlying {
                 ScalarType::I8 => NativePodScalar::I8,
                 ScalarType::U8 => NativePodScalar::U8,
                 ScalarType::I16 => NativePodScalar::I16,
@@ -2265,36 +2432,95 @@ fn project_native_pod_field_type(
                 ScalarType::I64 => NativePodScalar::I64,
                 ScalarType::U64 => NativePodScalar::U64,
                 _ => return Err("native POD enum has a non-integral ABI".into()),
-            }))
+            };
+            if enum_def.members().is_empty() {
+                return Ok((
+                    NativePodFieldType::Scalar(scalar),
+                    NativePodFieldSemantics::Scalar,
+                ));
+            }
+            let projected_underlying = project_enum_underlying(underlying)?;
+            let is_flags = enum_def.is_flags();
+            let (projected_enum, _) = project_enum_definition(enum_def)?;
+            let ns = projected_enum.namespace.clone();
+            let name = projected_enum.name.clone();
+            deps.referenced_enums
+                .entry((ns.clone(), name.clone()))
+                .or_insert((projected_enum, is_flags));
+            Ok((
+                NativePodFieldType::Scalar(scalar),
+                NativePodFieldSemantics::Enum {
+                    namespace: ns,
+                    name,
+                    underlying: projected_underlying,
+                    is_flags,
+                    signed_bit_pattern_input: is_flags && underlying == ScalarType::U32,
+                },
+            ))
+        }
+        ComAbiType::Handle(handle) => {
+            let native_name = handle.native_name();
+            Ok((
+                NativePodFieldType::Pointer,
+                NativePodFieldSemantics::Handle {
+                    namespace: native_name.namespace().into(),
+                    name: native_name.name().into(),
+                },
+            ))
         }
         ComAbiType::Pointer { .. }
         | ComAbiType::DataPointer { .. }
-        | ComAbiType::Handle(_)
-        | ComAbiType::StringPointer { .. } => Ok(NativePodFieldType::Pointer),
+        | ComAbiType::StringPointer { .. } => Ok((
+            NativePodFieldType::Pointer,
+            NativePodFieldSemantics::Pointer,
+        )),
         ComAbiType::ExactNullPointer => {
             Err("exact-null pointers cannot appear in native POD fields".into())
         }
         ComAbiType::NativeStruct(layout_id) => {
-            if !visiting.insert(*layout_id) {
+            if visiting.contains(layout_id) {
                 return Err("recursive native POD layout".into());
             }
             let native_name = definition
                 .native_name()
                 .ok_or_else(|| "nested native POD has no qualified name".to_string())?;
+            let ns = native_name.namespace();
+            let n = native_name.name();
             let nested = semantic
                 .layout_definition(*layout_id)
                 .map_err(|error| error.to_string())?;
+            let semantics = if is_named_public_pod(ns, n) {
+                if !deps.nested_pods.contains_key(&(ns.into(), n.into())) {
+                    let full_nested = project_native_pod_layout_with_visiting(
+                        semantic, ns, n, *layout_id, visiting,
+                    )?;
+                    deps.nested_pods.insert((ns.into(), n.into()), full_nested);
+                }
+                NativePodFieldSemantics::NestedStruct {
+                    namespace: ns.into(),
+                    name: n.into(),
+                }
+            } else {
+                NativePodFieldSemantics::AnonymousNestedStruct
+            };
+            visiting.insert(*layout_id);
+            let mut nested_arch_deps = PodDependencyCollector::default();
             let projected = project_native_pod_architecture(
                 semantic,
                 nested.get(architecture),
                 architecture,
                 visiting,
-            )?;
+                &mut nested_arch_deps,
+            );
             visiting.remove(layout_id);
-            Ok(NativePodFieldType::Struct {
-                name: format!("{}.{}", native_name.namespace(), native_name.name()),
-                layout: Box::new(projected),
-            })
+            let projected = projected?;
+            Ok((
+                NativePodFieldType::Struct {
+                    name: format!("{ns}.{n}"),
+                    layout: Box::new(projected),
+                },
+                semantics,
+            ))
         }
         ComAbiType::Bstr
         | ComAbiType::HString
@@ -3655,6 +3881,8 @@ mod tests {
                 x86: architecture.clone(),
                 x64: architecture.clone(),
                 arm64: architecture.clone(),
+                nested_pods: Vec::new(),
+                referenced_enums: Vec::new(),
             },
         };
         let method = |name: &str, typ: ComType, slot| ProjectedComMethod {
@@ -3708,6 +3936,7 @@ mod tests {
                 offset,
                 count: 1,
                 typ: NativePodFieldType::Scalar(NativePodScalar::U32),
+                semantics: NativePodFieldSemantics::Scalar,
             }],
         };
         let initializers = native_pod_initializers(

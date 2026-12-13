@@ -3,11 +3,11 @@ import type { WinGuid } from '@microsoft/dynwinrt/com';
 import { SHOW_WINDOW_CMD } from '../windows-and-messaging/SHOW_WINDOW_CMD.js';
 import type { WIN32_FIND_DATAW } from '../../storage/file-system/WIN32_FIND_DATAW.js';
 import type { DynWinRtValue } from '@microsoft/dynwinrt/com';
+import type { HwndInput } from '@microsoft/dynwinrt/com';
 
 export { createWIN32_FIND_DATAW, type WIN32_FIND_DATAW } from '../../storage/file-system/WIN32_FIND_DATAW.js';
 
-/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
-export type HWND = bigint | number;
+export type { HWND } from '@microsoft/dynwinrt/com';
 /** Win32 NUL-terminated string pointer. Pass a JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding UTF-16LE bytes including the NUL terminator. Arbitrary numeric addresses require the explicit unsafe runtime. */
 export type PWSTR = string | Buffer | Uint8Array;
 
@@ -60,7 +60,7 @@ export declare class IShellLinkW extends _ComDisposableBase {
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setrelativepath} */
     setRelativePath(pathRel: PWSTR, reserved: number): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-resolve} */
-    resolve(hwnd: HWND | Buffer | Uint8Array, fFlags: number): void;
+    resolve(hwnd: HwndInput, fFlags: number): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishelllinkw-setpath} */
     setPath(file: PWSTR): void;
 }

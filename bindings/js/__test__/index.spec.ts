@@ -339,13 +339,21 @@ test('package facades exactly partition native exports', (t) => {
   t.false(winrtKeys.some((name) => name.startsWith('DynCom') || comTopLevelFunctions.has(name)))
   t.deepEqual(
     comKeys,
-    [...nativeKeys.filter((name) => safeComNames.has(name)), 'DynComClsCtx', 'projectAs'].sort(),
+    [
+      ...nativeKeys.filter((name) => safeComNames.has(name)),
+      'DynComClsCtx',
+      'asHandle',
+      'asHwnd',
+      'projectAs',
+    ].sort(),
   )
   t.deepEqual(
     comAbiKeys,
     [
       ...nativeKeys.filter((name) => abiComNames.has(name)),
       'DynComClsCtx',
+      'asHandle',
+      'asHwnd',
       'projectAs',
       '__registerComProjection',
       '__comProjectionIid',
@@ -360,6 +368,8 @@ test('package facades exactly partition native exports', (t) => {
     [
       ...nativeKeys.filter((name) => unsafeComNames.has(name)),
       'DynComClsCtx',
+      'asHandle',
+      'asHwnd',
       'projectAs',
       '__registerComProjection',
       '__comProjectionIid',

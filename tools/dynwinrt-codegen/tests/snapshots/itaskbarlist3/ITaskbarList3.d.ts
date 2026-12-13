@@ -4,38 +4,34 @@ import { TBPFLAG } from './TBPFLAG.js';
 import type { RECT } from '../../foundation/RECT.js';
 import type { THUMBBUTTON, THUMBBUTTONArray } from './THUMBBUTTON.js';
 import type { DynWinRtValue } from '@microsoft/dynwinrt/com';
+import type { DynComHandleInput, HICON, HIMAGELIST, HWND, HwndInput } from '@microsoft/dynwinrt/com';
 
 export { createRECT, type RECT } from '../../foundation/RECT.js';
 export { createTHUMBBUTTON, type THUMBBUTTON, createTHUMBBUTTONArray, type THUMBBUTTONArray } from './THUMBBUTTON.js';
 
-/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
-export type HICON = bigint | number;
-/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
-export type HIMAGELIST = bigint | number;
-/** Opaque Win32 handle value. Pass a raw pointer value as a `bigint` (full pointer width) or `number` (safe integer). */
-export type HWND = bigint | number;
+export type { HICON, HIMAGELIST, HWND } from '@microsoft/dynwinrt/com';
 /** Win32 NUL-terminated string pointer. Pass a JS `string` (encoded automatically), or a `Buffer`/`Uint8Array` holding UTF-16LE bytes including the NUL terminator. Arbitrary numeric addresses require the explicit unsafe runtime. */
 export type PWSTR = string | Buffer | Uint8Array;
 
 export interface ITaskbarList3Implementation {
     hrInit: () => void | number;
-    addTab: (hwnd: HWND | Buffer | Uint8Array) => void | number;
-    deleteTab: (hwnd: HWND | Buffer | Uint8Array) => void | number;
-    activateTab: (hwnd: HWND | Buffer | Uint8Array) => void | number;
-    setActiveAlt: (hwnd: HWND | Buffer | Uint8Array) => void | number;
-    markFullscreenWindow: (hwnd: HWND | Buffer | Uint8Array, fFullscreen: boolean) => void | number;
-    setProgressValue: (hwnd: HWND | Buffer | Uint8Array, ullCompleted: bigint, ullTotal: bigint) => void | number;
-    setProgressState: (hwnd: HWND | Buffer | Uint8Array, tbpFlags: TBPFLAG) => void | number;
-    registerTab: (tab: HWND | Buffer | Uint8Array, mdi: HWND | Buffer | Uint8Array) => void | number;
-    unregisterTab: (tab: HWND | Buffer | Uint8Array) => void | number;
-    setTabOrder: (tab: HWND | Buffer | Uint8Array, insertBefore: HWND | Buffer | Uint8Array) => void | number;
-    setTabActive: (tab: HWND | Buffer | Uint8Array, mdi: HWND | Buffer | Uint8Array, reserved: number) => void | number;
-    thumbBarAddButtons: (hwnd: HWND | Buffer | Uint8Array, pButton: THUMBBUTTONArray) => void | number;
-    thumbBarUpdateButtons: (hwnd: HWND | Buffer | Uint8Array, pButton: THUMBBUTTONArray) => void | number;
-    thumbBarSetImageList: (hwnd: HWND | Buffer | Uint8Array, himl: HIMAGELIST) => void | number;
-    setOverlayIcon: (hwnd: HWND | Buffer | Uint8Array, hIcon: HICON, description: PWSTR) => void | number;
-    setThumbnailTooltip: (hwnd: HWND | Buffer | Uint8Array, tip: PWSTR) => void | number;
-    setThumbnailClip: (hwnd: HWND | Buffer | Uint8Array, prcClip: RECT | null) => void | number;
+    addTab: (hwnd: HWND) => void | number;
+    deleteTab: (hwnd: HWND) => void | number;
+    activateTab: (hwnd: HWND) => void | number;
+    setActiveAlt: (hwnd: HWND) => void | number;
+    markFullscreenWindow: (hwnd: HWND, fFullscreen: boolean) => void | number;
+    setProgressValue: (hwnd: HWND, ullCompleted: bigint, ullTotal: bigint) => void | number;
+    setProgressState: (hwnd: HWND, tbpFlags: TBPFLAG) => void | number;
+    registerTab: (tab: HWND, mdi: HWND) => void | number;
+    unregisterTab: (tab: HWND) => void | number;
+    setTabOrder: (tab: HWND, insertBefore: HWND) => void | number;
+    setTabActive: (tab: HWND, mdi: HWND, reserved: number) => void | number;
+    thumbBarAddButtons: (hwnd: HWND, pButton: THUMBBUTTONArray) => void | number;
+    thumbBarUpdateButtons: (hwnd: HWND, pButton: THUMBBUTTONArray) => void | number;
+    thumbBarSetImageList: (hwnd: HWND, himl: HIMAGELIST) => void | number;
+    setOverlayIcon: (hwnd: HWND, hIcon: HICON, description: PWSTR) => void | number;
+    setThumbnailTooltip: (hwnd: HWND, tip: PWSTR) => void | number;
+    setThumbnailClip: (hwnd: HWND, prcClip: RECT | null) => void | number;
 }
 
 type _ComDisposable = SymbolConstructor extends {
@@ -65,37 +61,37 @@ export declare class ITaskbarList3 extends _ComDisposableBase {
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-hrinit} */
     hrInit(): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-addtab} */
-    addTab(hwnd: HWND | Buffer | Uint8Array): void;
+    addTab(hwnd: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-deletetab} */
-    deleteTab(hwnd: HWND | Buffer | Uint8Array): void;
+    deleteTab(hwnd: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-activatetab} */
-    activateTab(hwnd: HWND | Buffer | Uint8Array): void;
+    activateTab(hwnd: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist-setactivealt} */
-    setActiveAlt(hwnd: HWND | Buffer | Uint8Array): void;
+    setActiveAlt(hwnd: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist2-markfullscreenwindow} */
-    markFullscreenWindow(hwnd: HWND | Buffer | Uint8Array, fFullscreen: boolean): void;
+    markFullscreenWindow(hwnd: HwndInput, fFullscreen: boolean): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressvalue} */
-    setProgressValue(hwnd: HWND | Buffer | Uint8Array, ullCompleted: bigint, ullTotal: bigint): void;
+    setProgressValue(hwnd: HwndInput, ullCompleted: bigint, ullTotal: bigint): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setprogressstate} */
-    setProgressState(hwnd: HWND | Buffer | Uint8Array, tbpFlags: TBPFLAG): void;
+    setProgressState(hwnd: HwndInput, tbpFlags: TBPFLAG): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-registertab} */
-    registerTab(tab: HWND | Buffer | Uint8Array, mdi: HWND | Buffer | Uint8Array): void;
+    registerTab(tab: HwndInput, mdi: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-unregistertab} */
-    unregisterTab(tab: HWND | Buffer | Uint8Array): void;
+    unregisterTab(tab: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-settaborder} */
-    setTabOrder(tab: HWND | Buffer | Uint8Array, insertBefore: HWND | Buffer | Uint8Array): void;
+    setTabOrder(tab: HwndInput, insertBefore: HwndInput): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-settabactive} */
-    setTabActive(tab: HWND | Buffer | Uint8Array, mdi: HWND | Buffer | Uint8Array, reserved: number): void;
+    setTabActive(tab: HwndInput, mdi: HwndInput, reserved: number): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbaraddbuttons} */
-    thumbBarAddButtons(hwnd: HWND | Buffer | Uint8Array, pButton: THUMBBUTTONArray): void;
+    thumbBarAddButtons(hwnd: HwndInput, pButton: THUMBBUTTONArray): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarupdatebuttons} */
-    thumbBarUpdateButtons(hwnd: HWND | Buffer | Uint8Array, pButton: THUMBBUTTONArray): void;
+    thumbBarUpdateButtons(hwnd: HwndInput, pButton: THUMBBUTTONArray): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-thumbbarsetimagelist} */
-    thumbBarSetImageList(hwnd: HWND | Buffer | Uint8Array, himl: HIMAGELIST): void;
+    thumbBarSetImageList(hwnd: HwndInput, himl: DynComHandleInput<'HIMAGELIST'>): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setoverlayicon} */
-    setOverlayIcon(hwnd: HWND | Buffer | Uint8Array, hIcon: HICON, description: PWSTR): void;
+    setOverlayIcon(hwnd: HwndInput, hIcon: DynComHandleInput<'HICON'>, description: PWSTR): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setthumbnailtooltip} */
-    setThumbnailTooltip(hwnd: HWND | Buffer | Uint8Array, tip: PWSTR): void;
+    setThumbnailTooltip(hwnd: HwndInput, tip: PWSTR): void;
     /** @see {@link https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setthumbnailclip} */
-    setThumbnailClip(hwnd: HWND | Buffer | Uint8Array, prcClip: RECT | null): void;
+    setThumbnailClip(hwnd: HwndInput, prcClip: RECT | null): void;
 }

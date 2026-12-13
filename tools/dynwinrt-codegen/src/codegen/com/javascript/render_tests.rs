@@ -1172,11 +1172,13 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
                 name: "integer".into(),
                 count: 1,
                 typ: NativeUnionFieldType::Scalar(NativePodScalar::U64),
+                semantics: NativePodFieldSemantics::Scalar,
             },
             NativeUnionField {
                 name: "pointer".into(),
                 count: 1,
                 typ: NativeUnionFieldType::Pointer,
+                semantics: NativePodFieldSemantics::Pointer,
             },
         ],
     };
@@ -1187,6 +1189,8 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
             x86: union_architecture.clone(),
             x64: union_architecture.clone(),
             arm64: union_architecture,
+            nested_pods: Vec::new(),
+            referenced_enums: Vec::new(),
         },
     };
     let method =
@@ -1290,7 +1294,8 @@ fn renderer_emits_tagged_unions_and_automation_runtime_transfers() {
     assert!(output.js.contains("DynCom.takeVariant("));
     assert!(output.js.contains("DynCom.takeSafeArray("));
     assert!(output.js.contains("DynCom.takePropVariant("));
-    assert!(union_dts.contains("activeField: 'integer' | 'pointer'"));
+    assert!(union_dts.contains("export type TaggedValueField = 'integer' | 'pointer';"));
+    assert!(union_dts.contains("activeField: TaggedValueField"));
     assert!(union_dts.contains("DynComNativeUnion"));
     assert!(
         output
@@ -1810,6 +1815,7 @@ fn safe_generated_com_outputs_import_com_abi_and_never_com_unsafe() {
             typ: crate::codegen::com::ir::NativePodFieldType::Scalar(
                 crate::codegen::com::ir::NativePodScalar::I32,
             ),
+            semantics: crate::codegen::com::ir::NativePodFieldSemantics::Scalar,
         }],
     };
     let pod = NativePodLayout {
@@ -1819,6 +1825,8 @@ fn safe_generated_com_outputs_import_com_abi_and_never_com_unsafe() {
         x86: arch.clone(),
         x64: arch.clone(),
         arm64: arch,
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
     };
     let coclass = ProjectedComCoclass {
         name: "SampleCoclass".into(),
@@ -2810,8 +2818,11 @@ fn return_only_handle_declares_its_alias() {
     };
     let com = plain_iface_with_method(method);
     let dts = render_dts(&com, None);
-    assert!(dts.contains("export type HWND = bigint | number;"));
-    assert!(dts.contains("getWindow(): HWND;"));
+    assert!(
+        dts.contains("export type { HWND } from '@microsoft/dynwinrt/com';"),
+        "{dts}"
+    );
+    assert!(dts.contains("getWindow(): HWND;"), "{dts}");
 }
 
 #[test]
@@ -2845,13 +2856,17 @@ fn handle_value_arg_accepts_buffer_and_string_pointer_keeps_buffer() {
     let dts = render_dts(&iface, None);
     let js = render_js(&iface, None);
 
-    // HWND inputs accept Electron's pointer-width Buffer, but the HWND
-    // output alias remains a numeric handle value.
-    assert!(dts.contains("export type HWND = bigint | number;"));
+    // HWND inputs accept Electron's pointer-width Buffer via HwndInput, while
+    // re-exporting the branded HWND output type from @microsoft/dynwinrt/com.
+    assert!(
+        dts.contains("export type { HWND } from '@microsoft/dynwinrt/com';"),
+        "{dts}"
+    );
     assert!(dts.contains("export type PWSTR = string | Buffer | Uint8Array;"));
     assert!(dts.contains("Pass a JS `string` (encoded automatically)"));
     assert!(
-        dts.contains("setOverlayIcon(hwnd: HWND | Buffer | Uint8Array, description: PWSTR): void;")
+        dts.contains("setOverlayIcon(hwnd: HwndInput, description: PWSTR): void;"),
+        "{dts}"
     );
 
     // Handle-value conversion is centralized in the runtime; string
@@ -2863,6 +2878,134 @@ fn handle_value_arg_accepts_buffer_and_string_pointer_keeps_buffer() {
     );
     assert!(!js.contains("function _handleArg("));
     assert!(js.contains("DynCom.safeWideStringPointer(description)"));
+}
+
+#[test]
+fn native_pod_wrapper_emits_named_fields_readonly_cbstruct_live_subview_and_branded_handles() {
+    let point_arch = crate::codegen::com::ir::NativePodArchitectureLayout {
+        size: 8,
+        alignment: 4,
+        fields: vec![
+            crate::codegen::com::ir::NativePodField {
+                name: "x".into(),
+                offset: 0,
+                count: 1,
+                typ: crate::codegen::com::ir::NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+            crate::codegen::com::ir::NativePodField {
+                name: "y".into(),
+                offset: 4,
+                count: 1,
+                typ: crate::codegen::com::ir::NativePodFieldType::Scalar(NativePodScalar::I32),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+        ],
+    };
+    let point_pod = NativePodLayout {
+        namespace: "Windows.Win32.Foundation".into(),
+        name: "POINT".into(),
+        initializers: Vec::new(),
+        x86: point_arch.clone(),
+        x64: point_arch.clone(),
+        arm64: point_arch.clone(),
+        nested_pods: Vec::new(),
+        referenced_enums: Vec::new(),
+    };
+    let outer_arch = crate::codegen::com::ir::NativePodArchitectureLayout {
+        size: 56,
+        alignment: 8,
+        fields: vec![
+            crate::codegen::com::ir::NativePodField {
+                name: "cbStruct".into(),
+                offset: 0,
+                count: 1,
+                typ: crate::codegen::com::ir::NativePodFieldType::Scalar(NativePodScalar::U32),
+                semantics: NativePodFieldSemantics::Scalar,
+            },
+            crate::codegen::com::ir::NativePodField {
+                name: "origin".into(),
+                offset: 4,
+                count: 1,
+                typ: crate::codegen::com::ir::NativePodFieldType::Struct {
+                    name: "Windows.Win32.Foundation.POINT".into(),
+                    layout: Box::new(point_arch),
+                },
+                semantics: NativePodFieldSemantics::NestedStruct {
+                    namespace: "Windows.Win32.Foundation".into(),
+                    name: "POINT".into(),
+                },
+            },
+            crate::codegen::com::ir::NativePodField {
+                name: "hIcon".into(),
+                offset: 16,
+                count: 1,
+                typ: crate::codegen::com::ir::NativePodFieldType::Pointer,
+                semantics: NativePodFieldSemantics::Handle {
+                    namespace: "Windows.Win32.UI.WindowsAndMessaging".into(),
+                    name: "HICON".into(),
+                },
+            },
+            crate::codegen::com::ir::NativePodField {
+                name: "szTip".into(),
+                offset: 24,
+                count: 16,
+                typ: crate::codegen::com::ir::NativePodFieldType::Scalar(NativePodScalar::U16),
+                semantics: NativePodFieldSemantics::Char16,
+            },
+        ],
+    };
+    let outer_pod = NativePodLayout {
+        namespace: "Windows.Win32.System.Com".into(),
+        name: "SIZED_SAMPLE".into(),
+        initializers: vec![
+            crate::codegen::com::ir::NativePodInitializer::SizeOfLayout {
+                field: "cbStruct".into(),
+            },
+        ],
+        x86: outer_arch.clone(),
+        x64: outer_arch.clone(),
+        arm64: outer_arch,
+        nested_pods: vec![point_pod],
+        referenced_enums: Vec::new(),
+    };
+    let (js, dts) = render_native_pod_files(&outer_pod);
+    assert!(
+        dts.contains(
+            "private readonly __dynComNativeStructLayout: 'Windows.Win32.System.Com.SIZED_SAMPLE';"
+        ),
+        "{dts}"
+    );
+    assert!(dts.contains("readonly cbStruct: number;"), "{dts}");
+    assert!(
+        !dts.contains("readonly cbStruct?:"),
+        "cbStruct must not be writable in Init:\n{dts}"
+    );
+    assert!(dts.contains("origin: POINT;"), "{dts}");
+    assert!(dts.contains("get hIcon(): HICON;"), "{dts}");
+    assert!(
+        dts.contains("set hIcon(value: DynComHandleInput<'HICON'>);"),
+        "{dts}"
+    );
+    assert!(dts.contains("szTipText: string;"), "{dts}");
+    assert!(
+        js.contains("POINT._fromNative(this._struct.getNestedStructView(1))"),
+        "{js}"
+    );
+    assert!(
+        js.contains("DynCom.assertNativeStructLayout(_nativeLayout_SIZED_SAMPLE, native);"),
+        "{js}"
+    );
+    assert!(
+        js.contains("DynCom.assertNativeStructArrayLayout(_nativeLayout_SIZED_SAMPLE, native);"),
+        "{js}"
+    );
+    assert!(js.contains("readUtf16Field(3)"), "{js}");
+    assert!(js.contains("writeUtf16Field(3, value)"), "{js}");
+    assert!(
+        js.contains("SIZED_SAMPLE.cbStruct is read-only (sizeOfLayout)"),
+        "{js}"
+    );
 }
 
 #[test]
