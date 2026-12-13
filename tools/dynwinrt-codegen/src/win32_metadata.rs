@@ -22,6 +22,131 @@ use crate::win32_contracts::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct AssemblyIdentity {
+    name: String,
+    version: (u16, u16, u16, u16),
+    culture: String,
+    public_key: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssemblyRefIdentity {
+    name: String,
+    version: (u16, u16, u16, u16),
+    culture: String,
+    flags: u32,
+    public_key_or_token: Vec<u8>,
+}
+
+impl AssemblyRefIdentity {
+    fn matches(&self, assembly: &AssemblyIdentity) -> bool {
+        if self.name != assembly.name
+            || self.version != assembly.version
+            || self.culture != assembly.culture
+        {
+            return false;
+        }
+        match (
+            self.public_key_or_token.is_empty(),
+            assembly.public_key.is_empty(),
+        ) {
+            (true, true) => true,
+            (true, false) | (false, true) => false,
+            (false, false) => {
+                // ECMA-335 II.23.1.2 AssemblyFlags.PublicKey = 0x0001:
+                // PublicKeyOrToken contains the full unhashed public key.
+                if (self.flags & 0x0001) != 0 {
+                    self.public_key_or_token == assembly.public_key
+                } else if self.public_key_or_token.len() == 8 {
+                    ecma335_public_key_token(&assembly.public_key).as_slice()
+                        == self.public_key_or_token.as_slice()
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+/// Computes the 8-byte ECMA-335 II.22.5 public key token (the low 8 bytes of
+/// SHA-1(public_key) in reversed byte order).
+fn ecma335_public_key_token(public_key: &[u8]) -> [u8; 8] {
+    let digest = sha1_digest(public_key);
+    let mut token = [0u8; 8];
+    for (index, slot) in token.iter_mut().enumerate() {
+        *slot = digest[19 - index];
+    }
+    token
+}
+
+/// Minimal RFC 3174 SHA-1 used solely for ECMA-335 AssemblyRef public-key-token
+/// verification.
+fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((input.len() + 9 + 63) & !63);
+    padded.extend_from_slice(input);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 80];
+    for chunk in padded.chunks_exact(64) {
+        for (index, word) in w.iter_mut().take(16).enumerate() {
+            let offset = index * 4;
+            *word = u32::from_be_bytes([
+                chunk[offset],
+                chunk[offset + 1],
+                chunk[offset + 2],
+                chunk[offset + 3],
+            ]);
+        }
+        for index in 16..80 {
+            w[index] = (w[index - 3] ^ w[index - 8] ^ w[index - 14] ^ w[index - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = state;
+        for (index, &word) in w.iter().enumerate() {
+            let (f, k) = match index {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    for (index, word) in state.into_iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileMetadataInfo {
     modules: usize,
     module_refs: usize,
@@ -30,15 +155,18 @@ struct FileMetadataInfo {
     typespecs: usize,
     nested_classes: usize,
     module_name: Option<String>,
-    assembly_name: Option<String>,
-    assembly_refs: Vec<String>,
+    assembly: Option<AssemblyIdentity>,
+    assembly_refs: Vec<AssemblyRefIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TerminalResolutionScope {
     SameFile(usize),
-    AssemblyRef(String),
-    ModuleRef(String),
+    AssemblyRef(AssemblyRefIdentity),
+    ModuleRef {
+        module_name: String,
+        enclosing_assembly: AssemblyIdentity,
+    },
     Unverified,
 }
 
@@ -95,6 +223,42 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         std::str::from_utf8(&tail[..nul])
             .map(str::to_owned)
             .map_err(|_| "win32.metadata: invalid UTF-8 in #Strings entry".to_string())
+    };
+    let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
+        let tail = heap
+            .get(offset..)
+            .ok_or_else(|| "win32.metadata: #Blob heap index out of bounds".to_string())?;
+        let &b0 = tail
+            .first()
+            .ok_or_else(|| "win32.metadata: truncated #Blob length".to_string())?;
+        let (len, header_len) = if (b0 & 0x80) == 0 {
+            (usize::from(b0), 1usize)
+        } else if (b0 & 0xC0) == 0x80 {
+            let &b1 = tail
+                .get(1)
+                .ok_or_else(|| "win32.metadata: truncated #Blob length".to_string())?;
+            (((usize::from(b0 & 0x3F)) << 8) | usize::from(b1), 2usize)
+        } else if (b0 & 0xE0) == 0xC0 {
+            let slice = tail
+                .get(1..4)
+                .ok_or_else(|| "win32.metadata: truncated #Blob length".to_string())?;
+            (
+                ((usize::from(b0 & 0x1F)) << 24)
+                    | (usize::from(slice[0]) << 16)
+                    | (usize::from(slice[1]) << 8)
+                    | usize::from(slice[2]),
+                4usize,
+            )
+        } else {
+            return Err("win32.metadata: invalid #Blob compressed length prefix".into());
+        };
+        let end = header_len
+            .checked_add(len)
+            .ok_or_else(|| "win32.metadata: #Blob entry length overflow".to_string())?;
+        let payload = tail
+            .get(header_len..end)
+            .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())?;
+        Ok(payload.to_vec())
     };
     let err = |reason: &str| format!("win32.metadata: {reason}");
 
@@ -464,6 +628,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
 
     let mut table_cursor = row_cursor;
     let mut module_table: Option<(usize, usize)> = None;
+    let mut type_ref_table: Option<(usize, usize)> = None;
+    let mut type_def_table: Option<(usize, usize)> = None;
+    let mut module_ref_table: Option<(usize, usize)> = None;
     let mut assembly_table: Option<(usize, usize)> = None;
     let mut assembly_ref_table: Option<(usize, usize)> = None;
     for (table_id, row_width) in table_specs {
@@ -485,6 +652,9 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         }
         match table_id {
             0x00 => module_table = Some((table_cursor, row_width)),
+            0x01 => type_ref_table = Some((table_cursor, row_width)),
+            0x02 => type_def_table = Some((table_cursor, row_width)),
+            0x1A => module_ref_table = Some((table_cursor, row_width)),
             0x20 => assembly_table = Some((table_cursor, row_width)),
             0x23 => assembly_ref_table = Some((table_cursor, row_width)),
             _ => {}
@@ -497,8 +667,8 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             let slice = md
                 .get(off..off + len)
                 .ok_or_else(|| err("#Strings stream out of bounds"))?;
-            if slice.first() != Some(&0) {
-                return Err(err("#Strings heap must start with a NUL byte"));
+            if slice.first() != Some(&0) || slice.last() != Some(&0) {
+                return Err(err("#Strings heap must begin and end with a NUL byte"));
             }
             Some(slice)
         }
@@ -513,20 +683,68 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     if has_string_tables && strings_heap.is_none() {
         return Err(err("missing #Strings metadata stream"));
     }
+    let blobs_heap = match blobs_stream {
+        Some((off, len)) => {
+            let slice = md
+                .get(off..off + len)
+                .ok_or_else(|| err("#Blob stream out of bounds"))?;
+            Some(slice)
+        }
+        None => None,
+    };
     let has_blob_tables = [
         0x04, 0x06, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x11, 0x17, 0x1B, 0x20, 0x23, 0x26, 0x2B,
     ]
     .iter()
     .any(|&id| row_counts[id] > 0);
     if has_blob_tables {
-        let Some((off, len)) = blobs_stream else {
+        let Some(slice) = blobs_heap else {
             return Err(err("missing #Blob metadata stream"));
         };
-        let slice = md
-            .get(off..off + len)
-            .ok_or_else(|| err("#Blob stream out of bounds"))?;
         if slice.is_empty() {
             return Err(err("empty #Blob metadata stream"));
+        }
+    }
+
+    // Validate all TypeDef, TypeRef, and ModuleRef #Strings offsets up front so
+    // `windows_metadata::reader::Index::new` and later `str()` lookups cannot
+    // panic on out-of-bounds or non-UTF-8 string heap entries.
+    if let (Some((offset, width)), Some(heap)) = (type_def_table, strings_heap) {
+        for row in 0..row_counts[0x02] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 4, string_index_size)
+                .ok_or_else(|| err("truncated TypeDef.TypeName index"))?;
+            let ns_idx = read_index(
+                tables,
+                row_offset + 4 + string_index_size,
+                string_index_size,
+            )
+            .ok_or_else(|| err("truncated TypeDef.TypeNamespace index"))?;
+            let _ = read_cstr(heap, name_idx)?;
+            let _ = read_cstr(heap, ns_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(heap)) = (type_ref_table, strings_heap) {
+        for row in 0..row_counts[0x01] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + resolution_scope, string_index_size)
+                .ok_or_else(|| err("truncated TypeRef.TypeName index"))?;
+            let ns_idx = read_index(
+                tables,
+                row_offset + resolution_scope + string_index_size,
+                string_index_size,
+            )
+            .ok_or_else(|| err("truncated TypeRef.TypeNamespace index"))?;
+            let _ = read_cstr(heap, name_idx)?;
+            let _ = read_cstr(heap, ns_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(heap)) = (module_ref_table, strings_heap) {
+        for row in 0..row_counts[0x1A] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset, string_index_size)
+                .ok_or_else(|| err("truncated ModuleRef.Name index"))?;
+            let _ = read_cstr(heap, name_idx)?;
         }
     }
 
@@ -539,22 +757,73 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         None
     };
 
-    let assembly_name = if let (Some((offset, _)), Some(heap)) = (assembly_table, strings_heap) {
+    let assembly = if let (Some((offset, _)), Some(strings), Some(blobs)) =
+        (assembly_table, strings_heap, blobs_heap)
+    {
+        let major = u16_at(tables, offset + 4).ok_or_else(|| err("truncated Assembly version"))?;
+        let minor = u16_at(tables, offset + 6).ok_or_else(|| err("truncated Assembly version"))?;
+        let build = u16_at(tables, offset + 8).ok_or_else(|| err("truncated Assembly version"))?;
+        let revision =
+            u16_at(tables, offset + 10).ok_or_else(|| err("truncated Assembly version"))?;
+        let pk_idx = read_index(tables, offset + 16, blob_index_size)
+            .ok_or_else(|| err("truncated Assembly.PublicKey index"))?;
         let name_idx = read_index(tables, offset + 16 + blob_index_size, string_index_size)
             .ok_or_else(|| err("truncated Assembly.Name index"))?;
-        let name = read_cstr(heap, name_idx)?;
-        (!name.is_empty()).then_some(name)
+        let culture_idx = read_index(
+            tables,
+            offset + 16 + blob_index_size + string_index_size,
+            string_index_size,
+        )
+        .ok_or_else(|| err("truncated Assembly.Culture index"))?;
+        let public_key = read_blob(blobs, pk_idx)?;
+        let name = read_cstr(strings, name_idx)?;
+        let culture = read_cstr(strings, culture_idx)?;
+        (!name.is_empty()).then_some(AssemblyIdentity {
+            name,
+            version: (major, minor, build, revision),
+            culture,
+            public_key,
+        })
     } else {
         None
     };
 
     let mut assembly_refs = Vec::with_capacity(row_counts[0x23]);
-    if let (Some((offset, width)), Some(heap)) = (assembly_ref_table, strings_heap) {
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (assembly_ref_table, strings_heap, blobs_heap)
+    {
         for row in 0..row_counts[0x23] {
             let row_offset = offset + row * width;
+            let major =
+                u16_at(tables, row_offset).ok_or_else(|| err("truncated AssemblyRef version"))?;
+            let minor = u16_at(tables, row_offset + 2)
+                .ok_or_else(|| err("truncated AssemblyRef version"))?;
+            let build = u16_at(tables, row_offset + 4)
+                .ok_or_else(|| err("truncated AssemblyRef version"))?;
+            let revision = u16_at(tables, row_offset + 6)
+                .ok_or_else(|| err("truncated AssemblyRef version"))?;
+            let flags =
+                u32_at(tables, row_offset + 8).ok_or_else(|| err("truncated AssemblyRef flags"))?;
+            let pk_idx = read_index(tables, row_offset + 12, blob_index_size)
+                .ok_or_else(|| err("truncated AssemblyRef.PublicKeyOrToken index"))?;
             let name_idx = read_index(tables, row_offset + 12 + blob_index_size, string_index_size)
                 .ok_or_else(|| err("truncated AssemblyRef.Name index"))?;
-            assembly_refs.push(read_cstr(heap, name_idx)?);
+            let culture_idx = read_index(
+                tables,
+                row_offset + 12 + blob_index_size + string_index_size,
+                string_index_size,
+            )
+            .ok_or_else(|| err("truncated AssemblyRef.Culture index"))?;
+            let public_key_or_token = read_blob(blobs, pk_idx)?;
+            let name = read_cstr(strings, name_idx)?;
+            let culture = read_cstr(strings, culture_idx)?;
+            assembly_refs.push(AssemblyRefIdentity {
+                name,
+                version: (major, minor, build, revision),
+                culture,
+                flags,
+                public_key_or_token,
+            });
         }
     }
 
@@ -566,7 +835,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         typespecs: row_counts[0x1B],
         nested_classes: row_counts[0x29],
         module_name,
-        assembly_name,
+        assembly,
         assembly_refs,
     })
 }
@@ -843,7 +1112,8 @@ impl MetadataContext {
                     break TerminalResolutionScope::SameFile(file_pos);
                 }
                 1 => {
-                    // ResolutionScope::ModuleRef -> root TypeDef must live in a loaded .winmd whose Module.Name matches.
+                    // ResolutionScope::ModuleRef -> root TypeDef must live in a loaded .winmd
+                    // whose Module.Name matches AND which belongs to the same Assembly identity.
                     if rid == 0 || rid > info.module_refs {
                         return Err(format!(
                             "win32.metadata: malformed ModuleRef ResolutionScope RID {rid}"
@@ -855,14 +1125,21 @@ impl MetadataContext {
                         pos: rid - 1,
                     });
                     let name = module_ref.name();
+                    let Some(enclosing_assembly) = info.assembly.clone() else {
+                        break TerminalResolutionScope::Unverified;
+                    };
                     if name.is_empty() {
                         break TerminalResolutionScope::Unverified;
                     }
-                    break TerminalResolutionScope::ModuleRef(name.to_owned());
+                    break TerminalResolutionScope::ModuleRef {
+                        module_name: name.to_owned(),
+                        enclosing_assembly,
+                    };
                 }
                 2 => {
-                    // ResolutionScope::AssemblyRef -> root TypeDef must live in a loaded .winmd whose Assembly.Name matches.
-                    let Some(name) = rid
+                    // ResolutionScope::AssemblyRef -> root TypeDef must live in a loaded .winmd
+                    // whose Assembly identity (name, version, culture, public key/token) matches.
+                    let Some(identity) = rid
                         .checked_sub(1)
                         .and_then(|pos| info.assembly_refs.get(pos))
                     else {
@@ -870,10 +1147,10 @@ impl MetadataContext {
                             "win32.metadata: malformed AssemblyRef ResolutionScope RID {rid}"
                         ));
                     };
-                    if name.is_empty() {
+                    if identity.name.is_empty() {
                         break TerminalResolutionScope::Unverified;
                     }
-                    break TerminalResolutionScope::AssemblyRef(name.clone());
+                    break TerminalResolutionScope::AssemblyRef(identity.clone());
                 }
                 3 => {
                     if rid == 0 || rid > info.typerefs {
@@ -906,11 +1183,16 @@ impl MetadataContext {
         };
         match scope {
             TerminalResolutionScope::SameFile(expected) => file_pos == *expected,
-            TerminalResolutionScope::AssemblyRef(expected) => {
-                info.assembly_name.as_deref() == Some(expected.as_str())
-            }
-            TerminalResolutionScope::ModuleRef(expected) => {
-                info.module_name.as_deref() == Some(expected.as_str())
+            TerminalResolutionScope::AssemblyRef(expected) => info
+                .assembly
+                .as_ref()
+                .is_some_and(|assembly| expected.matches(assembly)),
+            TerminalResolutionScope::ModuleRef {
+                module_name,
+                enclosing_assembly,
+            } => {
+                info.module_name.as_deref() == Some(module_name.as_str())
+                    && info.assembly.as_ref() == Some(enclosing_assembly)
             }
             TerminalResolutionScope::Unverified => false,
         }
@@ -2808,9 +3090,9 @@ mod tests {
         strings: Vec<u8>,
         blobs: Vec<u8>,
         module_name: u16,
-        assembly_name: Option<u16>,
+        assembly: Option<((u16, u16, u16, u16), u16, u16, u16)>, // (version, public_key_blob, name_str, culture_str)
         module_refs: Vec<u16>,
-        assembly_refs: Vec<u16>,
+        assembly_refs: Vec<((u16, u16, u16, u16), u32, u16, u16, u16)>, // (version, flags, pk_blob, name_str, culture_str)
         type_refs: Vec<(u16, u16, u16)>,
         type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
         fields: Vec<(u16, u16, u16)>,
@@ -2823,7 +3105,7 @@ mod tests {
                 strings: vec![0],
                 blobs: vec![0],
                 module_name: 0,
-                assembly_name: None,
+                assembly: None,
                 module_refs: Vec::new(),
                 assembly_refs: Vec::new(),
                 type_refs: Vec::new(),
@@ -2840,8 +3122,21 @@ mod tests {
             self.module_name = self.add_string(name);
         }
 
-        fn set_assembly_name(&mut self, name: &str) {
-            self.assembly_name = Some(self.add_string(name));
+        fn set_assembly(
+            &mut self,
+            name: &str,
+            version: (u16, u16, u16, u16),
+            culture: &str,
+            public_key: &[u8],
+        ) {
+            let pk = if public_key.is_empty() {
+                0
+            } else {
+                self.add_blob(public_key)
+            };
+            let nm = self.add_string(name);
+            let cult = self.add_string(culture);
+            self.assembly = Some((version, pk, nm, cult));
         }
 
         fn add_module_ref(&mut self, name: &str) -> u16 {
@@ -2850,9 +3145,22 @@ mod tests {
             self.module_refs.len() as u16
         }
 
-        fn add_assembly_ref(&mut self, name: &str) -> u16 {
+        fn add_assembly_ref(
+            &mut self,
+            name: &str,
+            version: (u16, u16, u16, u16),
+            culture: &str,
+            flags: u32,
+            public_key_or_token: &[u8],
+        ) -> u16 {
+            let pk = if public_key_or_token.is_empty() {
+                0
+            } else {
+                self.add_blob(public_key_or_token)
+            };
             let nm = self.add_string(name);
-            self.assembly_refs.push(nm);
+            let cult = self.add_string(culture);
+            self.assembly_refs.push((version, flags, pk, nm, cult));
             self.assembly_refs.len() as u16
         }
 
@@ -2949,7 +3257,7 @@ mod tests {
             if !self.module_refs.is_empty() {
                 valid |= 1u64 << 0x1A;
             }
-            if self.assembly_name.is_some() {
+            if self.assembly.is_some() {
                 valid |= 1u64 << 0x20;
             }
             if !self.assembly_refs.is_empty() {
@@ -2981,7 +3289,7 @@ mod tests {
             if !self.module_refs.is_empty() {
                 out.extend_from_slice(&(self.module_refs.len() as u32).to_le_bytes());
             }
-            if self.assembly_name.is_some() {
+            if self.assembly.is_some() {
                 out.extend_from_slice(&1u32.to_le_bytes());
             }
             if !self.assembly_refs.is_empty() {
@@ -3024,21 +3332,27 @@ mod tests {
                 out.extend_from_slice(&name.to_le_bytes());
             }
             // Assembly row (22 bytes: HashAlgId(4), Version(8), Flags(4), PublicKey(2), Name(2), Culture(2)).
-            if let Some(name) = self.assembly_name {
+            if let Some(((major, minor, build, rev), pk, name, culture)) = self.assembly {
+                out.extend_from_slice(&0x8004u32.to_le_bytes()); // CALG_SHA1
+                out.extend_from_slice(&major.to_le_bytes());
+                out.extend_from_slice(&minor.to_le_bytes());
+                out.extend_from_slice(&build.to_le_bytes());
+                out.extend_from_slice(&rev.to_le_bytes());
                 out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&[0u8; 8]);
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&pk.to_le_bytes());
                 out.extend_from_slice(&name.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&culture.to_le_bytes());
             }
             // AssemblyRef rows (20 bytes: Version(8), Flags(4), PublicKeyOrToken(2), Name(2), Culture(2), HashValue(2)).
-            for &name in &self.assembly_refs {
-                out.extend_from_slice(&[0u8; 8]);
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
+            for &((major, minor, build, rev), flags, pk, name, culture) in &self.assembly_refs {
+                out.extend_from_slice(&major.to_le_bytes());
+                out.extend_from_slice(&minor.to_le_bytes());
+                out.extend_from_slice(&build.to_le_bytes());
+                out.extend_from_slice(&rev.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&pk.to_le_bytes());
                 out.extend_from_slice(&name.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&culture.to_le_bytes());
                 out.extend_from_slice(&0u16.to_le_bytes());
             }
             // NestedClass rows.
@@ -3370,13 +3684,19 @@ mod tests {
 
     #[test]
     fn nested_typeref_enforces_terminal_resolution_scope_across_loaded_winmds() {
+        // Verify standard ECMA-335 mscorlib public-key -> token test vector.
+        let mscorlib_key = [0u8, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+        let mscorlib_token = [0xB7u8, 0x7A, 0x5C, 0x56, 0x19, 0x34, 0xE0, 0x89];
+        assert_eq!(ecma335_public_key_token(&mscorlib_key), mscorlib_token);
+
         let seq_public = 0x0000_0009u32;
         let seq_nested = 0x0000_000Au32;
 
-        // File B ("OtherAsm" / "Other.winmd") defines Test.Target + Test.Target+_Inner.
+        // File B ("OtherAsm" v2.0.0.0 en-US, signed with mscorlib_key, Module="Other.winmd")
+        // defines Test.Target + Test.Target+_Inner { from_other: U64 }.
         let mut other = WinmdFixture::new();
         other.set_module_name("Other.winmd");
-        other.set_assembly_name("OtherAsm");
+        other.set_assembly("OtherAsm", (2, 0, 0, 0), "en-US", &mscorlib_key);
         let other_vt = other.add_type_ref(0, "System", "ValueType");
         let other_ext = (other_vt << 2) | 1;
         let target_rid = other.add_type_def(seq_public, "Test", "Target", other_ext, &[]);
@@ -3389,15 +3709,51 @@ mod tests {
         );
         other.add_nested(inner_rid, target_rid);
 
-        // File A ("CallerAsm" / "Caller.winmd") references Test.Target+_Inner via six
-        // different terminal ResolutionScopes.
+        // File C ("CallerAsm" v1.0.0.0, SAME assembly as Caller, Module="Part2.winmd")
+        // defines Test.Target + Test.Target+_Inner { from_same_asm_mod: U16 }.
+        let mut part2 = WinmdFixture::new();
+        part2.set_module_name("Part2.winmd");
+        part2.set_assembly("CallerAsm", (1, 0, 0, 0), "", &[]);
+        let p2_vt = part2.add_type_ref(0, "System", "ValueType");
+        let p2_ext = (p2_vt << 2) | 1;
+        let p2_target_rid = part2.add_type_def(seq_public, "Test", "Target", p2_ext, &[]);
+        let p2_inner_rid = part2.add_type_def(
+            seq_nested,
+            "",
+            "_Inner",
+            p2_ext,
+            &[("from_same_asm_mod", vec![0x06, 0x07])], // U16
+        );
+        part2.add_nested(p2_inner_rid, p2_target_rid);
+
+        // File A ("CallerAsm" v1.0.0.0, Module="Caller.winmd") exercises full
+        // AssemblyRef identity checks (name, version, culture, token, full key)
+        // and same-assembly vs cross-assembly ModuleRef checks.
         let mut caller = WinmdFixture::new();
         caller.set_module_name("Caller.winmd");
-        caller.set_assembly_name("CallerAsm");
-        let missing_asm = caller.add_assembly_ref("MissingAsm");
-        let matching_asm = caller.add_assembly_ref("OtherAsm");
+        caller.set_assembly("CallerAsm", (1, 0, 0, 0), "", &[]);
+        let missing_asm =
+            caller.add_assembly_ref("MissingAsm", (2, 0, 0, 0), "en-US", 0, &mscorlib_token);
+        let wrong_version_asm =
+            caller.add_assembly_ref("OtherAsm", (1, 0, 0, 0), "en-US", 0, &mscorlib_token);
+        let wrong_culture_asm =
+            caller.add_assembly_ref("OtherAsm", (2, 0, 0, 0), "fr-FR", 0, &mscorlib_token);
+        let wrong_token_asm = caller.add_assembly_ref(
+            "OtherAsm",
+            (2, 0, 0, 0),
+            "en-US",
+            0,
+            &[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        );
+        let unsigned_ref_to_signed_asm =
+            caller.add_assembly_ref("OtherAsm", (2, 0, 0, 0), "en-US", 0, &[]);
+        let matching_asm_token =
+            caller.add_assembly_ref("OtherAsm", (2, 0, 0, 0), "en-US", 0, &mscorlib_token);
+        let matching_asm_full_key =
+            caller.add_assembly_ref("OtherAsm", (2, 0, 0, 0), "en-US", 0x0001, &mscorlib_key);
         let missing_mod = caller.add_module_ref("Missing.winmd");
-        let matching_mod = caller.add_module_ref("Other.winmd");
+        let cross_asm_mod = caller.add_module_ref("Other.winmd");
+        let same_asm_mod = caller.add_module_ref("Part2.winmd");
         let caller_vt = caller.add_type_ref(0, "System", "ValueType");
         let caller_ext = (caller_vt << 2) | 1;
 
@@ -3407,42 +3763,62 @@ mod tests {
                 fixture.add_type_ref(WinmdFixture::encode_scope_typeref(outer), "", "_Inner");
             vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_ref(leaf)]
         };
-        let sig_missing_asm = make_nested_ref(
-            &mut caller,
-            WinmdFixture::encode_scope_assemblyref(missing_asm),
-        );
-        let sig_matching_asm = make_nested_ref(
-            &mut caller,
-            WinmdFixture::encode_scope_assemblyref(matching_asm),
-        );
-        let sig_missing_mod = make_nested_ref(
-            &mut caller,
-            WinmdFixture::encode_scope_moduleref(missing_mod),
-        );
-        let sig_matching_mod = make_nested_ref(
-            &mut caller,
-            WinmdFixture::encode_scope_moduleref(matching_mod),
-        );
-        let sig_same_file = make_nested_ref(&mut caller, WinmdFixture::encode_scope_module(1));
-        let sig_null_scope = make_nested_ref(&mut caller, 0);
+        let specs = [
+            (
+                "missing_asm",
+                WinmdFixture::encode_scope_assemblyref(missing_asm),
+            ),
+            (
+                "wrong_version_asm",
+                WinmdFixture::encode_scope_assemblyref(wrong_version_asm),
+            ),
+            (
+                "wrong_culture_asm",
+                WinmdFixture::encode_scope_assemblyref(wrong_culture_asm),
+            ),
+            (
+                "wrong_token_asm",
+                WinmdFixture::encode_scope_assemblyref(wrong_token_asm),
+            ),
+            (
+                "unsigned_ref_to_signed_asm",
+                WinmdFixture::encode_scope_assemblyref(unsigned_ref_to_signed_asm),
+            ),
+            (
+                "matching_asm_token",
+                WinmdFixture::encode_scope_assemblyref(matching_asm_token),
+            ),
+            (
+                "matching_asm_full_key",
+                WinmdFixture::encode_scope_assemblyref(matching_asm_full_key),
+            ),
+            (
+                "missing_mod",
+                WinmdFixture::encode_scope_moduleref(missing_mod),
+            ),
+            (
+                "cross_asm_mod",
+                WinmdFixture::encode_scope_moduleref(cross_asm_mod),
+            ),
+            (
+                "same_asm_mod",
+                WinmdFixture::encode_scope_moduleref(same_asm_mod),
+            ),
+            ("same_file", WinmdFixture::encode_scope_module(1)),
+            ("null_scope", 0u16),
+        ];
+        let caller_fields = specs
+            .iter()
+            .map(|&(name, scope)| (name, make_nested_ref(&mut caller, scope)))
+            .collect::<Vec<_>>();
+        caller.add_type_def(seq_public, "Test", "Caller", caller_ext, &caller_fields);
 
-        caller.add_type_def(
-            seq_public,
-            "Test",
-            "Caller",
-            caller_ext,
-            &[
-                ("missing_asm", sig_missing_asm),
-                ("matching_asm", sig_matching_asm),
-                ("missing_mod", sig_missing_mod),
-                ("matching_mod", sig_matching_mod),
-                ("same_file", sig_same_file),
-                ("null_scope", sig_null_scope),
-            ],
-        );
-
-        let context =
-            MetadataContext::from_bytes(vec![caller.build_pe(), other.build_pe()]).unwrap();
+        let context = MetadataContext::from_bytes(vec![
+            caller.build_pe(),
+            other.build_pe(),
+            part2.build_pe(),
+        ])
+        .unwrap();
         let mapped = map_named(&context, "Test", "Caller", &mut Vec::new());
         let RawBaseType::Named {
             kind: RawNamedKind::NativeStruct { layout },
@@ -3459,9 +3835,19 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing field {name}"))
         };
 
-        // Absent AssemblyRef, absent ModuleRef, same-file Module (when target is in File B),
-        // and null ResolutionScope MUST all fail closed instead of matching File B.
-        for name in ["missing_asm", "missing_mod", "same_file", "null_scope"] {
+        // Absent assembly, version/culture/key mismatch, cross-assembly ModuleRef,
+        // same-file Module (target not in File A), and null scope MUST fail closed.
+        for name in [
+            "missing_asm",
+            "wrong_version_asm",
+            "wrong_culture_asm",
+            "wrong_token_asm",
+            "unsigned_ref_to_signed_asm",
+            "missing_mod",
+            "cross_asm_mod",
+            "same_file",
+            "null_scope",
+        ] {
             assert!(
                 matches!(
                     field(name).typ.base,
@@ -3475,8 +3861,8 @@ mod tests {
             );
         }
 
-        // Exact matching AssemblyRef ("OtherAsm") and ModuleRef ("Other.winmd") resolve cleanly.
-        for name in ["matching_asm", "matching_mod"] {
+        // Exact matching AssemblyRef (both 8-byte SHA-1 token and full key) resolves to File B.
+        for name in ["matching_asm_token", "matching_asm_full_key"] {
             assert!(
                 matches!(
                     &field(name).typ.base,
@@ -3494,6 +3880,24 @@ mod tests {
                 field(name).typ
             );
         }
+
+        // Same-assembly ModuleRef ("Part2.winmd" in "CallerAsm") resolves to File C.
+        assert!(
+            matches!(
+                &field("same_asm_mod").typ.base,
+                RawBaseType::Named {
+                    namespace,
+                    name: resolved_name,
+                    kind: RawNamedKind::NativeStruct { layout },
+                } if namespace == "Test"
+                    && resolved_name == "Target+_Inner"
+                    && layout.variants[0].fields.len() == 1
+                    && layout.variants[0].fields[0].name == "from_same_asm_mod"
+                    && layout.variants[0].fields[0].typ.base == RawBaseType::Scalar(RawScalar::U16)
+            ),
+            "same_asm_mod must resolve to File C's Test.Target+_Inner, got {:?}",
+            field("same_asm_mod").typ
+        );
     }
 
     #[test]
@@ -3593,6 +3997,35 @@ mod tests {
             .unwrap_err();
         let _ = std::fs::remove_file(&minus_path);
         assert!(minus_routing_err.contains("#-"), "{minus_routing_err}");
+
+        // 5. Out-of-bounds TypeDef.TypeNamespace #Strings index (in an otherwise well-sized
+        //    #~ table) fails closed cleanly in BOTH MetadataContext and FlatFunctionIndex
+        //    instead of panicking inside windows_metadata::reader::Index::new.
+        let mut bad_str_fixture = WinmdFixture::new();
+        let vt = bad_str_fixture.add_type_ref(0, "System", "ValueType");
+        let ext = (vt << 2) | 1;
+        bad_str_fixture.add_type_def(0x09, "Test", "BadNs", ext, &[]);
+        // Corrupt TypeDef row 1's TypeNamespace index (column 2) past #Strings length.
+        bad_str_fixture.type_defs[1].2 = 0x7FFF;
+        let bad_str_pe = bad_str_fixture.build_pe();
+        let err = MetadataContext::from_bytes(vec![bad_str_pe.clone()])
+            .err()
+            .unwrap();
+        assert!(err.contains("string heap index out of bounds"), "{err}");
+
+        let bad_str_path = std::env::temp_dir().join(format!(
+            "dynwinrt-win32-oob-typedef-str-{}.winmd",
+            std::process::id()
+        ));
+        std::fs::write(&bad_str_path, &bad_str_pe).unwrap();
+        let bad_str_routing_err = FlatFunctionIndex::new(bad_str_path.to_str().unwrap())
+            .has_flat_functions("Test", "BadNs")
+            .unwrap_err();
+        let _ = std::fs::remove_file(&bad_str_path);
+        assert!(
+            bad_str_routing_err.contains("string heap index out of bounds"),
+            "{bad_str_routing_err}"
+        );
 
         // 4. Out-of-bounds stream extent exceeding CLR metadata directory size is rejected.
         let mut oob_stream = base.build_pe();
