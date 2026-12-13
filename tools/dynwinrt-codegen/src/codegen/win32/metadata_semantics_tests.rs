@@ -689,6 +689,32 @@ for (const badMask of [
     `Expected createShellExecuteInfoW({ mask: ${badMask} }) to reject unsupported flag bits`,
   )
 }
+
+// Stateful getters must be evaluated once per field (no validation-vs-write TOCTOU)
+let maskReads = 0
+let verbReads = 0
+let showReads = 0
+const toctouInit = {
+  get mask() {
+    maskReads += 1
+    return maskReads === 1 ? 0 : 0x00000004 // SEE_MASK_IDLIST on 2nd read if TOCTOU existed
+  },
+  get verb() {
+    verbReads += 1
+    return verbReads === 1 ? 'open' : 'tampered'
+  },
+  get show() {
+    showReads += 1
+    return showReads === 1 ? 5 : 99
+  },
+}
+const toctouStruct = projected.createShellExecuteInfoW(toctouInit)
+assert.equal(maskReads, 1)
+assert.equal(verbReads, 1)
+assert.equal(showReads, 1)
+assert.equal(toctouStruct.fields.fMask, 0)
+assert.equal(toctouStruct.fields.lpVerb.value, 'open')
+assert.equal(toctouStruct.fields.nShow, 5)
 "#,
     );
 }

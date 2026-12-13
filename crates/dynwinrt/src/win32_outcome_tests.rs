@@ -521,6 +521,7 @@ fn heterogeneous_output_cleanup_plans_do_not_share_allocator_policy() {
 }
 
 static WINSOCK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GDIPLUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
     let (resource, context) = allocated_resource_with_context(kind);
@@ -534,7 +535,7 @@ fn allocated_resource(kind: Cleanup) -> Arc<OwnedResource> {
 struct TestResourceContext {
     _dependent_resources: Vec<Arc<OwnedResource>>,
     _subsystem: Option<subsystem::SubsystemContext>,
-    _winsock_lock: Option<std::sync::MutexGuard<'static, ()>>,
+    _subsystem_lock: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl Drop for TestResourceContext {
@@ -625,7 +626,7 @@ fn allocated_resource_with_context(
             context = Some(TestResourceContext {
                 _dependent_resources: Vec::new(),
                 _subsystem: Some(ws),
-                _winsock_lock: Some(lock),
+                _subsystem_lock: Some(lock),
             });
             s
         }
@@ -753,6 +754,9 @@ fn allocated_resource_with_context(
             buffer as usize
         }
         gdiplus if gdiplus.requires_gdiplus_subsystem() => {
+            let lock = GDIPLUS_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let subsystem =
                 subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::GdiPlus).unwrap();
             let module = unsafe { SystemModule::cached("gdiplus.dll") }.unwrap();
@@ -778,6 +782,27 @@ fn allocated_resource_with_context(
                 assert!(!bmp.is_null());
                 bmp
             };
+            let create_font_family = || -> *mut c_void {
+                type Fn =
+                    unsafe extern "system" fn(*const u16, *mut c_void, *mut *mut c_void) -> i32;
+                let f: Fn = unsafe {
+                    std::mem::transmute(module.export(c"GdipCreateFontFamilyFromName").unwrap())
+                };
+                for name in [
+                    w!("Segoe UI"),
+                    w!("Arial"),
+                    w!("Tahoma"),
+                    w!("Microsoft Sans Serif"),
+                ] {
+                    let mut fam = std::ptr::null_mut();
+                    if unsafe { f(name.as_ptr(), std::ptr::null_mut(), &mut fam) } == 0
+                        && !fam.is_null()
+                    {
+                        return fam;
+                    }
+                }
+                panic!("failed to create installed GDI+ font family for test")
+            };
             let status = match gdiplus {
                 Cleanup::GdipDeleteMatrix => {
                     type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
@@ -792,11 +817,23 @@ fn allocated_resource_with_context(
                     unsafe { f(0, &mut out) }
                 }
                 Cleanup::GdipDeletePathIter => {
-                    type Fn = unsafe extern "system" fn(*mut *mut c_void, *mut c_void) -> i32;
-                    let f: Fn = unsafe {
+                    type CreatePathFn = unsafe extern "system" fn(i32, *mut *mut c_void) -> i32;
+                    type DeletePathFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                    type CreateIterFn =
+                        unsafe extern "system" fn(*mut *mut c_void, *mut c_void) -> i32;
+                    let create_path: CreatePathFn =
+                        unsafe { std::mem::transmute(module.export(c"GdipCreatePath").unwrap()) };
+                    let delete_path: DeletePathFn =
+                        unsafe { std::mem::transmute(module.export(c"GdipDeletePath").unwrap()) };
+                    let create_iter: CreateIterFn = unsafe {
                         std::mem::transmute(module.export(c"GdipCreatePathIter").unwrap())
                     };
-                    unsafe { f(&mut out, std::ptr::null_mut()) }
+                    let mut path = std::ptr::null_mut();
+                    assert_eq!(unsafe { create_path(0, &mut path) }, 0);
+                    assert!(!path.is_null());
+                    let st = unsafe { create_iter(&mut out, path) };
+                    assert_eq!(unsafe { delete_path(path) }, 0);
+                    st
                 }
                 Cleanup::GdipDeleteRegion => {
                     type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
@@ -841,29 +878,11 @@ fn allocated_resource_with_context(
                     unsafe { f(bmp, &mut out) }
                 }
                 Cleanup::GdipDeleteFontFamily => {
-                    type Fn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-                    let f: Fn = unsafe {
-                        std::mem::transmute(
-                            module.export(c"GdipGetGenericFontFamilySansSerif").unwrap(),
-                        )
-                    };
-                    unsafe { f(&mut out) }
+                    out = create_font_family();
+                    0
                 }
                 Cleanup::GdipDeleteFont => {
-                    type FamFn = unsafe extern "system" fn(*mut *mut c_void) -> i32;
-                    let get_fam: FamFn = unsafe {
-                        std::mem::transmute(
-                            module.export(c"GdipGetGenericFontFamilySansSerif").unwrap(),
-                        )
-                    };
-                    let mut fam = std::ptr::null_mut();
-                    assert_eq!(unsafe { get_fam(&mut fam) }, 0);
-                    deps.push(
-                        unsafe {
-                            OwnedResource::adopt(fam as usize, Cleanup::GdipDeleteFontFamily)
-                        }
-                        .unwrap(),
-                    );
+                    let fam = create_font_family();
                     type FontFn = unsafe extern "system" fn(
                         *mut c_void,
                         f32,
@@ -871,9 +890,15 @@ fn allocated_resource_with_context(
                         i32,
                         *mut *mut c_void,
                     ) -> i32;
+                    type DeleteFamFn = unsafe extern "system" fn(*mut c_void) -> i32;
                     let create_font: FontFn =
                         unsafe { std::mem::transmute(module.export(c"GdipCreateFont").unwrap()) };
-                    unsafe { create_font(fam, 12.0, 0, 0, &mut out) }
+                    let delete_fam: DeleteFamFn = unsafe {
+                        std::mem::transmute(module.export(c"GdipDeleteFontFamily").unwrap())
+                    };
+                    let st = unsafe { create_font(fam, 12.0, 0, 0, &mut out) };
+                    assert_eq!(unsafe { delete_fam(fam) }, 0);
+                    st
                 }
                 Cleanup::GdipDeleteStringFormat => {
                     type Fn = unsafe extern "system" fn(i32, u16, *mut *mut c_void) -> i32;
@@ -934,7 +959,7 @@ fn allocated_resource_with_context(
             context = Some(TestResourceContext {
                 _dependent_resources: deps,
                 _subsystem: Some(subsystem),
-                _winsock_lock: None,
+                _subsystem_lock: Some(lock),
             });
             out as usize
         }
@@ -982,7 +1007,12 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
         Cleanup::GdipDeleteEffect,
     ] {
         for explicit in [false, true] {
-            let (resource, _context) = allocated_resource_with_context(kind);
+            // Bind context before resource so dependent parent resources always
+            // outlive the child resource even if an assertion unwinds early.
+            let (_context, resource) = {
+                let (resource, context) = allocated_resource_with_context(kind);
+                (context, resource)
+            };
             assert_eq!(resource.owner_thread().is_some(), kind.is_thread_affine());
             let raw = resource.raw();
             let alias = Arc::clone(&resource);
@@ -1655,19 +1685,21 @@ fn protected_handle_close_failure_can_be_retried_without_losing_ownership() {
 
 #[test]
 fn gdiplus_resource_retains_subsystem_until_closed_after_context_close() {
+    let _gdip_lock = GDIPLUS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 0);
     // Adopting a GDI+ resource without an active GDI+ subsystem fails closed.
-    let before = subsystem::lease_count(subsystem::SubsystemKind::GdiPlus);
-    if before == 0 {
-        assert!(
-            unsafe { OwnedResource::adopt(0x1234, Cleanup::GdipDeletePath) }
-                .unwrap_err()
-                .message()
-                .contains("GDI+")
-        );
-    }
+    assert!(
+        unsafe { OwnedResource::adopt(0x1234, Cleanup::GdipDeletePath) }
+            .unwrap_err()
+            .message()
+            .contains("GDI+")
+    );
 
     let context =
         subsystem::SubsystemContext::initialize(subsystem::SubsystemKind::GdiPlus).unwrap();
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 1);
     let module = unsafe { SystemModule::cached("gdiplus.dll") }.unwrap();
     type CreatePathFn = unsafe extern "system" fn(i32, *mut *mut c_void) -> i32;
     let create_path: CreatePathFn =
@@ -1678,17 +1710,16 @@ fn gdiplus_resource_retains_subsystem_until_closed_after_context_close() {
     let raw = raw_ptr as usize;
 
     let path = unsafe { OwnedResource::adopt(raw, Cleanup::GdipDeletePath) }.unwrap();
-    let with_both = subsystem::lease_count(subsystem::SubsystemKind::GdiPlus);
-    assert!(with_both >= 2);
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 2);
 
     // Closing SubsystemContext while the owned GDI+ object is alive keeps GDI+ active.
     context.close().unwrap();
     assert!(context.closed());
     assert!(subsystem::is_active(subsystem::SubsystemKind::GdiPlus));
-    assert!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus) >= 1);
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 1);
 
     // Closing the GDI+ resource executes GdipDeletePath while GDI+ is still retained,
-    // then drops the final retention lease.
+    // then drops the final retention lease and runs GdiplusShutdown.
     reset();
     path.close().unwrap();
     assert!(path.is_closed());
@@ -1700,6 +1731,8 @@ fn gdiplus_resource_retains_subsystem_until_closed_after_context_close() {
             succeeded: true,
         }]
     );
+    assert!(!subsystem::is_active(subsystem::SubsystemKind::GdiPlus));
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 0);
 }
 
 #[cfg(target_pointer_width = "64")]

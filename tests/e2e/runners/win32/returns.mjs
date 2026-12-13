@@ -699,6 +699,15 @@ console.log("[win32-e2e] WinRT compatibility assertion passed");
       `Expected createShellExecuteInfoW({ mask: ${badMask} }) to fail closed`,
     );
   }
+  let maskReads = 0;
+  const singleReadStruct = createShellExecuteInfoW({
+    get mask() {
+      maskReads += 1;
+      return maskReads === 1 ? 0 : 0x00000004; // SEE_MASK_IDLIST on 2nd read if TOCTOU existed
+    },
+  });
+  assert(singleReadStruct);
+  assert.equal(maskReads, 1);
   console.log("[win32-e2e] SHELLEXECUTEINFOW/A fMask allowlist enforcement passed");
 }
 

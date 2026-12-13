@@ -173,37 +173,39 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                 size_field
             ));
         }
-        for field in &builder.fields {
+        for (index, field) in builder.fields.iter().enumerate() {
+            let local = format!("_field_{index}");
+            output.push_str(&format!("  const {local} = init.{}\n", field.surface_name));
             match &field.kind {
                 NativeBuilderFieldKind::Boolean => output.push_str(&format!(
-                    "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean(init.{}))\n",
-                    field.native_name, field.surface_name
+                    "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean({local}))\n",
+                    field.native_name
                 )),
                 NativeBuilderFieldKind::U16 => output.push_str(&format!(
-                    "  if (init.{0} !== undefined) DynWin32.setNativeStructU16(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n",
-                    field.surface_name, field.native_name
+                    "  if ({local} !== undefined) DynWin32.setNativeStructU16(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
                 )),
                 NativeBuilderFieldKind::I32 => output.push_str(&format!(
-                    "  if (init.{0} !== undefined) DynWin32.setNativeStructI32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n",
-                    field.surface_name, field.native_name
+                    "  if ({local} !== undefined) DynWin32.setNativeStructI32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
                 )),
                 NativeBuilderFieldKind::U32 { allowed_bits: None } => output.push_str(&format!(
-                    "  if (init.{0} !== undefined) DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n",
-                    field.surface_name, field.native_name
+                    "  if ({local} !== undefined) DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
                 )),
                 NativeBuilderFieldKind::U32 {
                     allowed_bits: Some(allowed),
                 } => output.push_str(&format!(
-                    "  if (init.{0} !== undefined) {{\n\
-                     \x20   if (typeof init.{0} !== 'number' || !Number.isInteger(init.{0}) || init.{0} < 0 || init.{0} > 0xffffffff) throw new RangeError('{2}.{0} must be an unsigned 32-bit integer')\n\
-                     \x20   if (((init.{0} >>> 0) & (~{3:#010x} >>> 0)) !== 0) throw new RangeError('{2}.{0} contains unsupported flag bits outside {3:#010x}')\n\
-                     \x20   DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0})\n\
+                    "  if ({local} !== undefined) {{\n\
+                     \x20   if (typeof {local} !== 'number' || !Number.isInteger({local}) || {local} < 0 || {local} > 0xffffffff) throw new RangeError('{1}.{2} must be an unsigned 32-bit integer')\n\
+                     \x20   if ((({local} >>> 0) & (~{3:#010x} >>> 0)) !== 0) throw new RangeError('{1}.{2} contains unsupported flag bits outside {3:#010x}')\n\
+                     \x20   DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {0:?}, {local})\n\
                      \x20 }}\n",
-                    field.surface_name, field.native_name, builder.js_name, allowed
+                    field.native_name, builder.js_name, field.surface_name, allowed
                 )),
                 NativeBuilderFieldKind::DataPointer { nullable } => output.push_str(&format!(
-                    "  DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer(init.{} ?? null, {}))\n",
-                    field.native_name, field.surface_name, nullable
+                    "  DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer({local} ?? null, {}))\n",
+                    field.native_name, nullable
                 )),
                 NativeBuilderFieldKind::String { encoding, nullable } => {
                     let helper = match encoding {
@@ -211,16 +213,16 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                         StringEncoding::Ansi => "ansiString",
                     };
                     output.push_str(&format!(
-                        "  if (init.{0} !== undefined) DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {1:?}, DynWin32.{helper}(init.{0} ?? null, {nullable}))\n",
-                        field.surface_name, field.native_name
+                        "  if ({local} !== undefined) DynWin32.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.{helper}({local} ?? null, {nullable}))\n",
+                        field.native_name
                     ));
                 }
                 NativeBuilderFieldKind::CountedBuffer {
                     length_field,
                     nullable,
                 } => output.push_str(&format!(
-                    "  if (init.{0} !== undefined) DynWin32.setNativeStructCountedBuffer(value, _nativeLayout_{layout_symbol}, {1:?}, {2:?}, init.{0} ?? null, {nullable})\n",
-                    field.surface_name, field.native_name, length_field
+                    "  if ({local} !== undefined) DynWin32.setNativeStructCountedBuffer(value, _nativeLayout_{layout_symbol}, {:?}, {:?}, {local} ?? null, {nullable})\n",
+                    field.native_name, length_field
                 )),
                 NativeBuilderFieldKind::BorrowedHandle {
                     cleanup, nullable, ..
@@ -231,8 +233,8 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                         format!("{:?}", cleanup_name(*cleanup))
                     };
                     output.push_str(&format!(
-                        "  if (init.{0} !== undefined) DynWin32.setNativeStructHandle(value, _nativeLayout_{layout_symbol}, {1:?}, init.{0} ?? null, {cleanup_arg}, {nullable})\n",
-                        field.surface_name, field.native_name
+                        "  if ({local} !== undefined) DynWin32.setNativeStructHandle(value, _nativeLayout_{layout_symbol}, {:?}, {local} ?? null, {cleanup_arg}, {nullable})\n",
+                        field.native_name
                     ));
                 }
             }
