@@ -150,7 +150,7 @@ const runtime={DynWin32:{
   initializeWinsock:()=>({kind:'winsock'}),
   initializeGdiPlus:()=>({kind:'gdiplus'}),
   initializeMediaFoundation:()=>({kind:'mediaFoundation'}),
-  i32:value=>value,toNumber:Number,toBigint:BigInt,
+  i32:value=>value,toNumber:Number,toBigint:BigInt,isUnavailable:()=>false,
 },DynWin32Function:{bind(spec){return {
   invoke(args){calls.push({spec,args});return {returnValue:7,outputs:[],lastError:19}},
   invokeWithSubsystem(context,kind,args){assert.equal(context.kind,kind);calls.push({spec,args,kind});return {returnValue:7,outputs:[2,32]}}

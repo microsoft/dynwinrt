@@ -701,8 +701,12 @@ impl AggregateDescriptor {
                 "counted buffer pointer and length fields must be distinct",
             ));
         }
-        buffer.write(ptr_meta.offset, &bits.to_le_bytes())?;
-        buffer.write(len_meta.offset, &length.to_le_bytes())?;
+        buffer.write_counted_pair(
+            ptr_meta.offset,
+            &bits.to_le_bytes(),
+            len_meta.offset,
+            &length.to_le_bytes(),
+        )?;
         Ok((ptr_index, ptr_meta.offset))
     }
 

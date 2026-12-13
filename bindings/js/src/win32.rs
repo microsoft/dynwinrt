@@ -1292,20 +1292,39 @@ impl DynWin32Function {
         "the same native aggregate cannot occupy multiple parameters in one call",
       ));
     }
-    let _aggregate_guards = aggregates
-      .into_iter()
+    let mut aggregate_guards = aggregates
+      .iter()
       .map(|owner| {
-        owner
-          .state
-          .lock()
-          .unwrap_or_else(|error| error.into_inner())
+        (
+          Rc::as_ptr(owner),
+          owner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+        )
       })
       .collect::<Vec<_>>();
-    for state in &_aggregate_guards {
+    for (_, state) in &aggregate_guards {
       for owner in state.owners.values() {
         owner.validate()?;
       }
     }
+    let output_pointee_epochs = args
+      .iter()
+      .enumerate()
+      .filter_map(|(index, value)| {
+        let layout = self.plan.input_pointee_layout(index)?;
+        let Some(Win32PointerOwner::Aggregate(owner)) = &value.pointer_owner else {
+          return None;
+        };
+        Some((
+          Rc::as_ptr(owner),
+          owner,
+          owner.backing.prepare_epoch(),
+          layout,
+        ))
+      })
+      .collect::<Vec<_>>();
     let mut leased_inputs = args
       .iter()
       .enumerate()
@@ -1367,7 +1386,27 @@ impl DynWin32Function {
       )
       .collect::<Vec<_>>();
     validate_inputs()?;
-    self.dispatch_plan(env, &values)
+    let call_result = self.dispatch_plan(env, &values);
+    // Clear any stale JS pointee owners overlapping output fields that were
+    // zeroed/overwritten during native prepare() + dispatch so detaching a
+    // previously-assigned input buffer never causes false validation failures.
+    let ptr_width = std::mem::size_of::<usize>();
+    for (owner_ptr, owner, before_epoch, layout) in output_pointee_epochs {
+      if owner.backing.prepare_epoch() != before_epoch {
+        if let Some((_, state)) = aggregate_guards
+          .iter_mut()
+          .find(|(ptr, _)| *ptr == owner_ptr)
+        {
+          state.owners.retain(|&slot_offset, _| {
+            !layout.fields().iter().any(|field| {
+              slot_offset < field.offset + field.byte_len()
+                && field.offset < slot_offset + ptr_width
+            })
+          });
+        }
+      }
+    }
+    call_result
   }
 
   fn dispatch_plan(

@@ -1303,6 +1303,22 @@ impl CallPlan {
         self.owned_result_capacity != 0
     }
 
+    /// Returns the declared output aggregate pointee layout for `input_index`,
+    /// if that input argument receives native aggregate result fields.
+    pub fn input_pointee_layout(
+        &self,
+        input_index: usize,
+    ) -> Option<&Arc<NativeAggregatePointerLayout>> {
+        self.parameters
+            .iter()
+            .zip(&self.parameter_pointees)
+            .find_map(|(parameter, layout)| {
+                (parameter.input_index == Some(input_index))
+                    .then_some(layout.as_ref())
+                    .flatten()
+            })
+    }
+
     #[cfg(all(test, not(all(windows, target_pointer_width = "32"))))]
     pub(crate) fn recompute_fast_flags(&mut self) {
         self.has_resources = self.parameters.iter().any(|parameter| {

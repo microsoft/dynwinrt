@@ -26,6 +26,12 @@ pub struct AggregateResultField {
     pub cleanup: Cleanup,
 }
 
+impl AggregateResultField {
+    pub fn byte_len(&self) -> usize {
+        field_size(self.typ)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeAggregatePointerLayout {
     identity: String,
@@ -147,6 +153,7 @@ pub(super) struct AggregateBufferState {
     pub(super) retained_resources: BTreeMap<usize, Arc<OwnedResource>>,
     pub(super) succeeded: Option<bool>,
     pub(super) native_recorded: bool,
+    pub(super) prepare_epoch: u64,
 }
 
 impl NativeAggregateBuffer {
@@ -180,8 +187,13 @@ impl NativeAggregateBuffer {
                 retained_resources: BTreeMap::new(),
                 succeeded: None,
                 native_recorded: false,
+                prepare_epoch: 0,
             }),
         }))
+    }
+
+    pub fn prepare_epoch(&self) -> u64 {
+        self.lock().prepare_epoch
     }
 
     pub fn layout(&self) -> &Arc<NativeAggregatePointerLayout> {
@@ -234,33 +246,14 @@ impl NativeAggregateBuffer {
     }
 
     /// Copies caller storage without transferring resource ownership. Writes
-    /// overlapping owned fields that still await raw cleanup or retained
-    /// borrowed-handle slots are rejected.
+    /// overlapping owned fields that still await raw cleanup or hold an
+    /// untaken owned resource, or overlapping retained borrowed-handle slots,
+    /// are rejected.
     pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<()> {
         self.check_range(offset, bytes.len())?;
         let mut state = self.lock();
-        let end = offset + bytes.len();
-        // Undecoded owned fields still use their stored bytes as cleanup targets.
-        if !bytes.is_empty()
-            && self.layout.fields.iter().enumerate().any(|(index, field)| {
-                state.raw_cleanup[index].owns_resource()
-                    && offset < field.offset + field_size(field.typ)
-                    && field.offset < end
-            })
-        {
-            return Err(invalid_argument(
-                "Cannot overwrite an aggregate field while its owned result awaits cleanup",
-            ));
-        }
-        if !bytes.is_empty()
-            && state
-                .retained_resources
-                .keys()
-                .any(|&slot_offset| offset < slot_offset + size_of::<usize>() && slot_offset < end)
-        {
-            return Err(invalid_argument(
-                "Cannot overwrite a retained borrowed handle field with raw bytes",
-            ));
+        if !bytes.is_empty() {
+            self.check_writable_range(&state, offset, bytes.len(), None)?;
         }
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -268,6 +261,81 @@ impl NativeAggregateBuffer {
                 state.words.as_mut_ptr().cast::<u8>().add(offset),
                 bytes.len(),
             );
+        }
+        Ok(())
+    }
+
+    /// Atomically validates and writes a length-coupled `(pointer, length)`
+    /// pair under a single lock so a rejected write on either field never
+    /// leaves the companion field partially mutated.
+    pub fn write_counted_pair(
+        &self,
+        ptr_offset: usize,
+        ptr_bytes: &[u8],
+        len_offset: usize,
+        len_bytes: &[u8],
+    ) -> Result<()> {
+        self.check_range(ptr_offset, ptr_bytes.len())?;
+        self.check_range(len_offset, len_bytes.len())?;
+        let mut state = self.lock();
+        if !ptr_bytes.is_empty() {
+            self.check_writable_range(&state, ptr_offset, ptr_bytes.len(), None)?;
+        }
+        if !len_bytes.is_empty() {
+            self.check_writable_range(&state, len_offset, len_bytes.len(), None)?;
+        }
+        unsafe {
+            let base = state.words.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(
+                ptr_bytes.as_ptr(),
+                base.add(ptr_offset),
+                ptr_bytes.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                len_bytes.as_ptr(),
+                base.add(len_offset),
+                len_bytes.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn check_writable_range(
+        &self,
+        state: &AggregateBufferState,
+        offset: usize,
+        len: usize,
+        allow_retained_slot: Option<usize>,
+    ) -> Result<()> {
+        let end = offset + len;
+        if self.layout.fields.iter().enumerate().any(|(index, field)| {
+            state.raw_cleanup[index].owns_resource()
+                && offset < field.offset + field_size(field.typ)
+                && field.offset < end
+        }) {
+            return Err(invalid_argument(
+                "Cannot overwrite an aggregate field while its owned result awaits cleanup",
+            ));
+        }
+        if self.layout.fields.iter().enumerate().any(|(index, field)| {
+            state.owned_resource(index).is_some()
+                && offset < field.offset + field_size(field.typ)
+                && field.offset < end
+        }) {
+            return Err(invalid_argument(
+                "Cannot overwrite an aggregate field while it holds an untaken owned resource",
+            ));
+        }
+        if state.retained_resources.keys().any(|&slot_offset| {
+            allow_retained_slot != Some(slot_offset)
+                && offset < slot_offset + size_of::<usize>()
+                && slot_offset < end
+        }) {
+            return Err(invalid_argument(if allow_retained_slot.is_some() {
+                "Borrowed handle field overlaps another retained handle slot"
+            } else {
+                "Cannot overwrite a retained borrowed handle field with raw bytes"
+            }));
         }
         Ok(())
     }
@@ -284,23 +352,7 @@ impl NativeAggregateBuffer {
         let width = size_of::<usize>();
         self.check_range(offset, width)?;
         let mut state = self.lock();
-        let end = offset + width;
-        if self.layout.fields.iter().enumerate().any(|(index, field)| {
-            state.raw_cleanup[index].owns_resource()
-                && offset < field.offset + field_size(field.typ)
-                && field.offset < end
-        }) {
-            return Err(invalid_argument(
-                "Cannot overwrite an aggregate field while its owned result awaits cleanup",
-            ));
-        }
-        if state.retained_resources.keys().any(|&slot_offset| {
-            slot_offset != offset && offset < slot_offset + width && slot_offset < end
-        }) {
-            return Err(invalid_argument(
-                "Borrowed handle field overlaps another retained handle slot",
-            ));
-        }
+        self.check_writable_range(&state, offset, width, Some(offset))?;
         if let Some(ref resource) = owner {
             let Some(live) = resource.raw_value() else {
                 return Err(invalid_argument(
@@ -682,6 +734,7 @@ impl AggregateBufferState {
         mut close: impl FnMut(&Arc<OwnedResource>) -> windows_core::Result<()>,
     ) -> Result<()> {
         let mut first_error = self.cleanup_raw(layout).err();
+        let mut prepared_any = false;
         for (index, field) in layout.fields.iter().enumerate() {
             if let Some(resource) = self.owned_resource(index) {
                 if let Err(error) = close(resource) {
@@ -693,10 +746,21 @@ impl AggregateBufferState {
                 continue;
             }
             self.results[index] = None;
+            let start = field.offset;
+            let end = start + field_size(field.typ);
+            self.retained_resources
+                .retain(|&slot, _| !(slot < end && start < slot + size_of::<usize>()));
             self.zero(field);
+            prepared_any = true;
+        }
+        if prepared_any {
+            self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
         }
         if let Some(error) = first_error {
             return Err(error);
+        }
+        if !prepared_any {
+            self.prepare_epoch = self.prepare_epoch.wrapping_add(1);
         }
         self.policies.fill(ResultPolicy::Undefined {});
         self.succeeded = Some(false);

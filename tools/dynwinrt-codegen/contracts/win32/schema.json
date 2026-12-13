@@ -1240,6 +1240,9 @@
                 "pattern": "^[A-Za-z0-9_.-]+\\.([dD][lL][lL]|[dD][rR][vV])$"
               }
             },
+            "requireExplicitFunctionContract": {
+              "type": "boolean"
+            },
             "evidence": {
               "type": "array",
               "minItems": 1,

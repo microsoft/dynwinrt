@@ -312,8 +312,14 @@ fn safe_writes_cannot_replace_pending_raw_cleanup_targets() {
         buffer.write(scalar_offset, &99u32.to_ne_bytes()).unwrap();
         assert_eq!(u32::from_ne_bytes(buffer.read(scalar_offset).unwrap()), 99);
 
-        // Captured owners no longer use mutable field bytes as their cleanup targets.
-        buffer.write(0, &borrowed_bytes).unwrap();
+        // Untaken captured owned resources cannot be silently overwritten with raw bytes.
+        assert!(
+            buffer
+                .write(0, &borrowed_bytes)
+                .unwrap_err()
+                .message()
+                .contains("untaken owned resource")
+        );
         assert_eq!(
             buffer.field_value(0).unwrap().resource().unwrap().raw(),
             handles[0]
@@ -323,7 +329,12 @@ fn safe_writes_cannot_replace_pending_raw_cleanup_targets() {
             for handle in handles {
                 assert_eq!(outcome_tests::cleanup_count_for(handle), 1);
             }
+            buffer.write(0, &borrowed_bytes).unwrap();
             buffer.write(offset, &borrowed_bytes).unwrap();
+        } else {
+            let taken = buffer.take_field(0).unwrap();
+            buffer.write(0, &borrowed_bytes).unwrap();
+            drop(taken);
         }
         drop(buffer);
         for handle in handles {

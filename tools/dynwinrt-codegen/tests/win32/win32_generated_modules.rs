@@ -139,7 +139,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_814, 18_321, 182, 71_626, 526),
+        (9_473, 18_321, 182, 71_626, 522),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
     );
     let gdiplus_dts = fs::read_to_string(
@@ -161,6 +161,19 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
         "gdipGetGenericFontFamilySansSerif",
         "gdipStringFormatGetGenericDefault",
         "gdipCreateMatrix3",
+        "gdipGetMatrixElements",
+        "gdipGetLineColors",
+        "gdipBitmapGetHistogram",
+        "gdipPathIterCopyData",
+        "gdipGetPathData",
+        "gdipGetPathPoints",
+        "gdipGetRegionScans",
+        "gdipTransformMatrixPoints",
+        "gdipWarpPath",
+        "gdipImageGetFrameDimensionsList",
+        "gdipDrawLines",
+        "gdipDrawString",
+        "gdipComment",
     ] {
         assert!(
             !gdiplus_dts.contains(&format!("function {withheld}(")),
@@ -177,6 +190,60 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
     assert!(
         shell_js.contains("0x0690c740") && shell_js.contains("0x06908740"),
         "ShellExecuteInfoW/A builders must enforce explicit fMask allowlists before dispatch"
+    );
+    // SHGetKnownFolderPath explicitly discards on failure; ConvertSidToStringSidW & StringFromCLSID stay undefined.
+    let sh_start = shell_js
+        .find("function _bindSHGetKnownFolderPathPlan()")
+        .expect("SHGetKnownFolderPath plan");
+    let sh_slice = &shell_js[sh_start..shell_js.len().min(sh_start + 2400)];
+    assert!(
+        sh_slice.contains(r#"\"onFailure\":{\"kind\":\"defined\",\"ownership\":{\"kind\":\"owned\",\"cleanup\":\"co-task-mem-free\"},\"delivery\":\"discard\"}"#),
+        "SHGetKnownFolderPath must emit explicit DiscardOwned on failure"
+    );
+    let auth_js = fs::read_to_string(
+        scratch
+            .0
+            .join(
+                com::canonical_module_path("Windows.Win32.Security.Authorization", "Apis").unwrap(),
+            )
+            .with_extension("js"),
+    )
+    .unwrap();
+    let sid_start = auth_js
+        .find("function _bindConvertSidToStringSidWPlan()")
+        .expect("ConvertSidToStringSidW plan");
+    let sid_slice = &auth_js[sid_start..auth_js.len().min(sid_start + 2000)];
+    assert!(
+        sid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
+            && !sid_slice.contains(r#"\"delivery\":\"discard\""#),
+        "ConvertSidToStringSidW must default to Undefined on failure"
+    );
+    let com_js = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.System.Com", "Apis").unwrap())
+            .with_extension("js"),
+    )
+    .unwrap();
+    let clsid_start = com_js
+        .find("function _bindStringFromCLSIDPlan()")
+        .expect("StringFromCLSID plan");
+    let clsid_slice = &com_js[clsid_start..com_js.len().min(clsid_start + 2000)];
+    assert!(
+        clsid_slice.contains(r#"\"onFailure\":{\"kind\":\"undefined\"}"#)
+            && !clsid_slice.contains(r#"\"delivery\":\"discard\""#),
+        "StringFromCLSID must default to Undefined on failure"
+    );
+    let winsock_dts = fs::read_to_string(
+        scratch
+            .0
+            .join(com::canonical_module_path("Windows.Win32.Networking.WinSock", "Apis").unwrap())
+            .with_extension("d.ts"),
+    )
+    .unwrap();
+    assert!(
+        winsock_dts.contains("export declare function createQOS(): QOS"),
+        "pointer-bearing non-builder struct factories must omit bytes? in .d.ts"
     );
     eprintln!(
         "Validated {complete_functions}/{eligible_functions} exports, {total_constants} constants, {total_pod_structs} POD structs across {namespace_count} namespaces"
@@ -295,7 +362,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84991, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 84633, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -480,7 +547,7 @@ const sidText: string | null = sidRes.stringSid
 const clsidText: string | null = stringFromCLSID(new Uint8Array(16)).value
 const mxRes = gdipCreateMatrix(gdiplusContext)
 if (mxRes.matrix) {{
-  const isId: boolean = gdipIsMatrixIdentity(gdiplusContext, mxRes.matrix, false).value
+  const isId: boolean | null = gdipIsMatrixIdentity(gdiplusContext, mxRes.matrix, false).value
   gdipDeleteMatrix(gdiplusContext, mxRes.matrix)
   void isId
 }}
