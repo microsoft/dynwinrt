@@ -177,7 +177,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
 
 fn project_lowered_function(lowered: &LoweredFunction) -> PyFunction {
     let contract = &lowered.contract;
-    let mut input_names = reserved_input_bindings(contract);
+    let mut input_names = reserved_input_bindings(contract, &lowered.inputs);
     let mut output_names = BTreeSet::from([
         "status".to_string(),
         "result".to_string(),
@@ -1052,16 +1052,21 @@ fn return_conversion(typ: &ValueType) -> PyConversion {
     }
 }
 
-fn reserved_input_bindings(contract: &FunctionContract) -> BTreeSet<String> {
+fn reserved_input_bindings(
+    contract: &FunctionContract,
+    inputs: &[LoweredInput],
+) -> BTreeSet<String> {
     let mut names = [
         "_call",
         "_return",
         "_outputs",
         "_subsystem",
         "subsystem",
-        "_buffer_count",
+        "_to_enum",
         "_scalar_pointer",
         "_u32_flags",
+        "_u32_flags_int",
+        "_dw_operator",
         "_unwrap_native_struct",
         "_DynWin32",
         "_DynWin32Function",
@@ -1074,6 +1079,11 @@ fn reserved_input_bindings(contract: &FunctionContract) -> BTreeSet<String> {
     .map(str::to_owned)
     .collect::<BTreeSet<_>>();
     names.insert(format!("_bind_{}_plan", contract.name));
+    for input in inputs {
+        if let LoweredInput::BufferLength { surface_index, .. } = input {
+            names.insert(format!("_buf_len_{surface_index}"));
+        }
+    }
     for parameter in &contract.parameters {
         match &parameter.typ {
             ValueType::NativeStruct { layout }
