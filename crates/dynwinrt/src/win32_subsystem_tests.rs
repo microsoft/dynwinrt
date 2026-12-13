@@ -786,14 +786,24 @@ fn call_guard_blocks_concurrent_close_and_rejects_mismatch_or_closed() {
         finished_tx.send(result).unwrap();
     });
     started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(matches!(
-        context.closed.try_lock(),
-        Err(std::sync::TryLockError::WouldBlock)
-    ));
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while !context.state.lock().unwrap().closing {
+        assert!(
+            Instant::now() < wait_deadline,
+            "concurrent close did not enter closing state"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(matches!(
         finished_rx.try_recv(),
         Err(mpsc::TryRecvError::Empty)
     ));
+    // Even while another thread is waiting to close, same-thread queries never
+    // deadlock and same-thread self-close fails closed immediately.
+    assert!(!context.closed());
+    context.require(SubsystemKind::Winsock).unwrap();
+    let self_close_err = context.close().unwrap_err();
+    assert!(self_close_err.message().contains("active lease"));
     drop(guard);
     finished_rx
         .recv_timeout(Duration::from_secs(5))
@@ -813,6 +823,38 @@ fn call_guard_blocks_concurrent_close_and_rejects_mismatch_or_closed() {
     for invalid in ["", "winsock2", "mapi", "gdiplusSuffix", "ole"] {
         assert!(SubsystemKind::parse(invalid).is_err());
     }
+}
+
+#[test]
+fn same_thread_queries_and_self_close_do_not_deadlock_while_lease_is_held() {
+    let _serial = MOCK_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let registry = mock_registry();
+    let _ws = MockFixture::new(SubsystemKind::Winsock);
+
+    let context =
+        SubsystemContext::initialize_in(Arc::clone(&registry), SubsystemKind::Winsock).unwrap();
+    let outer = context.call_guard(SubsystemKind::Winsock).unwrap();
+    assert!(!context.closed());
+    context.require(SubsystemKind::Winsock).unwrap();
+
+    let inner = context.call_guard(SubsystemKind::Winsock).unwrap();
+    assert_eq!(context.state.lock().unwrap().active_leases, 2);
+    let err = context.close().unwrap_err();
+    assert!(err.message().contains("active lease"));
+    assert!(!context.closed());
+    drop(inner);
+
+    // Still holding `outer`: self-close still fails closed, queries still succeed.
+    assert_eq!(context.state.lock().unwrap().active_leases, 1);
+    assert!(context.close().is_err());
+    assert!(!context.closed());
+    context.require(SubsystemKind::Winsock).unwrap();
+    drop(outer);
+
+    assert_eq!(context.state.lock().unwrap().active_leases, 0);
+    context.close().unwrap();
+    assert!(context.closed());
+    assert_eq!(registry.lease_count(SubsystemKind::Winsock), 0);
 }
 
 #[test]

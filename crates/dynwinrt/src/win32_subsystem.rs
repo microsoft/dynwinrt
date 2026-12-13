@@ -14,9 +14,10 @@
 
 use std::{
     ffi::{CStr, c_void},
+    marker::PhantomData,
     mem::MaybeUninit,
     sync::{
-        Arc, LazyLock, Mutex, MutexGuard,
+        Arc, Condvar, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicUsize, Ordering},
     },
     thread::ThreadId,
@@ -783,10 +784,61 @@ impl SubsystemRegistry {
 static GLOBAL_REGISTRY: LazyLock<Arc<SubsystemRegistry>> =
     LazyLock::new(|| Arc::new(SubsystemRegistry::new()));
 
+#[derive(Default)]
+struct ContextState {
+    closed: bool,
+    closing: bool,
+    active_leases: usize,
+    active_threads: Vec<ThreadId>,
+}
+
+struct CloseTransitionGuard<'a> {
+    context: &'a SubsystemContext,
+    completed: bool,
+}
+
+impl Drop for CloseTransitionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let mut state = self
+                .context
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.closing = false;
+            self.context.lease_released.notify_all();
+        }
+    }
+}
+
 /// RAII call guard keeping a [`SubsystemContext`] open for the duration of a
-/// native Win32 invocation that depends on that subsystem.
+/// native Win32 invocation that depends on that subsystem without holding a
+/// mutex across the lease lifetime.
 pub struct SubsystemLease<'a> {
-    _closed: MutexGuard<'a, bool>,
+    context: &'a SubsystemContext,
+    owner_thread: ThreadId,
+    // Keep leases thread-confined so same-thread self-close detection matches
+    // the exact thread responsible for dropping this lease.
+    _not_send: PhantomData<MutexGuard<'a, ()>>,
+}
+
+impl Drop for SubsystemLease<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .context
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.active_leases = state.active_leases.saturating_sub(1);
+        if let Some(pos) = state
+            .active_threads
+            .iter()
+            .position(|thread| *thread == self.owner_thread)
+        {
+            state.active_threads.swap_remove(pos);
+        }
+        self.context.lease_released.notify_all();
+    }
 }
 
 /// Alias matching call-site terminology when guarding a single native dispatch.
@@ -796,7 +848,8 @@ pub type SubsystemCallGuard<'a> = SubsystemLease<'a>;
 pub struct SubsystemContext {
     registry: Arc<SubsystemRegistry>,
     kind: SubsystemKind,
-    closed: Mutex<bool>,
+    state: Mutex<ContextState>,
+    lease_released: Condvar,
 }
 
 impl SubsystemContext {
@@ -817,7 +870,8 @@ impl SubsystemContext {
         Ok(Self {
             registry,
             kind,
-            closed: Mutex::new(false),
+            state: Mutex::new(ContextState::default()),
+            lease_released: Condvar::new(),
         })
     }
 
@@ -830,25 +884,64 @@ impl SubsystemContext {
     }
 
     pub fn closed(&self) -> bool {
-        *self
-            .closed
+        self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .closed
     }
 
-    /// Explicitly releases this context's activation lease. If final native
-    /// shutdown fails, the context remains open so the caller can retry.
+    /// Explicitly releases this context's activation lease. Waits for leases
+    /// held by other threads to drain, rejects same-thread self-close while an
+    /// active [`SubsystemLease`] is held on the calling thread, and leaves the
+    /// context open for retry if final native shutdown fails.
     pub fn close(&self) -> Result<()> {
-        let mut closed = self
-            .closed
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *closed {
-            return Ok(());
+        let current = std::thread::current().id();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            loop {
+                if state.closed {
+                    return Ok(());
+                }
+                if state.active_threads.contains(&current) {
+                    drop(state);
+                    return Err(invalid_argument(&format!(
+                        "Cannot close {} subsystem context while an active lease is held on the current thread",
+                        self.kind.name()
+                    )));
+                }
+                if state.closing {
+                    state = self
+                        .lease_released
+                        .wait(state)
+                        .unwrap_or_else(|error| error.into_inner());
+                    continue;
+                }
+                state.closing = true;
+                break;
+            }
+            while state.active_leases > 0 {
+                state = self
+                    .lease_released
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
         }
-        self.registry.release(self.kind)?;
-        *closed = true;
-        Ok(())
+
+        let mut close_guard = CloseTransitionGuard {
+            context: self,
+            completed: false,
+        };
+        let result = self.registry.release(self.kind);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if result.is_ok() {
+                state.closed = true;
+            }
+            state.closing = false;
+            close_guard.completed = true;
+            self.lease_released.notify_all();
+        }
+        result
     }
 
     /// Verifies that this context matches `expected`, is still open, and its
@@ -863,8 +956,8 @@ impl SubsystemContext {
         self.require(SubsystemKind::parse(subsystem)?)
     }
 
-    /// Acquires an RAII [`SubsystemLease`] that blocks concurrent `close()` on
-    /// this context while an API call is executing.
+    /// Acquires an RAII [`SubsystemLease`] that delays cross-thread `close()`
+    /// until dropped without holding a mutex across the call lifetime.
     pub fn call_guard(&self, expected: SubsystemKind) -> Result<SubsystemLease<'_>> {
         if self.kind != expected {
             return Err(invalid_argument(&format!(
@@ -874,25 +967,48 @@ impl SubsystemContext {
                 self.kind.name()
             )));
         }
-        let closed = self
-            .closed
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if *closed {
-            drop(closed);
+        let current = std::thread::current().id();
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            drop(state);
             return Err(invalid_argument(&format!(
                 "{} subsystem context is closed",
                 expected.name()
             )));
         }
+        if state.closing && !state.active_threads.contains(&current) {
+            drop(state);
+            return Err(invalid_argument(&format!(
+                "{} subsystem context is closing",
+                expected.name()
+            )));
+        }
         if !self.registry.is_active(expected) {
-            drop(closed);
+            drop(state);
             return Err(invalid_argument(&format!(
                 "{} subsystem is not initialized",
                 expected.name()
             )));
         }
-        Ok(SubsystemLease { _closed: closed })
+        let Some(next) = state.active_leases.checked_add(1) else {
+            drop(state);
+            return Err(invalid_argument(&format!(
+                "{} subsystem context lease count overflow",
+                expected.name()
+            )));
+        };
+        if state.active_threads.try_reserve(1).is_err() {
+            drop(state);
+            return Err(super::out_of_memory("subsystem context lease tracking"));
+        }
+        state.active_leases = next;
+        state.active_threads.push(current);
+        drop(state);
+        Ok(SubsystemLease {
+            context: self,
+            owner_thread: current,
+            _not_send: PhantomData,
+        })
     }
 
     /// Parses `subsystem` and acquires an RAII [`SubsystemLease`].
@@ -903,11 +1019,11 @@ impl SubsystemContext {
 
 impl Drop for SubsystemContext {
     fn drop(&mut self) {
-        let closed = self
-            .closed
+        let state = self
+            .state
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
-        if !*closed {
+        if !state.closed {
             if let Err(error) = self.registry.release(self.kind) {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] {} subsystem cleanup failed: {}",
@@ -915,7 +1031,7 @@ impl Drop for SubsystemContext {
                     error.message()
                 );
             }
-            *closed = true;
+            state.closed = true;
         }
     }
 }

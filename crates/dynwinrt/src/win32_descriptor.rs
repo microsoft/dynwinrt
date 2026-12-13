@@ -7,7 +7,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use libffi::middle::Type as FfiType;
@@ -241,12 +241,12 @@ pub enum FieldValue {
     Guid([u8; 16]),
 }
 
-/// Precompiled, immutable Win32 aggregate descriptor with O(1) field lookup,
-/// prebuilt pointer layout, and lazily cached by-value libffi call layout.
+/// Precompiled, immutable Win32 aggregate descriptor for the host architecture
+/// with O(1) field lookup, prebuilt pointer layout, and weakly cached by-value
+/// libffi call layout (released immediately once callers drop their `Arc`s).
 #[derive(Debug)]
 pub struct AggregateDescriptor {
     descriptor: String,
-    architecture: &'static str,
     name: String,
     kind: AggregateKind,
     size: usize,
@@ -256,7 +256,7 @@ pub struct AggregateDescriptor {
     fields: Vec<FieldDescriptor>,
     field_indices: HashMap<String, usize>,
     pointer_layout: Arc<NativeAggregatePointerLayout>,
-    call_layout: OnceLock<Arc<NativeAggregateLayout>>,
+    call_layout: Mutex<Weak<NativeAggregateLayout>>,
 }
 
 struct DescriptorCache {
@@ -336,104 +336,32 @@ impl AggregateDescriptor {
     /// Parses and validates `descriptor` for the host architecture without
     /// consulting the cache.
     pub fn parse(descriptor: &str) -> Result<Arc<Self>> {
-        let arch = host_architecture()?;
-        Self::parse_for_arch(descriptor, arch)
-    }
-
-    /// Parses and validates `descriptor` targeting an explicit canonical
-    /// architecture key (`"x86"`, `"x64"`, or `"arm64"`).
-    pub fn parse_for_arch(descriptor: &str, architecture: &str) -> Result<Arc<Self>> {
-        let canonical_arch = match architecture {
-            "x86" => "x86",
-            "x64" => "x64",
-            "arm64" => "arm64",
-            _ => {
-                return Err(invalid_argument(&format!(
-                    "Unsupported flat Win32 architecture `{architecture}`"
-                )));
-            }
-        };
-        let root = parse_descriptor_json(descriptor)?;
-        validate_exact_keys(&root, ROOT_DESCRIPTOR_KEYS, "root descriptor")?;
-
-        let name = root
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| invalid_argument("native aggregate descriptor is missing `name`"))?;
-        let kind = match root.get("kind").and_then(serde_json::Value::as_str) {
-            Some("struct") => AggregateKind::Struct,
-            Some("union") => AggregateKind::Union,
-            _ => {
-                return Err(invalid_argument(
-                    "Native aggregate requires struct or union kind",
-                ));
-            }
-        };
-
-        // Strictly validate every architecture layout present in the descriptor
-        // using that architecture's exact pointer width, keeping the requested
-        // architecture's precompiled fields.
-        let mut selected: Option<ParsedLayout> = None;
-        for arch_key in ["x86", "x64", "arm64"] {
-            if let Some(layout) = root.get(arch_key) {
-                let ptr_size = arch_pointer_size(arch_key)?;
-                let parsed = parse_layout(layout, kind, ptr_size, 0)?;
-                if arch_key == canonical_arch {
-                    selected = Some(parsed);
-                }
-            }
-        }
-        let mut selected = selected.ok_or_else(|| {
-            invalid_argument(&format!(
-                "native aggregate descriptor is missing `{canonical_arch}`"
-            ))
-        })?;
-
-        let mut field_indices = HashMap::new();
-        field_indices
-            .try_reserve(selected.fields.len())
-            .map_err(|_| out_of_memory("native aggregate field index table"))?;
-        for (index, field) in selected.fields.iter().enumerate() {
-            field_indices.insert(field.name.clone(), index);
-        }
-
-        let result_fields = parse_output_fields(
-            &root,
-            kind,
-            canonical_arch,
-            &mut selected.fields,
-            &field_indices,
-        )?;
+        let host = host_architecture()?;
+        let parsed = parse_descriptor_for_arch_internal(descriptor, host)?;
         let pointer_layout = NativeAggregatePointerLayout::new(
             descriptor.to_owned(),
-            selected.size,
-            selected.alignment,
-            result_fields,
+            parsed.size,
+            parsed.alignment,
+            parsed.result_fields,
         )?;
 
         Ok(Arc::new(Self {
             descriptor: descriptor.to_owned(),
-            architecture: canonical_arch,
-            name: name.to_owned(),
-            kind,
-            size: selected.size,
-            alignment: selected.alignment,
-            contains_pointers: selected.contains_pointers,
-            contains_union: selected.contains_union,
-            fields: selected.fields,
-            field_indices,
+            name: parsed.name,
+            kind: parsed.kind,
+            size: parsed.size,
+            alignment: parsed.alignment,
+            contains_pointers: parsed.contains_pointers,
+            contains_union: parsed.contains_union,
+            fields: parsed.fields,
+            field_indices: parsed.field_indices,
             pointer_layout,
-            call_layout: OnceLock::new(),
+            call_layout: Mutex::new(Weak::new()),
         }))
     }
 
     pub fn raw_descriptor(&self) -> &str {
         &self.descriptor
-    }
-
-    pub fn architecture(&self) -> &'static str {
-        self.architecture
     }
 
     pub fn name(&self) -> &str {
@@ -489,63 +417,54 @@ impl AggregateDescriptor {
     }
 
     /// Validates that this descriptor is admissible for by-value passage/return
-    /// on `architecture` (enforcing struct-only, no pointers, ARM64 union gate,
-    /// Win64 top-level 3/5/6/7-byte gate, and non-empty field ABI types).
-    pub fn validate_by_value_for_arch(&self, architecture: &str) -> Result<()> {
-        let _ = arch_pointer_size(architecture)?;
-        if architecture == "arm64" && (self.kind == AggregateKind::Union || self.contains_union) {
-            return Err(invalid_argument(
-                "ARM64 by-value native unions (including structs containing nested unions) are unsupported",
-            ));
-        }
-        if self.kind != AggregateKind::Struct {
-            return Err(invalid_argument(
-                "Only plain native structs can be passed by value",
-            ));
-        }
-        if self.contains_union {
-            return Err(invalid_argument(
-                "nested unions cannot be passed by value safely",
-            ));
-        }
-        if self.contains_pointers {
-            return Err(invalid_argument(
-                "Pointer-bearing native aggregates cannot be passed by value",
-            ));
-        }
-        if architecture == "x64" && matches!(self.size, 3 | 5 | 6 | 7) {
-            return Err(invalid_argument(&format!(
-                "Win64 top-level by-value native aggregate size {} (3, 5, 6, or 7 bytes) is unsupported",
-                self.size
-            )));
-        }
-        if self.fields.is_empty() {
-            return Err(invalid_argument(
-                "By-value native aggregates require exact field ABI types",
-            ));
-        }
-        Ok(())
+    /// on the host architecture (enforcing struct-only, no pointers, ARM64
+    /// union gate, Win64 top-level 3/5/6/7-byte gate, and non-empty field ABI
+    /// types).
+    pub fn validate_by_value(&self) -> Result<()> {
+        let host = host_architecture()?;
+        validate_by_value_rules(
+            host,
+            self.kind,
+            self.size,
+            self.contains_pointers,
+            self.contains_union,
+            !self.fields.is_empty(),
+        )
     }
 
-    /// Returns the lazily built and cached by-value [`NativeAggregateLayout`]
-    /// for the host architecture.
+    /// Returns the lazily built, weakly cached by-value [`NativeAggregateLayout`]
+    /// for the host architecture. Active callers share one compiled libffi graph;
+    /// dropping the last caller `Arc` immediately releases its libffi memory.
     pub fn by_value_layout(&self) -> Result<Arc<NativeAggregateLayout>> {
-        if let Some(layout) = self.call_layout.get() {
-            return Ok(Arc::clone(layout));
+        if let Some(existing) = self
+            .call_layout
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .upgrade()
+        {
+            return Ok(existing);
         }
+        // Build outside the mutex so libffi CIF probing and error construction
+        // never hold the cache lock.
         let built = self.build_by_value_layout()?;
-        Ok(Arc::clone(self.call_layout.get_or_init(|| built)))
+        let published = {
+            let mut slot = self
+                .call_layout
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(existing) = slot.upgrade() {
+                existing
+            } else {
+                *slot = Arc::downgrade(&built);
+                Arc::clone(&built)
+            }
+        };
+        drop(built);
+        Ok(published)
     }
 
     fn build_by_value_layout(&self) -> Result<Arc<NativeAggregateLayout>> {
-        let host = host_architecture()?;
-        if self.architecture != host {
-            return Err(invalid_argument(&format!(
-                "Cannot build host `{host}` by-value layout from `{}` descriptor",
-                self.architecture
-            )));
-        }
-        self.validate_by_value_for_arch(host)?;
+        self.validate_by_value()?;
         let ffi_type = build_struct_ffi_type(self.size, &self.fields)?;
         NativeAggregateLayout::new(&self.descriptor, self.size, self.alignment, ffi_type)
     }
@@ -553,13 +472,6 @@ impl AggregateDescriptor {
     /// Allocates a [`NativeAggregateBuffer`] backed by this descriptor's
     /// prebuilt [`NativeAggregatePointerLayout`].
     pub fn create_buffer(&self, bytes: Option<&[u8]>) -> Result<Arc<NativeAggregateBuffer>> {
-        let host = host_architecture()?;
-        if self.architecture != host {
-            return Err(invalid_argument(&format!(
-                "Cannot create host `{host}` buffer from `{}` aggregate descriptor",
-                self.architecture
-            )));
-        }
         if self.contains_pointers && bytes.is_some() {
             return Err(invalid_argument(
                 "pointer-bearing native aggregates cannot be initialized from raw bytes",
@@ -568,16 +480,8 @@ impl AggregateDescriptor {
         NativeAggregateBuffer::new(Arc::clone(&self.pointer_layout), bytes)
     }
 
-    /// Verifies that `buffer` matches this descriptor's exact identity and
-    /// host architecture.
+    /// Verifies that `buffer` matches this descriptor's exact identity.
     pub fn verify_buffer(&self, buffer: &NativeAggregateBuffer) -> Result<()> {
-        let host = host_architecture()?;
-        if self.architecture != host {
-            return Err(invalid_argument(&format!(
-                "Cannot access host `{host}` buffer with `{}` aggregate descriptor",
-                self.architecture
-            )));
-        }
         if Arc::ptr_eq(buffer.layout(), &self.pointer_layout)
             || buffer.layout().identity() == self.descriptor
         {
@@ -1092,6 +996,153 @@ pub fn direct_scalar_return_delivery_guaranteed(
 // ---------------------------------------------------------------------------
 // Internal JSON parsing, strict schema validation, and libffi builder
 // ---------------------------------------------------------------------------
+
+struct ParsedDescriptor {
+    name: String,
+    kind: AggregateKind,
+    size: usize,
+    alignment: usize,
+    contains_pointers: bool,
+    contains_union: bool,
+    fields: Vec<FieldDescriptor>,
+    field_indices: HashMap<String, usize>,
+    result_fields: Vec<AggregateResultField>,
+}
+
+fn parse_descriptor_for_arch_internal(
+    descriptor: &str,
+    architecture: &str,
+) -> Result<ParsedDescriptor> {
+    let canonical_arch = match architecture {
+        "x86" => "x86",
+        "x64" => "x64",
+        "arm64" => "arm64",
+        _ => {
+            return Err(invalid_argument(&format!(
+                "Unsupported flat Win32 architecture `{architecture}`"
+            )));
+        }
+    };
+    let root = parse_descriptor_json(descriptor)?;
+    validate_exact_keys(&root, ROOT_DESCRIPTOR_KEYS, "root descriptor")?;
+
+    let name = root
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .ok_or_else(|| invalid_argument("native aggregate descriptor is missing `name`"))?;
+    let kind = match root.get("kind").and_then(serde_json::Value::as_str) {
+        Some("struct") => AggregateKind::Struct,
+        Some("union") => AggregateKind::Union,
+        _ => {
+            return Err(invalid_argument(
+                "Native aggregate requires struct or union kind",
+            ));
+        }
+    };
+
+    // Strictly validate every architecture layout present in the descriptor
+    // using that architecture's exact pointer width, keeping only the selected
+    // architecture's precompiled fields.
+    let mut selected: Option<ParsedLayout> = None;
+    for arch_key in ["x86", "x64", "arm64"] {
+        if let Some(layout) = root.get(arch_key) {
+            let ptr_size = arch_pointer_size(arch_key)?;
+            let parsed = parse_layout(layout, kind, ptr_size, 0)?;
+            if arch_key == canonical_arch {
+                selected = Some(parsed);
+            }
+        }
+    }
+    let mut selected = selected.ok_or_else(|| {
+        invalid_argument(&format!(
+            "native aggregate descriptor is missing `{canonical_arch}`"
+        ))
+    })?;
+
+    let mut field_indices = HashMap::new();
+    field_indices
+        .try_reserve(selected.fields.len())
+        .map_err(|_| out_of_memory("native aggregate field index table"))?;
+    for (index, field) in selected.fields.iter().enumerate() {
+        field_indices.insert(field.name.clone(), index);
+    }
+
+    let result_fields = parse_output_fields(
+        &root,
+        kind,
+        canonical_arch,
+        &mut selected.fields,
+        &field_indices,
+    )?;
+
+    Ok(ParsedDescriptor {
+        name: name.to_owned(),
+        kind,
+        size: selected.size,
+        alignment: selected.alignment,
+        contains_pointers: selected.contains_pointers,
+        contains_union: selected.contains_union,
+        fields: selected.fields,
+        field_indices,
+        result_fields,
+    })
+}
+
+fn validate_by_value_rules(
+    architecture: &str,
+    kind: AggregateKind,
+    size: usize,
+    contains_pointers: bool,
+    contains_union: bool,
+    has_fields: bool,
+) -> Result<()> {
+    let _ = arch_pointer_size(architecture)?;
+    if architecture == "arm64" && (kind == AggregateKind::Union || contains_union) {
+        return Err(invalid_argument(
+            "ARM64 by-value native unions (including structs containing nested unions) are unsupported",
+        ));
+    }
+    if kind != AggregateKind::Struct {
+        return Err(invalid_argument(
+            "Only plain native structs can be passed by value",
+        ));
+    }
+    if contains_union {
+        return Err(invalid_argument(
+            "nested unions cannot be passed by value safely",
+        ));
+    }
+    if contains_pointers {
+        return Err(invalid_argument(
+            "Pointer-bearing native aggregates cannot be passed by value",
+        ));
+    }
+    if architecture == "x64" && matches!(size, 3 | 5 | 6 | 7) {
+        return Err(invalid_argument(&format!(
+            "Win64 top-level by-value native aggregate size {size} (3, 5, 6, or 7 bytes) is unsupported"
+        )));
+    }
+    if !has_fields {
+        return Err(invalid_argument(
+            "By-value native aggregates require exact field ABI types",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn validate_by_value_descriptor_for_arch(descriptor: &str, architecture: &str) -> Result<()> {
+    let parsed = parse_descriptor_for_arch_internal(descriptor, architecture)?;
+    validate_by_value_rules(
+        architecture,
+        parsed.kind,
+        parsed.size,
+        parsed.contains_pointers,
+        parsed.contains_union,
+        !parsed.fields.is_empty(),
+    )
+}
 
 struct ParsedLayout {
     size: usize,

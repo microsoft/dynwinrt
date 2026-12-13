@@ -73,12 +73,28 @@ fn cached_descriptor_reuses_parsed_arc_and_by_value_layout_across_threads() {
     let second = AggregateDescriptor::cached(&desc).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
 
-    // Lazy by-value NativeAggregateLayout is built once and shared via OnceLock.
+    // Weakly cached by-value NativeAggregateLayout is shared among active
+    // callers, released immediately when all caller Arcs drop, and cleanly
+    // recompiled on next use.
     let layout_a = first.by_value_layout().unwrap();
     let layout_b = second.by_value_layout().unwrap();
     assert!(Arc::ptr_eq(&layout_a, &layout_b));
     assert_eq!(layout_a.size(), 8);
     assert_eq!(layout_a.identity(), desc);
+
+    let weak = Arc::downgrade(&layout_a);
+    drop(layout_a);
+    assert_eq!(weak.strong_count(), 1);
+    drop(layout_b);
+    assert_eq!(weak.strong_count(), 0);
+    assert_eq!(first.call_layout.lock().unwrap().strong_count(), 0);
+
+    let layout_c = first.by_value_layout().unwrap();
+    assert_eq!(layout_c.size(), 8);
+    assert_eq!(layout_c.identity(), desc);
+    assert_eq!(first.call_layout.lock().unwrap().strong_count(), 1);
+    drop(layout_c);
+    assert_eq!(first.call_layout.lock().unwrap().strong_count(), 0);
 
     // Concurrent cache lookups resolve to the exact same Arc.
     let cache = Arc::new(Mutex::new(DescriptorCache::new(4, 4096)));
@@ -367,6 +383,14 @@ fn strict_unknown_field_rejection_and_layout_bounds_fail_closed() {
 
 #[test]
 fn win64_irregular_by_value_sizes_and_arm64_union_gates_fail_closed() {
+    // Pure cross-architecture layout parsing handles foreign pointer widths
+    // (e.g. 4-byte x86 handles inside PROCESS_INFORMATION on an x64 host)
+    // without constructing a host-width NativeAggregatePointerLayout.
+    let x86_proc = parse_descriptor_for_arch_internal(&process_info_descriptor(), "x86").unwrap();
+    assert_eq!(x86_proc.size, 16);
+    assert_eq!(x86_proc.alignment, 4);
+    assert_eq!(x86_proc.result_fields.len(), 4);
+
     // Win64 top-level 3, 5, 6, 7-byte structs are valid for pointer storage
     // and valid on x86/arm64, but rejected for x64 by-value passage.
     for size in [3usize, 5, 6, 7] {
@@ -387,22 +411,11 @@ fn win64_irregular_by_value_sizes_and_arm64_union_gates_fail_closed() {
         // Pointer buffer allocation on the host architecture still succeeds.
         assert_eq!(host.create_buffer(None).unwrap().layout().size(), size);
         // Win64 by-value gate rejects 3/5/6/7-byte structs.
-        let x64 = AggregateDescriptor::parse_for_arch(&raw, "x64").unwrap();
-        let err = x64.validate_by_value_for_arch("x64").unwrap_err();
+        let err = validate_by_value_descriptor_for_arch(&raw, "x64").unwrap_err();
         assert!(err.message().contains("Win64"), "{}", err.message());
         // x86 and arm64 by-value validation accepts them.
-        assert!(
-            AggregateDescriptor::parse_for_arch(&raw, "x86")
-                .unwrap()
-                .validate_by_value_for_arch("x86")
-                .is_ok()
-        );
-        assert!(
-            AggregateDescriptor::parse_for_arch(&raw, "arm64")
-                .unwrap()
-                .validate_by_value_for_arch("arm64")
-                .is_ok()
-        );
+        assert!(validate_by_value_descriptor_for_arch(&raw, "x86").is_ok());
+        assert!(validate_by_value_descriptor_for_arch(&raw, "arm64").is_ok());
     }
 
     // Standard Win64 sizes (1, 2, 4, 8, 12, 16) pass by-value validation.
@@ -420,12 +433,7 @@ fn win64_irregular_by_value_sizes_and_arm64_union_gates_fail_closed() {
             "arm64": layout
         })
         .to_string();
-        assert!(
-            AggregateDescriptor::parse_for_arch(&raw, "x64")
-                .unwrap()
-                .validate_by_value_for_arch("x64")
-                .is_ok()
-        );
+        assert!(validate_by_value_descriptor_for_arch(&raw, "x64").is_ok());
     }
 
     // Unions and structs containing nested unions are allowed as pointer
@@ -446,20 +454,13 @@ fn win64_irregular_by_value_sizes_and_arm64_union_gates_fail_closed() {
         "arm64": union_layout
     })
     .to_string();
-    let arm64_union = AggregateDescriptor::parse_for_arch(&top_union, "arm64").unwrap();
     assert!(
-        arm64_union
-            .validate_by_value_for_arch("arm64")
+        validate_by_value_descriptor_for_arch(&top_union, "arm64")
             .unwrap_err()
             .message()
             .contains("ARM64")
     );
-    assert!(
-        AggregateDescriptor::parse_for_arch(&top_union, "x64")
-            .unwrap()
-            .validate_by_value_for_arch("x64")
-            .is_err()
-    );
+    assert!(validate_by_value_descriptor_for_arch(&top_union, "x64").is_err());
 
     let struct_with_union_layout = json!({
         "size": 16,
@@ -486,18 +487,15 @@ fn win64_irregular_by_value_sizes_and_arm64_union_gates_fail_closed() {
     assert!(parsed_host.contains_union());
     // Pointer buffer succeeds on host architecture (e.g., INPUT / SYSTEM_INFO style structs).
     assert!(parsed_host.create_buffer(None).is_ok());
-    // ARM64 by-value gate rejects it explicitly, and cross-arch buffer creation fails closed.
-    let parsed_arm64 = AggregateDescriptor::parse_for_arch(&struct_with_union, "arm64").unwrap();
+    // Host by-value validation rejects nested unions.
+    assert!(parsed_host.validate_by_value().is_err());
+    // ARM64 by-value gate rejects it explicitly.
     assert!(
-        parsed_arm64
-            .validate_by_value_for_arch("arm64")
+        validate_by_value_descriptor_for_arch(&struct_with_union, "arm64")
             .unwrap_err()
             .message()
             .contains("ARM64")
     );
-    if host_architecture().unwrap() != "arm64" {
-        assert!(parsed_arm64.create_buffer(None).is_err());
-    }
 }
 
 #[test]
