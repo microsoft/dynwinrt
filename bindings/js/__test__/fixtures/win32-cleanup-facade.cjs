@@ -34,7 +34,24 @@ const native = {
   },
   win32ResourceClosed: (value) => owners.get(value).closed,
   win32ResourceClose(value) {
-    owners.get(value).closed = true
+    const state = owners.get(value)
+    if (!state) throw new Error('Expected a native DynWin32Resource carrier')
+    if (state.failNextClose) {
+      state.failNextClose = false
+      throw new Error('simulated fallible resource close')
+    }
+    state.closed = true
+  },
+  win32SubsystemName: (value) => owners.get(value).name,
+  win32SubsystemClosed: (value) => owners.get(value).closed,
+  win32SubsystemClose(value) {
+    const state = owners.get(value)
+    if (!state) throw new Error('Expected a native DynWin32SubsystemContext carrier')
+    if (state.failNextClose) {
+      state.failNextClose = false
+      throw new Error('simulated fallible subsystem close')
+    }
+    state.closed = true
   },
 }
 function loadFacade(overrides = {}) {
@@ -54,7 +71,28 @@ function loadFacade(overrides = {}) {
   return { runtime: module.exports, context }
 }
 const loaded = loadFacade()
-const { DynWin32CallError, DynWin32Function, DynWin32Resource } = loaded.runtime
+const { DynWin32CallError, DynWin32Function, DynWin32Resource, DynWin32SubsystemContext } = loaded.runtime
+// Verify fallible close() propagates through dispose() and [Symbol.dispose]() and stays retryable.
+for (const [kind, Ctor, label] of [
+  [3, DynWin32Resource, 'resource'],
+  [6, DynWin32SubsystemContext, 'subsystem'],
+]) {
+  const carrier = Object.setPrototypeOf(tagged({}, kind), Ctor.prototype)
+  owners.set(carrier, { name: 'winsock', closed: false, failNextClose: true })
+  assert.throws(() => carrier.dispose(), new RegExp(`simulated fallible ${label} close`))
+  assert.equal(carrier.closed, false)
+  if (typeof Symbol.dispose === 'symbol') {
+    owners.get(carrier).failNextClose = true
+    assert.throws(() => carrier[Symbol.dispose](), new RegExp(`simulated fallible ${label} close`))
+    assert.equal(carrier.closed, false)
+    carrier[Symbol.dispose]()
+  } else {
+    carrier.dispose()
+  }
+  assert.equal(carrier.closed, true)
+  carrier.dispose()
+  assert.equal(carrier.closed, true)
+}
 const fn = DynWin32Function.bind({})
 const invokeModes = [() => fn.invoke([]), () => fn.invokeWithSubsystem({}, 'winsock', [])]
 function capture(call) {
@@ -247,7 +285,7 @@ assert.match(declaration, /readonly cleanupFailures: readonly DynWin32CleanupFai
 assert.match(declaration, /static getCleanupFailures\(error: unknown\): readonly DynWin32CleanupFailure\[\]/)
 assert.match(declaration, /static retryCleanup\(error: unknown\): void/)
 assert.match(declaration, /readonly kind: 'aggregate-field'; readonly parameter: number; readonly field: number/)
-for (const facade of ['win32', 'win32-unsafe']) {
+for (const facade of ['win32', 'win32-abi', 'win32-unsafe']) {
   const text = readFileSync(join(dist, `${facade}.d.ts`), 'utf8')
   assert.match(text, /\bDynWin32CallError\b/)
   assert.match(text, /export type \{ DynWin32CleanupFailure, DynWin32ResultTarget \}/)

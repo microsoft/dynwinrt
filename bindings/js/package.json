@@ -53,6 +53,12 @@
       "require": "./dist/win32.js",
       "default": "./dist/win32.js"
     },
+    "./win32/abi": {
+      "types": "./dist/win32-abi.d.ts",
+      "import": "./dist/win32-abi.js",
+      "require": "./dist/win32-abi.js",
+      "default": "./dist/win32-abi.js"
+    },
     "./win32/unsafe": {
       "types": "./dist/win32-unsafe.d.ts",
       "import": "./dist/win32-unsafe.js",
@@ -83,6 +89,9 @@
       ],
       "win32": [
         "dist/win32.d.ts"
+      ],
+      "win32/abi": [
+        "dist/win32-abi.d.ts"
       ],
       "win32/unsafe": [
         "dist/win32-unsafe.d.ts"

@@ -20,11 +20,13 @@ import {
   DynWin32Function,
   DynWin32NativeStruct,
   DynWin32Resource,
+  DynWin32SubsystemContext,
   DynWin32Unsafe,
   type DynWin32CleanupFailure,
   type DynWin32OverlappedOperation,
   type DynWin32ResultTarget,
 } from '../dist/win32-unsafe.js'
+import * as abi from '../dist/win32-abi.js'
 import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
@@ -90,19 +92,46 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWinRtValue',
     ].sort(),
   )
+  t.deepEqual(
+    Object.keys(abi)
+      .filter((key) => !['default', 'module.exports'].includes(key))
+      .sort(),
+    [
+      'DynWin32',
+      'DynWin32CallError',
+      'DynWin32CallResult',
+      'DynWin32Function',
+      'DynWin32NativeStruct',
+      'DynWin32OverlappedOperation',
+      'DynWin32Resource',
+      'DynWin32SubsystemContext',
+      'DynWin32Value',
+      'DynWinRtValue',
+    ].sort(),
+  )
   for (const facade of ['winrt', 'com', 'com-abi', 'com-unsafe', 'com-unsafe-raw']) {
     t.false(Object.keys(require(`../dist/${facade}.js`)).some((name) => /win32/i.test(name)))
   }
   t.false('createNativeStruct' in safe.DynWin32)
   t.false('initializeMapiUtilities' in safe.DynWin32)
+  t.false('DynWin32Unsafe' in abi)
+  t.is(typeof abi.DynWin32.createNativeStruct, 'function')
+  t.is(typeof abi.DynWin32.nativeStruct, 'function')
+  t.is(typeof abi.DynWin32.nativeStructValue, 'function')
+  t.is(typeof abi.DynWin32.toNativeStruct, 'function')
+  t.false('initializeMapiUtilities' in abi.DynWin32)
+  t.false('markNativeStructCallResult' in abi.DynWin32)
+  t.false('prepareNativeStructCall' in abi.DynWin32)
   t.is(typeof DynWin32.initializeMapiUtilities, 'function')
   for (const [entryPoint, returnType, expected] of [
     ['GetTickCount', 'u32', 'number'],
     ['GetTickCount64', 'u64', 'bigint'],
   ] as const) {
-    const result = DynWin32Function.bind({ dll: 'kernel32.dll', entryPoint, parameters: [], returnType }).invoke([])
+    const result = abi.DynWin32Function.bind({ dll: 'kernel32.dll', entryPoint, parameters: [], returnType }).invoke([])
     t.is(
-      typeof (returnType === 'u64' ? DynWin32.toBigint(result.returnValue!) : DynWin32.toNumber(result.returnValue!)),
+      typeof (returnType === 'u64'
+        ? abi.DynWin32.toBigint(result.returnValue!)
+        : abi.DynWin32.toNumber(result.returnValue!)),
       expected,
     )
     t.deepEqual(result.outputs, [])
@@ -1708,5 +1737,143 @@ test('Win32 cached aggregate descriptors reject unknown fields and Win64 irregul
     DynWin32.markNativeStructCallResult(s, cachedDesc, true)
     t.is(DynWin32.getNativeStructU32(s, cachedDesc, 'a'), 100 + index)
     t.is(s.bytes.readInt32LE(4), index % 2 === 0 ? 1 : 0)
+  }
+})
+
+test('Win32 resources and subsystem contexts support dispose(), [Symbol.dispose](), and using', (t) => {
+  t.is(typeof DynWin32Resource.prototype.dispose, 'function')
+  t.is(typeof DynWin32SubsystemContext.prototype.dispose, 'function')
+  if (typeof Symbol.dispose === 'symbol') {
+    t.is(DynWin32Resource.prototype[Symbol.dispose], DynWin32Resource.prototype.dispose)
+    t.is(DynWin32SubsystemContext.prototype[Symbol.dispose], DynWin32SubsystemContext.prototype.dispose)
+  }
+
+  // DynWin32Resource: explicit dispose() is idempotent and releases the native owner.
+  const directKey = openKey()
+  t.false(directKey.closed)
+  directKey.dispose()
+  t.true(directKey.closed)
+  t.notThrows(() => directKey.dispose())
+  t.notThrows(() => directKey.close())
+
+  // DynWin32Resource: deterministic `using` disposal on normal exit and exception unwind.
+  let scopedKey: DynWin32Resource
+  {
+    using key = openKey()
+    scopedKey = key
+    t.false(key.closed)
+  }
+  t.true(scopedKey.closed)
+
+  let unwoundEvent: DynWin32Resource | undefined
+  t.throws(
+    () => {
+      using event = createEvent()
+      unwoundEvent = event
+      t.false(event.closed)
+      throw new Error('unwind-resource')
+    },
+    { message: 'unwind-resource' },
+  )
+  t.true(unwoundEvent!.closed)
+
+  // DynWin32SubsystemContext: explicit dispose(), idempotency, and `using` (normal + unwind).
+  const directWinsock = safe.DynWin32.initializeWinsock()
+  t.false(directWinsock.closed)
+  directWinsock.dispose()
+  t.true(directWinsock.closed)
+  t.notThrows(() => directWinsock.dispose())
+  t.notThrows(() => directWinsock.close())
+  t.throws(() => safe.DynWin32.requireSubsystem(directWinsock, 'winsock'), { message: /closed/ })
+
+  let scopedGdiPlus: DynWin32SubsystemContext
+  {
+    using gdiplus = safe.DynWin32.initializeGdiPlus()
+    scopedGdiPlus = gdiplus
+    t.false(gdiplus.closed)
+    t.notThrows(() => safe.DynWin32.requireSubsystem(gdiplus, 'gdiplus'))
+  }
+  t.true(scopedGdiPlus.closed)
+  t.throws(() => safe.DynWin32.requireSubsystem(scopedGdiPlus, 'gdiplus'), { message: /closed/ })
+
+  let unwoundWinsock: DynWin32SubsystemContext | undefined
+  t.throws(
+    () => {
+      using winsock = safe.DynWin32.initializeWinsock()
+      unwoundWinsock = winsock
+      t.false(winsock.closed)
+      throw new Error('unwind-subsystem')
+    },
+    { message: 'unwind-subsystem' },
+  )
+  t.true(unwoundWinsock!.closed)
+
+  // Forged receivers are rejected by dispose() and [Symbol.dispose]() even if they supply a fake close().
+  for (const forged of [
+    {},
+    { close() {} },
+    Object.create(DynWin32Resource.prototype),
+    Object.create(DynWin32SubsystemContext.prototype),
+  ]) {
+    t.throws(() => DynWin32Resource.prototype.dispose.call(forged), { message: /native DynWin32Resource/ })
+    t.throws(() => DynWin32SubsystemContext.prototype.dispose.call(forged), {
+      message: /native DynWin32SubsystemContext/,
+    })
+    if (typeof Symbol.dispose === 'symbol') {
+      t.throws(() => DynWin32Resource.prototype[Symbol.dispose].call(forged), { message: /native DynWin32Resource/ })
+      t.throws(() => DynWin32SubsystemContext.prototype[Symbol.dispose].call(forged), {
+        message: /native DynWin32SubsystemContext/,
+      })
+    }
+  }
+})
+
+test.serial('Win32 dispose() and using surface fallible close() errors and keep the resource retryable', async (t) => {
+  const path = join(process.cwd(), '__test__', `win32-dispose-retry-${randomUUID()}.bin`)
+  writeFileSync(path, Buffer.from('retry-dispose'))
+  t.teardown(() => unlinkSync(path))
+
+  const file = openFile(path)
+  let operation: DynWin32OverlappedOperation | undefined
+  try {
+    operation = DynWin32.beginReadFile(file, Buffer.alloc(13), 0n)
+    t.true(file.busy)
+
+    // Direct dispose() must surface the close() error and leave the resource open and retryable.
+    t.throws(() => file.dispose(), { message: /asynchronous I\/O/ })
+    t.false(file.closed)
+    if (typeof Symbol.dispose === 'symbol') {
+      t.throws(() => file[Symbol.dispose](), { message: /asynchronous I\/O/ })
+      t.false(file.closed)
+    }
+
+    // `using` exit must also surface the close() error without swallowing it.
+    t.throws(
+      () => {
+        using busyFile = file
+        t.false(busyFile.closed)
+      },
+      { message: /asynchronous I\/O/ },
+    )
+    t.false(file.closed)
+
+    // Once the pending lease is retired, retrying dispose() / using succeeds cleanly.
+    operation.cancel()
+    await t.throwsAsync(start(operation), { message: /aborted/ })
+    operation = undefined
+    t.false(file.busy)
+    {
+      using retryableFile = file
+      t.false(retryableFile.closed)
+    }
+    t.true(file.closed)
+    t.notThrows(() => file.dispose())
+    t.notThrows(() => file.close())
+  } finally {
+    if (operation) {
+      operation.cancel()
+      await start(operation).catch(() => {})
+    }
+    file.close()
   }
 })

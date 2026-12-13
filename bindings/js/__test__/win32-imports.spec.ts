@@ -69,14 +69,14 @@ test('Win32 Media Foundation initialization is explicit and isolated from WinRT 
     t.pass('Initialization rejected the positively identified missing system component')
     return
   }
-  try {
-    t.is(context.subsystem, 'mediaFoundation')
-    t.false(context.closed)
-    t.notThrows(() => DynWin32.requireSubsystem(context, 'mediaFoundation'))
-  } finally {
-    context.close()
+  {
+    using scopedContext = context
+    t.is(scopedContext.subsystem, 'mediaFoundation')
+    t.false(scopedContext.closed)
+    t.notThrows(() => DynWin32.requireSubsystem(scopedContext, 'mediaFoundation'))
   }
   t.true(context.closed)
   t.throws(() => DynWin32.requireSubsystem(context, 'mediaFoundation'), { message: /context is closed/ })
   t.notThrows(() => context.close())
+  t.notThrows(() => context.dispose())
 })
