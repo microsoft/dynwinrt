@@ -305,6 +305,7 @@ impl NativeAggregateStorage {
         "raw bytes are unavailable for pointer-bearing native aggregates",
       ));
     }
+    let _state = self.try_lock_state()?;
     self.backing.bytes().map_err(map_win32_error)
   }
 
@@ -435,10 +436,44 @@ impl NativeAggregateStorage {
 
   #[cfg(test)]
   fn read_field<const N: usize>(&self, offset: usize) -> napi::Result<[u8; N]> {
+    let _state = self.try_lock_state()?;
     self.backing.read(offset).map_err(map_win32_error)
   }
 
+  fn read_result_u32(&self, descriptor: &AggregateDescriptor, field: &str) -> napi::Result<u32> {
+    let _state = self.try_lock_state()?;
+    descriptor
+      .read_result_u32(&self.backing, field)
+      .map_err(map_win32_error)
+  }
+
+  fn take_result_resource(
+    &self,
+    descriptor: &AggregateDescriptor,
+    field: &str,
+    cleanup: &str,
+  ) -> napi::Result<Option<Arc<dynwinrt::win32::OwnedResource>>> {
+    let _state = self.try_lock_state()?;
+    descriptor
+      .take_result_resource(&self.backing, field, cleanup)
+      .map_err(map_win32_error)
+  }
+
+  fn take_result_owned_bytes(
+    &self,
+    descriptor: &AggregateDescriptor,
+    pointer_field: &str,
+    length_field: &str,
+    cleanup: &str,
+  ) -> napi::Result<Option<Vec<u8>>> {
+    let _state = self.try_lock_state()?;
+    descriptor
+      .take_result_owned_bytes(&self.backing, pointer_field, length_field, cleanup)
+      .map_err(map_win32_error)
+  }
+
   unsafe fn mark_call_result(&self, succeeded: bool) -> napi::Result<()> {
+    let _state = self.try_lock_state()?;
     unsafe { self.backing.mark_legacy(succeeded) }.map_err(map_win32_error)
   }
 
@@ -454,6 +489,7 @@ impl NativeAggregateStorage {
 
   #[cfg(test)]
   fn require_success(&self) -> napi::Result<()> {
+    let _state = self.try_lock_state()?;
     self.backing.require_success().map_err(map_win32_error)
   }
 }
@@ -656,6 +692,7 @@ impl DynWin32NativeStruct {
         "native aggregate view exceeds backing storage",
       ));
     }
+    let _state = self.storage.try_lock_state()?;
     let lease = self.storage.backing.lease();
     let mut bytes = Vec::new();
     bytes
@@ -689,6 +726,7 @@ impl DynWin32NativeStruct {
         "native struct field exceeds backing storage",
       ));
     }
+    let _state = self.storage.try_lock_state()?;
     let lease = self.storage.backing.lease();
     let mut out = Vec::new();
     out
@@ -713,11 +751,7 @@ impl DynWin32NativeStruct {
       .base_offset
       .checked_add(field_offset)
       .ok_or_else(|| napi::Error::from_reason("native struct field offset overflow"))?;
-    let _state = self
-      .storage
-      .state
-      .lock()
-      .unwrap_or_else(|error| error.into_inner());
+    let _state = self.storage.try_lock_state()?;
     self
       .storage
       .backing
@@ -795,6 +829,7 @@ impl DynWin32NativeStruct {
     let spec = self.resolve_field(field)?;
     if let Some(result_index) = spec.result_field_index {
       if spec.kind == FieldKind::U32 && spec.count == 1 {
+        let _state = self.storage.try_lock_state()?;
         return match self
           .storage
           .backing
@@ -2163,9 +2198,7 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] field: specification::Name,
   ) -> napi::Result<u32> {
     let root = validate_root_native_struct(value, &descriptor)?;
-    root
-      .read_result_u32(&value.storage.backing, &field)
-      .map_err(map_win32_error)
+    value.storage.read_result_u32(root, &field)
   }
 
   #[napi]
@@ -2176,10 +2209,10 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] cleanup: specification::Name,
   ) -> napi::Result<Option<DynWin32Resource>> {
     let root = validate_root_native_struct(value, &descriptor)?;
-    root
-      .take_result_resource(&value.storage.backing, &field, &cleanup)
+    value
+      .storage
+      .take_result_resource(root, &field, &cleanup)
       .map(|resource| resource.map(DynWin32Resource))
-      .map_err(map_win32_error)
   }
 
   #[napi]
@@ -2191,15 +2224,10 @@ impl DynWin32 {
     #[napi(ts_arg_type = "string")] cleanup: specification::Name,
   ) -> napi::Result<Option<Buffer>> {
     let root = validate_root_native_struct(value, &descriptor)?;
-    root
-      .take_result_owned_bytes(
-        &value.storage.backing,
-        &pointer_field,
-        &length_field,
-        &cleanup,
-      )
+    value
+      .storage
+      .take_result_owned_bytes(root, &pointer_field, &length_field, &cleanup)
       .map(|bytes| bytes.map(Buffer::from))
-      .map_err(map_win32_error)
   }
 
   /// # Safety
@@ -3196,9 +3224,16 @@ impl DynWin32Unsafe {
       ..
     }) = &value.pointer_owner
     {
+      let _state = storage.try_lock_state()?;
       let lease = storage.backing.lease();
       let address = unsafe { lease.as_ptr().cast::<u8>().add(*base_offset) } as usize as u64;
       return Ok(BigInt::from(address));
+    }
+    if let Some(Win32PointerOwner::Aggregate(storage)) = &value.pointer_owner {
+      let _state = storage.try_lock_state()?;
+      return Ok(BigInt::from(
+        storage.backing.lease().as_ptr() as usize as u64
+      ));
     }
     match &value.value {
       dynwinrt::win32::Value::Pointer(pointer) => Ok(BigInt::from(*pointer as usize as u64)),
@@ -3504,8 +3539,24 @@ mod tests {
     );
     let descriptor = AggregateDescriptor::parse(&desc_json).unwrap();
     let storage = Rc::new(NativeAggregateStorage::from_descriptor(&descriptor, None).unwrap());
+    let pod_desc_json = r#"{"name":"Tests.JsPodReentry","kind":"struct","outputFields":[],"x86":{"size":4,"alignment":4,"fields":[{"name":"flag","offset":0,"count":1,"type":{"kind":"u32"}}]},"x64":{"size":4,"alignment":4,"fields":[{"name":"flag","offset":0,"count":1,"type":{"kind":"u32"}}]},"arm64":{"size":4,"alignment":4,"fields":[{"name":"flag","offset":0,"count":1,"type":{"kind":"u32"}}]}}"#;
+    let pod_descriptor = AggregateDescriptor::parse(pod_desc_json).unwrap();
+    let pod_struct = DynWin32NativeStruct {
+      view: StructView::Root(Arc::clone(&pod_descriptor)),
+      storage: Rc::new(NativeAggregateStorage::from_descriptor(&pod_descriptor, None).unwrap()),
+      base_offset: 0,
+    };
+    let out_desc_json = format!(
+      r#"{{"name":"Tests.JsOutReentry","kind":"struct","outputFields":["flag","hOut","pbOut"],"x86":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hOut","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"closeHandle"}}}},{{"name":"pbOut","offset":{p2},"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}},"x64":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hOut","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"closeHandle"}}}},{{"name":"pbOut","offset":{p2},"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}},"arm64":{{"size":{s},"alignment":{a},"fields":[{{"name":"flag","offset":0,"count":1,"type":{{"kind":"u32"}}}},{{"name":"hOut","offset":{a},"count":1,"type":{{"kind":"handle","cleanup":"closeHandle"}}}},{{"name":"pbOut","offset":{p2},"count":1,"type":{{"kind":"pointer","cleanup":"localFree"}}}}]}}}}"#,
+      s = ptr_size * 3,
+      a = ptr_size,
+      p2 = ptr_size * 2,
+    );
+    let out_descriptor = AggregateDescriptor::parse(&out_desc_json).unwrap();
+    let out_storage =
+      Rc::new(NativeAggregateStorage::from_descriptor(&out_descriptor, None).unwrap());
 
-    // 1. Holding `state` causes reentrant storage methods to fail fast with "native aggregate is busy".
+    // 1. Holding `state` causes ALL reentrant storage & POD accessors to fail fast with "native aggregate is busy".
     {
       let _held = storage.try_lock_state().unwrap();
       for err in [
@@ -3515,10 +3566,52 @@ mod tests {
           .write_borrowed_handle(&descriptor, "hwnd", 0, None)
           .unwrap_err(),
         storage.prepare_call().unwrap_err(),
+        storage.read_field::<4>(0).unwrap_err(),
       ] {
         assert!(
           err.reason.contains("native aggregate is busy"),
           "unexpected error: {}",
+          err.reason
+        );
+      }
+    }
+    {
+      let _held = pod_struct.storage.try_lock_state().unwrap();
+      for err in [
+        pod_struct.snapshot_bytes().unwrap_err(),
+        pod_struct.read_field_bytes(0, 4).unwrap_err(),
+        pod_struct
+          .write_field_bytes(0, &1u32.to_le_bytes())
+          .unwrap_err(),
+        pod_struct
+          .clone_struct(Some(Arc::clone(&pod_descriptor)))
+          .err()
+          .unwrap(),
+        pod_struct.storage.bytes().unwrap_err(),
+      ] {
+        assert!(
+          err.reason.contains("native aggregate is busy"),
+          "unexpected POD error: {}",
+          err.reason
+        );
+      }
+    }
+    {
+      let _held = out_storage.try_lock_state().unwrap();
+      for err in [
+        out_storage
+          .read_result_u32(&out_descriptor, "flag")
+          .unwrap_err(),
+        out_storage
+          .take_result_resource(&out_descriptor, "hOut", "closeHandle")
+          .unwrap_err(),
+        out_storage
+          .take_result_owned_bytes(&out_descriptor, "pbOut", "flag", "localFree")
+          .unwrap_err(),
+      ] {
+        assert!(
+          err.reason.contains("native aggregate is busy"),
+          "unexpected output error: {}",
           err.reason
         );
       }
