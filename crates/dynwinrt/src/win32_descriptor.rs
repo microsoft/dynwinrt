@@ -106,6 +106,8 @@ pub fn parse_type(value: &str) -> Result<Type> {
         "pointer" | "ptr" => Ok(Type::Pointer),
         "functionpointer" | "function_pointer" => Ok(Type::FunctionPointer),
         "handle" => Ok(Type::Handle),
+        "ownedwidestring" | "owned_wide_string" => Ok(Type::OwnedWideString),
+        "ownedansistring" | "owned_ansi_string" => Ok(Type::OwnedAnsiString),
         _ => Err(invalid_argument(&format!(
             "Unsupported flat Win32 ABI type `{value}`"
         ))),
@@ -143,6 +145,21 @@ pub fn parse_cleanup(value: &str) -> Result<Cleanup> {
         "certclosestore" => Ok(Cleanup::CertCloseStore),
         "unmapviewoffile" => Ok(Cleanup::UnmapViewOfFile),
         "netapibufferfree" => Ok(Cleanup::NetApiBufferFree),
+        "gdipdeletegraphics" => Ok(Cleanup::GdipDeleteGraphics),
+        "gdipdisposeimage" => Ok(Cleanup::GdipDisposeImage),
+        "gdipdeletepen" => Ok(Cleanup::GdipDeletePen),
+        "gdipdeletebrush" => Ok(Cleanup::GdipDeleteBrush),
+        "gdipdeletepath" => Ok(Cleanup::GdipDeletePath),
+        "gdipdeletepathiter" => Ok(Cleanup::GdipDeletePathIter),
+        "gdipdeletematrix" => Ok(Cleanup::GdipDeleteMatrix),
+        "gdipdeleteregion" => Ok(Cleanup::GdipDeleteRegion),
+        "gdipdeletefont" => Ok(Cleanup::GdipDeleteFont),
+        "gdipdeletefontfamily" => Ok(Cleanup::GdipDeleteFontFamily),
+        "gdipdeletestringformat" => Ok(Cleanup::GdipDeleteStringFormat),
+        "gdipdisposeimageattributes" => Ok(Cleanup::GdipDisposeImageAttributes),
+        "gdipdeletecustomlinecap" => Ok(Cleanup::GdipDeleteCustomLineCap),
+        "gdipdeletecachedbitmap" => Ok(Cleanup::GdipDeleteCachedBitmap),
+        "gdipdeleteeffect" => Ok(Cleanup::GdipDeleteEffect),
         _ => Err(invalid_argument(&format!(
             "Unsupported flat Win32 cleanup `{value}`"
         ))),
@@ -196,7 +213,9 @@ pub enum FieldKind {
     F32,
     F64,
     Guid,
-    Pointer,
+    Pointer {
+        cleanup: Cleanup,
+    },
     Handle {
         cleanup: Cleanup,
     },
@@ -569,10 +588,77 @@ impl AggregateDescriptor {
         self.write_bool32_at(buffer, index, value)
     }
 
+    /// Writes a `u16` field by cached field name (O(1) lookup).
+    pub fn write_u16(&self, buffer: &NativeAggregateBuffer, name: &str, value: u16) -> Result<()> {
+        let index = self
+            .field_index(name)
+            .ok_or_else(|| invalid_argument(&format!("unknown native field `{name}`")))?;
+        self.verify_buffer(buffer)?;
+        let field = self.field_at(index)?;
+        if field.kind != FieldKind::U16 || field.count != 1 {
+            return Err(invalid_argument(&format!(
+                "native field `{}` is not u16",
+                field.name
+            )));
+        }
+        buffer.write(field.offset, &value.to_le_bytes())
+    }
+
+    /// Writes an `i32` field by cached field name (O(1) lookup).
+    pub fn write_i32(&self, buffer: &NativeAggregateBuffer, name: &str, value: i32) -> Result<()> {
+        let index = self
+            .field_index(name)
+            .ok_or_else(|| invalid_argument(&format!("unknown native field `{name}`")))?;
+        self.verify_buffer(buffer)?;
+        let field = self.field_at(index)?;
+        if field.kind != FieldKind::I32 || field.count != 1 {
+            return Err(invalid_argument(&format!(
+                "native field `{}` is not i32",
+                field.name
+            )));
+        }
+        buffer.write(field.offset, &value.to_le_bytes())
+    }
+
+    /// Validates a non-owning borrowed handle field by cached name.
+    pub fn borrowed_handle_field(&self, name: &str) -> Result<(usize, &FieldDescriptor)> {
+        let index = self
+            .field_index(name)
+            .ok_or_else(|| invalid_argument(&format!("unknown native field `{name}`")))?;
+        let field = self.field_at(index)?;
+        if field.kind
+            != (FieldKind::Handle {
+                cleanup: Cleanup::None,
+            })
+            || field.count != 1
+        {
+            return Err(invalid_argument(&format!(
+                "native field `{}` is not a borrowed handle",
+                field.name
+            )));
+        }
+        Ok((index, field))
+    }
+
+    /// Writes a borrowed native handle field and atomically retains (or clears)
+    /// its managed [`OwnedResource`] owner on `buffer`, returning any displaced
+    /// previous owner so callers holding outer locks can drop it after unlock.
+    pub fn write_borrowed_handle(
+        &self,
+        buffer: &NativeAggregateBuffer,
+        name: &str,
+        bits: usize,
+        owner: Option<Arc<OwnedResource>>,
+    ) -> Result<Option<Arc<OwnedResource>>> {
+        self.verify_buffer(buffer)?;
+        let (_, field) = self.borrowed_handle_field(name)?;
+        buffer.write_borrowed_handle(field.offset, bits, owner)
+    }
+
     /// Validates a data pointer field by index and returns its byte offset.
     pub fn pointer_field_at(&self, index: usize) -> Result<&FieldDescriptor> {
         let field = self.field_at(index)?;
-        if field.kind != FieldKind::Pointer || field.count != 1 {
+        if !matches!(field.kind, FieldKind::Pointer { .. }) || field.count != 1 {
             return Err(invalid_argument(&format!(
                 "native field `{}` is not a data pointer",
                 field.name
@@ -587,6 +673,42 @@ impl AggregateDescriptor {
             .field_index(name)
             .ok_or_else(|| invalid_argument(&format!("unknown native field `{name}`")))?;
         Ok((index, self.pointer_field_at(index)?))
+    }
+
+    /// Writes a length-coupled `(pointer, u32 length)` pair on `buffer`.
+    /// Callers remain responsible for retaining the pointee backing storage.
+    pub fn write_counted_buffer_bits(
+        &self,
+        buffer: &NativeAggregateBuffer,
+        pointer_field: &str,
+        length_field: &str,
+        bits: usize,
+        length: u32,
+    ) -> Result<(usize, usize)> {
+        self.verify_buffer(buffer)?;
+        let (ptr_index, ptr_meta) = self.pointer_field(pointer_field)?;
+        let len_index = self
+            .field_index(length_field)
+            .ok_or_else(|| invalid_argument(&format!("unknown native field `{length_field}`")))?;
+        let len_meta = self.field_at(len_index)?;
+        if len_meta.kind != FieldKind::U32 || len_meta.count != 1 {
+            return Err(invalid_argument(&format!(
+                "native field `{}` is not u32",
+                len_meta.name
+            )));
+        }
+        if ptr_index == len_index {
+            return Err(invalid_argument(
+                "counted buffer pointer and length fields must be distinct",
+            ));
+        }
+        buffer.write_counted_pair(
+            ptr_meta.offset,
+            &bits.to_le_bytes(),
+            len_meta.offset,
+            &length.to_le_bytes(),
+        )?;
+        Ok((ptr_index, ptr_meta.offset))
     }
 
     /// Writes raw pointer bits to a validated data pointer field by index.
@@ -793,6 +915,44 @@ impl AggregateDescriptor {
             )));
         };
         self.take_result_resource_at(buffer, index, cleanup, cleanup_name)
+    }
+
+    /// Copies a length-coupled owned native byte buffer out of `buffer` and
+    /// immediately frees the native allocation via `cleanup_name`.
+    pub fn take_result_owned_bytes(
+        &self,
+        buffer: &NativeAggregateBuffer,
+        pointer_field: &str,
+        length_field: &str,
+        cleanup_name: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.verify_buffer(buffer)?;
+        let ptr_field = self.field(pointer_field)?;
+        let len_field = self.field(length_field)?;
+        let Ok(cleanup) = parse_cleanup(cleanup_name) else {
+            return Err(invalid_argument(&format!(
+                "native field `{pointer_field}` does not have cleanup `{cleanup_name}`"
+            )));
+        };
+        if cleanup == Cleanup::None
+            || !matches!(ptr_field.kind, FieldKind::Pointer { cleanup: actual } if actual == cleanup)
+        {
+            return Err(invalid_argument(&format!(
+                "native field `{pointer_field}` does not have cleanup `{cleanup_name}`"
+            )));
+        }
+        if len_field.kind != FieldKind::U32 || len_field.count != 1 {
+            return Err(invalid_argument(&format!(
+                "native field `{length_field}` is not u32"
+            )));
+        }
+        let ptr_result_index = ptr_field.result_field_index.ok_or_else(|| {
+            invalid_argument("Native pointer field has no result ownership contract")
+        })?;
+        let len_result_index = len_field
+            .result_field_index
+            .ok_or_else(|| invalid_argument("Native length field has no result contract"))?;
+        buffer.take_owned_bytes_field(ptr_result_index, len_result_index, cleanup)
     }
 }
 
@@ -1344,14 +1504,23 @@ fn parse_layout(
                 (FieldKind::Guid, 16)
             }
             "pointer" => {
-                validate_exact_keys(typ, &["kind"], "pointer field type")?;
+                validate_exact_keys(typ, &["kind", "cleanup"], "pointer field type")?;
                 if count != 1 || is_union {
                     return Err(invalid_argument(
                         "Native pointer/resource arrays and unions require ownership contracts",
                     ));
                 }
+                let cleanup = match typ.get("cleanup") {
+                    None => Cleanup::None,
+                    Some(value) => {
+                        let cleanup_str = value.as_str().ok_or_else(|| {
+                            invalid_argument("Native pointer field cleanup must be a string")
+                        })?;
+                        parse_cleanup(cleanup_str)?
+                    }
+                };
                 contains_pointers = true;
-                (FieldKind::Pointer, pointer_size)
+                (FieldKind::Pointer { cleanup }, pointer_size)
             }
             "handle" => {
                 validate_exact_keys(typ, &["kind", "cleanup"], "handle field type")?;
@@ -1473,7 +1642,11 @@ fn parse_output_fields(
     let owned_names = fields
         .iter()
         .filter_map(|field| match field.kind {
-            FieldKind::Handle { cleanup } if cleanup != Cleanup::None => Some(field.name.as_str()),
+            FieldKind::Handle { cleanup } | FieldKind::Pointer { cleanup }
+                if cleanup != Cleanup::None =>
+            {
+                Some(field.name.as_str())
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1543,7 +1716,7 @@ fn parse_output_fields(
                 if pointer_is_64 { Type::U64 } else { Type::U32 },
                 Cleanup::None,
             ),
-            FieldKind::Pointer => (Type::Pointer, Cleanup::None),
+            FieldKind::Pointer { cleanup } => (Type::Pointer, cleanup),
             FieldKind::Handle { cleanup } => (Type::Handle, cleanup),
             FieldKind::Guid | FieldKind::Struct { .. } | FieldKind::Union { .. } => {
                 return Err(invalid_argument(&format!(
@@ -1651,7 +1824,7 @@ fn build_field_ffi_type(kind: &FieldKind) -> Result<(FfiType, usize)> {
         FieldKind::Usize => (FfiType::u64(), 8),
         FieldKind::F32 => (FfiType::f32(), 4),
         FieldKind::F64 => (FfiType::f64(), 8),
-        FieldKind::Pointer | FieldKind::Handle { .. } => {
+        FieldKind::Pointer { .. } | FieldKind::Handle { .. } => {
             (FfiType::pointer(), std::mem::size_of::<usize>())
         }
         FieldKind::Guid => (crate::abi::guid_libffi_type(), 16),

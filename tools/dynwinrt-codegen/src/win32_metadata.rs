@@ -1366,6 +1366,7 @@ pub enum RawNamedKind {
     Handle {
         cleanup: Option<String>,
     },
+    OpaquePointerHandle,
     StringPointer {
         encoding: RawStringEncoding,
     },
@@ -2042,7 +2043,8 @@ fn parse_constant_attribute(
         // unless backed by an actual ECMA-335 string Constant row.
         RawBaseType::Named {
             kind:
-                RawNamedKind::StringPointer { .. }
+                RawNamedKind::OpaquePointerHandle
+                | RawNamedKind::StringPointer { .. }
                 | RawNamedKind::Guid
                 | RawNamedKind::NativeStruct { .. }
                 | RawNamedKind::DataPointer
@@ -2385,6 +2387,36 @@ fn map_named(
                         cleanup: handle_cleanup(index, namespace, name),
                     },
                 );
+            }
+            TypeMeaning::OpaquePointerHandle {} => {
+                let Some(def) = index.get(namespace, name).next() else {
+                    return raw_base(RawBaseType::Unknown(
+                        "opaque pointer handle contract refers to missing type".into(),
+                    ));
+                };
+                let is_valuetype = def
+                    .extends()
+                    .is_some_and(|e| e.namespace() == "System" && e.name() == "ValueType");
+                let instance_fields: Vec<_> = def
+                    .fields()
+                    .filter(|field| {
+                        !field
+                            .flags()
+                            .contains(windows_metadata::FieldAttributes::Static)
+                    })
+                    .collect();
+                let is_valid_marker = is_valuetype
+                    && (instance_fields.is_empty()
+                        || (instance_fields.len() == 1
+                            && instance_fields[0].name() == "Value"
+                            && instance_fields[0].ty() == windows_metadata::Type::ISize));
+                if !is_valid_marker {
+                    return raw_base(RawBaseType::Unknown(
+                        "opaque pointer handle contract requires an empty or opaque-handle marker struct"
+                            .into(),
+                    ));
+                }
+                return named(namespace, name, RawNamedKind::OpaquePointerHandle);
             }
             TypeMeaning::DataPointer {} => {
                 return named(namespace, name, RawNamedKind::DataPointer);

@@ -564,36 +564,42 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
             namespace: "Unknown".into(),
             subsystem: Subsystem::Winsock,
             default_dlls: vec!["WS2_32.dll".into()],
+            require_explicit_function_contract: false,
             evidence: domain_evidence(),
         }],
         vec![DomainPolicy::Subsystem {
             namespace: "Windows.Win32.Networking.WinSock".into(),
             subsystem: Subsystem::Winsock,
             default_dlls: Vec::new(),
+            require_explicit_function_contract: false,
             evidence: domain_evidence(),
         }],
         vec![DomainPolicy::Subsystem {
             namespace: "Windows.Win32.Networking.WinSock".into(),
             subsystem: Subsystem::Winsock,
             default_dlls: vec!["..\\WS2_32.dll".into()],
+            require_explicit_function_contract: false,
             evidence: domain_evidence(),
         }],
         vec![DomainPolicy::Subsystem {
             namespace: "Windows.Win32.Media.MediaFoundation".into(),
             subsystem: Subsystem::MediaFoundation,
             default_dlls: vec!["MFPlat.dll".into(), "MFPlat.DLL".into()],
+            require_explicit_function_contract: false,
             evidence: domain_evidence(),
         }],
         vec![DomainPolicy::Subsystem {
             namespace: "Windows.Win32.Networking.WinSock".into(),
             subsystem: Subsystem::Winsock,
             default_dlls: vec!["WS2_32.dll".into()],
+            require_explicit_function_contract: false,
             evidence: Vec::new(),
         }],
         vec![DomainPolicy::Subsystem {
             namespace: "Windows.Win32.Networking.WinSock".into(),
             subsystem: Subsystem::Winsock,
             default_dlls: vec!["WS2_32.dll".into()],
+            require_explicit_function_contract: false,
             evidence: vec![Citation::MicrosoftLearn {
                 url: "https://example.com/not-learn".into(),
             }],
@@ -603,12 +609,14 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
                 namespace: "Windows.Win32.Networking.WinSock".into(),
                 subsystem: Subsystem::Winsock,
                 default_dlls: vec!["WS2_32.dll".into()],
+                require_explicit_function_contract: false,
                 evidence: domain_evidence(),
             },
             DomainPolicy::Subsystem {
                 namespace: "Windows.Win32.Networking.WinSock".into(),
                 subsystem: Subsystem::Winsock,
                 default_dlls: vec!["MSWSOCK.dll".into()],
+                require_explicit_function_contract: false,
                 evidence: domain_evidence(),
             },
         ],
@@ -617,6 +625,7 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
                 namespace: "Windows.Win32.Networking.WinSock".into(),
                 subsystem: Subsystem::Winsock,
                 default_dlls: vec!["MAPI32.dll".into()],
+                require_explicit_function_contract: false,
                 evidence: domain_evidence(),
             },
             DomainPolicy::ProviderLifecycle {
@@ -654,6 +663,7 @@ fn every_closed_domain_policy_has_typed_json_and_rejects_extra_or_missing_fields
                         namespace,
                         subsystem: Subsystem::Winsock,
                         default_dlls,
+                        require_explicit_function_contract: false,
                         evidence,
                     } if namespace == "Windows.Win32.Networking.WinSock"
                         && default_dlls == ["WS2_32.dll"]
@@ -707,6 +717,22 @@ fn every_closed_domain_policy_has_typed_json_and_rejects_extra_or_missing_fields
         extra["fallback"] = "unchecked".into();
         assert!(serde_json::from_value::<DomainPolicy>(extra).is_err());
     }
+    let strict_domain = serde_json::from_value::<DomainPolicy>(json!({
+        "kind": "subsystem",
+        "namespace": "Windows.Win32.Graphics.GdiPlus",
+        "subsystem": "gdi-plus",
+        "defaultDlls": ["gdiplus.dll"],
+        "requireExplicitFunctionContract": true,
+        "evidence": [{"kind": "sdk-header", "file": "gdiplusflat.h"}]
+    }))
+    .unwrap();
+    assert!(matches!(
+        strict_domain,
+        DomainPolicy::Subsystem {
+            require_explicit_function_contract: true,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -721,10 +747,26 @@ fn subsystem_domain_defaults_overrides_and_conflicts_are_enforced() {
                 namespace: "Windows.Win32.Media.MediaFoundation".into(),
                 subsystem: Subsystem::MediaFoundation,
                 default_dlls: vec!["MFPlat.dll".into()],
+                require_explicit_function_contract: false,
                 evidence: vec![Citation::MicrosoftLearn {
                     url: "https://learn.microsoft.com/windows/win32/api/mfapi/nf-mfapi-mfstartup"
                         .into(),
                 }],
+            },
+            DomainPolicy::Subsystem {
+                namespace: "Windows.Win32.Graphics.GdiPlus".into(),
+                subsystem: Subsystem::GdiPlus,
+                default_dlls: vec!["gdiplus.dll".into()],
+                require_explicit_function_contract: true,
+                evidence: vec![
+                    Citation::MicrosoftLearn {
+                        url: "https://learn.microsoft.com/windows/win32/gdiplus/-gdiplus-flatapi-flat"
+                            .into(),
+                    },
+                    Citation::SdkHeader {
+                        file: "gdiplusflat.h".into(),
+                    },
+                ],
             },
             DomainPolicy::ProviderLifecycle {
                 dll: "mapi32.dll".into(),
@@ -966,6 +1008,57 @@ fn subsystem_domain_defaults_overrides_and_conflicts_are_enforced() {
             .err()
             .unwrap()
             .contains("MAPI")
+    );
+
+    // Domain with require_explicit_function_contract=true marks policies and rejects
+    // uncontracted functions during model validation while admitting explicit contracts.
+    let raw_gdip_uncontracted = make_raw(
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipUncontractedFn",
+        "gdiplus.dll",
+    );
+    let gdip_policy = registry.function_policy(&raw_gdip_uncontracted).unwrap();
+    assert!(gdip_policy.entry.is_none());
+    assert_eq!(gdip_policy.subsystem, Some(Subsystem::GdiPlus));
+    assert!(gdip_policy.require_explicit_function_contract);
+    let err =
+        crate::codegen::win32::validate_function_with_policy(&raw_gdip_uncontracted, &gdip_policy)
+            .unwrap_err();
+    assert!(
+        err.contains("explicit audited function contract"),
+        "unexpected error: {err}"
+    );
+    let raw_gdip_contracted = make_raw(
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipContractedFn",
+        "gdiplus.dll",
+    );
+    let gdip_registry = Registry::validate(
+        vec![make_entry(
+            "tests.gdip-contracted.v1",
+            &raw_gdip_contracted,
+            vec![FunctionEffect::ResultContract {
+                contract: ResultContract {
+                    target: ResultTarget::Return {},
+                    on_success: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    on_failure: ResultPolicy::delivered(ResultOwnership::Value {}),
+                    overrides: Vec::new(),
+                },
+            }],
+        )],
+        Vec::new(),
+        domains(),
+    )
+    .unwrap();
+    let contracted_policy = gdip_registry.function_policy(&raw_gdip_contracted).unwrap();
+    assert!(contracted_policy.entry.is_some());
+    assert!(contracted_policy.require_explicit_function_contract);
+    assert!(
+        crate::codegen::win32::validate_function_with_policy(
+            &raw_gdip_contracted,
+            &contracted_policy,
+        )
+        .is_ok()
     );
 
     // Domain default inheritance fails closed when evidence is missing, hash-mismatched, or drifted.

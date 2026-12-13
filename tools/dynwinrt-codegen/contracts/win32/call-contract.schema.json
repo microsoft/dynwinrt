@@ -19,7 +19,22 @@
         "delete-dc",
         "cert-close-store",
         "unmap-view-of-file",
-        "net-api-buffer-free"
+        "net-api-buffer-free",
+        "gdip-delete-graphics",
+        "gdip-dispose-image",
+        "gdip-delete-pen",
+        "gdip-delete-brush",
+        "gdip-delete-path",
+        "gdip-delete-path-iter",
+        "gdip-delete-matrix",
+        "gdip-delete-region",
+        "gdip-delete-font",
+        "gdip-delete-font-family",
+        "gdip-delete-string-format",
+        "gdip-dispose-image-attributes",
+        "gdip-delete-custom-line-cap",
+        "gdip-delete-cached-bitmap",
+        "gdip-delete-effect"
       ],
       "type": "string"
     },

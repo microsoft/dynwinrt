@@ -18,19 +18,20 @@ Built-in contracts are validated against
 `Microsoft.Windows.SDK.Win32Metadata 71.0.14-preview` with SHA-256
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
-The measured inventory contains 18,321 eligible exports and 8,936 complete
-projections: 8,934 synchronous functions and two asynchronous helpers. There
-are 182 supported containers and 10,680 public exports including aliases,
-enums and helper functions. These are generation counts, not a claim that
-every API has been exercised against a live system.
+The measured inventory contains 18,321 eligible exports and 9,473 complete
+projections: 9,471 synchronous functions and two asynchronous helpers. There
+are 182 supported containers and 84,633 public exports including aliases,
+constants, POD wrappers, builders, enums and helper functions. These are
+generation counts, not a claim that every API has been exercised against a live
+system.
 
 | Area | Supported behavior |
 | --- | --- |
 | Native ABI | All admitted scalars, enums, GUID/scalar pointers, native structures/unions, pointer and by-value aggregate shapes; system/cdecl calls and target availability. |
-| Return contracts | Direct, void, status/HRESULT and LastError behavior, including expected failure results. |
-| Strings and buffers | UTF-16/ANSI storage, double-NUL lists, reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
-| Resources | Exact HKEY, HANDLE, HLOCAL, HGLOBAL, HMODULE, SC_HANDLE, CoTaskMem and credential cleanup; synchronized leases and consuming calls. |
-| Native builders | SECURITY_ATTRIBUTES, STARTUPINFOA/W, PROCESS_INFORMATION and POD helpers, including retained pointer fields and owned outputs. |
+| Return contracts | Direct, void, status/HRESULT/GDI+ Status and LastError behavior, including expected failure results. |
+| Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
+| Resources | Exact HKEY, HANDLE, HLOCAL, HGLOBAL, HMODULE, SC_HANDLE, CoTaskMem, Winsock SOCKET, GDI/User/Cert/NetApi, and explicitly audited self-contained opaque GDI+ marker-struct pointer handles (`GdipDelete*`/`GdipDispose*` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` for un-SAL-annotated `gdiplusflat.h`); synchronized leases and consuming calls. |
+| Native builders | Data-driven builders for SECURITY_ATTRIBUTES, STARTUPINFOA/W (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), PROCESS_INFORMATION, CRYPT_INTEGER_BLOB (`DATA_BLOB` with `LocalFree` owned bytes extraction), CRYPTPROTECT_PROMPTSTRUCT, WSABUF, SHELLEXECUTEINFOA/W (with explicit `fMask` flag allowlists), and POD wrappers with checked accessors. |
 | COM inputs | Exact-IID, borrowed managed interface inputs without changing the WinRT model. |
 | Asynchronous I/O | IOCP-backed ReadFile/WriteFile Promises, cancellation, EOF, retained storage, detachment checks and bounded pending work. |
 | Subsystems | Winsock, GDI+, Media Foundation and explicit unsafe MAPI utility context behavior. |

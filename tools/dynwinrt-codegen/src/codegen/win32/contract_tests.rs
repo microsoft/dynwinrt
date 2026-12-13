@@ -258,6 +258,11 @@ fn win32_subsystem_domain_defaults_preserve_exact_metadata_equivalence() {
                     )
                 });
                 assert_eq!(policy.subsystem, Some(expected_subsystem), "{key:?}");
+                assert_eq!(
+                    policy.require_explicit_function_contract,
+                    expected_subsystem == Subsystem::GdiPlus,
+                    "{key:?}"
+                );
                 *default_counts
                     .entry(
                         expected_domains
@@ -1297,6 +1302,285 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
             .unwrap_err()
             .contains("direct handle return `HCERTSTORE`")
     );
+}
+
+#[test]
+fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_closed_contracts() {
+    let Some(path) = metadata() else {
+        return;
+    };
+
+    // 1. DPAPI CryptProtectData / CryptUnprotectData unlock via explicit aggregate result contracts
+    //    plus OwnedStringOut(LocalFree) on CryptUnprotectData.ppszDataDescr.
+    let protect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CryptProtectData",
+    ));
+    let protect_out = protect.runtime.parameters[6]
+        .pointee_aggregate
+        .as_ref()
+        .expect("pDataOut pointee descriptor");
+    assert_eq!(protect_out.output_fields, vec!["cbData", "pbData"]);
+    assert!(protect_out.require_explicit_output_contract);
+
+    let unprotect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CryptUnprotectData",
+    ));
+    assert_eq!(
+        unprotect.runtime.parameters[1].abi,
+        AbiType::OwnedWideString
+    );
+    assert_eq!(unprotect.runtime.parameters[1].cleanup, Cleanup::LocalFree);
+    assert!(unprotect.runtime.parameters[1].nullable);
+
+    // Uncontracted [Out]/[InOut] CRYPT_INTEGER_BLOB callers remain fail-closed!
+    let pfx_export = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "PFXExportCertStore",
+    );
+    let err = crate::codegen::win32::validate_function(&pfx_export).unwrap_err();
+    assert!(
+        err.contains("explicit function-level result ownership contract"),
+        "PFXExportCertStore: unexpected error `{err}`"
+    );
+    let ctl_find = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CertFindSubjectInSortedCTL",
+    );
+    assert!(crate::codegen::win32::validate_function(&ctl_find).is_err());
+
+    // 2. SHELLEXECUTEINFOW layout matches exact Windows SDK sizes (x64/arm64=112, x86=60).
+    let shell_exec = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.Shell",
+        "ShellExecuteExW",
+    ));
+    let sei_layout = shell_exec.runtime.parameters[0]
+        .pointee_aggregate
+        .as_ref()
+        .expect("SHELLEXECUTEINFOW pointee");
+    assert_eq!(sei_layout.x64.size, 112);
+    assert_eq!(sei_layout.arm64.size, 112);
+    assert_eq!(sei_layout.x86.size, 60);
+    assert_eq!(sei_layout.output_fields, vec!["hProcess"]);
+
+    // 3. SHGetKnownFolderPath has explicit onFailure=Discard(CoTaskMemFree) per Microsoft Learn,
+    //    whereas other FreeWith/OwnedStringOut APIs default to onFailure=Undefined!
+    let known_folder = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.Shell",
+        "SHGetKnownFolderPath",
+    ));
+    assert_eq!(
+        known_folder.runtime.parameters[3].abi,
+        AbiType::OwnedWideString
+    );
+    assert_eq!(
+        known_folder.runtime.parameters[3].cleanup,
+        Cleanup::CoTaskMemFree
+    );
+    assert_eq!(
+        known_folder
+            .runtime
+            .call_contract
+            .result(ResultTarget::Parameter { index: 3 })
+            .unwrap()
+            .on_failure,
+        ResultPolicy::discarded(ResultOwnership::Owned {
+            cleanup: Cleanup::CoTaskMemFree,
+        })
+    );
+
+    // ConvertSidToStringSidW, StringFromCLSID, and CryptUnprotectData default to Undefined on failure.
+    let sid_str = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Authorization",
+        "ConvertSidToStringSidW",
+    ));
+    assert_eq!(sid_str.runtime.parameters[1].abi, AbiType::OwnedWideString);
+    assert_eq!(sid_str.runtime.parameters[1].cleanup, Cleanup::LocalFree);
+    assert_eq!(
+        sid_str
+            .runtime
+            .call_contract
+            .result(ResultTarget::Parameter { index: 1 })
+            .unwrap()
+            .on_failure,
+        ResultPolicy::Undefined {}
+    );
+    let clsid_str = project_one(metadata_function(
+        &path,
+        "Windows.Win32.System.Com",
+        "StringFromCLSID",
+    ));
+    assert_eq!(
+        clsid_str
+            .runtime
+            .call_contract
+            .result(ResultTarget::Parameter { index: 1 })
+            .unwrap()
+            .on_failure,
+        ResultPolicy::Undefined {}
+    );
+    assert_eq!(
+        unprotect
+            .runtime
+            .call_contract
+            .result(ResultTarget::Parameter { index: 1 })
+            .unwrap()
+            .on_failure,
+        ResultPolicy::Undefined {}
+    );
+
+    // 4. WSABUF builder works for single-pointer APIs; WSABUF[] raw byte buffers remain fail-closed!
+    let wsa_disconnect = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Networking.WinSock",
+        "WSASendDisconnect",
+    ));
+    assert_eq!(wsa_disconnect.runtime.parameters.len(), 2);
+
+    // Pointer-bearing non-builder struct factories (like WinSock QOS) omit raw `bytes?` parameter.
+    let wsa_ioctl_qos = metadata_function(&path, "Windows.Win32.Networking.WinSock", "WSAConnect");
+    let (ws_files, ws_omitted) = crate::codegen::win32::generate_apis_files(
+        &crate::codegen::win32::test_support::apis(vec![wsa_ioctl_qos]),
+        "@test/runtime/win32",
+    );
+    assert!(ws_omitted.is_empty(), "{ws_omitted:?}");
+    assert!(
+        ws_files.js.contains(
+            "function createQOS() { return DynWin32.createNativeStruct(_nativeLayout_QOS) }"
+        ),
+        "pointer-bearing non-builder createQOS() must not accept bytes in JS"
+    );
+    assert!(
+        ws_files
+            .dts
+            .contains("export declare function createQOS(): QOS"),
+        "pointer-bearing non-builder createQOS() must not expose bytes? in .d.ts"
+    );
+
+    // 5. GDI+ opaque marker-struct pointer handles:
+    //    - GdipCreateBitmapFromScan0 hides unsafe retained `scan0` pointer as NullPointerOnly.
+    let create_bmp = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipCreateBitmapFromScan0",
+    ));
+    assert_eq!(create_bmp.parameters.len(), 4);
+    assert_eq!(
+        create_bmp.runtime.parameters[5].cleanup,
+        Cleanup::GdipDisposeImage
+    );
+    assert_eq!(create_bmp.runtime.success_rule, SuccessRule::ReturnZero);
+
+    //    - GdipCreateFontFamilyFromName pins `fontCollection = NULL` (system fonts only).
+    let create_ff = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipCreateFontFamilyFromName",
+    ));
+    assert_eq!(create_ff.parameters.len(), 1);
+    assert_eq!(create_ff.inputs[1], InputExpression::NullPointer);
+    assert_eq!(
+        create_ff.runtime.parameters[2].cleanup,
+        Cleanup::GdipDeleteFontFamily
+    );
+
+    //    - GdipDeletePath consumes a managed GpPath resource.
+    let delete_path = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipDeletePath",
+    ));
+    assert!(delete_path.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        delete_path.runtime.parameters[0].resource_cleanup,
+        Cleanup::GdipDeletePath
+    );
+
+    //    - Uncontracted GDI+ exports (missing SAL array/direction annotations), borrowed-parent
+    //      constructors, shared static singleton getters, and uncounted-array APIs MUST ALL
+    //      fail closed via the domain-level `requireExplicitFunctionContract: true` policy!
+    for name in [
+        "GdipBitmapCreateApplyEffect",
+        "GdipMeasureCharacterRanges",
+        "GdipDeletePrivateFontCollection",
+        "GdipNewPrivateFontCollection",
+        "GdipCreateFromHDC",
+        "GdipCreateFromHDC2",
+        "GdipCreateFromHWND",
+        "GdipCreateFromHWNDICM",
+        "GdipGetImageGraphicsContext",
+        "GdipCreateBitmapFromHBITMAP",
+        "GdipCreateCachedBitmap",
+        "GdipCreateBitmapFromGraphics",
+        "GdipCreateBitmapFromResource",
+        "GdipCreateBitmapFromStream",
+        "GdipCreateBitmapFromStreamICM",
+        "GdipLoadImageFromStream",
+        "GdipLoadImageFromStreamICM",
+        "GdipCreateMetafileFromStream",
+        "GdipGetGenericFontFamilyMonospace",
+        "GdipGetGenericFontFamilySansSerif",
+        "GdipGetGenericFontFamilySerif",
+        "GdipStringFormatGetGenericDefault",
+        "GdipStringFormatGetGenericTypographic",
+        "GdipCreateMatrix3",
+        "GdipCreateMatrix3I",
+        "GdipCreatePath2",
+        "GdipCreatePath2I",
+        "GdipCreatePathGradient",
+        "GdipCreatePathGradientI",
+        "GdipCreateRegionRgnData",
+        // Un-SAL-annotated memory-unsafe stack/heap-overflow & OOB-read GDI+ exports:
+        "GdipGetMatrixElements",
+        "GdipGetLineColors",
+        "GdipBitmapGetHistogram",
+        "GdipPathIterCopyData",
+        "GdipGetLineBlend",
+        "GdipGetLinePresetBlend",
+        "GdipGetPathGradientBlend",
+        "GdipGetPathGradientPresetBlend",
+        "GdipGetPenDashArray",
+        "GdipGetPenCompoundArray",
+        "GdipGetPropertyIdList",
+        "GdipGetStringFormatTabStops",
+        "GdipGetPathData",
+        "GdipGetPathPoints",
+        "GdipGetPathPointsI",
+        "GdipGetRegionScans",
+        "GdipGetRegionScansI",
+        "GdipTransformMatrixPoints",
+        "GdipTransformMatrixPointsI",
+        "GdipWarpPath",
+        "GdipImageGetFrameDimensionsList",
+        "GdipDrawLines",
+        "GdipDrawString",
+        "GdipComment",
+    ] {
+        let raw = metadata_function(&path, "Windows.Win32.Graphics.GdiPlus", name);
+        let err = crate::codegen::win32::validate_function(&raw)
+            .expect_err(&format!("{name} must remain fail-closed"));
+        assert!(
+            err.contains("explicit audited function contract"),
+            "{name}: expected explicit-contract omission, got `{err}`"
+        );
+    }
+
+    // 6. CREDENTIALW / CredReadW remain fail-closed (nested-pointer struct ownership unmodeled).
+    for name in ["CredReadW", "CredWriteW", "CredFree"] {
+        let raw = metadata_function(&path, "Windows.Win32.Security.Credentials", name);
+        assert!(
+            crate::codegen::win32::validate_function(&raw).is_err(),
+            "{name} must remain fail-closed"
+        );
+    }
 }
 
 fn slot(

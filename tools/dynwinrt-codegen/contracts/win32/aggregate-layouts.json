@@ -116,7 +116,24 @@
           {
             "name": "lpTitle",
             "contract": {
-              "kind": "null-pointer"
+              "kind": "retained-string",
+              "encoding": "ansi",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "dwFlags",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "wShowWindow",
+            "contract": {
+              "kind": "u16-input",
+              "optional": true
             }
           },
           {
@@ -181,7 +198,24 @@
           {
             "name": "lpTitle",
             "contract": {
-              "kind": "null-pointer"
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "dwFlags",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "wShowWindow",
+            "contract": {
+              "kind": "u16-input",
+              "optional": true
             }
           },
           {
@@ -215,6 +249,379 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.crypt_integer_blob.aggregate.v1",
+      "selector": {
+        "name": "CRYPT_INTEGER_BLOB",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "4B740F1A76CCADFB4D6D59369E40D3B470B49D08774FAEAC1AE620A4B05B7F59"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "crypt-integer-blob",
+        "sizeField": null,
+        "requireExplicitOutputContract": true,
+        "fields": [
+          {
+            "name": "cbData",
+            "contract": {
+              "kind": "output-u32"
+            }
+          },
+          {
+            "name": "pbData",
+            "contract": {
+              "kind": "owned-bytes-pointer",
+              "lengthField": "cbData",
+              "cleanup": "local-free",
+              "inputNullable": true,
+              "inputOptional": true
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/ns-wincrypt-cryptoapi_blob"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.security.cryptography.cryptprotect_promptstruct.aggregate.v1",
+      "selector": {
+        "name": "CRYPTPROTECT_PROMPTSTRUCT",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "855C873F2558213664859749DE2024A1E6FC984921233CE0563027CC102E91FA"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "crypt-protect-prompt-struct",
+        "sizeField": "cbSize",
+        "fields": [
+          {
+            "name": "dwPromptFlags",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "hwndApp",
+            "contract": {
+              "kind": "borrowed-handle"
+            }
+          },
+          {
+            "name": "szPrompt",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/dpapi/ns-dpapi-cryptprotect_promptstruct"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "dpapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.networking.winsock.wsabuf.aggregate.v1",
+      "selector": {
+        "name": "WSABUF",
+        "namespace": "Windows.Win32.Networking.WinSock",
+        "sourceFingerprint": "D5A5209EC1DF6E1B986D1626586EEFC222E5D20DF593A3534E02867A61824B30"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "wsa-buf",
+        "sizeField": null,
+        "fields": [
+          {
+            "name": "buf",
+            "contract": {
+              "kind": "retained-counted-buffer",
+              "lengthField": "len",
+              "nullable": true,
+              "optional": true
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/ws2def/ns-ws2def-wsabuf"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "ws2def.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.shellexecuteinfoa.aggregate.v1",
+      "selector": {
+        "name": "SHELLEXECUTEINFOA",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "0547D0064348FF8F1B8986E744A980AA8C8FDE03A08D1AA9A3B0EDE217B1334F"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "shell-execute-info-ansi",
+        "sizeField": "cbSize",
+        "requireExplicitOutputContract": true,
+        "fields": [
+          {
+            "name": "fMask",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true,
+              "allowedBits": 110135104
+            }
+          },
+          {
+            "name": "hwnd",
+            "contract": {
+              "kind": "borrowed-handle"
+            }
+          },
+          {
+            "name": "lpVerb",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "ansi",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpFile",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "ansi",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpParameters",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "ansi",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpDirectory",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "ansi",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "nShow",
+            "contract": {
+              "kind": "i32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "hInstApp",
+            "contract": {
+              "kind": "null-handle"
+            }
+          },
+          {
+            "name": "lpIDList",
+            "contract": {
+              "kind": "null-pointer"
+            }
+          },
+          {
+            "name": "lpClass",
+            "contract": {
+              "kind": "null-pointer"
+            }
+          },
+          {
+            "name": "hkeyClass",
+            "contract": {
+              "kind": "null-handle"
+            }
+          },
+          {
+            "name": "Anonymous",
+            "contract": {
+              "kind": "zeroed-pointer-union"
+            }
+          },
+          {
+            "name": "hProcess",
+            "contract": {
+              "kind": "owned-handle",
+              "cleanup": "close-handle"
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfoa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.shell.shellexecuteinfow.aggregate.v1",
+      "selector": {
+        "name": "SHELLEXECUTEINFOW",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "F3AF104CB88E1293D3F597E8E0A011711A5E7883DAB13A391F802E8E1EAEC779"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "shell-execute-info-wide",
+        "sizeField": "cbSize",
+        "requireExplicitOutputContract": true,
+        "fields": [
+          {
+            "name": "fMask",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true,
+              "allowedBits": 110151488
+            }
+          },
+          {
+            "name": "hwnd",
+            "contract": {
+              "kind": "borrowed-handle"
+            }
+          },
+          {
+            "name": "lpVerb",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpFile",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpParameters",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "lpDirectory",
+            "contract": {
+              "kind": "retained-string",
+              "encoding": "utf16",
+              "nullable": true,
+              "optional": true
+            }
+          },
+          {
+            "name": "nShow",
+            "contract": {
+              "kind": "i32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "hInstApp",
+            "contract": {
+              "kind": "null-handle"
+            }
+          },
+          {
+            "name": "lpIDList",
+            "contract": {
+              "kind": "null-pointer"
+            }
+          },
+          {
+            "name": "lpClass",
+            "contract": {
+              "kind": "null-pointer"
+            }
+          },
+          {
+            "name": "hkeyClass",
+            "contract": {
+              "kind": "null-handle"
+            }
+          },
+          {
+            "name": "Anonymous",
+            "contract": {
+              "kind": "zeroed-pointer-union"
+            }
+          },
+          {
+            "name": "hProcess",
+            "contract": {
+              "kind": "owned-handle",
+              "cleanup": "close-handle"
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
         }
       ]
     }

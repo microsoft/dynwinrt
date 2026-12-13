@@ -311,6 +311,27 @@ fn every_cleanup_variant_round_trips_exact_kebab_case_wire_names() {
         (Cleanup::CertCloseStore, "cert-close-store"),
         (Cleanup::UnmapViewOfFile, "unmap-view-of-file"),
         (Cleanup::NetApiBufferFree, "net-api-buffer-free"),
+        (Cleanup::GdipDeleteGraphics, "gdip-delete-graphics"),
+        (Cleanup::GdipDisposeImage, "gdip-dispose-image"),
+        (Cleanup::GdipDeletePen, "gdip-delete-pen"),
+        (Cleanup::GdipDeleteBrush, "gdip-delete-brush"),
+        (Cleanup::GdipDeletePath, "gdip-delete-path"),
+        (Cleanup::GdipDeletePathIter, "gdip-delete-path-iter"),
+        (Cleanup::GdipDeleteMatrix, "gdip-delete-matrix"),
+        (Cleanup::GdipDeleteRegion, "gdip-delete-region"),
+        (Cleanup::GdipDeleteFont, "gdip-delete-font"),
+        (Cleanup::GdipDeleteFontFamily, "gdip-delete-font-family"),
+        (Cleanup::GdipDeleteStringFormat, "gdip-delete-string-format"),
+        (
+            Cleanup::GdipDisposeImageAttributes,
+            "gdip-dispose-image-attributes",
+        ),
+        (
+            Cleanup::GdipDeleteCustomLineCap,
+            "gdip-delete-custom-line-cap",
+        ),
+        (Cleanup::GdipDeleteCachedBitmap, "gdip-delete-cached-bitmap"),
+        (Cleanup::GdipDeleteEffect, "gdip-delete-effect"),
     ] {
         let encoded = serde_json::to_string(&cleanup).unwrap();
         assert_eq!(encoded, format!("\"{wire}\""));

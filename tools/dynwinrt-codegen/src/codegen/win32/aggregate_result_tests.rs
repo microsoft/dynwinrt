@@ -327,7 +327,11 @@ fn aggregate_result_layout_drift_never_silently_drops_or_reinterprets_owned_fiel
         |layout| layout.output_fields.push(layout.output_fields[0].clone()),
         |layout| layout.output_fields.swap(0, 1),
         |layout| layout.kind = NativeAggregateKind::Union,
-        |layout| layout.x64.fields[0].typ = NativeFieldType::Pointer,
+        |layout| {
+            layout.x64.fields[0].typ = NativeFieldType::Pointer {
+                cleanup: Cleanup::None,
+            }
+        },
         |layout| {
             layout.x64.fields[0].typ = NativeFieldType::Handle {
                 cleanup: Cleanup::None,

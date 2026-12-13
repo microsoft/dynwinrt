@@ -250,6 +250,21 @@ pub enum Cleanup {
     CertCloseStore,
     UnmapViewOfFile,
     NetApiBufferFree,
+    GdipDeleteGraphics,
+    GdipDisposeImage,
+    GdipDeletePen,
+    GdipDeleteBrush,
+    GdipDeletePath,
+    GdipDeletePathIter,
+    GdipDeleteMatrix,
+    GdipDeleteRegion,
+    GdipDeleteFont,
+    GdipDeleteFontFamily,
+    GdipDeleteStringFormat,
+    GdipDisposeImageAttributes,
+    GdipDeleteCustomLineCap,
+    GdipDeleteCachedBitmap,
+    GdipDeleteEffect,
 }
 
 impl Cleanup {

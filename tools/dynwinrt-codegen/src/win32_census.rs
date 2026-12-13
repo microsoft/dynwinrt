@@ -84,6 +84,8 @@ fn reason_code(reason: &str) -> &'static str {
         "architecture"
     } else if reason.contains("System32 DLL") {
         "module-policy"
+    } else if reason.contains("explicit audited function contract") {
+        "explicit-function-contract"
     } else if reason.contains("callback thunk") {
         "callback"
     } else if reason.contains("cleanup") {
