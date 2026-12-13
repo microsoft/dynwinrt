@@ -163,10 +163,6 @@ struct FileMetadataInfo {
 enum TerminalResolutionScope {
     SameFile(usize),
     AssemblyRef(AssemblyRefIdentity),
-    ModuleRef {
-        module_name: String,
-        enclosing_assembly: AssemblyIdentity,
-    },
     Unverified,
 }
 
@@ -298,29 +294,32 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         .ok_or_else(|| err("optional header offset overflow"))?;
 
     // Optional Header: DataDirectory[14] is IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR.
-    let (min_opt_size, rva_count_offset, data_dir_offset) = match u16_at(bytes, optional_offset) {
-        Some(0x010B) => (
-            224usize,
-            optional_offset
-                .checked_add(92)
-                .ok_or_else(|| err("optional header overflow"))?,
-            optional_offset
-                .checked_add(96)
-                .ok_or_else(|| err("optional header overflow"))?,
-        ),
-        Some(0x020B) => (
-            240usize,
-            optional_offset
-                .checked_add(108)
-                .ok_or_else(|| err("optional header overflow"))?,
-            optional_offset
-                .checked_add(112)
-                .ok_or_else(|| err("optional header overflow"))?,
-        ),
-        _ => return Err(err("unsupported PE optional header magic")),
-    };
-    if optional_header_size < min_opt_size {
-        return Err(err("PE optional header too small for COM descriptor"));
+    let (expected_opt_size, rva_count_offset, data_dir_offset) =
+        match u16_at(bytes, optional_offset) {
+            Some(0x010B) => (
+                224usize,
+                optional_offset
+                    .checked_add(92)
+                    .ok_or_else(|| err("optional header overflow"))?,
+                optional_offset
+                    .checked_add(96)
+                    .ok_or_else(|| err("optional header overflow"))?,
+            ),
+            Some(0x020B) => (
+                240usize,
+                optional_offset
+                    .checked_add(108)
+                    .ok_or_else(|| err("optional header overflow"))?,
+                optional_offset
+                    .checked_add(112)
+                    .ok_or_else(|| err("optional header overflow"))?,
+            ),
+            _ => return Err(err("unsupported PE optional header magic")),
+        };
+    if optional_header_size != expected_opt_size {
+        return Err(err(
+            "PE optional header size does not match PE32/PE32+ header",
+        ));
     }
     if u32_at(bytes, rva_count_offset).unwrap_or(0) <= 14 {
         return Err(err("PE image lacks COM descriptor data directory"));
@@ -359,29 +358,32 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         let raw_size =
             u32_at(bytes, section + 16).ok_or_else(|| err("truncated section header"))?;
         let raw_ptr = u32_at(bytes, section + 20).ok_or_else(|| err("truncated section header"))?;
+        virtual_address
+            .checked_add(virtual_size)
+            .ok_or_else(|| err("section virtual range overflow"))?;
         sections.push((virtual_address, virtual_size, raw_size, raw_ptr));
     }
 
+    // Match windows-metadata's exact section_from_rva rule: pick the first
+    // section covering `rva` by `VirtualSize`, then require the full requested
+    // range to stay within both `VirtualSize` and raw file-backed bounds.
     let rva_range_to_file_range = |rva: u32, len: u32| -> Option<(usize, usize)> {
-        for &(va, virtual_size, raw_size, raw_ptr) in &sections {
-            let section_span = virtual_size.max(raw_size);
-            let section_end = va.checked_add(section_span)?;
-            let range_end = rva.checked_add(len)?;
-            if rva >= va && range_end <= section_end {
-                let rel = rva - va;
-                let rel_end = rel.checked_add(len)?;
-                if rel_end > raw_size {
-                    return None;
-                }
-                let file_start = usize::try_from(raw_ptr.checked_add(rel)?).ok()?;
-                let file_end = file_start.checked_add(usize::try_from(len).ok()?)?;
-                if file_end <= bytes.len() {
-                    return Some((file_start, file_end));
-                }
-                return None;
-            }
+        let &(va, virtual_size, raw_size, raw_ptr) = sections.iter().find(|&&(va, vs, _, _)| {
+            vs > 0 && va.checked_add(vs).is_some_and(|end| rva >= va && rva < end)
+        })?;
+        let section_end = va.checked_add(virtual_size)?;
+        let range_end = rva.checked_add(len)?;
+        if range_end > section_end {
+            return None;
         }
-        None
+        let rel = rva - va;
+        let rel_end = rel.checked_add(len)?;
+        if rel_end > raw_size {
+            return None;
+        }
+        let file_start = usize::try_from(raw_ptr.checked_add(rel)?).ok()?;
+        let file_end = file_start.checked_add(usize::try_from(len).ok()?)?;
+        (file_end <= bytes.len()).then_some((file_start, file_end))
     };
 
     // IMAGE_COR20_HEADER (cb == 72, MetaData RVA at +8, MetaData Size at +12).
@@ -1112,8 +1114,9 @@ impl MetadataContext {
                     break TerminalResolutionScope::SameFile(file_pos);
                 }
                 1 => {
-                    // ResolutionScope::ModuleRef -> root TypeDef must live in a loaded .winmd
-                    // whose Module.Name matches AND which belongs to the same Assembly identity.
+                    // ResolutionScope::ModuleRef -> WinMD files are single-module assemblies;
+                    // only accept a ModuleRef naming this exact file's own Module.Name and
+                    // fail closed on cross-file ModuleRef scopes.
                     if rid == 0 || rid > info.module_refs {
                         return Err(format!(
                             "win32.metadata: malformed ModuleRef ResolutionScope RID {rid}"
@@ -1125,16 +1128,10 @@ impl MetadataContext {
                         pos: rid - 1,
                     });
                     let name = module_ref.name();
-                    let Some(enclosing_assembly) = info.assembly.clone() else {
-                        break TerminalResolutionScope::Unverified;
-                    };
-                    if name.is_empty() {
-                        break TerminalResolutionScope::Unverified;
+                    if !name.is_empty() && info.module_name.as_deref() == Some(name) {
+                        break TerminalResolutionScope::SameFile(file_pos);
                     }
-                    break TerminalResolutionScope::ModuleRef {
-                        module_name: name.to_owned(),
-                        enclosing_assembly,
-                    };
+                    break TerminalResolutionScope::Unverified;
                 }
                 2 => {
                     // ResolutionScope::AssemblyRef -> root TypeDef must live in a loaded .winmd
@@ -1187,13 +1184,6 @@ impl MetadataContext {
                 .assembly
                 .as_ref()
                 .is_some_and(|assembly| expected.matches(assembly)),
-            TerminalResolutionScope::ModuleRef {
-                module_name,
-                enclosing_assembly,
-            } => {
-                info.module_name.as_deref() == Some(module_name.as_str())
-                    && info.assembly.as_ref() == Some(enclosing_assembly)
-            }
             TerminalResolutionScope::Unverified => false,
         }
     }
@@ -3709,11 +3699,10 @@ mod tests {
         );
         other.add_nested(inner_rid, target_rid);
 
-        // File C ("CallerAsm" v1.0.0.0, SAME assembly as Caller, Module="Part2.winmd")
-        // defines Test.Target + Test.Target+_Inner { from_same_asm_mod: U16 }.
+        // File C (secondary module "Part2.winmd" with no Assembly row) defines
+        // Test.Target + Test.Target+_Inner; cross-file ModuleRef must fail closed.
         let mut part2 = WinmdFixture::new();
         part2.set_module_name("Part2.winmd");
-        part2.set_assembly("CallerAsm", (1, 0, 0, 0), "", &[]);
         let p2_vt = part2.add_type_ref(0, "System", "ValueType");
         let p2_ext = (p2_vt << 2) | 1;
         let p2_target_rid = part2.add_type_def(seq_public, "Test", "Target", p2_ext, &[]);
@@ -3722,13 +3711,13 @@ mod tests {
             "",
             "_Inner",
             p2_ext,
-            &[("from_same_asm_mod", vec![0x06, 0x07])], // U16
+            &[("from_part2", vec![0x06, 0x07])], // U16
         );
         part2.add_nested(p2_inner_rid, p2_target_rid);
 
         // File A ("CallerAsm" v1.0.0.0, Module="Caller.winmd") exercises full
-        // AssemblyRef identity checks (name, version, culture, token, full key)
-        // and same-assembly vs cross-assembly ModuleRef checks.
+        // AssemblyRef identity checks (name, version, culture, token, full key),
+        // cross-file ModuleRef fail-closed rejection, and same-file ModuleRef.
         let mut caller = WinmdFixture::new();
         caller.set_module_name("Caller.winmd");
         caller.set_assembly("CallerAsm", (1, 0, 0, 0), "", &[]);
@@ -3753,63 +3742,114 @@ mod tests {
             caller.add_assembly_ref("OtherAsm", (2, 0, 0, 0), "en-US", 0x0001, &mscorlib_key);
         let missing_mod = caller.add_module_ref("Missing.winmd");
         let cross_asm_mod = caller.add_module_ref("Other.winmd");
-        let same_asm_mod = caller.add_module_ref("Part2.winmd");
+        let cross_file_mod = caller.add_module_ref("Part2.winmd");
+        let self_mod = caller.add_module_ref("Caller.winmd");
         let caller_vt = caller.add_type_ref(0, "System", "ValueType");
         let caller_ext = (caller_vt << 2) | 1;
+        let self_target_rid =
+            caller.add_type_def(seq_public, "Test", "LocalTarget", caller_ext, &[]);
+        let self_inner_rid = caller.add_type_def(
+            seq_nested,
+            "",
+            "_LocalInner",
+            caller_ext,
+            &[("from_self", vec![0x06, 0x07])], // U16
+        );
+        caller.add_nested(self_inner_rid, self_target_rid);
 
-        let make_nested_ref = |fixture: &mut WinmdFixture, scope: u16| -> Vec<u8> {
-            let outer = fixture.add_type_ref(scope, "Test", "Target");
+        let make_nested_ref = |fixture: &mut WinmdFixture,
+                               scope: u16,
+                               outer_name: &str,
+                               inner_name: &str|
+         -> Vec<u8> {
+            let outer = fixture.add_type_ref(scope, "Test", outer_name);
             let leaf =
-                fixture.add_type_ref(WinmdFixture::encode_scope_typeref(outer), "", "_Inner");
+                fixture.add_type_ref(WinmdFixture::encode_scope_typeref(outer), "", inner_name);
             vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_ref(leaf)]
         };
         let specs = [
             (
                 "missing_asm",
                 WinmdFixture::encode_scope_assemblyref(missing_asm),
+                "Target",
+                "_Inner",
             ),
             (
                 "wrong_version_asm",
                 WinmdFixture::encode_scope_assemblyref(wrong_version_asm),
+                "Target",
+                "_Inner",
             ),
             (
                 "wrong_culture_asm",
                 WinmdFixture::encode_scope_assemblyref(wrong_culture_asm),
+                "Target",
+                "_Inner",
             ),
             (
                 "wrong_token_asm",
                 WinmdFixture::encode_scope_assemblyref(wrong_token_asm),
+                "Target",
+                "_Inner",
             ),
             (
                 "unsigned_ref_to_signed_asm",
                 WinmdFixture::encode_scope_assemblyref(unsigned_ref_to_signed_asm),
+                "Target",
+                "_Inner",
             ),
             (
                 "matching_asm_token",
                 WinmdFixture::encode_scope_assemblyref(matching_asm_token),
+                "Target",
+                "_Inner",
             ),
             (
                 "matching_asm_full_key",
                 WinmdFixture::encode_scope_assemblyref(matching_asm_full_key),
+                "Target",
+                "_Inner",
             ),
             (
                 "missing_mod",
                 WinmdFixture::encode_scope_moduleref(missing_mod),
+                "Target",
+                "_Inner",
             ),
             (
                 "cross_asm_mod",
                 WinmdFixture::encode_scope_moduleref(cross_asm_mod),
+                "Target",
+                "_Inner",
             ),
             (
-                "same_asm_mod",
-                WinmdFixture::encode_scope_moduleref(same_asm_mod),
+                "cross_file_mod",
+                WinmdFixture::encode_scope_moduleref(cross_file_mod),
+                "Target",
+                "_Inner",
             ),
-            ("same_file", WinmdFixture::encode_scope_module(1)),
-            ("null_scope", 0u16),
+            (
+                "self_mod",
+                WinmdFixture::encode_scope_moduleref(self_mod),
+                "LocalTarget",
+                "_LocalInner",
+            ),
+            (
+                "same_file",
+                WinmdFixture::encode_scope_module(1),
+                "Target",
+                "_Inner",
+            ),
+            ("null_scope", 0u16, "Target", "_Inner"),
         ];
         let caller_fields = specs
             .iter()
-            .map(|&(name, scope)| (name, make_nested_ref(&mut caller, scope)))
+            .map(|&(name, scope, outer_name, inner_name)| {
+                (
+                    name,
+                    make_nested_ref(&mut caller, scope, outer_name, inner_name),
+                )
+            })
             .collect::<Vec<_>>();
         caller.add_type_def(seq_public, "Test", "Caller", caller_ext, &caller_fields);
 
@@ -3835,7 +3875,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing field {name}"))
         };
 
-        // Absent assembly, version/culture/key mismatch, cross-assembly ModuleRef,
+        // Absent assembly, version/culture/key mismatch, any cross-file ModuleRef,
         // same-file Module (target not in File A), and null scope MUST fail closed.
         for name in [
             "missing_asm",
@@ -3845,6 +3885,7 @@ mod tests {
             "unsigned_ref_to_signed_asm",
             "missing_mod",
             "cross_asm_mod",
+            "cross_file_mod",
             "same_file",
             "null_scope",
         ] {
@@ -3881,22 +3922,22 @@ mod tests {
             );
         }
 
-        // Same-assembly ModuleRef ("Part2.winmd" in "CallerAsm") resolves to File C.
+        // ModuleRef naming the same file's own Module.Name resolves within File A.
         assert!(
             matches!(
-                &field("same_asm_mod").typ.base,
+                &field("self_mod").typ.base,
                 RawBaseType::Named {
                     namespace,
                     name: resolved_name,
                     kind: RawNamedKind::NativeStruct { layout },
                 } if namespace == "Test"
-                    && resolved_name == "Target+_Inner"
+                    && resolved_name == "LocalTarget+_LocalInner"
                     && layout.variants[0].fields.len() == 1
-                    && layout.variants[0].fields[0].name == "from_same_asm_mod"
+                    && layout.variants[0].fields[0].name == "from_self"
                     && layout.variants[0].fields[0].typ.base == RawBaseType::Scalar(RawScalar::U16)
             ),
-            "same_asm_mod must resolve to File C's Test.Target+_Inner, got {:?}",
-            field("same_asm_mod").typ
+            "self_mod must resolve to File A's Test.LocalTarget+_LocalInner, got {:?}",
+            field("self_mod").typ
         );
     }
 
@@ -4041,6 +4082,25 @@ mod tests {
         let md_size_off = 0x200 + 12;
         oob_dir[md_size_off..md_size_off + 4].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         let err = MetadataContext::from_bytes(vec![oob_dir]).err().unwrap();
+        assert!(err.contains("exceeds section/file bounds"), "{err}");
+
+        // 5b. Non-standard PE SizeOfOptionalHeader (e.g., 228 != 224 for PE32) is rejected
+        //     so preflight never reads a different section table than windows-metadata.
+        let mut odd_opt = base.build_pe();
+        odd_opt[0x94..0x96].copy_from_slice(&228u16.to_le_bytes());
+        let err = MetadataContext::from_bytes(vec![odd_opt]).err().unwrap();
+        assert!(
+            err.contains("PE optional header size does not match"),
+            "{err}"
+        );
+
+        // 5c. RVA range exceeding section VirtualSize (even when SizeOfRawData is larger)
+        //     is rejected to match windows-metadata's VirtualSize-only section lookup.
+        let mut small_vsize = base.build_pe();
+        small_vsize[0x178 + 8..0x178 + 12].copy_from_slice(&80u32.to_le_bytes());
+        let err = MetadataContext::from_bytes(vec![small_vsize])
+            .err()
+            .unwrap();
         assert!(err.contains("exceeds section/file bounds"), "{err}");
 
         // 6. Malformed NestedClass rows (zero RID, out-of-range RID, self-enclosing, duplicate, cycle)
