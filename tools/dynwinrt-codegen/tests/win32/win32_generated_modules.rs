@@ -112,7 +112,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
     );
     assert_eq!(
         (complete_functions, eligible_functions, namespace_count),
-        (8_936, 18_321, 182),
+        (9_262, 18_321, 182),
         "the pinned Win32Metadata complete-export census must not regress"
     );
     eprintln!(
@@ -197,7 +197,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 10680, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 11104, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
@@ -236,7 +236,12 @@ import {{ REG_ROUTINE_FLAGS }} from {routine:?}
 import {{ REG_VALUE_TYPE }} from {value_type:?}
 import {{ FILE_FLAGS_AND_ATTRIBUTES }} from {file_flags:?}
 import {{ setFileAttributes }} from {files:?}
-import {{ createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId }} from {threading:?}
+import {{ createProcessInformation, takeProcessInformationProcess, takeProcessInformationThread, getProcessInformationProcessId, getProcessInformationThreadId, waitForMultipleObjects }} from {threading:?}
+import {{ virtualQuery, heapSetInformation }} from {memory:?}
+import {{ HEAP_INFORMATION_CLASS }} from {heap_class:?}
+import {{ enumDisplaySettingsW, createDEVMODEW }} from {gdi:?}
+import {{ ENUM_DISPLAY_SETTINGS_MODE }} from {display_mode:?}
+import {{ wlanSetProfileEapUserData, createEAP_METHOD_TYPE }} from {wifi:?}
 
 const access: REG_SAM_FLAGS = REG_SAM_FLAGS.KEY_QUERY_VALUE | REG_SAM_FLAGS.KEY_SET_VALUE
 const flags: REG_ROUTINE_FLAGS = REG_ROUTINE_FLAGS.RRF_RT_REG_DWORD | REG_ROUTINE_FLAGS.RRF_ZEROONFAILURE
@@ -259,6 +264,13 @@ const processOwner: DynWin32Resource | null = takeProcessInformationProcess(proc
 const threadOwner: DynWin32Resource | null = takeProcessInformationThread(processInformation)
 const processId: number = getProcessInformationProcessId(processInformation)
 const threadId: number = getProcessInformationThreadId(processInformation)
+const waitResult: number = waitForMultipleObjects(new Uint8Array(16), false, 0).result
+const vqBytes: bigint = virtualQuery(new Uint8Array(48)).result
+const hsOk: boolean = heapSetInformation(0n, HEAP_INFORMATION_CLASS.HeapEnableTerminationOnCorruption, null).result
+const devmode = createDEVMODEW()
+const displayOk: boolean = enumDisplaySettingsW(null, ENUM_DISPLAY_SETTINGS_MODE.ENUM_CURRENT_SETTINGS, devmode)
+const eapType = createEAP_METHOD_TYPE()
+const eapStatus: number = wlanSetProfileEapUserData(0n, new Uint8Array(16), 'profile', eapType, 1, null)
 
 // @ts-expect-error native unavailable output remains nullable
 const invalidGetCount: number = get.dataSize
@@ -270,6 +282,10 @@ const invalidQueryCount: number = query.dataSize
 const invalidOrdinary: REG_VALUE_TYPE = 2147483647
 // @ts-expect-error flags permit numbers, not arbitrary values
 const invalidFlags: REG_SAM_FLAGS = 'read'
+// @ts-expect-error WaitForMultipleObjects handle array is required (non-nullable)
+waitForMultipleObjects(null, false, 0)
+// @ts-expect-error VirtualQuery returns SIZE_T as bigint, not number
+const invalidVqBytes: number = virtualQuery(new Uint8Array(48)).result
 "#,
             registry = module("Windows.Win32.System.Registry", "Apis"),
             access = module("Windows.Win32.System.Registry", "REG_SAM_FLAGS"),
@@ -278,6 +294,11 @@ const invalidFlags: REG_SAM_FLAGS = 'read'
             file_flags = module("Windows.Win32.Storage.FileSystem", "FILE_FLAGS_AND_ATTRIBUTES"),
             files = module("Windows.Win32.Storage.FileSystem", "Apis"),
             threading = module("Windows.Win32.System.Threading", "Apis"),
+            memory = module("Windows.Win32.System.Memory", "Apis"),
+            heap_class = module("Windows.Win32.System.Memory", "HEAP_INFORMATION_CLASS"),
+            gdi = module("Windows.Win32.Graphics.Gdi", "Apis"),
+            display_mode = module("Windows.Win32.Graphics.Gdi", "ENUM_DISPLAY_SETTINGS_MODE"),
+            wifi = module("Windows.Win32.NetworkManagement.WiFi", "Apis"),
         ),
     )
     .unwrap();
@@ -311,4 +332,177 @@ const invalidFlags: REG_SAM_FLAGS = 'read'
         node_handle.join().unwrap();
         tsc_handle.join().unwrap();
     });
+}
+
+#[test]
+fn cross_namespace_same_named_structs_typecheck_with_strict_tsc() {
+    let Some(tsc) = support::resolve_tsc() else {
+        return;
+    };
+    let make_record = |namespace: &str, fields: Vec<win32_metadata::RawNativeField>, depth: u8| {
+        win32_metadata::RawType {
+            base: win32_metadata::RawBaseType::Named {
+                namespace: namespace.into(),
+                name: "RECORD".into(),
+                kind: win32_metadata::RawNamedKind::NativeStruct {
+                    layout: Box::new(win32_metadata::RawNativeLayoutSet {
+                        recursive: false,
+                        evidence: None,
+                        variants: vec![win32_metadata::RawNativeLayout {
+                            architectures: win32_metadata::RawArchitectures {
+                                x86: true,
+                                x64: true,
+                                arm64: true,
+                            },
+                            kind: win32_metadata::RawLayoutKind::Sequential,
+                            packing: win32_metadata::RawPacking::Default,
+                            declared_size: None,
+                            forced_alignment: None,
+                            fields,
+                        }],
+                    }),
+                },
+            },
+            pointer_depth: depth,
+            constness: win32_metadata::RawConstness::Mutable,
+        }
+    };
+    let u64_field = |name: &str| win32_metadata::RawNativeField {
+        name: name.into(),
+        typ: win32_metadata::RawType {
+            base: win32_metadata::RawBaseType::Scalar(win32_metadata::RawScalar::U64),
+            pointer_depth: 0,
+            constness: win32_metadata::RawConstness::Unspecified,
+        },
+        fixed_count: None,
+        bitfield: false,
+        flexible_array: false,
+    };
+    let make_fn =
+        |name: &str, param_type: win32_metadata::RawType, return_type: win32_metadata::RawType| {
+            win32_metadata::RawFunction {
+                namespace: "Tests.Collision".into(),
+                container: "Apis".into(),
+                name: name.into(),
+                dll: "kernel32.dll".into(),
+                entry_point: name.into(),
+                return_type,
+                parameters: vec![win32_metadata::RawParameter {
+                    name: "record".into(),
+                    typ: param_type,
+                    direction: win32_metadata::RawDirection::In,
+                    nullable: false,
+                    reserved: false,
+                    null_null_terminated: false,
+                    buffer: None,
+                    free_with: None,
+                }],
+                return_status: win32_metadata::RawStatusSemantics::None,
+                return_free_with: None,
+                supports_last_error: false,
+                calling_convention: win32_metadata::RawCallingConvention::System,
+                architectures: win32_metadata::RawArchitectures {
+                    x86: true,
+                    x64: true,
+                    arm64: true,
+                },
+                variadic: false,
+                evidence: None,
+            }
+        };
+    let alpha_fields = vec![u64_field("a")];
+    let beta_fields = vec![u64_field("x"), u64_field("y")];
+    let raw = win32_metadata::RawApis {
+        namespace: "Tests.Collision".into(),
+        class_name: "Apis".into(),
+        functions: vec![
+            make_fn(
+                "UseAlpha",
+                make_record("Tests.Alpha", alpha_fields.clone(), 0),
+                make_record("Tests.Alpha", alpha_fields, 0),
+            ),
+            make_fn(
+                "UseBeta",
+                make_record("Tests.Beta", beta_fields.clone(), 1),
+                make_record("Tests.Beta", beta_fields, 0),
+            ),
+        ],
+    };
+    let (generated, omitted) = win32::generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+
+    let temp = support::TempDir::new("win32-struct-collision-tsc");
+    let runtime = temp.path().join(r"node_modules\@microsoft\dynwinrt");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::write(
+        runtime.join("package.json"),
+        r#"{"name":"@microsoft/dynwinrt","exports":{"./win32":{"types":"./win32.d.ts","default":"./win32.js"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        runtime.join("win32.d.ts"),
+        r#"
+export declare class DynWin32NativeStruct {
+  private constructor();
+  private readonly nativeStructBrand: never;
+  readonly length: number;
+}
+export declare class DynWin32Resource {
+  private constructor();
+  private readonly resourceBrand: never;
+}
+export declare class DynWin32SubsystemContext {
+  private constructor();
+  private readonly subsystemBrand: never;
+}
+export declare class DynWinRtValue {
+  private constructor();
+  private readonly comValueBrand: never;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("globals.d.ts"),
+        "declare class Buffer extends Uint8Array {}\n",
+    )
+    .unwrap();
+    fs::write(temp.path().join("package.json"), r#"{"type":"commonjs"}"#).unwrap();
+    fs::write(temp.path().join("Apis.js"), &generated.js).unwrap();
+    fs::write(temp.path().join("Apis.d.ts"), &generated.dts).unwrap();
+    fs::write(
+        temp.path().join("consumer.ts"),
+        r#"
+import {
+  createTests_Alpha_RECORD,
+  createTests_Beta_RECORD,
+  useAlpha,
+  useBeta,
+  type Tests_Alpha_RECORD,
+  type Tests_Beta_RECORD,
+} from './Apis.js'
+
+const alpha: Tests_Alpha_RECORD = createTests_Alpha_RECORD()
+const beta: Tests_Beta_RECORD = createTests_Beta_RECORD()
+const alphaOut: Tests_Alpha_RECORD = useAlpha(alpha)
+const betaOut: Tests_Beta_RECORD = useBeta(beta)
+void alphaOut
+void betaOut
+
+// @ts-expect-error non-nullable struct parameter rejects null
+useAlpha(null)
+// @ts-expect-error struct parameter rejects plain buffer
+useBeta(new Uint8Array(16))
+"#,
+    )
+    .unwrap();
+    support::run_strict_tsc_with_options(
+        &tsc,
+        temp.path(),
+        &support::StrictTscOptions {
+            module: "NodeNext",
+            module_resolution: "NodeNext",
+            ..Default::default()
+        },
+    );
 }

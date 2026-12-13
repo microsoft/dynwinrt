@@ -396,3 +396,483 @@ fn scalar_and_guid_pointer_contracts_preserve_constness_width_and_storage_direct
         );
     }
 }
+
+fn namespaced_record(
+    namespace: &str,
+    name: &str,
+    layout: RawNativeLayoutSet,
+    depth: u8,
+) -> RawType {
+    RawType {
+        base: RawBaseType::Named {
+            namespace: namespace.into(),
+            name: name.into(),
+            kind: RawNamedKind::NativeStruct {
+                layout: Box::new(layout),
+            },
+        },
+        pointer_depth: depth,
+        constness: RawConstness::Mutable,
+    }
+}
+
+#[test]
+fn nested_pod_structs_propagate_by_value_compatibility_and_enforce_abi_gates() {
+    let leaf = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U8), None),
+            field("b", scalar(RawScalar::U32), None),
+        ],
+    );
+    let mid = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("inner", record("LEAF", leaf.clone(), 0), None),
+            field("tag", scalar(RawScalar::U32), None),
+        ],
+    );
+    let outer = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("mid", record("MID", mid.clone(), 0), None),
+            field("tail", scalar(RawScalar::U32), None),
+        ],
+    );
+
+    // 3-level nested POD struct is by-value compatible for both parameters and returns.
+    let mut fn_by_val = argument("PassNestedPod", outer.clone(), 0, RawDirection::In);
+    fn_by_val.return_type = record("RECORD", outer.clone(), 0);
+    let projected = project_one(fn_by_val);
+    let native = projected_layout(&projected);
+    assert!(native.by_value_compatible);
+    assert_eq!((native.x64.size, native.x64.alignment), (16, 4));
+    assert!(matches!(
+        &native.x64.fields[0].typ,
+        NativeFieldType::Struct {
+            by_value_compatible: true,
+            layout,
+            ..
+        } if layout.size == 12
+            && matches!(
+                &layout.fields[0].typ,
+                NativeFieldType::Struct {
+                    by_value_compatible: true,
+                    ..
+                }
+            )
+    ));
+    assert!(projected.runtime.return_aggregate.is_some());
+
+    // A nested 3-byte POD struct inside a 4-byte outer struct is valid on Win64.
+    let rgb = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("r", scalar(RawScalar::U8), None),
+            field("g", scalar(RawScalar::U8), None),
+            field("b", scalar(RawScalar::U8), None),
+        ],
+    );
+    let rgba = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("rgb", record("RGB", rgb.clone(), 0), None),
+            field("a", scalar(RawScalar::U8), None),
+        ],
+    );
+    let rgba_projected = project_one(argument("PassRgba", rgba, 0, RawDirection::In));
+    assert!(projected_layout(&rgba_projected).by_value_compatible);
+    assert_eq!(projected_layout(&rgba_projected).x64.size, 4);
+
+    // Top-level Win64 3/5/6/7-byte aggregates fail closed for by-value passage,
+    // including an outer 6-byte struct built from two 3-byte nested POD structs.
+    let pair_rgb = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("first", record("RGB", rgb.clone(), 0), None),
+            field("second", record("RGB", rgb.clone(), 0), None),
+        ],
+    );
+    for (label, shape, expected_size) in [
+        ("3B", rgb, 3usize),
+        (
+            "5B",
+            layout(
+                RawLayoutKind::Sequential,
+                vec![field("bytes", scalar(RawScalar::U8), Some(5))],
+            ),
+            5,
+        ),
+        ("6B nested", pair_rgb, 6),
+        (
+            "7B",
+            layout(
+                RawLayoutKind::Sequential,
+                vec![field("bytes", scalar(RawScalar::U8), Some(7))],
+            ),
+            7,
+        ),
+    ] {
+        // Still valid behind a pointer.
+        let ptr_projected =
+            project_one(argument("IrregularPtr", shape.clone(), 1, RawDirection::In));
+        assert_eq!(projected_layout(&ptr_projected).x64.size, expected_size);
+        assert!(
+            !projected_layout(&ptr_projected).by_value_compatible,
+            "{label}"
+        );
+        // Rejected by value.
+        let by_val = project_apis(&apis(vec![argument(
+            "IrregularVal",
+            shape,
+            0,
+            RawDirection::In,
+        )]));
+        assert!(by_val.projected.functions.is_empty(), "{label}");
+        assert_eq!(by_val.omitted.len(), 1, "{label}");
+        assert!(
+            by_val.omitted[0].reason.contains(&format!(
+                "Win64 by-value native aggregate size {expected_size}"
+            )),
+            "{label}: {:?}",
+            by_val.omitted[0]
+        );
+    }
+
+    // Nested packed or forced-alignment struct propagates by_value_compatible=false to outer.
+    let mut packed_inner = leaf.clone();
+    packed_inner.variants[0].packing = RawPacking::Explicit(1);
+    let outer_packed = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("inner", record("PACKED", packed_inner, 0), None),
+            field("tail", scalar(RawScalar::U32), None),
+        ],
+    );
+    let packed_ptr = project_one(argument(
+        "OuterPackedPtr",
+        outer_packed.clone(),
+        1,
+        RawDirection::In,
+    ));
+    assert!(!projected_layout(&packed_ptr).by_value_compatible);
+    assert!(matches!(
+        &projected_layout(&packed_ptr).x64.fields[0].typ,
+        NativeFieldType::Struct {
+            by_value_compatible: false,
+            ..
+        }
+    ));
+    let packed_val = project_apis(&apis(vec![argument(
+        "OuterPackedVal",
+        outer_packed,
+        0,
+        RawDirection::In,
+    )]));
+    assert!(packed_val.projected.functions.is_empty());
+    assert_eq!(packed_val.omitted.len(), 1);
+
+    let mut overaligned_inner = leaf;
+    overaligned_inner.variants[0].forced_alignment = Some(8);
+    let outer_overaligned = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("inner", record("ALIGNED", overaligned_inner, 0), None),
+            field("tail", scalar(RawScalar::U32), None),
+        ],
+    );
+    let aligned_val = project_apis(&apis(vec![argument(
+        "OuterAlignedVal",
+        outer_overaligned,
+        0,
+        RawDirection::In,
+    )]));
+    assert!(aligned_val.projected.functions.is_empty());
+    assert_eq!(aligned_val.omitted.len(), 1);
+}
+
+#[test]
+fn cross_namespace_same_named_structs_disambiguate_deterministically_and_fail_closed_on_conflict() {
+    let alpha_layout = layout(
+        RawLayoutKind::Sequential,
+        vec![field("a", scalar(RawScalar::U64), None)],
+    );
+    let beta_layout = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("x", scalar(RawScalar::U64), None),
+            field("y", scalar(RawScalar::U64), None),
+        ],
+    );
+
+    let mut use_alpha = synthetic_function("UseAlpha");
+    use_alpha.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests.Alpha", "RECORD", alpha_layout.clone(), 0),
+        RawDirection::In,
+    ));
+    use_alpha.return_type = namespaced_record("Tests.Alpha", "RECORD", alpha_layout.clone(), 0);
+
+    let mut use_beta = synthetic_function("UseBeta");
+    use_beta.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests.Beta", "RECORD", beta_layout.clone(), 1),
+        RawDirection::InOut,
+    ));
+    use_beta.return_type = namespaced_record("Tests.Beta", "RECORD", beta_layout.clone(), 0);
+
+    let (generated, omitted) =
+        generate_apis_files(&apis(vec![use_alpha, use_beta]), "@test/runtime/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    assert!(
+        generated
+            .js
+            .contains("const _nativeLayout_Tests_Alpha_RECORD = ")
+    );
+    assert!(
+        generated
+            .js
+            .contains("const _nativeLayout_Tests_Beta_RECORD = ")
+    );
+    assert!(
+        generated
+            .js
+            .contains("exports.createTests_Alpha_RECORD = createTests_Alpha_RECORD")
+    );
+    assert!(
+        generated
+            .js
+            .contains("exports.createTests_Beta_RECORD = createTests_Beta_RECORD")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export type Tests_Alpha_RECORD = DynWin32NativeStruct")
+    );
+    assert!(
+        generated
+            .dts
+            .contains("export type Tests_Beta_RECORD = DynWin32NativeStruct")
+    );
+    assert!(generated.dts.contains(
+        "export declare function useAlpha(record: Tests_Alpha_RECORD): Tests_Alpha_RECORD"
+    ));
+    assert!(
+        generated.dts.contains(
+            "export declare function useBeta(record: Tests_Beta_RECORD): Tests_Beta_RECORD"
+        )
+    );
+
+    run_js(
+        &generated,
+        r#"
+const assert = require('node:assert/strict')
+const seen = []
+const runtime = {
+  DynWin32: {
+    createNativeStruct(descriptor) { return { descriptor: JSON.parse(descriptor) } },
+    nativeStructValue(value, descriptor) { return { kind: 'val', value, descriptor: JSON.parse(descriptor) } },
+    nativeStruct(value, descriptor, nullable) { return { kind: 'ptr', value, descriptor: JSON.parse(descriptor), nullable } },
+    toNativeStruct(value, descriptor) { return { returned: value, descriptor: JSON.parse(descriptor) } },
+  },
+  DynWin32Function: {
+    bind(spec) {
+      return {
+        invoke(args) {
+          seen.push({ entry: spec.entryPoint, args })
+          return { returnValue: spec.entryPoint, outputs: [] }
+        },
+      }
+    },
+  },
+}
+"#,
+        r#"
+const a = projected.createTests_Alpha_RECORD()
+const b = projected.createTests_Beta_RECORD()
+assert.equal(a.descriptor.name, 'Tests.Alpha.RECORD')
+assert.equal(a.descriptor.x64.size, 8)
+assert.equal(b.descriptor.name, 'Tests.Beta.RECORD')
+assert.equal(b.descriptor.x64.size, 16)
+
+const ra = projected.useAlpha(a)
+assert.equal(seen.at(-1).args[0].descriptor.name, 'Tests.Alpha.RECORD')
+assert.equal(seen.at(-1).args[0].descriptor.x64.size, 8)
+assert.equal(ra.descriptor.name, 'Tests.Alpha.RECORD')
+assert.equal(ra.descriptor.x64.size, 8)
+
+const rb = projected.useBeta(b)
+assert.equal(seen.at(-1).args[0].descriptor.name, 'Tests.Beta.RECORD')
+assert.equal(seen.at(-1).args[0].descriptor.x64.size, 16)
+assert.equal(rb.descriptor.name, 'Tests.Beta.RECORD')
+assert.equal(rb.descriptor.x64.size, 16)
+"#,
+    );
+
+    // Two namespaces whose sanitized qualified symbols still collide must fail closed.
+    let mut amb_a = synthetic_function("AmbA");
+    amb_a.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests.A_B", "RECORD", alpha_layout.clone(), 1),
+        RawDirection::In,
+    ));
+    let mut amb_b = synthetic_function("AmbB");
+    amb_b.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests_A.B", "RECORD", beta_layout.clone(), 1),
+        RawDirection::In,
+    ));
+    let projection = project_apis(&apis(vec![amb_a, amb_b]));
+    assert!(projection.projected.functions.is_empty());
+    assert_eq!(projection.omitted.len(), 2);
+    assert!(
+        projection
+            .omitted
+            .iter()
+            .all(|o| o.reason.contains("ambiguous across namespaces"))
+    );
+
+    // Direct collect_native_layouts must reject two unequal layouts sharing the same (namespace, name).
+    let mut fn_one = synthetic_function("SameNameOne");
+    fn_one.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests.Same", "RECORD", alpha_layout, 1),
+        RawDirection::In,
+    ));
+    let mut fn_two = synthetic_function("SameNameTwo");
+    fn_two.parameters.push(parameter(
+        "record",
+        namespaced_record("Tests.Same", "RECORD", beta_layout, 1),
+        RawDirection::In,
+    ));
+    let p1 = project_one(fn_one);
+    let p2 = project_one(fn_two);
+    let conflicting = ProjectedApis {
+        namespace: "Tests".into(),
+        class_name: "Apis".into(),
+        functions: vec![p1, p2],
+        enums: Vec::new(),
+        native_layouts: std::collections::BTreeMap::new(),
+        native_builders: Vec::new(),
+        async_functions: Vec::new(),
+    };
+    let err = super::render::collect_native_layouts(&conflicting)
+        .err()
+        .expect("conflicting identical-key layouts must fail closed");
+    assert!(
+        err.contains("conflicting native aggregate layouts"),
+        "{err}"
+    );
+}
+
+#[test]
+fn post_filter_layout_name_recollision_converges_without_panicking() {
+    let layout_8 = layout(
+        RawLayoutKind::Sequential,
+        vec![field("a", scalar(RawScalar::U64), None)],
+    );
+    let layout_16 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+        ],
+    );
+    let layout_24 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+            field("c", scalar(RawScalar::U64), None),
+        ],
+    );
+    let layout_32 = layout(
+        RawLayoutKind::Sequential,
+        vec![
+            field("a", scalar(RawScalar::U64), None),
+            field("b", scalar(RawScalar::U64), None),
+            field("c", scalar(RawScalar::U64), None),
+            field("d", scalar(RawScalar::U64), None),
+        ],
+    );
+
+    let make_fn = |fn_name: &str, ns: &str, struct_name: &str, shape: RawNativeLayoutSet| {
+        let mut f = synthetic_function(fn_name);
+        f.parameters.push(parameter(
+            "record",
+            namespaced_record(ns, struct_name, shape, 1),
+            RawDirection::In,
+        ));
+        f
+    };
+
+    // Scenario A: Dropping colliding `A.B_C.Ns_BAR` and `A_B.C.Ns_BAR` leaves
+    // `Z.Ns_BAR` as the sole surviving `Ns_BAR`. Collapsing it back to simple
+    // name `Ns_BAR` would collide with `Ns.BAR`'s qualified symbol `Ns_BAR`.
+    // Fixpoint resolution promotes `Z.Ns_BAR` to `Z_Ns_BAR` and never panics.
+    let raw_a = apis(vec![
+        make_fn("UseNsBar", "Ns", "BAR", layout_8.clone()),
+        make_fn("UseOtherBar", "Other", "BAR", layout_16.clone()),
+        make_fn("DropOne", "A.B_C", "Ns_BAR", layout_8.clone()),
+        make_fn("DropTwo", "A_B.C", "Ns_BAR", layout_16.clone()),
+        make_fn("UseZNsBar", "Z", "Ns_BAR", layout_24.clone()),
+    ]);
+    let (generated_a, omitted_a) = generate_apis_files(&raw_a, "@test/runtime/win32");
+    assert_eq!(omitted_a.len(), 2, "{omitted_a:?}");
+    assert!(generated_a.js.contains("const _nativeLayout_Ns_BAR = "));
+    assert!(generated_a.js.contains("const _nativeLayout_Other_BAR = "));
+    assert!(generated_a.js.contains("const _nativeLayout_Z_Ns_BAR = "));
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Ns_BAR = DynWin32NativeStruct")
+    );
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Other_BAR = DynWin32NativeStruct")
+    );
+    assert!(
+        generated_a
+            .dts
+            .contains("export type Z_Ns_BAR = DynWin32NativeStruct")
+    );
+    run_js(
+        &generated_a,
+        r#"
+const assert = require('node:assert/strict')
+const runtime = {
+  DynWin32: {
+    createNativeStruct(descriptor) { return JSON.parse(descriptor) },
+  },
+  DynWin32Function: { bind() { return { invoke() { return { returnValue: 0, outputs: [] } } } } },
+}
+"#,
+        r#"
+assert.equal(projected.createNs_BAR().name, 'Ns.BAR')
+assert.equal(projected.createNs_BAR().x64.size, 8)
+assert.equal(projected.createOther_BAR().name, 'Other.BAR')
+assert.equal(projected.createOther_BAR().x64.size, 16)
+assert.equal(projected.createZ_Ns_BAR().name, 'Z.Ns_BAR')
+assert.equal(projected.createZ_Ns_BAR().x64.size, 24)
+"#,
+    );
+
+    // Scenario B: Cascading unresolvable collision — promoting `Z.Ns_BAR` to
+    // `Z_Ns_BAR` collides with `Z_Ns.BAR`'s qualified `Z_Ns_BAR`. Both are
+    // omitted cleanly in the next fixpoint iteration while `Ns.BAR` and
+    // `Other.BAR` still render without panicking.
+    let raw_b = apis(vec![
+        make_fn("UseNsBar", "Ns", "BAR", layout_8.clone()),
+        make_fn("UseOtherBar", "Other", "BAR", layout_16.clone()),
+        make_fn("DropOne", "A.B_C", "Ns_BAR", layout_8),
+        make_fn("DropTwo", "A_B.C", "Ns_BAR", layout_16),
+        make_fn("CollideZ", "Z", "Ns_BAR", layout_24),
+        make_fn("CollideZNs", "Z_Ns", "BAR", layout_32),
+    ]);
+    let (generated_b, omitted_b) = generate_apis_files(&raw_b, "@test/runtime/win32");
+    assert_eq!(omitted_b.len(), 4, "{omitted_b:?}");
+    assert!(generated_b.js.contains("const _nativeLayout_Ns_BAR = "));
+    assert!(generated_b.js.contains("const _nativeLayout_Other_BAR = "));
+    assert!(!generated_b.js.contains("Z_Ns_BAR"));
+}

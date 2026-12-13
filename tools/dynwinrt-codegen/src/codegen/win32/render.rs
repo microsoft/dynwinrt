@@ -32,12 +32,9 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
             .into_iter()
             .map(|s| subsystem_initializer(s).to_string()),
     );
-    for layout in collect_native_layouts(apis).values() {
-        if let Some(builder) = apis
-            .native_builders
-            .iter()
-            .find(|b| b.layout_name == layout.name)
-        {
+    let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
+    for (symbol, layout) in &native_layouts.entries {
+        if let Some(builder) = find_native_builder(apis, layout) {
             result.insert(format!("create{}", builder.js_name));
             for field in &builder.outputs {
                 let prefix = match field.kind {
@@ -51,7 +48,7 @@ pub(super) fn export_names(apis: &ProjectedApis) -> Vec<String> {
                 ));
             }
         } else {
-            result.insert(format!("create{}", layout.name));
+            result.insert(format!("create{symbol}"));
         }
     }
     result.into_iter().collect()
@@ -92,51 +89,46 @@ fn render_js(apis: &ProjectedApis, runtime_import: &str, unsafe_runtime_import: 
     if !subsystems.is_empty() {
         output.push('\n');
     }
-    let native_layouts = collect_native_layouts(apis);
-    for layout in native_layouts.values() {
-        let builder = apis
-            .native_builders
-            .iter()
-            .find(|builder| builder.layout_name == layout.name);
+    let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
+    for (symbol, layout) in &native_layouts.entries {
+        let builder = find_native_builder(apis, layout);
         output.push_str(&format!(
-            "const _nativeLayout_{} = {}\n",
-            layout.name,
+            "const _nativeLayout_{symbol} = {}\n",
             native_layout_descriptor_js(layout)
         ));
         if let Some(builder) = builder {
-            render_native_builder_js(&mut output, layout, builder);
+            render_native_builder_js(&mut output, symbol, builder);
         } else {
             output.push_str(&format!(
-                "function create{}(bytes) {{ return _nativeAggregate.createNativeStruct(_nativeLayout_{}, bytes) }}\nexports.create{} = create{}\n\n",
-                layout.name, layout.name, layout.name, layout.name
+                "function create{symbol}(bytes) {{ return _nativeAggregate.createNativeStruct(_nativeLayout_{symbol}, bytes) }}\nexports.create{symbol} = create{symbol}\n\n"
             ));
         }
     }
 
     fn render_native_builder_js(
         output: &mut String,
-        layout: &NativeLayout,
+        layout_symbol: &str,
         builder: &ProjectedNativeBuilder,
     ) {
         output.push_str(&format!(
-            "function create{}(init) {{\n  const value = _nativeAggregate.createNativeStruct(_nativeLayout_{})\n  init ??= {{}}\n",
-            builder.js_name, layout.name
+            "function create{}(init) {{\n  const value = _nativeAggregate.createNativeStruct(_nativeLayout_{layout_symbol})\n  init ??= {{}}\n",
+            builder.js_name
         ));
         if let Some(size_field) = &builder.size_field {
             output.push_str(&format!(
-                "  _nativeAggregate.setNativeStructU32(value, _nativeLayout_{}, {:?}, value.length)\n",
-                layout.name, size_field
+                "  _nativeAggregate.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?}, value.length)\n",
+                size_field
             ));
         }
         for field in &builder.fields {
             match field.kind {
                 NativeBuilderFieldKind::Boolean => output.push_str(&format!(
-                    "  _nativeAggregate.setNativeStructBool32(value, _nativeLayout_{}, {:?}, Boolean(init.{}))\n",
-                    layout.name, field.native_name, field.surface_name
+                    "  _nativeAggregate.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean(init.{}))\n",
+                    field.native_name, field.surface_name
                 )),
                 NativeBuilderFieldKind::DataPointer { nullable } => output.push_str(&format!(
-                    "  _nativeAggregate.setNativeStructPointer(value, _nativeLayout_{}, {:?}, DynWin32.dataPointer(init.{} ?? null, {}))\n",
-                    layout.name, field.native_name, field.surface_name, nullable
+                    "  _nativeAggregate.setNativeStructPointer(value, _nativeLayout_{layout_symbol}, {:?}, DynWin32.dataPointer(init.{} ?? null, {}))\n",
+                    field.native_name, field.surface_name, nullable
                 )),
             }
         }
@@ -159,12 +151,11 @@ fn render_js(apis: &ProjectedApis, runtime_import: &str, unsafe_runtime_import: 
             };
             let expression = match field.kind {
                 NativeOutputFieldKind::U32 => format!(
-                    "_nativeAggregate.getNativeStructU32(value, _nativeLayout_{}, {:?})",
-                    layout.name, field.native_name
+                    "_nativeAggregate.getNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?})",
+                    field.native_name
                 ),
                 NativeOutputFieldKind::Resource { cleanup } => format!(
-                    "_nativeAggregate.takeNativeStructResource(value, _nativeLayout_{}, {:?}, {:?})",
-                    layout.name,
+                    "_nativeAggregate.takeNativeStructResource(value, _nativeLayout_{layout_symbol}, {:?}, {:?})",
                     field.native_name,
                     cleanup_name(cleanup)
                 ),
@@ -259,7 +250,7 @@ fn render_js(apis: &ProjectedApis, runtime_import: &str, unsafe_runtime_import: 
         );
     }
     for function in &apis.functions {
-        render_function_js(&mut output, function);
+        render_function_js(&mut output, function, &native_layouts);
         output.push('\n');
     }
     for function in &apis.async_functions {
@@ -317,6 +308,7 @@ fn unsafe_runtime_import(runtime_import: &str) -> String {
 fn render_runtime_plan(
     output: &mut String,
     runtime: &RuntimePlan,
+    native_layouts: &CollectedNativeLayouts,
     plan_name: &str,
     bind_name: &str,
     wrap_direct: bool,
@@ -335,7 +327,12 @@ fn render_runtime_plan(
         let pointee = parameter
             .pointee_aggregate
             .as_ref()
-            .map(|layout| format!(", pointeeDescriptor: _nativeLayout_{}", layout.name))
+            .map(|layout| {
+                format!(
+                    ", pointeeDescriptor: _nativeLayout_{}",
+                    native_layouts.symbol(layout)
+                )
+            })
             .unwrap_or_default();
         output.push_str(&format!(
             "      {{ type: {:?}, direction: {:?}, nullable: {}, cleanup: {:?}, consumesResource: {}, resourceCleanup: {:?}, aggregateDescriptor: {}{pointee} }},\n",
@@ -467,13 +464,18 @@ fn direct_scalar_invoke_method(function: &ProjectedFunction) -> Option<&'static 
     }
 }
 
-fn render_function_js(output: &mut String, function: &ProjectedFunction) {
+fn render_function_js(
+    output: &mut String,
+    function: &ProjectedFunction,
+    native_layouts: &CollectedNativeLayouts,
+) {
     let plan_name = format!("_{}Plan", function.js_name);
     let bind_name = format!("_bind{}Plan", function.metadata_name);
     let direct_method = direct_scalar_invoke_method(function);
     render_runtime_plan(
         output,
         &function.runtime,
+        native_layouts,
         &plan_name,
         &bind_name,
         direct_method.is_some(),
@@ -508,10 +510,15 @@ fn render_function_js(output: &mut String, function: &ProjectedFunction) {
     let arguments = function
         .inputs
         .iter()
-        .map(|input| render_input(input, function))
+        .map(|input| render_input(input, function, native_layouts))
         .collect::<Vec<_>>()
         .join(", ");
     let plan = format!("{bind_name}()");
+    let return_layout_symbol = function
+        .runtime
+        .return_aggregate
+        .as_ref()
+        .map(|layout| native_layouts.symbol(layout));
     if let Some(direct_method) = direct_method {
         let direct_call = format!("{plan}.{direct_method}([{arguments}])");
         match &function.return_shape {
@@ -548,7 +555,13 @@ fn render_function_js(output: &mut String, function: &ProjectedFunction) {
             } => {
                 output.push_str(&format!(
                     "  return {}\n",
-                    render_result_conversion(typ, *conversion, "_return", *may_be_unavailable)
+                    render_result_conversion(
+                        typ,
+                        *conversion,
+                        "_return",
+                        *may_be_unavailable,
+                        return_layout_symbol,
+                    )
                 ));
             }
             ReturnShape::Object {
@@ -575,7 +588,8 @@ fn render_function_js(output: &mut String, function: &ProjectedFunction) {
                             typ,
                             *conversion,
                             "_return",
-                            *return_may_be_unavailable
+                            *return_may_be_unavailable,
+                            return_layout_symbol,
                         )
                     ));
                 }
@@ -586,6 +600,7 @@ fn render_function_js(output: &mut String, function: &ProjectedFunction) {
                         result.conversion,
                         &value,
                         result.may_be_unavailable,
+                        None,
                     );
                     output.push_str(&format!("    {}: {},\n", result.name, converted,));
                 }
@@ -619,16 +634,22 @@ fn render_result_conversion(
     conversion: Conversion,
     value: &str,
     may_be_unavailable: bool,
+    layout_symbol: Option<&str>,
 ) -> String {
     let converted = if let SurfaceType::NativeStruct(name) = typ {
-        format!("_nativeAggregate.toNativeStruct({value}, _nativeLayout_{name})")
+        let symbol = layout_symbol.unwrap_or(name);
+        format!("_nativeAggregate.toNativeStruct({value}, _nativeLayout_{symbol})")
     } else {
         render_output_conversion(conversion, value)
     };
     render_optional_conversion(value, converted, may_be_unavailable)
 }
 
-fn render_input(input: &InputExpression, function: &ProjectedFunction) -> String {
+fn render_input(
+    input: &InputExpression,
+    function: &ProjectedFunction,
+    native_layouts: &CollectedNativeLayouts,
+) -> String {
     match input {
         InputExpression::Surface {
             parameter_index,
@@ -694,12 +715,13 @@ fn render_input(input: &InputExpression, function: &ProjectedFunction) -> String
             abi,
         } => {
             let value = &function.parameters[*parameter_index].name;
-            format!(
-                "DynWin32.{}(_bufferCount({}, {}))",
-                abi_name(*abi),
-                value,
-                divisor
-            )
+            let count = format!("_bufferCount({value}, {divisor})");
+            let argument = if matches!(abi, AbiType::I64 | AbiType::U64) {
+                format!("BigInt({count})")
+            } else {
+                count
+            };
+            format!("DynWin32.{}({argument})", abi_name(*abi))
         }
         InputExpression::NullPointer => "DynWin32.nullPointer()".into(),
         InputExpression::Zero(abi) => render_zero(*abi),
@@ -710,15 +732,12 @@ fn render_input(input: &InputExpression, function: &ProjectedFunction) -> String
             by_value,
         } => {
             let value = &function.parameters[*parameter_index].name;
+            let symbol = native_layouts.symbol(layout);
             if *by_value {
-                format!(
-                    "_nativeAggregate.nativeStructValue({value}, _nativeLayout_{})",
-                    layout.name
-                )
+                format!("_nativeAggregate.nativeStructValue({value}, _nativeLayout_{symbol})")
             } else {
                 format!(
-                    "_nativeAggregate.nativeStruct({value}, _nativeLayout_{}, {nullable})",
-                    layout.name
+                    "_nativeAggregate.nativeStruct({value}, _nativeLayout_{symbol}, {nullable})"
                 )
             }
         }
@@ -843,12 +862,9 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             "export type {handle} = bigint | number | DynWin32Resource\n"
         ));
     }
-    for layout in collect_native_layouts(apis).values() {
-        if let Some(builder) = apis
-            .native_builders
-            .iter()
-            .find(|builder| builder.layout_name == layout.name)
-        {
+    let native_layouts = collect_native_layouts(apis).expect("validated native aggregate layouts");
+    for (symbol, layout) in &native_layouts.entries {
+        if let Some(builder) = find_native_builder(apis, layout) {
             output.push_str(&format!("export interface {}Init {{\n", builder.js_name));
             for field in &builder.fields {
                 let typ = match field.kind {
@@ -868,8 +884,8 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                 ));
             }
             output.push_str(&format!(
-                "}}\nexport type {0} = DynWin32NativeStruct\nexport declare function create{1}(init?: {1}Init): {0}\n",
-                layout.name, builder.js_name
+                "}}\nexport type {symbol} = DynWin32NativeStruct\nexport declare function create{0}(init?: {0}Init): {symbol}\n",
+                builder.js_name
             ));
             for field in &builder.outputs {
                 let (prefix, typ) = match field.kind {
@@ -877,16 +893,14 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     NativeOutputFieldKind::Resource { .. } => ("take", "DynWin32Resource | null"),
                 };
                 output.push_str(&format!(
-                    "export declare function {prefix}{}{}(value: {}): {typ}\n",
+                    "export declare function {prefix}{}{}(value: {symbol}): {typ}\n",
                     builder.js_name,
                     upper_first(&field.surface_name),
-                    layout.name
                 ));
             }
         } else {
             output.push_str(&format!(
-                "export type {} = DynWin32NativeStruct\nexport declare function create{}(bytes?: Buffer | Uint8Array): {}\n",
-                layout.name, layout.name, layout.name
+                "export type {symbol} = DynWin32NativeStruct\nexport declare function create{symbol}(bytes?: Buffer | Uint8Array): {symbol}\n"
             ));
         }
     }
@@ -904,8 +918,14 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
         let mut parameters = function
             .parameters
             .iter()
-            .map(|parameter| {
-                let mut typ = dts_type(&parameter.typ);
+            .enumerate()
+            .map(|(parameter_index, parameter)| {
+                let mut typ = function_parameter_dts_type(
+                    function,
+                    parameter_index,
+                    &parameter.typ,
+                    &native_layouts,
+                );
                 if parameter.nullable {
                     typ.push_str(" | null");
                 }
@@ -916,10 +936,15 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             parameters.insert(0, "_subsystem: DynWin32SubsystemContext".into());
         }
         let parameters = parameters.join(", ");
+        let return_layout_symbol = function
+            .runtime
+            .return_aggregate
+            .as_ref()
+            .map(|layout| native_layouts.symbol(layout));
         output.push_str(&format!(
             "export declare function {}({parameters}): {}\n",
             function.js_name,
-            dts_return_shape(&function.return_shape)
+            dts_return_shape(&function.return_shape, return_layout_symbol)
         ));
         if let Some(alias) = &function.unicode_alias {
             output.push_str(&format!(
@@ -964,14 +989,36 @@ fn collect_handle_alias(typ: &SurfaceType, handles: &mut BTreeSet<String>) {
     }
 }
 
-fn dts_return_shape(shape: &ReturnShape) -> String {
+fn function_parameter_dts_type(
+    function: &ProjectedFunction,
+    parameter_index: usize,
+    typ: &SurfaceType,
+    native_layouts: &CollectedNativeLayouts,
+) -> String {
+    if matches!(
+        typ,
+        SurfaceType::NativeStruct(_) | SurfaceType::NativeUnion(_)
+    ) && let Some(layout) = function.inputs.iter().find_map(|input| match input {
+        InputExpression::NativeAggregate {
+            parameter_index: index,
+            layout,
+            ..
+        } if *index == parameter_index => Some(layout),
+        _ => None,
+    }) {
+        return native_layouts.symbol(layout).to_string();
+    }
+    dts_type(typ)
+}
+
+fn dts_return_shape(shape: &ReturnShape, return_layout_symbol: Option<&str>) -> String {
     match shape {
         ReturnShape::Void => "void".into(),
         ReturnShape::Direct {
             typ,
             may_be_unavailable,
             ..
-        } => dts_result_type(typ, *may_be_unavailable),
+        } => dts_result_type(typ, *may_be_unavailable, return_layout_symbol),
         ReturnShape::Object {
             status,
             return_value,
@@ -983,16 +1030,16 @@ fn dts_return_shape(shape: &ReturnShape) -> String {
             if *status {
                 fields.push(format!(
                     "readonly status: {}",
-                    dts_result_type(&SurfaceType::Number, *return_may_be_unavailable)
+                    dts_result_type(&SurfaceType::Number, *return_may_be_unavailable, None)
                 ));
             } else if let Some((typ, _)) = return_value {
                 fields.push(format!(
                     "readonly result: {}",
-                    dts_result_type(typ, *return_may_be_unavailable)
+                    dts_result_type(typ, *return_may_be_unavailable, return_layout_symbol)
                 ));
             }
             fields.extend(outputs.iter().map(|output| {
-                let typ = dts_result_type(&output.typ, output.may_be_unavailable);
+                let typ = dts_result_type(&output.typ, output.may_be_unavailable, None);
                 format!("readonly {}: {typ}", output.name)
             }));
             if *last_error {
@@ -1003,8 +1050,17 @@ fn dts_return_shape(shape: &ReturnShape) -> String {
     }
 }
 
-fn dts_result_type(typ: &SurfaceType, may_be_unavailable: bool) -> String {
-    let mut result = dts_type(typ);
+fn dts_result_type(
+    typ: &SurfaceType,
+    may_be_unavailable: bool,
+    layout_symbol: Option<&str>,
+) -> String {
+    let mut result = match typ {
+        SurfaceType::NativeStruct(_) | SurfaceType::NativeUnion(_) => layout_symbol
+            .map(str::to_owned)
+            .unwrap_or_else(|| dts_type(typ)),
+        _ => dts_type(typ),
+    };
     if may_be_unavailable && !matches!(typ, SurfaceType::Resource | SurfaceType::ResourceOrHandle) {
         result.push_str(" | null");
     }
@@ -1050,23 +1106,181 @@ fn render_zero(abi: AbiType) -> String {
     }
 }
 
-fn collect_native_layouts(apis: &ProjectedApis) -> BTreeMap<String, NativeLayout> {
-    let mut layouts = BTreeMap::new();
+pub(super) struct CollectedNativeLayouts {
+    pub entries: BTreeMap<String, NativeLayout>,
+    pub symbols: BTreeMap<(String, String), String>,
+}
+
+impl CollectedNativeLayouts {
+    pub(super) fn symbol(&self, layout: &NativeLayout) -> &str {
+        self.symbols
+            .get(&(layout.namespace.clone(), layout.name.clone()))
+            .map(String::as_str)
+            .expect("collected native layout symbol")
+    }
+}
+
+pub(super) fn qualified_layout_symbol(namespace: &str, name: &str) -> Option<String> {
+    if namespace.is_empty() || name.is_empty() {
+        return None;
+    }
+    let sanitized_ns = namespace
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let candidate = format!("{sanitized_ns}_{name}");
+    candidate
+        .bytes()
+        .enumerate()
+        .all(|(index, byte)| {
+            byte.is_ascii_alphabetic() || byte == b'_' || (index > 0 && byte.is_ascii_digit())
+        })
+        .then_some(candidate)
+}
+
+fn find_native_builder<'a>(
+    apis: &'a ProjectedApis,
+    layout: &NativeLayout,
+) -> Option<&'a ProjectedNativeBuilder> {
+    apis.native_builders.iter().find(|builder| {
+        builder.layout_namespace == layout.namespace && builder.layout_name == layout.name
+    })
+}
+
+pub(super) fn collect_native_layouts(
+    apis: &ProjectedApis,
+) -> Result<CollectedNativeLayouts, String> {
+    let mut by_qualified = BTreeMap::<(String, String), NativeLayout>::new();
+    let mut record = |layout: &NativeLayout| -> Result<(), String> {
+        let key = (layout.namespace.clone(), layout.name.clone());
+        if let Some(existing) = by_qualified.get(&key) {
+            if existing != layout {
+                return Err(format!(
+                    "conflicting native aggregate layouts for {}.{}",
+                    layout.namespace, layout.name
+                ));
+            }
+        } else {
+            by_qualified.insert(key, layout.clone());
+        }
+        Ok(())
+    };
     for function in &apis.functions {
         for input in &function.inputs {
             if let InputExpression::NativeAggregate { layout, .. } = input {
-                layouts
-                    .entry(layout.name.clone())
-                    .or_insert_with(|| layout.clone());
+                record(layout)?;
+            }
+        }
+        for parameter in &function.runtime.parameters {
+            if let Some(layout) = &parameter.aggregate {
+                record(layout)?;
+            }
+            if let Some(layout) = &parameter.pointee_aggregate {
+                record(layout)?;
             }
         }
         if let Some(layout) = &function.runtime.return_aggregate {
-            layouts
-                .entry(layout.name.clone())
-                .or_insert_with(|| layout.clone());
+            record(layout)?;
         }
     }
-    layouts
+
+    if !apis.native_layouts.is_empty() {
+        let mut symbols = BTreeMap::new();
+        for (symbol, layout) in &apis.native_layouts {
+            let key = (layout.namespace.clone(), layout.name.clone());
+            if symbols.insert(key, symbol.clone()).is_some() {
+                return Err(format!(
+                    "duplicate projected native layout key {}.{}",
+                    layout.namespace, layout.name
+                ));
+            }
+        }
+        for (key, layout) in &by_qualified {
+            let Some(symbol) = symbols.get(key) else {
+                return Err(format!(
+                    "projected native layouts omit referenced layout {}.{}",
+                    key.0, key.1
+                ));
+            };
+            if apis.native_layouts.get(symbol) != Some(layout) {
+                return Err(format!(
+                    "conflicting native aggregate layouts for {}.{}",
+                    key.0, key.1
+                ));
+            }
+        }
+        return Ok(CollectedNativeLayouts {
+            entries: apis.native_layouts.clone(),
+            symbols,
+        });
+    }
+
+    let mut simple_counts = BTreeMap::<String, usize>::new();
+    for (_, name) in by_qualified.keys() {
+        *simple_counts.entry(name.clone()).or_default() += 1;
+    }
+
+    let mut forced_qualified = BTreeSet::<(String, String)>::new();
+    loop {
+        let mut symbol_owners = BTreeMap::<String, Vec<((String, String), bool)>>::new();
+        for (namespace, name) in by_qualified.keys() {
+            let key = (namespace.clone(), name.clone());
+            let use_qualified = simple_counts.get(name).copied().unwrap_or(0) > 1
+                || forced_qualified.contains(&key);
+            let symbol = if use_qualified {
+                qualified_layout_symbol(namespace, name).ok_or_else(|| {
+                    format!("cannot qualify colliding native aggregate layout {namespace}.{name}")
+                })?
+            } else {
+                name.clone()
+            };
+            symbol_owners
+                .entry(symbol)
+                .or_default()
+                .push((key, use_qualified));
+        }
+        let mut promoted = false;
+        for (symbol, owners) in &symbol_owners {
+            if owners.len() <= 1 {
+                continue;
+            }
+            let unqualified = owners
+                .iter()
+                .filter(|(_, is_qualified)| !*is_qualified)
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>();
+            if !unqualified.is_empty() {
+                for key in unqualified {
+                    promoted |= forced_qualified.insert(key);
+                }
+            } else {
+                let (namespace, name) = &owners[0].0;
+                return Err(format!(
+                    "native aggregate layout symbol collision for `{symbol}` ({namespace}.{name})"
+                ));
+            }
+        }
+        if promoted {
+            continue;
+        }
+        let mut entries = BTreeMap::new();
+        let mut symbols = BTreeMap::new();
+        for (symbol, owners) in symbol_owners {
+            let [(key, _)] = owners.as_slice() else {
+                unreachable!("validated unique layout symbols");
+            };
+            let layout = by_qualified.remove(key).expect("collected layout for key");
+            entries.insert(symbol.clone(), layout);
+            symbols.insert(key.clone(), symbol);
+        }
+        return Ok(CollectedNativeLayouts { entries, symbols });
+    }
 }
 
 fn native_layout_descriptor_js(layout: &NativeLayout) -> String {

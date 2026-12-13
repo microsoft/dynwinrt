@@ -40,69 +40,6 @@
       ]
     },
     {
-      "id": "windows.win32.system.systeminformation.system_info.aggregate.v1",
-      "selector": {
-        "name": "SYSTEM_INFO",
-        "namespace": "Windows.Win32.System.SystemInformation",
-        "sourceFingerprint": "D09B912AE8927F5812563C0D369B3CC911726F256FA5F032CE637EC0C0CF7AA9"
-      },
-      "meaning": null,
-      "status": null,
-      "aggregate": {
-        "builder": null,
-        "sizeField": null,
-        "fields": [],
-        "anonymousLayouts": [
-          {
-            "name": "_Anonymous_e__Union",
-            "kind": "union",
-            "fields": [
-              {
-                "name": "dwOemId",
-                "typ": {
-                  "kind": "scalar",
-                  "scalar": "u32"
-                }
-              },
-              {
-                "name": "Anonymous",
-                "typ": {
-                  "kind": "record",
-                  "layout": {
-                    "name": "_Anonymous_e__Struct",
-                    "kind": "struct",
-                    "fields": [
-                      {
-                        "name": "wProcessorArchitecture",
-                        "typ": {
-                          "kind": "named",
-                          "namespace": "Windows.Win32.System.SystemInformation",
-                          "name": "PROCESSOR_ARCHITECTURE"
-                        }
-                      },
-                      {
-                        "name": "wReserved",
-                        "typ": {
-                          "kind": "scalar",
-                          "scalar": "u16"
-                        }
-                      }
-                    ]
-                  }
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/sysinfoapi/ns-sysinfoapi-system_info"
-        }
-      ]
-    },
-    {
       "id": "windows.win32.system.threading.process_information.aggregate.v1",
       "selector": {
         "name": "PROCESS_INFORMATION",
@@ -278,59 +215,6 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow"
-        }
-      ]
-    },
-    {
-      "id": "windows.win32.ui.input.keyboardandmouse.input.aggregate.v1",
-      "selector": {
-        "name": "INPUT",
-        "namespace": "Windows.Win32.UI.Input.KeyboardAndMouse",
-        "sourceFingerprint": "653DA3080AC93C9CA6CBF43F908E629485A6FB9EF5C7591BEA794165509A75BF"
-      },
-      "meaning": null,
-      "status": null,
-      "aggregate": {
-        "builder": null,
-        "sizeField": null,
-        "fields": [],
-        "anonymousLayouts": [
-          {
-            "name": "_Anonymous_e__Union",
-            "kind": "union",
-            "fields": [
-              {
-                "name": "mi",
-                "typ": {
-                  "kind": "named",
-                  "namespace": "Windows.Win32.UI.Input.KeyboardAndMouse",
-                  "name": "MOUSEINPUT"
-                }
-              },
-              {
-                "name": "ki",
-                "typ": {
-                  "kind": "named",
-                  "namespace": "Windows.Win32.UI.Input.KeyboardAndMouse",
-                  "name": "KEYBDINPUT"
-                }
-              },
-              {
-                "name": "hi",
-                "typ": {
-                  "kind": "named",
-                  "namespace": "Windows.Win32.UI.Input.KeyboardAndMouse",
-                  "name": "HARDWAREINPUT"
-                }
-              }
-            ]
-          }
-        ]
-      },
-      "evidence": [
-        {
-          "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/windows/win32/api/winuser/ns-winuser-input"
         }
       ]
     }
