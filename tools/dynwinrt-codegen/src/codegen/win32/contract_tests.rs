@@ -1076,6 +1076,229 @@ fn win32_file_completion_modes_declare_shared_native_resource_state() {
     );
 }
 
+#[test]
+fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_window_apis() {
+    let Some(path) = metadata() else {
+        return;
+    };
+
+    // WinSock: socket/accept/WSASocketW inherit Subsystem::Winsock, return owned
+    // CloseSocket resources with ReturnValidSocket (accepting valid socket 0 and
+    // rejecting INVALID_SOCKET), and closesocket uses ReturnZero + ConsumedInput(CloseSocket).
+    for name in ["socket", "accept", "WSASocketA", "WSASocketW"] {
+        let raw = metadata_function(&path, "Windows.Win32.Networking.WinSock", name);
+        let projected = project_one(raw);
+        assert_eq!(projected.subsystem, Some(Subsystem::Winsock), "{name}");
+        assert_eq!(
+            projected.runtime.return_cleanup,
+            Cleanup::CloseSocket,
+            "{name}"
+        );
+        assert_eq!(
+            projected.runtime.success_rule,
+            SuccessRule::ReturnValidSocket,
+            "{name}"
+        );
+    }
+    let closesocket = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Networking.WinSock",
+        "closesocket",
+    ));
+    assert_eq!(closesocket.subsystem, Some(Subsystem::Winsock));
+    assert_eq!(closesocket.runtime.success_rule, SuccessRule::ReturnZero);
+    assert!(closesocket.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        closesocket.runtime.parameters[0].resource_cleanup,
+        Cleanup::CloseSocket
+    );
+
+    // Directory enumeration: FindFirstFileW -> FindNextFileW -> FindClose all agree on FindClose.
+    let find_first = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Storage.FileSystem",
+        "FindFirstFileW",
+    ));
+    assert_eq!(find_first.runtime.return_cleanup, Cleanup::FindClose);
+    assert_eq!(
+        find_first.runtime.success_rule,
+        SuccessRule::ReturnValidHandle
+    );
+    let find_next = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Storage.FileSystem",
+        "FindNextFileW",
+    ));
+    assert!(!find_next.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        find_next.runtime.parameters[0].resource_cleanup,
+        Cleanup::FindClose
+    );
+    let find_close = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Storage.FileSystem",
+        "FindClose",
+    ));
+    assert!(find_close.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        find_close.runtime.parameters[0].resource_cleanup,
+        Cleanup::FindClose
+    );
+
+    // Security / Token: OpenProcessToken & OpenThreadToken produce owned CloseHandle outputs.
+    for (name, out_index) in [("OpenProcessToken", 2), ("OpenThreadToken", 3)] {
+        let projected = project_one(metadata_function(
+            &path,
+            "Windows.Win32.System.Threading",
+            name,
+        ));
+        assert_eq!(
+            projected.runtime.parameters[out_index].cleanup,
+            Cleanup::CloseHandle,
+            "{name}"
+        );
+        assert_eq!(
+            projected.runtime.parameters[out_index].direction,
+            Direction::Out,
+            "{name}"
+        );
+    }
+
+    // GDI: CreateCompatibleDC returns DeleteDC; CreateCompatibleBitmap borrows DeleteDC HDC
+    // and returns DeleteObject HBITMAP; DeleteDC/DeleteObject consume their exact cleanups;
+    // GetDC remains borrowed (no regression).
+    let create_dc = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.Gdi",
+        "CreateCompatibleDC",
+    ));
+    assert_eq!(create_dc.runtime.return_cleanup, Cleanup::DeleteDC);
+    let create_bmp = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.Gdi",
+        "CreateCompatibleBitmap",
+    ));
+    assert_eq!(
+        create_bmp.runtime.parameters[0].resource_cleanup,
+        Cleanup::DeleteDC
+    );
+    assert_eq!(create_bmp.runtime.return_cleanup, Cleanup::DeleteObject);
+    let delete_dc = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.Gdi",
+        "DeleteDC",
+    ));
+    assert!(delete_dc.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        delete_dc.runtime.parameters[0].resource_cleanup,
+        Cleanup::DeleteDC
+    );
+    let delete_obj = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.Gdi",
+        "DeleteObject",
+    ));
+    assert!(delete_obj.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        delete_obj.runtime.parameters[0].resource_cleanup,
+        Cleanup::DeleteObject
+    );
+    let get_dc = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.Gdi",
+        "GetDC",
+    ));
+    assert_eq!(get_dc.runtime.return_cleanup, Cleanup::None);
+
+    // Memory-mapped files: CreateFileMappingW -> MapViewOfFile -> UnmapViewOfFile.
+    let mapping = project_one(metadata_function(
+        &path,
+        "Windows.Win32.System.Memory",
+        "CreateFileMappingW",
+    ));
+    assert_eq!(mapping.runtime.return_cleanup, Cleanup::CloseHandle);
+    let map_view = project_one(metadata_function(
+        &path,
+        "Windows.Win32.System.Memory",
+        "MapViewOfFile",
+    ));
+    assert_eq!(map_view.runtime.return_cleanup, Cleanup::UnmapViewOfFile);
+    let unmap_view = project_one(metadata_function(
+        &path,
+        "Windows.Win32.System.Memory",
+        "UnmapViewOfFile",
+    ));
+    assert!(unmap_view.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        unmap_view.runtime.parameters[0].resource_cleanup,
+        Cleanup::UnmapViewOfFile
+    );
+
+    // Certificates: CertOpenSystemStoreW returns an owned CertCloseStore resource;
+    // direct flat CertCloseStore is intentionally omitted so callers always close via
+    // resource.close() -> CertCloseStore(handle, 0) without unsafe CHECK/FORCE flags.
+    let cert_open = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CertOpenSystemStoreW",
+    ));
+    assert_eq!(cert_open.runtime.return_cleanup, Cleanup::CertCloseStore);
+    let cert_close = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CertCloseStore",
+    );
+    assert!(
+        crate::codegen::win32::validate_function(&cert_close)
+            .unwrap_err()
+            .contains("DynWin32Resource.close()")
+    );
+
+    // Icon: CopyIcon/DestroyIcon use owned DestroyIcon resources; general safe HWND
+    // ownership (CreateWindowExW/DestroyWindow) remains withheld until parent/child
+    // invalidation trees are modeled.
+    let create_wnd = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.WindowsAndMessaging",
+        "CreateWindowExW",
+    ));
+    assert_eq!(create_wnd.runtime.return_cleanup, Cleanup::None);
+    let destroy_wnd = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.WindowsAndMessaging",
+        "DestroyWindow",
+    ));
+    assert!(!destroy_wnd.runtime.parameters[0].consumes_resource);
+    let copy_icon = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.WindowsAndMessaging",
+        "CopyIcon",
+    ));
+    assert_eq!(copy_icon.runtime.return_cleanup, Cleanup::DestroyIcon);
+    let destroy_icon = project_one(metadata_function(
+        &path,
+        "Windows.Win32.UI.WindowsAndMessaging",
+        "DestroyIcon",
+    ));
+    assert!(destroy_icon.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        destroy_icon.runtime.parameters[0].resource_cleanup,
+        Cleanup::DestroyIcon
+    );
+
+    // Uncontracted HCERTSTORE returns remain fail-closed.
+    let uncontracted_cert = metadata_function(
+        &path,
+        "Windows.Win32.Security.Cryptography",
+        "CryptGetMessageCertificates",
+    );
+    assert!(
+        crate::codegen::win32::validate_function(&uncontracted_cert)
+            .unwrap_err()
+            .contains("direct handle return `HCERTSTORE`")
+    );
+}
+
 fn slot(
     abi: AbiType,
     direction: Direction,

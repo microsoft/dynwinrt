@@ -156,7 +156,10 @@ fn native_consumption_commits_before_fallible_aggregate_results() {
             };
             // Observe first, then repair a stale fixture owner to avoid closing a reused HANDLE.
             if succeeded {
-                *input.lock_for_call(ResourceAccess::Consume).unwrap() = 0;
+                input
+                    .lock_for_call(ResourceAccess::Consume)
+                    .unwrap()
+                    .mark_consumed();
             }
             let output_handles = native_handles(&buffer);
             if discard {

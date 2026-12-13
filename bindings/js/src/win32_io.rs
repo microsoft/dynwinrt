@@ -221,6 +221,14 @@ pub(super) fn prepare(
   let native = match kind {
     IoKind::Read => runtime.prepare_read(&file.0, buffer.len(), offset),
     IoKind::Write => runtime.prepare_write(&file.0, &buffer, offset),
+    IoKind::ConnectNamedPipe
+    | IoKind::DeviceIoControl
+    | IoKind::ReadDirectoryChanges
+    | IoKind::WaitCommEvent => {
+      return Err(napi::Error::from_reason(
+        "OVERLAPPED read/write adapter supports only ReadFile and WriteFile",
+      ));
+    }
   }
   .map_err(|error| napi::Error::from_reason(error.to_string()))?;
   let cancellation = native.cancellation();

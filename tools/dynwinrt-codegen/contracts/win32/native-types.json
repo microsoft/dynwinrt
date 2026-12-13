@@ -392,12 +392,24 @@
       "meaning": {
         "kind": "handle"
       },
+      "handleCleanup": {
+        "kind": "input-only",
+        "cleanup": "destroy-window"
+      },
       "status": null,
       "aggregate": null,
       "evidence": [
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        },
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroywindow"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
         }
       ]
     },
@@ -566,12 +578,24 @@
       "meaning": {
         "kind": "handle"
       },
+      "handleCleanup": {
+        "kind": "input-only",
+        "cleanup": "delete-dc"
+      },
       "status": null,
       "aggregate": null,
       "evidence": [
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+        },
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-deletedc"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wingdi.h"
         }
       ]
     },
@@ -1545,6 +1569,33 @@
       ]
     },
     {
+      "id": "windows.win32.security.cryptography.hcertstore.native-type.v1",
+      "selector": {
+        "name": "HCERTSTORE",
+        "namespace": "Windows.Win32.Security.Cryptography",
+        "sourceFingerprint": "379C583B570BD55885AD9B678AB5219E7F35AE78E544A886A91F06172F2E87F0"
+      },
+      "meaning": {
+        "kind": "handle"
+      },
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "cert-close-store"
+      },
+      "status": null,
+      "aggregate": null,
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certclosestore"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "wincrypt.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.security.cryptography.hcryptasync.native-type.v1",
       "selector": {
         "name": "HCRYPTASYNC",
@@ -2293,14 +2344,22 @@
         "sourceFingerprint": "CF18DD34A4BA520FAF99D6B02D2694AEAA71795FCE3355CC1215084D39719396"
       },
       "meaning": {
-        "kind": "data-pointer"
+        "kind": "handle"
+      },
+      "handleCleanup": {
+        "kind": "authoritative",
+        "cleanup": "unmap-view-of-file"
       },
       "status": null,
       "aggregate": null,
       "evidence": [
         {
           "kind": "microsoft-learn",
-          "url": "https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types"
+          "url": "https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-unmapviewoffile"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "memoryapi.h"
         }
       ]
     },

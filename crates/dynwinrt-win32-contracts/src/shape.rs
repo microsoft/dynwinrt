@@ -56,6 +56,7 @@ pub enum SuccessRule {
     HResultSucceeded,
     SignedNonNegative,
     ReturnValidHandle,
+    ReturnValidSocket,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +163,13 @@ impl SignatureShape {
                         } else {
                             u64::MAX
                         }
+            }
+            SuccessRule::ReturnValidSocket => {
+                bits != if self.pointer_width == 32 {
+                    u32::MAX.into()
+                } else {
+                    u64::MAX
+                }
             }
         }
     }

@@ -112,23 +112,25 @@ impl ResultOwners {
         target: ResultTarget,
         value: &AbiValue,
         cleanup: &mut Cleanup,
-    ) {
+    ) -> Result<()> {
         if !cleanup.owns_resource() {
-            return;
+            return Ok(());
         }
         let AbiValue::Pointer(pointer) = value else {
             unreachable!("validated owned result is pointer-shaped");
         };
-        if pointer.is_null() {
-            return;
+        let bits = *pointer as usize;
+        if cleanup.is_invalid_sentinel(bits) {
+            return Ok(());
         }
-        let resource = Arc::new(OwnedResource::new(*pointer as usize, *cleanup));
+        let resource = Arc::new(OwnedResource::try_new(bits, *cleanup)?);
         self.owned.push(OwnedResult {
             target,
             resource,
             cleanup_error: None,
         });
         *cleanup = Cleanup::None;
+        Ok(())
     }
 
     pub(super) fn decode(

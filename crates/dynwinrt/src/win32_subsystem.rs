@@ -34,6 +34,7 @@ use crate::result::{Error, Result};
 
 const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 const WINSOCK_VERSION_2_2: u16 = 0x0202;
+const WSANOTINITIALISED: i32 = 10093;
 const MF_SDK_VERSION: u32 = 0x0002;
 const MF_API_VERSION: u32 = 0x0070;
 const MF_VERSION: u32 = (MF_SDK_VERSION << 16) | MF_API_VERSION;
@@ -282,18 +283,21 @@ fn system_mapi() -> Result<Arc<LoadedApi<MapiUtilityFunctions>>> {
 #[derive(Default)]
 struct CountedState {
     leases: usize,
+    pending_teardown: bool,
 }
 
 #[derive(Default)]
 struct WinsockState {
     leases: usize,
     rollback_pending: bool,
+    pending_teardown: bool,
 }
 
 #[derive(Default)]
 struct GdiPlusState {
     leases: usize,
     token: usize,
+    pending_teardown: bool,
 }
 
 struct SlotState<S> {
@@ -487,6 +491,81 @@ impl SubsystemRegistry {
         }
     }
 
+    fn retain_active(&self, kind: SubsystemKind) -> Result<()> {
+        match kind {
+            SubsystemKind::Winsock => {
+                let _guard = self.winsock.begin_transition(SubsystemKind::Winsock)?;
+                let mut state = self.winsock.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "Winsock subsystem must be initialized before adopting an owned SOCKET",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("Winsock context count overflow"));
+                };
+                state.inner.leases = next;
+                self.winsock.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::GdiPlus => {
+                let _guard = self.gdiplus.begin_transition(SubsystemKind::GdiPlus)?;
+                let mut state = self.gdiplus.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument("GDI+ subsystem is not initialized"));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("GDI+ context count overflow"));
+                };
+                state.inner.leases = next;
+                self.gdiplus.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::MediaFoundation => {
+                let _guard = self
+                    .media_foundation
+                    .begin_transition(SubsystemKind::MediaFoundation)?;
+                let mut state = self.media_foundation.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "Media Foundation subsystem is not initialized",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("Media Foundation context count overflow"));
+                };
+                state.inner.leases = next;
+                self.media_foundation.publish_leases(next);
+                Ok(())
+            }
+            SubsystemKind::MapiUtilities => {
+                let _guard = self
+                    .mapi_utilities
+                    .begin_transition(SubsystemKind::MapiUtilities)?;
+                let mut state = self.mapi_utilities.lock_state();
+                if state.inner.leases == 0 {
+                    drop(state);
+                    return Err(invalid_argument(
+                        "MAPI utility subsystem is not initialized",
+                    ));
+                }
+                let Some(next) = state.inner.leases.checked_add(1) else {
+                    drop(state);
+                    return Err(invalid_argument("MAPI utility context count overflow"));
+                };
+                state.inner.leases = next;
+                self.mapi_utilities.publish_leases(next);
+                Ok(())
+            }
+        }
+    }
+
     fn acquire(&self, kind: SubsystemKind) -> Result<()> {
         match kind {
             SubsystemKind::Winsock => self.acquire_winsock(),
@@ -497,11 +576,19 @@ impl SubsystemRegistry {
     }
 
     fn release(&self, kind: SubsystemKind) -> Result<()> {
+        self.release_with_mode(kind, false)
+    }
+
+    fn release_on_drop(&self, kind: SubsystemKind) -> Result<()> {
+        self.release_with_mode(kind, true)
+    }
+
+    fn release_with_mode(&self, kind: SubsystemKind, drop_on_failure: bool) -> Result<()> {
         match kind {
-            SubsystemKind::Winsock => self.release_winsock(),
-            SubsystemKind::GdiPlus => self.release_gdiplus(),
-            SubsystemKind::MediaFoundation => self.release_media_foundation(),
-            SubsystemKind::MapiUtilities => self.release_mapi_utilities(),
+            SubsystemKind::Winsock => self.release_winsock(drop_on_failure),
+            SubsystemKind::GdiPlus => self.release_gdiplus(drop_on_failure),
+            SubsystemKind::MediaFoundation => self.release_media_foundation(drop_on_failure),
+            SubsystemKind::MapiUtilities => self.release_mapi_utilities(drop_on_failure),
         }
     }
 
@@ -516,6 +603,15 @@ impl SubsystemRegistry {
                 };
                 state.inner.leases = next;
                 self.winsock.publish_leases(next);
+                return Ok(());
+            }
+            if state.inner.pending_teardown {
+                // OS Winsock 2.2 remained initialized after a failed drop-time
+                // teardown; adopt it without calling WSAStartup a second time so
+                // closing the new context retries WSACleanup cleanly.
+                state.inner.pending_teardown = false;
+                state.inner.leases = 1;
+                self.winsock.publish_leases(1);
                 return Ok(());
             }
             state.inner.rollback_pending
@@ -565,11 +661,12 @@ impl SubsystemRegistry {
         }
         let mut state = self.winsock.lock_state();
         state.inner.leases = 1;
+        state.inner.pending_teardown = false;
         self.winsock.publish_leases(1);
         Ok(())
     }
 
-    fn release_winsock(&self) -> Result<()> {
+    fn release_winsock(&self, drop_on_failure: bool) -> Result<()> {
         let _guard = self.winsock.begin_transition(SubsystemKind::Winsock)?;
         {
             let mut state = self.winsock.lock_state();
@@ -583,20 +680,41 @@ impl SubsystemRegistry {
                 return Ok(());
             }
         }
-        let functions = self.winsock_functions()?;
-        let status = unsafe { (functions.cleanup)() };
-        if status != 0 {
-            return Err(subsystem_failure(
-                E_FAIL,
-                format!("WSACleanup failed with Winsock error {}", unsafe {
-                    (functions.last_error)()
-                }),
-            ));
-        }
+        let (result, still_initialized) = match self.winsock_functions() {
+            Ok(functions) => {
+                let status = unsafe { (functions.cleanup)() };
+                if status == 0 {
+                    (Ok(()), false)
+                } else {
+                    let wsa_error = unsafe { (functions.last_error)() };
+                    let error = subsystem_failure(
+                        E_FAIL,
+                        format!("WSACleanup failed with Winsock error {wsa_error}"),
+                    );
+                    // WSANOTINITIALISED (10093) means Winsock has no live OS startup
+                    // left, so the next initialize() must call WSAStartup fresh.
+                    (Err(error), wsa_error != WSANOTINITIALISED)
+                }
+            }
+            Err(error) => (Err(error), true),
+        };
         let mut state = self.winsock.lock_state();
-        state.inner.leases = 0;
-        self.winsock.publish_leases(0);
-        Ok(())
+        match result {
+            Ok(()) => {
+                state.inner.leases = 0;
+                state.inner.pending_teardown = false;
+                self.winsock.publish_leases(0);
+                Ok(())
+            }
+            Err(error) => {
+                if drop_on_failure {
+                    state.inner.leases = 0;
+                    state.inner.pending_teardown = still_initialized;
+                    self.winsock.publish_leases(0);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn acquire_gdiplus(&self) -> Result<()> {
@@ -610,6 +728,12 @@ impl SubsystemRegistry {
                 };
                 state.inner.leases = next;
                 self.gdiplus.publish_leases(next);
+                return Ok(());
+            }
+            if state.inner.pending_teardown {
+                state.inner.pending_teardown = false;
+                state.inner.leases = 1;
+                self.gdiplus.publish_leases(1);
                 return Ok(());
             }
         }
@@ -637,11 +761,12 @@ impl SubsystemRegistry {
         let mut state = self.gdiplus.lock_state();
         state.inner.token = token;
         state.inner.leases = 1;
+        state.inner.pending_teardown = false;
         self.gdiplus.publish_leases(1);
         Ok(())
     }
 
-    fn release_gdiplus(&self) -> Result<()> {
+    fn release_gdiplus(&self, drop_on_failure: bool) -> Result<()> {
         let _guard = self.gdiplus.begin_transition(SubsystemKind::GdiPlus)?;
         let token = {
             let mut state = self.gdiplus.lock_state();
@@ -656,13 +781,27 @@ impl SubsystemRegistry {
             }
             state.inner.token
         };
-        let functions = self.gdiplus_functions()?;
-        unsafe { (functions.shutdown)(token) };
+        let result = self.gdiplus_functions().map(|functions| unsafe {
+            (functions.shutdown)(token);
+        });
         let mut state = self.gdiplus.lock_state();
-        state.inner.token = 0;
-        state.inner.leases = 0;
-        self.gdiplus.publish_leases(0);
-        Ok(())
+        match result {
+            Ok(()) => {
+                state.inner.token = 0;
+                state.inner.leases = 0;
+                state.inner.pending_teardown = false;
+                self.gdiplus.publish_leases(0);
+                Ok(())
+            }
+            Err(error) => {
+                if drop_on_failure {
+                    state.inner.leases = 0;
+                    state.inner.pending_teardown = true;
+                    self.gdiplus.publish_leases(0);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn acquire_media_foundation(&self) -> Result<()> {
@@ -680,6 +819,12 @@ impl SubsystemRegistry {
                 self.media_foundation.publish_leases(next);
                 return Ok(());
             }
+            if state.inner.pending_teardown {
+                state.inner.pending_teardown = false;
+                state.inner.leases = 1;
+                self.media_foundation.publish_leases(1);
+                return Ok(());
+            }
         }
         let functions = self.media_foundation_functions()?;
         unsafe { (functions.startup)(MF_VERSION, MFSTARTUP_FULL) }
@@ -689,11 +834,12 @@ impl SubsystemRegistry {
             })?;
         let mut state = self.media_foundation.lock_state();
         state.inner.leases = 1;
+        state.inner.pending_teardown = false;
         self.media_foundation.publish_leases(1);
         Ok(())
     }
 
-    fn release_media_foundation(&self) -> Result<()> {
+    fn release_media_foundation(&self, drop_on_failure: bool) -> Result<()> {
         let _guard = self
             .media_foundation
             .begin_transition(SubsystemKind::MediaFoundation)?;
@@ -711,14 +857,28 @@ impl SubsystemRegistry {
                 return Ok(());
             }
         }
-        let functions = self.media_foundation_functions()?;
-        unsafe { (functions.shutdown)() }.ok().map_err(|error| {
-            subsystem_failure(error.code(), format!("MFShutdown failed: {error}"))
-        })?;
+        let result = self.media_foundation_functions().and_then(|functions| {
+            unsafe { (functions.shutdown)() }.ok().map_err(|error| {
+                subsystem_failure(error.code(), format!("MFShutdown failed: {error}"))
+            })
+        });
         let mut state = self.media_foundation.lock_state();
-        state.inner.leases = 0;
-        self.media_foundation.publish_leases(0);
-        Ok(())
+        match result {
+            Ok(()) => {
+                state.inner.leases = 0;
+                state.inner.pending_teardown = false;
+                self.media_foundation.publish_leases(0);
+                Ok(())
+            }
+            Err(error) => {
+                if drop_on_failure {
+                    state.inner.leases = 0;
+                    state.inner.pending_teardown = true;
+                    self.media_foundation.publish_leases(0);
+                }
+                Err(error)
+            }
+        }
     }
 
     fn acquire_mapi_utilities(&self) -> Result<()> {
@@ -736,6 +896,12 @@ impl SubsystemRegistry {
                 self.mapi_utilities.publish_leases(next);
                 return Ok(());
             }
+            if state.inner.pending_teardown {
+                state.inner.pending_teardown = false;
+                state.inner.leases = 1;
+                self.mapi_utilities.publish_leases(1);
+                return Ok(());
+            }
         }
         let functions = self.mapi_functions()?;
         let status = unsafe { (functions.initialize)(0) };
@@ -750,11 +916,12 @@ impl SubsystemRegistry {
         }
         let mut state = self.mapi_utilities.lock_state();
         state.inner.leases = 1;
+        state.inner.pending_teardown = false;
         self.mapi_utilities.publish_leases(1);
         Ok(())
     }
 
-    fn release_mapi_utilities(&self) -> Result<()> {
+    fn release_mapi_utilities(&self, drop_on_failure: bool) -> Result<()> {
         let _guard = self
             .mapi_utilities
             .begin_transition(SubsystemKind::MapiUtilities)?;
@@ -772,12 +939,26 @@ impl SubsystemRegistry {
                 return Ok(());
             }
         }
-        let functions = self.mapi_functions()?;
-        unsafe { (functions.deinitialize)() };
+        let result = self.mapi_functions().map(|functions| unsafe {
+            (functions.deinitialize)();
+        });
         let mut state = self.mapi_utilities.lock_state();
-        state.inner.leases = 0;
-        self.mapi_utilities.publish_leases(0);
-        Ok(())
+        match result {
+            Ok(()) => {
+                state.inner.leases = 0;
+                state.inner.pending_teardown = false;
+                self.mapi_utilities.publish_leases(0);
+                Ok(())
+            }
+            Err(error) => {
+                if drop_on_failure {
+                    state.inner.leases = 0;
+                    state.inner.pending_teardown = true;
+                    self.mapi_utilities.publish_leases(0);
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1031,7 +1212,7 @@ impl Drop for SubsystemContext {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         if !state.closed {
-            if let Err(error) = self.registry.release(self.kind) {
+            if let Err(error) = self.registry.release_on_drop(self.kind) {
                 crate::diagnostics::stderr_ln!(
                     "[dynwinrt] {} subsystem cleanup failed: {}",
                     self.kind.name(),
@@ -1039,6 +1220,46 @@ impl Drop for SubsystemContext {
                 );
             }
             state.closed = true;
+        }
+    }
+}
+
+/// Owned reference-counted retention of an already-active Win32 subsystem.
+/// Keeps the subsystem initialized (preventing final `WSACleanup`, etc.) while
+/// an owned resource depending on that subsystem remains open.
+pub(crate) struct SubsystemRetention {
+    registry: Arc<SubsystemRegistry>,
+    kind: SubsystemKind,
+}
+
+impl std::fmt::Debug for SubsystemRetention {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SubsystemRetention")
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl SubsystemRetention {
+    pub(crate) fn acquire_active(kind: SubsystemKind) -> Result<Self> {
+        Self::acquire_active_in(Arc::clone(&GLOBAL_REGISTRY), kind)
+    }
+
+    fn acquire_active_in(registry: Arc<SubsystemRegistry>, kind: SubsystemKind) -> Result<Self> {
+        registry.retain_active(kind)?;
+        Ok(Self { registry, kind })
+    }
+}
+
+impl Drop for SubsystemRetention {
+    fn drop(&mut self) {
+        if let Err(error) = self.registry.release_on_drop(self.kind) {
+            crate::diagnostics::stderr_ln!(
+                "[dynwinrt] {} subsystem retention release failed: {}",
+                self.kind.name(),
+                error.message()
+            );
         }
     }
 }

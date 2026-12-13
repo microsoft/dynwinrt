@@ -10,7 +10,16 @@
         "free-library",
         "close-service-handle",
         "co-task-mem-free",
-        "cred-free"
+        "cred-free",
+        "close-socket",
+        "find-close",
+        "destroy-window",
+        "destroy-icon",
+        "delete-object",
+        "delete-dc",
+        "cert-close-store",
+        "unmap-view-of-file",
+        "net-api-buffer-free"
       ],
       "type": "string"
     },

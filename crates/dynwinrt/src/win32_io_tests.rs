@@ -1345,3 +1345,466 @@ fn submitting_panic_cleans_up_entry_so_shutdown_never_hangs() {
         pipe.client.close().unwrap();
     }
 }
+
+fn create_overlapped_pipe_server(modes: u8) -> (HSTRING, Arc<OwnedResource>) {
+    let name = HSTRING::from(format!(
+        "\\\\.\\pipe\\dynwinrt-connect-iocp-{}-{}",
+        std::process::id(),
+        NEXT_NAME.fetch_add(1, Ordering::Relaxed),
+    ));
+    let server = unsafe {
+        CreateNamedPipeW(
+            &name,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    };
+    assert!(!server.is_invalid(), "CreateNamedPipeW failed");
+    if modes != 0 {
+        unsafe { SetFileCompletionNotificationModes(server, modes) }.unwrap();
+    }
+    let server = unsafe { OwnedResource::adopt(server.0 as usize, Cleanup::CloseHandle) }.unwrap();
+    (name, server)
+}
+
+fn open_pipe_client(name: &HSTRING) -> Arc<OwnedResource> {
+    let client = unsafe {
+        CreateFileW(
+            name,
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+    }
+    .unwrap();
+    unsafe { OwnedResource::adopt(client.0 as usize, Cleanup::CloseHandle) }.unwrap()
+}
+
+#[test]
+fn overlapped_connect_named_pipe_supports_pending_immediate_connected_and_cancellation() {
+    let runtime = IocpRuntime::new().unwrap();
+
+    for modes in [0, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8] {
+        // Case 1: Pending ConnectNamedPipe completed when client connects later.
+        {
+            let (name, server) = create_overlapped_pipe_server(modes);
+            let (tx, rx) = channel();
+            let (submission, cancel) = runtime.submit_connect_named_pipe(&server, 101, tx).unwrap();
+            let _cancel = CancelOnDrop(cancel);
+            assert_eq!(submission, Submission::Pending);
+            assert!(server.has_active_async_io());
+            assert!(server.has_async_leases());
+
+            let client = open_pipe_client(&name);
+            let completed = receive(&rx);
+            assert_eq!(completed.token(), 101);
+            assert_eq!(completed.kind(), IoKind::ConnectNamedPipe);
+            assert_eq!(completed.result().unwrap(), 0);
+            assert!(completed.buffer().is_empty());
+            assert_eq!(completed.event_mask(), None);
+            assert!(!server.has_active_async_io());
+            assert!(server.has_async_leases());
+            drop(completed);
+            assert_idle(&runtime, &server);
+
+            // Prove the pipe is live by exchanging bytes across the connected endpoints.
+            let (r_tx, r_rx) = channel();
+            let (w_tx, w_rx) = channel();
+            let _ = runtime
+                .prepare_read(&server, 4, 0)
+                .unwrap()
+                .submit(102, r_tx)
+                .unwrap();
+            let _ = runtime
+                .prepare_write(&client, b"ping", 0)
+                .unwrap()
+                .submit(103, w_tx)
+                .unwrap();
+            let wrote = receive(&w_rx);
+            assert_eq!(wrote.result().unwrap(), 4);
+            let read = receive(&r_rx);
+            assert_eq!(read.result().unwrap(), 4);
+            assert_eq!(read.buffer(), b"ping");
+            drop((wrote, read));
+            assert_idle(&runtime, &server);
+            assert_idle(&runtime, &client);
+            client.close().unwrap();
+            server.close().unwrap();
+        }
+
+        // Case 2: Client connects BEFORE ConnectNamedPipe -> ERROR_PIPE_CONNECTED
+        // completes synchronously inline without an IOCP completion packet.
+        {
+            let (name, server) = create_overlapped_pipe_server(modes);
+            let client = open_pipe_client(&name);
+            let (tx, rx) = channel();
+            let (submission, _cancel) =
+                runtime.submit_connect_named_pipe(&server, 104, tx).unwrap();
+            assert_eq!(submission, Submission::Inline);
+            let completed = receive(&rx);
+            assert_eq!(completed.token(), 104);
+            assert_eq!(completed.kind(), IoKind::ConnectNamedPipe);
+            assert_eq!(completed.result().unwrap(), 0);
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+            assert!(!server.has_active_async_io());
+            assert!(server.has_async_leases());
+            drop(completed);
+            assert_idle(&runtime, &server);
+            client.close().unwrap();
+            server.close().unwrap();
+        }
+
+        // Case 3: Pending ConnectNamedPipe cancelled via CancelIoEx.
+        {
+            let (_name, server) = create_overlapped_pipe_server(modes);
+            let (tx, rx) = channel();
+            let (submission, cancel) = runtime.submit_connect_named_pipe(&server, 105, tx).unwrap();
+            assert_eq!(submission, Submission::Pending);
+            cancel.cancel();
+            let completed = receive(&rx);
+            assert_eq!(completed.token(), 105);
+            assert_eq!(completed.kind(), IoKind::ConnectNamedPipe);
+            assert_eq!(
+                completed.result().unwrap_err().code(),
+                Some(ERROR_OPERATION_ABORTED)
+            );
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT),
+                Err(RecvTimeoutError::Disconnected)
+            ));
+            drop(completed);
+            assert_idle(&runtime, &server);
+            server.close().unwrap();
+        }
+    }
+}
+
+struct TempDirWatch {
+    path: PathBuf,
+}
+
+impl TempDirWatch {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "dynwinrt-iocp-dirwatch-{}-{}",
+            std::process::id(),
+            NEXT_NAME.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn open_handle(&self, modes: u8) -> Arc<OwnedResource> {
+        use windows::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE,
+        };
+        let wide = HSTRING::from(self.path.as_os_str());
+        let handle = unsafe {
+            CreateFileW(
+                &wide,
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .unwrap();
+        if modes != 0 {
+            unsafe { SetFileCompletionNotificationModes(handle, modes) }.unwrap();
+        }
+        unsafe { OwnedResource::adopt(handle.0 as usize, Cleanup::CloseHandle) }.unwrap()
+    }
+}
+
+impl Drop for TempDirWatch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn overlapped_read_directory_changes_delivers_file_creation_cancels_and_rejects_skip_mode() {
+    use windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE_FILE_NAME;
+
+    let runtime = IocpRuntime::new().unwrap();
+    let dir = TempDirWatch::new();
+    let handle = dir.open_handle(0);
+
+    // Zero-length buffer fails closed before submission.
+    assert!(
+        runtime
+            .prepare_read_directory_changes(&handle, 0, false, FILE_NOTIFY_CHANGE_FILE_NAME.0)
+            .is_err()
+    );
+    assert_idle(&runtime, &handle);
+
+    // Case 1: Live directory watch receives file creation notification with aligned buffer.
+    {
+        let (tx, rx) = channel();
+        let (submission, cancel) = runtime
+            .submit_read_directory_changes(
+                &handle,
+                4096,
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME.0,
+                201,
+                tx,
+            )
+            .unwrap();
+        let _cancel = CancelOnDrop(cancel);
+        assert_eq!(submission, Submission::Pending);
+        assert!(handle.has_active_async_io());
+        assert_eq!(runtime.capacity_usage().buffer_bytes, 4096);
+
+        let filename = "created-watch-test.txt";
+        std::fs::write(dir.path.join(filename), b"hello").unwrap();
+
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 201);
+        assert_eq!(completed.kind(), IoKind::ReadDirectoryChanges);
+        let bytes = completed.result().unwrap() as usize;
+        assert!(
+            bytes >= 12,
+            "expected non-zero FILE_NOTIFY_INFORMATION bytes, got {bytes}"
+        );
+        let buf = completed.buffer();
+        assert_eq!(buf.len(), 4096);
+        assert_eq!(
+            (buf.as_ptr() as usize) % 4,
+            0,
+            "buffer must be DWORD-aligned"
+        );
+        // Parse first FILE_NOTIFY_INFORMATION record:
+        // offset 0: NextEntryOffset (u32), offset 4: Action (u32),
+        // offset 8: FileNameLength in bytes (u32), offset 12..: UTF-16LE FileName.
+        let name_byte_len = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        assert!(name_byte_len > 0 && 12 + name_byte_len <= bytes);
+        let units = buf[12..12 + name_byte_len]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect::<Vec<_>>();
+        let observed = String::from_utf16(&units).unwrap();
+        assert_eq!(observed, filename);
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert_idle(&runtime, &handle);
+    }
+
+    // Case 2: Pending ReadDirectoryChangesW cancelled cleanly via CancelIoEx.
+    {
+        let (tx, rx) = channel();
+        let (submission, cancel) = runtime
+            .submit_read_directory_changes(
+                &handle,
+                1024,
+                true,
+                FILE_NOTIFY_CHANGE_FILE_NAME.0,
+                202,
+                tx,
+            )
+            .unwrap();
+        assert_eq!(submission, Submission::Pending);
+        cancel.cancel();
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 202);
+        assert_eq!(completed.kind(), IoKind::ReadDirectoryChanges);
+        assert_eq!(
+            completed.result().unwrap_err().code(),
+            Some(ERROR_OPERATION_ABORTED)
+        );
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        drop(completed);
+        assert_idle(&runtime, &handle);
+    }
+
+    handle.close().unwrap();
+
+    // Case 3: Handle with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS fails closed before dispatch.
+    {
+        let skip_handle = dir.open_handle(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8);
+        let (tx, rx) = channel();
+        let err = runtime
+            .submit_read_directory_changes(
+                &skip_handle,
+                1024,
+                false,
+                FILE_NOTIFY_CHANGE_FILE_NAME.0,
+                203,
+                tx,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("FILE_SKIP_COMPLETION_PORT_ON_SUCCESS"),
+            "{err}"
+        );
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_idle(&runtime, &skip_handle);
+        skip_handle.close().unwrap();
+    }
+}
+
+#[test]
+fn overlapped_device_io_control_and_wait_comm_event_pin_storage_and_retire_cleanly() {
+    // FSCTL_GET_COMPRESSION: CTL_CODE(FILE_DEVICE_FILE_SYSTEM=9, 15, METHOD_BUFFERED=0, FILE_ANY_ACCESS=0)
+    const FSCTL_GET_COMPRESSION: u32 = 0x0009_003C;
+
+    let runtime = IocpRuntime::new().unwrap();
+
+    // DeviceIoControl live query on overlapped temp file (with and without skip-on-success).
+    for modes in [0, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8] {
+        let file = LocalFile::new(false);
+        if modes != 0 {
+            unsafe {
+                SetFileCompletionNotificationModes(
+                    HANDLE(file.resource.raw() as *mut c_void),
+                    modes,
+                )
+            }
+            .unwrap();
+        }
+        let (tx, rx) = channel();
+        // SAFETY: FSCTL_GET_COMPRESSION takes no input buffer and writes a plain u16 compression state.
+        let (submission, _cancel) = unsafe {
+            runtime.submit_device_io_control(&file.resource, FSCTL_GET_COMPRESSION, &[], 2, 301, tx)
+        }
+        .unwrap();
+        assert_eq!(
+            submission,
+            if modes & 1 == 0 {
+                Submission::CompletionPacket
+            } else {
+                Submission::Inline
+            }
+        );
+        let completed = receive(&rx);
+        assert_eq!(completed.token(), 301);
+        assert_eq!(completed.kind(), IoKind::DeviceIoControl);
+        assert_eq!(completed.result().unwrap(), 2);
+        assert_eq!(completed.buffer().len(), 2);
+        assert_eq!(completed.event_mask(), None);
+        drop(completed);
+        assert_idle(&runtime, &file.resource);
+    }
+
+    // DeviceIoControl accounts for combined input + output buffer bytes and retires cleanly on error.
+    {
+        let file = LocalFile::new(false);
+        let mut input = vec![0xAAu8; 32];
+        // SAFETY: IOCTL code 0 is rejected synchronously by the OS; input contains plain bytes with no pointers.
+        let prepared =
+            unsafe { runtime.prepare_device_io_control(&file.resource, 0, &input, 64) }.unwrap();
+        input.fill(0);
+        assert_eq!(
+            runtime.capacity_usage(),
+            CapacityUsage {
+                operations: 1,
+                buffer_bytes: 96,
+            }
+        );
+        let (tx, rx) = channel();
+        let err = prepared.submit(302, tx).unwrap_err();
+        assert!(err.to_string().contains("DeviceIoControl"), "{err}");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        assert_idle(&runtime, &file.resource);
+    }
+
+    // WaitCommEvent creates a real manual-reset OVERLAPPED.hEvent (low bit 0), pins u32 mask
+    // storage, attaches hEvent to OVERLAPPED before dispatch, and closes hEvent cleanly on drop.
+    {
+        use windows::Win32::Foundation::{GetHandleInformation, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{ResetEvent, SetEvent, WaitForSingleObject};
+
+        let file = LocalFile::new(false);
+        let prepared = runtime.prepare_wait_comm_event(&file.resource).unwrap();
+        assert_eq!(
+            runtime.capacity_usage(),
+            CapacityUsage {
+                operations: 1,
+                buffer_bytes: 0,
+            }
+        );
+        assert!(file.resource.has_async_leases());
+
+        // Inspect the allocated manual-reset event and verify manual-reset semantics.
+        let prepared_event = match &prepared.storage.params {
+            IoParams::WaitCommEvent { event } => event.handle(),
+            _ => unreachable!("WaitCommEvent prepared params"),
+        };
+        assert!(!prepared_event.is_invalid());
+        assert_eq!((prepared_event.0 as usize) & 1, 0);
+        unsafe { SetEvent(prepared_event) }.unwrap();
+        // Two consecutive zero-timeout waits both observe WAIT_OBJECT_0 only on a manual-reset event.
+        assert_eq!(
+            unsafe { WaitForSingleObject(prepared_event, 0) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(
+            unsafe { WaitForSingleObject(prepared_event, 0) },
+            WAIT_OBJECT_0
+        );
+        unsafe { ResetEvent(prepared_event) }.unwrap();
+
+        drop(prepared);
+        assert_idle(&runtime, &file.resource);
+        // Dropping PreparedIo closed the manual-reset hEvent handle.
+        let mut flags = 0u32;
+        assert!(unsafe { GetHandleInformation(prepared_event, &mut flags) }.is_err());
+
+        // Submit WaitCommEvent and verify OVERLAPPED.hEvent is populated before kernel call
+        // and closed cleanly after synchronous failure retirement.
+        let observed_event = Arc::new(AtomicUsize::new(0));
+        let observed_for_hook = Arc::clone(&observed_event);
+        install_submit_hooks(
+            &runtime,
+            303,
+            None,
+            Some(Box::new(move |entry| {
+                let h_event = unsafe { (*entry.raw).overlapped.hEvent.0 as usize };
+                observed_for_hook.store(h_event, Ordering::SeqCst);
+            })),
+        );
+        let (tx, rx) = channel();
+        let err = runtime
+            .submit_wait_comm_event(&file.resource, 303, tx)
+            .unwrap_err();
+        assert!(err.to_string().contains("WaitCommEvent"), "{err}");
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
+        let h_event = observed_event.load(Ordering::SeqCst);
+        assert_ne!(
+            h_event, 0,
+            "WaitCommEvent must attach a non-null OVERLAPPED.hEvent"
+        );
+        assert_eq!(
+            h_event & 1,
+            0,
+            "OVERLAPPED.hEvent low bit must be 0 for IOCP delivery"
+        );
+        let mut flags = 0u32;
+        assert!(
+            unsafe { GetHandleInformation(HANDLE(h_event as *mut c_void), &mut flags) }.is_err(),
+            "OVERLAPPED.hEvent must be closed on operation retirement"
+        );
+        assert_idle(&runtime, &file.resource);
+    }
+}

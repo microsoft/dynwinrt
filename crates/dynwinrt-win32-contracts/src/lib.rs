@@ -240,6 +240,16 @@ pub enum Cleanup {
     CloseServiceHandle,
     CoTaskMemFree,
     CredFree,
+    CloseSocket,
+    FindClose,
+    DestroyWindow,
+    DestroyIcon,
+    DeleteObject,
+    #[serde(rename = "delete-dc")]
+    DeleteDC,
+    CertCloseStore,
+    UnmapViewOfFile,
+    NetApiBufferFree,
 }
 
 impl Cleanup {

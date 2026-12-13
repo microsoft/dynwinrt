@@ -214,17 +214,7 @@
               "const": "owned-return"
             },
             "cleanup": {
-              "enum": [
-                "none",
-                "close-handle",
-                "reg-close-key",
-                "local-free",
-                "global-free",
-                "free-library",
-                "close-service-handle",
-                "co-task-mem-free",
-                "cred-free"
-              ]
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
             }
           }
         },
@@ -258,17 +248,7 @@
               "maximum": 1023
             },
             "cleanup": {
-              "enum": [
-                "none",
-                "close-handle",
-                "reg-close-key",
-                "local-free",
-                "global-free",
-                "free-library",
-                "close-service-handle",
-                "co-task-mem-free",
-                "cred-free"
-              ]
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
             }
           }
         },
@@ -290,16 +270,47 @@
               "maximum": 1023
             },
             "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parameter",
+            "cleanup"
+          ],
+          "properties": {
+            "kind": {
+              "const": "borrowed-resource-input"
+            },
+            "parameter": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1023
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "status"
+          ],
+          "properties": {
+            "kind": {
+              "const": "return-status"
+            },
+            "status": {
               "enum": [
-                "none",
-                "close-handle",
-                "reg-close-key",
-                "local-free",
-                "global-free",
-                "free-library",
-                "close-service-handle",
-                "co-task-mem-free",
-                "cred-free"
+                "zero",
+                "signed-nonnegative"
               ]
             }
           }
@@ -452,6 +463,22 @@
                 "gdi-plus",
                 "media-foundation"
               ]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cleanup"
+          ],
+          "properties": {
+            "kind": {
+              "const": "managed-resource-cleanup"
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
             }
           }
         }
@@ -622,17 +649,7 @@
               "const": "owned-handle"
             },
             "cleanup": {
-              "enum": [
-                "none",
-                "close-handle",
-                "reg-close-key",
-                "local-free",
-                "global-free",
-                "free-library",
-                "close-service-handle",
-                "co-task-mem-free",
-                "cred-free"
-              ]
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
             }
           }
         },
@@ -884,6 +901,42 @@
         }
       }
     },
+    "handleCleanupPolicy": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cleanup"
+          ],
+          "properties": {
+            "kind": {
+              "const": "authoritative"
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cleanup"
+          ],
+          "properties": {
+            "kind": {
+              "const": "input-only"
+            },
+            "cleanup": {
+              "$ref": "call-contract.schema.json#/$defs/Cleanup"
+            }
+          }
+        }
+      ]
+    },
     "typeEntry": {
       "type": "object",
       "additionalProperties": false,
@@ -914,6 +967,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/typeMeaning"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "handleCleanup": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/handleCleanupPolicy"
             },
             {
               "type": "null"

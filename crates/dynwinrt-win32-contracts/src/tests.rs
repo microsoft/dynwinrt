@@ -289,3 +289,70 @@ fn aggregate_field_results_are_complete_and_versioned_separately_from_physical_i
         CURRENT_VERSION
     );
 }
+
+#[test]
+fn every_cleanup_variant_round_trips_exact_kebab_case_wire_names() {
+    for (cleanup, wire) in [
+        (Cleanup::None, "none"),
+        (Cleanup::CloseHandle, "close-handle"),
+        (Cleanup::RegCloseKey, "reg-close-key"),
+        (Cleanup::LocalFree, "local-free"),
+        (Cleanup::GlobalFree, "global-free"),
+        (Cleanup::FreeLibrary, "free-library"),
+        (Cleanup::CloseServiceHandle, "close-service-handle"),
+        (Cleanup::CoTaskMemFree, "co-task-mem-free"),
+        (Cleanup::CredFree, "cred-free"),
+        (Cleanup::CloseSocket, "close-socket"),
+        (Cleanup::FindClose, "find-close"),
+        (Cleanup::DestroyWindow, "destroy-window"),
+        (Cleanup::DestroyIcon, "destroy-icon"),
+        (Cleanup::DeleteObject, "delete-object"),
+        (Cleanup::DeleteDC, "delete-dc"),
+        (Cleanup::CertCloseStore, "cert-close-store"),
+        (Cleanup::UnmapViewOfFile, "unmap-view-of-file"),
+        (Cleanup::NetApiBufferFree, "net-api-buffer-free"),
+    ] {
+        let encoded = serde_json::to_string(&cleanup).unwrap();
+        assert_eq!(encoded, format!("\"{wire}\""));
+        let decoded: Cleanup = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, cleanup);
+        assert_eq!(cleanup.owns_resource(), cleanup != Cleanup::None);
+    }
+}
+
+#[test]
+fn return_valid_socket_accepts_zero_and_rejects_only_invalid_socket() {
+    let mut shape = registry_shape();
+    shape.return_type = Some(NativeType::Handle);
+    shape.return_cleanup = Cleanup::CloseSocket;
+    shape.success_rule = SuccessRule::ReturnValidSocket;
+
+    shape.pointer_width = 64;
+    assert!(shape.succeeds(0));
+    assert!(shape.succeeds(42));
+    assert!(shape.succeeds(u64::from(u32::MAX)));
+    assert!(!shape.succeeds(u64::MAX));
+
+    shape.pointer_width = 32;
+    assert!(shape.succeeds(0));
+    assert!(shape.succeeds(42));
+    assert!(!shape.succeeds(u64::from(u32::MAX)));
+    assert!(serde_json::from_str::<Cleanup>("\"delete-d-c\"").is_err());
+    let schema = schema();
+    let variants = schema["$defs"]["Cleanup"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(variants.contains(&"close-socket"));
+    assert!(variants.contains(&"find-close"));
+    assert!(variants.contains(&"destroy-window"));
+    assert!(variants.contains(&"destroy-icon"));
+    assert!(variants.contains(&"delete-object"));
+    assert!(variants.contains(&"delete-dc"));
+    assert!(variants.contains(&"cert-close-store"));
+    assert!(variants.contains(&"unmap-view-of-file"));
+    assert!(variants.contains(&"net-api-buffer-free"));
+    assert!(!variants.contains(&"delete-d-c"));
+}
