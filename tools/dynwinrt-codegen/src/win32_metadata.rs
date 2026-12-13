@@ -21,34 +21,48 @@ use crate::win32_contracts::{
     TypeMeaning, TypeSelector,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileTableCounts {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMetadataInfo {
+    modules: usize,
+    module_refs: usize,
     typedefs: usize,
     typerefs: usize,
     typespecs: usize,
     nested_classes: usize,
+    module_name: Option<String>,
+    assembly_name: Option<String>,
+    assembly_refs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TerminalResolutionScope {
+    SameFile(usize),
+    AssemblyRef(String),
+    ModuleRef(String),
+    Unverified,
 }
 
 struct MetadataContext {
     index: reader::Index,
     hashes: Vec<String>,
-    table_counts: Vec<FileTableCounts>,
+    files: Vec<FileMetadataInfo>,
     nested: HashMap<(usize, usize), Vec<usize>>,
     enclosing: HashMap<(usize, usize), usize>,
     type_hashes: RefCell<HashMap<(String, String), String>>,
 }
 
-/// Parses ECMA-335 `#~` table counts from a PE `.winmd` image while validating
-/// section-backed CLR metadata directory bounds and stream headers before
-/// `windows-metadata` parses the file.
+/// Validates PE section-backed CLR metadata directory bounds, stream headers,
+/// and exact cumulative `#~` table extents before `windows-metadata` parses
+/// the image, returning table counts and `Module`/`Assembly`/`AssemblyRef`
+/// identity facts needed for exact nested-type resolution.
 ///
 /// `windows-metadata 0.59.0`'s `reader::Index::new` reads `NestedClass` rows
 /// from `TypeDef::TABLE` instead of `NestedClass::TABLE` and omits the 1-based
-/// RID to 0-based row-index conversion, causing `Index::nested()` to return
-/// empty or wrong rows. In addition, `reader::File::new` panics on `#-`,
-/// unknown streams, or unsupported table bits; validating these up front
-/// ensures malformed metadata fails closed with an error instead of panicking.
-fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, String> {
+/// RID to 0-based row-index conversion, while `reader::File::new` panics on
+/// `#-`, unknown streams, or unsupported table bits and does not retain
+/// `Module`/`Assembly`/`AssemblyRef` names or verify cumulative `#~` table
+/// extents.
+fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let u16_at = |slice: &[u8], offset: usize| -> Option<u16> {
         let bytes = slice.get(offset..offset.checked_add(2)?)?;
         Some(u16::from_le_bytes([bytes[0], bytes[1]]))
@@ -62,6 +76,25 @@ fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, Strin
         Some(u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
+    };
+    let read_index = |slice: &[u8], offset: usize, width: usize| -> Option<usize> {
+        match width {
+            2 => u16_at(slice, offset).map(usize::from),
+            4 => u32_at(slice, offset).and_then(|v| usize::try_from(v).ok()),
+            _ => None,
+        }
+    };
+    let read_cstr = |heap: &[u8], offset: usize| -> Result<String, String> {
+        let tail = heap
+            .get(offset..)
+            .ok_or_else(|| "win32.metadata: string heap index out of bounds".to_string())?;
+        let nul = tail
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or_else(|| "win32.metadata: unterminated #Strings entry".to_string())?;
+        std::str::from_utf8(&tail[..nul])
+            .map(str::to_owned)
+            .map_err(|_| "win32.metadata: invalid UTF-8 in #Strings entry".to_string())
     };
     let err = |reason: &str| format!("win32.metadata: {reason}");
 
@@ -226,6 +259,8 @@ fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, Strin
         .ok_or_else(|| err("metadata header overflow"))?;
 
     let mut tables_stream: Option<(usize, usize)> = None;
+    let mut strings_stream: Option<(usize, usize)> = None;
+    let mut blobs_stream: Option<(usize, usize)> = None;
     for _ in 0..stream_count {
         let stream_offset = u32_at(md, cursor)
             .and_then(|value| usize::try_from(value).ok())
@@ -264,7 +299,20 @@ fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, Strin
             b"#-" => {
                 return Err(err("uncompressed #- metadata stream is unsupported"));
             }
-            b"#Strings" | b"#Blob" | b"#GUID" | b"#US" => {}
+            b"#Strings" => {
+                if strings_stream
+                    .replace((stream_offset, stream_len))
+                    .is_some()
+                {
+                    return Err(err("duplicate #Strings metadata stream"));
+                }
+            }
+            b"#Blob" => {
+                if blobs_stream.replace((stream_offset, stream_len)).is_some() {
+                    return Err(err("duplicate #Blob metadata stream"));
+                }
+            }
+            b"#GUID" | b"#US" => {}
             _ => {
                 return Err(err("unsupported metadata stream name"));
             }
@@ -286,15 +334,14 @@ fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, Strin
     if tables.len() < 24 {
         return Err(err("truncated #~ metadata table header"));
     }
+    let heap_sizes = tables[6];
+    let string_index_size = if (heap_sizes & 1) == 1 { 4 } else { 2 };
+    let guid_index_size = if ((heap_sizes >> 1) & 1) == 1 { 4 } else { 2 };
+    let blob_index_size = if ((heap_sizes >> 2) & 1) == 1 { 4 } else { 2 };
     let valid_bits = u64_at(tables, 8).ok_or_else(|| err("truncated #~ valid bitmask"))?;
     let mut row_cursor = 24usize;
-    let mut counts = FileTableCounts {
-        typedefs: 0,
-        typerefs: 0,
-        typespecs: 0,
-        nested_classes: 0,
-    };
-    for table_id in 0..64u32 {
+    let mut row_counts = [0usize; 64];
+    for table_id in 0..64usize {
         if (valid_bits >> table_id) & 1 == 0 {
             continue;
         }
@@ -318,43 +365,248 @@ fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Result<FileTableCounts, Strin
         row_cursor = row_cursor
             .checked_add(4)
             .ok_or_else(|| err("#~ table row-count cursor overflow"))?;
+        row_counts[table_id] = count;
+    }
+
+    // Validate exact cumulative byte extents for all present #~ tables
+    // (matching ECMA-335 II.22 and windows-metadata 0.59.0 reader::File::new).
+    let idx = |table_id: usize| -> usize {
+        if row_counts[table_id] < (1 << 16) {
+            2
+        } else {
+            4
+        }
+    };
+    let coded = |table_ids: &[usize], tag_bits: u32| -> usize {
+        let limit = 1usize << (16 - tag_bits);
+        if table_ids.iter().all(|&id| row_counts[id] < limit) {
+            2
+        } else {
+            4
+        }
+    };
+
+    let type_def_or_ref = coded(&[0x02, 0x01, 0x1B], 2);
+    let has_constant = coded(&[0x04, 0x08, 0x17], 2);
+    let has_field_marshal = coded(&[0x04, 0x08], 1);
+    let has_decl_security = coded(&[0x02, 0x06, 0x20], 2);
+    let member_ref_parent = coded(&[0x02, 0x01, 0x1A, 0x06, 0x1B], 3);
+    let has_semantics = coded(&[0x14, 0x17], 1);
+    let method_def_or_ref = coded(&[0x06, 0x0A], 1);
+    let member_forwarded = coded(&[0x04, 0x06], 1);
+    let implementation = coded(&[0x26, 0x23, 0x27], 2);
+    let custom_attribute_type = coded(&[0x06, 0x0A], 3);
+    let resolution_scope = coded(&[0x00, 0x1A, 0x23, 0x01], 2);
+    let type_or_method_def = coded(&[0x02, 0x06], 1);
+    let has_custom_attribute = coded(
+        &[
+            0x06, 0x04, 0x01, 0x02, 0x08, 0x09, 0x0A, 0x00, 0x17, 0x14, 0x11, 0x1A, 0x1B, 0x20,
+            0x23, 0x26, 0x27, 0x28, 0x2A, 0x2C, 0x2B,
+        ],
+        5,
+    );
+
+    let table_specs: [(usize, usize); 38] = [
+        (0x00, 2 + string_index_size + 3 * guid_index_size), // Module
+        (0x01, resolution_scope + 2 * string_index_size),    // TypeRef
+        (
+            0x02,
+            4 + 2 * string_index_size + type_def_or_ref + idx(0x04) + idx(0x06),
+        ), // TypeDef
+        (0x04, 2 + string_index_size + blob_index_size),     // Field
+        (
+            0x06,
+            4 + 2 + 2 + string_index_size + blob_index_size + idx(0x08),
+        ), // MethodDef
+        (0x08, 2 + 2 + string_index_size),                   // MethodParam
+        (0x09, idx(0x02) + type_def_or_ref),                 // InterfaceImpl
+        (
+            0x0A,
+            member_ref_parent + string_index_size + blob_index_size,
+        ), // MemberRef
+        (0x0B, 2 + has_constant + blob_index_size),          // Constant
+        (
+            0x0C,
+            has_custom_attribute + custom_attribute_type + blob_index_size,
+        ), // Attribute
+        (0x0D, has_field_marshal + blob_index_size),         // FieldMarshal
+        (0x0E, 2 + has_decl_security + blob_index_size),     // DeclSecurity
+        (0x0F, 2 + 4 + idx(0x02)),                           // ClassLayout
+        (0x10, 4 + idx(0x04)),                               // FieldLayout
+        (0x11, blob_index_size),                             // StandAloneSig
+        (0x12, idx(0x02) + idx(0x14)),                       // EventMap
+        (0x14, 2 + string_index_size + type_def_or_ref),     // Event
+        (0x15, idx(0x02) + idx(0x17)),                       // PropertyMap
+        (0x17, 2 + string_index_size + blob_index_size),     // Property
+        (0x18, 2 + idx(0x06) + has_semantics),               // MethodSemantics
+        (0x19, idx(0x02) + 2 * method_def_or_ref),           // MethodImpl
+        (0x1A, string_index_size),                           // ModuleRef
+        (0x1B, blob_index_size),                             // TypeSpec
+        (0x1C, 2 + member_forwarded + string_index_size + idx(0x1A)), // ImplMap
+        (0x1D, 4 + idx(0x04)),                               // FieldRVA
+        (0x20, 4 + 8 + 4 + blob_index_size + 2 * string_index_size), // Assembly
+        (0x21, 4),                                           // AssemblyProcessor
+        (0x22, 12),                                          // AssemblyOS
+        (
+            0x23,
+            8 + 4 + blob_index_size + 2 * string_index_size + blob_index_size,
+        ), // AssemblyRef
+        (0x24, 4 + idx(0x23)),                               // AssemblyRefProcessor
+        (0x25, 12 + idx(0x23)),                              // AssemblyRefOS
+        (0x26, 4 + string_index_size + blob_index_size),     // File
+        (0x27, 4 + 4 + 2 * string_index_size + implementation), // ExportedType
+        (0x28, 4 + 4 + string_index_size + implementation),  // ManifestResource
+        (0x29, 2 * idx(0x02)),                               // NestedClass
+        (0x2A, 2 + 2 + type_or_method_def + string_index_size), // GenericParam
+        (0x2B, method_def_or_ref + blob_index_size),         // MethodSpec
+        (0x2C, idx(0x2A) + type_def_or_ref),                 // GenericParamConstraint
+    ];
+
+    let mut table_cursor = row_cursor;
+    let mut module_table: Option<(usize, usize)> = None;
+    let mut assembly_table: Option<(usize, usize)> = None;
+    let mut assembly_ref_table: Option<(usize, usize)> = None;
+    for (table_id, row_width) in table_specs {
+        let count = row_counts[table_id];
+        if count == 0 {
+            continue;
+        }
+        let byte_len = count
+            .checked_mul(row_width)
+            .ok_or_else(|| err("#~ table byte length overflow"))?;
+        let table_end = table_cursor
+            .checked_add(byte_len)
+            .ok_or_else(|| err("#~ table extent overflow"))?;
+        if table_end > tables.len() {
+            return Err(format!(
+                "win32.metadata: truncated #~ table 0x{table_id:02x} (need {table_end} bytes, stream has {})",
+                tables.len()
+            ));
+        }
         match table_id {
-            0x01 => counts.typerefs = count,
-            0x02 => counts.typedefs = count,
-            0x1B => counts.typespecs = count,
-            0x29 => counts.nested_classes = count,
+            0x00 => module_table = Some((table_cursor, row_width)),
+            0x20 => assembly_table = Some((table_cursor, row_width)),
+            0x23 => assembly_ref_table = Some((table_cursor, row_width)),
             _ => {}
         }
+        table_cursor = table_end;
     }
-    let typedef_index_width = if counts.typedefs < (1 << 16) { 2 } else { 4 };
-    let nested_bytes = counts
-        .nested_classes
-        .checked_mul(typedef_index_width * 2)
-        .ok_or_else(|| err("NestedClass table byte length overflow"))?;
-    if nested_bytes > tables.len().saturating_sub(row_cursor) {
-        return Err(err("truncated #~ NestedClass table data"));
+
+    let strings_heap = match strings_stream {
+        Some((off, len)) => {
+            let slice = md
+                .get(off..off + len)
+                .ok_or_else(|| err("#Strings stream out of bounds"))?;
+            if slice.first() != Some(&0) {
+                return Err(err("#Strings heap must start with a NUL byte"));
+            }
+            Some(slice)
+        }
+        None => None,
+    };
+    let has_string_tables = [
+        0x00, 0x01, 0x02, 0x04, 0x06, 0x08, 0x0A, 0x14, 0x17, 0x1A, 0x1C, 0x20, 0x23, 0x26, 0x27,
+        0x28, 0x2A,
+    ]
+    .iter()
+    .any(|&id| row_counts[id] > 0);
+    if has_string_tables && strings_heap.is_none() {
+        return Err(err("missing #Strings metadata stream"));
     }
-    Ok(counts)
+    let has_blob_tables = [
+        0x04, 0x06, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x11, 0x17, 0x1B, 0x20, 0x23, 0x26, 0x2B,
+    ]
+    .iter()
+    .any(|&id| row_counts[id] > 0);
+    if has_blob_tables {
+        let Some((off, len)) = blobs_stream else {
+            return Err(err("missing #Blob metadata stream"));
+        };
+        let slice = md
+            .get(off..off + len)
+            .ok_or_else(|| err("#Blob stream out of bounds"))?;
+        if slice.is_empty() {
+            return Err(err("empty #Blob metadata stream"));
+        }
+    }
+
+    let module_name = if let (Some((offset, _)), Some(heap)) = (module_table, strings_heap) {
+        let name_idx = read_index(tables, offset + 2, string_index_size)
+            .ok_or_else(|| err("truncated Module.Name index"))?;
+        let name = read_cstr(heap, name_idx)?;
+        (!name.is_empty()).then_some(name)
+    } else {
+        None
+    };
+
+    let assembly_name = if let (Some((offset, _)), Some(heap)) = (assembly_table, strings_heap) {
+        let name_idx = read_index(tables, offset + 16 + blob_index_size, string_index_size)
+            .ok_or_else(|| err("truncated Assembly.Name index"))?;
+        let name = read_cstr(heap, name_idx)?;
+        (!name.is_empty()).then_some(name)
+    } else {
+        None
+    };
+
+    let mut assembly_refs = Vec::with_capacity(row_counts[0x23]);
+    if let (Some((offset, width)), Some(heap)) = (assembly_ref_table, strings_heap) {
+        for row in 0..row_counts[0x23] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 12 + blob_index_size, string_index_size)
+                .ok_or_else(|| err("truncated AssemblyRef.Name index"))?;
+            assembly_refs.push(read_cstr(heap, name_idx)?);
+        }
+    }
+
+    Ok(FileMetadataInfo {
+        modules: row_counts[0x00],
+        module_refs: row_counts[0x1A],
+        typedefs: row_counts[0x02],
+        typerefs: row_counts[0x01],
+        typespecs: row_counts[0x1B],
+        nested_classes: row_counts[0x29],
+        module_name,
+        assembly_name,
+        assembly_refs,
+    })
 }
 
-fn load_metadata_index(
-    paths: &str,
-    mut inspect_bytes: impl FnMut(&[u8]) -> Result<(), String>,
-) -> Result<reader::Index, String> {
-    let mut files = Vec::new();
+fn read_metadata_files(paths: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut raw_files = Vec::new();
     for path in paths.split(';').filter(|path| !path.is_empty()) {
         let bytes =
             std::fs::read(path).map_err(|error| format!("win32.metadata: {path}: {error}"))?;
-        inspect_bytes(&bytes)?;
-        files.push(
-            reader::File::new(bytes)
-                .ok_or_else(|| format!("win32.metadata: invalid file {path}"))?,
-        );
+        raw_files.push((path.to_string(), bytes));
     }
-    if files.is_empty() {
+    if raw_files.is_empty() {
         return Err("win32.metadata: no files supplied".into());
     }
-    Ok(reader::Index::new(files))
+    Ok(raw_files)
+}
+
+fn load_validated_index(
+    raw_files: Vec<(String, Vec<u8>)>,
+    compute_hashes: bool,
+) -> Result<(reader::Index, Vec<String>, Vec<FileMetadataInfo>), String> {
+    if raw_files.is_empty() {
+        return Err("win32.metadata: no files supplied".into());
+    }
+    let mut hashes = Vec::with_capacity(if compute_hashes { raw_files.len() } else { 0 });
+    let mut infos = Vec::with_capacity(raw_files.len());
+    let mut files = Vec::with_capacity(raw_files.len());
+    for (label, bytes) in raw_files {
+        let info = parse_pe_metadata_info(&bytes)
+            .map_err(|reason| format!("win32.metadata: invalid file {label}: {reason}"))?;
+        if compute_hashes {
+            hashes.push(win32_contracts::sha256(&bytes));
+        }
+        files.push(
+            reader::File::new(bytes)
+                .ok_or_else(|| format!("win32.metadata: invalid file {label}"))?,
+        );
+        infos.push(info);
+    }
+    Ok((reader::Index::new(files), hashes, infos))
 }
 
 /// A lazy, command-scoped index for native-domain routing. Presence queries do
@@ -375,7 +627,8 @@ impl<'a> FlatFunctionIndex<'a> {
         class_name: &str,
     ) -> Result<bool, String> {
         if self.index.is_none() {
-            self.index = Some(load_metadata_index(self.paths, |_| Ok(()))?);
+            let (index, _, _) = load_validated_index(read_metadata_files(self.paths)?, false)?;
+            self.index = Some(index);
         }
         Ok(self
             .index
@@ -398,44 +651,31 @@ impl Deref for MetadataContext {
 }
 
 impl MetadataContext {
+    #[cfg(test)]
     fn from_bytes(raw_files: Vec<Vec<u8>>) -> Result<Self, String> {
-        if raw_files.is_empty() {
-            return Err("win32.metadata: no files supplied".into());
-        }
-        let mut hashes = Vec::with_capacity(raw_files.len());
-        let mut table_counts = Vec::with_capacity(raw_files.len());
-        let mut files = Vec::with_capacity(raw_files.len());
-        for bytes in raw_files {
-            hashes.push(win32_contracts::sha256(&bytes));
-            table_counts.push(parse_pe_metadata_table_counts(&bytes)?);
-            files.push(
-                reader::File::new(bytes)
-                    .ok_or_else(|| "win32.metadata: invalid PE metadata file".to_string())?,
-            );
-        }
-        let index = reader::Index::new(files);
-        Self::build(index, hashes, table_counts)
+        let labeled = raw_files
+            .into_iter()
+            .enumerate()
+            .map(|(index, bytes)| (format!("<memory:{index}>"), bytes))
+            .collect();
+        let (index, hashes, files) = load_validated_index(labeled, true)?;
+        Self::build(index, hashes, files)
     }
 
     fn load(paths: &str) -> Result<Self, String> {
-        let mut raw_files = Vec::new();
-        for path in paths.split(';').filter(|path| !path.is_empty()) {
-            let bytes =
-                std::fs::read(path).map_err(|error| format!("win32.metadata: {path}: {error}"))?;
-            raw_files.push(bytes);
-        }
-        Self::from_bytes(raw_files)
+        let (index, hashes, files) = load_validated_index(read_metadata_files(paths)?, true)?;
+        Self::build(index, hashes, files)
     }
 
     fn build(
         index: reader::Index,
         hashes: Vec<String>,
-        table_counts: Vec<FileTableCounts>,
+        files: Vec<FileMetadataInfo>,
     ) -> Result<Self, String> {
         let mut nested = HashMap::<(usize, usize), Vec<usize>>::new();
         let mut enclosing = HashMap::<(usize, usize), usize>::new();
-        for (file_pos, counts) in table_counts.iter().enumerate() {
-            for row_pos in 0..counts.nested_classes {
+        for (file_pos, info) in files.iter().enumerate() {
+            for row_pos in 0..info.nested_classes {
                 let entry = reader::NestedClass::from_row(reader::Row {
                     index: &index,
                     file: file_pos,
@@ -444,13 +684,13 @@ impl MetadataContext {
                 let inner_rid = entry.usize(0);
                 let outer_rid = entry.usize(1);
                 if inner_rid == 0
-                    || inner_rid > counts.typedefs
+                    || inner_rid > info.typedefs
                     || outer_rid == 0
-                    || outer_rid > counts.typedefs
+                    || outer_rid > info.typedefs
                 {
                     return Err(format!(
                         "win32.metadata: malformed NestedClass row {row_pos} in file {file_pos} (inner={inner_rid}, outer={outer_rid}, typedefs={})",
-                        counts.typedefs
+                        info.typedefs
                     ));
                 }
                 let inner_pos = inner_rid - 1;
@@ -487,7 +727,7 @@ impl MetadataContext {
         Ok(Self {
             index,
             hashes,
-            table_counts,
+            files,
             nested,
             enclosing,
             type_hashes: RefCell::new(HashMap::new()),
@@ -540,8 +780,8 @@ impl MetadataContext {
         file_pos: usize,
         coded: usize,
     ) -> Result<reader::TypeDefOrRef<'a>, String> {
-        let counts = self
-            .table_counts
+        let info = self
+            .files
             .get(file_pos)
             .ok_or_else(|| "win32.metadata: invalid metadata file index".to_string())?;
         let tag = coded & 0b11;
@@ -556,13 +796,13 @@ impl MetadataContext {
             pos,
         };
         match tag {
-            0 if pos < counts.typedefs => Ok(reader::TypeDefOrRef::TypeDef(
+            0 if pos < info.typedefs => Ok(reader::TypeDefOrRef::TypeDef(
                 reader::TypeDef::from_row(row),
             )),
-            1 if pos < counts.typerefs => Ok(reader::TypeDefOrRef::TypeRef(
+            1 if pos < info.typerefs => Ok(reader::TypeDefOrRef::TypeRef(
                 reader::TypeRef::from_row(row),
             )),
-            2 if pos < counts.typespecs => Ok(reader::TypeDefOrRef::TypeSpec(
+            2 if pos < info.typespecs => Ok(reader::TypeDefOrRef::TypeSpec(
                 reader::TypeSpec::from_row(row),
             )),
             _ => Err(format!(
@@ -572,49 +812,108 @@ impl MetadataContext {
     }
 
     /// Walks a `TypeRef`'s `ResolutionScope::TypeRef` chain from outermost
-    /// enclosing type to `leaf`, returning `[outer, ..., leaf]`.
+    /// enclosing type to `leaf`, returning `(terminal_scope, [outer, ..., leaf])`.
     fn type_ref_chain<'a>(
         &'a self,
         leaf: reader::TypeRef<'a>,
-    ) -> Result<Vec<reader::TypeRef<'a>>, String> {
+    ) -> Result<(TerminalResolutionScope, Vec<reader::TypeRef<'a>>), String> {
         let file_pos = leaf.to_row().file;
-        let counts = self
-            .table_counts
+        let info = self
+            .files
             .get(file_pos)
             .ok_or_else(|| "win32.metadata: invalid metadata file index".to_string())?;
         let mut chain = vec![leaf];
         let mut visited = HashSet::from([leaf.pos()]);
         let mut current = leaf;
-        loop {
+        let terminal_scope = loop {
             let scope_code = current.usize(0);
             if scope_code == 0 {
-                break;
+                break TerminalResolutionScope::Unverified;
             }
             let tag = scope_code & 0b11;
             let rid = scope_code >> 2;
-            if tag != 3 {
-                // Module (0), ModuleRef (1), or AssemblyRef (2): `current` is the outermost TypeRef.
-                break;
+            match tag {
+                0 => {
+                    // ResolutionScope::Module -> root TypeDef must live in this exact .winmd file.
+                    if rid == 0 || rid > info.modules {
+                        return Err(format!(
+                            "win32.metadata: malformed Module ResolutionScope RID {rid}"
+                        ));
+                    }
+                    break TerminalResolutionScope::SameFile(file_pos);
+                }
+                1 => {
+                    // ResolutionScope::ModuleRef -> root TypeDef must live in a loaded .winmd whose Module.Name matches.
+                    if rid == 0 || rid > info.module_refs {
+                        return Err(format!(
+                            "win32.metadata: malformed ModuleRef ResolutionScope RID {rid}"
+                        ));
+                    }
+                    let module_ref = reader::ModuleRef::from_row(reader::Row {
+                        index: &self.index,
+                        file: file_pos,
+                        pos: rid - 1,
+                    });
+                    let name = module_ref.name();
+                    if name.is_empty() {
+                        break TerminalResolutionScope::Unverified;
+                    }
+                    break TerminalResolutionScope::ModuleRef(name.to_owned());
+                }
+                2 => {
+                    // ResolutionScope::AssemblyRef -> root TypeDef must live in a loaded .winmd whose Assembly.Name matches.
+                    let Some(name) = rid
+                        .checked_sub(1)
+                        .and_then(|pos| info.assembly_refs.get(pos))
+                    else {
+                        return Err(format!(
+                            "win32.metadata: malformed AssemblyRef ResolutionScope RID {rid}"
+                        ));
+                    };
+                    if name.is_empty() {
+                        break TerminalResolutionScope::Unverified;
+                    }
+                    break TerminalResolutionScope::AssemblyRef(name.clone());
+                }
+                3 => {
+                    if rid == 0 || rid > info.typerefs {
+                        return Err(format!(
+                            "win32.metadata: malformed TypeRef ResolutionScope RID {rid}"
+                        ));
+                    }
+                    let parent_pos = rid - 1;
+                    if !visited.insert(parent_pos) {
+                        return Err("win32.metadata: cyclic TypeRef ResolutionScope chain".into());
+                    }
+                    let parent = reader::TypeRef::from_row(reader::Row {
+                        index: &self.index,
+                        file: file_pos,
+                        pos: parent_pos,
+                    });
+                    chain.push(parent);
+                    current = parent;
+                }
+                _ => unreachable!("2-bit ResolutionScope tag"),
             }
-            if rid == 0 || rid > counts.typerefs {
-                return Err(format!(
-                    "win32.metadata: malformed TypeRef ResolutionScope RID {rid}"
-                ));
-            }
-            let parent_pos = rid - 1;
-            if !visited.insert(parent_pos) {
-                return Err("win32.metadata: cyclic TypeRef ResolutionScope chain".into());
-            }
-            let parent = reader::TypeRef::from_row(reader::Row {
-                index: &self.index,
-                file: file_pos,
-                pos: parent_pos,
-            });
-            chain.push(parent);
-            current = parent;
-        }
+        };
         chain.reverse();
-        Ok(chain)
+        Ok((terminal_scope, chain))
+    }
+
+    fn file_matches_scope(&self, file_pos: usize, scope: &TerminalResolutionScope) -> bool {
+        let Some(info) = self.files.get(file_pos) else {
+            return false;
+        };
+        match scope {
+            TerminalResolutionScope::SameFile(expected) => file_pos == *expected,
+            TerminalResolutionScope::AssemblyRef(expected) => {
+                info.assembly_name.as_deref() == Some(expected.as_str())
+            }
+            TerminalResolutionScope::ModuleRef(expected) => {
+                info.module_name.as_deref() == Some(expected.as_str())
+            }
+            TerminalResolutionScope::Unverified => false,
+        }
     }
 
     fn type_entry(
@@ -1687,7 +1986,7 @@ fn map_named(
                 map_named(index, target.namespace(), target.name(), layout_stack)
             }
             reader::TypeDefOrRef::TypeRef(type_ref) => {
-                let ref_chain = match index.type_ref_chain(type_ref) {
+                let (terminal_scope, ref_chain) = match index.type_ref_chain(type_ref) {
                     Ok(chain) => chain,
                     Err(reason) => return raw_base(RawBaseType::Unknown(reason)),
                 };
@@ -1702,8 +2001,13 @@ fn map_named(
                 if path.len() == 1 {
                     return map_named(index, root_namespace, path[0], layout_stack);
                 }
+                if matches!(terminal_scope, TerminalResolutionScope::Unverified) {
+                    return named(root_namespace, &path.join("+"), RawNamedKind::Unknown);
+                }
                 let mut resolved = Vec::new();
-                for root_def in index.get(root_namespace, path[0]) {
+                for root_def in index.get(root_namespace, path[0]).filter(|root_def| {
+                    index.file_matches_scope(root_def.to_row().file, &terminal_scope)
+                }) {
                     let mut current = root_def;
                     let mut chain = vec![root_def];
                     let mut matched = true;
@@ -1738,6 +2042,8 @@ fn map_named(
                 match resolved.as_slice() {
                     [] => {
                         if path.len() == 2
+                            && index
+                                .file_matches_scope(enclosing_root.to_row().file, &terminal_scope)
                             && enclosing_root.namespace() == root_namespace
                             && enclosing_root.name() == path[0]
                             && let Some(known) = contract_anonymous_layout(
@@ -2501,6 +2807,10 @@ mod tests {
     struct WinmdFixture {
         strings: Vec<u8>,
         blobs: Vec<u8>,
+        module_name: u16,
+        assembly_name: Option<u16>,
+        module_refs: Vec<u16>,
+        assembly_refs: Vec<u16>,
         type_refs: Vec<(u16, u16, u16)>,
         type_defs: Vec<(u32, u16, u16, u16, u16, u16)>,
         fields: Vec<(u16, u16, u16)>,
@@ -2512,6 +2822,10 @@ mod tests {
             let mut fixture = Self {
                 strings: vec![0],
                 blobs: vec![0],
+                module_name: 0,
+                assembly_name: None,
+                module_refs: Vec::new(),
+                assembly_refs: Vec::new(),
                 type_refs: Vec::new(),
                 type_defs: Vec::new(),
                 fields: Vec::new(),
@@ -2520,6 +2834,26 @@ mod tests {
             let module_name = fixture.add_string("<Module>");
             fixture.type_defs.push((0, module_name, 0, 0, 1, 1));
             fixture
+        }
+
+        fn set_module_name(&mut self, name: &str) {
+            self.module_name = self.add_string(name);
+        }
+
+        fn set_assembly_name(&mut self, name: &str) {
+            self.assembly_name = Some(self.add_string(name));
+        }
+
+        fn add_module_ref(&mut self, name: &str) -> u16 {
+            let nm = self.add_string(name);
+            self.module_refs.push(nm);
+            self.module_refs.len() as u16
+        }
+
+        fn add_assembly_ref(&mut self, name: &str) -> u16 {
+            let nm = self.add_string(name);
+            self.assembly_refs.push(nm);
+            self.assembly_refs.len() as u16
         }
 
         fn add_string(&mut self, value: &str) -> u16 {
@@ -2584,6 +2918,18 @@ mod tests {
             code as u8
         }
 
+        fn encode_scope_module(rid: u16) -> u16 {
+            (rid << 2) | 0
+        }
+
+        fn encode_scope_moduleref(rid: u16) -> u16 {
+            (rid << 2) | 1
+        }
+
+        fn encode_scope_assemblyref(rid: u16) -> u16 {
+            (rid << 2) | 2
+        }
+
         fn encode_scope_typeref(rid: u16) -> u16 {
             (rid << 2) | 3
         }
@@ -2599,6 +2945,15 @@ mod tests {
             }
             if !self.fields.is_empty() {
                 valid |= 1u64 << 0x04;
+            }
+            if !self.module_refs.is_empty() {
+                valid |= 1u64 << 0x1A;
+            }
+            if self.assembly_name.is_some() {
+                valid |= 1u64 << 0x20;
+            }
+            if !self.assembly_refs.is_empty() {
+                valid |= 1u64 << 0x23;
             }
             if !self.nested_classes.is_empty() {
                 valid |= 1u64 << 0x29;
@@ -2623,13 +2978,22 @@ mod tests {
             if !self.fields.is_empty() {
                 out.extend_from_slice(&(self.fields.len() as u32).to_le_bytes());
             }
+            if !self.module_refs.is_empty() {
+                out.extend_from_slice(&(self.module_refs.len() as u32).to_le_bytes());
+            }
+            if self.assembly_name.is_some() {
+                out.extend_from_slice(&1u32.to_le_bytes());
+            }
+            if !self.assembly_refs.is_empty() {
+                out.extend_from_slice(&(self.assembly_refs.len() as u32).to_le_bytes());
+            }
             if !self.nested_classes.is_empty() {
                 out.extend_from_slice(&(self.nested_classes.len() as u32).to_le_bytes());
             }
 
-            // Module row (10 bytes).
+            // Module row (10 bytes): Generation(2), Name(2), Mvid(2), EncId(2), EncBaseId(2).
             out.extend_from_slice(&0u16.to_le_bytes());
-            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&self.module_name.to_le_bytes());
             out.extend_from_slice(&1u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
@@ -2654,6 +3018,28 @@ mod tests {
                 out.extend_from_slice(&flags.to_le_bytes());
                 out.extend_from_slice(&name.to_le_bytes());
                 out.extend_from_slice(&sig.to_le_bytes());
+            }
+            // ModuleRef rows (2 bytes each).
+            for &name in &self.module_refs {
+                out.extend_from_slice(&name.to_le_bytes());
+            }
+            // Assembly row (22 bytes: HashAlgId(4), Version(8), Flags(4), PublicKey(2), Name(2), Culture(2)).
+            if let Some(name) = self.assembly_name {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&[0u8; 8]);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+            }
+            // AssemblyRef rows (20 bytes: Version(8), Flags(4), PublicKeyOrToken(2), Name(2), Culture(2), HashValue(2)).
+            for &name in &self.assembly_refs {
+                out.extend_from_slice(&[0u8; 8]);
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&name.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
             }
             // NestedClass rows.
             for &(inner, outer) in &self.nested_classes {
@@ -2758,7 +3144,8 @@ mod tests {
         let mut fixture = WinmdFixture::new();
         let value_type_ref = fixture.add_type_ref(0, "System", "ValueType");
         let extends_value_type = (value_type_ref << 2) | 1;
-        let outer_ref = fixture.add_type_ref(0, "Test", "Outer");
+        let same_module = WinmdFixture::encode_scope_module(1);
+        let outer_ref = fixture.add_type_ref(same_module, "Test", "Outer");
         let outer_union_ref = fixture.add_type_ref(
             WinmdFixture::encode_scope_typeref(outer_ref),
             "",
@@ -2772,7 +3159,7 @@ mod tests {
             "_Anonymous_e__Union",
         );
 
-        let amb_outer_ref = fixture.add_type_ref(0, "Test", "AmbiguousOuter");
+        let amb_outer_ref = fixture.add_type_ref(same_module, "Test", "AmbiguousOuter");
         let amb_dup_ref =
             fixture.add_type_ref(WinmdFixture::encode_scope_typeref(amb_outer_ref), "", "Dup");
 
@@ -2982,15 +3369,143 @@ mod tests {
     }
 
     #[test]
+    fn nested_typeref_enforces_terminal_resolution_scope_across_loaded_winmds() {
+        let seq_public = 0x0000_0009u32;
+        let seq_nested = 0x0000_000Au32;
+
+        // File B ("OtherAsm" / "Other.winmd") defines Test.Target + Test.Target+_Inner.
+        let mut other = WinmdFixture::new();
+        other.set_module_name("Other.winmd");
+        other.set_assembly_name("OtherAsm");
+        let other_vt = other.add_type_ref(0, "System", "ValueType");
+        let other_ext = (other_vt << 2) | 1;
+        let target_rid = other.add_type_def(seq_public, "Test", "Target", other_ext, &[]);
+        let inner_rid = other.add_type_def(
+            seq_nested,
+            "",
+            "_Inner",
+            other_ext,
+            &[("from_other", vec![0x06, 0x0B])], // U64
+        );
+        other.add_nested(inner_rid, target_rid);
+
+        // File A ("CallerAsm" / "Caller.winmd") references Test.Target+_Inner via six
+        // different terminal ResolutionScopes.
+        let mut caller = WinmdFixture::new();
+        caller.set_module_name("Caller.winmd");
+        caller.set_assembly_name("CallerAsm");
+        let missing_asm = caller.add_assembly_ref("MissingAsm");
+        let matching_asm = caller.add_assembly_ref("OtherAsm");
+        let missing_mod = caller.add_module_ref("Missing.winmd");
+        let matching_mod = caller.add_module_ref("Other.winmd");
+        let caller_vt = caller.add_type_ref(0, "System", "ValueType");
+        let caller_ext = (caller_vt << 2) | 1;
+
+        let make_nested_ref = |fixture: &mut WinmdFixture, scope: u16| -> Vec<u8> {
+            let outer = fixture.add_type_ref(scope, "Test", "Target");
+            let leaf =
+                fixture.add_type_ref(WinmdFixture::encode_scope_typeref(outer), "", "_Inner");
+            vec![0x06, 0x11, WinmdFixture::encode_typedef_or_ref_ref(leaf)]
+        };
+        let sig_missing_asm = make_nested_ref(
+            &mut caller,
+            WinmdFixture::encode_scope_assemblyref(missing_asm),
+        );
+        let sig_matching_asm = make_nested_ref(
+            &mut caller,
+            WinmdFixture::encode_scope_assemblyref(matching_asm),
+        );
+        let sig_missing_mod = make_nested_ref(
+            &mut caller,
+            WinmdFixture::encode_scope_moduleref(missing_mod),
+        );
+        let sig_matching_mod = make_nested_ref(
+            &mut caller,
+            WinmdFixture::encode_scope_moduleref(matching_mod),
+        );
+        let sig_same_file = make_nested_ref(&mut caller, WinmdFixture::encode_scope_module(1));
+        let sig_null_scope = make_nested_ref(&mut caller, 0);
+
+        caller.add_type_def(
+            seq_public,
+            "Test",
+            "Caller",
+            caller_ext,
+            &[
+                ("missing_asm", sig_missing_asm),
+                ("matching_asm", sig_matching_asm),
+                ("missing_mod", sig_missing_mod),
+                ("matching_mod", sig_matching_mod),
+                ("same_file", sig_same_file),
+                ("null_scope", sig_null_scope),
+            ],
+        );
+
+        let context =
+            MetadataContext::from_bytes(vec![caller.build_pe(), other.build_pe()]).unwrap();
+        let mapped = map_named(&context, "Test", "Caller", &mut Vec::new());
+        let RawBaseType::Named {
+            kind: RawNamedKind::NativeStruct { layout },
+            ..
+        } = mapped.base
+        else {
+            panic!("Test.Caller must parse as NativeStruct");
+        };
+        let fields = &layout.variants[0].fields;
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|candidate| candidate.name == name)
+                .unwrap_or_else(|| panic!("missing field {name}"))
+        };
+
+        // Absent AssemblyRef, absent ModuleRef, same-file Module (when target is in File B),
+        // and null ResolutionScope MUST all fail closed instead of matching File B.
+        for name in ["missing_asm", "missing_mod", "same_file", "null_scope"] {
+            assert!(
+                matches!(
+                    field(name).typ.base,
+                    RawBaseType::Named {
+                        kind: RawNamedKind::Unknown,
+                        ..
+                    }
+                ),
+                "{name} must fail closed, got {:?}",
+                field(name).typ
+            );
+        }
+
+        // Exact matching AssemblyRef ("OtherAsm") and ModuleRef ("Other.winmd") resolve cleanly.
+        for name in ["matching_asm", "matching_mod"] {
+            assert!(
+                matches!(
+                    &field(name).typ.base,
+                    RawBaseType::Named {
+                        namespace,
+                        name: resolved_name,
+                        kind: RawNamedKind::NativeStruct { layout },
+                    } if namespace == "Test"
+                        && resolved_name == "Target+_Inner"
+                        && layout.variants[0].fields.len() == 1
+                        && layout.variants[0].fields[0].name == "from_other"
+                        && layout.variants[0].fields[0].typ.base == RawBaseType::Scalar(RawScalar::U64)
+                ),
+                "{name} must resolve to File B's Test.Target+_Inner, got {:?}",
+                field(name).typ
+            );
+        }
+    }
+
+    #[test]
     fn pe_metadata_table_count_parser_rejects_malformed_inputs_without_panicking() {
-        assert!(parse_pe_metadata_table_counts(&[]).is_err());
-        assert!(parse_pe_metadata_table_counts(b"MZ").is_err());
-        assert!(parse_pe_metadata_table_counts(&vec![0u8; 256]).is_err());
+        assert!(parse_pe_metadata_info(&[]).is_err());
+        assert!(parse_pe_metadata_info(b"MZ").is_err());
+        assert!(parse_pe_metadata_info(&vec![0u8; 256]).is_err());
         let mut fake_mz = vec![0u8; 128];
         fake_mz[0] = b'M';
         fake_mz[1] = b'Z';
         fake_mz[0x3C..0x40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        assert!(parse_pe_metadata_table_counts(&fake_mz).is_err());
+        assert!(parse_pe_metadata_info(&fake_mz).is_err());
 
         let base = WinmdFixture::new();
         let tables = base.build_tables_stream();
@@ -3002,7 +3517,9 @@ mod tests {
             (b"#Blob", vec![0u8; 4]),
             (b"#GUID", vec![0u8; 16]),
         ]);
-        let err = MetadataContext::from_bytes(vec![minus_pe]).err().unwrap();
+        let err = MetadataContext::from_bytes(vec![minus_pe.clone()])
+            .err()
+            .unwrap();
         assert!(err.contains("#-"), "{err}");
 
         // 2. Duplicate `#~` streams are rejected cleanly.
@@ -3016,7 +3533,7 @@ mod tests {
         let err = MetadataContext::from_bytes(vec![dup_pe]).err().unwrap();
         assert!(err.contains("duplicate #~"), "{err}");
 
-        // 3. Truncated `#~` stream is rejected cleanly.
+        // 3. Truncated `#~` header is rejected cleanly.
         let trunc_pe = WinmdFixture::build_pe_with_streams(&[
             (b"#~", tables[..16].to_vec()),
             (b"#Strings", vec![0u8; 4]),
@@ -3025,6 +3542,57 @@ mod tests {
         ]);
         let err = MetadataContext::from_bytes(vec![trunc_pe]).err().unwrap();
         assert!(err.contains("truncated #~"), "{err}");
+
+        // 4. Truncated TypeDef table with 0 NestedClass rows fails closed in BOTH
+        //    MetadataContext and FlatFunctionIndex (shared validated intake).
+        let mut with_typedefs = WinmdFixture::new();
+        let vt = with_typedefs.add_type_ref(0, "System", "ValueType");
+        let ext = (vt << 2) | 1;
+        with_typedefs.add_type_def(0x09, "Test", "TruncatedA", ext, &[]);
+        with_typedefs.add_type_def(0x09, "Test", "TruncatedB", ext, &[]);
+        let full_tables = with_typedefs.build_tables_stream();
+        // Keep the 24-byte header + 12-byte row-count array + Module(10) + TypeRef(6),
+        // then cut off mid-TypeDef table (3 TypeDef rows need 42 bytes, leave only 12).
+        let truncated_typedef_tables = full_tables[..(24 + 12 + 10 + 6 + 12)].to_vec();
+        let mut strings = with_typedefs.strings.clone();
+        while strings.len() % 4 != 0 {
+            strings.push(0);
+        }
+        let truncated_typedef_pe = WinmdFixture::build_pe_with_streams(&[
+            (b"#~", truncated_typedef_tables),
+            (b"#Strings", strings),
+            (b"#Blob", vec![0u8; 4]),
+            (b"#GUID", vec![0u8; 16]),
+        ]);
+        let err = MetadataContext::from_bytes(vec![truncated_typedef_pe.clone()])
+            .err()
+            .unwrap();
+        assert!(err.contains("truncated #~ table 0x02"), "{err}");
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "dynwinrt-win32-truncated-typedef-{}.winmd",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, &truncated_typedef_pe).unwrap();
+        let routing_err = FlatFunctionIndex::new(temp_path.to_str().unwrap())
+            .has_flat_functions("Test", "TruncatedA")
+            .unwrap_err();
+        let _ = std::fs::remove_file(&temp_path);
+        assert!(
+            routing_err.contains("truncated #~ table 0x02"),
+            "{routing_err}"
+        );
+
+        let minus_path = std::env::temp_dir().join(format!(
+            "dynwinrt-win32-uncompressed-minus-{}.winmd",
+            std::process::id()
+        ));
+        std::fs::write(&minus_path, &minus_pe).unwrap();
+        let minus_routing_err = FlatFunctionIndex::new(minus_path.to_str().unwrap())
+            .has_flat_functions("Test", "Apis")
+            .unwrap_err();
+        let _ = std::fs::remove_file(&minus_path);
+        assert!(minus_routing_err.contains("#-"), "{minus_routing_err}");
 
         // 4. Out-of-bounds stream extent exceeding CLR metadata directory size is rejected.
         let mut oob_stream = base.build_pe();
