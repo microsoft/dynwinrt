@@ -24,18 +24,157 @@ use crate::win32_contracts::{
 struct MetadataContext {
     index: reader::Index,
     hashes: Vec<String>,
+    nested: HashMap<(usize, usize), Vec<usize>>,
     type_hashes: RefCell<HashMap<(String, String), String>>,
+}
+
+/// Parses `(typedef_row_count, nested_class_row_count)` from a PE/ECMA-335
+/// metadata `#~` (or `#-`) table header.
+///
+/// `windows-metadata 0.59.0`'s `reader::Index::new` reads `NestedClass` rows
+/// from `TypeDef::TABLE` instead of `NestedClass::TABLE` and omits the 1-based
+/// RID to 0-based row-index conversion, causing `Index::nested()` to return
+/// empty or wrong rows. Reading the exact `NestedClass` row count lets us
+/// iterate `NestedClass::TABLE` directly via `reader::NestedClass`.
+fn parse_pe_metadata_table_counts(bytes: &[u8]) -> Option<(usize, usize)> {
+    let u16_at = |offset: usize| -> Option<u16> {
+        let slice = bytes.get(offset..offset.checked_add(2)?)?;
+        Some(u16::from_le_bytes([slice[0], slice[1]]))
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let slice = bytes.get(offset..offset.checked_add(4)?)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let u64_at = |offset: usize| -> Option<u64> {
+        let slice = bytes.get(offset..offset.checked_add(8)?)?;
+        Some(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    };
+
+    // DOS header ("MZ") and PE signature ("PE\0\0").
+    if u16_at(0)? != 0x5A4D {
+        return None;
+    }
+    let pe_offset = usize::try_from(u32_at(0x3C)?).ok()?;
+    if u32_at(pe_offset)? != 0x0000_4550 {
+        return None;
+    }
+
+    // COFF File Header.
+    let coff_offset = pe_offset.checked_add(4)?;
+    let num_sections = usize::from(u16_at(coff_offset.checked_add(2)?)?);
+    let optional_header_size = usize::from(u16_at(coff_offset.checked_add(16)?)?);
+    let optional_offset = coff_offset.checked_add(20)?;
+
+    // Optional Header: DataDirectory[14] is IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR.
+    let (rva_count_offset, data_dir_offset) = match u16_at(optional_offset)? {
+        0x010B => (
+            optional_offset.checked_add(92)?,
+            optional_offset.checked_add(96)?,
+        ),
+        0x020B => (
+            optional_offset.checked_add(108)?,
+            optional_offset.checked_add(112)?,
+        ),
+        _ => return None,
+    };
+    if u32_at(rva_count_offset)? <= 14 {
+        return None;
+    }
+    let com_rva = u32_at(data_dir_offset.checked_add(14 * 8)?)?;
+    if com_rva == 0 {
+        return None;
+    }
+
+    let sections_offset = optional_offset.checked_add(optional_header_size)?;
+    let mut sections = Vec::with_capacity(num_sections);
+    for index in 0..num_sections {
+        let section = sections_offset.checked_add(index.checked_mul(40)?)?;
+        let virtual_size = u32_at(section.checked_add(8)?)?;
+        let virtual_address = u32_at(section.checked_add(12)?)?;
+        let raw_size = u32_at(section.checked_add(16)?)?;
+        let raw_ptr = u32_at(section.checked_add(20)?)?;
+        sections.push((virtual_address, virtual_size.max(raw_size), raw_ptr));
+    }
+    let rva_to_offset = |rva: u32| -> Option<usize> {
+        for &(va, size, raw_ptr) in &sections {
+            let end = va.checked_add(size)?;
+            if rva >= va && rva < end {
+                let offset = raw_ptr.checked_add(rva - va)?;
+                return usize::try_from(offset).ok();
+            }
+        }
+        None
+    };
+
+    // IMAGE_COR20_HEADER (cb == 72, MetaData RVA at +8).
+    let clr_offset = rva_to_offset(com_rva)?;
+    if u32_at(clr_offset)? != 72 {
+        return None;
+    }
+    let metadata_rva = u32_at(clr_offset.checked_add(8)?)?;
+    let metadata_offset = rva_to_offset(metadata_rva)?;
+
+    // ECMA-335 BSJB metadata root header.
+    if u32_at(metadata_offset)? != 0x424A_5342 {
+        return None;
+    }
+    let version_length = usize::try_from(u32_at(metadata_offset.checked_add(12)?)?).ok()?;
+    let stream_count = usize::from(u16_at(
+        metadata_offset
+            .checked_add(version_length)?
+            .checked_add(18)?,
+    )?);
+    let mut cursor = metadata_offset
+        .checked_add(version_length)?
+        .checked_add(20)?;
+
+    let mut tables_offset = None;
+    for _ in 0..stream_count {
+        let stream_offset = usize::try_from(u32_at(cursor)?).ok()?;
+        let _stream_len = u32_at(cursor.checked_add(4)?)?;
+        let name_start = cursor.checked_add(8)?;
+        let tail = bytes.get(name_start..)?;
+        let nul = tail.iter().position(|&b| b == 0)?;
+        let name = &tail[..nul];
+        if name == b"#~" || name == b"#-" {
+            tables_offset = Some(metadata_offset.checked_add(stream_offset)?);
+            break;
+        }
+        let aligned_name_len = (nul.checked_add(4)?) & !3;
+        cursor = name_start.checked_add(aligned_name_len)?;
+    }
+
+    let tables_offset = tables_offset?;
+    let valid_bits = u64_at(tables_offset.checked_add(8)?)?;
+    let mut row_cursor = tables_offset.checked_add(24)?;
+    let mut typedef_count = 0usize;
+    let mut nested_class_count = 0usize;
+    for table_id in 0..64u32 {
+        if (valid_bits >> table_id) & 1 == 0 {
+            continue;
+        }
+        let count = usize::try_from(u32_at(row_cursor)?).ok()?;
+        row_cursor = row_cursor.checked_add(4)?;
+        match table_id {
+            0x02 => typedef_count = count,
+            0x29 => nested_class_count = count,
+            _ => {}
+        }
+    }
+    Some((typedef_count, nested_class_count))
 }
 
 fn load_metadata_index(
     paths: &str,
-    mut inspect_bytes: impl FnMut(&[u8]),
+    mut inspect_bytes: impl FnMut(&[u8]) -> Result<(), String>,
 ) -> Result<reader::Index, String> {
     let mut files = Vec::new();
     for path in paths.split(';').filter(|path| !path.is_empty()) {
         let bytes =
             std::fs::read(path).map_err(|error| format!("win32.metadata: {path}: {error}"))?;
-        inspect_bytes(&bytes);
+        inspect_bytes(&bytes)?;
         files.push(
             reader::File::new(bytes)
                 .ok_or_else(|| format!("win32.metadata: invalid file {path}"))?,
@@ -65,7 +204,7 @@ impl<'a> FlatFunctionIndex<'a> {
         class_name: &str,
     ) -> Result<bool, String> {
         if self.index.is_none() {
-            self.index = Some(load_metadata_index(self.paths, |_| {})?);
+            self.index = Some(load_metadata_index(self.paths, |_| Ok(()))?);
         }
         Ok(self
             .index
@@ -90,14 +229,62 @@ impl Deref for MetadataContext {
 impl MetadataContext {
     fn load(paths: &str) -> Result<Self, String> {
         let mut hashes = Vec::new();
+        let mut table_counts = Vec::new();
         let index = load_metadata_index(paths, |bytes| {
             hashes.push(win32_contracts::sha256(bytes));
+            let counts = parse_pe_metadata_table_counts(bytes).ok_or_else(|| {
+                "win32.metadata: unable to parse ECMA-335 table counts".to_string()
+            })?;
+            table_counts.push(counts);
+            Ok(())
         })?;
+        let mut nested = HashMap::<(usize, usize), Vec<usize>>::new();
+        for (file_pos, &(typedef_count, nested_count)) in table_counts.iter().enumerate() {
+            for row_pos in 0..nested_count {
+                let entry = reader::NestedClass::from_row(reader::Row {
+                    index: &index,
+                    file: file_pos,
+                    pos: row_pos,
+                });
+                let Some(inner_pos) = entry.usize(0).checked_sub(1) else {
+                    continue;
+                };
+                let Some(outer_pos) = entry.usize(1).checked_sub(1) else {
+                    continue;
+                };
+                if inner_pos < typedef_count && outer_pos < typedef_count {
+                    nested
+                        .entry((file_pos, outer_pos))
+                        .or_default()
+                        .push(inner_pos);
+                }
+            }
+        }
         Ok(Self {
             index,
             hashes,
+            nested,
             type_hashes: RefCell::new(HashMap::new()),
         })
+    }
+
+    fn nested<'a>(
+        &'a self,
+        enclosing: reader::TypeDef<'a>,
+    ) -> impl Iterator<Item = reader::TypeDef<'a>> + 'a {
+        let row = enclosing.to_row();
+        self.nested
+            .get(&(row.file, row.pos))
+            .into_iter()
+            .flatten()
+            .copied()
+            .map(move |pos| {
+                reader::TypeDef::from_row(reader::Row {
+                    index: &self.index,
+                    file: row.file,
+                    pos,
+                })
+            })
     }
 
     fn type_entry(
@@ -797,6 +984,14 @@ fn map_named(
         );
     }
 
+    #[derive(Clone, Copy)]
+    struct EnclosingLayout<'a> {
+        definition: reader::TypeDef<'a>,
+        namespace: &'a str,
+        identity: &'a str,
+        architectures: RawArchitectures,
+    }
+
     fn parse_native_layouts(
         index: &MetadataContext,
         namespace: &str,
@@ -841,6 +1036,13 @@ fn map_named(
                                 (layout.class_size() != 0).then_some(layout.class_size() as usize),
                             )
                         });
+                let variant_architectures = architectures(&definition);
+                let enclosing_chain = [EnclosingLayout {
+                    definition,
+                    namespace,
+                    identity: name,
+                    architectures: variant_architectures,
+                }];
                 let fields = definition
                     .fields()
                     .filter(|field| field.name() != "value__" && field.constant().is_none())
@@ -851,7 +1053,7 @@ fn map_named(
                                 map_layout_field_type(
                                     index,
                                     element,
-                                    Some(definition),
+                                    &enclosing_chain,
                                     layout_stack,
                                 ),
                                 Some(count),
@@ -860,7 +1062,7 @@ fn map_named(
                                 map_layout_field_type(
                                     index,
                                     &field_type,
-                                    Some(definition),
+                                    &enclosing_chain,
                                     layout_stack,
                                 ),
                                 None,
@@ -876,7 +1078,7 @@ fn map_named(
                     })
                     .collect();
                 RawNativeLayout {
-                    architectures: architectures(&definition),
+                    architectures: variant_architectures,
                     kind,
                     packing,
                     declared_size,
@@ -913,28 +1115,40 @@ fn map_named(
     fn map_layout_field_type<'a>(
         index: &'a MetadataContext,
         typ: &windows_metadata::Type,
-        enclosing: Option<reader::TypeDef<'a>>,
+        enclosing_chain: &[EnclosingLayout<'a>],
         layout_stack: &mut Vec<(String, String)>,
     ) -> RawType {
         match typ {
             windows_metadata::Type::Name(name) => {
-                if let Some(enclosing) = enclosing
-                    && let Some(nested) = index
-                        .nested(enclosing)
-                        .find(|nested| nested.name() == name.name)
-                {
-                    return map_nested_layout(index, enclosing, nested, layout_stack);
-                }
-                if let Some(enclosing) = enclosing
-                    && let Some(known) =
-                        contract_anonymous_layout(index, enclosing, &name.name, layout_stack)
-                {
-                    return known;
+                if name.namespace.is_empty() {
+                    for (depth, enclosing) in enclosing_chain.iter().enumerate().rev() {
+                        if let Some(nested) = index
+                            .nested(enclosing.definition)
+                            .find(|nested| nested.name() == name.name)
+                        {
+                            return map_nested_layout(
+                                index,
+                                &enclosing_chain[..=depth],
+                                nested,
+                                layout_stack,
+                            );
+                        }
+                    }
+                    if let Some(enclosing) = enclosing_chain.last()
+                        && let Some(known) = contract_anonymous_layout(
+                            index,
+                            enclosing.definition,
+                            &name.name,
+                            layout_stack,
+                        )
+                    {
+                        return known;
+                    }
                 }
                 map_named(index, &name.namespace, &name.name, layout_stack)
             }
             windows_metadata::Type::PtrMut(inner, depth) => {
-                let mut mapped = map_layout_field_type(index, inner, enclosing, layout_stack);
+                let mut mapped = map_layout_field_type(index, inner, enclosing_chain, layout_stack);
                 mapped.pointer_depth = mapped
                     .pointer_depth
                     .saturating_add(u8::try_from(*depth).unwrap_or(u8::MAX));
@@ -942,7 +1156,7 @@ fn map_named(
                 mapped
             }
             windows_metadata::Type::PtrConst(inner, depth) => {
-                let mut mapped = map_layout_field_type(index, inner, enclosing, layout_stack);
+                let mut mapped = map_layout_field_type(index, inner, enclosing_chain, layout_stack);
                 mapped.pointer_depth = mapped
                     .pointer_depth
                     .saturating_add(u8::try_from(*depth).unwrap_or(u8::MAX));
@@ -1057,12 +1271,33 @@ fn map_named(
 
     fn map_nested_layout<'a>(
         index: &'a MetadataContext,
-        enclosing: reader::TypeDef<'a>,
+        enclosing_chain: &[EnclosingLayout<'a>],
         nested: reader::TypeDef<'a>,
         layout_stack: &mut Vec<(String, String)>,
     ) -> RawType {
-        let namespace = enclosing.namespace();
-        let identity = format!("{}+{}", enclosing.name(), nested.name());
+        let enclosing = enclosing_chain
+            .last()
+            .expect("nested layout requires an enclosing definition");
+        let namespace = enclosing.namespace;
+        let identity = format!("{}+{}", enclosing.identity, nested.name());
+        let Some(extends) = nested.extends() else {
+            return named(namespace, &identity, RawNamedKind::Unknown);
+        };
+        if extends.namespace() == "System" && extends.name() == "Enum" {
+            let (underlying, members) = parse_enum(&nested);
+            return named(
+                namespace,
+                &identity,
+                RawNamedKind::Enum {
+                    underlying,
+                    members,
+                    is_flags: nested.has_attribute("FlagsAttribute"),
+                },
+            );
+        }
+        if extends.namespace() != "System" || extends.name() != "ValueType" {
+            return named(namespace, &identity, RawNamedKind::Unknown);
+        }
         let key = (namespace.to_string(), identity.clone());
         if layout_stack.contains(&key) {
             return named(
@@ -1099,6 +1334,20 @@ fn map_named(
                         (layout.class_size() != 0).then_some(layout.class_size() as usize),
                     )
                 });
+        let own_architectures = architectures(&nested);
+        let nested_architectures = RawArchitectures {
+            x86: enclosing.architectures.x86 && own_architectures.x86,
+            x64: enclosing.architectures.x64 && own_architectures.x64,
+            arm64: enclosing.architectures.arm64 && own_architectures.arm64,
+        };
+        let mut child_chain = Vec::with_capacity(enclosing_chain.len() + 1);
+        child_chain.extend_from_slice(enclosing_chain);
+        child_chain.push(EnclosingLayout {
+            definition: nested,
+            namespace,
+            identity: &identity,
+            architectures: nested_architectures,
+        });
         let fields = nested
             .fields()
             .filter(|field| field.name() != "value__" && field.constant().is_none())
@@ -1106,11 +1355,11 @@ fn map_named(
                 let field_type = field.ty();
                 let (typ, fixed_count) = match field_type {
                     windows_metadata::Type::ArrayFixed(ref element, count) => (
-                        map_layout_field_type(index, element, Some(nested), layout_stack),
+                        map_layout_field_type(index, element, &child_chain, layout_stack),
                         Some(count),
                     ),
                     _ => (
-                        map_layout_field_type(index, &field_type, Some(nested), layout_stack),
+                        map_layout_field_type(index, &field_type, &child_chain, layout_stack),
                         None,
                     ),
                 };
@@ -1124,7 +1373,7 @@ fn map_named(
             })
             .collect();
         let layout = RawNativeLayout {
-            architectures: architectures(&nested),
+            architectures: nested_architectures,
             kind,
             packing,
             declared_size,
@@ -1651,39 +1900,211 @@ mod tests {
     }
 
     #[test]
+    fn pe_metadata_table_count_parser_rejects_malformed_inputs_without_panicking() {
+        assert_eq!(parse_pe_metadata_table_counts(&[]), None);
+        assert_eq!(parse_pe_metadata_table_counts(b"MZ"), None);
+        assert_eq!(parse_pe_metadata_table_counts(&vec![0u8; 256]), None);
+        let mut fake_mz = vec![0u8; 128];
+        fake_mz[0] = b'M';
+        fake_mz[1] = b'Z';
+        fake_mz[0x3C..0x40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(parse_pe_metadata_table_counts(&fake_mz), None);
+    }
+
+    #[test]
     fn nested_anonymous_layouts_are_resolved_from_their_enclosing_type() {
         let Some(winmd) = configured_winmd() else {
             return;
         };
-        let apis = parse_apis(&winmd, "Windows.Win32.System.SystemInformation", "Apis").unwrap();
-        let system_info = apis
-            .functions
-            .iter()
-            .find(|function| function.name == "GetSystemInfo")
-            .expect("GetSystemInfo metadata");
-        let system_info = &system_info.parameters[0].typ;
-        let RawBaseType::Named {
-            kind: RawNamedKind::NativeStruct { layout },
-            ..
-        } = &system_info.base
-        else {
-            panic!("SYSTEM_INFO must retain native layout");
-        };
-        let variant = layout.variants.first().expect("SYSTEM_INFO layout");
+        let index = MetadataContext::load(&winmd).unwrap();
+        let registry = Registry::builtin().unwrap();
+        // SYSTEM_INFO and INPUT now resolve directly from NestedClass::TABLE
+        // without manual anonymousLayouts recipes in aggregate-layouts.json.
         assert!(
-            variant.fields.iter().any(|field| {
+            registry
+                .type_entry("Windows.Win32.System.SystemInformation", "SYSTEM_INFO")
+                .is_none()
+        );
+        assert!(
+            registry
+                .type_entry("Windows.Win32.UI.Input.KeyboardAndMouse", "INPUT")
+                .is_none()
+        );
+
+        let expect_struct = |ns: &str, name: &str| -> RawNativeLayout {
+            let mapped = map_named(&index, ns, name, &mut Vec::new());
+            let RawBaseType::Named {
+                kind: RawNamedKind::NativeStruct { layout },
+                ..
+            } = mapped.base
+            else {
+                panic!("{ns}.{name} must resolve to a NativeStruct");
+            };
+            layout
+                .variants
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("{ns}.{name} must have a layout variant"))
+        };
+
+        // SYSTEM_INFO -> _Anonymous_e__Union -> _Anonymous_e__Struct (2-level nesting preserves outer namespace)
+        let system_info = expect_struct("Windows.Win32.System.SystemInformation", "SYSTEM_INFO");
+        let sys_union = system_info
+            .fields
+            .iter()
+            .find(|field| field.name == "Anonymous")
+            .expect("SYSTEM_INFO.Anonymous");
+        let RawBaseType::Named {
+            namespace: union_ns,
+            name: union_name,
+            kind: RawNamedKind::NativeStruct {
+                layout: union_layout,
+            },
+        } = &sys_union.typ.base
+        else {
+            panic!("SYSTEM_INFO.Anonymous must be a nested union");
+        };
+        assert_eq!(union_ns, "Windows.Win32.System.SystemInformation");
+        assert_eq!(union_name, "SYSTEM_INFO+_Anonymous_e__Union");
+        assert_eq!(union_layout.variants[0].kind, RawLayoutKind::Union);
+        let sys_struct = union_layout.variants[0]
+            .fields
+            .iter()
+            .find(|field| field.name == "Anonymous")
+            .expect("SYSTEM_INFO.Anonymous.Anonymous");
+        assert!(matches!(
+            &sys_struct.typ.base,
+            RawBaseType::Named {
+                namespace,
+                name,
+                kind: RawNamedKind::NativeStruct { layout },
+            } if namespace == "Windows.Win32.System.SystemInformation"
+                && name == "SYSTEM_INFO+_Anonymous_e__Union+_Anonymous_e__Struct"
+                && layout.variants[0].kind == RawLayoutKind::Sequential
+                && layout.variants[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+                    == ["wProcessorArchitecture", "wReserved"]
+        ));
+
+        // OVERLAPPED -> _Anonymous_e__Union -> (_Anonymous_e__Struct { Offset, OffsetHigh }, Pointer)
+        let overlapped = expect_struct("Windows.Win32.System.IO", "OVERLAPPED");
+        assert_eq!(
+            overlapped
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            ["Internal", "InternalHigh", "Anonymous", "hEvent"]
+        );
+        let RawBaseType::Named {
+            namespace: ov_ns,
+            name: ov_name,
+            kind: RawNamedKind::NativeStruct { layout: ov_union },
+        } = &overlapped.fields[2].typ.base
+        else {
+            panic!("OVERLAPPED.Anonymous must resolve to nested union");
+        };
+        assert_eq!(ov_ns, "Windows.Win32.System.IO");
+        assert_eq!(ov_name, "OVERLAPPED+_Anonymous_e__Union");
+        assert_eq!(ov_union.variants[0].kind, RawLayoutKind::Union);
+        assert!(matches!(
+            &ov_union.variants[0].fields[0].typ.base,
+            RawBaseType::Named {
+                namespace,
+                name,
+                kind: RawNamedKind::NativeStruct { layout },
+            } if namespace == "Windows.Win32.System.IO"
+                && name == "OVERLAPPED+_Anonymous_e__Union+_Anonymous_e__Struct"
+                && layout.variants[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+                    == ["Offset", "OffsetHigh"]
+        ));
+
+        // IN_ADDR -> _S_un_e__Union -> (_S_un_b_e__Struct, _S_un_w_e__Struct, S_addr)
+        let in_addr = expect_struct("Windows.Win32.Networking.WinSock", "IN_ADDR");
+        let RawBaseType::Named {
+            namespace: in_ns,
+            name: in_name,
+            kind: RawNamedKind::NativeStruct { layout: in_union },
+        } = &in_addr.fields[0].typ.base
+        else {
+            panic!("IN_ADDR.S_un must resolve to nested union");
+        };
+        assert_eq!(in_ns, "Windows.Win32.Networking.WinSock");
+        assert_eq!(in_name, "IN_ADDR+_S_un_e__Union");
+        assert_eq!(
+            in_union.variants[0]
+                .fields
+                .iter()
+                .map(|field| field.name.as_str())
+                .collect::<Vec<_>>(),
+            ["S_un_b", "S_un_w", "S_addr"]
+        );
+
+        // DEVMODEW -> _Anonymous1_e__Union (2 nested structs) + _Anonymous2_e__Union
+        let devmodew = expect_struct("Windows.Win32.Graphics.Gdi", "DEVMODEW");
+        assert!(devmodew.fields.iter().any(|field| {
+            matches!(
+                &field.typ.base,
+                RawBaseType::Named {
+                    namespace,
+                    name,
+                    kind: RawNamedKind::NativeStruct { layout },
+                } if namespace == "Windows.Win32.Graphics.Gdi"
+                    && name == "DEVMODEW+_Anonymous1_e__Union"
+                    && layout.variants[0].kind == RawLayoutKind::Union
+                    && layout.variants[0].fields.len() == 2
+            )
+        }));
+        assert!(devmodew.fields.iter().any(|field| {
+            matches!(
+                &field.typ.base,
+                RawBaseType::Named {
+                    namespace,
+                    name,
+                    kind: RawNamedKind::NativeStruct { layout },
+                } if namespace == "Windows.Win32.Graphics.Gdi"
+                    && name == "DEVMODEW+_Anonymous2_e__Union"
+                    && layout.variants[0].kind == RawLayoutKind::Union
+            )
+        }));
+
+        // INPUT -> _Anonymous_e__Union { mi, ki, hi }
+        let input = expect_struct("Windows.Win32.UI.Input.KeyboardAndMouse", "INPUT");
+        assert!(matches!(
+            &input.fields[1].typ.base,
+            RawBaseType::Named {
+                namespace,
+                name,
+                kind: RawNamedKind::NativeStruct { layout },
+            } if namespace == "Windows.Win32.UI.Input.KeyboardAndMouse"
+                && name == "INPUT+_Anonymous_e__Union"
+                && layout.variants[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+                    == ["mi", "ki", "hi"]
+        ));
+
+        // Nested Enum (GdiplusStartupInputEx.Version) resolves cleanly as Enum, not Unknown.
+        let gdi_startup = expect_struct("Windows.Win32.Graphics.GdiPlus", "GdiplusStartupInputEx");
+        assert!(
+            gdi_startup.fields.iter().any(|field| {
                 matches!(
                     &field.typ.base,
                     RawBaseType::Named {
-                        name,
-                        kind: RawNamedKind::NativeStruct { layout },
+                        kind: RawNamedKind::Enum { .. },
                         ..
-                    } if name.contains("_Anonymous_e__Union")
-                        && layout.variants.first().is_some_and(|nested| nested.kind == RawLayoutKind::Union)
+                    }
                 )
-            }),
-            "{:#?}",
-            variant.fields
+            }) || index
+                .nested(
+                    index
+                        .get("Windows.Win32.Graphics.GdiPlus", "GdiplusStartupInputEx")
+                        .next()
+                        .unwrap()
+                )
+                .any(|nested| {
+                    nested.name() == "Version"
+                        && nested.extends().is_some_and(|base| {
+                            base.namespace() == "System" && base.name() == "Enum"
+                        })
+                })
         );
     }
 

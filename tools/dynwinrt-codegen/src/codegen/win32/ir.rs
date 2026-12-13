@@ -546,6 +546,7 @@ pub struct ProjectedAsyncFunction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectedNativeBuilder {
+    pub layout_namespace: String,
     pub layout_name: String,
     pub js_name: String,
     pub size_field: Option<String>,

@@ -140,6 +140,21 @@ pub(super) fn validate_function_with_policy(
                 .buffer
                 .as_ref()
                 .map(|buffer| -> Result<BufferContract, String> {
+                    if parameter.direction != RawDirection::In
+                        && buffer.element.pointer_depth == 0
+                        && matches!(
+                            buffer.element.base,
+                            RawBaseType::Named {
+                                kind: RawNamedKind::Handle { .. },
+                                ..
+                            }
+                        )
+                    {
+                        return Err(format!(
+                            "writable handle array `{}` requires an element ownership and cleanup contract",
+                            parameter.name
+                        ));
+                    }
                     let (element_size, element_alignment) = match buffer.size {
                         RawBufferSize::ByteCountParam(_)
                             if parameter.typ.pointer_depth == 1
@@ -197,6 +212,7 @@ pub(super) fn validate_function_with_policy(
                         }
                     ));
             let nullable_void = parameter.nullable
+                && buffer.is_none()
                 && parameter.direction == RawDirection::In
                 && parameter.typ.pointer_depth == 1
                 && matches!(parameter.typ.base, RawBaseType::Void);
@@ -914,10 +930,21 @@ fn map_type(
                 unreachable!()
             };
             let layout = validate_native_layout(namespace, name, layout)?;
-            if layout.kind != NativeAggregateKind::Struct
-                || !native_layout_supports_by_value(&layout)
-            {
-                return Err("by-value native aggregate contains unsupported union fields".into());
+            if !native_layout_supports_by_value(&layout) {
+                if layout.kind != NativeAggregateKind::Struct
+                    || native_layout_contains_union(&layout)
+                {
+                    return Err(
+                        "by-value native aggregate contains unsupported union fields".into(),
+                    );
+                }
+                if matches!(layout.x64.size, 3 | 5 | 6 | 7) {
+                    return Err(format!(
+                        "Win64 by-value native aggregate size {} is unsupported",
+                        layout.x64.size
+                    ));
+                }
+                return Err("by-value native aggregate layout is unsupported".into());
             }
             Ok((
                 ValueType::NativeStruct { layout },
@@ -996,23 +1023,42 @@ fn raw_named_kind_label(kind: &RawNamedKind) -> &'static str {
     }
 }
 
-fn native_layout_supports_by_value(layout: &NativeLayout) -> bool {
-    fn architecture(layout: &NativeArchitectureLayout) -> bool {
-        layout.fields.iter().all(|field| match &field.typ {
-            NativeFieldType::Union { .. } => false,
-            NativeFieldType::Struct {
-                layout,
-                by_value_compatible,
-                ..
-            } => *by_value_compatible && architecture(layout),
-            NativeFieldType::Scalar(_) | NativeFieldType::Guid => true,
-            NativeFieldType::Pointer | NativeFieldType::Handle { .. } => false,
+fn native_fields_by_value_compatible(fields: &[NativeField]) -> bool {
+    fields.iter().all(|field| match &field.typ {
+        NativeFieldType::Union { .. } => false,
+        NativeFieldType::Struct {
+            layout,
+            by_value_compatible,
+            ..
+        } => *by_value_compatible && native_fields_by_value_compatible(&layout.fields),
+        NativeFieldType::Scalar(_) | NativeFieldType::Guid => true,
+        NativeFieldType::Pointer | NativeFieldType::Handle { .. } => false,
+    })
+}
+
+fn native_layout_contains_union(layout: &NativeLayout) -> bool {
+    fn fields_contain_union(fields: &[NativeField]) -> bool {
+        fields.iter().any(|field| match &field.typ {
+            NativeFieldType::Union { .. } => true,
+            NativeFieldType::Struct { layout, .. } => fields_contain_union(&layout.fields),
+            NativeFieldType::Scalar(_)
+            | NativeFieldType::Guid
+            | NativeFieldType::Pointer
+            | NativeFieldType::Handle { .. } => false,
         })
     }
-    layout.by_value_compatible
-        && architecture(&layout.x86)
-        && architecture(&layout.x64)
-        && architecture(&layout.arm64)
+    fields_contain_union(&layout.x86.fields)
+        || fields_contain_union(&layout.x64.fields)
+        || fields_contain_union(&layout.arm64.fields)
+}
+
+fn native_layout_supports_by_value(layout: &NativeLayout) -> bool {
+    layout.kind == NativeAggregateKind::Struct
+        && layout.by_value_compatible
+        && !matches!(layout.x64.size, 3 | 5 | 6 | 7)
+        && native_fields_by_value_compatible(&layout.x86.fields)
+        && native_fields_by_value_compatible(&layout.x64.fields)
+        && native_fields_by_value_compatible(&layout.arm64.fields)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1057,9 +1103,10 @@ fn validate_native_layout(
         ));
     }
     let mut visiting = BTreeSet::new();
-    let x86 = compute_native_layout(raw, LayoutArchitecture::X86, &mut visiting)?;
-    let x64 = compute_native_layout(raw, LayoutArchitecture::X64, &mut visiting)?;
-    let arm64 = compute_native_layout(raw, LayoutArchitecture::Arm64, &mut visiting)?;
+    let (x86, x86_by_value) = compute_native_layout(raw, LayoutArchitecture::X86, &mut visiting)?;
+    let (x64, x64_by_value) = compute_native_layout(raw, LayoutArchitecture::X64, &mut visiting)?;
+    let (arm64, arm64_by_value) =
+        compute_native_layout(raw, LayoutArchitecture::Arm64, &mut visiting)?;
     let kind = raw
         .variants
         .first()
@@ -1098,18 +1145,11 @@ fn validate_native_layout(
         namespace: namespace.into(),
         name: name.into(),
         kind,
-        by_value_compatible: raw.variants.iter().all(|variant| {
-            variant.packing == RawPacking::Default
-                && variant.forced_alignment.is_none()
-                && variant.kind == RawLayoutKind::Sequential
-        }) && [&x86, &x64, &arm64].into_iter().all(|layout| {
-            layout.fields.iter().all(|field| {
-                !matches!(
-                    field.typ,
-                    NativeFieldType::Pointer | NativeFieldType::Handle { .. }
-                )
-            })
-        }),
+        by_value_compatible: kind == NativeAggregateKind::Struct
+            && x86_by_value
+            && x64_by_value
+            && arm64_by_value
+            && !matches!(x64.size, 3 | 5 | 6 | 7),
         output_fields,
         x86,
         x64,
@@ -1227,7 +1267,7 @@ fn compute_native_layout(
     raw: &RawNativeLayoutSet,
     architecture: LayoutArchitecture,
     visiting: &mut BTreeSet<String>,
-) -> Result<NativeArchitectureLayout, String> {
+) -> Result<(NativeArchitectureLayout, bool), String> {
     let candidates = raw
         .variants
         .iter()
@@ -1267,7 +1307,7 @@ fn compute_native_layout_variant(
     architecture: LayoutArchitecture,
     visiting: &mut BTreeSet<String>,
     contract: Option<&AggregateContract>,
-) -> Result<NativeArchitectureLayout, String> {
+) -> Result<(NativeArchitectureLayout, bool), String> {
     if raw.kind == RawLayoutKind::Unknown || raw.fields.is_empty() {
         return Err("native aggregate has unknown or empty layout".into());
     }
@@ -1353,11 +1393,18 @@ fn compute_native_layout_variant(
         Some(size) => size,
         None => natural_size,
     };
-    Ok(NativeArchitectureLayout {
-        size,
-        alignment: aggregate_alignment,
-        fields,
-    })
+    let by_value_compatible = raw.kind == RawLayoutKind::Sequential
+        && raw.packing == RawPacking::Default
+        && raw.forced_alignment.is_none()
+        && native_fields_by_value_compatible(&fields);
+    Ok((
+        NativeArchitectureLayout {
+            size,
+            alignment: aggregate_alignment,
+            fields,
+        },
+        by_value_compatible,
+    ))
 }
 
 fn native_field_type(
@@ -1458,6 +1505,9 @@ fn native_field_type(
             kind: RawNamedKind::NativeStruct { layout },
         } => {
             let identity = format!("{namespace}.{name}");
+            if layout.recursive {
+                return Err(format!("recursive nested native layout {identity}"));
+            }
             if Registry::builtin()?
                 .layout_contract(layout)?
                 .is_some_and(|contract| {
@@ -1475,13 +1525,29 @@ fn native_field_type(
             if !visiting.insert(identity.clone()) {
                 return Err(format!("recursive nested native layout {identity}"));
             }
-            let nested = compute_native_layout(layout, architecture, visiting)?;
+            let (nested, nested_by_value) = compute_native_layout(layout, architecture, visiting)?;
             visiting.remove(&identity);
-            let typ = match layout.variants.first().map(|variant| variant.kind) {
+            let kind = layout
+                .variants
+                .iter()
+                .find(|variant| architecture.supports(variant.architectures))
+                .map(|variant| variant.kind);
+            if layout.variants.iter().any(|variant| {
+                matches!(
+                    (kind, variant.kind),
+                    (Some(RawLayoutKind::Sequential), RawLayoutKind::Union)
+                        | (Some(RawLayoutKind::Union), RawLayoutKind::Sequential)
+                )
+            }) {
+                return Err(format!(
+                    "architecture variants disagree on aggregate kind for {identity}"
+                ));
+            }
+            let typ = match kind {
                 Some(RawLayoutKind::Sequential) => NativeFieldType::Struct {
                     name: identity,
                     layout: Box::new(nested.clone()),
-                    by_value_compatible: false,
+                    by_value_compatible: nested_by_value,
                 },
                 Some(RawLayoutKind::Union) => NativeFieldType::Union {
                     name: identity,
@@ -1595,6 +1661,8 @@ fn validate_buffers(parameters: &[ParameterContract]) -> Result<(), String> {
                         | Scalar::I32
                         | Scalar::U64
                         | Scalar::I64
+                        | Scalar::NativeUsize
+                        | Scalar::NativeIsize
                 )
             ) {
                 return Err(format!(
@@ -1763,6 +1831,24 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
         }
         (
             RawBaseType::Named {
+                kind: RawNamedKind::Enum { underlying, .. },
+                ..
+            },
+            0,
+        ) => {
+            let _ = map_enum_underlying(*underlying)?;
+            let size = element_size(*underlying);
+            Ok((size, size.min(8)))
+        }
+        (
+            RawBaseType::Named {
+                kind: RawNamedKind::Handle { .. },
+                ..
+            },
+            0,
+        ) => Ok((8, 8)),
+        (
+            RawBaseType::Named {
                 namespace,
                 name,
                 kind: RawNamedKind::NativeStruct { layout },
@@ -1770,6 +1856,12 @@ fn map_buffer_element(raw: &RawType) -> Result<(usize, usize), String> {
             0,
         ) => {
             let layout = validate_native_layout(namespace, name, layout)?;
+            if !layout.output_fields.is_empty() {
+                return Err(
+                    "native buffer element with owned aggregate result fields requires a dedicated contract"
+                        .into(),
+                );
+            }
             if layout.x64.size != layout.arm64.size
                 || layout.x64.alignment != layout.arm64.alignment
             {

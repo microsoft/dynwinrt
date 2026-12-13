@@ -47,18 +47,11 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             .collect(),
     };
     let (contracts, mut omitted) = model::validate_apis(&sync_raw);
-    let mut functions = Vec::new();
-    let mut enums = BTreeMap::new();
+    let mut candidate_functions = Vec::new();
     for contract in contracts {
         match project_function(&contract) {
             Ok(function) => {
-                for definition in &contract.enums {
-                    enums.insert(
-                        (definition.namespace.clone(), definition.name.clone()),
-                        definition.clone(),
-                    );
-                }
-                functions.push(function);
+                candidate_functions.push((contract, function));
             }
             Err(reason) => omitted.push((
                 format!("{}.{}::{}", raw.namespace, raw.class_name, contract.name),
@@ -66,6 +59,9 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             )),
         }
     }
+    let (mut functions, surviving_enums, layout_omissions) =
+        disambiguate_native_layouts(raw, candidate_functions);
+    omitted.extend(layout_omissions);
     functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
     async_functions.sort_by(|left, right| left.js_name.cmp(&right.js_name));
     assign_unicode_aliases(&mut functions);
@@ -75,7 +71,7 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             namespace: raw.namespace.clone(),
             class_name: raw.class_name.clone(),
             functions,
-            enums: enums.into_values().collect(),
+            enums: surviving_enums.into_values().collect(),
             native_builders,
             async_functions,
         },
@@ -83,6 +79,204 @@ pub(super) fn project_apis(raw: &RawApis) -> ProjectionResult {
             .into_iter()
             .map(|(identity, reason)| OmittedFunction { identity, reason })
             .collect(),
+    }
+}
+
+fn disambiguate_native_layouts(
+    raw: &RawApis,
+    candidates: Vec<(FunctionContract, ProjectedFunction)>,
+) -> (
+    Vec<ProjectedFunction>,
+    BTreeMap<(String, String), EnumDefinition>,
+    Vec<(String, String)>,
+) {
+    let mut by_key = BTreeMap::<(String, String), NativeLayout>::new();
+    let mut conflicting_keys = BTreeSet::<(String, String)>::new();
+    for (_, function) in &candidates {
+        for layout in function_native_layouts(function) {
+            let key = (layout.namespace.clone(), layout.name.clone());
+            if let Some(existing) = by_key.get(&key) {
+                if existing != layout {
+                    conflicting_keys.insert(key);
+                }
+            } else {
+                by_key.insert(key, layout.clone());
+            }
+        }
+    }
+
+    let mut simple_counts = BTreeMap::<String, usize>::new();
+    for (_, name) in by_key.keys() {
+        *simple_counts.entry(name.clone()).or_default() += 1;
+    }
+
+    let mut symbols = BTreeMap::<(String, String), String>::new();
+    let mut symbol_owners = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+    for (namespace, name) in by_key.keys() {
+        let key = (namespace.clone(), name.clone());
+        let symbol = if simple_counts.get(name).copied().unwrap_or(0) > 1 {
+            super::render::qualified_layout_symbol(namespace, name)
+        } else {
+            Some(name.clone())
+        };
+        match symbol {
+            Some(symbol) => {
+                symbol_owners
+                    .entry(symbol.clone())
+                    .or_default()
+                    .insert(key.clone());
+                symbols.insert(key, symbol);
+            }
+            None => {
+                conflicting_keys.insert(key);
+            }
+        }
+    }
+    for owners in symbol_owners.values() {
+        if owners.len() > 1 {
+            conflicting_keys.extend(owners.iter().cloned());
+        }
+    }
+
+    let mut surviving = Vec::new();
+    let mut enums = BTreeMap::new();
+    let mut omitted = Vec::new();
+    for (contract, function) in candidates {
+        let has_conflict = function_native_layouts(&function)
+            .into_iter()
+            .any(|layout| {
+                conflicting_keys.contains(&(layout.namespace.clone(), layout.name.clone()))
+            });
+        if has_conflict {
+            omitted.push((
+                format!("{}.{}::{}", raw.namespace, raw.class_name, contract.name),
+                "referenced native aggregate layout identifier is ambiguous across namespaces"
+                    .into(),
+            ));
+            continue;
+        }
+        for definition in &contract.enums {
+            enums.insert(
+                (definition.namespace.clone(), definition.name.clone()),
+                definition.clone(),
+            );
+        }
+        surviving.push(function);
+    }
+
+    // Recompute final symbols over surviving functions only so SurfaceType
+    // names always match render::collect_native_layouts().
+    let mut surviving_keys = BTreeSet::<(String, String)>::new();
+    for function in &surviving {
+        for layout in function_native_layouts(function) {
+            surviving_keys.insert((layout.namespace.clone(), layout.name.clone()));
+        }
+    }
+    let mut surviving_simple_counts = BTreeMap::<String, usize>::new();
+    for (_, name) in &surviving_keys {
+        *surviving_simple_counts.entry(name.clone()).or_default() += 1;
+    }
+    let mut final_symbols = BTreeMap::<(String, String), String>::new();
+    for (namespace, name) in surviving_keys {
+        let symbol = if surviving_simple_counts.get(&name).copied().unwrap_or(0) > 1 {
+            super::render::qualified_layout_symbol(&namespace, &name)
+                .expect("validated surviving qualified layout symbol")
+        } else {
+            name.clone()
+        };
+        final_symbols.insert((namespace, name), symbol);
+    }
+    for function in &mut surviving {
+        apply_resolved_layout_symbols(function, &final_symbols);
+    }
+    (surviving, enums, omitted)
+}
+
+fn function_native_layouts(function: &ProjectedFunction) -> Vec<&NativeLayout> {
+    let mut layouts = Vec::new();
+    for input in &function.inputs {
+        if let InputExpression::NativeAggregate { layout, .. } = input {
+            layouts.push(layout);
+        }
+    }
+    for parameter in &function.runtime.parameters {
+        if let Some(layout) = &parameter.aggregate {
+            layouts.push(layout);
+        }
+        if let Some(layout) = &parameter.pointee_aggregate {
+            layouts.push(layout);
+        }
+    }
+    if let Some(layout) = &function.runtime.return_aggregate {
+        layouts.push(layout);
+    }
+    layouts
+}
+
+fn apply_resolved_layout_symbols(
+    function: &mut ProjectedFunction,
+    symbols: &BTreeMap<(String, String), String>,
+) {
+    let mut reserved_locals = BTreeSet::new();
+    for input in &function.inputs {
+        if let InputExpression::NativeAggregate {
+            parameter_index,
+            layout,
+            ..
+        } = input
+            && let Some(symbol) = symbols.get(&(layout.namespace.clone(), layout.name.clone()))
+        {
+            reserved_locals.insert(format!("_nativeLayout_{symbol}"));
+            match &mut function.parameters[*parameter_index].typ {
+                SurfaceType::NativeStruct(name) | SurfaceType::NativeUnion(name) => {
+                    *name = symbol.clone();
+                }
+                _ => {}
+            }
+        }
+    }
+    for parameter in &function.runtime.parameters {
+        if let Some(layout) = &parameter.pointee_aggregate
+            && let Some(symbol) = symbols.get(&(layout.namespace.clone(), layout.name.clone()))
+        {
+            reserved_locals.insert(format!("_nativeLayout_{symbol}"));
+        }
+    }
+    if let Some(layout) = &function.runtime.return_aggregate
+        && let Some(symbol) = symbols.get(&(layout.namespace.clone(), layout.name.clone()))
+    {
+        reserved_locals.insert(format!("_nativeLayout_{symbol}"));
+        match &mut function.return_shape {
+            ReturnShape::Direct {
+                typ: SurfaceType::NativeStruct(name) | SurfaceType::NativeUnion(name),
+                ..
+            } => {
+                *name = symbol.clone();
+            }
+            ReturnShape::Object {
+                return_value:
+                    Some((SurfaceType::NativeStruct(name) | SurfaceType::NativeUnion(name), _)),
+                ..
+            } => {
+                *name = symbol.clone();
+            }
+            _ => {}
+        }
+    }
+    if !reserved_locals.is_empty() {
+        let mut used = reserved_locals.clone();
+        for parameter in &function.parameters {
+            used.insert(parameter.name.clone());
+        }
+        for parameter in &mut function.parameters {
+            if reserved_locals.contains(&parameter.name) {
+                let mut renamed = format!("{}_", parameter.name);
+                while !used.insert(renamed.clone()) {
+                    renamed.push('_');
+                }
+                parameter.name = renamed;
+            }
+        }
     }
 }
 
@@ -250,6 +444,7 @@ fn project_native_builder(layout: &NativeLayout) -> Option<ProjectedNativeBuilde
         }
     }
     Some(ProjectedNativeBuilder {
+        layout_namespace: layout.namespace.clone(),
         layout_name: layout.name.clone(),
         js_name: js_name.into(),
         size_field: contract.size_field.clone(),
