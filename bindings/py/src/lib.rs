@@ -448,13 +448,21 @@ def _dynwinrt_check_i64(value, label):
 def _dynwinrt_ticks_to_microseconds(value):
     return value // 10 if value >= 0 else -((-value) // 10)
 
+_timedelta_days = _timedelta.days.__get__
+_timedelta_seconds = _timedelta.seconds.__get__
+_timedelta_microseconds = _timedelta.microseconds.__get__
+
 def _dynwinrt_raw_timedelta_ticks(value):
-    return ((value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds) * 10
+    return (
+        (_timedelta_days(value) * 86400 + _timedelta_seconds(value)) * 1_000_000
+        + _timedelta_microseconds(value)
+    ) * 10
 
 def _dynwinrt_span_ticks(value):
-    if isinstance(value, WinRTTimeSpan):
+    value_type = type(value)
+    if issubclass(value_type, WinRTTimeSpan):
         return value._duration
-    if isinstance(value, _timedelta):
+    if issubclass(value_type, _timedelta):
         return _dynwinrt_raw_timedelta_ticks(value)
     return None
 
@@ -536,9 +544,10 @@ class WinRTTimeSpan(_timedelta):
         return _dynwinrt_ticks_to_timedelta(other_ticks - self._duration)
 
     def __mul__(self, other):
-        if isinstance(other, int):
+        other_type = type(other)
+        if issubclass(other_type, int):
             return _dynwinrt_ticks_to_timedelta(self._duration * int.__index__(other))
-        if isinstance(other, float):
+        if issubclass(other_type, float):
             a, b = float.as_integer_ratio(other)
             return _dynwinrt_ticks_to_timedelta(_dynwinrt_divide_and_round(self._duration * a, b))
         return NotImplemented
@@ -550,11 +559,12 @@ class WinRTTimeSpan(_timedelta):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is not None:
             return self._duration / other_ticks
-        if isinstance(other, int):
+        other_type = type(other)
+        if issubclass(other_type, int):
             return _dynwinrt_ticks_to_timedelta(
                 _dynwinrt_divide_and_round(self._duration, int.__index__(other))
             )
-        if isinstance(other, float):
+        if issubclass(other_type, float):
             a, b = float.as_integer_ratio(other)
             return _dynwinrt_ticks_to_timedelta(
                 _dynwinrt_divide_and_round(self._duration * b, a)
@@ -571,7 +581,7 @@ class WinRTTimeSpan(_timedelta):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is not None:
             return self._duration // other_ticks
-        if isinstance(other, int):
+        if issubclass(type(other), int):
             return _dynwinrt_ticks_to_timedelta(self._duration // int.__index__(other))
         return NotImplemented
 
@@ -888,9 +898,10 @@ def _dynwinrt_ticks_to_datetime(value):
     return _WINRT_EPOCH + _timedelta(microseconds=ticks // 10)
 
 def _dynwinrt_timedelta_to_ticks(value):
-    if isinstance(value, WinRTTimeSpan):
+    value_type = type(value)
+    if issubclass(value_type, WinRTTimeSpan):
         return value._duration
-    if not isinstance(value, _timedelta):
+    if not issubclass(value_type, _timedelta):
         raise TypeError('requires datetime.timedelta object')
     ticks = _dynwinrt_raw_timedelta_ticks(value)
     if ticks < _WINRT_I64_MIN or ticks > _WINRT_I64_MAX:

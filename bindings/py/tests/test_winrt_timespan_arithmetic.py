@@ -333,6 +333,75 @@ def test_timespan_whole_microsecond_parity_with_timedelta():
     assert WinRTTimeSpan(-150) // -2 == WinRTTimeSpan(75)
 
 
+def test_timespan_timedelta_subclass_overridden_descriptors_use_base_storage():
+    class OverriddenDaysTimedelta(timedelta):
+        @property
+        def days(self):
+            return 42
+
+    rhs = OverriddenDaysTimedelta(microseconds=2)
+    assert rhs.days == 42
+    assert WinRTTimeSpan(50) / rhs == 2.5
+    assert WinRTTimeSpan(50) // rhs == 2
+    assert WinRTTimeSpan(50) % rhs == timedelta(microseconds=1)
+    assert divmod(WinRTTimeSpan(50), rhs) == (2, timedelta(microseconds=1))
+    assert WinRTTimeSpan(1) + rhs == WinRTTimeSpan(21)
+    assert WinRTTimeSpan.from_timedelta(rhs) == WinRTTimeSpan(20)
+
+
+def test_timespan_fake_dunder_class_preserves_reflected_dispatch():
+    class FakeInt:
+        @property
+        def __class__(self):
+            return int
+
+        def __rmul__(self, lhs):
+            return ("rmul", lhs.duration)
+
+        def __rtruediv__(self, lhs):
+            return ("rtruediv", lhs.duration)
+
+        def __rfloordiv__(self, lhs):
+            return ("rfloordiv", lhs.duration)
+
+    class FakeFloat:
+        @property
+        def __class__(self):
+            return float
+
+        def __rmul__(self, lhs):
+            return ("float-rmul", lhs.duration)
+
+        def __rtruediv__(self, lhs):
+            return ("float-rtruediv", lhs.duration)
+
+    class FakeTimedelta:
+        @property
+        def __class__(self):
+            return timedelta
+
+        def __rtruediv__(self, lhs):
+            return ("td-rtruediv", lhs.duration)
+
+    t = WinRTTimeSpan(7)
+    fake_int = FakeInt()
+    assert t.__mul__(fake_int) is NotImplemented
+    assert t * fake_int == ("rmul", 7)
+    assert t / fake_int == ("rtruediv", 7)
+    assert t // fake_int == ("rfloordiv", 7)
+
+    fake_float = FakeFloat()
+    assert t.__mul__(fake_float) is NotImplemented
+    assert t * fake_float == ("float-rmul", 7)
+    assert t / fake_float == ("float-rtruediv", 7)
+
+    fake_td = FakeTimedelta()
+    assert t.__truediv__(fake_td) is NotImplemented
+    assert t / fake_td == ("td-rtruediv", 7)
+    with pytest.raises(TypeError):
+        WinRTTimeSpan.from_timedelta(fake_td)
+
+
 def test_timespan_stubs_mypy_and_pyright(tmp_path):
     positive = tmp_path / "positive.py"
     positive.write_text(
