@@ -627,11 +627,14 @@ impl SingleThreadedMap {
             Ok(snapshot) => snapshot,
             Err(hr) => return hr,
         };
-        let view = SingleThreadedMapView::create(snapshot, me.iids.clone(), me.vtables.clone());
+        let view = SingleThreadedMapView::create_view_interface(
+            snapshot,
+            me.iids.clone(),
+            me.vtables.clone(),
+        );
         // WinRT ABI: get_view must return an IMapView pointer (second vtable),
         // not the identity/IIterable pointer (first vtable).
-        let identity = view.into_raw();
-        *result = (identity as *const *const c_void).add(1) as *mut c_void;
+        *result = view.into_raw();
         S_OK
     }
 
@@ -884,6 +887,24 @@ impl SingleThreadedMapView {
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
 
+    /// Construct a `SingleThreadedMapView` and return its offset-1 `IMapView<K, V>`
+    /// interface pointer (matching `SingleThreadedMap::get_view`).
+    ///
+    /// Supports `QueryInterface` for `IMapView<K, V>`, `IIterable<IKeyValuePair<K, V>>`,
+    /// `IInspectable`, and `IUnknown`, and rejects `IMap<K, V>`.
+    fn create_view_interface(
+        entries: MapEntries,
+        iids: MapIids,
+        vtables: Option<Arc<MapVtables>>,
+    ) -> IUnknown {
+        let identity = Self::create(entries, iids, vtables).into_raw();
+        // Safety: `SingleThreadedMapView` is `#[repr(C)]` with `vtable_iterable` at
+        // offset 0 and `vtable_view` (`IMapView<K, V>`) at offset 1; `release_view`
+        // recovers the base pointer before dropping `Box<SingleThreadedMapView>`.
+        let view_ptr = unsafe { (identity as *const *const c_void).add(1) as *mut c_void };
+        unsafe { IUnknown::from_raw(view_ptr) }
+    }
+
     dual_vtable_com!(
         iterable,
         view,
@@ -1110,25 +1131,19 @@ pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> I
     new_map(entries, spec.clone(), spec, iids, None)
 }
 
-/// Create a checked map, validating element types, layouts, ownership and all IIDs.
-///
-/// Keys and values must use the same metadata table. Supports all WinRT scalar
-/// types (including `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`,
-/// COM references, and validated structs of any size (both POD and non-POD
-/// recursively containing `HSTRING` and/or COM references) across x64, ARM64,
-/// and i686. Reference values and COM struct fields are queried for the
-/// declared interface. Admitted struct keys compare their fields by value,
-/// ignoring padding (`HSTRING` by content, COM references by canonical
-/// `IUnknown` identity plus boxed `IPropertyValue` string equivalence,
-/// floating values numerically where signed zeros match and NaNs do not).
-/// Duplicate keys use the same equality as `Insert`: the last value wins while
-/// retaining the first key and its position. Every input pair is validated.
-pub fn create_map_from_values(
+struct BuiltMapEntries {
+    entries: MapEntries,
+    key_spec: ElementSpec,
+    value_spec: ElementSpec,
+    vtables: Option<Arc<MapVtables>>,
+}
+
+fn build_map_entries_from_values(
     entries: &[(crate::WinRTValue, crate::WinRTValue)],
     key_type: &crate::TypeHandle,
     value_type: &crate::TypeHandle,
-    iids: MapIids,
-) -> crate::Result<IUnknown> {
+    iids: &MapIids,
+) -> crate::Result<BuiltMapEntries> {
     let key_plan = ElementPlan::new(key_type)?;
     let value_plan = ElementPlan::new(value_type)?;
     if !std::sync::Arc::ptr_eq(key_type.table(), value_type.table()) {
@@ -1136,7 +1151,7 @@ pub fn create_map_from_values(
             "map key and value types from the same metadata table",
         ));
     }
-    if iids != key_type.table().map_iids(key_type, value_type) {
+    if *iids != key_type.table().map_iids(key_type, value_type) {
         return Err(crate::Error::InvalidCollectionValue(
             "collection IIDs matching the declared key and value types",
         ));
@@ -1190,12 +1205,42 @@ pub fn create_map_from_values(
     }
     crate::apartment::ensure_winrt_apartment()?;
 
-    Ok(new_map(
-        map_entries,
-        key_plan.spec().clone(),
-        value_plan.spec().clone(),
-        iids,
+    Ok(BuiltMapEntries {
+        entries: map_entries,
+        key_spec: key_plan.spec().clone(),
+        value_spec: value_plan.spec().clone(),
         vtables,
+    })
+}
+
+/// Create a checked map, validating element types, layouts, ownership and all IIDs.
+///
+/// Keys and values must use the same metadata table. Supports all WinRT scalar
+/// types (including `f32`, `f64`, `GUID`, and x86 `i64`/`u64`), `HSTRING`,
+/// COM references, `IReference<T>` (compared by boxed `T` value equality), and
+/// validated structs of any size (both POD and non-POD recursively containing
+/// `HSTRING`, `IReference<T>`, and/or COM references) across x64, ARM64, and
+/// i686. Reference values and COM struct fields are queried for the declared
+/// interface. Admitted struct keys compare their fields by value, ignoring
+/// padding (`HSTRING` by content, `IReference<T>` by inner `T` value equality,
+/// other COM references by canonical `IUnknown` identity plus boxed
+/// `IPropertyValue` string equivalence, floating values numerically where
+/// signed zeros match and NaNs do not). Duplicate keys use the same equality as
+/// `Insert`: the last value wins while retaining the first key and its
+/// position. Every input pair is validated.
+pub fn create_map_from_values(
+    entries: &[(crate::WinRTValue, crate::WinRTValue)],
+    key_type: &crate::TypeHandle,
+    value_type: &crate::TypeHandle,
+    iids: MapIids,
+) -> crate::Result<IUnknown> {
+    let built = build_map_entries_from_values(entries, key_type, value_type, &iids)?;
+    Ok(new_map(
+        built.entries,
+        built.key_spec,
+        built.value_spec,
+        iids,
+        built.vtables,
     ))
 }
 
@@ -1213,6 +1258,46 @@ pub fn create_map_value_from_values(
     // vtable is `ITERABLE_VTBL` (inheriting `IInspectableVtbl`) and `create_map_from_values`
     // validated `iids == key_type.table().map_iids(key_type, value_type)`.
     Ok(unsafe { crate::WinRTValue::object_from_verified_abi(map, iterable_iid, true) })
+}
+
+/// Directly construct an immutable, read-only `IMapView<K, V>` snapshot
+/// (`SingleThreadedMapView`) from validated key/value pairs in one step,
+/// without allocating or cloning an intermediate `SingleThreadedMap`.
+///
+/// Uses the exact same element validation, duplicate-key coalescing (last value
+/// wins while retaining the first key and position), and equality contract as
+/// [`create_map_from_values`]. The returned `IUnknown` points directly to the
+/// `IMapView<K, V>` vtable (matching `SingleThreadedMap::get_view`), supports
+/// `QueryInterface` for `iids.map_view`, `iids.iterable`, `IInspectable`, and
+/// `IUnknown`, and rejects `QueryInterface` for `iids.map`.
+pub fn create_map_view_from_values(
+    entries: &[(crate::WinRTValue, crate::WinRTValue)],
+    key_type: &crate::TypeHandle,
+    value_type: &crate::TypeHandle,
+    iids: MapIids,
+) -> crate::Result<IUnknown> {
+    let built = build_map_entries_from_values(entries, key_type, value_type, &iids)?;
+    Ok(SingleThreadedMapView::create_view_interface(
+        built.entries,
+        iids,
+        built.vtables,
+    ))
+}
+
+/// Directly construct an immutable `IMapView<K, V>` COM object and wrap it with
+/// verified provenance (`known_iid = iids.map_view`, `is_inspectable = true`).
+pub fn create_map_view_value_from_values(
+    entries: &[(crate::WinRTValue, crate::WinRTValue)],
+    key_type: &crate::TypeHandle,
+    value_type: &crate::TypeHandle,
+    iids: MapIids,
+) -> crate::Result<crate::WinRTValue> {
+    let map_view_iid = iids.map_view;
+    let view = create_map_view_from_values(entries, key_type, value_type, iids)?;
+    // Safety: `create_map_view_from_values` returns the offset-1 `VIEW_VTBL`
+    // (`IMapView<K, V>`, inheriting `IInspectableVtbl`) pointer after validating
+    // `iids == key_type.table().map_iids(key_type, value_type)`.
+    Ok(unsafe { crate::WinRTValue::object_from_verified_abi(view, map_view_iid, true) })
 }
 
 fn new_map(
@@ -1249,6 +1334,7 @@ mod constructor_tests;
 #[allow(unused_must_use)]
 mod tests {
     use super::*;
+    use crate::WinRTValue;
     use crate::metadata_table::MetadataTable;
 
     #[test]
@@ -2828,5 +2914,734 @@ mod tests {
         assert_eq!(val, 42);
 
         drop((key, map_guard, raw_map));
+    }
+
+    #[test]
+    fn test_map_ireference_keys_use_semantic_value_equality_across_types_and_structs() {
+        use crate::metadata_table::IREFERENCE;
+        use crate::reference::box_ireference;
+        use windows::Foundation::{IReference, Point, PropertyType, PropertyValue};
+        use windows_collections::{IMap, IMapView};
+        use windows_core::HSTRING;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iref_gen = table.generic(IREFERENCE, 1);
+
+        // 1. IMap<IReference<i32>, i32>: insert/lookup/replace/remove/null/GetView.
+        let iref_i32 = table.parameterized(&iref_gen, &[table.i32_type()]);
+        let iids = table.map_iids(&iref_i32, &table.i32_type());
+        let raw_map = create_map_from_values(
+            &[(
+                box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap(),
+                WinRTValue::I32(42),
+            )],
+            &iref_i32,
+            &table.i32_type(),
+            iids.clone(),
+        )
+        .unwrap();
+        let map: IMap<IReference<i32>, i32> = raw_map.cast().unwrap();
+        let box_i32 = |v: i32| -> IReference<i32> {
+            box_ireference(WinRTValue::I32(v), table.i32_type())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .cast()
+                .unwrap()
+        };
+
+        assert!(map.HasKey(&box_i32(7)).unwrap());
+        assert_eq!(map.Lookup(&box_i32(7)).unwrap(), 42);
+        assert!(!map.HasKey(&box_i32(8)).unwrap());
+        assert_eq!(map.Lookup(&box_i32(8)).unwrap_err().code(), E_BOUNDS);
+
+        // Re-insert separately boxed 7 -> replaced == true, Size == 1.
+        assert!(map.Insert(&box_i32(7), 99).unwrap());
+        assert_eq!(map.Size().unwrap(), 1);
+        assert_eq!(map.Lookup(&box_i32(7)).unwrap(), 99);
+
+        // Snapshot GetView() also matches freshly boxed 7.
+        let view: IMapView<IReference<i32>, i32> = map.GetView().unwrap();
+        assert!(view.HasKey(&box_i32(7)).unwrap());
+        assert_eq!(view.Lookup(&box_i32(7)).unwrap(), 99);
+
+        // Null key (None) works independently of box(0).
+        assert!(!map.HasKey(None).unwrap());
+        assert!(!map.Insert(None, 111).unwrap());
+        assert_eq!(map.Size().unwrap(), 2);
+        assert!(map.HasKey(None).unwrap());
+        assert_eq!(map.Lookup(None).unwrap(), 111);
+        assert!(!map.HasKey(&box_i32(0)).unwrap());
+        assert!(map.Insert(None, 222).unwrap());
+        assert_eq!(map.Size().unwrap(), 2);
+        assert_eq!(map.Lookup(None).unwrap(), 222);
+
+        map.Remove(&box_i32(7)).unwrap();
+        assert!(!map.HasKey(&box_i32(7)).unwrap());
+        assert_eq!(map.Size().unwrap(), 1);
+        map.Remove(None).unwrap();
+        assert_eq!(map.Size().unwrap(), 0);
+        assert!(!map.HasKey(None).unwrap());
+
+        // 2. IMap<IReference<f64>, i32>: +0.0 == -0.0, NaN != NaN (even same pointer).
+        let iref_f64 = table.parameterized(&iref_gen, &[table.f64_type()]);
+        let f64_iids = table.map_iids(&iref_f64, &table.i32_type());
+        let nan_box = box_ireference(WinRTValue::F64(f64::NAN), table.f64_type()).unwrap();
+        let nan_ref: IReference<f64> = nan_box.as_object().unwrap().cast().unwrap();
+        let raw_f64_map = create_map_from_values(
+            &[
+                (
+                    box_ireference(WinRTValue::F64(0.0), table.f64_type()).unwrap(),
+                    WinRTValue::I32(10),
+                ),
+                (nan_box.clone(), WinRTValue::I32(20)),
+            ],
+            &iref_f64,
+            &table.i32_type(),
+            f64_iids,
+        )
+        .unwrap();
+        let f64_map: IMap<IReference<f64>, i32> = raw_f64_map.cast().unwrap();
+        let neg_zero: IReference<f64> = box_ireference(WinRTValue::F64(-0.0), table.f64_type())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .cast()
+            .unwrap();
+        let other_nan: IReference<f64> =
+            box_ireference(WinRTValue::F64(f64::NAN), table.f64_type())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert!(f64_map.HasKey(&neg_zero).unwrap());
+        assert_eq!(f64_map.Lookup(&neg_zero).unwrap(), 10);
+        assert!(!f64_map.HasKey(&other_nan).unwrap());
+        assert!(!f64_map.HasKey(&nan_ref).unwrap());
+        assert_eq!(f64_map.Lookup(&nan_ref).unwrap_err().code(), E_BOUNDS);
+
+        // 3. IMap<IReference<HSTRING>, i32>
+        let iref_str = table.parameterized(&iref_gen, &[table.hstring()]);
+        let raw_str_map = create_map_from_values(
+            &[(
+                box_ireference(WinRTValue::HString(HSTRING::from("hello")), table.hstring())
+                    .unwrap(),
+                WinRTValue::I32(3),
+            )],
+            &iref_str,
+            &table.i32_type(),
+            table.map_iids(&iref_str, &table.i32_type()),
+        )
+        .unwrap();
+        let str_map: IMap<IReference<HSTRING>, i32> = raw_str_map.cast().unwrap();
+        let hello2: IReference<HSTRING> =
+            box_ireference(WinRTValue::HString(HSTRING::from("hello")), table.hstring())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .cast()
+                .unwrap();
+        assert_eq!(str_map.Lookup(&hello2).unwrap(), 3);
+        assert!(!str_map.HasKey(None).unwrap());
+
+        // 4. IMap<IReference<GUID>, i32>
+        let guid_val = GUID::from_u128(0x12345678_9abc_def0_1122_334455667788);
+        let iref_guid = table.parameterized(&iref_gen, &[table.guid_type()]);
+        let raw_guid_map = create_map_from_values(
+            &[(
+                box_ireference(WinRTValue::Guid(guid_val), table.guid_type()).unwrap(),
+                WinRTValue::I32(4),
+            )],
+            &iref_guid,
+            &table.i32_type(),
+            table.map_iids(&iref_guid, &table.i32_type()),
+        )
+        .unwrap();
+        let guid_map: IMap<IReference<GUID>, i32> = raw_guid_map.cast().unwrap();
+        let guid2: IReference<GUID> = box_ireference(WinRTValue::Guid(guid_val), table.guid_type())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(guid_map.Lookup(&guid2).unwrap(), 4);
+
+        // 5. IMap<IReference<Point>, i32>
+        let point_ty = table.struct_type(
+            "Windows.Foundation.Point",
+            &[table.f32_type(), table.f32_type()],
+        );
+        let iref_point = table.parameterized(&iref_gen, &[point_ty.clone()]);
+        let mut p1 = point_ty.default_value();
+        p1.set_field(0, 1.5f32);
+        p1.set_field(1, -0.0f32);
+        let mut p2 = point_ty.default_value();
+        p2.set_field(0, 1.5f32);
+        p2.set_field(1, 0.0f32);
+        let raw_pt_map = create_map_from_values(
+            &[(
+                box_ireference(WinRTValue::Struct(p1), point_ty.clone()).unwrap(),
+                WinRTValue::I32(5),
+            )],
+            &iref_point,
+            &table.i32_type(),
+            table.map_iids(&iref_point, &table.i32_type()),
+        )
+        .unwrap();
+        let pt_map: IMap<IReference<Point>, i32> = raw_pt_map.cast().unwrap();
+        let pt2: IReference<Point> = box_ireference(WinRTValue::Struct(p2), point_ty)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(pt_map.Lookup(&pt2).unwrap(), 5);
+
+        // 6. IMap<IReference<Enum>, i32> (backed by DynamicReference!)
+        let enum_ty = table.enum_type(
+            "Windows.Foundation.PropertyType",
+            vec![("Int32".into(), PropertyType::Int32.0)],
+        );
+        let iref_enum = table.parameterized(&iref_gen, &[enum_ty.clone()]);
+        let raw_enum_map = create_map_from_values(
+            &[(
+                box_ireference(
+                    WinRTValue::Enum {
+                        value: PropertyType::Int32.0,
+                        type_handle: enum_ty.clone(),
+                    },
+                    enum_ty.clone(),
+                )
+                .unwrap(),
+                WinRTValue::I32(6),
+            )],
+            &iref_enum,
+            &table.i32_type(),
+            table.map_iids(&iref_enum, &table.i32_type()),
+        )
+        .unwrap();
+        let enum_map: IMap<IReference<PropertyType>, i32> = raw_enum_map.cast().unwrap();
+        let enum2: IReference<PropertyType> = box_ireference(
+            WinRTValue::Enum {
+                value: PropertyType::Int32.0,
+                type_handle: enum_ty.clone(),
+            },
+            enum_ty,
+        )
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .cast()
+        .unwrap();
+        assert_eq!(enum_map.Lookup(&enum2).unwrap(), 6);
+
+        // 7. IMap<IReference<CustomStruct>, i32> with internal & tail padding (DynamicReference!).
+        let custom_struct = table.struct_type(
+            "Test.PaddedBoxedKey",
+            &[table.u8_type(), table.u32_type(), table.u8_type()],
+        );
+        assert_eq!(custom_struct.size_of(), 12);
+        let iref_custom = table.parameterized(&iref_gen, &[custom_struct.clone()]);
+        let custom_iids = table.map_iids(&iref_custom, &table.i32_type());
+        let mut s1 = custom_struct.default_value();
+        unsafe { std::ptr::write_bytes(s1.as_mut_ptr(), 0x11, custom_struct.size_of()) };
+        s1.set_field(0, 9u8);
+        s1.set_field(1, 12345u32);
+        s1.set_field(2, 7u8);
+        let mut s2 = custom_struct.default_value();
+        unsafe { std::ptr::write_bytes(s2.as_mut_ptr(), 0xEE, custom_struct.size_of()) };
+        s2.set_field(0, 9u8);
+        s2.set_field(1, 12345u32);
+        s2.set_field(2, 7u8);
+        let boxed_s1 = box_ireference(WinRTValue::Struct(s1), custom_struct.clone()).unwrap();
+        let boxed_s2 = box_ireference(WinRTValue::Struct(s2), custom_struct).unwrap();
+        let raw_custom_map = create_map_from_values(
+            &[(boxed_s1, WinRTValue::I32(77))],
+            &iref_custom,
+            &table.i32_type(),
+            custom_iids.clone(),
+        )
+        .unwrap();
+        let mut custom_map_ptr = std::ptr::null_mut();
+        unsafe { raw_custom_map.query(&custom_iids.map, &mut custom_map_ptr) }
+            .ok()
+            .unwrap();
+        let custom_map_guard = unsafe { IUnknown::from_raw(custom_map_ptr) };
+        let custom_vtbl = unsafe { &**(custom_map_ptr as *const *const MapVtbl) };
+        let mut has = false;
+        assert_eq!(
+            unsafe {
+                (custom_vtbl.has_key)(
+                    custom_map_ptr,
+                    boxed_s2.as_object().unwrap().as_raw(),
+                    &mut has,
+                )
+            },
+            S_OK
+        );
+        assert!(has);
+        let mut out_val = 0i32;
+        assert_eq!(
+            unsafe {
+                (custom_vtbl.lookup)(
+                    custom_map_ptr,
+                    boxed_s2.as_object().unwrap().as_raw(),
+                    (&mut out_val as *mut i32).cast(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(out_val, 77);
+        drop((custom_map_guard, raw_custom_map));
+
+        // 8. Struct containing an IReference<i32> field as a map key.
+        let holder_ty = table.struct_type(
+            "Test.StructWithIReferenceKey",
+            &[table.u32_type(), iref_i32.clone()],
+        );
+        let holder_iids = table.map_iids(&holder_ty, &table.i32_type());
+        let mut h1 = holder_ty.default_value();
+        h1.set_field(0, 1u32);
+        let b7a = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        h1.set_field_object(1, Some(&b7a.as_object().unwrap()))
+            .unwrap();
+        let mut h2 = holder_ty.default_value();
+        h2.set_field(0, 1u32);
+        let b7b = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        h2.set_field_object(1, Some(&b7b.as_object().unwrap()))
+            .unwrap();
+        // Duplicate-key coalescing during construction with distinct IReference<i32> boxes!
+        let raw_holder_map = create_map_from_values(
+            &[
+                (WinRTValue::Struct(h1), WinRTValue::I32(100)),
+                (WinRTValue::Struct(h2), WinRTValue::I32(200)),
+            ],
+            &holder_ty,
+            &table.i32_type(),
+            holder_iids.clone(),
+        )
+        .unwrap();
+        let mut holder_map_ptr = std::ptr::null_mut();
+        unsafe { raw_holder_map.query(&holder_iids.map, &mut holder_map_ptr) }
+            .ok()
+            .unwrap();
+        let holder_map_guard = unsafe { IUnknown::from_raw(holder_map_ptr) };
+        let holder_vtbl = unsafe { &**(holder_map_ptr as *const *const MapVtbl) };
+        let mut holder_size = 0u32;
+        assert_eq!(
+            unsafe { (holder_vtbl.get_size)(holder_map_ptr, &mut holder_size) },
+            S_OK
+        );
+        assert_eq!(holder_size, 1);
+
+        let mut h3 = holder_ty.default_value();
+        h3.set_field(0, 1u32);
+        let b7c = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        h3.set_field_object(1, Some(&b7c.as_object().unwrap()))
+            .unwrap();
+        let holder_iface = table
+            .register_interface("IMap_StructWithIReference", holder_iids.map)
+            .add_method(
+                "Lookup",
+                crate::MethodSignature::new(&table)
+                    .add_in(holder_ty.clone())
+                    .add_out(table.i32_type()),
+            );
+        let looked_up = holder_iface
+            .method(6)
+            .unwrap()
+            .invoke(holder_map_ptr, &[WinRTValue::Struct(h3)])
+            .unwrap();
+        assert!(matches!(looked_up.as_slice(), [WinRTValue::I32(200)]));
+        drop((holder_map_guard, raw_holder_map));
+
+        // 9. IMap<Object, i32> with PropertyValue::CreateInt32(7) MUST keep canonical COM identity!
+        let pv1 = PropertyValue::CreateInt32(7).unwrap();
+        let pv2 = PropertyValue::CreateInt32(7).unwrap();
+        let obj_iids = table.map_iids(&table.object(), &table.i32_type());
+        let raw_obj_map = create_map_from_values(
+            &[(WinRTValue::object(pv1.cast().unwrap()), WinRTValue::I32(55))],
+            &table.object(),
+            &table.i32_type(),
+            obj_iids,
+        )
+        .unwrap();
+        let obj_map: IMap<windows_core::IInspectable, i32> = raw_obj_map.cast().unwrap();
+        assert!(obj_map.HasKey(&pv1).unwrap());
+        assert!(!obj_map.HasKey(&pv2).unwrap());
+    }
+
+    #[test]
+    fn test_map_ireference_reentrant_qi_and_get_value_never_deadlock() {
+        use crate::metadata_table::IREFERENCE;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        #[repr(C)]
+        struct ReentrantRefVtbl {
+            base: IInspectableVtbl,
+            get_value: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
+        }
+
+        #[repr(C)]
+        struct ReentrantRef {
+            vtable: *const ReentrantRefVtbl,
+            ref_count: windows_core::imp::RefCount,
+            iid: GUID,
+            value: i32,
+            map_ptr: AtomicUsize,
+            in_reentry: AtomicBool,
+            reentries: Arc<AtomicUsize>,
+            self_nested_hrs: Arc<Mutex<Vec<HRESULT>>>,
+        }
+
+        impl ReentrantRef {
+            const VTBL: ReentrantRefVtbl = ReentrantRefVtbl {
+                base: IInspectableVtbl {
+                    base: windows_core::IUnknown_Vtbl {
+                        QueryInterface: Self::qi,
+                        AddRef: Self::add_ref,
+                        Release: Self::release,
+                    },
+                    get_iids: Self::get_iids_r,
+                    get_runtime_class_name: Self::get_runtime_class_name_r,
+                    get_trust_level: Self::get_trust_level_r,
+                },
+                get_value: Self::get_value,
+            };
+            inspectable_stubs!(r);
+
+            fn create(
+                iid: GUID,
+                value: i32,
+                reentries: Arc<AtomicUsize>,
+                self_nested_hrs: Arc<Mutex<Vec<HRESULT>>>,
+            ) -> (IUnknown, *const Self) {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    iid,
+                    value,
+                    map_ptr: AtomicUsize::new(0),
+                    in_reentry: AtomicBool::new(false),
+                    reentries,
+                    self_nested_hrs,
+                }));
+                (unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }, raw)
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                let mp = me.map_ptr.load(Ordering::SeqCst) as *mut c_void;
+                if !mp.is_null() && !me.in_reentry.swap(true, Ordering::SeqCst) {
+                    let vt = &**(mp as *const *const MapVtbl);
+                    let mut size = 0u32;
+                    assert_eq!((vt.get_size)(mp, &mut size), S_OK);
+                    me.reentries.fetch_add(1, Ordering::SeqCst);
+                    me.in_reentry.store(false, Ordering::SeqCst);
+                }
+                let iid = &*iid;
+                if *iid == IUnknown::IID
+                    || *iid == windows_core::IInspectable::IID
+                    || *iid == me.iid
+                {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn get_value(this: *mut c_void, out: *mut i32) -> HRESULT {
+                if this.is_null() || out.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                let mp = me.map_ptr.load(Ordering::SeqCst) as *mut c_void;
+                if !mp.is_null() {
+                    let vt = &**(mp as *const *const MapVtbl);
+                    // Re-enter with `this` (unstored): ActiveComProbeGuard must reject with E_FAIL!
+                    let mut has_self = true;
+                    let hr = (vt.has_key)(mp, this, &mut has_self);
+                    me.self_nested_hrs.lock().unwrap().push(hr);
+                    // Also re-enter with null key (acquires mutex cleanly with zero deadlock!).
+                    let mut has_null = true;
+                    assert_eq!((vt.has_key)(mp, std::ptr::null_mut(), &mut has_null), S_OK);
+                    me.reentries.fetch_add(1, Ordering::SeqCst);
+                }
+                *out = me.value;
+                S_OK
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::test_apartment::initialize_mta();
+            let table = MetadataTable::new();
+            let iref_i32 = table.parameterized(&table.generic(IREFERENCE, 1), &[table.i32_type()]);
+            let iref_iid = iref_i32.iid().unwrap();
+            let iids = table.map_iids(&iref_i32, &table.i32_type());
+
+            let seed =
+                crate::reference::box_ireference(WinRTValue::I32(42), table.i32_type()).unwrap();
+            let raw_map = create_map_from_values(
+                &[(seed, WinRTValue::I32(999))],
+                &iref_i32,
+                &table.i32_type(),
+                iids.clone(),
+            )
+            .unwrap();
+            let mut map_ptr = std::ptr::null_mut();
+            unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+                .ok()
+                .unwrap();
+            let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+            let vt = unsafe { &**(map_ptr as *const *const MapVtbl) };
+
+            let reentries = Arc::new(AtomicUsize::new(0));
+            let self_hrs = Arc::new(Mutex::new(Vec::new()));
+            let (probe_key, probe_raw) =
+                ReentrantRef::create(iref_iid, 42, reentries.clone(), self_hrs.clone());
+            unsafe {
+                (*probe_raw)
+                    .map_ptr
+                    .store(map_ptr as usize, Ordering::SeqCst)
+            };
+
+            // Lookup with reentrant IReference<i32>(42) must not deadlock, must reject self-reentry
+            // with E_FAIL via ACTIVE_COM_PROBES, and still match seed's 42 -> 999!
+            let mut out = 0i32;
+            assert_eq!(
+                unsafe { (vt.lookup)(map_ptr, probe_key.as_raw(), (&mut out as *mut i32).cast()) },
+                S_OK
+            );
+            assert_eq!(out, 999);
+            assert!(reentries.load(Ordering::SeqCst) >= 2);
+            let recorded = self_hrs.lock().unwrap().clone();
+            assert!(!recorded.is_empty());
+            assert!(recorded.iter().all(|&hr| hr == E_FAIL));
+
+            unsafe { (*probe_raw).map_ptr.store(0, Ordering::SeqCst) };
+            drop((probe_key, map_guard, raw_map));
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("deadlock detected during reentrant IReference<T>::get_Value on IMap");
+        worker.join().expect("reentrant IReference worker panicked");
+    }
+
+    #[test]
+    fn test_create_map_view_from_values_and_provenance() {
+        use crate::metadata_table::IREFERENCE;
+        use crate::reference::box_ireference;
+        use windows::Foundation::IReference;
+        use windows_collections::{IIterable, IKeyValuePair, IMap, IMapView};
+        use windows_core::HSTRING;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+
+        // 1. Scalar keys (> HASH_INDEX_THRESHOLD = 16) + duplicate-key coalescing + First + Split + QI.
+        let scalar_iids = table.map_iids(&table.i32_type(), &table.i32_type());
+        let mut scalar_entries: Vec<(crate::WinRTValue, crate::WinRTValue)> = (0..20)
+            .map(|i| (crate::WinRTValue::I32(i), crate::WinRTValue::I32(i * 10)))
+            .collect();
+        // Duplicate key 3: last value wins, retaining first key's position.
+        scalar_entries.push((crate::WinRTValue::I32(3), crate::WinRTValue::I32(333)));
+
+        let raw_view = create_map_view_from_values(
+            &scalar_entries,
+            &table.i32_type(),
+            &table.i32_type(),
+            scalar_iids.clone(),
+        )
+        .unwrap();
+
+        // Supports QI(IMapView) and QI(IIterable), rejects QI(IMap).
+        let view: IMapView<i32, i32> = raw_view.cast().unwrap();
+        let iterable: IIterable<IKeyValuePair<i32, i32>> = raw_view.cast().unwrap();
+        assert_eq!(
+            raw_view.cast::<IMap<i32, i32>>().unwrap_err().code(),
+            crate::com_helpers::E_NOINTERFACE
+        );
+
+        assert_eq!(view.Size().unwrap(), 20);
+        assert!(view.HasKey(3).unwrap());
+        assert_eq!(view.Lookup(3).unwrap(), 333);
+        assert_eq!(view.Lookup(19).unwrap(), 190);
+        assert!(!view.HasKey(99).unwrap());
+        assert_eq!(view.Lookup(99).unwrap_err().code(), E_BOUNDS);
+
+        // Iteration preserves first-key order (index 3 stays at position 3 with updated value 333).
+        let mut iterated = Vec::new();
+        let iter = iterable.First().unwrap();
+        while iter.HasCurrent().unwrap() {
+            let kvp = iter.Current().unwrap();
+            iterated.push((kvp.Key().unwrap(), kvp.Value().unwrap()));
+            iter.MoveNext().unwrap();
+        }
+        assert_eq!(iterated.len(), 20);
+        assert_eq!(iterated[3], (3, 333));
+        assert_eq!(iterated[19], (19, 190));
+
+        // Split returns two empty halves (S_OK, None, None).
+        let mut first_half = None;
+        let mut second_half = None;
+        view.Split(&mut first_half, &mut second_half).unwrap();
+        assert!(first_half.is_none());
+        assert!(second_half.is_none());
+
+        // 2. HSTRING keys + create_map_view_value_from_values verified provenance!
+        let str_iids = table.map_iids(&table.hstring(), &table.i32_type());
+        let view_val = create_map_view_value_from_values(
+            &[
+                (
+                    crate::WinRTValue::HString(HSTRING::from("a")),
+                    crate::WinRTValue::I32(1),
+                ),
+                (
+                    crate::WinRTValue::HString(HSTRING::from("b")),
+                    crate::WinRTValue::I32(2),
+                ),
+                (
+                    crate::WinRTValue::HString(HSTRING::from("a")),
+                    crate::WinRTValue::I32(10),
+                ),
+            ],
+            &table.hstring(),
+            &table.i32_type(),
+            str_iids.clone(),
+        )
+        .unwrap();
+        let crate::WinRTValue::Object(view_obj) = &view_val else {
+            panic!("expected WinRTValue::Object");
+        };
+        assert_eq!(view_obj.known_iid(), str_iids.map_view);
+        assert!(view_obj.is_inspectable());
+
+        // Direct vtable call on view_obj.as_raw() works immediately (offset-1 VIEW_VTBL, no QI needed!).
+        let vt = unsafe { &**(view_obj.as_raw() as *const *const MapViewVtbl) };
+        let mut size = 0u32;
+        assert_eq!(unsafe { (vt.get_size)(view_obj.as_raw(), &mut size) }, S_OK);
+        assert_eq!(size, 2);
+
+        let str_view: IMapView<HSTRING, i32> = view_obj.cast().unwrap();
+        assert_eq!(str_view.Lookup(windows_core::h!("a")).unwrap(), 10);
+        assert_eq!(str_view.Lookup(windows_core::h!("b")).unwrap(), 2);
+
+        // 3. IReference<i32> keys in create_map_view_from_values (duplicate coalescing + value lookup).
+        let iref_i32 = table.parameterized(&table.generic(IREFERENCE, 1), &[table.i32_type()]);
+        let iref_iids = table.map_iids(&iref_i32, &table.i32_type());
+        let raw_iref_view = create_map_view_from_values(
+            &[
+                (
+                    box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap(),
+                    WinRTValue::I32(1),
+                ),
+                (
+                    box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap(),
+                    WinRTValue::I32(2),
+                ),
+                (WinRTValue::Null, WinRTValue::I32(3)),
+            ],
+            &iref_i32,
+            &table.i32_type(),
+            iref_iids,
+        )
+        .unwrap();
+        let iref_view: IMapView<IReference<i32>, i32> = raw_iref_view.cast().unwrap();
+        assert_eq!(iref_view.Size().unwrap(), 2);
+        let probe7: IReference<i32> = box_ireference(WinRTValue::I32(7), table.i32_type())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert_eq!(iref_view.Lookup(&probe7).unwrap(), 2);
+        assert_eq!(iref_view.Lookup(None).unwrap(), 3);
+
+        // 4. Struct keys (LibffiByValue) in create_map_view_from_values.
+        let struct_ty = table.struct_type(
+            "Test.MapViewStructKey",
+            &[table.u8_type(), table.u64_type()],
+        );
+        let struct_iids = table.map_iids(&struct_ty, &table.hstring());
+        let mut sk1 = struct_ty.default_value();
+        sk1.set_field(0, 5u8);
+        sk1.set_field(1, 999u64);
+        let raw_struct_view = create_map_view_from_values(
+            &[(
+                WinRTValue::Struct(sk1.clone()),
+                WinRTValue::HString(HSTRING::from("found")),
+            )],
+            &struct_ty,
+            &table.hstring(),
+            struct_iids.clone(),
+        )
+        .unwrap();
+        let struct_iface = table
+            .register_interface("IMapView_StructKey", struct_iids.map_view)
+            .add_method(
+                "Lookup",
+                crate::MethodSignature::new(&table)
+                    .add_in(struct_ty.clone())
+                    .add_out(table.hstring()),
+            );
+        let looked = struct_iface
+            .method(6)
+            .unwrap()
+            .invoke(raw_struct_view.as_raw(), &[WinRTValue::Struct(sk1)])
+            .unwrap();
+        assert_eq!(looked[0].as_hstring().unwrap(), "found");
+
+        // 5. Validation errors match create_map_from_values (cross-table, bad IIDs, bad value).
+        let other_table = MetadataTable::new();
+        assert!(
+            create_map_view_from_values(
+                &[],
+                &table.i32_type(),
+                &other_table.i32_type(),
+                scalar_iids.clone(),
+            )
+            .is_err()
+        );
+        assert!(
+            create_map_view_from_values(&[], &table.i32_type(), &table.i32_type(), str_iids)
+                .is_err()
+        );
+        assert!(
+            create_map_view_from_values(
+                &[(WinRTValue::Bool(true), WinRTValue::I32(1))],
+                &table.i32_type(),
+                &table.i32_type(),
+                scalar_iids,
+            )
+            .is_err()
+        );
     }
 }

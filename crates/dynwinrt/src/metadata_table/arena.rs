@@ -560,6 +560,53 @@ impl MetadataTable {
         self.structs.with(id, |layout| layout.contains_bool)
     }
 
+    /// Fallible native ABI element byte size for valid WinRT array element types.
+    /// Returns `None` (never panicking) for non-array-element kinds such as
+    /// nested `Array`, open `Generic`, `OutValue`, `ArrayOfIUnknown`, or
+    /// zero-sized empty structs.
+    pub(crate) fn try_array_element_size_kind(&self, kind: TypeKind) -> Option<usize> {
+        if let Some(s) = kind.primitive_size() {
+            return Some(s);
+        }
+        match kind {
+            TypeKind::Struct(id) => {
+                let size = self.structs.with(id, |layout| layout.layout.size());
+                (size > 0).then_some(size)
+            }
+            TypeKind::HString
+            | TypeKind::Object
+            | TypeKind::Interface(_)
+            | TypeKind::Delegate(_)
+            | TypeKind::RuntimeClass(_)
+            | TypeKind::Parameterized(_)
+            | TypeKind::IAsyncAction
+            | TypeKind::IAsyncActionWithProgress(_)
+            | TypeKind::IAsyncOperation(_)
+            | TypeKind::IAsyncOperationWithProgress(_) => {
+                Some(std::mem::size_of::<*mut std::ffi::c_void>())
+            }
+            TypeKind::Array(_)
+            | TypeKind::Generic { .. }
+            | TypeKind::OutValue(_)
+            | TypeKind::ArrayOfIUnknown => None,
+            TypeKind::Bool
+            | TypeKind::I8
+            | TypeKind::U8
+            | TypeKind::I16
+            | TypeKind::U16
+            | TypeKind::Char16
+            | TypeKind::I32
+            | TypeKind::U32
+            | TypeKind::I64
+            | TypeKind::U64
+            | TypeKind::F32
+            | TypeKind::F64
+            | TypeKind::Guid
+            | TypeKind::HResult
+            | TypeKind::Enum(_) => unreachable!("primitive_size handles all scalar/enum kinds"),
+        }
+    }
+
     pub(crate) fn size_of_kind(&self, kind: TypeKind) -> usize {
         if let Some(s) = kind.primitive_size() {
             return s;

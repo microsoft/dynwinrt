@@ -3679,4 +3679,152 @@ mod tests {
 
         drop((vec_guard, raw_vec, a, b));
     }
+
+    #[test]
+    fn test_vector_ireference_and_struct_with_ireference_use_value_equality() {
+        use crate::WinRTValue;
+        use crate::metadata_table::IREFERENCE;
+        use crate::reference::box_ireference;
+        use windows::Foundation::IReference;
+        use windows_collections::{IVector, IVectorView};
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iref_gen = table.generic(IREFERENCE, 1);
+
+        // 1. IVector<IReference<i32>> + live & snapshot IVectorView<IReference<i32>> + ReplaceAll.
+        let iref_i32 = table.parameterized(&iref_gen, &[table.i32_type()]);
+        let vec_iids = table.vector_iids(&iref_i32);
+        let box_i32 = |v: i32| -> IReference<i32> {
+            box_ireference(WinRTValue::I32(v), table.i32_type())
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .cast()
+                .unwrap()
+        };
+        let raw_vec = create_vector_from_values(
+            &[
+                WinRTValue::Null,
+                box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap(),
+                box_ireference(WinRTValue::I32(42), table.i32_type()).unwrap(),
+            ],
+            &iref_i32,
+            vec_iids.clone(),
+        )
+        .unwrap();
+        let vec: IVector<IReference<i32>> = raw_vec.cast().unwrap();
+        let live_view: IVectorView<IReference<i32>> = raw_vec.cast().unwrap();
+        let snap_view: IVectorView<IReference<i32>> = vec.GetView().unwrap();
+
+        let mut idx = u32::MAX;
+        assert!(vec.IndexOf(&box_i32(7), &mut idx).unwrap());
+        assert_eq!(idx, 1);
+        assert!(live_view.IndexOf(&box_i32(42), &mut idx).unwrap());
+        assert_eq!(idx, 2);
+        assert!(snap_view.IndexOf(None, &mut idx).unwrap());
+        assert_eq!(idx, 0);
+        assert!(!vec.IndexOf(&box_i32(99), &mut idx).unwrap());
+
+        // ReplaceAll preserves IReference<T> value equality!
+        let r1 = Some(box_i32(100));
+        let r2 = Some(box_i32(200));
+        vec.ReplaceAll(&[r1, r2]).unwrap();
+        assert!(vec.IndexOf(&box_i32(200), &mut idx).unwrap());
+        assert_eq!(idx, 1);
+        assert!(!vec.IndexOf(&box_i32(7), &mut idx).unwrap());
+
+        // 2. IVector<IReference<f64>>: +0.0 == -0.0, NaN != NaN.
+        let iref_f64 = table.parameterized(&iref_gen, &[table.f64_type()]);
+        let nan_box = box_ireference(WinRTValue::F64(f64::NAN), table.f64_type()).unwrap();
+        let nan_ref: IReference<f64> = nan_box.as_object().unwrap().cast().unwrap();
+        let raw_f64_vec = create_vector_from_values(
+            &[
+                box_ireference(WinRTValue::F64(0.0), table.f64_type()).unwrap(),
+                nan_box,
+            ],
+            &iref_f64,
+            table.vector_iids(&iref_f64),
+        )
+        .unwrap();
+        let f64_vec: IVector<IReference<f64>> = raw_f64_vec.cast().unwrap();
+        let neg_zero: IReference<f64> = box_ireference(WinRTValue::F64(-0.0), table.f64_type())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .cast()
+            .unwrap();
+        assert!(f64_vec.IndexOf(&neg_zero, &mut idx).unwrap());
+        assert_eq!(idx, 0);
+        assert!(!f64_vec.IndexOf(&nan_ref, &mut idx).unwrap());
+
+        // 3. Struct containing an IReference<i32> field inside IVector.
+        let holder_ty = table.struct_type(
+            "Test.VectorStructWithIReference",
+            &[table.i32_type(), iref_i32],
+        );
+        let holder_iids = table.vector_iids(&holder_ty);
+        let mut h_stored = holder_ty.default_value();
+        h_stored.set_field(0, 10i32);
+        let b7a = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        h_stored
+            .set_field_object(1, Some(&b7a.as_object().unwrap()))
+            .unwrap();
+        let raw_holder_vec = create_vector_from_values(
+            &[WinRTValue::Struct(h_stored)],
+            &holder_ty,
+            holder_iids.clone(),
+        )
+        .unwrap();
+        let mut holder_vec_ptr = std::ptr::null_mut();
+        unsafe { raw_holder_vec.query(&holder_iids.vector, &mut holder_vec_ptr) }
+            .ok()
+            .unwrap();
+        let holder_vec_guard = unsafe { IUnknown::from_raw(holder_vec_ptr) };
+
+        let mut h_needle = holder_ty.default_value();
+        h_needle.set_field(0, 10i32);
+        let b7b = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        h_needle
+            .set_field_object(1, Some(&b7b.as_object().unwrap()))
+            .unwrap();
+
+        let mut h_miss = holder_ty.default_value();
+        h_miss.set_field(0, 10i32);
+        let b8 = box_ireference(WinRTValue::I32(8), table.i32_type()).unwrap();
+        h_miss
+            .set_field_object(1, Some(&b8.as_object().unwrap()))
+            .unwrap();
+
+        // Register IVector::IndexOf at slot 9 (6=GetAt, 7=Size, 8=GetView, 9=IndexOf).
+        let mut holder_iface = table.register_interface("IVector_HolderRef", holder_iids.vector);
+        for slot in 6..=8 {
+            holder_iface = holder_iface
+                .add_method(&format!("Stub{slot}"), crate::MethodSignature::new(&table));
+        }
+        holder_iface = holder_iface.add_method(
+            "IndexOf",
+            crate::MethodSignature::new(&table)
+                .add_in(holder_ty)
+                .add_out(table.u32_type())
+                .add_out(table.bool_type()),
+        );
+        let index_of = holder_iface.method(9).unwrap();
+
+        let hit = index_of
+            .invoke(holder_vec_ptr, &[WinRTValue::Struct(h_needle)])
+            .unwrap();
+        assert!(matches!(
+            hit.as_slice(),
+            [WinRTValue::U32(0), WinRTValue::Bool(true)]
+        ));
+        let miss = index_of
+            .invoke(holder_vec_ptr, &[WinRTValue::Struct(h_miss)])
+            .unwrap();
+        assert!(matches!(
+            miss.as_slice(),
+            [WinRTValue::U32(0), WinRTValue::Bool(false)]
+        ));
+        drop((holder_vec_guard, raw_holder_vec));
+    }
 }
