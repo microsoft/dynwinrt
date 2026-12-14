@@ -159,6 +159,7 @@ pub(crate) enum WordKind {
     Value,
     HString,
     Object,
+    RawObject,
     EmptyOnly,
 }
 
@@ -331,7 +332,10 @@ impl ElementSpec {
     }
 
     pub(crate) fn is_object(&self) -> bool {
-        self.word_kind() == Some(WordKind::Object)
+        matches!(
+            self.word_kind(),
+            Some(WordKind::Object | WordKind::RawObject)
+        )
     }
 
     pub(crate) fn is_empty_only(&self) -> bool {
@@ -351,11 +355,12 @@ impl ElementSpec {
     }
 
     /// Number of COM equality slots per element (`0` for scalars, `HSTRING`,
-    /// POD structs, and `HSTRING`-only structs; `1` for `WordKind::Object`;
-    /// `N` for structs with `N` `EqFieldKind::ComPointer` fields).
+    /// POD structs, `HSTRING`-only structs, and metadata-free `RawObject`;
+    /// `1` for checked `WordKind::Object`; `N` for structs with `N`
+    /// `EqFieldKind::ComPointer` fields).
     #[inline]
     pub(crate) fn com_eq_field_count(&self) -> usize {
-        if self.is_object() {
+        if self.word_kind() == Some(WordKind::Object) {
             1
         } else {
             self.com_eq_offsets.len()
@@ -363,10 +368,11 @@ impl ElementSpec {
     }
 
     /// Descriptor for metadata-free `unsafe create_vector` and `unsafe create_map`.
+    /// Compares COM pointers strictly by raw pointer identity without `QueryInterface`.
     pub(crate) fn raw_object() -> Self {
         Self {
             layout: Layout::new::<*mut c_void>(),
-            abi: ElementAbi::WordFastPath(WordKind::Object),
+            abi: ElementAbi::WordFastPath(WordKind::RawObject),
             owned_fields: Arc::from([]),
             eq_fields: Arc::from([]),
             com_eq_offsets: Arc::from([]),
@@ -645,6 +651,7 @@ impl ElementSpec {
                     == normalize_value_word(right, self.layout.size())
             }
             Some(WordKind::Object) => com_objects_equal(left as *mut c_void, right as *mut c_void),
+            Some(WordKind::RawObject) => left == right,
             None => unreachable!("words_equal called on LibffiByValue spec"),
         }
     }
@@ -731,7 +738,7 @@ impl ElementSpec {
                     Err(hr)
                 }
             },
-            Some(WordKind::Object) => match com_usize_addref_out(raw) {
+            Some(WordKind::Object | WordKind::RawObject) => match com_usize_addref_out(raw) {
                 Ok(ptr) => {
                     dst.cast::<*mut c_void>().write_unaligned(ptr);
                     Ok(())
@@ -761,7 +768,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
+            Some(WordKind::Object | WordKind::RawObject) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value | WordKind::EmptyOnly) => Ok(raw),
             None => unreachable!("clone_word called on LibffiByValue spec"),
         }
@@ -772,7 +779,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
+            Some(WordKind::Object | WordKind::RawObject) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("store_abi_word called on non-word storage");
@@ -783,7 +790,7 @@ impl ElementSpec {
     pub(crate) unsafe fn release_word(&self, raw: usize) {
         match self.word_kind() {
             Some(WordKind::HString) => delete_hstring_raw(raw as *mut c_void),
-            Some(WordKind::Object) => com_usize_release(raw),
+            Some(WordKind::Object | WordKind::RawObject) => com_usize_release(raw),
             Some(WordKind::Value | WordKind::EmptyOnly) => {}
             None => unreachable!("release_word called on LibffiByValue spec"),
         }
@@ -2274,29 +2281,6 @@ impl ElementStorage {
         }
     }
 
-    pub(crate) fn from_objects(objects: Vec<IUnknown>) -> Self {
-        let mut items = Vec::with_capacity(objects.len());
-        let mut com_identities = Vec::with_capacity(objects.len());
-        for obj in objects {
-            let raw = obj.as_raw();
-            let id = unsafe { ComObjectIdentity::resolve(raw) }.unwrap_or(ComObjectIdentity {
-                raw_ptr: raw as usize,
-                canonical_iunknown: 0,
-                boxed_string: None,
-            });
-            items.push(obj.into_raw() as usize);
-            com_identities.push(id);
-        }
-        Self {
-            buffer: StorageBuffer::Words {
-                items,
-                spec: ElementSpec::raw_object(),
-            },
-            com_identities,
-            track_com_identities: true,
-        }
-    }
-
     pub(crate) fn from_objects_untracked(objects: Vec<IUnknown>) -> Self {
         let items = objects
             .into_iter()
@@ -2765,7 +2749,7 @@ impl ElementStorage {
                     );
                     word
                 }
-                Some(WordKind::HString | WordKind::Object) => {
+                Some(WordKind::HString | WordKind::Object | WordKind::RawObject) => {
                     slot.cast::<*mut c_void>().read_unaligned() as usize
                 }
                 Some(WordKind::EmptyOnly) | None => {
@@ -2847,7 +2831,7 @@ impl ElementStorage {
         }
         match (&self.buffer, needle) {
             (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
-                if !spec.is_object() {
+                if self.effective_com_eq_count() == 0 {
                     return Some(
                         items
                             .iter()
@@ -2928,7 +2912,7 @@ impl ElementStorage {
     pub(crate) unsafe fn position(&self, needle: NeedleRef<'_>) -> Option<usize> {
         match (&self.buffer, needle.item) {
             (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
-                if spec.is_object() {
+                if self.effective_com_eq_count() > 0 {
                     let [needle_id] = needle.com_identities else {
                         return None;
                     };
@@ -3014,12 +2998,6 @@ impl ElementStorage {
             }
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::key_equals_at"),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) unsafe fn find_map_key(&self, needle: BorrowedItem) -> Option<usize> {
-        let resolved = ResolvedNeedle::resolve(self.spec(), needle).ok()?;
-        self.position(resolved.as_ref())
     }
 }
 

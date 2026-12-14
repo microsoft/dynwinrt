@@ -1084,7 +1084,10 @@ impl SingleThreadedKeyValuePair {
 /// The returned IUnknown supports QI for IMap<K,V>, IIterable<IKeyValuePair<K,V>>,
 /// IMapView<K,V> (via GetView), IKeyValuePair<K,V> (via iteration), and IIterator (via First).
 ///
-/// Prefer [`create_map_from_values`] for checked construction.
+/// This metadata-free constructor compares COM pointers strictly by raw pointer
+/// identity without invoking `QueryInterface` or `IPropertyValue`. Prefer
+/// [`create_map_from_values`] for checked construction and canonical
+/// `IUnknown` + boxed-string equality.
 ///
 /// # Safety
 ///
@@ -1101,7 +1104,7 @@ pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> I
     }
     let spec = ElementSpec::raw_object();
     let entries = MapEntries::new(
-        ElementStorage::from_objects(keys),
+        ElementStorage::from_objects_untracked(keys),
         ElementStorage::from_objects_untracked(values),
     );
     new_map(entries, spec.clone(), spec, iids, None)
@@ -1294,18 +1297,138 @@ mod tests {
     #[test]
     fn test_object_keys_compare_boxed_strings_by_value() {
         crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.object(), &table.i32_type());
         let first =
             windows::Foundation::PropertyValue::CreateString(windows_core::h!("same")).unwrap();
         let second =
             windows::Foundation::PropertyValue::CreateString(windows_core::h!("same")).unwrap();
-        let stored: IUnknown = first.cast().unwrap();
-        let search: IUnknown = second.cast().unwrap();
-        let keys = ElementStorage::from_objects(vec![stored]);
+        let raw_map = create_map_from_values(
+            &[(
+                crate::WinRTValue::object(first.cast().unwrap()),
+                crate::WinRTValue::I32(1),
+            )],
+            &table.object(),
+            &table.i32_type(),
+            iids.clone(),
+        )
+        .unwrap();
+        let map: windows_collections::IMap<windows_core::IInspectable, i32> =
+            raw_map.cast().unwrap();
+        assert!(map.HasKey(&second).unwrap());
+        assert_eq!(map.Lookup(&second).unwrap(), 1);
+    }
 
+    #[test]
+    fn test_unsafe_create_map_uses_raw_pointer_identity_without_qi() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[repr(C)]
+        struct NoQiCom {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            qi_calls: Arc<AtomicUsize>,
+        }
+        impl NoQiCom {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_n,
+                get_runtime_class_name: Self::get_runtime_class_name_n,
+                get_trust_level: Self::get_trust_level_n,
+            };
+            inspectable_stubs!(n);
+            fn create(qi_calls: Arc<AtomicUsize>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    qi_calls,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                _: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if !this.is_null() {
+                    (&*(this as *const Self))
+                        .qi_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                crate::com_helpers::E_NOINTERFACE
+            }
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.object(), &table.object());
+        let qi_calls = Arc::new(AtomicUsize::new(0));
+        let k1 = NoQiCom::create(qi_calls.clone());
+        let v1 = NoQiCom::create(qi_calls.clone());
+        let k2 = NoQiCom::create(qi_calls.clone());
+
+        let raw_map = unsafe { create_map(vec![(k1.clone(), v1.clone())], iids.clone()) };
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+
+        let mut has = false;
         assert_eq!(
-            unsafe { keys.find_map_key(BorrowedItem::Word(search.as_raw() as usize)) },
-            Some(0)
+            unsafe { (map_vtbl.has_key)(map_ptr, k1.as_raw(), &mut has) },
+            S_OK
         );
+        assert!(has);
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, k2.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(!has);
+
+        // Distinct boxed strings do NOT match under raw-pointer `unsafe create_map`.
+        let s1: IUnknown =
+            windows::Foundation::PropertyValue::CreateString(windows_core::h!("raw"))
+                .unwrap()
+                .cast()
+                .unwrap();
+        let s2: IUnknown =
+            windows::Foundation::PropertyValue::CreateString(windows_core::h!("raw"))
+                .unwrap()
+                .cast()
+                .unwrap();
+        let mut replaced = true;
+        assert_eq!(
+            unsafe { (map_vtbl.insert)(map_ptr, s1.as_raw(), v1.as_raw(), &mut replaced) },
+            S_OK
+        );
+        assert!(!replaced);
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, s2.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(!has);
+        assert_eq!(unsafe { (map_vtbl.remove)(map_ptr, k1.as_raw()) }, S_OK);
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+        drop((map_guard, raw_map, k1, v1, k2, s1, s2));
     }
 
     #[test]

@@ -1243,7 +1243,10 @@ pub fn create_vector_value_from_values(
 
 /// Create an IVector<T> COM object from a Vec of IUnknown items (reference types).
 ///
-/// Prefer [`create_vector_from_values`] for checked construction.
+/// This metadata-free constructor compares COM pointers strictly by raw pointer
+/// identity without invoking `QueryInterface` or `IPropertyValue`. Prefer
+/// [`create_vector_from_values`] for checked construction and canonical
+/// `IUnknown` + boxed-string equality.
 ///
 /// # Safety
 ///
@@ -1253,7 +1256,7 @@ pub fn create_vector_value_from_values(
 /// transfers these owned references and returns that same interface view.
 pub unsafe fn create_vector(items: Vec<IUnknown>, iids: VectorIids) -> IUnknown {
     let spec = ElementSpec::raw_object();
-    let storage = ElementStorage::from_objects(items);
+    let storage = ElementStorage::from_objects_untracked(items);
     new_vector(storage, spec, iids, None)
 }
 
@@ -3549,5 +3552,131 @@ mod tests {
         assert_eq!((found, idx), (true, 1));
 
         drop((obj, vec_guard, raw_vec));
+    }
+
+    #[test]
+    fn test_unsafe_create_vector_uses_raw_pointer_identity_without_qi() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct NoQiCom {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            qi_calls: Arc<AtomicUsize>,
+        }
+        impl NoQiCom {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_n,
+                get_runtime_class_name: Self::get_runtime_class_name_n,
+                get_trust_level: Self::get_trust_level_n,
+            };
+            inspectable_stubs!(n);
+            fn create(qi_calls: Arc<AtomicUsize>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    qi_calls,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                _: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if !this.is_null() {
+                    (&*(this as *const Self))
+                        .qi_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                crate::com_helpers::E_NOINTERFACE
+            }
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+        let qi_calls = Arc::new(AtomicUsize::new(0));
+        let a = NoQiCom::create(qi_calls.clone());
+        let b = NoQiCom::create(qi_calls.clone());
+
+        let raw_vec = unsafe { create_vector(vec![a.clone()], iids.clone()) };
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vec.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+        let mut idx = u32::MAX;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, a.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, b.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (false, 0));
+        assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, b.as_raw()) }, S_OK);
+        assert_eq!(unsafe { (vec_vtbl.set_at)(vec_ptr, 0, b.as_raw()) }, S_OK);
+        assert_eq!(
+            unsafe { (vec_vtbl.insert_at)(vec_ptr, 0, a.as_raw()) },
+            S_OK
+        );
+        let batch = [a.as_raw(), b.as_raw()];
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 2, batch.as_ptr()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, b.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 1));
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        // Distinct interface pointers to the same Uri do NOT match under raw-pointer `create_vector`.
+        let uri = windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/raw"))
+            .unwrap();
+        let uri_str: windows::Foundation::IStringable = uri.cast().unwrap();
+        assert_ne!(uri.as_raw(), uri_str.as_raw());
+        let uri_batch = [uri.as_raw()];
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 1, uri_batch.as_ptr()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, uri_str.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (false, 0));
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, uri.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+
+        drop((vec_guard, raw_vec, a, b));
     }
 }
