@@ -18,7 +18,7 @@ use libffi::middle::Type;
 use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
 use crate::com_helpers::{
-    E_OUTOFMEMORY, E_POINTER, com_to_usize, com_usize_addref_out, com_usize_release,
+    E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED, com_to_usize, com_usize_addref_out, com_usize_release,
 };
 use crate::native_callback::CallbackAbiType;
 use crate::{Error, Result, TypeHandle, TypeKind, ValueTypeData, WinRTValue};
@@ -272,7 +272,7 @@ impl EqFieldOp {
                     .add(self.offset)
                     .cast::<*mut c_void>()
                     .read_unaligned();
-                left_raw == right_raw
+                com_objects_equal(left_raw, right_raw)
             }
         }
     }
@@ -490,6 +490,12 @@ impl ElementSpec {
         }
     }
 
+    /// Returns `true` only for key types with a value-consistent hash function.
+    ///
+    /// `WordKind::Object` and `EqFieldKind::ComPointer` MUST return `false`:
+    /// two distinct raw pointers can compare equal via canonical COM `IUnknown`
+    /// identity or boxed `IPropertyValue` string equivalence, so raw-pointer
+    /// hashing would break `MapKeyIndex` / linear-scan consistency.
     pub(crate) fn supports_map_hash_index(&self) -> bool {
         if self.eq_fields.is_empty() {
             matches!(self.word_kind(), Some(WordKind::HString | WordKind::Value))
@@ -615,7 +621,7 @@ impl ElementSpec {
                 normalize_value_word(left, self.layout.size())
                     == normalize_value_word(right, self.layout.size())
             }
-            Some(WordKind::Object) => left == right,
+            Some(WordKind::Object) => com_objects_equal(left as *mut c_void, right as *mut c_void),
             None => unreachable!("words_equal called on LibffiByValue spec"),
         }
     }
@@ -644,11 +650,17 @@ impl ElementSpec {
                     Err(hr)
                 }
             },
-            Some(WordKind::Object) => {
-                dst.cast::<*mut c_void>()
-                    .write_unaligned(com_usize_addref_out(raw));
-                Ok(())
-            }
+            Some(WordKind::Object) => match com_usize_addref_out(raw) {
+                Ok(ptr) => {
+                    dst.cast::<*mut c_void>().write_unaligned(ptr);
+                    Ok(())
+                }
+                Err(hr) => {
+                    dst.cast::<*mut c_void>()
+                        .write_unaligned(std::ptr::null_mut());
+                    Err(hr)
+                }
+            },
             Some(WordKind::Value) => {
                 std::ptr::copy_nonoverlapping(
                     (&raw as *const usize).cast::<u8>(),
@@ -668,7 +680,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value | WordKind::EmptyOnly) => Ok(raw),
             None => unreachable!("clone_word called on LibffiByValue spec"),
         }
@@ -679,7 +691,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Object) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("store_abi_word called on non-word storage");
@@ -1069,10 +1081,10 @@ impl ElementPlan {
             };
 
         let arg_abi = build_libffi_abi(typ, closed_signature, layout.size());
-        let abi = if use_libffi {
-            ElementAbi::LibffiByValue(Arc::new(arg_abi.clone()))
-        } else {
-            ElementAbi::WordFastPath(word_kind.expect("word fast path requires WordKind"))
+        let abi = match (use_libffi, word_kind) {
+            (false, Some(kind)) => ElementAbi::WordFastPath(kind),
+            (true, _) => ElementAbi::LibffiByValue(Arc::new(arg_abi.clone())),
+            (false, None) => return Err(unsupported()),
         };
 
         let spec = ElementSpec {
@@ -1251,12 +1263,21 @@ impl ElementPlan {
                         Err(hr) => Err(hr),
                     },
                     OwnedFieldKind::ComPointer => {
-                        let expected_iid = self
+                        let Some(expected_iid) = self
                             .com_validations
                             .iter()
                             .find(|check| check.offset == op.offset)
-                            .expect("every COM field has a validation entry")
-                            .expected_iid;
+                            .map(|check| check.expected_iid)
+                        else {
+                            for prev in self.spec.owned_fields[..index].iter().rev() {
+                                self.spec
+                                    .release_owned_field(dst.add(prev.offset), prev.kind);
+                            }
+                            std::ptr::write_bytes(dst, 0, size);
+                            return Err(Error::WindowsError(windows_core::Error::from_hresult(
+                                E_UNEXPECTED,
+                            )));
+                        };
                         let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
                             continue;
                         };
@@ -1350,6 +1371,13 @@ pub(crate) enum BorrowedItem {
     Bytes(*const u8),
 }
 
+impl BorrowedItem {
+    #[inline]
+    pub(crate) fn is_null_bytes(self) -> bool {
+        matches!(self, Self::Bytes(ptr) if ptr.is_null())
+    }
+}
+
 // ======================================================================
 // Layer 2: Contiguous Aligned Storage (AlignedElementBuffer & ElementStorage)
 // ======================================================================
@@ -1374,8 +1402,8 @@ impl AlignedElementBuffer {
         let align = spec.layout().align().max(1);
         debug_assert!(spec.layout().size() > 0);
         debug_assert_eq!(spec.layout().size() % align, 0);
-        let ptr =
-            NonNull::new(std::ptr::without_provenance_mut(align)).expect("alignment is non-zero");
+        // Safety: `align >= 1` guarantees a non-null dangling pointer.
+        let ptr = unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(align)) };
         Self {
             ptr,
             len: 0,
@@ -1580,12 +1608,14 @@ impl AlignedElementBuffer {
         let shifted = self.len - index - 1;
         let removed = if self.spec.is_pod() {
             OwnedElement::None
-        } else {
-            let mut single = slot.expect("non-POD removal requires a pre-allocated slot");
+        } else if let Some(mut single) = slot {
             debug_assert!(single.cap >= 1 && single.len == 0);
             std::ptr::copy_nonoverlapping(self.slot_ptr(index), single.ptr.as_ptr(), stride);
             single.len = 1;
             OwnedElement::Aligned(single)
+        } else {
+            self.spec.release_slot(self.slot_ptr(index));
+            OwnedElement::None
         };
         if shifted > 0 {
             let dst = self.ptr.as_ptr().add(index * stride);
@@ -1597,7 +1627,9 @@ impl AlignedElementBuffer {
     }
 
     pub(crate) unsafe fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
-        debug_assert!(self.len > 0);
+        if self.len == 0 {
+            return Err(E_UNEXPECTED);
+        }
         let mut single = Self::with_capacity(self.spec.clone(), 1)?;
         let last = self.len - 1;
         std::ptr::copy_nonoverlapping(self.slot_ptr(last), single.ptr.as_ptr(), self.stride());
@@ -1684,9 +1716,9 @@ impl Drop for AlignedElementBuffer {
                 unsafe { self.spec.release_slot(self.slot_ptr(i)) };
             }
         }
-        if self.cap > 0 {
-            let layout = Self::allocation_layout(&self.spec, self.cap)
-                .expect("allocated buffer layout is valid");
+        if self.cap > 0
+            && let Ok(layout) = Self::allocation_layout(&self.spec, self.cap)
+        {
             unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
     }
@@ -1995,10 +2027,11 @@ impl ElementStorage {
     }
 
     pub(crate) fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
-        debug_assert!(!self.is_empty());
         match self {
             Self::Words { items, spec } => {
-                let raw = items.pop().expect("non-empty word storage");
+                let Some(raw) = items.pop() else {
+                    return Err(E_UNEXPECTED);
+                };
                 Ok(OwnedElement::word(raw, spec.clone()))
             }
             Self::Aligned(buf) => unsafe { buf.try_pop_owned() },
@@ -2117,12 +2150,12 @@ impl ElementStorage {
                 for (offset, &raw) in items[start..start + count].iter().enumerate() {
                     if let Err(hr) = spec.write_word_out(raw, dst.add(offset * stride)) {
                         for prev in (0..offset).rev() {
-                            if spec.is_hstring() {
+                            if spec.is_hstring() || spec.is_object() {
                                 let prev_raw = dst
                                     .add(prev * stride)
                                     .cast::<*mut c_void>()
                                     .read_unaligned();
-                                delete_hstring_raw(prev_raw);
+                                spec.release_word(prev_raw as usize);
                             }
                         }
                         std::ptr::write_bytes(dst, 0, count * stride);
@@ -2137,9 +2170,18 @@ impl ElementStorage {
 
     pub(crate) unsafe fn position(&self, needle: BorrowedItem) -> Option<usize> {
         match (self, needle) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => items
-                .iter()
-                .position(|&stored| spec.words_equal(stored, word)),
+            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
+                if spec.is_object() {
+                    let mut search = ComSearchNeedle::new(word as *mut c_void);
+                    items
+                        .iter()
+                        .position(|&stored| search.matches(stored as *mut c_void))
+                } else {
+                    items
+                        .iter()
+                        .position(|&stored| spec.words_equal(stored, word))
+                }
+            }
             (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.position(ptr),
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::position"),
         }
@@ -2189,14 +2231,6 @@ impl ElementStorage {
     }
 
     pub(crate) unsafe fn find_map_key(&self, needle: BorrowedItem) -> Option<usize> {
-        if let (Self::Words { items, spec }, BorrowedItem::Word(word)) = (self, needle)
-            && spec.is_object()
-            && let Some(search) = boxed_hstring(word)
-        {
-            return items
-                .iter()
-                .position(|&stored| boxed_hstring(stored).is_some_and(|value| value == search));
-        }
         self.position(needle)
     }
 }
@@ -2212,14 +2246,135 @@ impl Drop for ElementStorage {
     }
 }
 
-unsafe fn boxed_hstring(raw: usize) -> Option<HSTRING> {
-    if raw == 0 {
+/// Query a non-null COM pointer for its canonical `IUnknown` identity interface.
+///
+/// Panic-free: returns `None` if `raw` is null or if `QueryInterface(IID_IUnknown)`
+/// fails or returns a null interface pointer.
+unsafe fn query_canonical_iunknown(raw: *mut c_void) -> Option<IUnknown> {
+    if raw.is_null() {
         return None;
     }
-    let ptr = raw as *mut c_void;
-    let object = IUnknown::from_raw_borrowed(&ptr)?;
-    let value: windows::Foundation::IPropertyValue = object.cast().ok()?;
-    value.GetString().ok()
+    let borrowed = IUnknown::from_raw_borrowed(&raw)?;
+    let mut unk = std::ptr::null_mut();
+    let hr = borrowed.query(&IUnknown::IID, &mut unk);
+    if hr.is_ok() && !unk.is_null() {
+        Some(IUnknown::from_raw(unk))
+    } else {
+        None
+    }
+}
+
+/// Extract the `HSTRING` payload when `raw` is a non-null COM object
+/// implementing `IPropertyValue` with `PropertyType::String`.
+///
+/// Panic-free and free of `windows_core::Error` / TLS `IErrorInfo` side effects:
+/// uses raw `QueryInterface` and `IPropertyValue_Vtbl` calls so failed probes
+/// while holding collection mutexes never invoke `RoOriginateErrorW` / `GetErrorInfo`.
+unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
+    if raw.is_null() {
+        return None;
+    }
+    let object = IUnknown::from_raw_borrowed(&raw)?;
+    let mut pv_raw = std::ptr::null_mut();
+    let hr = object.query(&windows::Foundation::IPropertyValue::IID, &mut pv_raw);
+    if hr.is_err() || pv_raw.is_null() {
+        return None;
+    }
+    let _pv_guard = IUnknown::from_raw(pv_raw);
+    let vtbl = &**(pv_raw as *const *const windows::Foundation::IPropertyValue_Vtbl);
+    let mut prop_type = windows::Foundation::PropertyType::Empty;
+    if (vtbl.Type)(pv_raw, &mut prop_type).is_err()
+        || prop_type != windows::Foundation::PropertyType::String
+    {
+        return None;
+    }
+    let mut hstr_raw = std::ptr::null_mut();
+    if (vtbl.GetString)(pv_raw, &mut hstr_raw).is_err() {
+        return None;
+    }
+    Some(std::mem::transmute::<*mut c_void, HSTRING>(hstr_raw))
+}
+
+/// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)
+/// elements, map keys, and COM-pointer struct fields:
+///
+/// 1. Fast path: identical raw pointers (including both null) are equal.
+/// 2. Null mismatch: null and non-null are never equal.
+/// 3. Canonical COM `IUnknown` identity: two distinct interface pointers or
+///    tear-offs to the same WinRT object compare equal when `QueryInterface`
+///    for `IID_IUnknown` returns the same canonical identity pointer.
+/// 4. Explicit boxed `IPropertyValue` string equivalence: two distinct
+///    `IPropertyValue` objects whose `Type()` is `PropertyType::String` compare
+///    equal when their `HSTRING` payloads are equal (supporting XAML
+///    `ResourceDictionary` `IMap<Object, Object>` string-key lookups).
+///
+/// Panic-free even if `QueryInterface` or `IPropertyValue` methods fail.
+pub(crate) unsafe fn com_objects_equal(left: *mut c_void, right: *mut c_void) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.is_null() || right.is_null() {
+        return false;
+    }
+    let left_unk = query_canonical_iunknown(left);
+    let right_unk = query_canonical_iunknown(right);
+    if let (Some(l), Some(r)) = (&left_unk, &right_unk)
+        && l.as_raw() == r.as_raw()
+    {
+        return true;
+    }
+    if let (Some(l_str), Some(r_str)) = (boxed_hstring(left), boxed_hstring(right)) {
+        return l_str == r_str;
+    }
+    false
+}
+
+/// Lazily cached needle state for linear scans over `WordKind::Object` storage.
+///
+/// Evaluates the exact same equivalence relation as [`com_objects_equal`],
+/// avoiding repeated `QueryInterface(IID_IUnknown)` and `IPropertyValue` calls
+/// on the search needle across entries.
+struct ComSearchNeedle {
+    raw: *mut c_void,
+    canonical_unk: Option<Option<IUnknown>>,
+    boxed_string: Option<Option<HSTRING>>,
+}
+
+impl ComSearchNeedle {
+    fn new(raw: *mut c_void) -> Self {
+        Self {
+            raw,
+            canonical_unk: None,
+            boxed_string: None,
+        }
+    }
+
+    unsafe fn matches(&mut self, stored: *mut c_void) -> bool {
+        if stored == self.raw {
+            return true;
+        }
+        if stored.is_null() || self.raw.is_null() {
+            return false;
+        }
+        let needle_unk = self
+            .canonical_unk
+            .get_or_insert_with(|| query_canonical_iunknown(self.raw));
+        if let Some(r_unk) = needle_unk.as_ref()
+            && let Some(l_unk) = query_canonical_iunknown(stored)
+            && l_unk.as_raw() == r_unk.as_raw()
+        {
+            return true;
+        }
+        let needle_str = self
+            .boxed_string
+            .get_or_insert_with(|| boxed_hstring(self.raw));
+        if let Some(r_str) = needle_str.as_ref()
+            && let Some(l_str) = boxed_hstring(stored)
+        {
+            return l_str == *r_str;
+        }
+        false
+    }
 }
 
 // ======================================================================
@@ -2729,5 +2884,146 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn com_objects_equal_enforces_canonical_iunknown_boxed_string_and_qi_failure_safety() {
+        use crate::com_helpers::E_FAIL;
+        use windows::Foundation::{IStringable, PropertyValue, Uri};
+
+        crate::test_apartment::initialize_mta();
+
+        // 1. Null and identical-pointer fast paths.
+        assert!(unsafe { com_objects_equal(std::ptr::null_mut(), std::ptr::null_mut()) });
+
+        let uri_a = Uri::CreateUri(windows_core::h!("https://example.com/same")).unwrap();
+        let uri_b = Uri::CreateUri(windows_core::h!("https://example.com/same")).unwrap();
+        let stringable_a: IStringable = uri_a.cast().unwrap();
+        assert_ne!(
+            uri_a.as_raw(),
+            stringable_a.as_raw(),
+            "Uri default interface and IStringable should have distinct raw pointers"
+        );
+
+        assert!(!unsafe { com_objects_equal(uri_a.as_raw(), std::ptr::null_mut()) });
+        assert!(!unsafe { com_objects_equal(std::ptr::null_mut(), uri_a.as_raw()) });
+        assert!(unsafe { com_objects_equal(uri_a.as_raw(), uri_a.as_raw()) });
+
+        // 2. Canonical COM IUnknown identity: distinct interfaces on the same Uri match.
+        assert!(unsafe { com_objects_equal(uri_a.as_raw(), stringable_a.as_raw()) });
+        assert!(unsafe { com_objects_equal(stringable_a.as_raw(), uri_a.as_raw()) });
+
+        // Distinct WinRT objects with identical state do NOT compare equal.
+        assert!(!unsafe { com_objects_equal(uri_a.as_raw(), uri_b.as_raw()) });
+
+        // 3. Explicit boxed IPropertyValue string equivalence (PropertyType::String only).
+        let box_s1 = PropertyValue::CreateString(windows_core::h!("resource-key")).unwrap();
+        let box_s2 = PropertyValue::CreateString(windows_core::h!("resource-key")).unwrap();
+        let box_s3 = PropertyValue::CreateString(windows_core::h!("other-key")).unwrap();
+        let box_empty1 = PropertyValue::CreateString(windows_core::h!("")).unwrap();
+        let box_empty2 = PropertyValue::CreateString(windows_core::h!("")).unwrap();
+        assert_ne!(box_s1.as_raw(), box_s2.as_raw());
+        assert!(unsafe { com_objects_equal(box_s1.as_raw(), box_s2.as_raw()) });
+        assert!(!unsafe { com_objects_equal(box_s1.as_raw(), box_s3.as_raw()) });
+        assert!(unsafe { com_objects_equal(box_empty1.as_raw(), box_empty2.as_raw()) });
+        assert!(!unsafe { com_objects_equal(box_empty1.as_raw(), std::ptr::null_mut()) });
+        assert!(!unsafe { com_objects_equal(box_s1.as_raw(), uri_a.as_raw()) });
+
+        // Non-string IPropertyValue instances compare only by canonical COM identity.
+        let box_i1 = PropertyValue::CreateInt32(42).unwrap();
+        let box_i2 = PropertyValue::CreateInt32(42).unwrap();
+        assert_ne!(box_i1.as_raw(), box_i2.as_raw());
+        assert!(!unsafe { com_objects_equal(box_i1.as_raw(), box_i2.as_raw()) });
+        assert!(unsafe { com_objects_equal(box_i1.as_raw(), box_i1.as_raw()) });
+
+        // 4. Panic-free behavior when QueryInterface fails or returns S_OK with null *ppv.
+        #[repr(C)]
+        struct BrokenVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct BrokenCom {
+            vtbl: *const BrokenVtbl,
+        }
+        unsafe extern "system" fn qi_fail(
+            _: *mut c_void,
+            _: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if !ppv.is_null() {
+                *ppv = std::ptr::null_mut();
+            }
+            E_FAIL
+        }
+        unsafe extern "system" fn qi_ok_null(
+            _: *mut c_void,
+            _: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if !ppv.is_null() {
+                *ppv = std::ptr::null_mut();
+            }
+            crate::com_helpers::S_OK
+        }
+        unsafe extern "system" fn noop_ref(_: *mut c_void) -> u32 {
+            1
+        }
+        static FAIL_VTBL: BrokenVtbl = BrokenVtbl {
+            qi: qi_fail,
+            add_ref: noop_ref,
+            release: noop_ref,
+        };
+        static NULL_VTBL: BrokenVtbl = BrokenVtbl {
+            qi: qi_ok_null,
+            add_ref: noop_ref,
+            release: noop_ref,
+        };
+        let mut broken_fail = BrokenCom { vtbl: &FAIL_VTBL };
+        let mut broken_null = BrokenCom { vtbl: &NULL_VTBL };
+        let fail_ptr = (&mut broken_fail as *mut BrokenCom).cast::<c_void>();
+        let null_ptr = (&mut broken_null as *mut BrokenCom).cast::<c_void>();
+        assert!(unsafe { com_objects_equal(fail_ptr, fail_ptr) });
+        assert!(!unsafe { com_objects_equal(fail_ptr, null_ptr) });
+        assert!(!unsafe { com_objects_equal(fail_ptr, box_s1.as_raw()) });
+        assert!(!unsafe { com_objects_equal(null_ptr, uri_a.as_raw()) });
+
+        // 5. Struct COM fields (`EqFieldKind::ComPointer`) share the exact same contract,
+        //    and COM key types are explicitly excluded from MapKeyIndex.
+        let table = MetadataTable::new();
+        let tagged = table.struct_type("Test.TaggedObject", &[table.object(), table.i32_type()]);
+        let tagged_plan = ElementPlan::new(&tagged).unwrap();
+        assert!(
+            !ElementPlan::new(&table.object())
+                .unwrap()
+                .spec()
+                .supports_map_hash_index()
+        );
+        assert!(
+            !ElementPlan::new(&table.interface(IStringable::IID))
+                .unwrap()
+                .spec()
+                .supports_map_hash_index()
+        );
+        assert!(!tagged_plan.spec().supports_map_hash_index());
+
+        let pack = |ptr: *mut c_void, tag: i32| {
+            let mut bytes = vec![0u8; tagged.size_of()];
+            bytes[..size_of::<*mut c_void>()].copy_from_slice(&(ptr as usize).to_ne_bytes());
+            let tag_off = tagged.field_offset(1);
+            bytes[tag_off..tag_off + 4].copy_from_slice(&tag.to_ne_bytes());
+            bytes
+        };
+        let left = pack(uri_a.as_raw(), 7);
+        let right_same_obj = pack(stringable_a.as_raw(), 7);
+        let right_diff_tag = pack(stringable_a.as_raw(), 8);
+        let right_diff_obj = pack(uri_b.as_raw(), 7);
+        assert!(unsafe { tagged_plan.spec().bytes_equal(&left, &right_same_obj) });
+        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_tag) });
+        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_obj) });
+        let left_box = pack(box_s1.as_raw(), 3);
+        let right_box = pack(box_s2.as_raw(), 3);
+        assert!(unsafe { tagged_plan.spec().bytes_equal(&left_box, &right_box) });
     }
 }

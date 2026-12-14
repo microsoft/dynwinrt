@@ -32,10 +32,10 @@ separated into three layers:
      - `owned_fields: Arc<[OwnedFieldOp]>` (flat offset table for recursive
        `HSTRING` and COM reference fields; empty for POD types),
      - `eq_fields: Arc<[EqFieldOp]>` (flat leaf comparison table ignoring
-       internal/tail padding, using `HSTRING` content equality, COM pointer
-       identity equality, integer/enum/GUID byte equality, and numerical
-       equality for `f32`/`f64` where `+0.0 == -0.0` and `NaN != NaN` without
-       normalizing stored bits).
+       internal/tail padding, using `HSTRING` content equality, canonical COM
+       `IUnknown` identity plus boxed `IPropertyValue` string equivalence,
+       integer/enum/GUID byte equality, and numerical equality for `f32`/`f64`
+       where `+0.0 == -0.0` and `NaN != NaN` without normalizing stored bits).
 
 2. **Contiguous aligned storage (`AlignedElementBuffer` and `ElementStorage`)**
    - `WordFastPath` elements stay on the zero-overhead `Vec<usize>` fast path.
@@ -57,7 +57,9 @@ separated into three layers:
      drops its inner storage unconditionally even if the mutex was poisoned.
    - Mutating `SingleThreadedVector` entrypoints retain the COM owner across the
      entire operation (including observer callbacks and handler destruction).
-   - Out-pointer arguments are checked against null (`E_POINTER`).
+   - Every COM ABI entrypoint validates `this` and all output/required pointer
+     arguments before dereferencing or mutating state, returning `E_POINTER`
+     without panicking.
    - Duplicate keys during map construction match `IMap::Insert` equality: the
      last value wins while preserving the first key's field bits and position.
 
@@ -77,6 +79,67 @@ separated into three layers:
    - Vtable caches are keyed by `CallbackAbiType` (which encodes closed struct
      signatures and sizes), ensuring same-size structs with distinct field ABIs
      (for example `{ f64, f64 }` vs `{ u64, u64 }`) never collide.
+
+## Key and element equality contract
+
+All WinRT collection lookups and searches (`IVector::IndexOf`, live and
+snapshot `IVectorView::IndexOf`, `IMap::{Lookup, HasKey, Insert, Remove}`,
+`IMapView::{Lookup, HasKey}`, `MapKeyIndex`, and `create_map_from_values`
+duplicate-key coalescing) enforce one unified equality contract in
+`collection_element.rs`:
+
+- **Scalars, enums, `HRESULT`, `GUID`**: semantic value equality. Floating-point
+  leaves (`f32`, `f64`) follow IEEE 754 numerical equality (`+0.0 == -0.0`,
+  `NaN != NaN`) without normalizing stored bit patterns.
+- **`HSTRING`**: content equality over UTF-16 code units (null handle equals
+  the empty string; embedded NULs are preserved; case-sensitive).
+- **Structs**: recursive field-by-field equality over semantic leaf fields
+  (`EqFieldOp`), ignoring internal and tail padding bytes.
+- **COM interface / `Object` (`IInspectable`) elements, map keys, and struct
+  fields** (`com_objects_equal` / `ComSearchNeedle`):
+  1. **Fast path**: identical raw pointers (including both null) compare equal
+     with no COM calls.
+  2. **Null mismatch**: null and non-null never compare equal.
+  3. **Canonical COM `IUnknown` identity**: both pointers are queried for
+     `IID_IUnknown`; if both succeed and return the same canonical `IUnknown`
+     address, they compare equal (so distinct interface pointers or tear-offs
+     for the same WinRT object compare equal per COM identity rules).
+  4. **Explicit boxed `IPropertyValue` string equivalence**: two distinct
+     `IPropertyValue` objects whose `Type()` is `PropertyType::String` compare
+     equal when their `HSTRING` payloads match. This supports XAML
+     `ResourceDictionary` (`IMap<Object, Object>`) lookups where callers supply
+     freshly boxed string keys. Non-string boxed `IPropertyValue` instances
+     (such as `PropertyType::UInt64` or `PropertyType::Int32`) compare only by
+     canonical COM identity.
+  5. **Panic-free**: `QueryInterface`, `IPropertyValue::Type`, and
+     `IPropertyValue::GetString` failures never panic and fall through cleanly
+     to `false`.
+- **Hash index consistency (`MapKeyIndex`)**: `ElementSpec::supports_map_hash_index`
+  enables `MapKeyIndex` (> 16 entries) only for value-hashable scalar, `GUID`,
+  and `HSTRING` keys (hashing `-0.0` as `+0.0` and omitting `NaN` keys from
+  buckets). COM pointer / `Object` keys (`WordKind::Object` and
+  `EqFieldKind::ComPointer`) are explicitly excluded from `MapKeyIndex` so
+  raw-pointer hashing can never diverge from canonical `IUnknown` identity or
+  boxed `IPropertyValue` string equality.
+
+## Panic-free COM ABI contract
+
+Every `extern "system"` vtable entrypoint across `IUnknown` (`QueryInterface`,
+`AddRef`, `Release`), `IInspectable` (`GetIids`, `GetRuntimeClassName`,
+`GetTrustLevel`), `IIterable`, `IIterator`, `IVector`, `IVectorView`,
+`IObservableVector`, `IVectorChangedEventArgs`, `IMap`, `IMapView`,
+`IKeyValuePair`, and libffi by-value dispatch paths enforces:
+
+- Null `this` or null output/required pointers (including `items_out` when
+  `capacity > 0`, `values` when `count > 0`, `handler` in `add_vector_changed`,
+  and `iid`/`ppv` in `QueryInterface`) return `E_POINTER` before dereferencing
+  or mutating collection state.
+- `QueryInterface` zeroes `*ppv` whenever `ppv` is non-null before returning
+  `E_POINTER` or `E_NOINTERFACE`.
+- `AddRef` and `Release` return `0` without dereferencing if `this` is null.
+- Internal COM pointer helpers (`com_to_usize`, `com_usize_addref_out`) and
+  array COM read/clone paths never call `.unwrap()` on `IUnknown::from_raw_borrowed`,
+  propagating `E_UNEXPECTED` instead of panicking across FFI.
 
 ## Safety boundary for metadata-free `unsafe` constructors
 

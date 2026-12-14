@@ -216,9 +216,12 @@ impl MapKeyIndex {
                 let mut next = (hole + 1) & mask;
                 while self.buckets[next] != EMPTY_BUCKET {
                     let candidate = self.buckets[next];
-                    let candidate_hash = keys
-                        .hash_map_key_at(candidate as usize, &self.hash_state)
-                        .expect("indexed entry must be hashable");
+                    let Some(candidate_hash) =
+                        keys.hash_map_key_at(candidate as usize, &self.hash_state)
+                    else {
+                        self.rebuild_in_place(keys);
+                        return;
+                    };
                     let ideal = (candidate_hash as usize) & mask;
                     let dist_next = next.wrapping_sub(ideal) & mask;
                     let dist_hole = hole.wrapping_sub(ideal) & mask;
@@ -469,7 +472,7 @@ impl SingleThreadedMap {
     // -- IIterable<IKeyValuePair<K,V>> --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
@@ -508,7 +511,7 @@ impl SingleThreadedMap {
         key: BorrowedItem,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() || key.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
@@ -523,7 +526,7 @@ impl SingleThreadedMap {
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
@@ -544,7 +547,7 @@ impl SingleThreadedMap {
         key: BorrowedItem,
         result: *mut bool,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() || key.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
@@ -554,7 +557,7 @@ impl SingleThreadedMap {
     }
 
     unsafe extern "system" fn get_view(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
@@ -598,6 +601,9 @@ impl SingleThreadedMap {
         value_ptr: *const c_void,
         replaced: *mut bool,
     ) -> HRESULT {
+        if this.is_null() || key_ptr.is_null() || value_ptr.is_null() || replaced.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_map_ptr(this);
         let key = me.key_spec.borrow_from_libffi(key_ptr);
         let value = me.value_spec.borrow_from_libffi(value_ptr);
@@ -610,7 +616,7 @@ impl SingleThreadedMap {
         value: BorrowedItem,
         replaced: *mut bool,
     ) -> HRESULT {
-        if replaced.is_null() {
+        if this.is_null() || replaced.is_null() || key.is_null_bytes() || value.is_null_bytes() {
             return E_POINTER;
         }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
@@ -656,6 +662,9 @@ impl SingleThreadedMap {
     }
 
     pub(crate) unsafe fn remove_impl(this: *mut c_void, key: BorrowedItem) -> HRESULT {
+        if this.is_null() || key.is_null_bytes() {
+            return E_POINTER;
+        }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
             return E_POINTER;
         };
@@ -770,7 +779,7 @@ impl SingleThreadedMapView {
     // -- IIterable --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
@@ -797,7 +806,7 @@ impl SingleThreadedMapView {
         key: BorrowedItem,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() || key.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -811,7 +820,7 @@ impl SingleThreadedMapView {
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -832,7 +841,7 @@ impl SingleThreadedMapView {
         key: BorrowedItem,
         result: *mut bool,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() || key.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -841,11 +850,11 @@ impl SingleThreadedMapView {
     }
 
     unsafe extern "system" fn split(
-        _this: *mut c_void,
+        this: *mut c_void,
         first: *mut *mut c_void,
         second: *mut *mut c_void,
     ) -> HRESULT {
-        if first.is_null() || second.is_null() {
+        if this.is_null() || first.is_null() || second.is_null() {
             return E_POINTER;
         }
         // Split is optional; return empty halves
@@ -905,7 +914,7 @@ impl SingleThreadedKeyValuePair {
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_key(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -916,7 +925,7 @@ impl SingleThreadedKeyValuePair {
     }
 
     unsafe extern "system" fn get_value(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -967,7 +976,8 @@ pub unsafe fn create_map(entries: Vec<(IUnknown, IUnknown)>, iids: MapIids) -> I
 /// recursively containing `HSTRING` and/or COM references) across x64, ARM64,
 /// and i686. Reference values and COM struct fields are queried for the
 /// declared interface. Admitted struct keys compare their fields by value,
-/// ignoring padding (`HSTRING` by content, COM fields by pointer identity,
+/// ignoring padding (`HSTRING` by content, COM references by canonical
+/// `IUnknown` identity plus boxed `IPropertyValue` string equivalence,
 /// floating values numerically where signed zeros match and NaNs do not).
 /// Duplicate keys use the same equality as `Insert`: the last value wins while
 /// retaining the first key and its position. Every input pair is validated.
@@ -1006,15 +1016,10 @@ pub fn create_map_from_values(
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
         } else {
             let new_index = map_entries.keys.len();
-            if map_entries.key_index.is_some() {
-                unsafe {
-                    map_entries
-                        .key_index
-                        .as_mut()
-                        .unwrap()
-                        .ensure_capacity_for(new_index + 1, &map_entries.keys)
-                }
-                .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+            if let Some(index) = map_entries.key_index.as_mut() {
+                unsafe { index.ensure_capacity_for(new_index + 1, &map_entries.keys) }.map_err(
+                    |hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)),
+                )?;
             } else if new_index + 1 > HASH_INDEX_THRESHOLD
                 && map_entries.keys.supports_map_hash_index()
             {
@@ -1341,5 +1346,517 @@ mod tests {
         assert_eq!(f64_map.Lookup(0.0).unwrap(), 200);
         assert_eq!(f64_map.Lookup(-0.0).unwrap(), 200);
         assert!(!f64_map.HasKey(f64::NAN).unwrap());
+    }
+
+    #[test]
+    fn test_map_vtables_reject_null_pointers_with_e_pointer() {
+        use crate::com_helpers::E_NOINTERFACE;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.i32_type(), &table.i32_type());
+        let raw_map = create_map_from_values(
+            &[(crate::WinRTValue::I32(1), crate::WinRTValue::I32(100))],
+            &table.i32_type(),
+            &table.i32_type(),
+            iids.clone(),
+        )
+        .unwrap();
+
+        unsafe fn check_inspectable_and_iunknown(ptr: *mut c_void, base: &IInspectableVtbl) {
+            let sentinel = 0x1usize as *mut c_void;
+            let bogus_iid = GUID::from_u128(0x11121314_1516_1718_191a_1b1c1d1e1f20);
+
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, &IUnknown::IID, std::ptr::null_mut()),
+                E_POINTER
+            );
+            let mut out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, std::ptr::null(), &mut out),
+                E_POINTER
+            );
+            assert!(out.is_null());
+            out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(std::ptr::null_mut(), &IUnknown::IID, &mut out),
+                E_POINTER
+            );
+            assert!(out.is_null());
+            out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, &bogus_iid, &mut out),
+                E_NOINTERFACE
+            );
+            assert!(out.is_null());
+
+            assert_eq!((base.base.AddRef)(std::ptr::null_mut()), 0);
+            assert_eq!((base.base.Release)(std::ptr::null_mut()), 0);
+
+            let mut count = 0u32;
+            let mut iids_out = sentinel.cast::<GUID>();
+            assert_eq!(
+                (base.get_iids)(std::ptr::null_mut(), &mut count, &mut iids_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_iids)(ptr, std::ptr::null_mut(), &mut iids_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_iids)(ptr, &mut count, std::ptr::null_mut()),
+                E_POINTER
+            );
+
+            let mut name_out = sentinel;
+            assert_eq!(
+                (base.get_runtime_class_name)(std::ptr::null_mut(), &mut name_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_runtime_class_name)(ptr, std::ptr::null_mut()),
+                E_POINTER
+            );
+
+            let mut level = 0i32;
+            assert_eq!(
+                (base.get_trust_level)(std::ptr::null_mut(), &mut level),
+                E_POINTER
+            );
+            assert_eq!((base.get_trust_level)(ptr, std::ptr::null_mut()), E_POINTER);
+        }
+
+        // 1. IIterable on SingleThreadedMap
+        let iter_ptr = raw_map.as_raw();
+        let iter_vtbl = unsafe { &**(iter_ptr as *const *const IterableVtbl) };
+        unsafe { check_inspectable_and_iunknown(iter_ptr, &iter_vtbl.base) };
+        let mut out_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 2. IMap on SingleThreadedMap
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+        unsafe { check_inspectable_and_iunknown(map_ptr, &map_vtbl.base) };
+        let mut size = 0u32;
+        let mut has = false;
+        let mut replaced = false;
+        let key1 = 1usize as *mut c_void;
+        let val2 = 2usize as *mut c_void;
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(std::ptr::null_mut(), key1, &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(map_ptr, key1, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.get_size)(std::ptr::null_mut(), &mut size) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.get_size)(map_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(std::ptr::null_mut(), key1, &mut has) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, key1, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.get_view)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.get_view)(map_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.insert)(std::ptr::null_mut(), key1, val2, &mut replaced) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.insert)(map_ptr, key1, val2, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.remove)(std::ptr::null_mut(), key1) },
+            E_POINTER
+        );
+        assert_eq!(unsafe { (map_vtbl.clear)(std::ptr::null_mut()) }, E_POINTER);
+        // Verify map state was not mutated by failed null-pointer calls.
+        assert_eq!(unsafe { (map_vtbl.get_size)(map_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 1);
+
+        // 3. SingleThreadedMapView (IMapView + IIterable)
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) }, S_OK);
+        let view_guard = unsafe { IUnknown::from_raw(view_ptr) };
+        let view_vtbl = unsafe { &**(view_ptr as *const *const MapViewVtbl) };
+        unsafe { check_inspectable_and_iunknown(view_ptr, &view_vtbl.base) };
+        let mut first_half = std::ptr::null_mut();
+        let mut second_half = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (view_vtbl.lookup)(std::ptr::null_mut(), key1, &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.lookup)(view_ptr, key1, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.get_size)(std::ptr::null_mut(), &mut size) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.get_size)(view_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.has_key)(std::ptr::null_mut(), key1, &mut has) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.has_key)(view_ptr, key1, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.split)(std::ptr::null_mut(), &mut first_half, &mut second_half) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.split)(view_ptr, std::ptr::null_mut(), &mut second_half) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_vtbl.split)(view_ptr, &mut first_half, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        let mut view_iter_ptr = std::ptr::null_mut();
+        unsafe { view_guard.query(&iids.iterable, &mut view_iter_ptr) }
+            .ok()
+            .unwrap();
+        let view_iter_guard = unsafe { IUnknown::from_raw(view_iter_ptr) };
+        let view_iter_vtbl = unsafe { &**(view_iter_ptr as *const *const IterableVtbl) };
+        unsafe { check_inspectable_and_iunknown(view_iter_ptr, &view_iter_vtbl.base) };
+        assert_eq!(
+            unsafe { (view_iter_vtbl.first)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (view_iter_vtbl.first)(view_iter_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 4. SingleThreadedKeyValuePair
+        let key_spec = ElementPlan::new(&table.i32_type()).unwrap().spec().clone();
+        let kvp = SingleThreadedKeyValuePair::create(
+            OwnedElement::word(1, key_spec.clone()),
+            OwnedElement::word(100, key_spec),
+            iids.kvp,
+        );
+        let kvp_ptr = kvp.as_raw();
+        let kvp_vtbl = unsafe { &**(kvp_ptr as *const *const KeyValuePairVtbl) };
+        unsafe { check_inspectable_and_iunknown(kvp_ptr, &kvp_vtbl.base) };
+        assert_eq!(
+            unsafe { (kvp_vtbl.get_key)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (kvp_vtbl.get_key)(kvp_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (kvp_vtbl.get_value)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (kvp_vtbl.get_value)(kvp_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 5. Libffi by-value dispatch paths (IMap<f64, i32> + IMapView<f64, i32>)
+        let f64_iids = table.map_iids(&table.f64_type(), &table.i32_type());
+        let f64_raw = create_map_from_values(
+            &[(crate::WinRTValue::F64(1.25), crate::WinRTValue::I32(42))],
+            &table.f64_type(),
+            &table.i32_type(),
+            f64_iids.clone(),
+        )
+        .unwrap();
+        let mut f64_map_ptr = std::ptr::null_mut();
+        unsafe { f64_raw.query(&f64_iids.map, &mut f64_map_ptr) }
+            .ok()
+            .unwrap();
+        let f64_map_guard = unsafe { IUnknown::from_raw(f64_map_ptr) };
+        let f64_map_vtbl = unsafe { &**(f64_map_ptr as *const *const MapVtbl) };
+        let f64_lookup: unsafe extern "system" fn(*mut c_void, f64, *mut i32) -> HRESULT =
+            unsafe { std::mem::transmute(f64_map_vtbl.lookup) };
+        let f64_has_key: unsafe extern "system" fn(*mut c_void, f64, *mut bool) -> HRESULT =
+            unsafe { std::mem::transmute(f64_map_vtbl.has_key) };
+        let f64_insert: unsafe extern "system" fn(*mut c_void, f64, i32, *mut bool) -> HRESULT =
+            unsafe { std::mem::transmute(f64_map_vtbl.insert) };
+        let f64_remove: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT =
+            unsafe { std::mem::transmute(f64_map_vtbl.remove) };
+        let mut val_out = 0i32;
+        assert_eq!(
+            unsafe { f64_lookup(std::ptr::null_mut(), 1.25, &mut val_out) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_lookup(f64_map_ptr, 1.25, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_has_key(std::ptr::null_mut(), 1.25, &mut has) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_has_key(f64_map_ptr, 1.25, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_insert(std::ptr::null_mut(), 1.25, 9, &mut replaced) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_insert(f64_map_ptr, 1.25, 9, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(unsafe { f64_remove(std::ptr::null_mut(), 1.25) }, E_POINTER);
+
+        let k_f64 = 1.25f64;
+        let v_i32 = 9i32;
+        assert_eq!(
+            unsafe {
+                SingleThreadedMap::insert_from_libffi(
+                    std::ptr::null_mut(),
+                    (&k_f64 as *const f64).cast(),
+                    (&v_i32 as *const i32).cast(),
+                    &mut replaced,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedMap::insert_from_libffi(
+                    f64_map_ptr,
+                    std::ptr::null(),
+                    (&v_i32 as *const i32).cast(),
+                    &mut replaced,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedMap::insert_from_libffi(
+                    f64_map_ptr,
+                    (&k_f64 as *const f64).cast(),
+                    std::ptr::null(),
+                    &mut replaced,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedMap::insert_from_libffi(
+                    f64_map_ptr,
+                    (&k_f64 as *const f64).cast(),
+                    (&v_i32 as *const i32).cast(),
+                    std::ptr::null_mut(),
+                )
+            },
+            E_POINTER
+        );
+
+        let mut f64_view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (f64_map_vtbl.get_view)(f64_map_ptr, &mut f64_view_ptr) },
+            S_OK
+        );
+        let f64_view_guard = unsafe { IUnknown::from_raw(f64_view_ptr) };
+        let f64_view_vtbl = unsafe { &**(f64_view_ptr as *const *const MapViewVtbl) };
+        let f64_view_lookup: unsafe extern "system" fn(*mut c_void, f64, *mut i32) -> HRESULT =
+            unsafe { std::mem::transmute(f64_view_vtbl.lookup) };
+        let f64_view_has_key: unsafe extern "system" fn(*mut c_void, f64, *mut bool) -> HRESULT =
+            unsafe { std::mem::transmute(f64_view_vtbl.has_key) };
+        assert_eq!(
+            unsafe { f64_view_lookup(std::ptr::null_mut(), 1.25, &mut val_out) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_view_lookup(f64_view_ptr, 1.25, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_view_has_key(std::ptr::null_mut(), 1.25, &mut has) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_view_has_key(f64_view_ptr, 1.25, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        drop((
+            f64_view_guard,
+            f64_map_guard,
+            view_iter_guard,
+            view_guard,
+            map_guard,
+        ));
+    }
+
+    #[test]
+    fn test_object_map_canonical_iunknown_and_large_boxed_string_keys_stay_consistent() {
+        use windows::Foundation::{IStringable, PropertyValue, Uri};
+        use windows_collections::{IMap, IMapView};
+        use windows_core::{HSTRING, IInspectable};
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.object(), &table.i32_type());
+        let raw_map =
+            create_map_from_values(&[], &table.object(), &table.i32_type(), iids.clone()).unwrap();
+        let map_obj = unsafe { &*(raw_map.as_raw() as *const SingleThreadedMap) };
+
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+        let map: IMap<IInspectable, i32> = raw_map.cast().unwrap();
+
+        // Insert > HASH_INDEX_THRESHOLD (40) boxed string keys + one Uri key.
+        const BOXED_COUNT: i32 = 40;
+        assert!(BOXED_COUNT as usize > HASH_INDEX_THRESHOLD);
+        for i in 0..BOXED_COUNT {
+            let key = PropertyValue::CreateString(&HSTRING::from(format!("res-{i:03}"))).unwrap();
+            assert!(!map.Insert(&key, i * 10).unwrap());
+        }
+
+        let uri = Uri::CreateUri(windows_core::h!("https://example.com/map-id")).unwrap();
+        let uri_stringable: IStringable = uri.cast().unwrap();
+        assert_ne!(uri.as_raw(), uri_stringable.as_raw());
+        let uri_inspectable: IInspectable = uri.cast().unwrap();
+        assert!(!map.Insert(&uri_inspectable, 999).unwrap());
+        assert_eq!(map.Size().unwrap(), (BOXED_COUNT + 1) as u32);
+
+        // Invariant: Object keys MUST NOT activate MapKeyIndex even past HASH_INDEX_THRESHOLD.
+        assert!(map_obj.entries.lock().unwrap().key_index.is_none());
+
+        // Distinct boxed string instances match across HasKey, Lookup, Insert (replace), GetView.
+        for i in 0..BOXED_COUNT {
+            let fresh_key =
+                PropertyValue::CreateString(&HSTRING::from(format!("res-{i:03}"))).unwrap();
+            assert!(map.HasKey(&fresh_key).unwrap());
+            assert_eq!(map.Lookup(&fresh_key).unwrap(), i * 10);
+        }
+        let replace_key = PropertyValue::CreateString(windows_core::h!("res-025")).unwrap();
+        assert!(map.Insert(&replace_key, 25_000).unwrap());
+        assert_eq!(map.Size().unwrap(), (BOXED_COUNT + 1) as u32);
+        let check_key = PropertyValue::CreateString(windows_core::h!("res-025")).unwrap();
+        assert_eq!(map.Lookup(&check_key).unwrap(), 25_000);
+
+        // Canonical COM IUnknown identity via raw ABI with distinct IStringable interface pointer.
+        let mut has = false;
+        let mut looked_up = 0i32;
+        let mut replaced = false;
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, uri_stringable.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(has);
+        assert_eq!(
+            unsafe {
+                (map_vtbl.lookup)(
+                    map_ptr,
+                    uri_stringable.as_raw(),
+                    (&mut looked_up as *mut i32).cast(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(looked_up, 999);
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(
+                    map_ptr,
+                    uri_stringable.as_raw(),
+                    1234usize as *mut c_void,
+                    &mut replaced,
+                )
+            },
+            S_OK
+        );
+        assert!(replaced);
+        assert_eq!(map.Size().unwrap(), (BOXED_COUNT + 1) as u32);
+        assert_eq!(map.Lookup(&uri_inspectable).unwrap(), 1234);
+
+        // Snapshot GetView matches both fresh boxed strings and distinct IStringable pointer.
+        let view: IMapView<IInspectable, i32> = map.GetView().unwrap();
+        assert_eq!(view.Size().unwrap(), (BOXED_COUNT + 1) as u32);
+        let view_key = PropertyValue::CreateString(windows_core::h!("res-025")).unwrap();
+        assert!(view.HasKey(&view_key).unwrap());
+        assert_eq!(view.Lookup(&view_key).unwrap(), 25_000);
+
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) }, S_OK);
+        let view_guard = unsafe { IUnknown::from_raw(view_ptr) };
+        let view_vtbl = unsafe { &**(view_ptr as *const *const MapViewVtbl) };
+        has = false;
+        looked_up = 0;
+        assert_eq!(
+            unsafe { (view_vtbl.has_key)(view_ptr, uri_stringable.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(has);
+        assert_eq!(
+            unsafe {
+                (view_vtbl.lookup)(
+                    view_ptr,
+                    uri_stringable.as_raw(),
+                    (&mut looked_up as *mut i32).cast(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(looked_up, 1234);
+
+        // Remove using distinct boxed string and distinct IStringable interface pointer.
+        let remove_str_key = PropertyValue::CreateString(windows_core::h!("res-025")).unwrap();
+        map.Remove(&remove_str_key).unwrap();
+        assert!(!map.HasKey(&check_key).unwrap());
+        assert_eq!(
+            unsafe { (map_vtbl.remove)(map_ptr, uri_stringable.as_raw()) },
+            S_OK
+        );
+        assert!(!map.HasKey(&uri_inspectable).unwrap());
+        assert_eq!(map.Size().unwrap(), (BOXED_COUNT - 1) as u32);
+
+        // Snapshot view remains isolated and intact.
+        assert_eq!(view.Size().unwrap(), (BOXED_COUNT + 1) as u32);
+        assert!(view.HasKey(&check_key).unwrap());
+        assert!(view.HasKey(&uri_inspectable).unwrap());
+
+        drop((view_guard, map_guard));
     }
 }
