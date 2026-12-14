@@ -322,6 +322,13 @@ impl TypeHandle {
         self.table.size_of_kind(self.kind)
     }
 
+    /// Fallible element ABI byte size for valid WinRT array element types.
+    /// Returns `None` without panicking for non-array-element kinds such as
+    /// nested `Array`, open `Generic`, `OutValue`, `ArrayOfIUnknown`, or empty structs.
+    pub fn try_element_size(&self) -> Option<usize> {
+        self.table.try_array_element_size_kind(self.kind)
+    }
+
     pub fn default_winrt_value(&self) -> WinRTValue {
         match self.kind {
             TypeKind::Bool => WinRTValue::Bool(false),
