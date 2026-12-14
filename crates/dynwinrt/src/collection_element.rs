@@ -18,7 +18,7 @@ use libffi::middle::Type;
 use windows_core::{GUID, HRESULT, HSTRING, IUnknown, Interface};
 
 use crate::com_helpers::{
-    E_OUTOFMEMORY, E_POINTER, com_to_usize, com_usize_addref_out, com_usize_release,
+    E_OUTOFMEMORY, E_POINTER, E_UNEXPECTED, com_to_usize, com_usize_addref_out, com_usize_release,
 };
 use crate::native_callback::CallbackAbiType;
 use crate::{Error, Result, TypeHandle, TypeKind, ValueTypeData, WinRTValue};
@@ -159,6 +159,7 @@ pub(crate) enum WordKind {
     Value,
     HString,
     Object,
+    RawObject,
     EmptyOnly,
 }
 
@@ -222,7 +223,7 @@ impl EqFieldOp {
         out
     }
 
-    unsafe fn equal(&self, left: &[u8], right: &[u8]) -> bool {
+    unsafe fn equal_non_com(&self, left: &[u8], right: &[u8]) -> bool {
         match self.kind {
             EqFieldKind::U8 => left[self.offset] == right[self.offset],
             EqFieldKind::U16 => {
@@ -262,18 +263,26 @@ impl EqFieldOp {
                 left_h == right_h
             }
             EqFieldKind::ComPointer => {
-                let left_raw = left
-                    .as_ptr()
-                    .add(self.offset)
-                    .cast::<*mut c_void>()
-                    .read_unaligned();
-                let right_raw = right
-                    .as_ptr()
-                    .add(self.offset)
-                    .cast::<*mut c_void>()
-                    .read_unaligned();
-                left_raw == right_raw
+                unreachable!("equal_non_com called on EqFieldKind::ComPointer")
             }
+        }
+    }
+
+    unsafe fn equal(&self, left: &[u8], right: &[u8]) -> bool {
+        if self.kind == EqFieldKind::ComPointer {
+            let left_raw = left
+                .as_ptr()
+                .add(self.offset)
+                .cast::<*mut c_void>()
+                .read_unaligned();
+            let right_raw = right
+                .as_ptr()
+                .add(self.offset)
+                .cast::<*mut c_void>()
+                .read_unaligned();
+            com_objects_equal(left_raw, right_raw)
+        } else {
+            self.equal_non_com(left, right)
         }
     }
 }
@@ -288,6 +297,7 @@ pub(crate) struct ElementSpec {
     abi: ElementAbi,
     owned_fields: Arc<[OwnedFieldOp]>,
     eq_fields: Arc<[EqFieldOp]>,
+    com_eq_offsets: Arc<[usize]>,
 }
 
 impl ElementSpec {
@@ -322,7 +332,10 @@ impl ElementSpec {
     }
 
     pub(crate) fn is_object(&self) -> bool {
-        self.word_kind() == Some(WordKind::Object)
+        matches!(
+            self.word_kind(),
+            Some(WordKind::Object | WordKind::RawObject)
+        )
     }
 
     pub(crate) fn is_empty_only(&self) -> bool {
@@ -341,13 +354,28 @@ impl ElementSpec {
                 .any(|op| op.kind == OwnedFieldKind::ComPointer)
     }
 
+    /// Number of COM equality slots per element (`0` for scalars, `HSTRING`,
+    /// POD structs, `HSTRING`-only structs, and metadata-free `RawObject`;
+    /// `1` for checked `WordKind::Object`; `N` for structs with `N`
+    /// `EqFieldKind::ComPointer` fields).
+    #[inline]
+    pub(crate) fn com_eq_field_count(&self) -> usize {
+        if self.word_kind() == Some(WordKind::Object) {
+            1
+        } else {
+            self.com_eq_offsets.len()
+        }
+    }
+
     /// Descriptor for metadata-free `unsafe create_vector` and `unsafe create_map`.
+    /// Compares COM pointers strictly by raw pointer identity without `QueryInterface`.
     pub(crate) fn raw_object() -> Self {
         Self {
             layout: Layout::new::<*mut c_void>(),
-            abi: ElementAbi::WordFastPath(WordKind::Object),
+            abi: ElementAbi::WordFastPath(WordKind::RawObject),
             owned_fields: Arc::from([]),
             eq_fields: Arc::from([]),
+            com_eq_offsets: Arc::from([]),
         }
     }
 
@@ -371,6 +399,7 @@ impl ElementSpec {
             abi: ElementAbi::WordFastPath(kind),
             owned_fields: Arc::from([]),
             eq_fields: Arc::from([]),
+            com_eq_offsets: Arc::from([]),
         }
     }
 
@@ -490,6 +519,12 @@ impl ElementSpec {
         }
     }
 
+    /// Returns `true` only for key types with a value-consistent hash function.
+    ///
+    /// `WordKind::Object` and `EqFieldKind::ComPointer` MUST return `false`:
+    /// two distinct raw pointers can compare equal via canonical COM `IUnknown`
+    /// identity or boxed `IPropertyValue` string equivalence, so raw-pointer
+    /// hashing would break `MapKeyIndex` / linear-scan consistency.
     pub(crate) fn supports_map_hash_index(&self) -> bool {
         if self.eq_fields.is_empty() {
             matches!(self.word_kind(), Some(WordKind::HString | WordKind::Value))
@@ -615,7 +650,8 @@ impl ElementSpec {
                 normalize_value_word(left, self.layout.size())
                     == normalize_value_word(right, self.layout.size())
             }
-            Some(WordKind::Object) => left == right,
+            Some(WordKind::Object) => com_objects_equal(left as *mut c_void, right as *mut c_void),
+            Some(WordKind::RawObject) => left == right,
             None => unreachable!("words_equal called on LibffiByValue spec"),
         }
     }
@@ -625,6 +661,64 @@ impl ElementSpec {
         debug_assert_eq!(right.len(), self.layout.size());
         debug_assert!(!self.eq_fields.is_empty());
         self.eq_fields.iter().all(|field| field.equal(left, right))
+    }
+
+    /// Pure in-memory struct comparison using pre-resolved `ComObjectIdentity`
+    /// entries (zero COM vtable calls, safe while holding a collection mutex).
+    unsafe fn bytes_equal_with_identities(
+        &self,
+        left: &[u8],
+        left_ids: &[ComObjectIdentity],
+        right: &[u8],
+        right_ids: &[ComObjectIdentity],
+    ) -> bool {
+        debug_assert_eq!(left.len(), self.layout.size());
+        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
+        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
+        let mut com_idx = 0usize;
+        for field in self.eq_fields.iter() {
+            let matched = if field.kind == EqFieldKind::ComPointer {
+                let eq = left_ids[com_idx].equal(&right_ids[com_idx]);
+                com_idx += 1;
+                eq
+            } else {
+                field.equal_non_com(left, right)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Pure in-memory struct comparison using pre-resolved `&ComObjectIdentity`
+    /// references (zero COM vtable calls, safe while holding a collection mutex).
+    unsafe fn bytes_equal_with_identity_refs(
+        &self,
+        left: &[u8],
+        left_ids: &[ComObjectIdentity],
+        right: &[u8],
+        right_ids: &[&ComObjectIdentity],
+    ) -> bool {
+        debug_assert_eq!(left.len(), self.layout.size());
+        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
+        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
+        let mut com_idx = 0usize;
+        for field in self.eq_fields.iter() {
+            let matched = if field.kind == EqFieldKind::ComPointer {
+                let eq = left_ids[com_idx].equal(right_ids[com_idx]);
+                com_idx += 1;
+                eq
+            } else {
+                field.equal_non_com(left, right)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) unsafe fn write_word_out(
@@ -644,11 +738,17 @@ impl ElementSpec {
                     Err(hr)
                 }
             },
-            Some(WordKind::Object) => {
-                dst.cast::<*mut c_void>()
-                    .write_unaligned(com_usize_addref_out(raw));
-                Ok(())
-            }
+            Some(WordKind::Object | WordKind::RawObject) => match com_usize_addref_out(raw) {
+                Ok(ptr) => {
+                    dst.cast::<*mut c_void>().write_unaligned(ptr);
+                    Ok(())
+                }
+                Err(hr) => {
+                    dst.cast::<*mut c_void>()
+                        .write_unaligned(std::ptr::null_mut());
+                    Err(hr)
+                }
+            },
             Some(WordKind::Value) => {
                 std::ptr::copy_nonoverlapping(
                     (&raw as *const usize).cast::<u8>(),
@@ -668,7 +768,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Object | WordKind::RawObject) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value | WordKind::EmptyOnly) => Ok(raw),
             None => unreachable!("clone_word called on LibffiByValue spec"),
         }
@@ -679,7 +779,7 @@ impl ElementSpec {
             Some(WordKind::HString) => {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
-            Some(WordKind::Object) => Ok(com_to_usize(raw as *mut c_void)),
+            Some(WordKind::Object | WordKind::RawObject) => com_to_usize(raw as *mut c_void),
             Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("store_abi_word called on non-word storage");
@@ -690,7 +790,7 @@ impl ElementSpec {
     pub(crate) unsafe fn release_word(&self, raw: usize) {
         match self.word_kind() {
             Some(WordKind::HString) => delete_hstring_raw(raw as *mut c_void),
-            Some(WordKind::Object) => com_usize_release(raw),
+            Some(WordKind::Object | WordKind::RawObject) => com_usize_release(raw),
             Some(WordKind::Value | WordKind::EmptyOnly) => {}
             None => unreachable!("release_word called on LibffiByValue spec"),
         }
@@ -1069,17 +1169,23 @@ impl ElementPlan {
             };
 
         let arg_abi = build_libffi_abi(typ, closed_signature, layout.size());
-        let abi = if use_libffi {
-            ElementAbi::LibffiByValue(Arc::new(arg_abi.clone()))
-        } else {
-            ElementAbi::WordFastPath(word_kind.expect("word fast path requires WordKind"))
+        let abi = match (use_libffi, word_kind) {
+            (false, Some(kind)) => ElementAbi::WordFastPath(kind),
+            (true, _) => ElementAbi::LibffiByValue(Arc::new(arg_abi.clone())),
+            (false, None) => return Err(unsupported()),
         };
 
+        let com_eq_offsets: Vec<usize> = eq_fields
+            .iter()
+            .filter(|op| op.kind == EqFieldKind::ComPointer)
+            .map(|op| op.offset)
+            .collect();
         let spec = ElementSpec {
             layout,
             abi,
             owned_fields: Arc::from(owned_fields),
             eq_fields: Arc::from(eq_fields),
+            com_eq_offsets: Arc::from(com_eq_offsets),
         };
         Ok(Self {
             typ: typ.clone(),
@@ -1251,12 +1357,21 @@ impl ElementPlan {
                         Err(hr) => Err(hr),
                     },
                     OwnedFieldKind::ComPointer => {
-                        let expected_iid = self
+                        let Some(expected_iid) = self
                             .com_validations
                             .iter()
                             .find(|check| check.offset == op.offset)
-                            .expect("every COM field has a validation entry")
-                            .expected_iid;
+                            .map(|check| check.expected_iid)
+                        else {
+                            for prev in self.spec.owned_fields[..index].iter().rev() {
+                                self.spec
+                                    .release_owned_field(dst.add(prev.offset), prev.kind);
+                            }
+                            std::ptr::write_bytes(dst, 0, size);
+                            return Err(Error::WindowsError(windows_core::Error::from_hresult(
+                                E_UNEXPECTED,
+                            )));
+                        };
                         let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
                             continue;
                         };
@@ -1350,6 +1465,13 @@ pub(crate) enum BorrowedItem {
     Bytes(*const u8),
 }
 
+impl BorrowedItem {
+    #[inline]
+    pub(crate) fn is_null_bytes(self) -> bool {
+        matches!(self, Self::Bytes(ptr) if ptr.is_null())
+    }
+}
+
 // ======================================================================
 // Layer 2: Contiguous Aligned Storage (AlignedElementBuffer & ElementStorage)
 // ======================================================================
@@ -1374,8 +1496,8 @@ impl AlignedElementBuffer {
         let align = spec.layout().align().max(1);
         debug_assert!(spec.layout().size() > 0);
         debug_assert_eq!(spec.layout().size() % align, 0);
-        let ptr =
-            NonNull::new(std::ptr::without_provenance_mut(align)).expect("alignment is non-zero");
+        // Safety: `align >= 1` guarantees a non-null dangling pointer.
+        let ptr = unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(align)) };
         Self {
             ptr,
             len: 0,
@@ -1580,12 +1702,14 @@ impl AlignedElementBuffer {
         let shifted = self.len - index - 1;
         let removed = if self.spec.is_pod() {
             OwnedElement::None
-        } else {
-            let mut single = slot.expect("non-POD removal requires a pre-allocated slot");
+        } else if let Some(mut single) = slot {
             debug_assert!(single.cap >= 1 && single.len == 0);
             std::ptr::copy_nonoverlapping(self.slot_ptr(index), single.ptr.as_ptr(), stride);
             single.len = 1;
             OwnedElement::Aligned(single)
+        } else {
+            self.spec.release_slot(self.slot_ptr(index));
+            OwnedElement::None
         };
         if shifted > 0 {
             let dst = self.ptr.as_ptr().add(index * stride);
@@ -1597,7 +1721,9 @@ impl AlignedElementBuffer {
     }
 
     pub(crate) unsafe fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
-        debug_assert!(self.len > 0);
+        if self.len == 0 {
+            return Err(E_UNEXPECTED);
+        }
         let mut single = Self::with_capacity(self.spec.clone(), 1)?;
         let last = self.len - 1;
         std::ptr::copy_nonoverlapping(self.slot_ptr(last), single.ptr.as_ptr(), self.stride());
@@ -1684,9 +1810,9 @@ impl Drop for AlignedElementBuffer {
                 unsafe { self.spec.release_slot(self.slot_ptr(i)) };
             }
         }
-        if self.cap > 0 {
-            let layout = Self::allocation_layout(&self.spec, self.cap)
-                .expect("allocated buffer layout is valid");
+        if self.cap > 0
+            && let Ok(layout) = Self::allocation_layout(&self.spec, self.cap)
+        {
             unsafe { std::alloc::dealloc(self.ptr.as_ptr(), layout) };
         }
     }
@@ -1763,15 +1889,215 @@ impl OwnedElement {
     }
 }
 
+/// Pre-resolved equality identity for one COM pointer slot (`WordKind::Object`
+/// or `EqFieldKind::ComPointer`).
+///
+/// Resolved strictly outside collection mutexes so lookups and writes under
+/// lock perform only pure in-memory comparisons with zero COM callbacks
+/// (`QueryInterface`, `IPropertyValue`, `Release`).
+#[derive(Clone, Debug)]
+pub(crate) struct ComObjectIdentity {
+    raw_ptr: usize,
+    canonical_iunknown: usize,
+    boxed_string: Option<HSTRING>,
+}
+
+impl ComObjectIdentity {
+    pub(crate) const NULL: Self = Self {
+        raw_ptr: 0,
+        canonical_iunknown: 0,
+        boxed_string: None,
+    };
+
+    /// Resolve canonical COM `IUnknown` identity and optional boxed
+    /// `PropertyType::String` payload strictly outside any collection mutex.
+    ///
+    /// Fails fast with `E_FAIL` if the same raw pointer is already being probed
+    /// on the current thread (preventing unbounded recursion when an unstored
+    /// object's `QueryInterface` re-enters `IndexOf` / `HasKey` / `Lookup` /
+    /// `Append` / `Insert` on `self`).
+    pub(crate) unsafe fn resolve(raw: *mut c_void) -> std::result::Result<Self, HRESULT> {
+        if raw.is_null() {
+            return Ok(Self::NULL);
+        }
+        let _probe_guard = ActiveComProbeGuard::enter(raw as usize)?;
+        let canonical_iunknown =
+            query_canonical_iunknown(raw).map_or(0, |unk| unk.as_raw() as usize);
+        let boxed_string = boxed_hstring(raw);
+        Ok(Self {
+            raw_ptr: raw as usize,
+            canonical_iunknown,
+            boxed_string,
+        })
+    }
+
+    pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
+        let boxed_string = match &self.boxed_string {
+            None => None,
+            Some(hstr) => {
+                let raw: *mut c_void = unsafe { std::mem::transmute_copy(hstr) };
+                let duplicated = unsafe { duplicate_hstring_checked(raw)? };
+                Some(unsafe { std::mem::transmute::<*mut c_void, HSTRING>(duplicated) })
+            }
+        };
+        Ok(Self {
+            raw_ptr: self.raw_ptr,
+            canonical_iunknown: self.canonical_iunknown,
+            boxed_string,
+        })
+    }
+
+    /// Pure in-memory comparison (zero COM vtable calls, zero `Release`s).
+    #[inline]
+    pub(crate) fn equal(&self, other: &Self) -> bool {
+        if self.raw_ptr == other.raw_ptr {
+            return true;
+        }
+        if self.raw_ptr == 0 || other.raw_ptr == 0 {
+            return false;
+        }
+        if self.canonical_iunknown != 0 && self.canonical_iunknown == other.canonical_iunknown {
+            return true;
+        }
+        match (&self.boxed_string, &other.boxed_string) {
+            (Some(left), Some(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// Pre-resolved COM identities for one element or search needle (zero heap
+/// allocation for 0 or 1 COM equality fields).
+pub(crate) enum ResolvedComIdentities {
+    None,
+    One(ComObjectIdentity),
+    Many(Vec<ComObjectIdentity>),
+}
+
+impl ResolvedComIdentities {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[ComObjectIdentity] {
+        match self {
+            Self::None => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Many(ids) => ids.as_slice(),
+        }
+    }
+
+    /// Resolve COM identities for `item` strictly outside any collection mutex.
+    pub(crate) unsafe fn resolve_borrowed(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        let count = spec.com_eq_field_count();
+        if count == 0 {
+            return Ok(Self::None);
+        }
+        match (spec.is_libffi(), item) {
+            (false, BorrowedItem::Word(word)) => {
+                debug_assert_eq!(count, 1);
+                Ok(Self::One(ComObjectIdentity::resolve(word as *mut c_void)?))
+            }
+            (true, BorrowedItem::Bytes(ptr)) => {
+                if ptr.is_null() {
+                    return Err(E_POINTER);
+                }
+                if count == 1 {
+                    let raw = ptr
+                        .add(spec.com_eq_offsets[0])
+                        .cast::<*mut c_void>()
+                        .read_unaligned();
+                    Ok(Self::One(ComObjectIdentity::resolve(raw)?))
+                } else {
+                    let mut ids = vec_with_capacity(count)?;
+                    for &offset in spec.com_eq_offsets.iter() {
+                        let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned();
+                        ids.push(ComObjectIdentity::resolve(raw)?);
+                    }
+                    Ok(Self::Many(ids))
+                }
+            }
+            _ => Err(E_UNEXPECTED),
+        }
+    }
+}
+
+/// Borrowed view of a pre-resolved search needle for pure in-memory lookups.
+#[derive(Clone, Copy)]
+pub(crate) struct NeedleRef<'a> {
+    pub(crate) item: BorrowedItem,
+    pub(crate) com_identities: &'a [ComObjectIdentity],
+}
+
+/// Pre-resolved search needle constructed strictly outside collection mutexes
+/// so locked lookups perform only pure in-memory comparisons.
+pub(crate) struct ResolvedNeedle {
+    item: BorrowedItem,
+    com_identities: ResolvedComIdentities,
+}
+
+impl ResolvedNeedle {
+    pub(crate) unsafe fn resolve(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        let com_identities = ResolvedComIdentities::resolve_borrowed(spec, item)?;
+        Ok(Self {
+            item,
+            com_identities,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> NeedleRef<'_> {
+        NeedleRef {
+            item: self.item,
+            com_identities: self.com_identities.as_slice(),
+        }
+    }
+
+    pub(crate) fn into_identities(self) -> ResolvedComIdentities {
+        self.com_identities
+    }
+}
+
+/// Displaced or removed element plus its sidecar identities, returned from
+/// under a collection mutex so both COM `Release` and `HSTRING` teardown happen
+/// strictly after unlocking.
+pub(crate) struct DisplacedElement {
+    _element: OwnedElement,
+    _identities: ResolvedComIdentities,
+}
+
 /// Pre-staged element prepared outside any collection mutex so all fallible
-/// HSTRING duplication and COM AddRef/rollback happen lock-free.
-pub(crate) enum StagedElement {
+/// HSTRING duplication, COM `AddRef`/rollback, and canonical COM identity
+/// resolution happen lock-free.
+pub(crate) struct StagedElement {
+    payload: StagedPayload,
+    identities: ResolvedComIdentities,
+}
+
+enum StagedPayload {
     PodBytes(*const u8),
     Owned(OwnedElement),
 }
 
 impl StagedElement {
+    /// Stage an element and eagerly resolve its COM equality identities
+    /// strictly outside any collection mutex.
     pub(crate) unsafe fn stage(
+        spec: &ElementSpec,
+        item: BorrowedItem,
+    ) -> std::result::Result<Self, HRESULT> {
+        let mut staged = Self::stage_untracked(spec, item)?;
+        staged.resolve_identities(spec)?;
+        Ok(staged)
+    }
+
+    /// Stage an element without resolving COM equality identities (used for
+    /// untracked `IMap` values, and for staging `IMap` keys before values so
+    /// value-staging failure rolls back the key without wasted `QueryInterface`).
+    pub(crate) unsafe fn stage_untracked(
         spec: &ElementSpec,
         item: BorrowedItem,
     ) -> std::result::Result<Self, HRESULT> {
@@ -1779,32 +2105,97 @@ impl StagedElement {
             let BorrowedItem::Bytes(ptr) = item else {
                 unreachable!("mismatched BorrowedItem for POD aligned element");
             };
-            return Ok(Self::PodBytes(ptr));
+            return Ok(Self {
+                payload: StagedPayload::PodBytes(ptr),
+                identities: ResolvedComIdentities::None,
+            });
         }
-        Ok(Self::Owned(OwnedElement::from_abi(spec, item)?))
+        let owned = OwnedElement::from_abi(spec, item)?;
+        Ok(Self {
+            payload: StagedPayload::Owned(owned),
+            identities: ResolvedComIdentities::None,
+        })
+    }
+
+    /// Borrow the owned staged payload (safe because `self` owns a `+1` ref on
+    /// every COM field).
+    pub(crate) fn as_borrowed(&self) -> BorrowedItem {
+        match &self.payload {
+            StagedPayload::PodBytes(ptr) => BorrowedItem::Bytes(*ptr),
+            StagedPayload::Owned(OwnedElement::Word(word)) => BorrowedItem::Word(word.raw),
+            StagedPayload::Owned(OwnedElement::Aligned(buf)) => {
+                BorrowedItem::Bytes(buf.ptr.as_ptr())
+            }
+            StagedPayload::Owned(OwnedElement::None) => {
+                unreachable!("StagedElement cannot contain OwnedElement::None")
+            }
+        }
+    }
+
+    /// Eagerly resolve COM identities for `self` strictly outside any mutex.
+    pub(crate) unsafe fn resolve_identities(
+        &mut self,
+        spec: &ElementSpec,
+    ) -> std::result::Result<(), HRESULT> {
+        self.identities = ResolvedComIdentities::resolve_borrowed(spec, self.as_borrowed())?;
+        Ok(())
+    }
+
+    /// Borrow `self` as a pre-resolved [`NeedleRef`] without cloning any
+    /// `HSTRING` payloads.
+    #[inline]
+    pub(crate) fn as_needle_ref(&self) -> NeedleRef<'_> {
+        NeedleRef {
+            item: self.as_borrowed(),
+            com_identities: self.identities.as_slice(),
+        }
     }
 }
 
 /// Pre-allocated single-element removal slot prepared outside any collection
-/// mutex so removing a non-POD aligned element under lock is infallible.
-pub(crate) struct RemovalSlot(Option<AlignedElementBuffer>);
+/// mutex so removing a non-POD aligned element and its sidecar identities under
+/// lock is infallible and performs zero drops or allocations.
+pub(crate) struct RemovalSlot {
+    aligned: Option<AlignedElementBuffer>,
+    identities: Vec<ComObjectIdentity>,
+}
 
 impl RemovalSlot {
     pub(crate) fn prepare(spec: &ElementSpec) -> std::result::Result<Self, HRESULT> {
-        if spec.is_libffi() && !spec.is_pod() {
-            Ok(Self(Some(AlignedElementBuffer::with_capacity(
-                spec.clone(),
-                1,
-            )?)))
+        Self::prepare_with_tracking(spec, true)
+    }
+
+    pub(crate) fn prepare_untracked(spec: &ElementSpec) -> std::result::Result<Self, HRESULT> {
+        Self::prepare_with_tracking(spec, false)
+    }
+
+    fn prepare_with_tracking(
+        spec: &ElementSpec,
+        track_com_identities: bool,
+    ) -> std::result::Result<Self, HRESULT> {
+        let aligned = if spec.is_libffi() && !spec.is_pod() {
+            Some(AlignedElementBuffer::with_capacity(spec.clone(), 1)?)
         } else {
-            Ok(Self(None))
-        }
+            None
+        };
+        let count = if track_com_identities {
+            spec.com_eq_field_count()
+        } else {
+            0
+        };
+        let identities = if count > 1 {
+            vec_with_capacity(count)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            aligned,
+            identities,
+        })
     }
 }
 
-/// Unified collection storage: `Vec<usize>` fast path for `WordFastPath`
-/// elements and contiguous `AlignedElementBuffer` for `LibffiByValue` elements.
-pub(crate) enum ElementStorage {
+enum StorageBuffer {
     Words {
         items: Vec<usize>,
         spec: ElementSpec,
@@ -1812,62 +2203,137 @@ pub(crate) enum ElementStorage {
     Aligned(AlignedElementBuffer),
 }
 
+impl Drop for StorageBuffer {
+    fn drop(&mut self) {
+        if let Self::Words { items, spec } = self {
+            for &raw in items.iter() {
+                unsafe { spec.release_word(raw) };
+            }
+            items.clear();
+        }
+    }
+}
+
+/// Unified collection storage: `Vec<usize>` fast path for `WordFastPath`
+/// elements and contiguous `AlignedElementBuffer` for `LibffiByValue` elements,
+/// paired with a flat parallel `com_identities` sidecar of eagerly pre-resolved
+/// `ComObjectIdentity` entries (empty whenever `spec.com_eq_field_count() == 0`
+/// or untracked) so locked lookups perform only pure in-memory comparisons.
+pub(crate) struct ElementStorage {
+    buffer: StorageBuffer,
+    com_identities: Vec<ComObjectIdentity>,
+    track_com_identities: bool,
+}
+
 impl ElementStorage {
     pub(crate) fn with_capacity(
         spec: ElementSpec,
         cap: usize,
     ) -> std::result::Result<Self, HRESULT> {
-        if spec.is_libffi() {
-            Ok(Self::Aligned(AlignedElementBuffer::with_capacity(
-                spec, cap,
-            )?))
+        Self::with_capacity_tracking(spec, cap, true)
+    }
+
+    pub(crate) fn with_capacity_untracked(
+        spec: ElementSpec,
+        cap: usize,
+    ) -> std::result::Result<Self, HRESULT> {
+        Self::with_capacity_tracking(spec, cap, false)
+    }
+
+    fn with_capacity_tracking(
+        spec: ElementSpec,
+        cap: usize,
+        track_com_identities: bool,
+    ) -> std::result::Result<Self, HRESULT> {
+        let com_count = if track_com_identities {
+            spec.com_eq_field_count()
         } else {
-            Ok(Self::Words {
+            0
+        };
+        let com_identities = if com_count > 0 && cap > 0 {
+            let id_cap = cap.checked_mul(com_count).ok_or(E_OUTOFMEMORY)?;
+            vec_with_capacity(id_cap)?
+        } else {
+            Vec::new()
+        };
+        let buffer = if spec.is_libffi() {
+            StorageBuffer::Aligned(AlignedElementBuffer::with_capacity(spec, cap)?)
+        } else {
+            StorageBuffer::Words {
                 items: vec_with_capacity(cap)?,
                 spec,
-            })
-        }
+            }
+        };
+        Ok(Self {
+            buffer,
+            com_identities,
+            track_com_identities,
+        })
     }
 
     pub(crate) fn from_raw_words(items: Vec<usize>, spec: ElementSpec) -> Self {
         debug_assert!(!spec.is_libffi());
-        Self::Words { items, spec }
+        debug_assert_eq!(spec.com_eq_field_count(), 0);
+        Self {
+            buffer: StorageBuffer::Words { items, spec },
+            com_identities: Vec::new(),
+            track_com_identities: true,
+        }
     }
 
-    pub(crate) fn from_objects(objects: Vec<IUnknown>) -> Self {
+    pub(crate) fn from_objects_untracked(objects: Vec<IUnknown>) -> Self {
         let items = objects
             .into_iter()
             .map(|obj| obj.into_raw() as usize)
             .collect();
-        Self::Words {
-            items,
-            spec: ElementSpec::raw_object(),
+        Self {
+            buffer: StorageBuffer::Words {
+                items,
+                spec: ElementSpec::raw_object(),
+            },
+            com_identities: Vec::new(),
+            track_com_identities: false,
         }
     }
 
-    pub(crate) fn try_from_objects(objects: Vec<IUnknown>) -> std::result::Result<Self, HRESULT> {
+    pub(crate) fn try_from_objects_untracked(
+        objects: Vec<IUnknown>,
+    ) -> std::result::Result<Self, HRESULT> {
         let mut items = vec_with_capacity(objects.len())?;
         for obj in objects {
             items.push(obj.into_raw() as usize);
         }
-        Ok(Self::Words {
-            items,
-            spec: ElementSpec::raw_object(),
+        Ok(Self {
+            buffer: StorageBuffer::Words {
+                items,
+                spec: ElementSpec::raw_object(),
+            },
+            com_identities: Vec::new(),
+            track_com_identities: false,
         })
     }
 
+    #[inline]
+    fn effective_com_eq_count(&self) -> usize {
+        if self.track_com_identities {
+            self.spec().com_eq_field_count()
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn spec(&self) -> &ElementSpec {
-        match self {
-            Self::Words { spec, .. } => spec,
-            Self::Aligned(buf) => &buf.spec,
+        match &self.buffer {
+            StorageBuffer::Words { spec, .. } => spec,
+            StorageBuffer::Aligned(buf) => &buf.spec,
         }
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Words { items, .. } => items.len(),
-            Self::Aligned(buf) => buf.len(),
+        match &self.buffer {
+            StorageBuffer::Words { items, .. } => items.len(),
+            StorageBuffer::Aligned(buf) => buf.len(),
         }
     }
 
@@ -1877,9 +2343,15 @@ impl ElementStorage {
     }
 
     pub(crate) fn reserve_one(&mut self) -> std::result::Result<(), HRESULT> {
-        match self {
-            Self::Words { items, .. } => items.try_reserve(1).map_err(|_| E_OUTOFMEMORY),
-            Self::Aligned(buf) => buf.reserve_one(),
+        let com_count = self.effective_com_eq_count();
+        if com_count > 0 {
+            self.com_identities
+                .try_reserve(com_count)
+                .map_err(|_| E_OUTOFMEMORY)?;
+        }
+        match &mut self.buffer {
+            StorageBuffer::Words { items, .. } => items.try_reserve(1).map_err(|_| E_OUTOFMEMORY),
+            StorageBuffer::Aligned(buf) => buf.reserve_one(),
         }
     }
 
@@ -1887,70 +2359,170 @@ impl ElementStorage {
         &mut self,
         input: ValidatedInput<'_>,
     ) -> std::result::Result<(), HRESULT> {
-        match (self, input) {
-            (Self::Words { items, .. }, input) => {
+        let com_count = self.effective_com_eq_count();
+        let identities = if com_count == 0 {
+            ResolvedComIdentities::None
+        } else {
+            unsafe { ResolvedComIdentities::resolve_borrowed(self.spec(), input.as_borrowed())? }
+        };
+        self.push_validated_with_identities(input, identities)
+    }
+
+    pub(crate) fn push_validated_with_identities(
+        &mut self,
+        input: ValidatedInput<'_>,
+        identities: ResolvedComIdentities,
+    ) -> std::result::Result<(), HRESULT> {
+        let com_count = self.effective_com_eq_count();
+        if com_count > 0 {
+            self.com_identities
+                .try_reserve(com_count)
+                .map_err(|_| E_OUTOFMEMORY)?;
+        }
+        match (&mut self.buffer, input) {
+            (StorageBuffer::Words { items, .. }, input) => {
                 items.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
                 items.push(input.into_raw_word());
-                Ok(())
             }
-            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
-                buf.push_owned_slot(staged).map_err(|(hr, _)| hr)
+            (StorageBuffer::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
+                buf.push_owned_slot(staged).map_err(|(hr, _)| hr)?;
             },
-            (Self::Aligned(buf), input) => unsafe { buf.push_from_abi(input.as_byte_ptr()) },
+            (StorageBuffer::Aligned(buf), input) => unsafe {
+                buf.push_from_abi(input.as_byte_ptr())?;
+            },
         }
+        self.push_identity_batch_reserved(identities);
+        debug_assert_eq!(self.com_identities.len(), self.len() * com_count);
+        Ok(())
     }
 
     pub(crate) fn replace_from_validated(
         &mut self,
         index: usize,
         input: ValidatedInput<'_>,
-    ) -> std::result::Result<OwnedElement, HRESULT> {
-        match (self, input) {
-            (Self::Words { items, spec }, input) => {
+    ) -> std::result::Result<DisplacedElement, HRESULT> {
+        let com_count = self.effective_com_eq_count();
+        let batch = if com_count == 0 {
+            ResolvedComIdentities::None
+        } else {
+            unsafe { ResolvedComIdentities::resolve_borrowed(self.spec(), input.as_borrowed())? }
+        };
+        let displaced_element = match (&mut self.buffer, input) {
+            (StorageBuffer::Words { items, spec }, input) => {
                 let old = std::mem::replace(&mut items[index], input.into_raw_word());
-                Ok(OwnedElement::word(old, spec.clone()))
+                OwnedElement::word(old, spec.clone())
             }
-            (Self::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => {
-                Ok(unsafe { buf.replace_with_owned_slot(index, staged) })
-            }
-            (Self::Aligned(buf), input) => unsafe {
-                buf.replace_from_abi(index, input.as_byte_ptr())
+            (StorageBuffer::Aligned(buf), ValidatedInput::OwnedStruct(staged)) => unsafe {
+                buf.replace_with_owned_slot(index, staged)
             },
+            (StorageBuffer::Aligned(buf), input) => unsafe {
+                buf.replace_from_abi(index, input.as_byte_ptr())?
+            },
+        };
+        let displaced_identities = self.replace_identity_batch_infallible(index, batch);
+        debug_assert_eq!(self.com_identities.len(), self.len() * com_count);
+        Ok(DisplacedElement {
+            _element: displaced_element,
+            _identities: displaced_identities,
+        })
+    }
+
+    fn push_identity_batch_reserved(&mut self, batch: ResolvedComIdentities) {
+        match batch {
+            ResolvedComIdentities::None => {}
+            ResolvedComIdentities::One(id) => self.com_identities.push(id),
+            ResolvedComIdentities::Many(ids) => self.com_identities.extend(ids),
+        }
+    }
+
+    fn insert_identity_batch_reserved(&mut self, index: usize, batch: ResolvedComIdentities) {
+        let count = self.effective_com_eq_count();
+        match batch {
+            ResolvedComIdentities::None => {}
+            ResolvedComIdentities::One(id) => {
+                debug_assert_eq!(count, 1);
+                self.com_identities.insert(index, id);
+            }
+            ResolvedComIdentities::Many(ids) => {
+                debug_assert_eq!(ids.len(), count);
+                let pos = index * count;
+                self.com_identities.splice(pos..pos, ids);
+            }
+        }
+    }
+
+    fn replace_identity_batch_infallible(
+        &mut self,
+        index: usize,
+        batch: ResolvedComIdentities,
+    ) -> ResolvedComIdentities {
+        let count = self.effective_com_eq_count();
+        match batch {
+            ResolvedComIdentities::None => ResolvedComIdentities::None,
+            ResolvedComIdentities::One(id) => {
+                debug_assert_eq!(count, 1);
+                let old = std::mem::replace(&mut self.com_identities[index], id);
+                ResolvedComIdentities::One(old)
+            }
+            ResolvedComIdentities::Many(mut ids) => {
+                debug_assert_eq!(ids.len(), count);
+                let base = index * count;
+                for (offset, incoming) in ids.iter_mut().enumerate() {
+                    std::mem::swap(&mut self.com_identities[base + offset], incoming);
+                }
+                ResolvedComIdentities::Many(ids)
+            }
         }
     }
 
     /// Move a pre-staged element into the back of `self`. Caller must have
     /// already succeeded on [`Self::reserve_one`].
     pub(crate) unsafe fn push_staged_reserved(&mut self, staged: StagedElement) {
-        match (self, staged) {
-            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+        match (&mut self.buffer, staged.payload) {
+            (
+                StorageBuffer::Words { items, .. },
+                StagedPayload::Owned(OwnedElement::Word(word)),
+            ) => {
                 items.push(word.into_raw());
             }
-            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::PodBytes(ptr)) => {
                 buf.push_reserved_bytes(ptr);
             }
-            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::Owned(OwnedElement::Aligned(single))) => {
                 buf.push_reserved_owned_slot(single);
             }
             _ => unreachable!("mismatched StagedElement for push_staged_reserved"),
         }
+        self.push_identity_batch_reserved(staged.identities);
+        debug_assert_eq!(
+            self.com_identities.len(),
+            self.len() * self.effective_com_eq_count()
+        );
     }
 
     /// Move a pre-staged element at `index`. Caller must have already checked
     /// `index <= self.len()` and succeeded on [`Self::reserve_one`].
     pub(crate) unsafe fn insert_staged_reserved(&mut self, index: usize, staged: StagedElement) {
-        match (self, staged) {
-            (Self::Words { items, .. }, StagedElement::Owned(OwnedElement::Word(word))) => {
+        match (&mut self.buffer, staged.payload) {
+            (
+                StorageBuffer::Words { items, .. },
+                StagedPayload::Owned(OwnedElement::Word(word)),
+            ) => {
                 items.insert(index, word.into_raw());
             }
-            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::PodBytes(ptr)) => {
                 buf.insert_reserved_bytes(index, ptr);
             }
-            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::Owned(OwnedElement::Aligned(single))) => {
                 buf.insert_reserved_owned_slot(index, single);
             }
             _ => unreachable!("mismatched StagedElement for insert_staged_reserved"),
         }
+        self.insert_identity_batch_reserved(index, staged.identities);
+        debug_assert_eq!(
+            self.com_identities.len(),
+            self.len() * self.effective_com_eq_count()
+        );
     }
 
     /// Swap a pre-staged element into `index` without allocating and return the
@@ -1959,34 +2531,66 @@ impl ElementStorage {
         &mut self,
         index: usize,
         staged: StagedElement,
-    ) -> OwnedElement {
-        match (self, staged) {
-            (Self::Words { items, spec }, StagedElement::Owned(OwnedElement::Word(word))) => {
+    ) -> DisplacedElement {
+        let element = match (&mut self.buffer, staged.payload) {
+            (
+                StorageBuffer::Words { items, spec },
+                StagedPayload::Owned(OwnedElement::Word(word)),
+            ) => {
                 let old = std::mem::replace(&mut items[index], word.into_raw());
                 OwnedElement::word(old, spec.clone())
             }
-            (Self::Aligned(buf), StagedElement::PodBytes(ptr)) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::PodBytes(ptr)) => {
                 buf.replace_bytes(index, ptr);
                 OwnedElement::None
             }
-            (Self::Aligned(buf), StagedElement::Owned(OwnedElement::Aligned(single))) => {
+            (StorageBuffer::Aligned(buf), StagedPayload::Owned(OwnedElement::Aligned(single))) => {
                 buf.replace_with_owned_slot(index, single)
             }
             _ => unreachable!("mismatched StagedElement for replace_staged_infallible"),
+        };
+        let identities = self.replace_identity_batch_infallible(index, staged.identities);
+        debug_assert_eq!(
+            self.com_identities.len(),
+            self.len() * self.effective_com_eq_count()
+        );
+        DisplacedElement {
+            _element: element,
+            _identities: identities,
         }
     }
 
-    pub(crate) fn remove_with_slot(&mut self, index: usize, slot: RemovalSlot) -> OwnedElement {
-        match self {
-            Self::Words { items, spec } => {
+    pub(crate) fn remove_with_slot(
+        &mut self,
+        index: usize,
+        mut slot: RemovalSlot,
+    ) -> DisplacedElement {
+        let element = match &mut self.buffer {
+            StorageBuffer::Words { items, spec } => {
                 let raw = items.remove(index);
                 OwnedElement::word(raw, spec.clone())
             }
-            Self::Aligned(buf) => unsafe { buf.remove_with_slot(index, slot.0) },
+            StorageBuffer::Aligned(buf) => unsafe { buf.remove_with_slot(index, slot.aligned) },
+        };
+        let count = self.effective_com_eq_count();
+        let identities = if count == 0 {
+            ResolvedComIdentities::None
+        } else if count == 1 {
+            ResolvedComIdentities::One(self.com_identities.remove(index))
+        } else {
+            let start = index * count;
+            slot.identities
+                .extend(self.com_identities.drain(start..start + count));
+            ResolvedComIdentities::Many(slot.identities)
+        };
+        debug_assert_eq!(self.com_identities.len(), self.len() * count);
+        DisplacedElement {
+            _element: element,
+            _identities: identities,
         }
     }
 
-    pub(crate) fn pop_with_slot(&mut self, slot: RemovalSlot) -> Option<OwnedElement> {
+    pub(crate) fn pop_with_slot(&mut self, slot: RemovalSlot) -> Option<DisplacedElement> {
         if self.is_empty() {
             None
         } else {
@@ -1995,57 +2599,106 @@ impl ElementStorage {
     }
 
     pub(crate) fn try_pop_owned(&mut self) -> std::result::Result<OwnedElement, HRESULT> {
-        debug_assert!(!self.is_empty());
-        match self {
-            Self::Words { items, spec } => {
-                let raw = items.pop().expect("non-empty word storage");
-                Ok(OwnedElement::word(raw, spec.clone()))
+        let element = match &mut self.buffer {
+            StorageBuffer::Words { items, spec } => {
+                let Some(raw) = items.pop() else {
+                    return Err(E_UNEXPECTED);
+                };
+                OwnedElement::word(raw, spec.clone())
             }
-            Self::Aligned(buf) => unsafe { buf.try_pop_owned() },
+            StorageBuffer::Aligned(buf) => unsafe { buf.try_pop_owned()? },
+        };
+        let count = self.effective_com_eq_count();
+        if count > 0 {
+            let new_len = self.com_identities.len().saturating_sub(count);
+            self.com_identities.truncate(new_len);
         }
+        Ok(element)
     }
 
     pub(crate) fn take_all(&mut self) -> Self {
         let spec = self.spec().clone();
-        let replacement = if spec.is_libffi() {
-            Self::Aligned(AlignedElementBuffer::new(spec))
-        } else {
-            Self::Words {
-                items: Vec::new(),
-                spec,
-            }
+        let track_com_identities = self.track_com_identities;
+        let replacement = Self {
+            buffer: if spec.is_libffi() {
+                StorageBuffer::Aligned(AlignedElementBuffer::new(spec))
+            } else {
+                StorageBuffer::Words {
+                    items: Vec::new(),
+                    spec,
+                }
+            },
+            com_identities: Vec::new(),
+            track_com_identities,
         };
         std::mem::replace(self, replacement)
     }
 
-    /// Clone all stored elements. Never invokes `IUnknown::Release()` on
-    /// failure, making it safe to call while holding a collection mutex.
+    /// Clone all stored elements and (when tracked) their identity sidecar.
+    /// Never invokes `IUnknown::Release()` on failure, making it safe to call
+    /// while holding a collection mutex.
     pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
-        match self {
-            Self::Words { items, spec } => {
-                let mut cloned = Self::Words {
+        self.try_clone_with_tracking(self.track_com_identities)
+    }
+
+    /// Clone all stored elements without copying the COM identity sidecar
+    /// (used for `IIterator<T>` snapshots, which never perform equality lookups).
+    pub(crate) fn try_clone_without_identities(&self) -> std::result::Result<Self, HRESULT> {
+        self.try_clone_with_tracking(false)
+    }
+
+    fn try_clone_with_tracking(
+        &self,
+        track_com_identities: bool,
+    ) -> std::result::Result<Self, HRESULT> {
+        // Clone the COM-free identity sidecar FIRST so failure never drops a
+        // cloned COM-bearing `StorageBuffer` while holding a collection mutex.
+        let mut cloned_identities = if !track_com_identities || self.com_identities.is_empty() {
+            Vec::new()
+        } else {
+            vec_with_capacity(self.com_identities.len())?
+        };
+        if track_com_identities {
+            for slot in &self.com_identities {
+                cloned_identities.push(slot.try_clone()?);
+            }
+        }
+
+        let cloned_buffer = match &self.buffer {
+            StorageBuffer::Words { items, spec } => {
+                let mut cloned = StorageBuffer::Words {
                     items: vec_with_capacity(items.len())?,
                     spec: spec.clone(),
                 };
                 for &raw in items {
                     let copied = unsafe { spec.clone_word(raw)? };
-                    if let Self::Words { items: dst, .. } = &mut cloned {
+                    if let StorageBuffer::Words { items: dst, .. } = &mut cloned {
                         dst.push(copied);
                     }
                 }
-                Ok(cloned)
+                cloned
             }
-            Self::Aligned(buf) => Ok(Self::Aligned(buf.try_clone()?)),
-        }
+            StorageBuffer::Aligned(buf) => StorageBuffer::Aligned(buf.try_clone()?),
+        };
+        Ok(Self {
+            buffer: cloned_buffer,
+            com_identities: cloned_identities,
+            track_com_identities,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn com_identities_len(&self) -> usize {
+        self.com_identities.len()
     }
 
     pub(crate) fn clone_element(&self, index: usize) -> std::result::Result<OwnedElement, HRESULT> {
-        match self {
-            Self::Words { items, spec } => Ok(OwnedElement::word(
+        match &self.buffer {
+            StorageBuffer::Words { items, spec } => Ok(OwnedElement::word(
                 unsafe { spec.clone_word(items[index])? },
                 spec.clone(),
             )),
-            Self::Aligned(buf) => unsafe { buf.clone_element(index) },
+            StorageBuffer::Aligned(buf) => unsafe { buf.clone_element(index) },
         }
     }
 
@@ -2054,13 +2707,33 @@ impl ElementStorage {
         count: usize,
         src: *const u8,
     ) -> std::result::Result<Self, HRESULT> {
+        let com_count = spec.com_eq_field_count();
+        let mut com_identities = if com_count > 0 && count > 0 {
+            let total = count.checked_mul(com_count).ok_or(E_OUTOFMEMORY)?;
+            vec_with_capacity(total)?
+        } else {
+            Vec::new()
+        };
+
         if spec.is_libffi() {
-            return Ok(Self::Aligned(AlignedElementBuffer::from_abi_array(
-                spec, count, src,
-            )?));
+            let buf = AlignedElementBuffer::from_abi_array(spec, count, src)?;
+            if com_count > 0 {
+                for i in 0..buf.len() {
+                    let slot_ptr = buf.slot_ptr(i);
+                    for &offset in buf.spec.com_eq_offsets.iter() {
+                        let raw = slot_ptr.add(offset).cast::<*mut c_void>().read_unaligned();
+                        com_identities.push(ComObjectIdentity::resolve(raw)?);
+                    }
+                }
+            }
+            return Ok(Self {
+                buffer: StorageBuffer::Aligned(buf),
+                com_identities,
+                track_com_identities: true,
+            });
         }
         let stride = spec.element_size();
-        let mut storage = Self::Words {
+        let mut buffer = StorageBuffer::Words {
             items: vec_with_capacity(count)?,
             spec: spec.clone(),
         };
@@ -2076,7 +2749,7 @@ impl ElementStorage {
                     );
                     word
                 }
-                Some(WordKind::HString | WordKind::Object) => {
+                Some(WordKind::HString | WordKind::Object | WordKind::RawObject) => {
                     slot.cast::<*mut c_void>().read_unaligned() as usize
                 }
                 Some(WordKind::EmptyOnly) | None => {
@@ -2084,11 +2757,18 @@ impl ElementStorage {
                 }
             };
             let stored = spec.store_abi_word(raw)?;
-            if let Self::Words { items, .. } = &mut storage {
+            if let StorageBuffer::Words { items, .. } = &mut buffer {
                 items.push(stored);
             }
+            if com_count > 0 {
+                com_identities.push(ComObjectIdentity::resolve(stored as *mut c_void)?);
+            }
         }
-        Ok(storage)
+        Ok(Self {
+            buffer,
+            com_identities,
+            track_com_identities: true,
+        })
     }
 
     pub(crate) unsafe fn write_out(
@@ -2096,9 +2776,9 @@ impl ElementStorage {
         index: usize,
         dst: *mut u8,
     ) -> std::result::Result<(), HRESULT> {
-        match self {
-            Self::Words { items, spec } => spec.write_word_out(items[index], dst),
-            Self::Aligned(buf) => buf.write_out(index, dst),
+        match &self.buffer {
+            StorageBuffer::Words { items, spec } => spec.write_word_out(items[index], dst),
+            StorageBuffer::Aligned(buf) => buf.write_out(index, dst),
         }
     }
 
@@ -2108,8 +2788,8 @@ impl ElementStorage {
         count: usize,
         dst: *mut u8,
     ) -> std::result::Result<(), HRESULT> {
-        match self {
-            Self::Words { items, spec } => {
+        match &self.buffer {
+            StorageBuffer::Words { items, spec } => {
                 if count == 0 {
                     return Ok(());
                 }
@@ -2117,12 +2797,12 @@ impl ElementStorage {
                 for (offset, &raw) in items[start..start + count].iter().enumerate() {
                     if let Err(hr) = spec.write_word_out(raw, dst.add(offset * stride)) {
                         for prev in (0..offset).rev() {
-                            if spec.is_hstring() {
+                            if spec.is_hstring() || spec.is_object() {
                                 let prev_raw = dst
                                     .add(prev * stride)
                                     .cast::<*mut c_void>()
                                     .read_unaligned();
-                                delete_hstring_raw(prev_raw);
+                                spec.release_word(prev_raw as usize);
                             }
                         }
                         std::ptr::write_bytes(dst, 0, count * stride);
@@ -2131,16 +2811,143 @@ impl ElementStorage {
                 }
                 Ok(())
             }
-            Self::Aligned(buf) => buf.write_many_out(start, count, dst),
+            StorageBuffer::Aligned(buf) => buf.write_many_out(start, count, dst),
         }
     }
 
-    pub(crate) unsafe fn position(&self, needle: BorrowedItem) -> Option<usize> {
-        match (self, needle) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => items
-                .iter()
-                .position(|&stored| spec.words_equal(stored, word)),
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => buf.position(ptr),
+    /// Pure in-memory lookup that reuses already-cached `ComObjectIdentity`
+    /// entries whenever every non-null COM field in `needle` already appears as
+    /// an exact raw pointer in `self.com_identities` (zero COM vtable calls,
+    /// exact lowest-index semantics).
+    ///
+    /// Returns:
+    /// - `Some(Some(idx))`: definitively found at lowest index `idx`,
+    /// - `Some(None)`: definitively not present,
+    /// - `None`: at least one non-null COM field of `needle` is not currently
+    ///   stored as an exact raw pointer and must be resolved outside the lock.
+    pub(crate) unsafe fn try_position_cached(&self, needle: BorrowedItem) -> Option<Option<usize>> {
+        if self.is_empty() {
+            return Some(None);
+        }
+        match (&self.buffer, needle) {
+            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
+                if self.effective_com_eq_count() == 0 {
+                    return Some(
+                        items
+                            .iter()
+                            .position(|&stored| spec.words_equal(stored, word)),
+                    );
+                }
+                debug_assert_eq!(self.com_identities.len(), items.len());
+                let cached_id = if word == 0 {
+                    &ComObjectIdentity::NULL
+                } else {
+                    self.com_identities.iter().find(|id| id.raw_ptr == word)?
+                };
+                Some(
+                    self.com_identities
+                        .iter()
+                        .position(|stored| stored.equal(cached_id)),
+                )
+            }
+            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+                let count = self.effective_com_eq_count();
+                if count == 0 {
+                    return Some(buf.position(ptr));
+                }
+                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
+                if count == 1 {
+                    let raw = ptr
+                        .add(buf.spec.com_eq_offsets[0])
+                        .cast::<*mut c_void>()
+                        .read_unaligned() as usize;
+                    let cached_id = if raw == 0 {
+                        &ComObjectIdentity::NULL
+                    } else {
+                        self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                    };
+                    for i in 0..buf.len() {
+                        let stored_ids = &self.com_identities[i..i + 1];
+                        if buf.spec.bytes_equal_with_identities(
+                            buf.as_slice(i),
+                            stored_ids,
+                            needle_slice,
+                            std::slice::from_ref(cached_id),
+                        ) {
+                            return Some(Some(i));
+                        }
+                    }
+                    return Some(None);
+                }
+                let mut cached_ids: Vec<&ComObjectIdentity> = Vec::new();
+                cached_ids.try_reserve_exact(count).ok()?;
+                for &offset in buf.spec.com_eq_offsets.iter() {
+                    let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
+                    let cached_id = if raw == 0 {
+                        &ComObjectIdentity::NULL
+                    } else {
+                        self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                    };
+                    cached_ids.push(cached_id);
+                }
+                for i in 0..buf.len() {
+                    let stored_ids = &self.com_identities[i * count..(i + 1) * count];
+                    if buf.spec.bytes_equal_with_identity_refs(
+                        buf.as_slice(i),
+                        stored_ids,
+                        needle_slice,
+                        &cached_ids,
+                    ) {
+                        return Some(Some(i));
+                    }
+                }
+                Some(None)
+            }
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::try_position_cached"),
+        }
+    }
+
+    /// Pure in-memory lookup using eagerly pre-resolved sidecar identities and
+    /// a pre-resolved [`NeedleRef`] (zero COM vtable calls, lock-safe).
+    pub(crate) unsafe fn position(&self, needle: NeedleRef<'_>) -> Option<usize> {
+        match (&self.buffer, needle.item) {
+            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
+                if self.effective_com_eq_count() > 0 {
+                    let [needle_id] = needle.com_identities else {
+                        return None;
+                    };
+                    debug_assert_eq!(self.com_identities.len(), items.len());
+                    self.com_identities
+                        .iter()
+                        .position(|stored| stored.equal(needle_id))
+                } else {
+                    items
+                        .iter()
+                        .position(|&stored| spec.words_equal(stored, word))
+                }
+            }
+            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+                let count = self.effective_com_eq_count();
+                if count == 0 {
+                    return buf.position(ptr);
+                }
+                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
+                if needle.com_identities.len() != count {
+                    return None;
+                }
+                for i in 0..buf.len() {
+                    let stored_ids = &self.com_identities[i * count..(i + 1) * count];
+                    if buf.spec.bytes_equal_with_identities(
+                        buf.as_slice(i),
+                        stored_ids,
+                        needle_slice,
+                        needle.com_identities,
+                    ) {
+                        return Some(i);
+                    }
+                }
+                None
+            }
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::position"),
         }
     }
@@ -2154,9 +2961,11 @@ impl ElementStorage {
         needle: BorrowedItem,
         state: &std::collections::hash_map::RandomState,
     ) -> Option<u64> {
-        match (self, needle) {
-            (Self::Words { spec, .. }, BorrowedItem::Word(word)) => spec.hash_word(word, state),
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+        match (&self.buffer, needle) {
+            (StorageBuffer::Words { spec, .. }, BorrowedItem::Word(word)) => {
+                spec.hash_word(word, state)
+            }
+            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
                 let slice = std::slice::from_raw_parts(ptr, buf.stride());
                 buf.spec.hash_bytes(slice, state)
             }
@@ -2169,57 +2978,148 @@ impl ElementStorage {
         index: usize,
         state: &std::collections::hash_map::RandomState,
     ) -> Option<u64> {
-        match self {
-            Self::Words { items, spec } => spec.hash_word(items[index], state),
-            Self::Aligned(buf) => buf.spec.hash_bytes(buf.as_slice(index), state),
+        match &self.buffer {
+            StorageBuffer::Words { items, spec } => spec.hash_word(items[index], state),
+            StorageBuffer::Aligned(buf) => buf.spec.hash_bytes(buf.as_slice(index), state),
         }
     }
 
+    /// Pure in-memory key comparison used only by `MapKeyIndex::find` (which is
+    /// disabled whenever `spec.com_eq_field_count() > 0`).
     pub(crate) unsafe fn key_equals_at(&self, index: usize, needle: BorrowedItem) -> bool {
-        match (self, needle) {
-            (Self::Words { items, spec }, BorrowedItem::Word(word)) => {
+        debug_assert_eq!(self.spec().com_eq_field_count(), 0);
+        match (&self.buffer, needle) {
+            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
                 spec.words_equal(items[index], word)
             }
-            (Self::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
                 let slice = std::slice::from_raw_parts(ptr, buf.stride());
                 buf.spec.bytes_equal(buf.as_slice(index), slice)
             }
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::key_equals_at"),
         }
     }
-
-    pub(crate) unsafe fn find_map_key(&self, needle: BorrowedItem) -> Option<usize> {
-        if let (Self::Words { items, spec }, BorrowedItem::Word(word)) = (self, needle)
-            && spec.is_object()
-            && let Some(search) = boxed_hstring(word)
-        {
-            return items
-                .iter()
-                .position(|&stored| boxed_hstring(stored).is_some_and(|value| value == search));
-        }
-        self.position(needle)
-    }
 }
 
-impl Drop for ElementStorage {
-    fn drop(&mut self) {
-        if let Self::Words { items, spec } = self {
-            for &raw in items.iter() {
-                unsafe { spec.release_word(raw) };
-            }
-            items.clear();
-        }
-    }
-}
-
-unsafe fn boxed_hstring(raw: usize) -> Option<HSTRING> {
-    if raw == 0 {
+/// Query a non-null COM pointer for its canonical `IUnknown` identity interface.
+///
+/// Panic-free: returns `None` if `raw` is null or if `QueryInterface(IID_IUnknown)`
+/// fails or returns a null interface pointer.
+unsafe fn query_canonical_iunknown(raw: *mut c_void) -> Option<IUnknown> {
+    if raw.is_null() {
         return None;
     }
-    let ptr = raw as *mut c_void;
-    let object = IUnknown::from_raw_borrowed(&ptr)?;
-    let value: windows::Foundation::IPropertyValue = object.cast().ok()?;
-    value.GetString().ok()
+    let borrowed = IUnknown::from_raw_borrowed(&raw)?;
+    let mut unk = std::ptr::null_mut();
+    let hr = borrowed.query(&IUnknown::IID, &mut unk);
+    if hr.is_ok() && !unk.is_null() {
+        Some(IUnknown::from_raw(unk))
+    } else {
+        None
+    }
+}
+
+/// Extract the `HSTRING` payload when `raw` is a non-null COM object
+/// implementing `IPropertyValue` with `PropertyType::String`.
+///
+/// Panic-free and free of `windows_core::Error` / TLS `IErrorInfo` side effects:
+/// uses raw `QueryInterface` and `IPropertyValue_Vtbl` calls so failed probes
+/// never invoke `RoOriginateErrorW` / `GetErrorInfo`.
+unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
+    if raw.is_null() {
+        return None;
+    }
+    let object = IUnknown::from_raw_borrowed(&raw)?;
+    let mut pv_raw = std::ptr::null_mut();
+    let hr = object.query(&windows::Foundation::IPropertyValue::IID, &mut pv_raw);
+    if hr.is_err() || pv_raw.is_null() {
+        return None;
+    }
+    let _pv_guard = IUnknown::from_raw(pv_raw);
+    let vtbl = &**(pv_raw as *const *const windows::Foundation::IPropertyValue_Vtbl);
+    let mut prop_type = windows::Foundation::PropertyType::Empty;
+    if (vtbl.Type)(pv_raw, &mut prop_type).is_err()
+        || prop_type != windows::Foundation::PropertyType::String
+    {
+        return None;
+    }
+    let mut hstr_raw = std::ptr::null_mut();
+    if (vtbl.GetString)(pv_raw, &mut hstr_raw).is_err() {
+        return None;
+    }
+    Some(std::mem::transmute::<*mut c_void, HSTRING>(hstr_raw))
+}
+
+thread_local! {
+    static ACTIVE_COM_PROBES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ActiveComProbeGuard {
+    raw: usize,
+}
+
+impl ActiveComProbeGuard {
+    fn enter(raw: usize) -> std::result::Result<Self, HRESULT> {
+        let entered = ACTIVE_COM_PROBES.try_with(|probes| {
+            let Ok(mut list) = probes.try_borrow_mut() else {
+                return Err(crate::com_helpers::E_FAIL);
+            };
+            if list.contains(&raw) {
+                return Err(crate::com_helpers::E_FAIL);
+            }
+            list.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+            list.push(raw);
+            Ok(())
+        });
+        match entered {
+            Ok(Ok(())) => Ok(Self { raw }),
+            Ok(Err(hr)) => Err(hr),
+            Err(_) => Err(crate::com_helpers::E_FAIL),
+        }
+    }
+}
+
+impl Drop for ActiveComProbeGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_COM_PROBES.try_with(|probes| {
+            if let Ok(mut list) = probes.try_borrow_mut()
+                && let Some(pos) = list.iter().rposition(|&entry| entry == self.raw)
+            {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
+/// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)
+/// elements, map keys, and COM-pointer struct fields:
+///
+/// 1. Fast path: identical raw pointers (including both null) are equal.
+/// 2. Null mismatch: null and non-null are never equal.
+/// 3. Canonical COM `IUnknown` identity: two distinct interface pointers or
+///    tear-offs to the same WinRT object compare equal when `QueryInterface`
+///    for `IID_IUnknown` returns the same canonical identity pointer.
+/// 4. Explicit boxed `IPropertyValue` string equivalence: two distinct
+///    `IPropertyValue` objects whose `Type()` is `PropertyType::String` compare
+///    equal when their `HSTRING` payloads are equal (supporting XAML
+///    `ResourceDictionary` `IMap<Object, Object>` string-key lookups).
+///
+/// Panic-free even if `QueryInterface` or `IPropertyValue` methods fail.
+pub(crate) unsafe fn com_objects_equal(left: *mut c_void, right: *mut c_void) -> bool {
+    if left == right {
+        return true;
+    }
+    if left.is_null() || right.is_null() {
+        return false;
+    }
+    let Ok(left_id) = ComObjectIdentity::resolve(left) else {
+        return false;
+    };
+    let Ok(right_id) = ComObjectIdentity::resolve(right) else {
+        return false;
+    };
+    left_id.equal(&right_id)
 }
 
 // ======================================================================
@@ -2729,5 +3629,146 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn com_objects_equal_enforces_canonical_iunknown_boxed_string_and_qi_failure_safety() {
+        use crate::com_helpers::E_FAIL;
+        use windows::Foundation::{IStringable, PropertyValue, Uri};
+
+        crate::test_apartment::initialize_mta();
+
+        // 1. Null and identical-pointer fast paths.
+        assert!(unsafe { com_objects_equal(std::ptr::null_mut(), std::ptr::null_mut()) });
+
+        let uri_a = Uri::CreateUri(windows_core::h!("https://example.com/same")).unwrap();
+        let uri_b = Uri::CreateUri(windows_core::h!("https://example.com/same")).unwrap();
+        let stringable_a: IStringable = uri_a.cast().unwrap();
+        assert_ne!(
+            uri_a.as_raw(),
+            stringable_a.as_raw(),
+            "Uri default interface and IStringable should have distinct raw pointers"
+        );
+
+        assert!(!unsafe { com_objects_equal(uri_a.as_raw(), std::ptr::null_mut()) });
+        assert!(!unsafe { com_objects_equal(std::ptr::null_mut(), uri_a.as_raw()) });
+        assert!(unsafe { com_objects_equal(uri_a.as_raw(), uri_a.as_raw()) });
+
+        // 2. Canonical COM IUnknown identity: distinct interfaces on the same Uri match.
+        assert!(unsafe { com_objects_equal(uri_a.as_raw(), stringable_a.as_raw()) });
+        assert!(unsafe { com_objects_equal(stringable_a.as_raw(), uri_a.as_raw()) });
+
+        // Distinct WinRT objects with identical state do NOT compare equal.
+        assert!(!unsafe { com_objects_equal(uri_a.as_raw(), uri_b.as_raw()) });
+
+        // 3. Explicit boxed IPropertyValue string equivalence (PropertyType::String only).
+        let box_s1 = PropertyValue::CreateString(windows_core::h!("resource-key")).unwrap();
+        let box_s2 = PropertyValue::CreateString(windows_core::h!("resource-key")).unwrap();
+        let box_s3 = PropertyValue::CreateString(windows_core::h!("other-key")).unwrap();
+        let box_empty1 = PropertyValue::CreateString(windows_core::h!("")).unwrap();
+        let box_empty2 = PropertyValue::CreateString(windows_core::h!("")).unwrap();
+        assert_ne!(box_s1.as_raw(), box_s2.as_raw());
+        assert!(unsafe { com_objects_equal(box_s1.as_raw(), box_s2.as_raw()) });
+        assert!(!unsafe { com_objects_equal(box_s1.as_raw(), box_s3.as_raw()) });
+        assert!(unsafe { com_objects_equal(box_empty1.as_raw(), box_empty2.as_raw()) });
+        assert!(!unsafe { com_objects_equal(box_empty1.as_raw(), std::ptr::null_mut()) });
+        assert!(!unsafe { com_objects_equal(box_s1.as_raw(), uri_a.as_raw()) });
+
+        // Non-string IPropertyValue instances compare only by canonical COM identity.
+        let box_i1 = PropertyValue::CreateInt32(42).unwrap();
+        let box_i2 = PropertyValue::CreateInt32(42).unwrap();
+        assert_ne!(box_i1.as_raw(), box_i2.as_raw());
+        assert!(!unsafe { com_objects_equal(box_i1.as_raw(), box_i2.as_raw()) });
+        assert!(unsafe { com_objects_equal(box_i1.as_raw(), box_i1.as_raw()) });
+
+        // 4. Panic-free behavior when QueryInterface fails or returns S_OK with null *ppv.
+        #[repr(C)]
+        struct BrokenVtbl {
+            qi: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+            add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct BrokenCom {
+            vtbl: *const BrokenVtbl,
+        }
+        unsafe extern "system" fn qi_fail(
+            _: *mut c_void,
+            _: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if !ppv.is_null() {
+                *ppv = std::ptr::null_mut();
+            }
+            E_FAIL
+        }
+        unsafe extern "system" fn qi_ok_null(
+            _: *mut c_void,
+            _: *const GUID,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if !ppv.is_null() {
+                *ppv = std::ptr::null_mut();
+            }
+            crate::com_helpers::S_OK
+        }
+        unsafe extern "system" fn noop_ref(_: *mut c_void) -> u32 {
+            1
+        }
+        static FAIL_VTBL: BrokenVtbl = BrokenVtbl {
+            qi: qi_fail,
+            add_ref: noop_ref,
+            release: noop_ref,
+        };
+        static NULL_VTBL: BrokenVtbl = BrokenVtbl {
+            qi: qi_ok_null,
+            add_ref: noop_ref,
+            release: noop_ref,
+        };
+        let mut broken_fail = BrokenCom { vtbl: &FAIL_VTBL };
+        let mut broken_null = BrokenCom { vtbl: &NULL_VTBL };
+        let fail_ptr = (&mut broken_fail as *mut BrokenCom).cast::<c_void>();
+        let null_ptr = (&mut broken_null as *mut BrokenCom).cast::<c_void>();
+        assert!(unsafe { com_objects_equal(fail_ptr, fail_ptr) });
+        assert!(!unsafe { com_objects_equal(fail_ptr, null_ptr) });
+        assert!(!unsafe { com_objects_equal(fail_ptr, box_s1.as_raw()) });
+        assert!(!unsafe { com_objects_equal(null_ptr, uri_a.as_raw()) });
+
+        // 5. Struct COM fields (`EqFieldKind::ComPointer`) share the exact same contract,
+        //    and COM key types are explicitly excluded from MapKeyIndex.
+        let table = MetadataTable::new();
+        let tagged = table.struct_type("Test.TaggedObject", &[table.object(), table.i32_type()]);
+        let tagged_plan = ElementPlan::new(&tagged).unwrap();
+        assert!(
+            !ElementPlan::new(&table.object())
+                .unwrap()
+                .spec()
+                .supports_map_hash_index()
+        );
+        assert!(
+            !ElementPlan::new(&table.interface(IStringable::IID))
+                .unwrap()
+                .spec()
+                .supports_map_hash_index()
+        );
+        assert!(!tagged_plan.spec().supports_map_hash_index());
+
+        let pack = |ptr: *mut c_void, tag: i32| {
+            let mut bytes = vec![0u8; tagged.size_of()];
+            bytes[..size_of::<*mut c_void>()].copy_from_slice(&(ptr as usize).to_ne_bytes());
+            let tag_off = tagged.field_offset(1);
+            bytes[tag_off..tag_off + 4].copy_from_slice(&tag.to_ne_bytes());
+            bytes
+        };
+        let left = pack(uri_a.as_raw(), 7);
+        let right_same_obj = pack(stringable_a.as_raw(), 7);
+        let right_diff_tag = pack(stringable_a.as_raw(), 8);
+        let right_diff_obj = pack(uri_b.as_raw(), 7);
+        assert!(unsafe { tagged_plan.spec().bytes_equal(&left, &right_same_obj) });
+        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_tag) });
+        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_obj) });
+        let left_box = pack(box_s1.as_raw(), 3);
+        let right_box = pack(box_s2.as_raw(), 3);
+        assert!(unsafe { tagged_plan.spec().bytes_equal(&left_box, &right_box) });
     }
 }

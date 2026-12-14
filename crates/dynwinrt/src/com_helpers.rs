@@ -31,6 +31,7 @@ pub(crate) const E_NOINTERFACE: HRESULT = HRESULT(0x80004002u32 as i32);
 pub(crate) const E_NOTIMPL: HRESULT = HRESULT(0x80004001u32 as i32);
 pub(crate) const E_FAIL: HRESULT = HRESULT(0x80004005u32 as i32);
 pub(crate) const E_POINTER: HRESULT = HRESULT(0x80004003u32 as i32);
+pub(crate) const E_UNEXPECTED: HRESULT = HRESULT(0x8000FFFFu32 as i32);
 pub(crate) const E_OUTOFMEMORY: HRESULT = HRESULT(0x8007000Eu32 as i32);
 pub(crate) const S_OK: HRESULT = HRESULT(0);
 
@@ -39,24 +40,28 @@ pub(crate) const S_OK: HRESULT = HRESULT(0);
 // ======================================================================
 
 /// Store a COM pointer as usize, AddRef'ing it.
-pub(crate) unsafe fn com_to_usize(raw: *mut c_void) -> usize {
+pub(crate) unsafe fn com_to_usize(raw: *mut c_void) -> Result<usize, HRESULT> {
     if !raw.is_null() {
-        let borrowed = IUnknown::from_raw_borrowed(&raw).unwrap();
+        let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
+            return Err(E_UNEXPECTED);
+        };
         let cloned = borrowed.clone(); // AddRef
         std::mem::forget(cloned); // don't Release
     }
-    raw as usize
+    Ok(raw as usize)
 }
 
 /// Read a stored COM usize for output: AddRef before handing out.
-pub(crate) unsafe fn com_usize_addref_out(raw: usize) -> *mut c_void {
+pub(crate) unsafe fn com_usize_addref_out(raw: usize) -> Result<*mut c_void, HRESULT> {
     if raw != 0 {
         let ptr = raw as *mut c_void;
-        let borrowed = IUnknown::from_raw_borrowed(&ptr).unwrap();
+        let Some(borrowed) = IUnknown::from_raw_borrowed(&ptr) else {
+            return Err(E_UNEXPECTED);
+        };
         let cloned = borrowed.clone(); // AddRef
         std::mem::forget(cloned); // caller owns the ref
     }
-    raw as *mut c_void
+    Ok(raw as *mut c_void)
 }
 
 /// Release a COM pointer stored as usize. No-op if null/zero.
@@ -78,11 +83,11 @@ macro_rules! inspectable_stubs {
         $(
             paste::paste! {
                 unsafe extern "system" fn [<get_iids_ $suffix>](
-                    _this: *mut ::core::ffi::c_void,
+                    this: *mut ::core::ffi::c_void,
                     count: *mut u32,
                     iids: *mut *mut ::windows_core::GUID,
                 ) -> ::windows_core::HRESULT {
-                    if count.is_null() || iids.is_null() {
+                    if this.is_null() || count.is_null() || iids.is_null() {
                         return $crate::com_helpers::E_POINTER;
                     }
                     *count = 0;
@@ -91,10 +96,10 @@ macro_rules! inspectable_stubs {
                 }
 
                 unsafe extern "system" fn [<get_runtime_class_name_ $suffix>](
-                    _this: *mut ::core::ffi::c_void,
+                    this: *mut ::core::ffi::c_void,
                     name: *mut *mut ::core::ffi::c_void,
                 ) -> ::windows_core::HRESULT {
-                    if name.is_null() {
+                    if this.is_null() || name.is_null() {
                         return $crate::com_helpers::E_POINTER;
                     }
                     *name = ::std::ptr::null_mut();
@@ -102,10 +107,10 @@ macro_rules! inspectable_stubs {
                 }
 
                 unsafe extern "system" fn [<get_trust_level_ $suffix>](
-                    _this: *mut ::core::ffi::c_void,
+                    this: *mut ::core::ffi::c_void,
                     level: *mut i32,
                 ) -> ::windows_core::HRESULT {
-                    if level.is_null() {
+                    if this.is_null() || level.is_null() {
                         return $crate::com_helpers::E_POINTER;
                     }
                     *level = 0; // BaseTrust
@@ -171,14 +176,26 @@ macro_rules! quad_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 Self::qi_impl(Self::[<from_ $first_suffix _ptr>](this), this, iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $first_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $first_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $first_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $first_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -194,15 +211,27 @@ macro_rules! quad_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 let me = Self::[<from_ $second_suffix _ptr>](this);
                 Self::qi_impl(me, Self::[<as_ $first_suffix _ptr>](me as *const Self), iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $second_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $second_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $second_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $second_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -219,15 +248,27 @@ macro_rules! quad_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 let me = Self::[<from_ $third_suffix _ptr>](this);
                 Self::qi_impl(me, Self::[<as_ $first_suffix _ptr>](me as *const Self), iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $third_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $third_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $third_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $third_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -244,15 +285,27 @@ macro_rules! quad_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 let me = Self::[<from_ $fourth_suffix _ptr>](this);
                 Self::qi_impl(me, Self::[<as_ $first_suffix _ptr>](me as *const Self), iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $fourth_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $fourth_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $fourth_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $fourth_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -270,8 +323,11 @@ macro_rules! quad_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
                 if iid.is_null() || ppv.is_null() {
-                    return ::windows_core::HRESULT(-2147467261); // E_INVALIDARG
+                    return $crate::com_helpers::E_POINTER;
                 }
                 let iid = &*iid;
                 let is_agile = ($agile_expr)(me);
@@ -354,14 +410,26 @@ macro_rules! dual_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 Self::qi_impl(Self::[<from_ $first_suffix _ptr>](this), this, iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $first_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $first_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $first_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $first_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -377,15 +445,27 @@ macro_rules! dual_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return $crate::com_helpers::E_POINTER;
+                }
                 let me = Self::[<from_ $second_suffix _ptr>](this);
                 Self::qi_impl(me, Self::[<as_ $first_suffix _ptr>](me as *const Self), iid, ppv)
             }
 
             unsafe extern "system" fn [<add_ref_ $second_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 Self::[<from_ $second_suffix _ptr>](this).ref_count.add_ref()
             }
 
             unsafe extern "system" fn [<release_ $second_suffix>](this: *mut ::core::ffi::c_void) -> u32 {
+                if this.is_null() {
+                    return 0;
+                }
                 let me = Self::[<from_ $second_suffix _ptr>](this);
                 let remaining = me.ref_count.release();
                 if remaining == 0 {
@@ -403,8 +483,11 @@ macro_rules! dual_vtable_com {
                 iid: *const ::windows_core::GUID,
                 ppv: *mut *mut ::core::ffi::c_void,
             ) -> ::windows_core::HRESULT {
+                if !ppv.is_null() {
+                    *ppv = ::std::ptr::null_mut();
+                }
                 if iid.is_null() || ppv.is_null() {
-                    return ::windows_core::HRESULT(-2147467261); // E_INVALIDARG
+                    return $crate::com_helpers::E_POINTER;
                 }
                 let iid = &*iid;
                 let is_agile = ($agile_expr)(me);
@@ -449,8 +532,11 @@ macro_rules! single_vtable_com {
             iid: *const ::windows_core::GUID,
             ppv: *mut *mut ::core::ffi::c_void,
         ) -> ::windows_core::HRESULT {
-            if iid.is_null() || ppv.is_null() {
-                return ::windows_core::HRESULT(-2147467261);
+            if !ppv.is_null() {
+                *ppv = ::std::ptr::null_mut();
+            }
+            if this.is_null() || iid.is_null() || ppv.is_null() {
+                return $crate::com_helpers::E_POINTER;
             }
             let iid = &*iid;
             let me = &*(this as *const Self);
@@ -473,11 +559,17 @@ macro_rules! single_vtable_com {
         }
 
         unsafe extern "system" fn add_ref(this: *mut ::core::ffi::c_void) -> u32 {
+            if this.is_null() {
+                return 0;
+            }
             let me = &*(this as *const Self);
             me.ref_count.add_ref()
         }
 
         unsafe extern "system" fn release(this: *mut ::core::ffi::c_void) -> u32 {
+            if this.is_null() {
+                return 0;
+            }
             let me = &*(this as *const Self);
             let remaining = me.ref_count.release();
             if remaining == 0 {

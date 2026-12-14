@@ -46,8 +46,8 @@ impl AlignedRawBuffer {
                     "invalid array element alignment",
                 ))
             })?;
-            let ptr = NonNull::new(std::ptr::without_provenance_mut(align))
-                .expect("alignment is non-zero");
+            // Safety: `align >= 1` guarantees a non-null dangling pointer.
+            let ptr = unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(align)) };
             return Ok(Self { ptr, layout });
         }
         let layout = Layout::from_size_align(bytes.len(), align).map_err(|_| {
@@ -86,8 +86,8 @@ impl AlignedRawBuffer {
                     )));
                 }
             };
-            let ptr = NonNull::new(std::ptr::without_provenance_mut(align))
-                .expect("alignment is non-zero");
+            // Safety: `align >= 1` guarantees a non-null dangling pointer.
+            let ptr = unsafe { NonNull::new_unchecked(std::ptr::without_provenance_mut(align)) };
             return Ok(Ok(Self { ptr, layout }));
         }
         let layout = match Layout::from_size_align(byte_len, align) {
@@ -344,11 +344,8 @@ fn has_struct_non_blittable_fields(handle: &TypeHandle) -> bool {
     false
 }
 
-/// Release non-blittable fields inside a struct stored in a raw buffer.
-/// Recursively handles nested structs. Does NOT free the buffer itself.
-unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
-    let count = handle.field_count();
-    for i in 0..count {
+unsafe fn release_struct_fields_prefix(handle: &TypeHandle, ptr: *const u8, field_limit: usize) {
+    for i in (0..field_limit).rev() {
         let kind = handle.table().field_kind(handle.kind(), i);
         if !kind.needs_drop_recursive() {
             continue;
@@ -378,9 +375,19 @@ unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
     }
 }
 
+/// Release non-blittable fields inside a struct stored in a raw buffer.
+/// Recursively handles nested structs. Does NOT free the buffer itself.
+unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
+    unsafe { release_struct_fields_prefix(handle, ptr, handle.field_count()) };
+}
+
 /// Duplicate non-blittable fields inside a struct in a raw buffer (after memcpy).
-/// Recursively handles nested structs.
-unsafe fn duplicate_struct_fields(handle: &TypeHandle, ptr: *mut u8) {
+/// Recursively handles nested structs. On failure at field `i`, releases all
+/// already-duplicated fields `0..i` of this element before returning `Err`.
+unsafe fn duplicate_struct_fields(
+    handle: &TypeHandle,
+    ptr: *mut u8,
+) -> std::result::Result<(), windows_core::HRESULT> {
     let count = handle.field_count();
     for i in 0..count {
         let kind = handle.table().field_kind(handle.kind(), i);
@@ -388,7 +395,7 @@ unsafe fn duplicate_struct_fields(handle: &TypeHandle, ptr: *mut u8) {
             continue;
         }
         let offset = handle.field_offset(i);
-        unsafe {
+        let step: std::result::Result<(), windows_core::HRESULT> = unsafe {
             match kind {
                 TypeKind::HString => {
                     let raw = *(ptr.add(offset) as *const *mut c_void);
@@ -398,22 +405,35 @@ unsafe fn duplicate_struct_fields(handle: &TypeHandle, ptr: *mut u8) {
                         let cloned: *mut c_void = std::mem::transmute(hstr.clone());
                         (ptr.add(offset) as *mut *mut c_void).write(cloned);
                     }
+                    Ok(())
                 }
                 kind if kind.is_com_pointer() => {
                     let raw = *(ptr.add(offset) as *const *mut c_void);
                     if !raw.is_null() {
-                        let obj = IUnknown::from_raw_borrowed(&raw).unwrap().clone();
-                        (ptr.add(offset) as *mut *mut c_void).write(obj.into_raw());
+                        match crate::com_helpers::com_to_usize(raw) {
+                            Ok(cloned) => {
+                                (ptr.add(offset) as *mut *mut c_void).write(cloned as *mut c_void);
+                                Ok(())
+                            }
+                            Err(hr) => Err(hr),
+                        }
+                    } else {
+                        Ok(())
                     }
                 }
                 TypeKind::Struct(_) => {
                     let field_handle = handle.field_type(i);
-                    duplicate_struct_fields(&field_handle, ptr.add(offset));
+                    duplicate_struct_fields(&field_handle, ptr.add(offset))
                 }
-                _ => {}
+                _ => Ok(()),
             }
+        };
+        if let Err(hr) = step {
+            unsafe { release_struct_fields_prefix(handle, ptr, i) };
+            return Err(hr);
         }
     }
+    Ok(())
 }
 
 /// How the array data is stored.
@@ -821,7 +841,7 @@ impl ArrayData {
                 "array byte length overflows usize",
             ))
         })?;
-        let buffer = AlignedRawBuffer::alloc_with(
+        let Ok(buffer) = AlignedRawBuffer::alloc_with(
             byte_len,
             element_type.align_of(),
             |dst, count| -> std::result::Result<(), std::convert::Infallible> {
@@ -831,8 +851,8 @@ impl ArrayData {
                 }
                 Ok(())
             },
-        )
-        .unwrap()?;
+        );
+        let buffer = buffer?;
         let owner = Arc::new(buffer);
         let ptr = owner.as_ptr();
         Ok(ArrayData {
@@ -962,7 +982,7 @@ impl ArrayData {
                         ),
                     ));
                 }
-                let copied = AlignedRawBuffer::alloc_with(
+                let Ok(copied) = AlignedRawBuffer::alloc_with(
                     byte_len,
                     align,
                     |dst, count| -> std::result::Result<(), std::convert::Infallible> {
@@ -972,8 +992,8 @@ impl ArrayData {
                         }
                         Ok(())
                     },
-                )
-                .unwrap()?;
+                );
+                let copied = copied?;
                 let owner: Arc<dyn RawArrayBacking> = Arc::new(copied);
                 let out_ptr = owner.as_ptr();
                 Ok(RawArrayLease {
@@ -1024,20 +1044,22 @@ impl ArrayData {
             }
             return Self::empty(element_type);
         }
-        if !data_ptr.is_null() && is_strictly_blittable(&element_type) {
+        if let Some(non_null) = NonNull::new(data_ptr.cast::<u8>())
+            && is_strictly_blittable(&element_type)
+        {
             let elem_size = element_type.element_size();
             let align = element_type.align_of().max(1);
+            let raw_ptr = non_null.as_ptr();
             if elem_size > 0
-                && (data_ptr as usize).is_multiple_of(align)
+                && (raw_ptr as usize).is_multiple_of(align)
                 && let Some(byte_len) = len.checked_mul(elem_size)
                 && byte_len <= isize::MAX as usize
             {
-                let raw_ptr = data_ptr.cast::<u8>();
                 unsafe {
                     normalize_bool_bytes_raw(&element_type, raw_ptr, len);
                 }
                 let owner: Arc<dyn RawArrayBacking> = Arc::new(CoTaskMemBacking {
-                    ptr: NonNull::new(raw_ptr).expect("checked non-null"),
+                    ptr: non_null,
                     byte_len,
                     alignment: align,
                 });
@@ -1169,7 +1191,14 @@ impl ArrayData {
         match &self.buffer {
             ArrayBuffer::Values(v) => Ok(v[index].clone()),
             ArrayBuffer::Raw { ptr, .. } => self.get_from_raw(index, *ptr),
-            ArrayBuffer::CoTaskMem { ptr, .. } => self.get_from_raw(index, *ptr as *const u8),
+            ArrayBuffer::CoTaskMem { ptr, .. } => {
+                if ptr.is_null() {
+                    return Err(crate::result::Error::WindowsError(
+                        windows_core::Error::from_hresult(crate::com_helpers::E_POINTER),
+                    ));
+                }
+                self.get_from_raw(index, *ptr as *const u8)
+            }
         }
     }
 
@@ -1215,7 +1244,12 @@ impl ArrayData {
                         WinRTValue::Null
                     } else {
                         // from_raw takes ownership, but we want a clone — so AddRef first
-                        let obj = IUnknown::from_raw_borrowed(&raw).unwrap().clone();
+                        let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) else {
+                            return Err(crate::result::Error::WindowsError(
+                                windows_core::Error::from_hresult(crate::com_helpers::E_UNEXPECTED),
+                            ));
+                        };
+                        let obj = borrowed.clone();
                         if self.element_type.is_async() {
                             self.element_type.from_out(obj.into_raw())?
                         } else {
@@ -1230,8 +1264,14 @@ impl ArrayData {
                     let mut vd = self.element_type.default_value();
                     std::ptr::copy_nonoverlapping(base.add(index * sz), vd.as_mut_ptr(), sz);
                     // Duplicate non-blittable fields so the returned copy owns its own references
-                    if has_struct_non_blittable_fields(&self.element_type) {
-                        duplicate_struct_fields(&self.element_type, vd.as_mut_ptr());
+                    if has_struct_non_blittable_fields(&self.element_type)
+                        && let Err(hr) =
+                            duplicate_struct_fields(&self.element_type, vd.as_mut_ptr())
+                    {
+                        std::ptr::write_bytes(vd.as_mut_ptr(), 0, sz);
+                        return Err(crate::result::Error::WindowsError(
+                            windows_core::Error::from_hresult(hr),
+                        ));
                     }
                     WinRTValue::Struct(vd)
                 }
@@ -1491,8 +1531,8 @@ impl Clone for ArrayData {
                         for i in 0..*len {
                             unsafe {
                                 let raw = *(base.add(i * elem_size) as *const *mut c_void);
-                                if !raw.is_null() {
-                                    let obj = IUnknown::from_raw_borrowed(&raw).unwrap().clone();
+                                if let Some(borrowed) = IUnknown::from_raw_borrowed(&raw) {
+                                    let obj = borrowed.clone();
                                     (new_buf.add(i * elem_size) as *mut *mut c_void)
                                         .write(obj.into_raw());
                                 }
@@ -1503,11 +1543,23 @@ impl Clone for ArrayData {
                         // memcpy all elements first, then duplicate non-blittable fields per element
                         unsafe { std::ptr::copy_nonoverlapping(base, new_buf, total_bytes) };
                         for i in 0..*len {
-                            unsafe {
+                            if unsafe {
                                 duplicate_struct_fields(
                                     &self.element_type,
                                     new_buf.add(i * elem_size),
-                                );
+                                )
+                            }
+                            .is_err()
+                            {
+                                unsafe {
+                                    std::ptr::write_bytes(
+                                        new_buf.add(i * elem_size),
+                                        0,
+                                        (*len - i) * elem_size,
+                                    );
+                                    free_cotaskmem_buffer(&self.element_type, new_ptr, i);
+                                }
+                                return ArrayData::empty(self.element_type.clone());
                             }
                         }
                     }
@@ -2325,6 +2377,46 @@ mod tests {
         };
         assert_eq!(obj_after_iface.known_iid(), windows_core::GUID::zeroed());
         assert!(!obj_after_iface.is_inspectable());
+        Ok(())
+    }
+
+    #[test]
+    fn cotaskmem_null_pointer_returns_e_pointer_and_com_struct_array_clones_cleanly()
+    -> crate::result::Result<()> {
+        let table = MetadataTable::new();
+
+        // Non-empty CoTaskMem array with null pointer fails closed with E_POINTER instead of UB/panic.
+        let bad = ArrayData::from_cotaskmem(table.object(), std::ptr::null_mut(), 1);
+        let err = bad
+            .try_get(0)
+            .expect_err("null CoTaskMem pointer must fail");
+        assert!(matches!(
+            err,
+            crate::result::Error::WindowsError(ref win_err)
+                if win_err.code() == crate::com_helpers::E_POINTER
+        ));
+
+        // CoTaskMem struct array with a COM field (both non-null and null) reads and clones cleanly.
+        let struct_type = table.struct_type("Tests.ComFieldArrayElem", &[table.object()]);
+        let uri = windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com"))?;
+        let raw_unk: IUnknown = uri.cast()?;
+        let elem_size = struct_type.size_of();
+        let ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(elem_size * 2) };
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, elem_size * 2);
+            ptr.cast::<*mut c_void>().write(raw_unk.into_raw());
+        }
+        let arr = ArrayData::from_cotaskmem(struct_type, ptr, 2);
+        let cloned = arr.clone();
+        let WinRTValue::Struct(s0) = cloned.try_get(0)? else {
+            panic!("expected struct element 0");
+        };
+        let WinRTValue::Struct(s1) = cloned.try_get(1)? else {
+            panic!("expected struct element 1");
+        };
+        assert!(!s0.get_field::<*mut c_void>(0).is_null());
+        assert!(s1.get_field::<*mut c_void>(0).is_null());
         Ok(())
     }
 }

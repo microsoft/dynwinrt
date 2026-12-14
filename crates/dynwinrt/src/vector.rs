@@ -16,7 +16,8 @@ use std::sync::{
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::collection_element::{
-    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, RemovalSlot, StagedElement,
+    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, RemovalSlot, ResolvedNeedle,
+    StagedElement,
 };
 use crate::collection_vtables::VectorVtables;
 use crate::com_helpers::{E_BOUNDS, E_FAIL, E_NOTIMPL, E_POINTER, IInspectableVtbl, S_OK};
@@ -159,7 +160,7 @@ impl VectorChangedEventArgs {
         this: *mut c_void,
         result: *mut i32,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         *result = Self::from_ptr(this).collection_change;
@@ -167,7 +168,7 @@ impl VectorChangedEventArgs {
     }
 
     unsafe extern "system" fn get_index(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         *result = Self::from_ptr(this).index;
@@ -304,13 +305,13 @@ impl SingleThreadedVector {
     // ------------------------------------------------------------------
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
         let snapshot = {
             let items = lock_or!(me.items, E_FAIL);
-            match items.try_clone() {
+            match items.try_clone_without_identities() {
                 Ok(snapshot) => snapshot,
                 Err(hr) => return hr,
             }
@@ -332,10 +333,30 @@ impl SingleThreadedVector {
         unsafe { (self as *const Self as *const *const c_void).add(3) as *mut c_void }
     }
 
-    // Keep the owner alive across the entire mutation, including element
-    // retention/release, event callbacks, and handler destruction.
+    // Keep the owner alive across the entire mutation or lock-free COM probe,
+    // including element retention/release, QI/IPropertyValue callbacks, event
+    // callbacks, and handler destruction.
     unsafe fn retain_mutation(this: *mut c_void) -> Option<IUnknown> {
         IUnknown::from_raw_borrowed(&this).map(Clone::clone)
+    }
+
+    unsafe fn find_position(
+        &self,
+        this: *mut c_void,
+        needle: BorrowedItem,
+    ) -> std::result::Result<Option<usize>, HRESULT> {
+        {
+            let items = self.items.lock().map_err(|_| E_FAIL)?;
+            if let Some(pos) = items.try_position_cached(needle) {
+                return Ok(pos);
+            }
+        }
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return Err(E_POINTER);
+        };
+        let resolved = ResolvedNeedle::resolve(&self.spec, needle)?;
+        let items = self.items.lock().map_err(|_| E_FAIL)?;
+        Ok(items.position(resolved.as_ref()))
     }
 
     fn notify_changed(&self, collection_change: i32, index: u32) -> HRESULT {
@@ -373,7 +394,7 @@ impl SingleThreadedVector {
         handler: *mut c_void,
         token: *mut i64,
     ) -> HRESULT {
-        if handler.is_null() || token.is_null() {
+        if this.is_null() || handler.is_null() || token.is_null() {
             return E_POINTER;
         }
         let me = Self::from_observable_ptr(this);
@@ -389,6 +410,9 @@ impl SingleThreadedVector {
     }
 
     unsafe extern "system" fn remove_vector_changed(this: *mut c_void, token: i64) -> HRESULT {
+        if this.is_null() {
+            return E_POINTER;
+        }
         let me = Self::from_observable_ptr(this);
         let removed = { lock_or!(me.handlers, E_FAIL).remove(&token) };
         drop(removed);
@@ -404,7 +428,7 @@ impl SingleThreadedVector {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
@@ -419,7 +443,7 @@ impl SingleThreadedVector {
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
@@ -428,7 +452,7 @@ impl SingleThreadedVector {
     }
 
     unsafe extern "system" fn get_view(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
@@ -467,7 +491,7 @@ impl SingleThreadedVector {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
-        if index.is_null() || found.is_null() {
+        if this.is_null() || index.is_null() || found.is_null() || needle.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
@@ -475,15 +499,19 @@ impl SingleThreadedVector {
         if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let items = lock_or!(me.items, E_FAIL);
-        if let Some(pos) = items.position(needle) {
-            *index = pos as u32;
-            *found = true;
-        } else {
-            *index = 0;
-            *found = false;
+        match me.find_position(this, needle) {
+            Ok(Some(pos)) => {
+                *index = pos as u32;
+                *found = true;
+                S_OK
+            }
+            Ok(None) => {
+                *index = 0;
+                *found = false;
+                S_OK
+            }
+            Err(hr) => hr,
         }
-        S_OK
     }
 
     unsafe extern "system" fn set_at(this: *mut c_void, index: u32, value: *mut c_void) -> HRESULT {
@@ -491,6 +519,9 @@ impl SingleThreadedVector {
     }
 
     pub(crate) unsafe fn set_at_impl(this: *mut c_void, index: u32, item: BorrowedItem) -> HRESULT {
+        if this.is_null() || item.is_null_bytes() {
+            return E_POINTER;
+        }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
             return E_POINTER;
         };
@@ -536,6 +567,9 @@ impl SingleThreadedVector {
         index: u32,
         item: BorrowedItem,
     ) -> HRESULT {
+        if this.is_null() || item.is_null_bytes() {
+            return E_POINTER;
+        }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
             return E_POINTER;
         };
@@ -599,6 +633,9 @@ impl SingleThreadedVector {
     }
 
     pub(crate) unsafe fn append_impl(this: *mut c_void, item: BorrowedItem) -> HRESULT {
+        if this.is_null() || item.is_null_bytes() {
+            return E_POINTER;
+        }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
             return E_POINTER;
         };
@@ -672,7 +709,7 @@ impl SingleThreadedVector {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
-        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+        if this.is_null() || actual.is_null() || (capacity > 0 && items_out.is_null()) {
             return E_POINTER;
         }
         let me = Self::from_vector_ptr(this);
@@ -698,12 +735,12 @@ impl SingleThreadedVector {
         count: u32,
         values: *const *mut c_void,
     ) -> HRESULT {
+        if this.is_null() || (count > 0 && values.is_null()) {
+            return E_POINTER;
+        }
         let Some(_keep_alive) = Self::retain_mutation(this) else {
             return E_POINTER;
         };
-        if count > 0 && values.is_null() {
-            return E_POINTER;
-        }
         let me = Self::from_vector_ptr(this);
         if count > 0 && me.spec.is_empty_only() {
             return E_NOTIMPL;
@@ -740,7 +777,7 @@ impl SingleThreadedVector {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -755,7 +792,7 @@ impl SingleThreadedVector {
     }
 
     unsafe extern "system" fn view_get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -778,22 +815,26 @@ impl SingleThreadedVector {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
-        if index.is_null() || found.is_null() {
+        if this.is_null() || index.is_null() || found.is_null() || needle.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
         if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        let items = lock_or!(me.items, E_FAIL);
-        if let Some(pos) = items.position(needle) {
-            *index = pos as u32;
-            *found = true;
-        } else {
-            *index = 0;
-            *found = false;
+        match me.find_position(this, needle) {
+            Ok(Some(pos)) => {
+                *index = pos as u32;
+                *found = true;
+                S_OK
+            }
+            Ok(None) => {
+                *index = 0;
+                *found = false;
+                S_OK
+            }
+            Err(hr) => hr,
         }
-        S_OK
     }
 
     unsafe extern "system" fn view_get_many(
@@ -803,7 +844,7 @@ impl SingleThreadedVector {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
-        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+        if this.is_null() || actual.is_null() || (capacity > 0 && items_out.is_null()) {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -909,11 +950,11 @@ impl SingleThreadedVectorView {
     // -- IIterable<T> --
 
     unsafe extern "system" fn first(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_iterable_ptr(this);
-        let snapshot = match me.items.try_clone() {
+        let snapshot = match me.items.try_clone_without_identities() {
             Ok(snapshot) => snapshot,
             Err(hr) => return hr,
         };
@@ -933,7 +974,7 @@ impl SingleThreadedVectorView {
         index: u32,
         result: *mut *mut c_void,
     ) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -947,7 +988,7 @@ impl SingleThreadedVectorView {
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -970,14 +1011,29 @@ impl SingleThreadedVectorView {
         index: *mut u32,
         found: *mut bool,
     ) -> HRESULT {
-        if index.is_null() || found.is_null() {
+        if this.is_null() || index.is_null() || found.is_null() || needle.is_null_bytes() {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
         if me.spec.is_empty_only() {
             return E_NOTIMPL;
         }
-        if let Some(pos) = me.items.position(needle) {
+        if let Some(pos) = me.items.try_position_cached(needle) {
+            if let Some(pos) = pos {
+                *index = pos as u32;
+                *found = true;
+            } else {
+                *index = 0;
+                *found = false;
+            }
+            return S_OK;
+        }
+        let _keep_alive = IUnknown::from_raw_borrowed(&this).map(Clone::clone);
+        let resolved = match ResolvedNeedle::resolve(&me.spec, needle) {
+            Ok(resolved) => resolved,
+            Err(hr) => return hr,
+        };
+        if let Some(pos) = me.items.position(resolved.as_ref()) {
             *index = pos as u32;
             *found = true;
         } else {
@@ -994,7 +1050,7 @@ impl SingleThreadedVectorView {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
-        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+        if this.is_null() || actual.is_null() || (capacity > 0 && items_out.is_null()) {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
@@ -1068,7 +1124,7 @@ impl SingleThreadedIterator {
     inspectable_stubs!(stub);
 
     unsafe extern "system" fn get_current(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -1083,7 +1139,7 @@ impl SingleThreadedIterator {
     }
 
     unsafe extern "system" fn get_has_current(this: *mut c_void, result: *mut bool) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -1092,7 +1148,7 @@ impl SingleThreadedIterator {
     }
 
     unsafe extern "system" fn move_next(this: *mut c_void, result: *mut bool) -> HRESULT {
-        if result.is_null() {
+        if this.is_null() || result.is_null() {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -1110,7 +1166,7 @@ impl SingleThreadedIterator {
         items_out: *mut *mut c_void,
         actual: *mut u32,
     ) -> HRESULT {
-        if actual.is_null() || (capacity > 0 && items_out.is_null()) {
+        if this.is_null() || actual.is_null() || (capacity > 0 && items_out.is_null()) {
             return E_POINTER;
         }
         let me = &*(this as *const Self);
@@ -1143,7 +1199,8 @@ impl SingleThreadedIterator {
 /// validated structs of any size (both POD and non-POD recursively containing
 /// `HSTRING` and/or COM references) across x64, ARM64, and i686.
 /// Struct fields compare by value, ignoring padding (`HSTRING` by content, COM
-/// fields by pointer identity, floating values numerically with `+0 == -0` and
+/// references by canonical `IUnknown` identity plus boxed `IPropertyValue`
+/// string equivalence, floating values numerically with `+0 == -0` and
 /// `NaN != NaN`).
 pub fn create_vector_from_values(
     items: &[crate::WinRTValue],
@@ -1186,7 +1243,10 @@ pub fn create_vector_value_from_values(
 
 /// Create an IVector<T> COM object from a Vec of IUnknown items (reference types).
 ///
-/// Prefer [`create_vector_from_values`] for checked construction.
+/// This metadata-free constructor compares COM pointers strictly by raw pointer
+/// identity without invoking `QueryInterface` or `IPropertyValue`. Prefer
+/// [`create_vector_from_values`] for checked construction and canonical
+/// `IUnknown` + boxed-string equality.
 ///
 /// # Safety
 ///
@@ -1196,7 +1256,7 @@ pub fn create_vector_value_from_values(
 /// transfers these owned references and returns that same interface view.
 pub unsafe fn create_vector(items: Vec<IUnknown>, iids: VectorIids) -> IUnknown {
     let spec = ElementSpec::raw_object();
-    let storage = ElementStorage::from_objects(items);
+    let storage = ElementStorage::from_objects_untracked(items);
     new_vector(storage, spec, iids, None)
 }
 
@@ -1963,5 +2023,1660 @@ mod tests {
         handle.join().expect("Thread should not panic");
 
         let _ = unsafe { IUnknown::from_raw(vec_ptr) };
+    }
+
+    #[test]
+    fn test_vector_vtables_reject_null_pointers_with_e_pointer() {
+        use crate::com_helpers::E_NOINTERFACE;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.i32_type());
+        let raw_vector = create_vector_from_values(
+            &[crate::WinRTValue::I32(10), crate::WinRTValue::I32(20)],
+            &table.i32_type(),
+            iids.clone(),
+        )
+        .unwrap();
+
+        unsafe fn check_inspectable_and_iunknown(ptr: *mut c_void, base: &IInspectableVtbl) {
+            let sentinel = 0x1usize as *mut c_void;
+            let bogus_iid = GUID::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
+
+            // QueryInterface null checks and *ppv zeroing.
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, &IUnknown::IID, std::ptr::null_mut()),
+                E_POINTER
+            );
+            let mut out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, std::ptr::null(), &mut out),
+                E_POINTER
+            );
+            assert!(out.is_null());
+            out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(std::ptr::null_mut(), &IUnknown::IID, &mut out),
+                E_POINTER
+            );
+            assert!(out.is_null());
+            out = sentinel;
+            assert_eq!(
+                (base.base.QueryInterface)(ptr, &bogus_iid, &mut out),
+                E_NOINTERFACE
+            );
+            assert!(out.is_null());
+
+            // AddRef / Release with null `this` must return 0 without dereferencing.
+            assert_eq!((base.base.AddRef)(std::ptr::null_mut()), 0);
+            assert_eq!((base.base.Release)(std::ptr::null_mut()), 0);
+
+            // IInspectable stubs null checks.
+            let mut count = 99u32;
+            let mut iids_out = sentinel.cast::<GUID>();
+            assert_eq!(
+                (base.get_iids)(std::ptr::null_mut(), &mut count, &mut iids_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_iids)(ptr, std::ptr::null_mut(), &mut iids_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_iids)(ptr, &mut count, std::ptr::null_mut()),
+                E_POINTER
+            );
+
+            let mut name_out = sentinel;
+            assert_eq!(
+                (base.get_runtime_class_name)(std::ptr::null_mut(), &mut name_out),
+                E_POINTER
+            );
+            assert_eq!(
+                (base.get_runtime_class_name)(ptr, std::ptr::null_mut()),
+                E_POINTER
+            );
+
+            let mut level = 99i32;
+            assert_eq!(
+                (base.get_trust_level)(std::ptr::null_mut(), &mut level),
+                E_POINTER
+            );
+            assert_eq!((base.get_trust_level)(ptr, std::ptr::null_mut()), E_POINTER);
+        }
+
+        // 1. IIterable on SingleThreadedVector
+        let iter_ptr = raw_vector.as_raw();
+        let iter_vtbl = unsafe { &**(iter_ptr as *const *const IterableVtbl) };
+        unsafe { check_inspectable_and_iunknown(iter_ptr, &iter_vtbl.base) };
+        let mut out_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(iter_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 2. IVector on SingleThreadedVector
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vector.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+        unsafe { check_inspectable_and_iunknown(vec_ptr, &vec_vtbl.base) };
+        let mut size = 0u32;
+        let mut idx = 0u32;
+        let mut found = false;
+        let mut actual = 0u32;
+        let mut buf = [std::ptr::null_mut(); 2];
+        assert_eq!(
+            unsafe { (vec_vtbl.get_at)(std::ptr::null_mut(), 0, &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_at)(vec_ptr, 0, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_size)(std::ptr::null_mut(), &mut size) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_size)(vec_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_view)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_view)(vec_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (vec_vtbl.index_of)(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (vec_vtbl.index_of)(
+                    vec_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (vec_vtbl.index_of)(
+                    vec_ptr,
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.set_at)(std::ptr::null_mut(), 0, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.insert_at)(std::ptr::null_mut(), 0, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.remove_at)(std::ptr::null_mut(), 0) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.append)(std::ptr::null_mut(), std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.remove_at_end)(std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(unsafe { (vec_vtbl.clear)(std::ptr::null_mut()) }, E_POINTER);
+        assert_eq!(
+            unsafe {
+                (vec_vtbl.get_many)(std::ptr::null_mut(), 0, 2, buf.as_mut_ptr(), &mut actual)
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_many)(vec_ptr, 0, 2, std::ptr::null_mut(), &mut actual) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.get_many)(vec_ptr, 0, 2, buf.as_mut_ptr(), std::ptr::null_mut()) },
+            E_POINTER
+        );
+        // Zero capacity with null buffer is valid and sets *actual = 0.
+        actual = 77;
+        assert_eq!(
+            unsafe { (vec_vtbl.get_many)(vec_ptr, 0, 0, std::ptr::null_mut(), &mut actual) },
+            S_OK
+        );
+        assert_eq!(actual, 0);
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(std::ptr::null_mut(), 0, std::ptr::null()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 1, std::ptr::null()) },
+            E_POINTER
+        );
+        // Verify failed calls did not mutate vector state.
+        assert_eq!(unsafe { (vec_vtbl.get_size)(vec_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 2);
+
+        // 3. Live IVectorView on SingleThreadedVector
+        let mut live_view_ptr = std::ptr::null_mut();
+        unsafe { raw_vector.query(&iids.vector_view, &mut live_view_ptr) }
+            .ok()
+            .unwrap();
+        let live_view_guard = unsafe { IUnknown::from_raw(live_view_ptr) };
+        let live_vtbl = unsafe { &**(live_view_ptr as *const *const VectorViewVtbl) };
+        unsafe { check_inspectable_and_iunknown(live_view_ptr, &live_vtbl.base) };
+        assert_eq!(
+            unsafe { (live_vtbl.get_at)(std::ptr::null_mut(), 0, &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (live_vtbl.get_at)(live_view_ptr, 0, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (live_vtbl.get_size)(std::ptr::null_mut(), &mut size) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (live_vtbl.get_size)(live_view_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (live_vtbl.index_of)(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (live_vtbl.index_of)(
+                    live_view_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (live_vtbl.index_of)(
+                    live_view_ptr,
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (live_vtbl.get_many)(std::ptr::null_mut(), 0, 2, buf.as_mut_ptr(), &mut actual)
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (live_vtbl.get_many)(live_view_ptr, 0, 2, std::ptr::null_mut(), &mut actual) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (live_vtbl.get_many)(live_view_ptr, 0, 2, buf.as_mut_ptr(), std::ptr::null_mut())
+            },
+            E_POINTER
+        );
+
+        // 4. IObservableVector on SingleThreadedVector
+        let mut obs_ptr = std::ptr::null_mut();
+        unsafe { raw_vector.query(&iids.observable_vector, &mut obs_ptr) }
+            .ok()
+            .unwrap();
+        let obs_guard = unsafe { IUnknown::from_raw(obs_ptr) };
+        let obs_vtbl = unsafe { &**(obs_ptr as *const *const ObservableVectorVtbl) };
+        unsafe { check_inspectable_and_iunknown(obs_ptr, &obs_vtbl.base) };
+        let mut token = 0i64;
+        assert_eq!(
+            unsafe { (obs_vtbl.add_vector_changed)(std::ptr::null_mut(), obs_ptr, &mut token) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (obs_vtbl.add_vector_changed)(obs_ptr, std::ptr::null_mut(), &mut token) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (obs_vtbl.add_vector_changed)(obs_ptr, obs_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (obs_vtbl.remove_vector_changed)(std::ptr::null_mut(), 1) },
+            E_POINTER
+        );
+
+        // 5. Snapshot SingleThreadedVectorView (IIterable + IVectorView)
+        let mut snap_view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vec_vtbl.get_view)(vec_ptr, &mut snap_view_ptr) },
+            S_OK
+        );
+        let snap_view_guard = unsafe { IUnknown::from_raw(snap_view_ptr) };
+        let snap_vtbl = unsafe { &**(snap_view_ptr as *const *const VectorViewVtbl) };
+        unsafe { check_inspectable_and_iunknown(snap_view_ptr, &snap_vtbl.base) };
+        assert_eq!(
+            unsafe { (snap_vtbl.get_at)(std::ptr::null_mut(), 0, &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (snap_vtbl.get_at)(snap_view_ptr, 0, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (snap_vtbl.get_size)(std::ptr::null_mut(), &mut size) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (snap_vtbl.get_size)(snap_view_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (snap_vtbl.index_of)(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (snap_vtbl.index_of)(
+                    snap_view_ptr,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (snap_vtbl.index_of)(
+                    snap_view_ptr,
+                    std::ptr::null_mut(),
+                    &mut idx,
+                    std::ptr::null_mut(),
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (snap_vtbl.get_many)(std::ptr::null_mut(), 0, 2, buf.as_mut_ptr(), &mut actual)
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (snap_vtbl.get_many)(snap_view_ptr, 0, 2, std::ptr::null_mut(), &mut actual) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                (snap_vtbl.get_many)(snap_view_ptr, 0, 2, buf.as_mut_ptr(), std::ptr::null_mut())
+            },
+            E_POINTER
+        );
+
+        let mut snap_iter_ptr = std::ptr::null_mut();
+        unsafe { snap_view_guard.query(&iids.iterable, &mut snap_iter_ptr) }
+            .ok()
+            .unwrap();
+        let snap_iter_guard = unsafe { IUnknown::from_raw(snap_iter_ptr) };
+        let snap_iter_vtbl = unsafe { &**(snap_iter_ptr as *const *const IterableVtbl) };
+        unsafe { check_inspectable_and_iunknown(snap_iter_ptr, &snap_iter_vtbl.base) };
+        assert_eq!(
+            unsafe { (snap_iter_vtbl.first)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (snap_iter_vtbl.first)(snap_iter_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 6. SingleThreadedIterator
+        let mut it_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (iter_vtbl.first)(iter_ptr, &mut it_ptr) }, S_OK);
+        let it_guard = unsafe { IUnknown::from_raw(it_ptr) };
+        let it_vtbl = unsafe { &**(it_ptr as *const *const IteratorVtbl) };
+        unsafe { check_inspectable_and_iunknown(it_ptr, &it_vtbl.base) };
+        assert_eq!(
+            unsafe { (it_vtbl.get_current)(std::ptr::null_mut(), &mut out_ptr) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_current)(it_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_has_current)(std::ptr::null_mut(), &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_has_current)(it_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.move_next)(std::ptr::null_mut(), &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.move_next)(it_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_many)(std::ptr::null_mut(), 2, buf.as_mut_ptr(), &mut actual) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_many)(it_ptr, 2, std::ptr::null_mut(), &mut actual) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (it_vtbl.get_many)(it_ptr, 2, buf.as_mut_ptr(), std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 7. VectorChangedEventArgs
+        let event_args = VectorChangedEventArgs::create(COLLECTION_CHANGE_ITEM_INSERTED, 1);
+        let args_ptr = event_args.as_raw();
+        let args_vtbl = unsafe { &**(args_ptr as *const *const VectorChangedEventArgsVtbl) };
+        unsafe { check_inspectable_and_iunknown(args_ptr, &args_vtbl.base) };
+        let mut change = 0i32;
+        assert_eq!(
+            unsafe { (args_vtbl.get_collection_change)(std::ptr::null_mut(), &mut change) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (args_vtbl.get_collection_change)(args_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (args_vtbl.get_index)(std::ptr::null_mut(), &mut idx) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { (args_vtbl.get_index)(args_ptr, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        // 8. Libffi by-value dispatch paths (IVector<f64> + live/snapshot IVectorView<f64>)
+        let f64_iids = table.vector_iids(&table.f64_type());
+        let f64_raw = create_vector_from_values(
+            &[crate::WinRTValue::F64(1.5)],
+            &table.f64_type(),
+            f64_iids.clone(),
+        )
+        .unwrap();
+        let mut f64_vec_ptr = std::ptr::null_mut();
+        unsafe { f64_raw.query(&f64_iids.vector, &mut f64_vec_ptr) }
+            .ok()
+            .unwrap();
+        let f64_vec_guard = unsafe { IUnknown::from_raw(f64_vec_ptr) };
+        let f64_vec_vtbl = unsafe { &**(f64_vec_ptr as *const *const VectorVtbl) };
+        let f64_index_of: unsafe extern "system" fn(
+            *mut c_void,
+            f64,
+            *mut u32,
+            *mut bool,
+        ) -> HRESULT = unsafe { std::mem::transmute(f64_vec_vtbl.index_of) };
+        let f64_set_at: unsafe extern "system" fn(*mut c_void, u32, f64) -> HRESULT =
+            unsafe { std::mem::transmute(f64_vec_vtbl.set_at) };
+        let f64_insert_at: unsafe extern "system" fn(*mut c_void, u32, f64) -> HRESULT =
+            unsafe { std::mem::transmute(f64_vec_vtbl.insert_at) };
+        let f64_append: unsafe extern "system" fn(*mut c_void, f64) -> HRESULT =
+            unsafe { std::mem::transmute(f64_vec_vtbl.append) };
+        assert_eq!(
+            unsafe { f64_index_of(std::ptr::null_mut(), 1.5, &mut idx, &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_index_of(f64_vec_ptr, 1.5, std::ptr::null_mut(), &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_index_of(f64_vec_ptr, 1.5, &mut idx, std::ptr::null_mut()) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_set_at(std::ptr::null_mut(), 0, 2.5) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_insert_at(std::ptr::null_mut(), 0, 2.5) },
+            E_POINTER
+        );
+        assert_eq!(unsafe { f64_append(std::ptr::null_mut(), 2.5) }, E_POINTER);
+        assert_eq!(
+            unsafe {
+                SingleThreadedVector::index_of_impl(
+                    f64_vec_ptr,
+                    BorrowedItem::Bytes(std::ptr::null()),
+                    &mut idx,
+                    &mut found,
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedVector::set_at_impl(
+                    f64_vec_ptr,
+                    0,
+                    BorrowedItem::Bytes(std::ptr::null()),
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedVector::insert_at_impl(
+                    f64_vec_ptr,
+                    0,
+                    BorrowedItem::Bytes(std::ptr::null()),
+                )
+            },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe {
+                SingleThreadedVector::append_impl(
+                    f64_vec_ptr,
+                    BorrowedItem::Bytes(std::ptr::null()),
+                )
+            },
+            E_POINTER
+        );
+
+        let mut f64_live_ptr = std::ptr::null_mut();
+        unsafe { f64_raw.query(&f64_iids.vector_view, &mut f64_live_ptr) }
+            .ok()
+            .unwrap();
+        let f64_live_guard = unsafe { IUnknown::from_raw(f64_live_ptr) };
+        let f64_live_vtbl = unsafe { &**(f64_live_ptr as *const *const VectorViewVtbl) };
+        let f64_live_index_of: unsafe extern "system" fn(
+            *mut c_void,
+            f64,
+            *mut u32,
+            *mut bool,
+        ) -> HRESULT = unsafe { std::mem::transmute(f64_live_vtbl.index_of) };
+        assert_eq!(
+            unsafe { f64_live_index_of(std::ptr::null_mut(), 1.5, &mut idx, &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_live_index_of(f64_live_ptr, 1.5, std::ptr::null_mut(), &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_live_index_of(f64_live_ptr, 1.5, &mut idx, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        let mut f64_snap_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (f64_vec_vtbl.get_view)(f64_vec_ptr, &mut f64_snap_ptr) },
+            S_OK
+        );
+        let f64_snap_guard = unsafe { IUnknown::from_raw(f64_snap_ptr) };
+        let f64_snap_vtbl = unsafe { &**(f64_snap_ptr as *const *const VectorViewVtbl) };
+        let f64_snap_index_of: unsafe extern "system" fn(
+            *mut c_void,
+            f64,
+            *mut u32,
+            *mut bool,
+        ) -> HRESULT = unsafe { std::mem::transmute(f64_snap_vtbl.index_of) };
+        assert_eq!(
+            unsafe { f64_snap_index_of(std::ptr::null_mut(), 1.5, &mut idx, &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_snap_index_of(f64_snap_ptr, 1.5, std::ptr::null_mut(), &mut found) },
+            E_POINTER
+        );
+        assert_eq!(
+            unsafe { f64_snap_index_of(f64_snap_ptr, 1.5, &mut idx, std::ptr::null_mut()) },
+            E_POINTER
+        );
+
+        drop((
+            f64_snap_guard,
+            f64_live_guard,
+            f64_vec_guard,
+            it_guard,
+            snap_iter_guard,
+            snap_view_guard,
+            obs_guard,
+            live_view_guard,
+            vec_guard,
+        ));
+    }
+
+    #[test]
+    fn test_object_vector_index_of_uses_canonical_iunknown_and_boxed_string_equality() {
+        use windows::Foundation::{IStringable, PropertyValue, Uri};
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+
+        let uri = Uri::CreateUri(windows_core::h!("https://example.com/vector-id")).unwrap();
+        let uri_stringable: IStringable = uri.cast().unwrap();
+        assert_ne!(uri.as_raw(), uri_stringable.as_raw());
+
+        let boxed_str_stored = PropertyValue::CreateString(windows_core::h!("res-key")).unwrap();
+        let boxed_str_lookup = PropertyValue::CreateString(windows_core::h!("res-key")).unwrap();
+        assert_ne!(boxed_str_stored.as_raw(), boxed_str_lookup.as_raw());
+
+        let boxed_int_stored = PropertyValue::CreateInt32(7).unwrap();
+        let boxed_int_other = PropertyValue::CreateInt32(7).unwrap();
+        assert_ne!(boxed_int_stored.as_raw(), boxed_int_other.as_raw());
+
+        let raw_vector = create_vector_from_values(
+            &[
+                crate::WinRTValue::object(uri.cast().unwrap()),
+                crate::WinRTValue::object(boxed_str_stored.cast().unwrap()),
+                crate::WinRTValue::object(boxed_int_stored.cast().unwrap()),
+            ],
+            &table.object(),
+            iids.clone(),
+        )
+        .unwrap();
+
+        let mut vec_ptr = std::ptr::null_mut();
+        let mut live_ptr = std::ptr::null_mut();
+        unsafe {
+            raw_vector.query(&iids.vector, &mut vec_ptr).ok().unwrap();
+            raw_vector
+                .query(&iids.vector_view, &mut live_ptr)
+                .ok()
+                .unwrap();
+        }
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let live_guard = unsafe { IUnknown::from_raw(live_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+        let live_vtbl = unsafe { &**(live_ptr as *const *const VectorViewVtbl) };
+
+        let mut snap_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (vec_vtbl.get_view)(vec_ptr, &mut snap_ptr) }, S_OK);
+        let snap_guard = unsafe { IUnknown::from_raw(snap_ptr) };
+        let snap_vtbl = unsafe { &**(snap_ptr as *const *const VectorViewVtbl) };
+
+        for (label, found_idx_fn) in [
+            (
+                "IVector",
+                Box::new(|needle: *mut c_void| {
+                    let mut idx = u32::MAX;
+                    let mut found = false;
+                    assert_eq!(
+                        unsafe { (vec_vtbl.index_of)(vec_ptr, needle, &mut idx, &mut found) },
+                        S_OK
+                    );
+                    (found, idx)
+                }) as Box<dyn Fn(*mut c_void) -> (bool, u32)>,
+            ),
+            (
+                "live IVectorView",
+                Box::new(|needle: *mut c_void| {
+                    let mut idx = u32::MAX;
+                    let mut found = false;
+                    assert_eq!(
+                        unsafe { (live_vtbl.index_of)(live_ptr, needle, &mut idx, &mut found) },
+                        S_OK
+                    );
+                    (found, idx)
+                }),
+            ),
+            (
+                "snapshot IVectorView",
+                Box::new(|needle: *mut c_void| {
+                    let mut idx = u32::MAX;
+                    let mut found = false;
+                    assert_eq!(
+                        unsafe { (snap_vtbl.index_of)(snap_ptr, needle, &mut idx, &mut found) },
+                        S_OK
+                    );
+                    (found, idx)
+                }),
+            ),
+        ] {
+            assert_eq!(
+                found_idx_fn(uri_stringable.as_raw()),
+                (true, 0),
+                "{label} canonical IUnknown"
+            );
+            assert_eq!(
+                found_idx_fn(boxed_str_lookup.as_raw()),
+                (true, 1),
+                "{label} boxed string"
+            );
+            assert_eq!(
+                found_idx_fn(boxed_int_stored.as_raw()),
+                (true, 2),
+                "{label} same boxed int"
+            );
+            assert_eq!(
+                found_idx_fn(boxed_int_other.as_raw()),
+                (false, 0),
+                "{label} distinct boxed int"
+            );
+        }
+
+        drop((snap_guard, live_guard, vec_guard));
+    }
+
+    #[test]
+    fn test_reentrant_query_interface_never_deadlocks_vector_or_com_struct_vector() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        #[repr(C)]
+        struct ReentrantDualCom {
+            vtable_primary: *const IInspectableVtbl,
+            vtable_secondary: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            on_qi: Box<dyn Fn() + Send + Sync>,
+        }
+
+        impl ReentrantDualCom {
+            const PRIMARY_VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi_primary,
+                    AddRef: Self::add_ref_primary,
+                    Release: Self::release_primary,
+                },
+                get_iids: Self::get_iids_p,
+                get_runtime_class_name: Self::get_runtime_class_name_p,
+                get_trust_level: Self::get_trust_level_p,
+            };
+
+            const SECONDARY_VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi_secondary,
+                    AddRef: Self::add_ref_secondary,
+                    Release: Self::release_secondary,
+                },
+                get_iids: Self::get_iids_s,
+                get_runtime_class_name: Self::get_runtime_class_name_s,
+                get_trust_level: Self::get_trust_level_s,
+            };
+
+            inspectable_stubs!(p, s);
+
+            fn create(on_qi: impl Fn() + Send + Sync + 'static) -> (IUnknown, *mut c_void) {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable_primary: &Self::PRIMARY_VTBL,
+                    vtable_secondary: &Self::SECONDARY_VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    on_qi: Box::new(on_qi),
+                }));
+                let primary = raw.cast::<c_void>();
+                let secondary = unsafe { (raw as *const *const c_void).add(1) as *mut c_void };
+                (unsafe { IUnknown::from_raw(primary) }, secondary)
+            }
+
+            unsafe fn qi_common(
+                me: &Self,
+                identity: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                (me.on_qi)();
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = identity;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn qi_primary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                let me = &*(this as *const Self);
+                Self::qi_common(me, this, iid, ppv)
+            }
+
+            unsafe extern "system" fn add_ref_primary(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release_primary(this: *mut c_void) -> u32 {
+                let me = &*(this as *const Self);
+                let rem = me.ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+
+            unsafe extern "system" fn qi_secondary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                Self::qi_common(&*base, base.cast::<c_void>(), iid, ppv)
+            }
+
+            unsafe extern "system" fn add_ref_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *const Self;
+                (&*base).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                let rem = (&*base).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(base));
+                }
+                rem
+            }
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            crate::test_apartment::initialize_mta();
+            let table = MetadataTable::new();
+
+            // 1. IVector<Object> + live & snapshot IVectorView<Object>
+            let iids = table.vector_iids(&table.object());
+            let raw_vec = create_vector_from_values(&[], &table.object(), iids.clone()).unwrap();
+            let mut vec_ptr = std::ptr::null_mut();
+            let mut live_ptr = std::ptr::null_mut();
+            unsafe {
+                raw_vec.query(&iids.vector, &mut vec_ptr).ok().unwrap();
+                raw_vec
+                    .query(&iids.vector_view, &mut live_ptr)
+                    .ok()
+                    .unwrap();
+            }
+            let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+            let live_guard = unsafe { IUnknown::from_raw(live_ptr) };
+            let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+            let live_vtbl = unsafe { &**(live_ptr as *const *const VectorViewVtbl) };
+
+            let vec_addr = vec_ptr as usize;
+            let reentered = Arc::new(AtomicUsize::new(0));
+            let in_reentry = Arc::new(AtomicBool::new(false));
+            let reentered_cb = reentered.clone();
+            let in_reentry_cb = in_reentry.clone();
+            let (obj_primary, obj_secondary) = ReentrantDualCom::create(move || {
+                if in_reentry_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let p = vec_addr as *mut c_void;
+                let vt = unsafe { &**(p as *const *const VectorVtbl) };
+                let mut sz = u32::MAX;
+                assert_eq!(unsafe { (vt.get_size)(p, &mut sz) }, S_OK);
+                let mut idx = u32::MAX;
+                let mut found = true;
+                assert_eq!(
+                    unsafe { (vt.index_of)(p, std::ptr::null_mut(), &mut idx, &mut found) },
+                    S_OK
+                );
+                reentered_cb.fetch_add(1, Ordering::SeqCst);
+                in_reentry_cb.store(false, Ordering::SeqCst);
+            });
+            assert_ne!(obj_primary.as_raw(), obj_secondary);
+
+            let other =
+                windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/other"))
+                    .unwrap();
+            let other_unk: IUnknown = other.cast().unwrap();
+
+            assert_eq!(
+                unsafe { (vec_vtbl.append)(vec_ptr, obj_primary.as_raw()) },
+                S_OK
+            );
+            let mut idx = u32::MAX;
+            let mut found = false;
+            assert_eq!(
+                unsafe { (vec_vtbl.index_of)(vec_ptr, obj_secondary, &mut idx, &mut found) },
+                S_OK
+            );
+            assert!(found);
+            assert_eq!(idx, 0);
+            assert!(
+                reentered.load(Ordering::SeqCst) > 0,
+                "reentrant QueryInterface callback must have executed"
+            );
+
+            // InsertAt(0, other), SetAt(1, primary): obj_secondary is not stored yet,
+            // so IndexOf(secondary) resolves needle outside lock (triggering reentrant QI)
+            // and returns index 1 on both IVector and live IVectorView.
+            assert_eq!(
+                unsafe { (vec_vtbl.insert_at)(vec_ptr, 0, other_unk.as_raw()) },
+                S_OK
+            );
+            assert_eq!(
+                unsafe { (vec_vtbl.set_at)(vec_ptr, 1, obj_primary.as_raw()) },
+                S_OK
+            );
+
+            let before_live = reentered.load(Ordering::SeqCst);
+            idx = u32::MAX;
+            found = false;
+            assert_eq!(
+                unsafe { (vec_vtbl.index_of)(vec_ptr, obj_secondary, &mut idx, &mut found) },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+            assert!(reentered.load(Ordering::SeqCst) > before_live);
+
+            let before_view = reentered.load(Ordering::SeqCst);
+            idx = u32::MAX;
+            found = false;
+            assert_eq!(
+                unsafe { (live_vtbl.index_of)(live_ptr, obj_secondary, &mut idx, &mut found) },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+            assert!(reentered.load(Ordering::SeqCst) > before_view);
+
+            // Now Append(secondary) -> [other, primary, secondary].
+            // IndexOf(secondary) hits the cached identity fast path with ZERO QI calls
+            // and still returns the lowest matching index (1, not 2).
+            assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, obj_secondary) }, S_OK);
+            let before_cached = reentered.load(Ordering::SeqCst);
+            idx = u32::MAX;
+            found = false;
+            assert_eq!(
+                unsafe { (vec_vtbl.index_of)(vec_ptr, obj_secondary, &mut idx, &mut found) },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+            assert_eq!(reentered.load(Ordering::SeqCst), before_cached);
+
+            let mut snap_ptr = std::ptr::null_mut();
+            assert_eq!(unsafe { (vec_vtbl.get_view)(vec_ptr, &mut snap_ptr) }, S_OK);
+            let snap_guard = unsafe { IUnknown::from_raw(snap_ptr) };
+            let snap_vtbl = unsafe { &**(snap_ptr as *const *const VectorViewVtbl) };
+            idx = u32::MAX;
+            found = false;
+            assert_eq!(
+                unsafe { (snap_vtbl.index_of)(snap_ptr, obj_secondary, &mut idx, &mut found) },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+            assert_eq!(reentered.load(Ordering::SeqCst), before_cached);
+
+            // 2. COM-bearing struct IVector<TaggedComStruct> via libffi by-value IndexOf
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct TaggedComStruct {
+                obj: *mut c_void,
+                tag: i32,
+            }
+            let struct_ty = table.struct_type(
+                "Tests.ReentrantTaggedCom",
+                &[table.object(), table.i32_type()],
+            );
+            assert_eq!(struct_ty.size_of(), size_of::<TaggedComStruct>());
+            let struct_iids = table.vector_iids(&struct_ty);
+            let svec_raw = create_vector_from_values(&[], &struct_ty, struct_iids.clone()).unwrap();
+            let mut svec_ptr = std::ptr::null_mut();
+            unsafe { svec_raw.query(&struct_iids.vector, &mut svec_ptr) }
+                .ok()
+                .unwrap();
+            let svec_guard = unsafe { IUnknown::from_raw(svec_ptr) };
+            let svec_vtbl = unsafe { &**(svec_ptr as *const *const VectorVtbl) };
+
+            let svec_addr = svec_ptr as usize;
+            let struct_reentered = Arc::new(AtomicUsize::new(0));
+            let struct_reentered_cb = struct_reentered.clone();
+            let struct_in_reentry = Arc::new(AtomicBool::new(false));
+            let struct_in_reentry_cb = struct_in_reentry.clone();
+            let (sobj_primary, sobj_secondary) = ReentrantDualCom::create(move || {
+                if struct_in_reentry_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let p = svec_addr as *mut c_void;
+                let vt = unsafe { &**(p as *const *const VectorVtbl) };
+                let mut sz = u32::MAX;
+                assert_eq!(unsafe { (vt.get_size)(p, &mut sz) }, S_OK);
+                struct_reentered_cb.fetch_add(1, Ordering::SeqCst);
+                struct_in_reentry_cb.store(false, Ordering::SeqCst);
+            });
+            let s_append: unsafe extern "system" fn(*mut c_void, TaggedComStruct) -> HRESULT =
+                unsafe { std::mem::transmute(svec_vtbl.append) };
+            let s_index_of: unsafe extern "system" fn(
+                *mut c_void,
+                TaggedComStruct,
+                *mut u32,
+                *mut bool,
+            ) -> HRESULT = unsafe { std::mem::transmute(svec_vtbl.index_of) };
+
+            assert_eq!(
+                unsafe {
+                    s_append(
+                        svec_ptr,
+                        TaggedComStruct {
+                            obj: sobj_primary.as_raw(),
+                            tag: 42,
+                        },
+                    )
+                },
+                S_OK
+            );
+            idx = u32::MAX;
+            found = false;
+            assert_eq!(
+                unsafe {
+                    s_index_of(
+                        svec_ptr,
+                        TaggedComStruct {
+                            obj: sobj_secondary,
+                            tag: 42,
+                        },
+                        &mut idx,
+                        &mut found,
+                    )
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 0));
+            assert!(struct_reentered.load(Ordering::SeqCst) > 0);
+
+            idx = u32::MAX;
+            found = true;
+            assert_eq!(
+                unsafe {
+                    s_index_of(
+                        svec_ptr,
+                        TaggedComStruct {
+                            obj: sobj_secondary,
+                            tag: 99,
+                        },
+                        &mut idx,
+                        &mut found,
+                    )
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (false, 0));
+
+            // 3. Reentrant mutation during Append / IndexOf (remove old entry + append new entry
+            //    from inside QueryInterface) must never deadlock or poison identities.
+            let mut_vec_raw =
+                create_vector_from_values(&[], &table.object(), iids.clone()).unwrap();
+            let mut mut_vec_ptr = std::ptr::null_mut();
+            unsafe { mut_vec_raw.query(&iids.vector, &mut mut_vec_ptr) }
+                .ok()
+                .unwrap();
+            let mut_vec_guard = unsafe { IUnknown::from_raw(mut_vec_ptr) };
+            let mut_vec_vtbl = unsafe { &**(mut_vec_ptr as *const *const VectorVtbl) };
+
+            let stale = windows::Foundation::PropertyValue::CreateString(windows_core::h!("alpha"))
+                .unwrap();
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.append)(mut_vec_ptr, stale.as_raw()) },
+                S_OK
+            );
+            drop(stale); // Vector holds the sole reference so RemoveAt(0) frees it.
+
+            let mut_vec_addr = mut_vec_ptr as usize;
+            let mutated_once = Arc::new(AtomicBool::new(false));
+            let mutated_once_cb = mutated_once.clone();
+            let (mut_primary, mut_secondary) = ReentrantDualCom::create(move || {
+                if mutated_once_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let p = mut_vec_addr as *mut c_void;
+                let vt = unsafe { &**(p as *const *const VectorVtbl) };
+                assert_eq!(unsafe { (vt.remove_at)(p, 0) }, S_OK);
+                let fresh =
+                    windows::Foundation::PropertyValue::CreateString(windows_core::h!("beta"))
+                        .unwrap();
+                assert_eq!(unsafe { (vt.append)(p, fresh.as_raw()) }, S_OK);
+            });
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.append)(mut_vec_ptr, mut_primary.as_raw()) },
+                S_OK
+            );
+            assert!(mutated_once.load(Ordering::SeqCst));
+
+            let mut mut_size = 0u32;
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.get_size)(mut_vec_ptr, &mut mut_size) },
+                S_OK
+            );
+            assert_eq!(mut_size, 2);
+
+            let check_alpha =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("alpha"))
+                    .unwrap();
+            let check_beta =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("beta")).unwrap();
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, check_alpha.as_raw(), &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (false, 0));
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, check_beta.as_raw(), &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 0));
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, mut_secondary, &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+
+            drop((
+                mut_primary,
+                mut_vec_guard,
+                mut_vec_raw,
+                sobj_primary,
+                svec_guard,
+                svec_raw,
+                snap_guard,
+                obj_primary,
+                live_guard,
+                vec_guard,
+                raw_vec,
+            ));
+            let _ = tx.send(());
+        });
+
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("deadlock detected during reentrant QueryInterface on IVector");
+        worker.join().expect("reentrancy worker panicked");
+    }
+
+    #[test]
+    fn test_vector_cached_identity_fast_path_avoids_qi_recursion_and_iterators_skip_sidecar() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct UnguardedDualCom {
+            vtable_primary: *const IInspectableVtbl,
+            vtable_secondary: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            qi_calls: Arc<AtomicUsize>,
+            vec_ptr: std::sync::atomic::AtomicUsize,
+        }
+
+        impl UnguardedDualCom {
+            const PRIMARY_VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi_primary,
+                    AddRef: Self::add_ref_primary,
+                    Release: Self::release_primary,
+                },
+                get_iids: Self::get_iids_p,
+                get_runtime_class_name: Self::get_runtime_class_name_p,
+                get_trust_level: Self::get_trust_level_p,
+            };
+            const SECONDARY_VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi_secondary,
+                    AddRef: Self::add_ref_secondary,
+                    Release: Self::release_secondary,
+                },
+                get_iids: Self::get_iids_s,
+                get_runtime_class_name: Self::get_runtime_class_name_s,
+                get_trust_level: Self::get_trust_level_s,
+            };
+            inspectable_stubs!(p, s);
+
+            fn create(qi_calls: Arc<AtomicUsize>) -> (IUnknown, *mut c_void, *const Self) {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable_primary: &Self::PRIMARY_VTBL,
+                    vtable_secondary: &Self::SECONDARY_VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    qi_calls,
+                    vec_ptr: AtomicUsize::new(0),
+                }));
+                let primary = raw.cast::<c_void>();
+                let secondary = unsafe { (raw as *const *const c_void).add(1) as *mut c_void };
+                (unsafe { IUnknown::from_raw(primary) }, secondary, raw)
+            }
+
+            unsafe fn qi_common(
+                me: &Self,
+                identity: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                me.qi_calls.fetch_add(1, Ordering::SeqCst);
+                // Unguarded self-lookup inside QueryInterface: relies on the
+                // callback-free cached identity fast path to avoid recursion.
+                let vp = me.vec_ptr.load(Ordering::SeqCst) as *mut c_void;
+                if !vp.is_null() {
+                    let vt = &**(vp as *const *const VectorVtbl);
+                    let mut idx = u32::MAX;
+                    let mut found = false;
+                    assert_eq!((vt.index_of)(vp, identity, &mut idx, &mut found), S_OK);
+                    assert_eq!((found, idx), (true, 0));
+                }
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = identity;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn qi_primary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                Self::qi_common(&*(this as *const Self), this, iid, ppv)
+            }
+            unsafe extern "system" fn add_ref_primary(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release_primary(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+            unsafe extern "system" fn qi_secondary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                Self::qi_common(&*base, base.cast::<c_void>(), iid, ppv)
+            }
+            unsafe extern "system" fn add_ref_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *const Self;
+                (&*base).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                let rem = (&*base).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(base));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+        let raw_vec = create_vector_from_values(&[], &table.object(), iids.clone()).unwrap();
+        let mut vec_ptr = std::ptr::null_mut();
+        let mut live_ptr = std::ptr::null_mut();
+        unsafe {
+            raw_vec.query(&iids.vector, &mut vec_ptr).ok().unwrap();
+            raw_vec
+                .query(&iids.vector_view, &mut live_ptr)
+                .ok()
+                .unwrap();
+        }
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let live_guard = unsafe { IUnknown::from_raw(live_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+        let live_vtbl = unsafe { &**(live_ptr as *const *const VectorViewVtbl) };
+
+        let qi_calls = Arc::new(AtomicUsize::new(0));
+        let (primary, secondary, raw_obj) = UnguardedDualCom::create(qi_calls.clone());
+
+        // Store [tearoff (secondary), primary] in that exact order.
+        assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, secondary) }, S_OK);
+        assert_eq!(
+            unsafe { (vec_vtbl.append)(vec_ptr, primary.as_raw()) },
+            S_OK
+        );
+
+        // Arm unguarded IndexOf(self) inside QueryInterface and reset counter.
+        unsafe { (*raw_obj).vec_ptr.store(vec_ptr as usize, Ordering::SeqCst) };
+        qi_calls.store(0, Ordering::SeqCst);
+
+        // IndexOf(primary) on [tearoff, primary] must return lowest index 0 with ZERO QI calls.
+        let mut idx = u32::MAX;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, primary.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        idx = u32::MAX;
+        found = false;
+        assert_eq!(
+            unsafe { (live_vtbl.index_of)(live_ptr, primary.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        let mut snap_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (vec_vtbl.get_view)(vec_ptr, &mut snap_ptr) }, S_OK);
+        let snap_guard = unsafe { IUnknown::from_raw(snap_ptr) };
+        let snap_vtbl = unsafe { &**(snap_ptr as *const *const VectorViewVtbl) };
+        idx = u32::MAX;
+        found = false;
+        assert_eq!(
+            unsafe { (snap_vtbl.index_of)(snap_ptr, primary.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        // Trigger QueryInterface directly (which calls IndexOf(self) without a recursion guard):
+        // must complete with exactly 1 QI call and zero recursion.
+        let mut unk_out = std::ptr::null_mut();
+        assert_eq!(unsafe { primary.query(&IUnknown::IID, &mut unk_out) }, S_OK);
+        let _ = unsafe { IUnknown::from_raw(unk_out) };
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 1);
+
+        // Verify SingleThreadedVector::first and SingleThreadedVectorView::first produce
+        // zero-sidecar SingleThreadedIterator snapshots.
+        let iter_vtbl = unsafe { &**(raw_vec.as_raw() as *const *const IterableVtbl) };
+        let mut it_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (iter_vtbl.first)(raw_vec.as_raw(), &mut it_ptr) },
+            S_OK
+        );
+        let it_guard = unsafe { IUnknown::from_raw(it_ptr) };
+        let it_ref = unsafe { &*(it_ptr as *const SingleThreadedIterator) };
+        assert_eq!(it_ref.items.len(), 2);
+        assert_eq!(it_ref.items.com_identities_len(), 0);
+
+        let mut snap_iter_iface = std::ptr::null_mut();
+        unsafe { snap_guard.query(&iids.iterable, &mut snap_iter_iface) }
+            .ok()
+            .unwrap();
+        let snap_iter_iface_guard = unsafe { IUnknown::from_raw(snap_iter_iface) };
+        let snap_iter_vtbl = unsafe { &**(snap_iter_iface as *const *const IterableVtbl) };
+        let mut snap_it_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (snap_iter_vtbl.first)(snap_iter_iface, &mut snap_it_ptr) },
+            S_OK
+        );
+        let snap_it_guard = unsafe { IUnknown::from_raw(snap_it_ptr) };
+        let snap_it_ref = unsafe { &*(snap_it_ptr as *const SingleThreadedIterator) };
+        assert_eq!(snap_it_ref.items.len(), 2);
+        assert_eq!(snap_it_ref.items.com_identities_len(), 0);
+
+        unsafe { (*raw_obj).vec_ptr.store(0, Ordering::SeqCst) };
+        drop((
+            snap_it_guard,
+            snap_iter_iface_guard,
+            it_guard,
+            snap_guard,
+            primary,
+            live_guard,
+            vec_guard,
+            raw_vec,
+        ));
+    }
+
+    #[test]
+    fn test_vector_unstored_reentrant_probe_fails_fast_with_e_fail_without_recursion() {
+        #[repr(C)]
+        struct UnstoredSelfLookupCom {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            vec_ptr: *mut c_void,
+            nested_hrs: Arc<Mutex<Vec<HRESULT>>>,
+        }
+
+        impl UnstoredSelfLookupCom {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_u,
+                get_runtime_class_name: Self::get_runtime_class_name_u,
+                get_trust_level: Self::get_trust_level_u,
+            };
+            inspectable_stubs!(u);
+
+            fn create(vec_ptr: *mut c_void, nested_hrs: Arc<Mutex<Vec<HRESULT>>>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    vec_ptr,
+                    nested_hrs,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                // Unguarded IndexOf(self) while `self` is NOT yet stored in the non-empty vector.
+                let vt = &**(me.vec_ptr as *const *const VectorVtbl);
+                let mut idx = u32::MAX;
+                let mut found = false;
+                let nested = (vt.index_of)(me.vec_ptr, this, &mut idx, &mut found);
+                me.nested_hrs.lock().unwrap().push(nested);
+
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+        let seed =
+            windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/seed"))
+                .unwrap();
+        let raw_vec = create_vector_from_values(
+            &[crate::WinRTValue::object(seed.cast().unwrap())],
+            &table.object(),
+            iids.clone(),
+        )
+        .unwrap();
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vec.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+        let nested_hrs = Arc::new(Mutex::new(Vec::new()));
+        let obj = UnstoredSelfLookupCom::create(vec_ptr, nested_hrs.clone());
+
+        // Append into non-empty vector triggers QI -> IndexOf(self): active-probe guard must
+        // fail the nested probe with E_FAIL (zero stack overflow) and let Append succeed.
+        assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, obj.as_raw()) }, S_OK);
+        let recorded = nested_hrs.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&hr| hr == E_FAIL));
+
+        // Once stored, IndexOf(obj) hits the cached fast path and returns (true, 1).
+        let mut size = 0u32;
+        assert_eq!(unsafe { (vec_vtbl.get_size)(vec_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 2);
+        let mut idx = u32::MAX;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, obj.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 1));
+
+        drop((obj, vec_guard, raw_vec));
+    }
+
+    #[test]
+    fn test_unsafe_create_vector_uses_raw_pointer_identity_without_qi() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct NoQiCom {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            qi_calls: Arc<AtomicUsize>,
+        }
+        impl NoQiCom {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_n,
+                get_runtime_class_name: Self::get_runtime_class_name_n,
+                get_trust_level: Self::get_trust_level_n,
+            };
+            inspectable_stubs!(n);
+            fn create(qi_calls: Arc<AtomicUsize>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    qi_calls,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                _: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if !this.is_null() {
+                    (&*(this as *const Self))
+                        .qi_calls
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+                crate::com_helpers::E_NOINTERFACE
+            }
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+        let qi_calls = Arc::new(AtomicUsize::new(0));
+        let a = NoQiCom::create(qi_calls.clone());
+        let b = NoQiCom::create(qi_calls.clone());
+
+        let raw_vec = unsafe { create_vector(vec![a.clone()], iids.clone()) };
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vec.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+        let mut idx = u32::MAX;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, a.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, b.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (false, 0));
+        assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, b.as_raw()) }, S_OK);
+        assert_eq!(unsafe { (vec_vtbl.set_at)(vec_ptr, 0, b.as_raw()) }, S_OK);
+        assert_eq!(
+            unsafe { (vec_vtbl.insert_at)(vec_ptr, 0, a.as_raw()) },
+            S_OK
+        );
+        let batch = [a.as_raw(), b.as_raw()];
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 2, batch.as_ptr()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, b.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 1));
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        // Distinct interface pointers to the same Uri do NOT match under raw-pointer `create_vector`.
+        let uri = windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/raw"))
+            .unwrap();
+        let uri_str: windows::Foundation::IStringable = uri.cast().unwrap();
+        assert_ne!(uri.as_raw(), uri_str.as_raw());
+        let uri_batch = [uri.as_raw()];
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 1, uri_batch.as_ptr()) },
+            S_OK
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, uri_str.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (false, 0));
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, uri.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 0));
+
+        drop((vec_guard, raw_vec, a, b));
     }
 }
