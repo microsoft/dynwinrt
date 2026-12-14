@@ -17,10 +17,10 @@ use pyo3::pyclass::{PyTraverseError, PyVisit};
 use pyo3::types::PyList;
 use windows::core::{Error, HRESULT};
 
-use crate::errors::map_windows_error;
+use crate::errors::{map_dynwinrt_error, map_windows_error};
 use crate::runtime::{
     DetachedValue, DynWinRTMethodSig, DynWinRTType, DynWinRTValue,
-    PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, WinGUID, callback_native_argument,
+    PYWINRT_E_UNRAISABLE_PYTHON_EXCEPTION, WinGUID, callback_native_argument, detach_native,
     ensure_python_callbacks_open, log_unsafe_native_owner_drop, native_outputs, python_gil_usable,
     track_native_owner, tracked_detached_value, with_python_callback, with_python_drop_gil,
     wrap_python_callback_context,
@@ -537,6 +537,15 @@ impl DynWinRTImplementation {
             Arc::new(move |interface, slot, args| native_callback.invoke(interface, slot, args));
         let native = WinRtImplementation::new(plan, native_callback, runtime_class_name)
             .map_err(map_windows_error)?;
+        // Ensure a WinRT apartment (implicit MTA if uninitialized, no-op in an
+        // explicit STA/MTA) before any owner-thread view records NativeOwner::current().
+        detach_native(py, (), |_| dynwinrt::ensure_winrt_apartment())
+            .map_err(map_dynwinrt_error)?;
+        if interpreter.stopping.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err(
+                "cannot create a WinRT implementation while the interpreter is shutting down",
+            ));
+        }
         interpreter.register(&callback)?;
         ensure_python_callbacks_open()?;
         let output = Py::new(
@@ -553,20 +562,16 @@ impl DynWinRTImplementation {
     }
 
     fn to_value(&self, py: Python<'_>) -> PyResult<Py<DynWinRTValue>> {
-        self.with_native(|native| {
-            native
-                .to_value()
-                .map_err(map_windows_error)
-                .and_then(|value| {
-                    // WinRtImplementation's pure-Rust Host is atomically refcounted and
-                    // thread-safe to release from any thread, while method access follows
-                    // the implementation's WinRtThreadingPolicy (OwnerThread => non-agile).
-                    tracked_detached_value(
-                        py,
-                        DetachedValue::with_thread_policy(value, self.agile, true),
-                    )
-                })
-        })
+        let value = self.with_native(|native| native.to_value().map_err(map_windows_error))?;
+        detach_native(py, (), |_| dynwinrt::ensure_winrt_apartment())
+            .map_err(map_dynwinrt_error)?;
+        // WinRtImplementation's pure-Rust Host is atomically refcounted and
+        // thread-safe to release from any thread, while method access follows
+        // the implementation's WinRtThreadingPolicy (OwnerThread => non-agile).
+        tracked_detached_value(
+            py,
+            DetachedValue::with_thread_policy(value, self.agile, true),
+        )
     }
 
     /// Drop this owner's native reference without disconnecting retained views.
