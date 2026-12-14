@@ -1659,5 +1659,98 @@ test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and 
   t.is(typeof typecheck, 'function')
 })
 
+test('lossless UTF-16 lone surrogates and embedded NUL round-trip across PropertyValue, string arrays, and IVector<String>', (t) => {
+  const highSurrogate = '🚀'.slice(0, 1)
+  const lowSurrogate = '\udc00'
+  const mixed = `a\0${highSurrogate}b\0${lowSurrogate}🚀`
+  const longLone = 'x'.repeat(270) + highSurrogate + '\0' + lowSurrogate + 'y'.repeat(50)
+  const samples = [highSurrogate, lowSurrogate, mixed, longLone, '', '\0']
 
+  t.is(highSurrogate.charCodeAt(0), 0xd83d)
+  t.is(lowSurrogate.charCodeAt(0), 0xdc00)
 
+  // 1. DynWinRtArray.fromStringValues / toStringVec
+  const arr = DynWinRtArray.fromStringValues(samples)
+  const roundTrippedVec = arr.toStringVec()
+  t.deepEqual(roundTrippedVec, samples)
+  t.is(roundTrippedVec[0].charCodeAt(0), 0xd83d)
+  t.is(roundTrippedVec[1].charCodeAt(0), 0xdc00)
+  t.throws(() => DynWinRtArray.fromStringValues([42 as unknown as string]), { instanceOf: TypeError })
+
+  // 2. toWinrtObject / unboxObject / DynWinRtValue.unbox() for PropertyType.String & PropertyType.StringArray
+  for (const sample of samples) {
+    const autoBoxed = own(t, toWinrtObject(sample))
+    t.is(unboxObject(autoBoxed), sample)
+    t.is(autoBoxed.unbox(), sample)
+    const preserved = autoBoxed.unbox({ preserveType: true })
+    t.is(preserved, sample)
+
+    const explicitBoxed = own(t, toWinrtObject(sample, PropertyType.String))
+    t.is(unboxObject(explicitBoxed), sample)
+    t.is(explicitBoxed.unbox(), sample)
+  }
+
+  const autoBoxedArray = own(t, toWinrtObject(samples))
+  t.deepEqual(unboxObject(autoBoxedArray), samples)
+  t.deepEqual(autoBoxedArray.unbox(), samples)
+  const preservedArray = autoBoxedArray.unbox({ preserveType: true })
+  t.true(isTypedPropertyValue(preservedArray))
+  t.is((preservedArray as WinRtPropertyValue<string[]>).propertyType, PropertyType.StringArray)
+  t.deepEqual((preservedArray as WinRtPropertyValue<string[]>).value, samples)
+  const reboxedArray = own(t, toWinrtObject(preservedArray as WinRtPropertyValue<string[]>))
+  t.deepEqual(reboxedArray.unbox(), samples)
+
+  const explicitBoxedArray = own(t, toWinrtObject(samples, PropertyType.StringArray))
+  t.deepEqual(unboxObject(explicitBoxedArray), samples)
+  t.deepEqual(explicitBoxedArray.unbox(), samples)
+
+  const inspectableArray = own(
+    t,
+    toWinrtObject([highSurrogate, [lowSurrogate, mixed]], PropertyType.InspectableArray),
+  )
+  t.deepEqual(inspectableArray.unbox(), [highSurrogate, [lowSurrogate, mixed]])
+
+  // 3. IVector<String>: getAt, getMany, replaceAll
+  const ivectorPiid = WinGuid.parse('913337e9-11a1-4345-a3a2-4e7f956e222d')
+  const hstr = DynWinRtType.hstring()
+  const vecIid = DynWinRtType.parameterized(ivectorPiid, [hstr]).iid()
+  const getAt = new DynWinRtMethodSig().addIn(DynWinRtType.u32()).addOut(hstr).bindSlot(6)
+  const getMany = new DynWinRtMethodSig()
+    .addIn(DynWinRtType.u32())
+    .addOutFill(DynWinRtType.arrayType(hstr))
+    .addOut(DynWinRtType.u32())
+    .bindSlot(16)
+  const replaceAll = new DynWinRtMethodSig().addIn(DynWinRtType.arrayType(hstr)).bindSlot(17)
+
+  const initialValues = samples.map((s) => own(t, DynWinRtValue.hstring(s)))
+  const rawVec = own(t, DynWinRtValue.createVector(initialValues, hstr))
+  const vecView = own(t, rawVec.cast(vecIid))
+
+  for (let i = 0; i < samples.length; i++) {
+    t.is(own(t, getAt.invokeU32(vecView, i)).toString(), samples[i])
+  }
+
+  const fillBuf = own(t, DynWinRtArray.fromStringValues(Array(samples.length).fill('')).toValue())
+  const [filledArr, count] = getMany.invokeAll(vecView, [own(t, DynWinRtValue.u32(0)), fillBuf])
+  t.teardown(() => {
+    filledArr.release()
+    count.release()
+  })
+  t.is(count.toNumber(), samples.length)
+  t.deepEqual(filledArr.asArray().toStringVec(), samples)
+
+  const replacement = [lowSurrogate, highSurrogate, `${lowSurrogate}\0${highSurrogate}`]
+  const replaceBuf = own(t, DynWinRtArray.fromStringValues(replacement).toValue())
+  replaceAll.invoke(vecView, [replaceBuf])
+  for (let i = 0; i < replacement.length; i++) {
+    t.is(own(t, getAt.invokeU32(vecView, i)).toString(), replacement[i])
+  }
+  const fillBuf2 = own(t, DynWinRtArray.fromStringValues(Array(replacement.length).fill('')).toValue())
+  const [filledArr2, count2] = getMany.invokeAll(vecView, [own(t, DynWinRtValue.u32(0)), fillBuf2])
+  t.teardown(() => {
+    filledArr2.release()
+    count2.release()
+  })
+  t.is(count2.toNumber(), replacement.length)
+  t.deepEqual(filledArr2.asArray().toStringVec(), replacement)
+})

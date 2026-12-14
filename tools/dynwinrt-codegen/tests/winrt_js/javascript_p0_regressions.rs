@@ -4382,3 +4382,104 @@ void [readPos, path, bbox, unpacked, badPos];
         support::run_strict_tsc(&tsc, tmp.path());
     }
 }
+
+#[test]
+fn collection_at_matches_ecma262_array_prototype_at() {
+    let vec_iface = InterfaceMeta {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector_String".into(),
+        iid: PIID_IVECTOR.into(),
+        generic_piid: Some(PIID_IVECTOR.into()),
+        generic_args: vec![TypeMeta::String],
+        methods: vec![
+            MethodMeta {
+                name: "GetAt".into(),
+                raw_name: "GetAt".into(),
+                vtable_index: 6,
+                params: vec![param("index", TypeMeta::U32)],
+                return_type: Some(TypeMeta::String),
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "get_Size".into(),
+                raw_name: "get_Size".into(),
+                vtable_index: 7,
+                return_type: Some(TypeMeta::U32),
+                is_property_getter: true,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let vec_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &vec_iface,
+        &HashSet::from(["IVector_String".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const getAtCalls = [];
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    u32: () => 'u32',
+    hstring: () => 'hstring',
+    parameterized: (piid) => ({{ iid: () => piid }}),
+    registerInterface: () => ({{
+      addMethod() {{ return this; }},
+      method(slot) {{
+        if (slot === 6) {{
+          return {{
+            invokeU32(obj, idx) {{
+              getAtCalls.push(idx);
+              assert.ok(Number.isInteger(idx) && idx >= 0 && idx < obj.items.length, 'invalid getAt index: ' + String(idx));
+              assert.ok(!Object.is(idx, -0), 'getAt index must be normalized to +0, not -0');
+              return {{ toString: () => obj.items[idx] }};
+            }},
+          }};
+        }}
+        if (slot === 7) {{
+          return {{ getU32: (obj) => obj.items.length }};
+        }}
+        throw new Error('unexpected slot ' + slot);
+      }},
+    }}),
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue: {{}},
+}};
+
+const mod = {{}};
+new Function('exports', 'require', {})(mod, (id) => {{
+  if (id === '@microsoft/dynwinrt') return runtime;
+  if (id === './lifetime.js') return __realLifetime;
+  return {{}};
+}});
+
+const items = ['zero', 'one', 'two'];
+const makeObj = (xs) => ({{ items: xs, cast() {{ return this; }}, release() {{}} }});
+const vec = new mod.IVector_String(makeObj(items));
+const inputs = [0, -1, 1.9, -0.5, -1.9, NaN, undefined, Infinity, -Infinity, 99, -99, -0, null, '1.9', {{ valueOf: () => -1.5 }}];
+for (const idx of inputs) {{
+  assert.equal(vec.at(idx), items.at(idx), 'mismatch for at(' + String(idx) + ')');
+}}
+assert.throws(() => vec.at(0n), TypeError);
+assert.throws(() => vec.at(Symbol('idx')), TypeError);
+
+const callsBeforeEmpty = getAtCalls.length;
+const empty = new mod.IVector_String(makeObj([]));
+for (const idx of [0, -1, NaN, undefined, -0.5, Infinity, -Infinity]) {{
+  assert.equal(empty.at(idx), undefined, 'empty at(' + String(idx) + ')');
+}}
+assert.equal(getAtCalls.length, callsBeforeEmpty, 'empty collection .at() must not invoke getAt');
+"#,
+        serde_json::to_string(&vec_js).unwrap(),
+    ));
+}

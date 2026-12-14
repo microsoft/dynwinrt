@@ -39,7 +39,7 @@ pub enum PropertyValueData {
     Double(f64),
     Char16(u16),
     Boolean(bool),
-    String(String),
+    String(HSTRING),
     Guid(GUID),
     DateTime(DateTime),
     TimeSpan(TimeSpan),
@@ -57,7 +57,7 @@ pub enum PropertyValueData {
     DoubleArray(Vec<f64>),
     Char16Array(Vec<u16>),
     BooleanArray(Vec<bool>),
-    StringArray(Vec<String>),
+    StringArray(Vec<HSTRING>),
     /// Arbitrary WinRT objects; `None` is a null element. Bindings convert the
     /// elements with their own `Object` conversion, recursively.
     InspectableArray(Vec<Option<IUnknown>>),
@@ -174,7 +174,7 @@ pub fn unbox_property_value(value: &WinRTValue) -> Result<PropertyValueUnboxResu
         PropertyType::Double => PropertyValueData::Double(pv.GetDouble()?),
         PropertyType::Char16 => PropertyValueData::Char16(pv.GetChar16()?),
         PropertyType::Boolean => PropertyValueData::Boolean(pv.GetBoolean()?),
-        PropertyType::String => PropertyValueData::String(pv.GetString()?.to_string()),
+        PropertyType::String => PropertyValueData::String(pv.GetString()?),
         PropertyType::Guid => PropertyValueData::Guid(pv.GetGuid()?),
         PropertyType::DateTime => PropertyValueData::DateTime(pv.GetDateTime()?),
         PropertyType::TimeSpan => PropertyValueData::TimeSpan(pv.GetTimeSpan()?),
@@ -214,12 +214,9 @@ pub fn unbox_property_value(value: &WinRTValue) -> Result<PropertyValueUnboxResu
         PropertyType::BooleanArray => {
             PropertyValueData::BooleanArray(read_array!(pv, GetBooleanArray, bool))
         }
-        PropertyType::StringArray => PropertyValueData::StringArray(
-            read_array!(pv, GetStringArray, HSTRING)
-                .into_iter()
-                .map(|value| value.to_string())
-                .collect(),
-        ),
+        PropertyType::StringArray => {
+            PropertyValueData::StringArray(read_array!(pv, GetStringArray, HSTRING))
+        }
         PropertyType::InspectableArray => PropertyValueData::InspectableArray(
             read_array!(pv, GetInspectableArray, IInspectable)
                 .into_iter()
@@ -318,8 +315,7 @@ pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
         PropertyValueData::Char16(value) => call_pv_scalar!(factory, CreateChar16, *value),
         PropertyValueData::Boolean(value) => call_pv_scalar!(factory, CreateBoolean, *value),
         PropertyValueData::String(value) => {
-            let hstring = HSTRING::from(value);
-            call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(&hstring))
+            call_pv_scalar!(factory, CreateString, core::mem::transmute_copy(value))
         }
         PropertyValueData::Guid(value) => call_pv_scalar!(factory, CreateGuid, *value),
         PropertyValueData::DateTime(value) => call_pv_scalar!(factory, CreateDateTime, *value),
@@ -353,8 +349,7 @@ pub fn box_property_value(data: &PropertyValueData) -> Result<WinRTValue> {
             call_pv_array!(factory, CreateBooleanArray, values)
         }
         PropertyValueData::StringArray(values) => {
-            let hstrings: Vec<HSTRING> = values.iter().map(HSTRING::from).collect();
-            call_pv_array!(factory, CreateStringArray, hstrings)
+            call_pv_array!(factory, CreateStringArray, values)
         }
         PropertyValueData::InspectableArray(values) => {
             let inspectables = values
@@ -458,7 +453,7 @@ mod tests {
             PropertyValueData::DoubleArray(vec![0.1, f64::MAX]),
             PropertyValueData::Char16Array(vec![0xD800, 0x61]),
             PropertyValueData::BooleanArray(vec![true, false]),
-            PropertyValueData::StringArray(vec!["one".into(), String::new()]),
+            PropertyValueData::StringArray(vec!["one".into(), HSTRING::new()]),
             PropertyValueData::InspectableArray(vec![Some(uri), None, Some(boxed)]),
             PropertyValueData::DateTimeArray(vec![date, DateTime::default()]),
             PropertyValueData::TimeSpanArray(vec![span]),
@@ -501,6 +496,43 @@ mod tests {
             .unwrap();
             let property_value: IPropertyValue = rebox.as_object().unwrap().cast().unwrap();
             assert_eq!(property_value.Type().unwrap(), sample.property_type());
+        }
+    }
+
+    #[test]
+    fn round_trips_lone_surrogates_and_embedded_nul_losslessly() {
+        initialize_mta();
+
+        let high_surrogate = HSTRING::from_wide(&[0xD83D]);
+        let low_surrogate = HSTRING::from_wide(&[0xDC00]);
+        let mixed = HSTRING::from_wide(&[0x0061, 0x0000, 0xD83D, 0x0062, 0xDC00, 0xD83D, 0xDE80]);
+
+        for sample in [&high_surrogate, &low_surrogate, &mixed] {
+            let boxed = box_property_value(&PropertyValueData::String(sample.clone())).unwrap();
+            match unbox_property_value(&boxed).unwrap() {
+                PropertyValueUnboxResult::Value(PropertyValueData::String(out)) => {
+                    assert_eq!(&out[..], &sample[..]);
+                }
+                other => panic!("unexpected unbox result: {other:?}"),
+            }
+        }
+
+        let array_items = vec![
+            high_surrogate.clone(),
+            low_surrogate.clone(),
+            mixed.clone(),
+            HSTRING::new(),
+        ];
+        let boxed_array =
+            box_property_value(&PropertyValueData::StringArray(array_items.clone())).unwrap();
+        match unbox_property_value(&boxed_array).unwrap() {
+            PropertyValueUnboxResult::Value(PropertyValueData::StringArray(out)) => {
+                assert_eq!(out.len(), array_items.len());
+                for (actual, expected) in out.iter().zip(array_items.iter()) {
+                    assert_eq!(&actual[..], &expected[..]);
+                }
+            }
+            other => panic!("unexpected array unbox result: {other:?}"),
         }
     }
 

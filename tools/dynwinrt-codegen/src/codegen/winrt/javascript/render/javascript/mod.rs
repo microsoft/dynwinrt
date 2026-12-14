@@ -2008,9 +2008,10 @@ fn render_member_js(
                     }
                     out.push_str("    at(index) {\n");
                     out.push_str("        const n = this.size;\n");
-                    out.push_str("        const i = index < 0 ? n + index : index;\n");
-                    out.push_str("        if (i < 0 || i >= n) return undefined;\n");
-                    out.push_str("        return this.getAt(i);\n");
+                    out.push_str("        let k = Math.trunc(index) || 0;\n");
+                    out.push_str("        if (k < 0) k += n;\n");
+                    out.push_str("        if (k < 0 || k >= n) return undefined;\n");
+                    out.push_str("        return this.getAt(k);\n");
                     out.push_str("    }\n");
                 }
                 SymbolKind::CollectionToArray { .. } => {
