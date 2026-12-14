@@ -32,6 +32,7 @@ mod python_packaging_and_contract;
 mod python_property_name_collision;
 mod python_raw_lifetime;
 mod python_released_implementation;
+mod python_snapshots;
 mod python_stub_nullability;
 mod python_symbol_mapping;
 mod python_wave3_ergonomics;

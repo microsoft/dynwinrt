@@ -1095,11 +1095,11 @@ fn parse_public_interface_from_def(
     if def.name().starts_with('<')
         || def.extends().is_some()
         || def.generic_params().next().is_some()
-        || extract_iid(def).is_empty()
         || def.has_attribute("ExclusiveToAttribute")
     {
         return None;
     }
+    extract_iid(def).unwrap_or_else(|error| panic!("{error}"))?;
     parse_interface(ctx, def.namespace(), def.name())
 }
 
@@ -1132,7 +1132,7 @@ fn parse_delegate_from_def(
     ctx: ParseContext<'_>,
     def: &reader::TypeDef,
 ) -> Result<InterfaceMeta, String> {
-    use windows_metadata::{Type, TypeAttributes, Value};
+    use windows_metadata::{Type, TypeAttributes};
 
     let invalid = |reason: &str| {
         format!(
@@ -1155,26 +1155,10 @@ fn parse_delegate_from_def(
             "open generic delegate roots require closed type arguments and are not supported",
         ));
     }
-    let Some(attribute) = def.find_attribute("GuidAttribute") else {
-        return Err(invalid("missing GuidAttribute"));
-    };
-    if !matches!(
-        attribute.value().as_slice(),
-        [
-            (_, Value::U32(_)),
-            (_, Value::U16(_)),
-            (_, Value::U16(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_)),
-            (_, Value::U8(_))
-        ]
-    ) {
-        return Err(invalid("malformed GuidAttribute"));
+    match extract_iid(def) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(invalid("missing GuidAttribute")),
+        Err(error) => return Err(invalid(&error)),
     }
     if !def.methods().any(|method| method.name() == ".ctor")
         || def
@@ -2093,7 +2077,8 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
         })
     });
 
-    let mut default_interface = None;
+    let mut default_interface =
+        parse_default_interface(ctx, &def).unwrap_or_else(|error| panic!("{error}"));
     let mut factory_interfaces = Vec::new();
     let mut static_interfaces = Vec::new();
     let mut generic_required_interfaces = Vec::new();
@@ -2102,7 +2087,7 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
     let mut constructors = Vec::new();
     let mut is_agile = false;
 
-    // 1. Find default interface and collect all required interfaces
+    // 1. Collect all required and overridable interfaces
     let mut required_iface_names: Vec<(String, String)> = Vec::new();
     for iface_impl in def.interface_impls() {
         let iface_ty = iface_impl.interface(&[]);
@@ -2122,10 +2107,9 @@ fn parse_class_from_ctx(ctx: ParseContext<'_>, namespace: &str, name: &str) -> O
             continue;
         }
         if iface_impl.has_attribute("DefaultAttribute") {
-            if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty) {
-                default_interface = Some(iface_meta);
-            }
-        } else if matches!(
+            continue;
+        }
+        if matches!(
             &iface_ty,
             windows_metadata::Type::Name(type_name) if !type_name.generics.is_empty()
         ) {
@@ -2440,7 +2424,7 @@ fn parse_interface(ctx: ParseContext<'_>, namespace: &str, name: &str) -> Option
         }
     }
     let parsed = ctx.index.get(namespace, name).next().and_then(|def| {
-        let iid = extract_iid(&def);
+        let iid = extract_iid_or_empty(&def);
         parse_interface_methods(ctx, &def, name, namespace, &iid, &[])
     });
     if let Some(caches) = ctx.caches {
@@ -3366,68 +3350,269 @@ fn type_meta_to_winmd_type(typ: &TypeMeta) -> windows_metadata::Type {
     }
 }
 
-pub(crate) fn extract_iid(def: &reader::TypeDef) -> String {
-    if let Some(attr) = def.find_attribute("GuidAttribute") {
-        let args: Vec<(String, windows_metadata::Value)> = attr.value();
-        if args.len() >= 11 {
-            let a = extract_u32(&args[0].1);
-            let b = extract_u16(&args[1].1);
-            let c = extract_u16(&args[2].1);
-            let d = extract_u8(&args[3].1);
-            let e = extract_u8(&args[4].1);
-            let f = extract_u8(&args[5].1);
-            let g = extract_u8(&args[6].1);
-            let h = extract_u8(&args[7].1);
-            let i = extract_u8(&args[8].1);
-            let j = extract_u8(&args[9].1);
-            let k = extract_u8(&args[10].1);
-            return format!(
-                "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                a, b, c, d, e, f, g, h, i, j, k
-            );
-        }
-    }
-    String::new()
-}
-
-fn extract_u32(val: &windows_metadata::Value) -> u32 {
-    match val {
-        windows_metadata::Value::U32(v) => *v,
-        _ => 0,
+fn format_type_def_name(def: &reader::TypeDef) -> String {
+    let namespace = def.namespace();
+    if namespace.is_empty() {
+        def.name().to_string()
+    } else {
+        format!("{namespace}.{}", def.name())
     }
 }
 
-fn extract_u16(val: &windows_metadata::Value) -> u16 {
-    match val {
-        windows_metadata::Value::U16(v) => *v,
-        _ => 0,
+fn format_winmd_type(typ: &windows_metadata::Type) -> String {
+    match typ {
+        windows_metadata::Type::Name(tn) => format_winmd_type_name(tn),
+        other => format!("{other:?}"),
     }
 }
 
-fn extract_u8(val: &windows_metadata::Value) -> u8 {
-    match val {
-        windows_metadata::Value::U8(v) => *v,
-        _ => 0,
+fn format_winmd_type_name(tn: &windows_metadata::TypeName) -> String {
+    let base = if tn.namespace.is_empty() {
+        tn.name.clone()
+    } else {
+        format!("{}.{}", tn.namespace, tn.name)
+    };
+    if tn.generics.is_empty() {
+        base
+    } else {
+        let args = tn
+            .generics
+            .iter()
+            .map(format_winmd_type)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{base}<{args}>")
     }
 }
 
-fn find_default_interface_type(def: &reader::TypeDef, ctx: ParseContext<'_>) -> Option<TypeMeta> {
-    for iface_impl in def.interface_impls() {
-        if !iface_impl.has_attribute("DefaultAttribute") {
+pub(crate) fn parse_guid_attribute_args(
+    type_name: &str,
+    args: &[(String, windows_metadata::Value)],
+) -> Result<String, String> {
+    use windows_metadata::Value;
+
+    if args.len() != 11 {
+        return Err(format!(
+            "malformed GuidAttribute on {type_name}: expected 11 arguments, found {}",
+            args.len()
+        ));
+    }
+
+    let expect_u32 = |index: usize| match &args[index].1 {
+        Value::U32(value) => Ok(*value),
+        other => Err(format!(
+            "malformed GuidAttribute on {type_name}: argument {index} expected U32, found {other:?}"
+        )),
+    };
+    let expect_u16 = |index: usize| match &args[index].1 {
+        Value::U16(value) => Ok(*value),
+        other => Err(format!(
+            "malformed GuidAttribute on {type_name}: argument {index} expected U16, found {other:?}"
+        )),
+    };
+    let expect_u8 = |index: usize| match &args[index].1 {
+        Value::U8(value) => Ok(*value),
+        other => Err(format!(
+            "malformed GuidAttribute on {type_name}: argument {index} expected U8, found {other:?}"
+        )),
+    };
+
+    let a = expect_u32(0)?;
+    let b = expect_u16(1)?;
+    let c = expect_u16(2)?;
+    let d = expect_u8(3)?;
+    let e = expect_u8(4)?;
+    let f = expect_u8(5)?;
+    let g = expect_u8(6)?;
+    let h = expect_u8(7)?;
+    let i = expect_u8(8)?;
+    let j = expect_u8(9)?;
+    let k = expect_u8(10)?;
+
+    Ok(format!(
+        "{a:08x}-{b:04x}-{c:04x}-{d:02x}{e:02x}-{f:02x}{g:02x}{h:02x}{i:02x}{j:02x}{k:02x}"
+    ))
+}
+
+pub(crate) fn extract_iid(def: &reader::TypeDef) -> Result<Option<String>, String> {
+    let type_name = format_type_def_name(def);
+    let mut resolved: Option<String> = None;
+    for attr in def.attributes() {
+        if attr.ctor().parent().name() != "GuidAttribute" {
             continue;
         }
-        let iface_ty = iface_impl.interface(&[]);
-        if let windows_metadata::Type::Name(tn) = &iface_ty {
-            return Some(resolve_named_type(
-                &tn.namespace,
-                &tn.name,
-                &tn.generics,
-                ctx,
-                &[],
-            ));
+        let args = attr.value();
+        let iid = parse_guid_attribute_args(&type_name, &args)?;
+        if let Some(existing) = &resolved {
+            if existing != &iid {
+                return Err(format!(
+                    "malformed GuidAttribute on {type_name}: conflicting values `{existing}` and `{iid}`"
+                ));
+            }
+        } else {
+            resolved = Some(iid);
         }
     }
-    None
+    Ok(resolved)
+}
+
+pub(crate) fn extract_iid_or_empty(def: &reader::TypeDef) -> String {
+    match extract_iid(def) {
+        Ok(Some(iid)) => iid,
+        Ok(None) => String::new(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
+fn select_unique_default_interface<T, K, D>(
+    owner: &str,
+    candidates: impl IntoIterator<Item = Result<T, String>>,
+    key: impl Fn(&T) -> K,
+    display: impl Fn(&T) -> D,
+) -> Result<Option<T>, String>
+where
+    K: PartialEq,
+    D: std::fmt::Display,
+{
+    let mut chosen: Option<(T, K)> = None;
+    for candidate in candidates {
+        let item = candidate?;
+        let item_key = key(&item);
+        match &chosen {
+            None => chosen = Some((item, item_key)),
+            Some((_, existing_key)) if existing_key == &item_key => {}
+            Some((existing, _)) => {
+                return Err(format!(
+                    "conflicting DefaultAttribute interfaces on {owner}: `{}` and `{}`",
+                    display(existing),
+                    display(&item)
+                ));
+            }
+        }
+    }
+    Ok(chosen.map(|(item, _)| item))
+}
+
+fn validate_default_interface_type(
+    owner: &str,
+    iface_ty: windows_metadata::Type,
+) -> Result<windows_metadata::TypeName, String> {
+    match iface_ty {
+        windows_metadata::Type::Name(tn) => {
+            if tn.name.is_empty() {
+                Err(format!(
+                    "malformed DefaultAttribute on {owner}: empty interface name"
+                ))
+            } else if tn.generics.iter().any(contains_open_generic) {
+                Err(format!(
+                    "malformed DefaultAttribute on {owner}: default interface `{}` contains open generic arguments",
+                    format_winmd_type_name(&tn)
+                ))
+            } else {
+                Ok(tn)
+            }
+        }
+        other => Err(format!(
+            "malformed DefaultAttribute on {owner}: expected named interface, found {other:?}"
+        )),
+    }
+}
+
+pub(crate) fn find_default_interface_name(
+    def: &reader::TypeDef,
+) -> Result<Option<windows_metadata::TypeName>, String> {
+    let owner = format_type_def_name(def);
+    let def_generics: Vec<windows_metadata::Type> = def
+        .generic_params()
+        .enumerate()
+        .map(|(index, _)| windows_metadata::Type::Generic(index as u16))
+        .collect();
+    let candidates = def
+        .interface_impls()
+        .filter(|iface_impl| iface_impl.has_attribute("DefaultAttribute"))
+        .map(|iface_impl| {
+            validate_default_interface_type(&owner, iface_impl.interface(&def_generics))
+        });
+    select_unique_default_interface(&owner, candidates, Clone::clone, format_winmd_type_name)
+}
+
+fn is_valid_default_interface_type(typ: &TypeMeta) -> bool {
+    matches!(
+        typ,
+        TypeMeta::Interface { .. }
+            | TypeMeta::Parameterized { .. }
+            | TypeMeta::AsyncAction
+            | TypeMeta::AsyncActionWithProgress(_)
+            | TypeMeta::AsyncOperation(_)
+            | TypeMeta::AsyncOperationWithProgress(_, _)
+    )
+}
+
+fn resolve_default_interface_type_from_name(
+    owner: &str,
+    tn: &windows_metadata::TypeName,
+    ctx: ParseContext<'_>,
+) -> Result<TypeMeta, String> {
+    let lookup_name = tn.name.split('`').next().unwrap_or(&tn.name);
+    let Some(target_def) = ctx.index.get(&tn.namespace, lookup_name).next() else {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface `{}` not found in loaded metadata",
+            format_winmd_type_name(tn)
+        ));
+    };
+    if target_def.extends().is_some()
+        || !target_def
+            .flags()
+            .contains(windows_metadata::TypeAttributes::Interface)
+    {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: `{}` is not an interface",
+            format_winmd_type_name(tn)
+        ));
+    }
+    let resolved = resolve_named_type(&tn.namespace, &tn.name, &tn.generics, ctx, &[]);
+    if !is_valid_default_interface_type(&resolved) {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: `{}` resolved to non-interface type {resolved:?}",
+            format_winmd_type_name(tn)
+        ));
+    }
+    Ok(resolved)
+}
+
+fn find_default_interface_type(
+    def: &reader::TypeDef,
+    ctx: ParseContext<'_>,
+) -> Result<Option<TypeMeta>, String> {
+    let owner = format_type_def_name(def);
+    let Some(tn) = find_default_interface_name(def)? else {
+        return Ok(None);
+    };
+    resolve_default_interface_type_from_name(&owner, &tn, ctx).map(Some)
+}
+
+fn parse_default_interface(
+    ctx: ParseContext<'_>,
+    def: &reader::TypeDef,
+) -> Result<Option<InterfaceMeta>, String> {
+    let owner = format_type_def_name(def);
+    let Some(tn) = find_default_interface_name(def)? else {
+        return Ok(None);
+    };
+    let default_type = resolve_default_interface_type_from_name(&owner, &tn, ctx)?;
+    let iface_ty = windows_metadata::Type::Name(tn.clone());
+    if let Some(iface_meta) = parse_interface_type(ctx, &iface_ty) {
+        return Ok(Some(iface_meta));
+    }
+    if default_type.is_async() {
+        // Generic async interfaces (e.g. IAsyncOperation<T>) lower to TypeMeta::Async*
+        // rather than TypeMeta::Parameterized, so they have no standalone InterfaceMeta.
+        return Ok(None);
+    }
+    Err(format!(
+        "malformed DefaultAttribute on {owner}: default interface `{}` could not be resolved",
+        format_winmd_type_name(&tn)
+    ))
 }
 
 fn parse_enum_def(def: &reader::TypeDef) -> TypeMeta {
@@ -3591,7 +3776,7 @@ fn resolve_named_type(
                 cached.clone()
             } else {
                 let resolved = match index.get(namespace, lookup_name).next() {
-                    Some(d) => extract_iid(&d),
+                    Some(d) => extract_iid_or_empty(&d),
                     None => {
                         eprintln!(
                             "warning: parameterized type {}.{} not found in loaded winmd files (cannot resolve PIID)",
@@ -3605,7 +3790,7 @@ fn resolve_named_type(
             }
         } else {
             match index.get(namespace, lookup_name).next() {
-                Some(d) => extract_iid(&d),
+                Some(d) => extract_iid_or_empty(&d),
                 None => {
                     eprintln!(
                         "warning: parameterized type {}.{} not found in loaded winmd files (cannot resolve PIID)",
@@ -3668,10 +3853,11 @@ fn resolve_named_type(
                         TypeMeta::Delegate {
                             namespace: namespace.to_string(),
                             name: name.to_string(),
-                            iid: extract_iid(&def),
+                            iid: extract_iid_or_empty(&def),
                         }
                     } else {
-                        let default_interface = find_default_interface_type(&def, ctx);
+                        let default_interface = find_default_interface_type(&def, ctx)
+                            .unwrap_or_else(|error| panic!("{error}"));
                         if let Some(default_type) = default_interface.as_ref() {
                             if default_type.is_async() {
                                 default_type.clone()
@@ -3692,7 +3878,7 @@ fn resolve_named_type(
                     }
                 }
             } else {
-                let iid = extract_iid(&def);
+                let iid = extract_iid_or_empty(&def);
                 TypeMeta::Interface {
                     namespace: namespace.to_string(),
                     name: name.to_string(),
@@ -4313,7 +4499,10 @@ mod iface_tests {
         let index = reader::Index::read(WINDOWS_WINMD).unwrap();
         let def = index.expect("Windows.Web.Http", "IHttpContent");
         // skip category
-        println!("IID: {}", super::extract_iid(&def));
+        println!(
+            "IID: {}",
+            super::extract_iid(&def).unwrap().unwrap_or_default()
+        );
         for (i, m) in def.methods().enumerate() {
             println!("  [{}] {}", i, m.name());
         }
@@ -4365,7 +4554,9 @@ mod iface_tests {
                 ns,
                 name
             );
-            let iid = super::extract_iid(&def.unwrap());
+            let iid = super::extract_iid(&def.unwrap())
+                .unwrap()
+                .unwrap_or_default();
             assert!(
                 !iid.is_empty(),
                 "{}.{} should have a GuidAttribute (PIID)",
@@ -4602,5 +4793,631 @@ mod iface_tests {
         assert!(found.contains(&("Tests.Sig".into(), "OutElement".into())));
         assert!(found.contains(&("Tests.Sig".into(), "ConstElement".into())));
         assert!(!found.contains(&("Tests.Sig".into(), "MustNotAppear".into())));
+    }
+
+    #[test]
+    fn parse_guid_attribute_args_accepts_valid_tuple() {
+        use windows_metadata::Value;
+
+        let args = vec![
+            (String::new(), Value::U32(0x0123_4567)),
+            (String::new(), Value::U16(0x89ab)),
+            (String::new(), Value::U16(0xcdef)),
+            (String::new(), Value::U8(0x01)),
+            (String::new(), Value::U8(0x23)),
+            (String::new(), Value::U8(0x45)),
+            (String::new(), Value::U8(0x67)),
+            (String::new(), Value::U8(0x89)),
+            (String::new(), Value::U8(0xab)),
+            (String::new(), Value::U8(0xcd)),
+            (String::new(), Value::U8(0xef)),
+        ];
+
+        assert_eq!(
+            super::parse_guid_attribute_args("Tests.IValid", &args).unwrap(),
+            "01234567-89ab-cdef-0123-456789abcdef"
+        );
+    }
+
+    #[test]
+    fn parse_guid_attribute_args_rejects_wrong_arity() {
+        use windows_metadata::Value;
+
+        let mut short = vec![
+            (String::new(), Value::U32(1)),
+            (String::new(), Value::U16(2)),
+            (String::new(), Value::U16(3)),
+        ];
+        for b in 0..7u8 {
+            short.push((String::new(), Value::U8(b)));
+        }
+        let short_err = super::parse_guid_attribute_args("Tests.IShort", &short).unwrap_err();
+        assert!(short_err.contains("Tests.IShort"), "{short_err}");
+        assert!(short_err.contains("expected 11 arguments"), "{short_err}");
+        assert!(short_err.contains("found 10"), "{short_err}");
+
+        let mut long = short;
+        long.push((String::new(), Value::U8(7)));
+        long.push((String::new(), Value::U8(8)));
+        let long_err = super::parse_guid_attribute_args("Tests.ILong", &long).unwrap_err();
+        assert!(long_err.contains("Tests.ILong"), "{long_err}");
+        assert!(long_err.contains("expected 11 arguments"), "{long_err}");
+        assert!(long_err.contains("found 12"), "{long_err}");
+    }
+
+    #[test]
+    fn parse_guid_attribute_args_rejects_wrong_variant_at_each_slot() {
+        use windows_metadata::Value;
+
+        let valid = || {
+            vec![
+                (String::new(), Value::U32(0x1111_2222)),
+                (String::new(), Value::U16(0x3333)),
+                (String::new(), Value::U16(0x4444)),
+                (String::new(), Value::U8(0x55)),
+                (String::new(), Value::U8(0x66)),
+                (String::new(), Value::U8(0x77)),
+                (String::new(), Value::U8(0x88)),
+                (String::new(), Value::U8(0x99)),
+                (String::new(), Value::U8(0xaa)),
+                (String::new(), Value::U8(0xbb)),
+                (String::new(), Value::U8(0xcc)),
+            ]
+        };
+
+        let cases = [
+            (0usize, Value::I32(1), "U32", "I32"),
+            (1usize, Value::U32(2), "U16", "U32"),
+            (2usize, Value::I16(3), "U16", "I16"),
+            (3usize, Value::U16(4), "U8", "U16"),
+            (10usize, Value::Utf8("bad".into()), "U8", "Utf8"),
+        ];
+
+        for (index, bad_value, expected, found) in cases {
+            let mut args = valid();
+            args[index].1 = bad_value;
+            let error = super::parse_guid_attribute_args("Tests.IBadTypes", &args).unwrap_err();
+            assert!(error.contains("Tests.IBadTypes"), "{error}");
+            assert!(error.contains(&format!("argument {index}")), "{error}");
+            assert!(error.contains(&format!("expected {expected}")), "{error}");
+            assert!(error.contains(found), "{error}");
+        }
+    }
+
+    #[test]
+    fn extract_iid_validates_missing_duplicate_conflicting_and_malformed_attributes() {
+        use windows_metadata::{
+            MethodAttributes, MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("GuidValidation.winmd");
+        let guid_attr = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+        let valid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let extra_arg_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let guid_values = |a: u32| -> Vec<(String, Value)> {
+            vec![
+                (String::new(), Value::U32(a)),
+                (String::new(), Value::U16(0x1111)),
+                (String::new(), Value::U16(0x2222)),
+                (String::new(), Value::U8(0x33)),
+                (String::new(), Value::U8(0x44)),
+                (String::new(), Value::U8(0x55)),
+                (String::new(), Value::U8(0x66)),
+                (String::new(), Value::U8(0x77)),
+                (String::new(), Value::U8(0x88)),
+                (String::new(), Value::U8(0x99)),
+                (String::new(), Value::U8(0xaa)),
+            ]
+        };
+
+        let iface_flags = TypeAttributes::Public
+            | TypeAttributes::Abstract
+            | TypeAttributes::Interface
+            | TypeAttributes::WindowsRuntime;
+        let _no_guid = file.TypeDef(
+            "Tests.Guid",
+            "INoGuid",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+
+        let same_dup = file.TypeDef(
+            "Tests.Guid",
+            "ISameDuplicate",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(same_dup),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xaaaa_0001),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(same_dup),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xaaaa_0001),
+        );
+
+        let conflicting = file.TypeDef(
+            "Tests.Guid",
+            "IConflicting",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(conflicting),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xaaaa_0001),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(conflicting),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xbbbb_0002),
+        );
+
+        let trailing_malformed = file.TypeDef(
+            "Tests.Guid",
+            "ITrailingMalformed",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(trailing_malformed),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xaaaa_0001),
+        );
+        let mut twelve_args = guid_values(0xaaaa_0001);
+        twelve_args.push((String::new(), Value::U8(0xbb)));
+        file.Attribute(
+            writer::HasAttribute::TypeDef(trailing_malformed),
+            writer::AttributeType::MemberRef(extra_arg_ctor),
+            &twelve_args,
+        );
+
+        let multicast = file.TypeRef("System", "MulticastDelegate");
+        let conflicting_delegate = file.TypeDef(
+            "Tests.Guid",
+            "ConflictingHandler",
+            writer::TypeDefOrRef::TypeRef(multicast),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        file.MethodDef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![Type::Object, Type::ISize],
+            },
+            MethodAttributes::Public | MethodAttributes::SpecialName,
+            Default::default(),
+        );
+        file.MethodDef(
+            "Invoke",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![],
+            },
+            MethodAttributes::Public | MethodAttributes::Virtual,
+            Default::default(),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(conflicting_delegate),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xcccc_0003),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(conflicting_delegate),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &guid_values(0xdddd_0004),
+        );
+
+        let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
+        assert_eq!(
+            super::extract_iid(&index.expect("Tests.Guid", "INoGuid")).unwrap(),
+            None
+        );
+        assert_eq!(
+            super::extract_iid(&index.expect("Tests.Guid", "ISameDuplicate")).unwrap(),
+            Some("aaaa0001-1111-2222-3344-5566778899aa".to_string())
+        );
+
+        let conflict_err =
+            super::extract_iid(&index.expect("Tests.Guid", "IConflicting")).unwrap_err();
+        assert!(
+            conflict_err.contains("Tests.Guid.IConflicting"),
+            "{conflict_err}"
+        );
+        assert!(conflict_err.contains("conflicting"), "{conflict_err}");
+        assert!(
+            conflict_err.contains("aaaa0001-1111-2222-3344-5566778899aa"),
+            "{conflict_err}"
+        );
+        assert!(
+            conflict_err.contains("bbbb0002-1111-2222-3344-5566778899aa"),
+            "{conflict_err}"
+        );
+
+        let trailing_err =
+            super::extract_iid(&index.expect("Tests.Guid", "ITrailingMalformed")).unwrap_err();
+        assert!(
+            trailing_err.contains("Tests.Guid.ITrailingMalformed"),
+            "{trailing_err}"
+        );
+        assert!(
+            trailing_err.contains("expected 11 arguments"),
+            "{trailing_err}"
+        );
+
+        let session = super::MetadataSession::from_index(index);
+        let delegate_err = session
+            .parse_delegate("Tests.Guid", "ConflictingHandler")
+            .unwrap_err();
+        assert!(
+            delegate_err.contains("malformed GuidAttribute"),
+            "{delegate_err}"
+        );
+        assert!(delegate_err.contains("conflicting"), "{delegate_err}");
+    }
+
+    #[test]
+    fn select_unique_default_interface_handles_zero_one_identical_and_conflicting() {
+        let none: Result<Option<&str>, String> =
+            super::select_unique_default_interface("Tests.StaticOnly", [], |v| *v, |v| *v);
+        assert_eq!(none.unwrap(), None);
+
+        let single = super::select_unique_default_interface(
+            "Tests.Single",
+            [Ok("Tests.IFoo")],
+            |v| *v,
+            |v| *v,
+        );
+        assert_eq!(single.unwrap(), Some("Tests.IFoo"));
+
+        let identical = super::select_unique_default_interface(
+            "Tests.Identical",
+            [Ok("Tests.IFoo"), Ok("Tests.IFoo")],
+            |v| *v,
+            |v| *v,
+        );
+        assert_eq!(identical.unwrap(), Some("Tests.IFoo"));
+
+        let conflict = super::select_unique_default_interface(
+            "Tests.Conflict",
+            [Ok("Tests.IFoo"), Ok("Tests.IBar")],
+            |v| *v,
+            |v| *v,
+        )
+        .unwrap_err();
+        assert!(conflict.contains("Tests.Conflict"), "{conflict}");
+        assert!(conflict.contains("Tests.IFoo"), "{conflict}");
+        assert!(conflict.contains("Tests.IBar"), "{conflict}");
+
+        let malformed_second = super::select_unique_default_interface(
+            "Tests.MalformedSecond",
+            [Ok("Tests.IFoo"), Err("non-named default".to_string())],
+            |v| *v,
+            |v| *v,
+        )
+        .unwrap_err();
+        assert_eq!(malformed_second, "non-named default");
+    }
+
+    #[test]
+    fn default_interface_lookup_validates_zero_single_identical_conflicting_and_malformed_targets()
+    {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("DefaultAttrValidation.winmd");
+        let object = file.TypeRef("System", "Object");
+        let value_type = file.TypeRef("System", "ValueType");
+        let guid_attr = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+        let guid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+        let default_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![],
+            },
+            writer::MemberRefParent::TypeRef(default_attr),
+        );
+
+        let add_iface = |file: &mut writer::File, name: &str, id: u32| {
+            let def = file.TypeDef(
+                "Tests.Def",
+                name,
+                writer::TypeDefOrRef::default(),
+                TypeAttributes::Public
+                    | TypeAttributes::Abstract
+                    | TypeAttributes::Interface
+                    | TypeAttributes::WindowsRuntime,
+            );
+            file.Attribute(
+                writer::HasAttribute::TypeDef(def),
+                writer::AttributeType::MemberRef(guid_ctor),
+                &[
+                    (String::new(), Value::U32(id)),
+                    (String::new(), Value::U16(0x1000)),
+                    (String::new(), Value::U16(0x2000)),
+                    (String::new(), Value::U8(1)),
+                    (String::new(), Value::U8(2)),
+                    (String::new(), Value::U8(3)),
+                    (String::new(), Value::U8(4)),
+                    (String::new(), Value::U8(5)),
+                    (String::new(), Value::U8(6)),
+                    (String::new(), Value::U8(7)),
+                    (String::new(), Value::U8(8)),
+                ],
+            );
+        };
+        add_iface(&mut file, "IFirst", 0x0000_0001);
+        add_iface(&mut file, "ISecond", 0x0000_0002);
+        let _not_iface = file.TypeDef(
+            "Tests.Def",
+            "NotAnInterface",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+
+        let class_flags =
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime;
+        let mark_default = |file: &mut writer::File, class: writer::TypeDef, typ: &Type| {
+            let implementation = file.InterfaceImpl(class, typ);
+            file.Attribute(
+                writer::HasAttribute::InterfaceImpl(implementation),
+                writer::AttributeType::MemberRef(default_ctor),
+                &[],
+            );
+        };
+
+        let _zero = file.TypeDef(
+            "Tests.Def",
+            "ZeroDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+
+        let single = file.TypeDef(
+            "Tests.Def",
+            "SingleDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(&mut file, single, &Type::named("Tests.Def", "IFirst"));
+
+        let identical = file.TypeDef(
+            "Tests.Def",
+            "IdenticalDuplicateDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(&mut file, identical, &Type::named("Tests.Def", "IFirst"));
+        mark_default(&mut file, identical, &Type::named("Tests.Def", "IFirst"));
+
+        let conflicting = file.TypeDef(
+            "Tests.Def",
+            "ConflictingDefaults",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(&mut file, conflicting, &Type::named("Tests.Def", "IFirst"));
+        mark_default(&mut file, conflicting, &Type::named("Tests.Def", "ISecond"));
+
+        let non_named_err =
+            super::validate_default_interface_type("Tests.Def.NonNamedDefault", Type::I32)
+                .unwrap_err();
+        assert!(
+            non_named_err.contains("Tests.Def.NonNamedDefault"),
+            "{non_named_err}"
+        );
+        assert!(
+            non_named_err.contains("expected named interface"),
+            "{non_named_err}"
+        );
+
+        let open_generic = file.TypeDef(
+            "Tests.Def",
+            "OpenGenericDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        file.GenericParam(
+            "T",
+            writer::TypeOrMethodDef::TypeDef(open_generic),
+            0,
+            Default::default(),
+        );
+        mark_default(
+            &mut file,
+            open_generic,
+            &Type::Name(windows_metadata::TypeName {
+                namespace: "Tests.Def".into(),
+                name: "IGeneric`1".into(),
+                generics: vec![Type::Generic(0)],
+            }),
+        );
+
+        let missing = file.TypeDef(
+            "Tests.Def",
+            "MissingDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(&mut file, missing, &Type::named("Tests.Def", "IMissing"));
+
+        let non_iface = file.TypeDef(
+            "Tests.Def",
+            "StructDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(
+            &mut file,
+            non_iface,
+            &Type::named("Tests.Def", "NotAnInterface"),
+        );
+
+        let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
+        let ctx = super::ParseContext::uncached(&index);
+
+        let zero_def = index.expect("Tests.Def", "ZeroDefault");
+        assert!(
+            super::find_default_interface_type(&zero_def, ctx)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::parse_default_interface(ctx, &zero_def)
+                .unwrap()
+                .is_none()
+        );
+
+        let single_def = index.expect("Tests.Def", "SingleDefault");
+        assert!(matches!(
+            super::find_default_interface_type(&single_def, ctx).unwrap(),
+            Some(TypeMeta::Interface { ref name, .. }) if name == "IFirst"
+        ));
+        assert_eq!(
+            super::parse_default_interface(ctx, &single_def)
+                .unwrap()
+                .unwrap()
+                .name,
+            "IFirst"
+        );
+
+        let identical_def = index.expect("Tests.Def", "IdenticalDuplicateDefault");
+        assert!(matches!(
+            super::find_default_interface_type(&identical_def, ctx).unwrap(),
+            Some(TypeMeta::Interface { ref name, .. }) if name == "IFirst"
+        ));
+        assert_eq!(
+            super::parse_default_interface(ctx, &identical_def)
+                .unwrap()
+                .unwrap()
+                .name,
+            "IFirst"
+        );
+
+        let conflicting_def = index.expect("Tests.Def", "ConflictingDefaults");
+        for err in [
+            super::find_default_interface_type(&conflicting_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &conflicting_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.ConflictingDefaults"), "{err}");
+            assert!(err.contains("Tests.Def.IFirst"), "{err}");
+            assert!(err.contains("Tests.Def.ISecond"), "{err}");
+        }
+
+        let open_generic_def = index.expect("Tests.Def", "OpenGenericDefault");
+        for err in [
+            super::find_default_interface_type(&open_generic_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &open_generic_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.OpenGenericDefault"), "{err}");
+            assert!(err.contains("open generic"), "{err}");
+        }
+
+        let missing_def = index.expect("Tests.Def", "MissingDefault");
+        for err in [
+            super::find_default_interface_type(&missing_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &missing_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.MissingDefault"), "{err}");
+            assert!(err.contains("Tests.Def.IMissing"), "{err}");
+        }
+
+        let non_iface_def = index.expect("Tests.Def", "StructDefault");
+        for err in [
+            super::find_default_interface_type(&non_iface_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &non_iface_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.StructDefault"), "{err}");
+            assert!(err.contains("Tests.Def.NotAnInterface"), "{err}");
+            assert!(err.contains("not an interface"), "{err}");
+        }
+    }
+
+    #[test]
+    fn windows_sdk_all_typedefs_pass_strict_iid_and_default_interface_validation() {
+        let index = reader::Index::read(WINDOWS_WINMD).expect("Windows.winmd");
+        let mut checked = 0usize;
+        for def in index.all() {
+            super::extract_iid(&def).unwrap_or_else(|error| {
+                panic!("strict GuidAttribute check failed on real Windows.winmd: {error}")
+            });
+            super::find_default_interface_name(&def).unwrap_or_else(|error| {
+                panic!("strict DefaultAttribute check failed on real Windows.winmd: {error}")
+            });
+            checked += 1;
+        }
+        assert!(
+            checked > 1000,
+            "expected real Windows.winmd TypeDefs, found {checked}"
+        );
     }
 }

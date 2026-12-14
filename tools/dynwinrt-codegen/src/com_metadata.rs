@@ -627,7 +627,7 @@ struct ComParseCaches {
     raw_named_types: RwLock<HashMap<RowKey, RawComType>>,
     com_named_types: RwLock<HashMap<RowKey, TypeMeta>>,
     com_enums: RwLock<HashMap<RowKey, Option<ComEnumMeta>>>,
-    iids: RwLock<HashMap<RowKey, String>>,
+    iids: RwLock<HashMap<RowKey, Result<Option<String>, String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1095,7 +1095,10 @@ fn parse_com_interface_from_index(
     parse_com_interface_from_ctx(ComParseContext::uncached(index), namespace, name)
 }
 
-fn extract_iid_cached(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String {
+fn extract_iid_cached(
+    ctx: ComParseContext<'_>,
+    def: &reader::TypeDef,
+) -> Result<Option<String>, String> {
     let key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
@@ -1116,6 +1119,14 @@ fn extract_iid_cached(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String
             .insert(key, iid.clone());
     }
     iid
+}
+
+fn extract_iid_cached_or_empty(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String {
+    match extract_iid_cached(ctx, def) {
+        Ok(Some(iid)) => iid,
+        Ok(None) => String::new(),
+        Err(error) => panic!("{error}"),
+    }
 }
 
 fn parse_com_enum_def_cached(
@@ -1285,8 +1296,7 @@ fn parse_com_interface_from_def(
         .filter(|(_, name, _)| name != "IUnknown" && name != "IInspectable")
         .filter_map(|(namespace, name, _)| {
             let definition = index.get(namespace, name).next()?;
-            let iid = extract_iid_cached(ctx, &definition);
-            (!iid.is_empty()).then_some(iid)
+            extract_iid_cached(ctx, &definition).unwrap_or_else(|error| panic!("{error}"))
         })
         .collect::<Vec<_>>();
 
@@ -1314,7 +1324,7 @@ fn parse_com_interface_from_def(
     methods.extend(own_methods);
     raw_methods.extend(own_raw_methods);
 
-    let iid = extract_iid_cached(ctx, def);
+    let iid = extract_iid_cached_or_empty(ctx, def);
     let interface = InterfaceMeta {
         name: name.to_string(),
         namespace: namespace.to_string(),
@@ -1395,15 +1405,12 @@ fn parse_com_coclass_from_ctx(
     let Some(def) = index.get(namespace, name).next() else {
         return Ok(None);
     };
-    if !is_com_coclass(&def) {
+    if !is_com_coclass_shape(&def) {
         return Ok(None);
     }
-    let clsid = extract_iid_cached(ctx, &def);
-    if clsid.is_empty() {
-        return Err(format!(
-            "{namespace}.{name} is coclass-shaped but has no CLSID"
-        ));
-    }
+    let Some(clsid) = extract_iid_cached(ctx, &def)? else {
+        return Ok(None);
+    };
     let namespace_interfaces = |predicate: &dyn Fn(&str) -> bool| -> Vec<ComInterfaceMeta> {
         let mut results = Vec::new();
         let mut visit = |candidate: reader::TypeDef<'_>| {
@@ -1526,7 +1533,7 @@ fn parse_methods(
     def: &reader::TypeDef,
     base_offset: usize,
 ) -> (Vec<MethodMeta>, Vec<RawComMethod>) {
-    let declaring_iid = extract_iid_cached(ctx, def);
+    let declaring_iid = extract_iid_cached_or_empty(ctx, def);
     let declaring_namespace = def.namespace();
     let declaring_name = def.name();
     def.methods()
@@ -4658,12 +4665,11 @@ fn map_raw_com_type_inner(
                     }
                 });
             let iid = definition.as_ref().and_then(|definition| {
-                let iid = if kind == RawNamedKind::RuntimeClass {
-                    raw_runtime_class_default_iid(definition, ctx)?
+                if kind == RawNamedKind::RuntimeClass {
+                    raw_runtime_class_default_iid(definition, ctx)
                 } else {
-                    extract_iid_cached(ctx, definition)
-                };
-                (!iid.is_empty()).then_some(iid)
+                    extract_iid_cached(ctx, definition).unwrap_or_else(|error| panic!("{error}"))
+                }
             });
             let layout = (kind == RawNamedKind::Struct).then(|| {
                 let first_def = definition
@@ -4838,19 +4844,38 @@ fn supported_architecture_mask(definition: &reader::TypeDef) -> u8 {
         & 0b111
 }
 
+fn assert_default_interface_target(
+    owner: &reader::TypeDef,
+    name: &windows_metadata::TypeName,
+    interface: &reader::TypeDef,
+) {
+    if interface.extends().is_some()
+        || !interface
+            .flags()
+            .contains(windows_metadata::TypeAttributes::Interface)
+    {
+        panic!(
+            "malformed DefaultAttribute on {}.{}: `{}.{}` is not an interface",
+            owner.namespace(),
+            owner.name(),
+            name.namespace,
+            name.name
+        );
+    }
+}
+
 fn raw_runtime_class_default_iid(
     definition: &reader::TypeDef,
     ctx: ComParseContext<'_>,
 ) -> Option<String> {
-    definition
-        .interface_impls()
-        .find(|implementation| implementation.has_attribute("DefaultAttribute"))
-        .and_then(|implementation| match implementation.interface(&[]) {
-            windows_metadata::Type::Name(name) => ctx.index.get(&name.namespace, &name.name).next(),
-            _ => None,
-        })
-        .map(|interface| extract_iid_cached(ctx, &interface))
-        .filter(|iid| !iid.is_empty())
+    let name = crate::meta::find_default_interface_name(definition)
+        .unwrap_or_else(|error| panic!("{error}"))?;
+    if !name.generics.is_empty() {
+        return None;
+    }
+    let interface = ctx.index.get(&name.namespace, &name.name).next()?;
+    assert_default_interface_target(definition, &name, &interface);
+    extract_iid_cached(ctx, &interface).unwrap_or_else(|error| panic!("{error}"))
 }
 
 fn add_raw_pointer(mut inner: RawComType, depth: usize, constness: RawConstness) -> RawComType {
@@ -4985,7 +5010,7 @@ fn parse_com_delegate_def_cached(
     Some(TypeMeta::Delegate {
         namespace: def.namespace().to_string(),
         name: def.name().to_string(),
-        iid: extract_iid_cached(ctx, def),
+        iid: extract_iid_cached_or_empty(ctx, def),
     })
 }
 
@@ -5206,9 +5231,10 @@ fn find_coclass(
         let Some(def) = ctx.index.get(namespace, candidate).next() else {
             continue;
         };
-        if is_com_coclass_ctx(ctx, &def) {
-            let clsid = extract_iid_cached(ctx, &def);
-            if !clsid.is_empty() {
+        if is_com_coclass_shape(&def) {
+            if let Some(clsid) =
+                extract_iid_cached(ctx, &def).unwrap_or_else(|error| panic!("{error}"))
+            {
                 return (Some(candidate.to_string()), Some(clsid));
             }
         }
@@ -5224,22 +5250,16 @@ fn coclass_interface_matches_name(interface_name: &str, coclass_name: &str) -> b
         || stripped.trim_end_matches(|character: char| character.is_ascii_digit()) == coclass_name
 }
 
-fn is_com_coclass(def: &reader::TypeDef) -> bool {
+fn is_com_coclass_shape(def: &reader::TypeDef) -> bool {
     !def.flags()
         .contains(windows_metadata::TypeAttributes::Interface)
         && def
             .extends()
             .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
-        && !crate::meta::extract_iid(def).is_empty()
 }
 
-fn is_com_coclass_ctx(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> bool {
-    !def.flags()
-        .contains(windows_metadata::TypeAttributes::Interface)
-        && def
-            .extends()
-            .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
-        && !extract_iid_cached(ctx, def).is_empty()
+fn is_com_coclass(def: &reader::TypeDef) -> bool {
+    is_com_coclass_shape(def) && !matches!(crate::meta::extract_iid(def), Ok(None))
 }
 
 fn collect_referenced_enums(
@@ -5323,37 +5343,35 @@ fn build_runtime_class_default_iid_map(
         {
             continue;
         }
-        for implementation in def.interface_impls() {
-            if !implementation.has_attribute("DefaultAttribute") {
-                continue;
+        let Some(name) = crate::meta::find_default_interface_name(&def)
+            .unwrap_or_else(|error| panic!("{error}"))
+        else {
+            continue;
+        };
+        if !name.generics.is_empty() {
+            continue;
+        }
+        let Some(interface) = index.get(&name.namespace, &name.name).next() else {
+            // Match `find_runtime_class_default_iid_from_index`: an unresolved
+            // default interface returns `None` for that simple name.
+            map.insert(def.name().to_string(), None);
+            continue;
+        };
+        assert_default_interface_target(&def, &name, &interface);
+        let Some(iid) =
+            crate::meta::extract_iid(&interface).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            continue;
+        };
+        let candidate = (def.namespace().to_string(), name.name, iid);
+        match map.get_mut(def.name()) {
+            None => {
+                map.insert(def.name().to_string(), Some(candidate));
             }
-            let windows_metadata::Type::Name(name) = implementation.interface(&[]) else {
-                continue;
-            };
-            if !name.generics.is_empty() {
-                continue;
+            Some(Some(existing)) if existing == &candidate => {}
+            Some(slot) => {
+                *slot = None;
             }
-            let Some(interface) = index.get(&name.namespace, &name.name).next() else {
-                // Match `find_runtime_class_default_iid_from_index`: an unresolved
-                // default interface returns `None` for that simple name.
-                map.insert(def.name().to_string(), None);
-                break;
-            };
-            let iid = crate::meta::extract_iid(&interface);
-            if iid.is_empty() {
-                continue;
-            }
-            let candidate = (def.namespace().to_string(), name.name, iid);
-            match map.get_mut(def.name()) {
-                None => {
-                    map.insert(def.name().to_string(), Some(candidate));
-                }
-                Some(Some(existing)) if existing == &candidate => {}
-                Some(slot) => {
-                    *slot = None;
-                }
-            }
-            break;
         }
     }
     map
@@ -5376,28 +5394,26 @@ fn find_runtime_class_default_iid_from_index(
         {
             continue;
         }
-        for implementation in def.interface_impls() {
-            if !implementation.has_attribute("DefaultAttribute") {
-                continue;
-            }
-            let windows_metadata::Type::Name(name) = implementation.interface(&[]) else {
-                continue;
-            };
-            if !name.generics.is_empty() {
-                continue;
-            }
-            let interface = index.get(&name.namespace, &name.name).next()?;
-            let iid = crate::meta::extract_iid(&interface);
-            if iid.is_empty() {
-                continue;
-            }
-            let candidate = (def.namespace().to_string(), name.name, iid);
-            match &found {
-                None => found = Some(candidate),
-                Some(existing) if existing == &candidate => {}
-                Some(_) => collision = true,
-            }
-            break;
+        let Some(name) = crate::meta::find_default_interface_name(&def)
+            .unwrap_or_else(|error| panic!("{error}"))
+        else {
+            continue;
+        };
+        if !name.generics.is_empty() {
+            continue;
+        }
+        let interface = index.get(&name.namespace, &name.name).next()?;
+        assert_default_interface_target(&def, &name, &interface);
+        let Some(iid) =
+            crate::meta::extract_iid(&interface).unwrap_or_else(|error| panic!("{error}"))
+        else {
+            continue;
+        };
+        let candidate = (def.namespace().to_string(), name.name, iid);
+        match &found {
+            None => found = Some(candidate),
+            Some(existing) if existing == &candidate => {}
+            Some(_) => collision = true,
         }
     }
     (!collision).then_some(found).flatten()
@@ -7668,5 +7684,346 @@ mod tests {
             assert_eq!(left.base_chain, right.base_chain);
             assert_eq!(left.raw_methods, right.raw_methods);
         }
+    }
+
+    #[test]
+    fn extract_iid_cached_and_coclass_fail_closed_on_malformed_and_conflicting_guid() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("ComGuidValidation.winmd");
+        let value_type = file.TypeRef("System", "ValueType");
+        let guid_attr = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+        let valid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let bad_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::I32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+
+        let plain_struct = file.TypeDef(
+            "Tests.ComGuid",
+            "PlainStruct",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        let _ = plain_struct;
+
+        let malformed_coclass = file.TypeDef(
+            "Tests.ComGuid",
+            "BadGuidCoclass",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(malformed_coclass),
+            writer::AttributeType::MemberRef(bad_ctor),
+            &[
+                (String::new(), Value::I32(1)),
+                (String::new(), Value::U16(2)),
+                (String::new(), Value::U16(3)),
+                (String::new(), Value::U8(4)),
+                (String::new(), Value::U8(5)),
+                (String::new(), Value::U8(6)),
+                (String::new(), Value::U8(7)),
+                (String::new(), Value::U8(8)),
+                (String::new(), Value::U8(9)),
+                (String::new(), Value::U8(10)),
+                (String::new(), Value::U8(11)),
+            ],
+        );
+
+        let conflicting_coclass = file.TypeDef(
+            "Tests.ComGuid",
+            "ConflictingCoclass",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        for id in [0x1111_0001u32, 0x2222_0002u32] {
+            file.Attribute(
+                writer::HasAttribute::TypeDef(conflicting_coclass),
+                writer::AttributeType::MemberRef(valid_ctor),
+                &[
+                    (String::new(), Value::U32(id)),
+                    (String::new(), Value::U16(0x1000)),
+                    (String::new(), Value::U16(0x2000)),
+                    (String::new(), Value::U8(1)),
+                    (String::new(), Value::U8(2)),
+                    (String::new(), Value::U8(3)),
+                    (String::new(), Value::U8(4)),
+                    (String::new(), Value::U8(5)),
+                    (String::new(), Value::U8(6)),
+                    (String::new(), Value::U8(7)),
+                    (String::new(), Value::U8(8)),
+                ],
+            );
+        }
+
+        let bytes = file.into_stream();
+        let (com_session, _) = ComMetadataSession::from_single_bytes(bytes.clone()).unwrap();
+        let meta_session = crate::meta::MetadataSession::from_index(reader::Index::new(vec![
+            reader::File::new(bytes).unwrap(),
+        ]));
+
+        // Plain struct without GuidAttribute remains Ok(None) and non-coclass.
+        let plain_def = com_session.index().expect("Tests.ComGuid", "PlainStruct");
+        assert_eq!(
+            extract_iid_cached(com_session.ctx(), &plain_def).unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_com_request_with_metadata_session(
+                &meta_session,
+                "Tests.ComGuid",
+                "PlainStruct"
+            ),
+            ComRequestKind::None
+        );
+        assert!(
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "PlainStruct")
+                .unwrap()
+                .is_none()
+        );
+
+        // Malformed GuidAttribute is classified as coclass and fails closed with Err (cached).
+        assert_eq!(
+            classify_com_request_with_metadata_session(
+                &meta_session,
+                "Tests.ComGuid",
+                "BadGuidCoclass"
+            ),
+            ComRequestKind::ComCoclass
+        );
+        let bad_def = com_session
+            .index()
+            .expect("Tests.ComGuid", "BadGuidCoclass");
+        let first_err = extract_iid_cached(com_session.ctx(), &bad_def).unwrap_err();
+        let cached_err = extract_iid_cached(com_session.ctx(), &bad_def).unwrap_err();
+        assert_eq!(first_err, cached_err);
+        assert!(
+            first_err.contains("Tests.ComGuid.BadGuidCoclass"),
+            "{first_err}"
+        );
+        assert!(first_err.contains("argument 0"), "{first_err}");
+        let coclass_err =
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "BadGuidCoclass")
+                .unwrap_err();
+        assert_eq!(coclass_err, first_err);
+
+        // Conflicting GuidAttributes on coclass fail closed with Err.
+        let conflict_err =
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "ConflictingCoclass")
+                .unwrap_err();
+        assert!(
+            conflict_err.contains("Tests.ComGuid.ConflictingCoclass"),
+            "{conflict_err}"
+        );
+        assert!(conflict_err.contains("conflicting"), "{conflict_err}");
+    }
+
+    #[test]
+    fn com_runtime_class_default_iid_fails_closed_on_conflicting_default_attributes() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("ComDefaultAttr.winmd");
+        let object = file.TypeRef("System", "Object");
+        let guid_attr = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+        let guid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+        let default_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![],
+            },
+            writer::MemberRefParent::TypeRef(default_attr),
+        );
+
+        let add_iface = |file: &mut writer::File, name: &str, id: u32| {
+            let def = file.TypeDef(
+                "Tests.ComDef",
+                name,
+                writer::TypeDefOrRef::default(),
+                TypeAttributes::Public
+                    | TypeAttributes::Abstract
+                    | TypeAttributes::Interface
+                    | TypeAttributes::WindowsRuntime,
+            );
+            file.Attribute(
+                writer::HasAttribute::TypeDef(def),
+                writer::AttributeType::MemberRef(guid_ctor),
+                &[
+                    (String::new(), Value::U32(id)),
+                    (String::new(), Value::U16(0x1000)),
+                    (String::new(), Value::U16(0x2000)),
+                    (String::new(), Value::U8(1)),
+                    (String::new(), Value::U8(2)),
+                    (String::new(), Value::U8(3)),
+                    (String::new(), Value::U8(4)),
+                    (String::new(), Value::U8(5)),
+                    (String::new(), Value::U8(6)),
+                    (String::new(), Value::U8(7)),
+                    (String::new(), Value::U8(8)),
+                ],
+            );
+        };
+        add_iface(&mut file, "IAlpha", 0xaaaa_0001);
+        add_iface(&mut file, "IBeta", 0xbbbb_0002);
+
+        let valid_class = file.TypeDef(
+            "Tests.ComDef",
+            "GoodClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let valid_impl = file.InterfaceImpl(valid_class, &Type::named("Tests.ComDef", "IAlpha"));
+        file.Attribute(
+            writer::HasAttribute::InterfaceImpl(valid_impl),
+            writer::AttributeType::MemberRef(default_ctor),
+            &[],
+        );
+
+        let bad_class = file.TypeDef(
+            "Tests.ComDef",
+            "BadClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        for target in ["IAlpha", "IBeta"] {
+            let implementation =
+                file.InterfaceImpl(bad_class, &Type::named("Tests.ComDef", target));
+            file.Attribute(
+                writer::HasAttribute::InterfaceImpl(implementation),
+                writer::AttributeType::MemberRef(default_ctor),
+                &[],
+            );
+        }
+
+        let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
+        let ctx = ComParseContext::uncached(&index);
+
+        let good_def = index.expect("Tests.ComDef", "GoodClass");
+        assert_eq!(
+            raw_runtime_class_default_iid(&good_def, ctx),
+            Some("aaaa0001-1000-2000-0102-030405060708".to_string())
+        );
+        assert_eq!(
+            find_runtime_class_default_iid_from_index(&index, "GoodClass"),
+            Some((
+                "Tests.ComDef".to_string(),
+                "IAlpha".to_string(),
+                "aaaa0001-1000-2000-0102-030405060708".to_string(),
+            ))
+        );
+
+        let bad_def = index.expect("Tests.ComDef", "BadClass");
+        let raw_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            raw_runtime_class_default_iid(&bad_def, ctx)
+        }));
+        assert!(
+            raw_panic.is_err(),
+            "expected panic on conflicting DefaultAttribute"
+        );
+
+        let lookup_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            find_runtime_class_default_iid_from_index(&index, "BadClass")
+        }));
+        assert!(
+            lookup_panic.is_err(),
+            "expected panic on conflicting DefaultAttribute in simple-name lookup"
+        );
+
+        let map_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_runtime_class_default_iid_map(&index)
+        }));
+        assert!(
+            map_panic.is_err(),
+            "expected panic on conflicting DefaultAttribute in default IID map"
+        );
+    }
+
+    #[test]
+    fn win32_metadata_all_typedefs_pass_strict_iid_and_default_interface_validation() {
+        let Some(winmd) = std::env::var("DYNWINRT_WIN32_WINMD")
+            .ok()
+            .filter(|path| std::path::Path::new(path).exists())
+        else {
+            return;
+        };
+        let index = reader::Index::read(&winmd).expect("Windows.Win32.winmd");
+        let mut checked = 0usize;
+        for def in index.all() {
+            crate::meta::extract_iid(&def).unwrap_or_else(|error| {
+                panic!("strict GuidAttribute check failed on Windows.Win32.winmd: {error}")
+            });
+            crate::meta::find_default_interface_name(&def).unwrap_or_else(|error| {
+                panic!("strict DefaultAttribute check failed on Windows.Win32.winmd: {error}")
+            });
+            checked += 1;
+        }
+        assert!(
+            checked > 1000,
+            "expected real Windows.Win32.winmd TypeDefs, found {checked}"
+        );
     }
 }

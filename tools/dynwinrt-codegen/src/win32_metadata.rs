@@ -2452,7 +2452,7 @@ fn map_named(
     let Some(definition) = index.get(namespace, name).next() else {
         return named(namespace, name, RawNamedKind::Unknown);
     };
-    let iid = crate::meta::extract_iid(&definition);
+    let iid = crate::meta::extract_iid_or_empty(&definition);
     if definition.extends().is_none() && !iid.is_empty() {
         return named(namespace, name, RawNamedKind::ComInterface { iid });
     }
