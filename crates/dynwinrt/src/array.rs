@@ -344,11 +344,8 @@ fn has_struct_non_blittable_fields(handle: &TypeHandle) -> bool {
     false
 }
 
-/// Release non-blittable fields inside a struct stored in a raw buffer.
-/// Recursively handles nested structs. Does NOT free the buffer itself.
-unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
-    let count = handle.field_count();
-    for i in 0..count {
+unsafe fn release_struct_fields_prefix(handle: &TypeHandle, ptr: *const u8, field_limit: usize) {
+    for i in (0..field_limit).rev() {
         let kind = handle.table().field_kind(handle.kind(), i);
         if !kind.needs_drop_recursive() {
             continue;
@@ -378,8 +375,15 @@ unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
     }
 }
 
+/// Release non-blittable fields inside a struct stored in a raw buffer.
+/// Recursively handles nested structs. Does NOT free the buffer itself.
+unsafe fn release_struct_fields(handle: &TypeHandle, ptr: *const u8) {
+    unsafe { release_struct_fields_prefix(handle, ptr, handle.field_count()) };
+}
+
 /// Duplicate non-blittable fields inside a struct in a raw buffer (after memcpy).
-/// Recursively handles nested structs.
+/// Recursively handles nested structs. On failure at field `i`, releases all
+/// already-duplicated fields `0..i` of this element before returning `Err`.
 unsafe fn duplicate_struct_fields(
     handle: &TypeHandle,
     ptr: *mut u8,
@@ -391,7 +395,7 @@ unsafe fn duplicate_struct_fields(
             continue;
         }
         let offset = handle.field_offset(i);
-        unsafe {
+        let step: std::result::Result<(), windows_core::HRESULT> = unsafe {
             match kind {
                 TypeKind::HString => {
                     let raw = *(ptr.add(offset) as *const *mut c_void);
@@ -401,20 +405,32 @@ unsafe fn duplicate_struct_fields(
                         let cloned: *mut c_void = std::mem::transmute(hstr.clone());
                         (ptr.add(offset) as *mut *mut c_void).write(cloned);
                     }
+                    Ok(())
                 }
                 kind if kind.is_com_pointer() => {
                     let raw = *(ptr.add(offset) as *const *mut c_void);
                     if !raw.is_null() {
-                        let cloned = crate::com_helpers::com_to_usize(raw)?;
-                        (ptr.add(offset) as *mut *mut c_void).write(cloned as *mut c_void);
+                        match crate::com_helpers::com_to_usize(raw) {
+                            Ok(cloned) => {
+                                (ptr.add(offset) as *mut *mut c_void).write(cloned as *mut c_void);
+                                Ok(())
+                            }
+                            Err(hr) => Err(hr),
+                        }
+                    } else {
+                        Ok(())
                     }
                 }
                 TypeKind::Struct(_) => {
                     let field_handle = handle.field_type(i);
-                    duplicate_struct_fields(&field_handle, ptr.add(offset))?;
+                    duplicate_struct_fields(&field_handle, ptr.add(offset))
                 }
-                _ => {}
+                _ => Ok(()),
             }
+        };
+        if let Err(hr) = step {
+            unsafe { release_struct_fields_prefix(handle, ptr, i) };
+            return Err(hr);
         }
     }
     Ok(())
