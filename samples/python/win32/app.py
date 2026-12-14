@@ -33,6 +33,10 @@ from dynwinrt.win32 import DynWin32Resource
 import generated.com as generated_com
 from generated.com import IMalloc, IShellLinkW
 import generated.win32 as generated_win32
+from generated.win32.windows.win32.foundation import (
+    HANDLE_FLAGS,
+    set_handle_information,
+)
 from generated.win32.windows.win32.graphics.gdi import (
     MONITORINFO,
     POINT,
@@ -211,55 +215,104 @@ def demo_piped_child_process() -> None:
         security_descriptor=None,
         inherit_handle=True,
     )
-    pipe = create_pipe(pipe_security, 0)
-    if not pipe.result or pipe.h_read_pipe is None or pipe.h_write_pipe is None:
-        raise RuntimeError(f"CreatePipe failed: {pipe.last_error}")
+    stdin_pipe = create_pipe(pipe_security, 0)
+    if (
+        not stdin_pipe.result
+        or stdin_pipe.h_read_pipe is None
+        or stdin_pipe.h_write_pipe is None
+    ):
+        raise RuntimeError(f"CreatePipe(stdin) failed: {stdin_pipe.last_error}")
 
-    with pipe.h_read_pipe as read_pipe, pipe.h_write_pipe as write_pipe:
-        startup_info = create_startup_info_w(
-            flags=STARTF_USESTDHANDLES,
-            show_window=0,
-            title="dynwinrt-win32-py-pipe",
-            std_output=write_pipe,
-            std_error=write_pipe,
-        )
-        process_info = create_process_information()
-        comspec = os.environ.get("ComSpec", "cmd.exe")
-        command = f'"{comspec}" /d /c echo dynwinrt-win32-py'
+    with stdin_pipe.h_read_pipe as stdin_read, stdin_pipe.h_write_pipe as stdin_write:
+        stdout_pipe = create_pipe(pipe_security, 0)
+        if (
+            not stdout_pipe.result
+            or stdout_pipe.h_read_pipe is None
+            or stdout_pipe.h_write_pipe is None
+        ):
+            raise RuntimeError(f"CreatePipe(stdout) failed: {stdout_pipe.last_error}")
 
-        spawned = create_process_w(
-            None,
-            command,
-            None,
-            None,
-            True,
-            PROCESS_CREATION_FLAGS.CREATE_NO_WINDOW,
-            None,
-            startup_info,
-            process_info,
-        )
-        if not spawned.result:
-            raise RuntimeError(f"CreateProcessW failed: {spawned.last_error}")
+        with (
+            stdout_pipe.h_read_pipe as stdout_read,
+            stdout_pipe.h_write_pipe as stdout_write,
+        ):
+            # Keep the parent's pipe ends non-inheritable and close stdin's write end
+            # so a child reading standard input immediately receives clean EOF.
+            clear_stdout_read = set_handle_information(
+                stdout_read,
+                HANDLE_FLAGS.HANDLE_FLAG_INHERIT,
+                0,
+            )
+            if not clear_stdout_read.result:
+                raise RuntimeError(
+                    "SetHandleInformation(stdout read) failed: "
+                    f"{clear_stdout_read.last_error}"
+                )
+            clear_stdin_write = set_handle_information(
+                stdin_write,
+                HANDLE_FLAGS.HANDLE_FLAG_INHERIT,
+                0,
+            )
+            if not clear_stdin_write.result:
+                raise RuntimeError(
+                    "SetHandleInformation(stdin write) failed: "
+                    f"{clear_stdin_write.last_error}"
+                )
+            stdin_write.close()
 
-        child_process = take_process_information_process(process_info)
-        child_thread = take_process_information_thread(process_info)
-        if child_process is None or child_thread is None:
-            raise RuntimeError("PROCESS_INFORMATION handles were unexpectedly missing")
+            startup_info = create_startup_info_w(
+                flags=STARTF_USESTDHANDLES,
+                show_window=0,
+                title="dynwinrt-win32-py-pipe",
+                std_input=stdin_read,
+                std_output=stdout_write,
+                std_error=stdout_write,
+            )
+            process_info = create_process_information()
+            comspec = os.environ.get("ComSpec", "cmd.exe")
+            command = f'"{comspec}" /d /c echo dynwinrt-win32-py'
 
-        with child_process as proc, child_thread:
-            waited = wait_for_single_object(proc, 10_000)
-            assert waited.result == WAIT_EVENT.WAIT_OBJECT_0
-            exit_status = get_exit_code_process(proc)
-            assert exit_status.result is True and exit_status.exit_code == 0
+            # Note: b_inherit_handles=True inherits every inheritable handle in the
+            # process. A production host requiring an explicit handle allowlist would
+            # use PROC_THREAD_ATTRIBUTE_HANDLE_LIST with STARTUPINFOEXW.
+            spawned = create_process_w(
+                None,
+                command,
+                None,
+                None,
+                True,
+                PROCESS_CREATION_FLAGS.CREATE_NO_WINDOW,
+                None,
+                startup_info,
+                process_info,
+            )
+            if not spawned.result:
+                raise RuntimeError(f"CreateProcessW failed: {spawned.last_error}")
 
-            output = bytearray(256)
-            peek = peek_named_pipe(read_pipe, output)
-            if not peek.result or peek.bytes_read <= 0:
-                raise RuntimeError(f"PeekNamedPipe failed: {peek.last_error}")
-            captured = bytes(output[: peek.bytes_read]).decode("utf-8").strip()
-            assert captured == "dynwinrt-win32-py"
+            # Close the parent's copies of the child-inherited pipe ends after spawn.
+            stdin_read.close()
+            stdout_write.close()
 
-    assert pipe.h_read_pipe.closed and pipe.h_write_pipe.closed
+            child_process = take_process_information_process(process_info)
+            child_thread = take_process_information_thread(process_info)
+            if child_process is None or child_thread is None:
+                raise RuntimeError("PROCESS_INFORMATION handles were unexpectedly missing")
+
+            with child_process as proc, child_thread:
+                waited = wait_for_single_object(proc, 10_000)
+                assert waited.result == WAIT_EVENT.WAIT_OBJECT_0
+                exit_status = get_exit_code_process(proc)
+                assert exit_status.result is True and exit_status.exit_code == 0
+
+                output = bytearray(256)
+                peek = peek_named_pipe(stdout_read, output)
+                if not peek.result or peek.bytes_read <= 0:
+                    raise RuntimeError(f"PeekNamedPipe failed: {peek.last_error}")
+                captured = bytes(output[: peek.bytes_read]).decode("utf-8").strip()
+                assert captured == "dynwinrt-win32-py"
+
+    assert stdin_read.closed and stdin_write.closed
+    assert stdout_read.closed and stdout_write.closed
     print(f"4. Piped child stdout: {captured}")
 
 

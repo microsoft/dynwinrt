@@ -58,6 +58,7 @@ if (Test-Path -LiteralPath $output) {
 }
 
 $targets = @(
+    "Windows.Win32.Foundation.Apis",
     "Windows.Win32.System.SystemInformation.Apis",
     "Windows.Win32.System.Registry.Apis",
     "Windows.Win32.Storage.FileSystem.Apis",

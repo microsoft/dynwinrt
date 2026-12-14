@@ -16,10 +16,13 @@ stock Windows 10/11 machine:
 3. **DPAPI round-trip** (`CryptProtectData`, `CryptUnprotectData`): encrypts and
    decrypts a payload with optional entropy using `create_crypt_integer_blob`
    (immutable `bytes`) and one-shot `take_crypt_integer_blob_data`.
-4. **Piped child process stdout redirection** (`CreatePipe`, `CreateProcessW`,
-   `WaitForSingleObject`, `GetExitCodeProcess`, `PeekNamedPipe`): redirects
-   `cmd.exe /d /c echo dynwinrt-win32-py` via `create_startup_info_w` handle
-   leases with deterministic `with` cleanup.
+4. **Piped child process stdout redirection** (`CreatePipe`,
+   `SetHandleInformation`, `CreateProcessW`, `WaitForSingleObject`,
+   `GetExitCodeProcess`, `PeekNamedPipe`): marks parent pipe ends
+   non-inheritable (`HANDLE_FLAGS.HANDLE_FLAG_INHERIT`, `0`), supplies an EOF
+   stdin pipe alongside stdout/stderr via `create_startup_info_w` handle leases,
+   redirects `cmd.exe /d /c echo dynwinrt-win32-py`, and closes all handles
+   deterministically with `with`.
 5. **`FreeWith` string output** (`SHGetKnownFolderPath`): queries
    `FOLDERID_Profile`, automatically decoding the returned `PWSTR*` and freeing
    it via `CoTaskMemFree`.

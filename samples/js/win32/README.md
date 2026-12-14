@@ -11,7 +11,7 @@ native call signatures are required.
 | [system-info.mjs](system-info.mjs) | `GetTickCount64`, `GetSystemTime` | A `bigint` return and the typed `SYSTEMTIME` POD wrapper (`wYear`, `wMonth`, `wDay`, ...). |
 | [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Generated `Apis` constants (`HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, `WIN32_ERROR.ERROR_SUCCESS`), size probing, UTF-16 buffer decoding, and deterministic `HKEY` cleanup. |
 | [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | Generated file enums, IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
-| [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`STARTUPINFOW` handle borrow lease), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
+| [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `SetHandleInformation`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`SetHandleInformation` non-inheritable parent ends + `STARTUPINFOW` `stdInput`/`stdOutput`/`stdError` handle leases), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
 
 None of the samples requires administrator privileges, network access at
 runtime, package identity, or WinAppSDK initialization. Application code uses
@@ -76,12 +76,13 @@ Generated files and `node_modules` are local artifacts and are not tracked.
 
 ## Generated modules
 
-The seven namespaces are kept in separate directories:
+The eight namespaces are kept in separate directories:
 
 ```text
 generated\
   package.json
   win32\
+    windows\win32\foundation\
     windows\win32\security\cryptography\
     windows\win32\storage\file-system\
     windows\win32\system\pipes\
@@ -159,10 +160,13 @@ covered separately by the Win32 E2E runners.
    entropy via `cryptProtectData` / `cryptUnprotectData`, using
    `createCryptIntegerBlob` and one-shot `takeCryptIntegerBlobData` (which frees
    the native `LocalFree` buffer after copying bytes).
-2. **Piped child process stdout:** creates an inheritable anonymous pipe with
-   `createPipe`, borrows `hWritePipe` into `STARTUPINFOW` (`createStartupInfoW`),
-   runs `cmd.exe /d /c echo dynwinrt-win32-js` via `createProcessW`, captures
-   stdout with `peekNamedPipe`, and closes process, thread, and pipe handles in
+2. **Piped child process stdout:** creates inheritable stdin/stdout anonymous
+   pipes with `createPipe`, marks the parent's ends non-inheritable with
+   `setHandleInformation` (`HANDLE_FLAGS.HANDLE_FLAG_INHERIT`, `0`) and closes
+   stdin's write end for clean EOF, borrows all three stdio handles into
+   `STARTUPINFOW` (`createStartupInfoW`), runs
+   `cmd.exe /d /c echo dynwinrt-win32-js` via `createProcessW`, captures stdout
+   with `peekNamedPipe`, and closes process, thread, and pipe handles in
    `finally`.
 3. **`FreeWith` known folders:** queries `SHGetKnownFolderPath` for
    `FOLDERID_Profile` and `FOLDERID_Desktop`; the generated wrapper immediately

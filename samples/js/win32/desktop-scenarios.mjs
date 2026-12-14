@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 
 import {
+  HANDLE_FLAGS,
+  setHandleInformation,
+} from "./generated/win32/windows/win32/foundation/index.mjs";
+import {
   CRYPTPROTECT_UI_FORBIDDEN,
   createCryptIntegerBlob,
   cryptProtectData,
@@ -90,73 +94,115 @@ function guidToBuffer(guidText) {
   );
 }
 
-// 2. Piped child process stdout redirection (CreatePipe + STARTUPINFOW borrow lease + CreateProcessW)
+// 2. Piped child process stdout redirection (CreatePipe + SetHandleInformation + STARTUPINFOW borrow lease + CreateProcessW)
 {
   const inheritable = createSecurityAttributes({
     securityDescriptor: null,
     inheritHandle: true,
   });
-  const pipe = createPipe(inheritable, 0);
-  if (!pipe.result || !pipe.hReadPipe || !pipe.hWritePipe) {
-    throw new Error(`CreatePipe failed with error ${pipe.lastError}`);
+  const stdinPipe = createPipe(inheritable, 0);
+  if (!stdinPipe.result || !stdinPipe.hReadPipe || !stdinPipe.hWritePipe) {
+    throw new Error(`CreatePipe(stdin) failed with error ${stdinPipe.lastError}`);
   }
 
   // Deterministic try/finally cleanup works on Node.js 18+; DynWin32Resource
   // also implements [Symbol.dispose]() for `using` in TypeScript / Node.js 24+.
   try {
-    const startupInfo = createStartupInfoW({
-      flags: STARTF_USESTDHANDLES,
-      showWindow: 0,
-      title: "dynwinrt-win32-js-pipe",
-      stdOutput: pipe.hWritePipe,
-      stdError: pipe.hWritePipe,
-    });
-    const processInfo = createProcessInformation();
-    const comspec = process.env.ComSpec || "cmd.exe";
-    const command = `"${comspec}" /d /c echo dynwinrt-win32-js`;
-
-    const spawned = createProcessW(
-      null,
-      command,
-      null,
-      null,
-      true,
-      PROCESS_CREATION_FLAGS.CREATE_NO_WINDOW,
-      null,
-      startupInfo,
-      processInfo,
-    );
-    if (!spawned.result) {
-      throw new Error(`CreateProcessW failed with error ${spawned.lastError}`);
+    const stdoutPipe = createPipe(inheritable, 0);
+    if (!stdoutPipe.result || !stdoutPipe.hReadPipe || !stdoutPipe.hWritePipe) {
+      throw new Error(`CreatePipe(stdout) failed with error ${stdoutPipe.lastError}`);
     }
-
-    const childProcess = takeProcessInformationProcess(processInfo);
-    const childThread = takeProcessInformationThread(processInfo);
-    assert(childProcess && childThread);
 
     try {
-      const waited = waitForSingleObject(childProcess, 10000);
-      assert.equal(waited.result, WAIT_EVENT.WAIT_OBJECT_0);
-
-      const exitStatus = getExitCodeProcess(childProcess);
-      assert.equal(exitStatus.result, true);
-      assert.equal(exitStatus.exitCode, 0);
-
-      const output = Buffer.alloc(256);
-      const peek = peekNamedPipe(pipe.hReadPipe, output);
-      if (!peek.result || peek.bytesRead <= 0) {
-        throw new Error(`PeekNamedPipe failed with error ${peek.lastError}`);
+      // Keep the parent's pipe ends non-inheritable and close stdin's write end
+      // so a child reading standard input immediately receives clean EOF.
+      const clearStdoutRead = setHandleInformation(
+        stdoutPipe.hReadPipe,
+        HANDLE_FLAGS.HANDLE_FLAG_INHERIT,
+        0,
+      );
+      if (!clearStdoutRead.result) {
+        throw new Error(
+          `SetHandleInformation(stdout read) failed with error ${clearStdoutRead.lastError}`,
+        );
       }
-      const captured = output.subarray(0, peek.bytesRead).toString("utf8").trim();
-      assert.equal(captured, "dynwinrt-win32-js");
-      console.log(`Piped child stdout: ${captured}`);
+      const clearStdinWrite = setHandleInformation(
+        stdinPipe.hWritePipe,
+        HANDLE_FLAGS.HANDLE_FLAG_INHERIT,
+        0,
+      );
+      if (!clearStdinWrite.result) {
+        throw new Error(
+          `SetHandleInformation(stdin write) failed with error ${clearStdinWrite.lastError}`,
+        );
+      }
+      stdinPipe.hWritePipe.close();
+
+      const startupInfo = createStartupInfoW({
+        flags: STARTF_USESTDHANDLES,
+        showWindow: 0,
+        title: "dynwinrt-win32-js-pipe",
+        stdInput: stdinPipe.hReadPipe,
+        stdOutput: stdoutPipe.hWritePipe,
+        stdError: stdoutPipe.hWritePipe,
+      });
+      const processInfo = createProcessInformation();
+      const comspec = process.env.ComSpec || "cmd.exe";
+      const command = `"${comspec}" /d /c echo dynwinrt-win32-js`;
+
+      // Note: bInheritHandles = true inherits every inheritable handle in the
+      // process. A production host requiring an explicit handle allowlist would
+      // use PROC_THREAD_ATTRIBUTE_HANDLE_LIST with STARTUPINFOEXW.
+      const spawned = createProcessW(
+        null,
+        command,
+        null,
+        null,
+        true,
+        PROCESS_CREATION_FLAGS.CREATE_NO_WINDOW,
+        null,
+        startupInfo,
+        processInfo,
+      );
+      if (!spawned.result) {
+        throw new Error(`CreateProcessW failed with error ${spawned.lastError}`);
+      }
+
+      // Close the parent's copies of the child-inherited pipe ends now that spawn succeeded.
+      stdinPipe.hReadPipe.close();
+      stdoutPipe.hWritePipe.close();
+
+      const childProcess = takeProcessInformationProcess(processInfo);
+      const childThread = takeProcessInformationThread(processInfo);
+      assert(childProcess && childThread);
+
+      try {
+        const waited = waitForSingleObject(childProcess, 10000);
+        assert.equal(waited.result, WAIT_EVENT.WAIT_OBJECT_0);
+
+        const exitStatus = getExitCodeProcess(childProcess);
+        assert.equal(exitStatus.result, true);
+        assert.equal(exitStatus.exitCode, 0);
+
+        const output = Buffer.alloc(256);
+        const peek = peekNamedPipe(stdoutPipe.hReadPipe, output);
+        if (!peek.result || peek.bytesRead <= 0) {
+          throw new Error(`PeekNamedPipe failed with error ${peek.lastError}`);
+        }
+        const captured = output.subarray(0, peek.bytesRead).toString("utf8").trim();
+        assert.equal(captured, "dynwinrt-win32-js");
+        console.log(`Piped child stdout: ${captured}`);
+      } finally {
+        childThread.close();
+        childProcess.close();
+      }
     } finally {
-      childThread.close();
-      childProcess.close();
+      stdoutPipe.hWritePipe.close();
+      stdoutPipe.hReadPipe.close();
     }
   } finally {
-    pipe.hWritePipe.close();
-    pipe.hReadPipe.close();
+    stdinPipe.hWritePipe.close();
+    stdinPipe.hReadPipe.close();
   }
 }
 

@@ -48,8 +48,14 @@ Flat Win32 workflows in JavaScript/TypeScript and Python. Each entry follows
   contracts validate metadata provenance against the pinned
   `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview`
   (SHA-256 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`).
-- **Fix:** Restore the pinned package, verify its SHA-256, and point
-  `--winmd` or `DYNWINRT_WIN32_WINMD` at it:
+  Without an explicit `--winmd` flag, `dynwinrt-codegen generate` auto-detects
+  only the WinRT `Windows.winmd` and does **not** implicitly read
+  `DYNWINRT_WIN32_WINMD`.
+- **Fix:** Restore the pinned package, verify its SHA-256, and pass it
+  explicitly to `dynwinrt-codegen` via `--winmd <path>` (for example
+  `--winmd $env:DYNWINRT_WIN32_WINMD`). Setting `DYNWINRT_WIN32_WINMD` is read
+  by this repository's sample `generate.ps1` scripts and E2E/test harnesses,
+  not implicitly by `dynwinrt-codegen` itself:
 
   ```powershell
   $metadataRoot = Join-Path $env:TEMP "dynwinrt-win32metadata"
@@ -63,7 +69,11 @@ Flat Win32 workflows in JavaScript/TypeScript and Python. Each entry follows
     Select-Object -First 1).FullName
   (Get-FileHash $winmd -Algorithm SHA256).Hash
   # Expected: B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D
+
+  # Used by sample generate.ps1 scripts and E2E harnesses, or passed via --winmd:
   $env:DYNWINRT_WIN32_WINMD = $winmd
+  dynwinrt-codegen generate --winmd $env:DYNWINRT_WIN32_WINMD `
+    --namespace Windows.Win32.System.Registry --class-name Apis --output .\generated
   ```
 
 ### Checking whether a COM interface or Win32 function is supported before generating
