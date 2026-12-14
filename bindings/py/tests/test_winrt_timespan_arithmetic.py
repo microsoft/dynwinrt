@@ -7,6 +7,7 @@ from datetime import timedelta
 import importlib.util
 import math
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import textwrap
 
 import pytest
 
+import dynwinrt
 from dynwinrt import WinRTTimeSpan
 
 
@@ -540,19 +542,32 @@ def test_timespan_stubs_mypy_and_pyright(tmp_path):
 
 
 def test_import_dynwinrt_stays_lightweight():
+    pkg_parent = str(Path(dynwinrt.__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    env.pop("COVERAGE_PROCESS_START", None)
+    # Use -I -B -S so site-packages .pth hooks (such as coverage-python's
+    # dynwinrt_coverage.pth, which unconditionally runs `import coverage` and
+    # loads `_socket`) cannot pollute sys.modules before `import dynwinrt`.
     result = subprocess.run(
         [
             sys.executable,
+            "-I",
             "-B",
+            "-S",
             "-c",
             (
-                "import sys, dynwinrt; "
+                "import sys; "
+                "sys.path.insert(0, sys.argv[1]); "
+                "assert '_socket' not in sys.modules, '_socket preloaded'; "
+                "import dynwinrt; "
                 "assert '_socket' not in sys.modules, '_socket imported'; "
                 "assert 'importlib.metadata' not in sys.modules, 'importlib.metadata imported'; "
                 "assert 'fractions' not in sys.modules, 'fractions imported'; "
                 "print('lightweight-ok')"
             ),
+            pkg_parent,
         ],
+        env=env,
         capture_output=True,
         text=True,
         timeout=30,
