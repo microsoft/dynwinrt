@@ -6196,6 +6196,131 @@ mod iface_tests {
     }
 
     #[test]
+    fn corrupt_typespec_and_interface_impl_preflight_rejects_without_panic() {
+        use windows_metadata::{MethodCallAttributes, Signature, Type, TypeAttributes, writer};
+
+        let mut file = writer::File::new("CorruptTypeSpecUnit.winmd");
+        let object = file.TypeRef("System", "Object");
+        let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+        let default_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![],
+            },
+            writer::MemberRefParent::TypeRef(default_attr),
+        );
+        let class = file.TypeDef(
+            "Tests.CorruptSpec",
+            "BadClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let impl_row = file.InterfaceImpl(
+            class,
+            &Type::Name(windows_metadata::TypeName {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: "IVector`1".into(),
+                generics: vec![Type::I32],
+            }),
+        );
+        file.Attribute(
+            writer::HasAttribute::InterfaceImpl(impl_row),
+            writer::AttributeType::MemberRef(default_ctor),
+            &[],
+        );
+        let valid_bytes = file.into_stream();
+        crate::win32_metadata::validate_winmd_bytes(&valid_bytes).unwrap();
+
+        // 1. Truncated TypeSpec.Signature blob: `[0x15, 0x12]` (truncated GENERICINST).
+        let sig_pos = valid_bytes
+            .windows(6)
+            .position(|w| {
+                w[0] == 0x05 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x08
+            })
+            .expect("locate TypeSpec GENERICINST blob");
+        let mut truncated = valid_bytes.clone();
+        truncated[sig_pos] = 0x02;
+        let trunc_err = crate::win32_metadata::validate_winmd_bytes(&truncated).unwrap_err();
+        assert!(trunc_err.contains("TypeSpec.Signature"), "{trunc_err}");
+        assert!(trunc_err.contains("truncated"), "{trunc_err}");
+
+        // 2. Empty TypeSpec.Signature blob (`[]`).
+        let mut empty = valid_bytes.clone();
+        empty[sig_pos] = 0x00;
+        let empty_err = crate::win32_metadata::validate_winmd_bytes(&empty).unwrap_err();
+        assert!(
+            empty_err.contains("empty TypeSpec.Signature"),
+            "{empty_err}"
+        );
+
+        // 3. Trailing byte in TypeSpec.Signature blob (`[0x08, 0x08]`: valid I4 followed by extra I4).
+        let mut trailing = valid_bytes.clone();
+        trailing[sig_pos] = 0x02;
+        trailing[sig_pos + 1] = 0x08;
+        trailing[sig_pos + 2] = 0x08;
+        let trailing_err = crate::win32_metadata::validate_winmd_bytes(&trailing).unwrap_err();
+        assert!(
+            trailing_err.contains("trailing bytes in TypeSpec.Signature"),
+            "{trailing_err}"
+        );
+
+        // 4. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3)
+        //    and out-of-bounds TypeSpec RID (`(2 << 2) | 2 = 0x000A`).
+        let bsjb = valid_bytes
+            .windows(4)
+            .position(|w| w == b"BSJB")
+            .expect("locate BSJB");
+        let version_len =
+            u32::from_le_bytes(valid_bytes[bsjb + 12..bsjb + 16].try_into().unwrap()) as usize;
+        let stream_count = u16::from_le_bytes(
+            valid_bytes[bsjb + 18 + version_len..bsjb + 20 + version_len]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let mut cursor = bsjb + 20 + version_len;
+        let mut tables_off = 0usize;
+        let mut tables_len = 0usize;
+        for _ in 0..stream_count {
+            let off =
+                u32::from_le_bytes(valid_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(valid_bytes[cursor + 4..cursor + 8].try_into().unwrap())
+                as usize;
+            let name_start = cursor + 8;
+            let nul = valid_bytes[name_start..]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            if &valid_bytes[name_start..name_start + nul] == b"#~" {
+                tables_off = bsjb + off;
+                tables_len = len;
+                break;
+            }
+            cursor = name_start + ((nul + 4) & !3);
+        }
+        let row_pos = valid_bytes[tables_off..tables_off + tables_len]
+            .windows(4)
+            .position(|w| w == [0x02, 0x00, 0x06, 0x00])
+            .expect("locate InterfaceImpl row");
+
+        for bad_code in [0xFFFFu16, 0x000Au16, 0x0000u16] {
+            let mut bad_iface = valid_bytes.clone();
+            bad_iface[tables_off + row_pos + 2..tables_off + row_pos + 4]
+                .copy_from_slice(&bad_code.to_le_bytes());
+            let err = crate::win32_metadata::validate_winmd_bytes(&bad_iface).unwrap_err();
+            assert!(err.contains("InterfaceImpl.Interface"), "{err}");
+            assert!(err.contains("TypeDefOrRef"), "{err}");
+        }
+
+        let mut bad_class = valid_bytes;
+        bad_class[tables_off + row_pos..tables_off + row_pos + 2]
+            .copy_from_slice(&0x0000u16.to_le_bytes());
+        let class_err = crate::win32_metadata::validate_winmd_bytes(&bad_class).unwrap_err();
+        assert!(class_err.contains("InterfaceImpl.Class"), "{class_err}");
+    }
+
+    #[test]
     fn windows_sdk_all_typedefs_pass_strict_iid_and_default_interface_validation() {
         let winmd = crate::test_metadata::windows_winmd();
         let session = super::MetadataSession::try_open(&winmd)

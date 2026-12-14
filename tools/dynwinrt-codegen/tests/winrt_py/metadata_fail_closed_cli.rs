@@ -674,3 +674,164 @@ fn corrupt_guid_ctor_and_blob_metadata_cli_fails_closed_with_exit_1() {
         }
     }
 }
+
+fn build_valid_generic_default_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("CorruptInterfaceImplCli.winmd");
+    let object = file.TypeRef("System", "Object");
+    let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+    let default_ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![],
+        },
+        writer::MemberRefParent::TypeRef(default_attr),
+    );
+    let class = file.TypeDef(
+        "Tests.CorruptDefault",
+        "CorruptDefaultClass",
+        writer::TypeDefOrRef::TypeRef(object),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+    );
+    let impl_row = file.InterfaceImpl(
+        class,
+        &Type::Name(windows_metadata::TypeName {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVector`1".into(),
+            generics: vec![Type::I32],
+        }),
+    );
+    file.Attribute(
+        writer::HasAttribute::InterfaceImpl(impl_row),
+        writer::AttributeType::MemberRef(default_ctor),
+        &[],
+    );
+    file.into_stream()
+}
+
+fn patch_interface_impl_interface_coded_index(bytes: &mut [u8], new_code: u16) {
+    // In `build_valid_generic_default_winmd`, there is a single TypeSpec (RID 1),
+    // so `InterfaceImpl.Interface` encodes TypeSpec #1 as `(1 << 2) | 2 = 6` (`0x0006`).
+    // Locate `#~`, find the InterfaceImpl row `(Class=TypeDef RID 2 [0x0002], Interface=0x0006)`,
+    // and replace `0x0006` with `new_code`.
+    let bsjb = bytes
+        .windows(4)
+        .position(|w| w == b"BSJB")
+        .expect("locate BSJB header");
+    let version_len = u32::from_le_bytes(bytes[bsjb + 12..bsjb + 16].try_into().unwrap()) as usize;
+    let stream_count = u16::from_le_bytes(
+        bytes[bsjb + 18 + version_len..bsjb + 20 + version_len]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut cursor = bsjb + 20 + version_len;
+    let mut tables_off = 0usize;
+    let mut tables_len = 0usize;
+    for _ in 0..stream_count {
+        let off = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let name_start = cursor + 8;
+        let nul = bytes[name_start..].iter().position(|&b| b == 0).unwrap();
+        if &bytes[name_start..name_start + nul] == b"#~" {
+            tables_off = bsjb + off;
+            tables_len = len;
+            break;
+        }
+        cursor = name_start + ((nul + 4) & !3);
+    }
+    assert!(tables_off > 0 && tables_len > 0);
+    let tables = &mut bytes[tables_off..tables_off + tables_len];
+    let row_pattern: [u8; 4] = [0x02, 0x00, 0x06, 0x00];
+    let pos = tables
+        .windows(4)
+        .position(|w| w == row_pattern)
+        .expect("locate InterfaceImpl row (Class=2, Interface=TypeSpec#1)");
+    tables[pos + 2..pos + 4].copy_from_slice(&new_code.to_le_bytes());
+}
+
+#[test]
+fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
+    let temp = TempDir::new("dynwinrt-cli-corrupt-typespec");
+    let base = build_valid_generic_default_winmd();
+
+    // 1. In-bounds truncated TypeSpec.Signature blob: original GENERICINST for
+    //    `IVector<I32>` is `[0x05, 0x15, 0x12, <TypeRef coded idx>, 0x01, 0x08]`.
+    //    Shrink length byte from 5 to 2 -> in-bounds `[0x15, 0x12]` (truncated GENERICINST).
+    let sig_pos = base
+        .windows(6)
+        .position(|w| w[0] == 0x05 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x08)
+        .expect("locate TypeSpec GENERICINST blob");
+    let mut truncated_typespec = base.clone();
+    truncated_typespec[sig_pos] = 0x02;
+
+    // 2. In-bounds empty TypeSpec.Signature blob (length byte = 0x00).
+    let mut empty_typespec = base.clone();
+    empty_typespec[sig_pos] = 0x00;
+
+    // 3. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3).
+    let mut invalid_iface_impl = base;
+    patch_interface_impl_interface_coded_index(&mut invalid_iface_impl, 0xFFFF);
+
+    let fixtures: &[(&str, &[u8], &[&str])] = &[
+        (
+            "truncated-typespec.winmd",
+            &truncated_typespec,
+            &["TypeSpec.Signature", "truncated"],
+        ),
+        (
+            "empty-typespec.winmd",
+            &empty_typespec,
+            &["TypeSpec.Signature", "empty"],
+        ),
+        (
+            "invalid-interface-impl.winmd",
+            &invalid_iface_impl,
+            &["InterfaceImpl.Interface", "TypeDefOrRef"],
+        ),
+    ];
+
+    for (name, bytes, expected_snippets) in fixtures {
+        let winmd_path = temp.0.join(name);
+        fs::write(&winmd_path, bytes).unwrap();
+        for lang in ["js", "py"] {
+            let out_dir = temp.0.join(format!("out-{name}-{lang}"));
+            let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+                .args([
+                    "generate",
+                    "--winmd",
+                    winmd_path.to_str().unwrap(),
+                    "--namespace",
+                    "Tests.CorruptDefault",
+                    "--class-name",
+                    "CorruptDefaultClass",
+                    "--lang",
+                    lang,
+                    "--output",
+                ])
+                .arg(&out_dir)
+                .output()
+                .expect("invoke dynwinrt-codegen");
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "corrupt fixture {name} ({lang}) expected exit code 1:\n{combined}"
+            );
+            assert!(
+                !combined.contains("panicked at"),
+                "corrupt fixture {name} ({lang}) panicked:\n{combined}"
+            );
+            for snippet in *expected_snippets {
+                assert!(
+                    combined.contains(snippet),
+                    "corrupt fixture {name} ({lang}) missing `{snippet}`:\n{combined}"
+                );
+            }
+        }
+    }
+}

@@ -258,6 +258,153 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         tail.get(header_len..end)
             .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())
     }
+    fn read_compressed_u32(bytes: &[u8], cursor: &mut usize) -> Result<usize, String> {
+        let tail = bytes.get(*cursor..).ok_or_else(|| {
+            "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+        })?;
+        let &b0 = tail.first().ok_or_else(|| {
+            "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+        })?;
+        let (value, len) = if (b0 & 0x80) == 0 {
+            (usize::from(b0), 1usize)
+        } else if (b0 & 0xC0) == 0x80 {
+            let &b1 = tail.get(1).ok_or_else(|| {
+                "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+            })?;
+            (((usize::from(b0 & 0x3F)) << 8) | usize::from(b1), 2usize)
+        } else if (b0 & 0xE0) == 0xC0 {
+            let slice = tail.get(1..4).ok_or_else(|| {
+                "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+            })?;
+            (
+                ((usize::from(b0 & 0x1F)) << 24)
+                    | (usize::from(slice[0]) << 16)
+                    | (usize::from(slice[1]) << 8)
+                    | usize::from(slice[2]),
+                4usize,
+            )
+        } else {
+            return Err(
+                "win32.metadata: invalid compressed uint prefix in TypeSpec.Signature".into(),
+            );
+        };
+        *cursor += len;
+        Ok(value)
+    }
+    fn validate_type_def_or_ref(
+        code: usize,
+        row_counts: &[usize; 64],
+        allow_type_spec: bool,
+        context: &str,
+    ) -> Result<(), String> {
+        let tag = code & 0x3;
+        let rid = code >> 2;
+        let valid = match tag {
+            0 => rid >= 1 && rid <= row_counts[0x02],
+            1 => rid >= 1 && rid <= row_counts[0x01],
+            2 if allow_type_spec => rid >= 1 && rid <= row_counts[0x1B],
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "win32.metadata: invalid {context} TypeDefOrRef coded index"
+            ));
+        }
+        Ok(())
+    }
+    fn validate_type_signature(
+        bytes: &[u8],
+        cursor: &mut usize,
+        row_counts: &[usize; 64],
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("win32.metadata: TypeSpec.Signature nesting exceeds maximum depth".into());
+        }
+        let &tag = bytes
+            .get(*cursor)
+            .ok_or_else(|| "win32.metadata: truncated TypeSpec.Signature".to_string())?;
+        *cursor += 1;
+        match tag {
+            // VOID, BOOLEAN, CHAR, I1..R8, STRING, I, U, OBJECT, AttributeEnum (0x55)
+            0x01..=0x0E | 0x18 | 0x19 | 0x1C | 0x55 => Ok(()),
+            // PTR, BYREF, SZARRAY
+            0x0F | 0x10 | 0x1D => validate_type_signature(bytes, cursor, row_counts, depth + 1),
+            // VALUETYPE, CLASS
+            0x11 | 0x12 => {
+                let code = read_compressed_u32(bytes, cursor)?;
+                validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature")
+            }
+            // VAR, MVAR
+            0x13 | 0x1E => {
+                let _ = read_compressed_u32(bytes, cursor)?;
+                Ok(())
+            }
+            // ARRAY: element_type, rank, num_sizes, sizes..., num_lo_bounds, lo_bounds...
+            0x14 => {
+                validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                let _rank = read_compressed_u32(bytes, cursor)?;
+                let num_sizes = read_compressed_u32(bytes, cursor)?;
+                for _ in 0..num_sizes {
+                    let _ = read_compressed_u32(bytes, cursor)?;
+                }
+                let num_lo_bounds = read_compressed_u32(bytes, cursor)?;
+                for _ in 0..num_lo_bounds {
+                    let _ = read_compressed_u32(bytes, cursor)?;
+                }
+                Ok(())
+            }
+            // GENERICINST: (VALUETYPE|CLASS) TypeDefOrRef(TypeDef|TypeRef) arg_count args...
+            0x15 => {
+                let &kind = bytes.get(*cursor).ok_or_else(|| {
+                    "win32.metadata: truncated GENERICINST in TypeSpec.Signature".to_string()
+                })?;
+                *cursor += 1;
+                if !matches!(kind, 0x11 | 0x12) {
+                    return Err(
+                        "win32.metadata: invalid GENERICINST kind in TypeSpec.Signature".into(),
+                    );
+                }
+                let code = read_compressed_u32(bytes, cursor)?;
+                validate_type_def_or_ref(
+                    code,
+                    row_counts,
+                    false,
+                    "TypeSpec.Signature GENERICINST",
+                )?;
+                let arg_count = read_compressed_u32(bytes, cursor)?;
+                for _ in 0..arg_count {
+                    validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                }
+                Ok(())
+            }
+            // FNPTR: calling_conv [gen_param_count] param_count return_type param_types...
+            0x1B => {
+                let &flags = bytes.get(*cursor).ok_or_else(|| {
+                    "win32.metadata: truncated FNPTR in TypeSpec.Signature".to_string()
+                })?;
+                *cursor += 1;
+                if (flags & 0x10) != 0 {
+                    let _gen_param_count = read_compressed_u32(bytes, cursor)?;
+                }
+                let param_count = read_compressed_u32(bytes, cursor)?;
+                validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                for _ in 0..param_count {
+                    validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                }
+                Ok(())
+            }
+            // CMOD_REQD, CMOD_OPT
+            0x1F | 0x20 => {
+                let code = read_compressed_u32(bytes, cursor)?;
+                validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature modifier")?;
+                validate_type_signature(bytes, cursor, row_counts, depth + 1)
+            }
+            other => Err(format!(
+                "win32.metadata: unsupported element type 0x{other:02x} in TypeSpec.Signature"
+            )),
+        }
+    }
     let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
         blob_slice(heap, offset).map(<[u8]>::to_vec)
     };
@@ -639,6 +786,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let mut type_def_table: Option<(usize, usize)> = None;
     let mut field_table: Option<(usize, usize)> = None;
     let mut method_def_table: Option<(usize, usize)> = None;
+    let mut interface_impl_table: Option<(usize, usize)> = None;
     let mut member_ref_table: Option<(usize, usize)> = None;
     let mut constant_table: Option<(usize, usize)> = None;
     let mut custom_attribute_table: Option<(usize, usize)> = None;
@@ -669,6 +817,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             0x02 => type_def_table = Some((table_cursor, row_width)),
             0x04 => field_table = Some((table_cursor, row_width)),
             0x06 => method_def_table = Some((table_cursor, row_width)),
+            0x09 => interface_impl_table = Some((table_cursor, row_width)),
             0x0A => member_ref_table = Some((table_cursor, row_width)),
             0x0B => constant_table = Some((table_cursor, row_width)),
             0x0C => custom_attribute_table = Some((table_cursor, row_width)),
@@ -851,12 +1000,34 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             let _ = blob_slice(blobs, value_idx)?;
         }
     }
+    if let Some((offset, width)) = interface_impl_table {
+        let class_idx_size = idx(0x02);
+        for row in 0..row_counts[0x09] {
+            let row_offset = offset + row * width;
+            let class_rid = read_index(tables, row_offset, class_idx_size)
+                .ok_or_else(|| err("truncated InterfaceImpl.Class index"))?;
+            if class_rid < 1 || class_rid > row_counts[0x02] {
+                return Err(err("invalid InterfaceImpl.Class index"));
+            }
+            let iface_code = read_index(tables, row_offset + class_idx_size, type_def_or_ref)
+                .ok_or_else(|| err("truncated InterfaceImpl.Interface coded index"))?;
+            validate_type_def_or_ref(iface_code, &row_counts, true, "InterfaceImpl.Interface")?;
+        }
+    }
     if let (Some((offset, width)), Some(blobs)) = (type_spec_table, blobs_heap) {
         for row in 0..row_counts[0x1B] {
             let row_offset = offset + row * width;
             let sig_idx = read_index(tables, row_offset, blob_index_size)
                 .ok_or_else(|| err("truncated TypeSpec.Signature index"))?;
-            let _ = blob_slice(blobs, sig_idx)?;
+            let sig_bytes = blob_slice(blobs, sig_idx)?;
+            if sig_bytes.is_empty() {
+                return Err(err("empty TypeSpec.Signature blob"));
+            }
+            let mut cursor = 0usize;
+            validate_type_signature(sig_bytes, &mut cursor, &row_counts, 0)?;
+            if cursor != sig_bytes.len() {
+                return Err(err("trailing bytes in TypeSpec.Signature blob"));
+            }
         }
     }
 
