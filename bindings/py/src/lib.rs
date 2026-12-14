@@ -914,21 +914,43 @@ def _dynwinrt_ticks_to_timedelta(value):
         return _timedelta(microseconds=ticks // 10)
     return WinRTTimeSpan(ticks)
 
+_WINRT_E_NOINTERFACE = -2147467262
+
 def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
-    raw = getattr(value, '_obj', value)
-    if isinstance(raw, DynWinRTValue):
-        return raw
-    if isinstance(raw, DynWinRTArray):
-        return raw.to_value()
-    if bytes_like and isinstance(raw, (bytes, bytearray, memoryview)):
-        return _dynwinrt_bytes_array_value(raw)
-    return DynWinRTArray.from_values([wrap(item) for item in raw], element_type).to_value()
+    if isinstance(value, DynWinRTArray):
+        return value.to_value()
+    if isinstance(value, DynWinRTValue):
+        return value
+    if bytes_like and isinstance(value, (bytes, bytearray, memoryview)):
+        return _dynwinrt_bytes_array_value(value)
+    return DynWinRTArray.from_values([wrap(item) for item in value], element_type).to_value()
 
 def _dynwinrt_vector(value, wrap, element_type):
     raw = getattr(value, '_obj', value)
     if isinstance(raw, DynWinRTValue):
         return raw
     return DynWinRTValue.create_vector([wrap(item) for item in raw], element_type)
+
+def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
+    raw = getattr(value, '_obj', value)
+    if isinstance(raw, DynWinRTValue):
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if (
+                getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE
+                and isinstance(value, _Iterable)
+                and not isinstance(value, (str, bytes, bytearray, _Mapping))
+            ):
+                pass
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
 
 def _dynwinrt_new_vector(value, wrap, element_type):
     return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
@@ -939,6 +961,41 @@ def _dynwinrt_map(value, wrap_key, wrap_value, key_type, value_type):
         return raw
     items = list(raw.items())
     return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_new_map(value, wrap_key, wrap_value, key_type, value_type):
+    items = list(value.items())
+    return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_map_view(value, wrap_key, wrap_value, key_type, value_type, target_iid):
+    raw = getattr(value, '_obj', value)
+    if isinstance(raw, DynWinRTValue):
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if (
+                getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE
+                and isinstance(value, _Mapping)
+            ):
+                pass
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    items = list(value.items())
+    return DynWinRTValue.create_map_view(
         [wrap_key(key) for key, _ in items],
         [wrap_value(item) for _, item in items],
         key_type,

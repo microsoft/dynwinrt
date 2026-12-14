@@ -2187,9 +2187,10 @@ stub_mod.DynWinRTImplementationHandle = object
 stub_inner = types.ModuleType("dynwinrt.dynwinrt")
 for name in [
     "_dynwinrt_array", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
-    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
-    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
-    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_map", "_dynwinrt_map_view", "_dynwinrt_new_map", "_dynwinrt_new_vector",
+    "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
+    "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_vector_view",
     "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
 ]:
     setattr(stub_inner, name, lambda *a, **kw: None)

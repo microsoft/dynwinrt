@@ -1,0 +1,849 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+#![cfg(windows)]
+
+use crate::common;
+use crate::support;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use windows_metadata::{
+    MethodAttributes, MethodCallAttributes, MethodImplAttributes, ParamAttributes, Signature, Type,
+    TypeAttributes, TypeName, Value, writer,
+};
+
+const COLLECTIONS: &str = "Windows.Foundation.Collections";
+
+fn closed(namespace: &str, name: &str, generics: Vec<Type>) -> Type {
+    Type::Name(TypeName {
+        namespace: namespace.into(),
+        name: name.into(),
+        generics,
+    })
+}
+
+fn add_interface(file: &mut writer::File, name: &str, guid_prefix: u32) {
+    let interface = file.TypeDef(
+        "Tests",
+        name,
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let attribute = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+    let constructor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![
+                Type::U32,
+                Type::U16,
+                Type::U16,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+            ],
+        },
+        writer::MemberRefParent::TypeRef(attribute),
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(interface),
+        writer::AttributeType::MemberRef(constructor),
+        &[
+            Value::U32(guid_prefix),
+            Value::U16(0x7a12),
+            Value::U16(0x4b93),
+            Value::U8(0x8c),
+            Value::U8(0x55),
+            Value::U8(1),
+            Value::U8(2),
+            Value::U8(3),
+            Value::U8(4),
+            Value::U8(5),
+            Value::U8(6),
+        ]
+        .into_iter()
+        .map(|value| (String::new(), value))
+        .collect::<Vec<_>>(),
+    );
+}
+
+fn build_collection_projection_fixture() -> Vec<u8> {
+    let mut file = writer::File::new("CollectionProjectionFixture");
+    add_interface(&mut file, "ICollectionProjectionProbe", 0x9b441f01);
+
+    let ref_i32 = closed("Windows.Foundation", "IReference`1", vec![Type::I32]);
+    let ref_guid = closed(
+        "Windows.Foundation",
+        "IReference`1",
+        vec![Type::named("System", "Guid")],
+    );
+    let json_value = Type::named("Windows.Data.Json", "IJsonValue");
+
+    for (name, typ) in [
+        (
+            "MapView",
+            closed(COLLECTIONS, "IMapView`2", vec![Type::String, Type::String]),
+        ),
+        (
+            "MutableMap",
+            closed(COLLECTIONS, "IMap`2", vec![Type::String, Type::String]),
+        ),
+        (
+            "RefIntMap",
+            closed(COLLECTIONS, "IMap`2", vec![ref_i32.clone(), Type::I32]),
+        ),
+        (
+            "RefIntMapView",
+            closed(COLLECTIONS, "IMapView`2", vec![ref_i32.clone(), Type::I32]),
+        ),
+        (
+            "RefGuidMap",
+            closed(COLLECTIONS, "IMap`2", vec![ref_guid.clone(), Type::String]),
+        ),
+        (
+            "RefIntVector",
+            closed(COLLECTIONS, "IVector`1", vec![ref_i32.clone()]),
+        ),
+        (
+            "StringVector",
+            closed(COLLECTIONS, "IVector`1", vec![Type::String]),
+        ),
+        (
+            "StringVectorView",
+            closed(COLLECTIONS, "IVectorView`1", vec![Type::String]),
+        ),
+        (
+            "JsonVectorView",
+            closed(COLLECTIONS, "IVectorView`1", vec![json_value]),
+        ),
+        (
+            "ByteVector",
+            closed(COLLECTIONS, "IVector`1", vec![Type::U8]),
+        ),
+        ("Bytes", Type::Array(Box::new(Type::U8))),
+    ] {
+        file.MethodDef(
+            &format!("Take{name}"),
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![typ],
+            },
+            MethodAttributes::Public
+                | MethodAttributes::Abstract
+                | MethodAttributes::Virtual
+                | MethodAttributes::NewSlot,
+            MethodImplAttributes::default(),
+        );
+        file.Param("value", 1, ParamAttributes::In);
+    }
+
+    file.into_stream()
+}
+
+fn assert_success(output: &Output, label: &str) {
+    assert!(
+        output.status.success(),
+        "{label} failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn has_python_runtime(python: &Path) -> bool {
+    Command::new(python)
+        .args([
+            "-B",
+            "-c",
+            "from dynwinrt import DynWinRTValue; assert hasattr(DynWinRTValue, 'create_map_view')",
+        ])
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[test]
+fn python_and_js_collection_projection_and_ireference_keys_e2e() {
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let dir = support::TempDir::new("collection-projection-e2e");
+    let fixture_winmd = dir.path().join("CollectionProjectionFixture.winmd");
+    fs::write(&fixture_winmd, build_collection_projection_fixture()).unwrap();
+
+    let combined_winmd = format!("{};{}", fixture_winmd.display(), windows_winmd.display());
+    let class_list = "Tests.ICollectionProjectionProbe,Windows.Foundation.Collections.StringMap,Windows.Data.Json.JsonArray,Windows.Data.Json.JsonValue,Windows.ApplicationModel.Payments.PaymentAddress,Windows.System.Diagnostics.TraceReporting.PlatformDiagnosticActions,Windows.Foundation.Uri";
+
+    // Generate Python package
+    let py_out = dir.path().join("py_pkg");
+    let py_gen = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--winmd",
+            &combined_winmd,
+            "--class-name",
+            class_list,
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&py_out)
+        .output()
+        .expect("run Python codegen");
+    assert_success(&py_gen, "Python codegen");
+
+    // Generate JavaScript package
+    let js_out = dir.path().join("js_pkg");
+    let js_gen = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--winmd",
+            &combined_winmd,
+            "--class-name",
+            class_list,
+            "--lang",
+            "js",
+            "--output",
+        ])
+        .arg(&js_out)
+        .output()
+        .expect("run JS codegen");
+    assert_success(&js_gen, "JS codegen");
+
+    // Verify generated Python code uses the separated helpers
+    let py_pkg_dir = common::python_package_dir(&py_out);
+    let probe_py = fs::read_to_string(
+        fs::read_dir(&py_pkg_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("i_collection_projection_probe.py"))
+            })
+            .expect("generated probe module"),
+    )
+    .unwrap();
+    assert!(probe_py.contains("_dynwinrt_map_view("), "{probe_py}");
+    assert!(probe_py.contains("_dynwinrt_vector_view("), "{probe_py}");
+    assert!(probe_py.contains("_dynwinrt_map("), "{probe_py}");
+    assert!(probe_py.contains("_dynwinrt_vector("), "{probe_py}");
+
+    // Strict Python static type-checking (mypy --strict + pyright)
+    let py_consumer = dir.path().join("py_consumer.py");
+    fs::write(
+        &py_consumer,
+        r#"
+from types import MappingProxyType
+from uuid import UUID
+from py_pkg import (
+    ICollectionProjectionProbe,
+    IMap_String_String,
+    IVector_String,
+    PaymentAddress,
+    PlatformDiagnosticActions,
+    PlatformDiagnosticEscalationType,
+    StringMap,
+)
+
+def check_types(probe: ICollectionProjectionProbe) -> None:
+    probe.take_map_view({})
+    probe.take_map_view({"a": "b"})
+    probe.take_map_view(MappingProxyType({"a": "b"}))
+    m = IMap_String_String.create({"a": "b"})
+    probe.take_map_view(m)
+    view = m.get_view()
+    assert view is not None
+    probe.take_map_view(view)
+    probe.take_map_view(StringMap())
+    v = IVector_String.create(["x", "y"])
+    v2 = IVector_String.create(v)
+    v_view = v2.get_view()
+    assert v_view is not None
+    v3 = IVector_String.create(v_view)
+    probe.take_string_vector_view(["x"])
+    probe.take_string_vector_view(v3)
+    probe.take_string_vector_view(v_view)
+    addr = PaymentAddress()
+    addr.address_lines = ["line1"]
+    PlatformDiagnosticActions.try_escalate_scenario(
+        UUID("00000000-0000-0000-0000-000000000000"),
+        PlatformDiagnosticEscalationType.OnCompletion,
+        "",
+        False,
+        False,
+        {"k": "v"},
+    )
+"#,
+    )
+    .unwrap();
+
+    let py_negative_consumer = dir.path().join("py_negative_consumer.py");
+    fs::write(
+        &py_negative_consumer,
+        r#"
+from py_pkg import ICollectionProjectionProbe
+
+def check_invalid(probe: ICollectionProjectionProbe) -> None:
+    probe.take_map_view(["not", "a", "mapping"])
+    probe.take_ref_int_map({"not_an_int": 1})
+"#,
+    )
+    .unwrap();
+
+    if let Some(mypy_python) = common::resolve_mypy() {
+        let mypy_out = Command::new(&mypy_python)
+            .args([
+                "-B",
+                "-m",
+                "mypy",
+                "--strict",
+                "--no-incremental",
+                "--no-pretty",
+                "--show-error-codes",
+            ])
+            .arg(&py_pkg_dir)
+            .arg(&py_consumer)
+            .current_dir(dir.path())
+            .env(
+                "MYPYPATH",
+                common::python_fixture_mypy_path(dir.path(), true),
+            )
+            .output()
+            .expect("run mypy");
+        assert_success(&mypy_out, "mypy --strict");
+
+        let mypy_neg = Command::new(&mypy_python)
+            .args([
+                "-B",
+                "-m",
+                "mypy",
+                "--strict",
+                "--no-incremental",
+                "--no-pretty",
+                "--show-error-codes",
+            ])
+            .arg(&py_negative_consumer)
+            .current_dir(dir.path())
+            .env(
+                "MYPYPATH",
+                common::python_fixture_mypy_path(dir.path(), true),
+            )
+            .output()
+            .expect("run negative mypy");
+        assert_eq!(
+            mypy_neg.status.code(),
+            Some(1),
+            "expected mypy to reject invalid collection inputs:\n{}",
+            String::from_utf8_lossy(&mypy_neg.stdout)
+        );
+    }
+
+    if let Some(pyright) = common::resolve_pyright() {
+        common::python_fixture_pyright_config_with_runtime(dir.path(), true);
+        let pyright_out = Command::new(&pyright)
+            .arg(&py_consumer)
+            .current_dir(dir.path())
+            .output()
+            .expect("run pyright");
+        assert_success(&pyright_out, "pyright");
+
+        let pyright_neg = Command::new(&pyright)
+            .arg(&py_negative_consumer)
+            .current_dir(dir.path())
+            .output()
+            .expect("run negative pyright");
+        assert!(
+            !pyright_neg.status.success(),
+            "expected pyright to reject invalid collection inputs:\n{}",
+            String::from_utf8_lossy(&pyright_neg.stdout)
+        );
+    }
+
+    // Strict TypeScript declaration checking (tsc --noEmit --strict, skipLibCheck: false)
+    if let Some(tsc) = support::resolve_tsc() {
+        let js_runtime = support::repo_root().join("bindings").join("js");
+        let nm_scope = js_out.join("node_modules").join("@microsoft");
+        fs::create_dir_all(&nm_scope).unwrap();
+        let linked_real_runtime = js_runtime.join("dist").join("winrt.d.ts").is_file();
+        if linked_real_runtime {
+            let link = Command::new("node")
+                .args([
+                    "-e",
+                    "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+                ])
+                .arg(&js_runtime)
+                .arg(nm_scope.join("dynwinrt"))
+                .output()
+                .expect("link JS runtime");
+            assert_success(&link, "link JS runtime");
+        } else {
+            support::write_winrt_runtime_stub(&js_out);
+        }
+
+        let ts_consumer = js_out.join("consumer.ts");
+        fs::write(
+            &ts_consumer,
+            r#"
+import { ICollectionProjectionProbe } from './index.js';
+export function check(probe: ICollectionProjectionProbe): void {
+    probe.takeRefIntMap(new Map<number | null, number>([[7, 42], [null, 1]]));
+    probe.takeRefGuidMap(new Map<string | null, string>([['11111111-2222-3333-4444-555555555555', 'world'], [null, 'nil']]));
+    probe.takeRefIntVector([null, 7, 42]);
+    // @ts-expect-error string key is invalid for IMap<IReference<Int32>, Int32>
+    probe.takeRefIntMap(new Map([['bad', 42]]));
+}
+"#,
+        )
+        .unwrap();
+
+        let mut options = support::StrictTscOptions {
+            module: "NodeNext",
+            module_resolution: "NodeNext",
+            include: vec!["consumer.ts"],
+            ..support::StrictTscOptions::default()
+        };
+        if linked_real_runtime {
+            support::configure_node_types(&mut options, &js_out, &js_runtime);
+        }
+        support::run_strict_tsc_with_options(&tsc, &js_out, &options);
+    }
+
+    // Live Python runtime verification covering all 4 bugs
+    let python = common::resolve_python();
+    if has_python_runtime(&python) {
+        let py_e2e = Command::new(&python)
+            .arg("-B")
+            .arg("-c")
+            .arg(
+                r#"
+from types import MappingProxyType
+from uuid import UUID
+import dynwinrt
+from dynwinrt import DynWinRTArray, DynWinRTValue, RoApartment, release_projected
+import py_pkg
+from py_pkg import (
+    ICollectionProjectionProbe,
+    IMap_String_String,
+    IVector_String,
+    IVector_UInt8,
+    JsonArray,
+    JsonValue,
+    PaymentAddress,
+    PlatformDiagnosticActions,
+    PlatformDiagnosticEscalationType,
+    StringMap,
+    Uri,
+)
+
+def find_export(prefix):
+    matches = [name for name in dir(py_pkg) if name.startswith(prefix) and not name.startswith("IID_")]
+    assert len(matches) == 1, f"Expected one export for {prefix}, got {matches}"
+    return getattr(py_pkg, matches[0])
+
+IMap_RefI32_I32 = find_export("IMap_IReference_Int32_Int32")
+IMap_RefGuid_Str = find_export("IMap_IReference_Guid_String")
+IVector_RefI32 = find_export("IVector_IReference_Int32")
+
+with RoApartment(1):
+    # =========================================================================
+    # Bug 1: _dynwinrt_array on PassArray (replace_all) and FillArray (get_many)
+    # =========================================================================
+    src = IVector_String.create(["a", "b"])
+    dst = IVector_String.create([])
+    dst.replace_all(src.get_view())
+    assert list(dst) == ["a", "b"]
+    dst.replace_all(src)
+    assert list(dst) == ["a", "b"]
+    dst.replace_all(("c", "d"))
+    assert list(dst) == ["c", "d"]
+    dst.replace_all(DynWinRTArray.from_string_values(["e", "f"]))
+    assert list(dst) == ["e", "f"]
+
+    # FillArray (get_many) with IVectorView, IVector, list, and DynWinRTArray
+    assert dst.get_many(0, src.get_view()) == ["e", "f"]
+    assert dst.get_many(0, src) == ["e", "f"]
+    assert dst.get_many(0, ["", ""]) == ["e", "f"]
+    assert dst.get_many(0, DynWinRTArray.from_string_values(["", ""])) == ["e", "f"]
+
+    # Non-iterable projected COM object must fail with TypeError (never unwrap ._obj)
+    uri = Uri("https://example.com")
+    try:
+        dst.replace_all(uri)
+        raise AssertionError("expected TypeError for non-iterable Uri")
+    except TypeError:
+        pass
+    # Raw non-array DynWinRTValue fails safely with OSError (E_INVALIDARG), no panic
+    try:
+        dst.replace_all(uri._obj)
+        raise AssertionError("expected OSError for non-array DynWinRTValue")
+    except OSError as exc:
+        assert exc.winerror == -2147024809  # E_INVALIDARG
+
+    # u8[] PassArray and FillArray with bytes, bytearray, memoryview, IVector_UInt8, IVectorView_UInt8
+    b_src = IVector_UInt8.create([10, 20, 30])
+    b_dst = IVector_UInt8.create([])
+    for payload, expected in [
+        (b"\x01\x02", [1, 2]),
+        (bytearray(b"\x03\x04"), [3, 4]),
+        (memoryview(b"\x05\x06"), [5, 6]),
+        (b_src, [10, 20, 30]),
+        (b_src.get_view(), [10, 20, 30]),
+    ]:
+        b_dst.replace_all(payload)
+        assert list(b_dst) == expected
+    assert b_dst.get_many(0, b_src.get_view()) == bytes([10, 20, 30])
+
+    # =========================================================================
+    # Bug 6: .create(...) always allocates an independent copy
+    # =========================================================================
+    v1 = IVector_String.create(["one", "two"])
+    v2 = IVector_String.create(v1)
+    assert v2._obj.identity_raw() != v1._obj.identity_raw()
+    v2.append("three")
+    assert list(v1) == ["one", "two"]
+    assert list(v2) == ["one", "two", "three"]
+
+    v3 = IVector_String.create(v1.get_view())
+    assert v3._obj.identity_raw() != v1._obj.identity_raw()
+    v3[0] = "changed"
+    assert list(v1) == ["one", "two"]
+    assert list(v3) == ["changed", "two"]
+
+    m1 = IMap_String_String.create({"k1": "v1"})
+    m2 = IMap_String_String.create(m1)
+    assert m2._obj.identity_raw() != m1._obj.identity_raw()
+    m2["k2"] = "v2"
+    assert dict(m1) == {"k1": "v1"}
+    assert dict(m2) == {"k1": "v1", "k2": "v2"}
+
+    m3 = IMap_String_String.create(m1.get_view())
+    assert m3._obj.identity_raw() != m1._obj.identity_raw()
+    m3["k1"] = "updated"
+    assert dict(m1) == {"k1": "v1"}
+    assert dict(m3) == {"k1": "updated"}
+
+    sm = StringMap()
+    sm["sdk"] = "orig"
+    m4 = IMap_String_String.create(sm)
+    m4["sdk"] = "copy"
+    assert dict(sm) == {"sdk": "orig"}
+    assert dict(m4) == {"sdk": "copy"}
+
+    # =========================================================================
+    # Bug 5: IMapView<K, V> and IVectorView<T> parameter projection
+    # =========================================================================
+    received = []
+
+    class ProbeImpl:
+        def take_map_view(self, value):
+            received.append(("map_view", None if value is None else (value._obj.identity_raw(), dict(value))))
+        def take_mutable_map(self, value):
+            received.append(("mutable_map", None if value is None else dict(value)))
+        def take_ref_int_map(self, value):
+            received.append(("ref_int_map", None if value is None else dict(value)))
+        def take_ref_int_map_view(self, value):
+            received.append(("ref_int_map_view", None if value is None else dict(value)))
+        def take_ref_guid_map(self, value):
+            received.append(("ref_guid_map", None if value is None else dict(value)))
+        def take_ref_int_vector(self, value):
+            received.append(("ref_int_vec", None if value is None else list(value)))
+        def take_string_vector(self, value):
+            received.append(("str_vec", None if value is None else list(value)))
+        def take_string_vector_view(self, value):
+            received.append(("str_vec_view", None if value is None else (value._obj.identity_raw(), list(value))))
+        def take_json_vector_view(self, value):
+            received.append(("json_vec_view", None if value is None else (value._obj.identity_raw(), [item.stringify() for item in value])))
+        def take_byte_vector(self, value):
+            received.append(("byte_vec", None if value is None else list(value)))
+        def take_bytes(self, value):
+            received.append(("bytes", list(value)))
+
+    with ICollectionProjectionProbe.implement(ProbeImpl()) as impl:
+        probe = impl.value
+        live_view = m1.get_view()
+        probe.take_map_view({})
+        assert received[-1] == ("map_view", (received[-1][1][0], {}))
+        probe.take_map_view({"a": "b"})
+        assert received[-1][1][1] == {"a": "b"}
+        probe.take_map_view(MappingProxyType({"p": "q"}))
+        assert received[-1][1][1] == {"p": "q"}
+        probe.take_map_view(m1)
+        assert received[-1][1][1] == {"k1": "v1"}
+        assert received[-1][1][0] != m1._obj.identity_raw()
+        probe.take_map_view(sm)
+        assert received[-1][1][1] == {"sdk": "orig"}
+        probe.take_map_view(live_view)
+        # Zero-copy pass-through preserves live IMapView identity!
+        assert received[-1][1][0] == live_view._obj.identity_raw()
+        assert received[-1][1][1] == {"k1": "v1"}
+        probe.take_map_view(DynWinRTValue.null_value())
+        assert received[-1] == ("map_view", None)
+
+        # Windows-native JsonArray (IVector<IJsonValue> that does not QI to IVectorView<IJsonValue>)
+        json_arr = JsonArray()
+        json_arr.append(JsonValue.create_string_value("hello"))
+        json_view = json_arr.get_view()
+        probe.take_json_vector_view(json_arr)
+        assert received[-1][1][1] == ['"hello"']
+        probe.take_json_vector_view(json_view)
+        assert received[-1][1][0] == json_view._obj.identity_raw()
+        assert received[-1][1][1] == ['"hello"']
+
+        # Fail closed on unrelated COM object, Mapping passed to IVectorView,
+        # released view, and read-only IMapView passed to mutable IMap!
+        try:
+            probe.take_map_view(uri)
+            raise AssertionError("expected E_NOINTERFACE for Uri -> IMapView")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
+        try:
+            probe.take_string_vector_view(sm)
+            raise AssertionError("expected E_NOINTERFACE for StringMap -> IVectorView")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
+        try:
+            probe.take_mutable_map(live_view)
+            raise AssertionError("expected E_NOINTERFACE for IMapView -> IMap")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
+
+        temp_view = m1.get_view()
+        release_projected(temp_view)
+        try:
+            probe.take_map_view(temp_view)
+            raise AssertionError("expected RuntimeError for released IMapView")
+        except RuntimeError as exc:
+            assert "has been released" in str(exc)
+
+        # Real Windows SDK APIs taking IMapView<String, String> and IVectorView<String>
+        addr = PaymentAddress()
+        for seq in (["1 Microsoft Way", "Redmond"], v1, v1.get_view()):
+            addr.address_lines = seq
+            assert list(addr.address_lines) == list(seq)
+
+        bogus_id = UUID("00000000-0000-0000-0000-000000000000")
+        for triggers in ({}, {"a": "b"}, m1, m1.get_view(), sm):
+            assert PlatformDiagnosticActions.try_escalate_scenario(
+                bogus_id,
+                PlatformDiagnosticEscalationType.OnCompletion,
+                "",
+                False,
+                False,
+                triggers,
+            ) is False
+
+        # =========================================================================
+        # Bug 4: IReference<T> map keys & vector elements end-to-end in Python
+        # =========================================================================
+        ref_map = IMap_RefI32_I32.create({})
+        assert ref_map.insert(7, 42) is False
+        assert ref_map.has_key(7) is True
+        assert ref_map.lookup(7) == 42
+        assert ref_map[7] == 42
+        assert 7 in ref_map
+        assert ref_map.get(7) == 42
+        assert ref_map.size == 1
+
+        # Overwrite in place — no duplicate key!
+        assert ref_map.insert(7, 99) is True
+        assert ref_map.size == 1
+        assert ref_map[7] == 99
+        assert list(ref_map.items()) == [(7, 99)]
+        assert dict(ref_map) == {7: 99}
+
+        # None key distinct from 0
+        assert ref_map.insert(None, 1) is False
+        assert None in ref_map
+        assert ref_map[None] == 1
+        assert ref_map.size == 2
+        assert ref_map.insert(None, 2) is True
+        assert ref_map.size == 2
+        assert ref_map[None] == 2
+        assert 0 not in ref_map
+        ref_map[0] = 3
+        assert ref_map.size == 3
+        assert ref_map[None] == 2
+        assert ref_map[0] == 3
+        assert dict(ref_map) == {7: 99, None: 2, 0: 3}
+
+        # Pass through IMapView<IReference<Int32>, Int32>
+        probe.take_ref_int_map_view({7: 99, None: 2})
+        assert received[-1] == ("ref_int_map_view", {7: 99, None: 2})
+        probe.take_ref_int_map_view(ref_map)
+        assert received[-1] == ("ref_int_map_view", {7: 99, None: 2, 0: 3})
+
+        del ref_map[7]
+        assert 7 not in ref_map
+        assert ref_map.size == 2
+        assert dict(ref_map) == {None: 2, 0: 3}
+
+        # IMap<IReference<Guid>, String>
+        g1 = UUID("11111111-2222-3333-4444-555555555555")
+        g_zero = UUID("00000000-0000-0000-0000-000000000000")
+        guid_ref_map = IMap_RefGuid_Str.create({g1: "world"})
+        assert guid_ref_map.has_key(g1) is True
+        assert guid_ref_map[g1] == "world"
+        assert guid_ref_map.insert(g1, "updated") is True
+        assert guid_ref_map.size == 1
+        assert guid_ref_map[g1] == "updated"
+        guid_ref_map[None] = "nil"
+        assert g_zero not in guid_ref_map
+        guid_ref_map[g_zero] = "zero"
+        assert dict(guid_ref_map) == {g1: "updated", None: "nil", g_zero: "zero"}
+        del guid_ref_map[g1]
+        assert dict(guid_ref_map) == {None: "nil", g_zero: "zero"}
+
+        # IVector<IReference<Int32>>
+        ref_vec = IVector_RefI32.create([None, 7, 42])
+        assert ref_vec.index_of(7) == (1, True)
+        assert ref_vec.index_of(None) == (0, True)
+        assert ref_vec.index_of(99) == (0, False)
+        assert 7 in ref_vec and None in ref_vec and 99 not in ref_vec
+        assert ref_vec.index(7) == 1 and ref_vec.index(None) == 0
+
+print("PYTHON_COLLECTION_PROJECTION_E2E_OK")
+"#,
+            )
+            .env("PYTHONPATH", common::python_fixture_search_path(dir.path()))
+            .output()
+            .expect("run Python E2E script");
+        assert_success(&py_e2e, "Python live E2E");
+        assert!(
+            String::from_utf8_lossy(&py_e2e.stdout).contains("PYTHON_COLLECTION_PROJECTION_E2E_OK")
+        );
+    } else {
+        assert!(
+            std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() != Ok("1"),
+            "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1 but matching Python runtime is unavailable"
+        );
+        eprintln!("Skipping Python live E2E: matching dynwinrt wheel not installed");
+    }
+
+    // Live JS runtime verification for IReference<T> map keys & vector elements
+    let js_runtime = support::repo_root().join("bindings").join("js");
+    if js_runtime.join("dist").join("winrt.js").is_file() {
+        let nm_scope = js_out.join("node_modules").join("@microsoft");
+        if !nm_scope.join("dynwinrt").exists() {
+            fs::create_dir_all(&nm_scope).unwrap();
+            let link = Command::new("node")
+                .args([
+                    "-e",
+                    "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+                ])
+                .arg(&js_runtime)
+                .arg(nm_scope.join("dynwinrt"))
+                .output()
+                .expect("link JS runtime");
+            assert_success(&link, "link JS runtime");
+        }
+        let js_e2e = Command::new("node")
+            .arg("-e")
+            .arg(
+                r#"
+const assert = require('node:assert/strict');
+const runtime = require('@microsoft/dynwinrt');
+const g = require('./index.js');
+
+runtime.roInitialize(1);
+
+function findExport(prefix) {
+    const names = Object.keys(g).filter((n) => n.startsWith(prefix));
+    assert.equal(names.length, 1, `Expected one export for ${prefix}, got ${names}`);
+    return g[names[0]];
+}
+
+const IMapRefI32 = findExport('IMap_WindowsFoundationIReference_Int32_Int32_');
+const IMapRefGuid = findExport('IMap_WindowsFoundationIReference_Guid_String_');
+const IVectorRefI32 = findExport('IVector_WindowsFoundationIReference_Int32_');
+
+// IMap<IReference<Int32>, Int32>
+const intMap = IMapRefI32.create([], []);
+try {
+    assert.equal(intMap.insert(7, 42), false);
+    assert.equal(intMap.hasKey(7), true);
+    assert.equal(intMap.lookup(7), 42);
+    assert.equal(intMap.get(7), 42);
+    assert.equal(intMap.size, 1);
+
+    // Overwrite in place — no duplicate key!
+    assert.equal(intMap.insert(7, 99), true);
+    assert.equal(intMap.size, 1);
+    assert.equal(intMap.lookup(7), 99);
+
+    // null key distinct from 0
+    assert.equal(intMap.insert(null, 1), false);
+    assert.equal(intMap.hasKey(null), true);
+    assert.equal(intMap.lookup(null), 1);
+    assert.equal(intMap.insert(null, 2), true);
+    assert.equal(intMap.size, 2);
+    assert.equal(intMap.lookup(null), 2);
+    assert.equal(intMap.hasKey(0), false);
+    assert.equal(intMap.insert(0, 3), false);
+    assert.equal(intMap.size, 3);
+    assert.equal(intMap.lookup(null), 2);
+    assert.equal(intMap.lookup(0), 3);
+
+    intMap.remove(7);
+    assert.equal(intMap.hasKey(7), false);
+    assert.equal(intMap.size, 2);
+} finally {
+    g.releaseProjected(intMap);
+}
+
+// IMap<IReference<Guid>, String>
+const g1 = '11111111-2222-3333-4444-555555555555';
+const gZero = '00000000-0000-0000-0000-000000000000';
+const guidMap = IMapRefGuid.create([g1], ['world']);
+try {
+    assert.equal(guidMap.hasKey(g1), true);
+    assert.equal(guidMap.lookup(g1), 'world');
+    assert.equal(guidMap.insert(g1, 'updated'), true);
+    assert.equal(guidMap.size, 1);
+    assert.equal(guidMap.lookup(g1), 'updated');
+    assert.equal(guidMap.insert(null, 'nil'), false);
+    assert.equal(guidMap.hasKey(gZero), false);
+    assert.equal(guidMap.insert(gZero, 'zero'), false);
+    assert.equal(guidMap.lookup(null), 'nil');
+    assert.equal(guidMap.lookup(gZero), 'zero');
+    guidMap.remove(g1);
+    assert.equal(guidMap.size, 2);
+} finally {
+    g.releaseProjected(guidMap);
+}
+
+// IVector<IReference<Int32>>
+const vec = IVectorRefI32.create([null, 7, 42]);
+try {
+    assert.equal(vec.indexOf(7), 1);
+    assert.equal(vec.indexOf(null), 0);
+    assert.equal(vec.indexOf(99), -1);
+} finally {
+    g.releaseProjected(vec);
+}
+
+console.log('JS_IREFERENCE_COLLECTION_E2E_OK');
+"#,
+            )
+            .current_dir(&js_out)
+            .output()
+            .expect("run JS E2E script");
+        assert_success(&js_e2e, "JS live E2E");
+        assert!(
+            String::from_utf8_lossy(&js_e2e.stdout).contains("JS_IREFERENCE_COLLECTION_E2E_OK")
+        );
+    }
+}

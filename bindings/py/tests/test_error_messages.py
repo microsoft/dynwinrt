@@ -262,6 +262,24 @@ def test_released_values_nested_in_inputs_are_rejected_by_position():
                     objects,
                 )
 
+            map_view = DynWinRTValue.create_map_view([key], [live], strings, objects)
+            map_view.release()
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("key 0", "DynWinRTValue.create_map_view()"),
+            ):
+                DynWinRTValue.create_map_view([released], [live], objects, objects)
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("value 1", "DynWinRTValue.create_map_view()"),
+            ):
+                DynWinRTValue.create_map_view(
+                    [key, DynWinRTValue.from_hstring("other")],
+                    [live, released],
+                    strings,
+                    objects,
+                )
+
             for operation, build in (
                 ("DynWinRTArray.from_values()", DynWinRTArray.from_values),
                 ("DynWinRTArray.from_object_values()", DynWinRTArray.from_object_values),

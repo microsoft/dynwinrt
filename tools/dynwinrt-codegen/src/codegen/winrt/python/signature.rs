@@ -1187,6 +1187,17 @@ fn py_wrap_collection(
                 _ => return None,
             }
         };
+        if kind == CollectionKind::Mapping {
+            return Some(format!(
+                "_dynwinrt_map_view({}, lambda item: {}, lambda item: {}, {}, {}, {}.iid())",
+                name,
+                py_wrap_collection_item("item", key, CollectionInputRole::Key, context),
+                py_wrap_collection_item("item", value, CollectionInputRole::Value, context),
+                py_dynwinrt_type(key),
+                py_dynwinrt_type(value),
+                py_dynwinrt_type(typ),
+            ));
+        }
         return Some(format!(
             "_dynwinrt_map({}, lambda item: {}, lambda item: {}, {}, {})",
             name,
@@ -1196,9 +1207,19 @@ fn py_wrap_collection(
             py_dynwinrt_type(value)
         ));
     }
+    if kind == CollectionKind::Sequence {
+        let element = args.first()?;
+        return Some(format!(
+            "_dynwinrt_vector_view({}, lambda item: {}, {}, {}.iid())",
+            name,
+            py_wrap_collection_item("item", element, CollectionInputRole::Element, context),
+            py_dynwinrt_type(element),
+            py_dynwinrt_type(typ),
+        ));
+    }
     if matches!(
         kind,
-        CollectionKind::Iterable | CollectionKind::Sequence | CollectionKind::MutableSequence
+        CollectionKind::Iterable | CollectionKind::MutableSequence
     ) {
         let element = args.first()?;
         return Some(format!(
@@ -1875,6 +1896,76 @@ mod tests {
         );
         assert!(array.starts_with("_dynwinrt_array(items, lambda item:"));
         assert!(array.contains("True, 'collection element'"));
+    }
+
+    #[test]
+    fn py_wrap_collection_separates_views_from_mutable_collections() {
+        let context = PythonProjectionContext::default();
+        let map_view = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMapView`2".into(),
+            piid: crate::codegen::winrt::python::collections::IMAP_VIEW_PIID.into(),
+            args: vec![TypeMeta::String, TypeMeta::I32],
+        };
+        let map = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMap`2".into(),
+            piid: crate::codegen::winrt::python::collections::IMAP_PIID.into(),
+            args: vec![TypeMeta::String, TypeMeta::I32],
+        };
+        let vector_view = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVectorView`1".into(),
+            piid: crate::codegen::winrt::python::collections::IVECTOR_VIEW_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+        let vector = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVector`1".into(),
+            piid: crate::codegen::winrt::python::collections::IVECTOR_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+
+        let wrapped_map_view = py_wrap_arg("items", &map_view, &context);
+        assert!(
+            wrapped_map_view.starts_with("_dynwinrt_map_view(items, "),
+            "{wrapped_map_view}"
+        );
+        assert!(
+            wrapped_map_view.ends_with(
+                "DynWinRTType.parameterized(WinGUID.parse('e480ce40-a338-4ada-adcf-272272e48cb9'), [DynWinRTType.hstring(), DynWinRTType.i32_type()]).iid())"
+            ),
+            "{wrapped_map_view}"
+        );
+
+        let wrapped_map = py_wrap_arg("items", &map, &context);
+        assert!(
+            wrapped_map.starts_with("_dynwinrt_map(items, "),
+            "{wrapped_map}"
+        );
+        assert!(!wrapped_map.contains("_dynwinrt_map_view"), "{wrapped_map}");
+
+        let wrapped_vec_view = py_wrap_arg("items", &vector_view, &context);
+        assert!(
+            wrapped_vec_view.starts_with("_dynwinrt_vector_view(items, "),
+            "{wrapped_vec_view}"
+        );
+        assert!(
+            wrapped_vec_view.ends_with(
+                "DynWinRTType.parameterized(WinGUID.parse('bbe1fa4c-b0e3-4583-baef-1f1b2e483e56'), [DynWinRTType.hstring()]).iid())"
+            ),
+            "{wrapped_vec_view}"
+        );
+
+        let wrapped_vec = py_wrap_arg("items", &vector, &context);
+        assert!(
+            wrapped_vec.starts_with("_dynwinrt_vector(items, "),
+            "{wrapped_vec}"
+        );
+        assert!(
+            !wrapped_vec.contains("_dynwinrt_vector_view"),
+            "{wrapped_vec}"
+        );
     }
 
     #[test]

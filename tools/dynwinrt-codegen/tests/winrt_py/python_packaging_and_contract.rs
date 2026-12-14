@@ -1340,6 +1340,8 @@ for _helper in (
     "_dynwinrt_datetime_to_ticks",
     "_dynwinrt_guid",
     "_dynwinrt_map",
+    "_dynwinrt_map_view",
+    "_dynwinrt_new_map",
     "_dynwinrt_new_vector",
     "_dynwinrt_ticks_to_datetime",
     "_dynwinrt_ticks_to_timedelta",
@@ -1349,6 +1351,7 @@ for _helper in (
     "_dynwinrt_track_projected",
     "_dynwinrt_uuid",
     "_dynwinrt_vector",
+    "_dynwinrt_vector_view",
     "_dynwinrt_wrap_delegate_callback",
 ):
     setattr(stub_native, _helper, lambda *args, **kwargs: None)

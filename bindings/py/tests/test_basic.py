@@ -143,6 +143,60 @@ def test_create_map_duplicate_keys_keep_the_last_value():
         mapping.release()
 
 
+def test_create_map_view_round_trips_duplicate_keys_and_rejects_imap_qi():
+    key_type = DynWinRTType.hstring()
+    value_type = DynWinRTType.i32_type()
+    map_type = DynWinRTType.parameterized(
+        WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+        [key_type, value_type],
+    )
+    map_view_type = DynWinRTType.parameterized(
+        WinGUID.parse("e480ce40-a338-4ada-adcf-272272e48cb9"),
+        [key_type, value_type],
+    )
+    view_interface = (
+        DynWinRTType.register_interface("IMapView_String_Int32_Test", map_view_type.iid())
+        .add_method("Lookup", DynWinRTMethodSig().add_in(key_type).add_out(value_type))
+        .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+        .add_method("HasKey", DynWinRTMethodSig().add_in(key_type).add_out(DynWinRTType.bool_type()))
+    )
+    keys = [DynWinRTValue.from_hstring(key) for key in ["A", "B", "A"]]
+    values = [DynWinRTValue.from_i32(value) for value in [1, 2, 3]]
+    view = DynWinRTValue.create_map_view(keys, values, key_type, value_type)
+    try:
+        typed = view.cast(map_view_type.iid())
+        try:
+            assert view_interface.method(7).invoke(typed, []).to_u32() == 2
+            assert view_interface.method(8).invoke(
+                typed, [DynWinRTValue.from_hstring("A")]
+            ).to_bool() is True
+            assert view_interface.method(8).invoke(
+                typed, [DynWinRTValue.from_hstring("missing")]
+            ).to_bool() is False
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_hstring("A")]
+            ).to_int() == 3
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_hstring("B")]
+            ).to_int() == 2
+        finally:
+            typed.release()
+
+        with pytest.raises(OSError) as exc_info:
+            view.cast(map_type.iid())
+        assert exc_info.value.winerror == -2147467262
+
+        with pytest.raises(RuntimeError, match="create_map_view: keys and values must have the same length"):
+            DynWinRTValue.create_map_view(
+                [DynWinRTValue.from_hstring("only-key")],
+                [],
+                key_type,
+                value_type,
+            )
+    finally:
+        view.release()
+
+
 def test_guid_parse():
     """WinGUID.parse should parse valid GUIDs."""
     guid = WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")

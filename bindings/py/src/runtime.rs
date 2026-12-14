@@ -6009,6 +6009,40 @@ fn value_kind(value: &dynwinrt::WinRTValue) -> &'static str {
     }
 }
 
+fn create_map_impl(
+    py: Python<'_>,
+    operation: &str,
+    method_name: &str,
+    keys: Vec<Py<DynWinRTValue>>,
+    values: Vec<Py<DynWinRTValue>>,
+    key_type: &DynWinRTType,
+    value_type: &DynWinRTType,
+    read_only_view: bool,
+) -> PyResult<Py<DynWinRTValue>> {
+    if keys.len() != values.len() {
+        return Err(PyRuntimeError::new_err(format!(
+            "{method_name}: keys and values must have the same length"
+        )));
+    }
+    let keys = native_inputs(py, operation, keys, InputSlot::Key)?;
+    let values = native_inputs(py, operation, values, InputSlot::Value)?;
+    let key_type = key_type.0.clone();
+    let value_type = value_type.0.clone();
+    let iids = TABLE.map_iids(&key_type, &value_type);
+    let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
+        keys.into_iter().zip(values).collect();
+    let map = detach_native(py, entries.as_slice(), move |entries| {
+        let map = if read_only_view {
+            dynwinrt::map::create_map_view_value_from_values(entries, &key_type, &value_type, iids)?
+        } else {
+            dynwinrt::map::create_map_value_from_values(entries, &key_type, &value_type, iids)?
+        };
+        DetachedValue::resolve(map)
+    })
+    .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, map)
+}
+
 #[pymethods]
 impl DynWinRTValue {
     #[staticmethod]
@@ -6407,26 +6441,37 @@ impl DynWinRTValue {
         key_type: &DynWinRTType,
         value_type: &DynWinRTType,
     ) -> PyResult<Py<DynWinRTValue>> {
-        if keys.len() != values.len() {
-            return Err(PyRuntimeError::new_err(
-                "create_map: keys and values must have the same length",
-            ));
-        }
-        const OPERATION: &str = "DynWinRTValue.create_map()";
-        let keys = native_inputs(py, OPERATION, keys, InputSlot::Key)?;
-        let values = native_inputs(py, OPERATION, values, InputSlot::Value)?;
-        let key_type = key_type.0.clone();
-        let value_type = value_type.0.clone();
-        let iids = TABLE.map_iids(&key_type, &value_type);
-        let entries: Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> =
-            keys.into_iter().zip(values).collect();
-        let map = detach_native(py, entries.as_slice(), move |entries| {
-            let map =
-                dynwinrt::map::create_map_value_from_values(entries, &key_type, &value_type, iids)?;
-            DetachedValue::resolve(map)
-        })
-        .map_err(map_dynwinrt_error)?;
-        tracked_detached_value(py, map)
+        create_map_impl(
+            py,
+            "DynWinRTValue.create_map()",
+            "create_map",
+            keys,
+            values,
+            key_type,
+            value_type,
+            false,
+        )
+    }
+
+    /// Create an immutable IMapView<K,V> snapshot from parallel key/value lists.
+    #[staticmethod]
+    fn create_map_view(
+        py: Python<'_>,
+        keys: Vec<Py<DynWinRTValue>>,
+        values: Vec<Py<DynWinRTValue>>,
+        key_type: &DynWinRTType,
+        value_type: &DynWinRTType,
+    ) -> PyResult<Py<DynWinRTValue>> {
+        create_map_impl(
+            py,
+            "DynWinRTValue.create_map_view()",
+            "create_map_view",
+            keys,
+            values,
+            key_type,
+            value_type,
+            true,
+        )
     }
 
     /// Await an async WinRT operation (blocks the current thread).
@@ -11369,6 +11414,21 @@ pub(crate) mod tests {
                     .call_method1(
                         "create_map",
                         (
+                            vec![key.clone_ref(py)],
+                            vec![value.clone_ref(py)],
+                            key_type.clone_ref(py),
+                            element_type.clone_ref(py),
+                        ),
+                    )
+                    .unwrap_err();
+                assert!(error.is_instance_of::<PyRuntimeError>(py));
+                assert!(error.to_string().contains("owning COM apartment thread"));
+                let error = module
+                    .getattr("DynWinRTValue")
+                    .unwrap()
+                    .call_method1(
+                        "create_map_view",
+                        (
                             vec![key],
                             vec![value.clone_ref(py)],
                             key_type.clone_ref(py),
@@ -11426,15 +11486,31 @@ pub(crate) mod tests {
             let agile_map_val =
                 DynWinRTValue::create_map(py, Vec::new(), Vec::new(), &key_type, &i32_type)
                     .unwrap();
+            let direct_map_view =
+                DynWinRTValue::create_map_view(py, Vec::new(), Vec::new(), &key_type, &obj_type)
+                    .unwrap();
+            let agile_direct_map_view =
+                DynWinRTValue::create_map_view(py, Vec::new(), Vec::new(), &key_type, &i32_type)
+                    .unwrap();
 
             assert!(!vec_val.get().is_agile_flag());
             assert!(!pod_vec_val.get().is_agile_flag());
             assert!(!map_val.get().is_agile_flag());
             assert!(agile_map_val.get().is_agile_flag());
+            assert!(!direct_map_view.get().is_agile_flag());
+            assert!(agile_direct_map_view.get().is_agile_flag());
+
+            let map_iids = TABLE.map_iids(&key_type.0, &obj_type.0);
+            let direct_map_view_cast =
+                DynWinRTValue::cast(direct_map_view.bind(py), &WinGUID(map_iids.map_view)).unwrap();
+            assert!(!direct_map_view_cast.get().is_agile_flag());
+            assert!(DynWinRTValue::cast(direct_map_view.bind(py), &WinGUID(map_iids.map)).is_err());
+            direct_map_view_cast.get().release().unwrap();
+            direct_map_view.get().release().unwrap();
+            agile_direct_map_view.get().release().unwrap();
 
             // cast() on non-agile collections stays non-agile.
             let vec_iids = TABLE.vector_iids(&obj_type.0);
-            let map_iids = TABLE.map_iids(&key_type.0, &obj_type.0);
             let vec_cast =
                 DynWinRTValue::cast(vec_val.bind(py), &WinGUID(vec_iids.vector)).unwrap();
             let map_cast = DynWinRTValue::cast(map_val.bind(py), &WinGUID(map_iids.map)).unwrap();

@@ -4,7 +4,7 @@ from ._runtime import (
     Iterable, Iterator, Mapping, TYPE_CHECKING, TypeVar, overload, WinGUID, DynWinRTType,
     DynWinRTMethodSig, DynWinRTValue, _SupportsKeysAndGetItem, _UnsupportedInterfaceBase,
     _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_lazy_reg,
-    _dynwinrt_collection_item, _property, _dynwinrt_map, _dynwinrt_symbol,
+    _dynwinrt_collection_item, _property, _dynwinrt_new_map, _dynwinrt_symbol,
 )
 from dynwinrt.dynwinrt import _WinRTMutableMappingMixin
 
@@ -65,7 +65,7 @@ class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):
     _dynwinrt_map_dispatch = (IID_IMap_String_String, '_obj')
     @staticmethod
     def create(items: Mapping[str, str]) -> 'IMap_String_String':
-        return IMap_String_String(_dynwinrt_map(items, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map key'), lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map value'), DynWinRTType.hstring(), DynWinRTType.hstring()))
+        return IMap_String_String(_dynwinrt_new_map(items, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map key'), lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map value'), DynWinRTType.hstring(), DynWinRTType.hstring()))
 
     def _iter_pairs(self):
         return iter(_dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IIterable_IKeyValuePair_String_String')(self._obj))
