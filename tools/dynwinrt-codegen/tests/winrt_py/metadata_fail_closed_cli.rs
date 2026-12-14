@@ -229,6 +229,12 @@ fn write_malformed_winmd(path: &Path) {
         writer::AttributeType::MemberRef(default_ctor),
         &[],
     );
+    let _derived_from_unattributed = file.TypeDef(
+        "Tests.CliFail",
+        "DerivedFromUnattributedParentClass",
+        writer::TypeDefOrRef::TypeDef(unattributed_default_class),
+        class_flags,
+    );
 
     // 4b. WinRT runtime classes with [Default] IAsyncOperation<IMissing> and IVector<IMissing>
     let async_op_iface = file.TypeDef(
@@ -395,6 +401,26 @@ fn malformed_metadata_cli_fails_closed_without_panicking() {
         (
             "UnattributedDefaultClass",
             "py",
+            true,
+            &[
+                "Tests.CliFail.UnattributedDefaultClass",
+                "Tests.CliFail.INoGuidDefault",
+                "missing GuidAttribute",
+            ],
+        ),
+        (
+            "DerivedFromUnattributedParentClass",
+            "py",
+            true,
+            &[
+                "Tests.CliFail.UnattributedDefaultClass",
+                "Tests.CliFail.INoGuidDefault",
+                "missing GuidAttribute",
+            ],
+        ),
+        (
+            "DerivedFromUnattributedParentClass",
+            "js",
             true,
             &[
                 "Tests.CliFail.UnattributedDefaultClass",

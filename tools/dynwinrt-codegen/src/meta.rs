@@ -2202,7 +2202,7 @@ fn parse_class_from_ctx(
         });
         let parent_owner = format!("{ext_ns}.{ext_name}");
         documentation_owners.push(parent_owner.clone());
-        let _ = find_default_interface_name(&parent_def)?;
+        let _ = find_default_interface_type(&parent_def, ctx)?;
         for iface_impl in parent_def.interface_impls() {
             let tn = decode_closed_interface_impl(&parent_owner, "InterfaceImpl", &iface_impl)?;
             let iface_ty = windows_metadata::Type::Name(tn.clone());
@@ -6281,6 +6281,25 @@ mod iface_tests {
             }),
         );
 
+        let _child_of_missing = file.TypeDef(
+            "Tests.Def",
+            "ChildOfMissingDefault",
+            writer::TypeDefOrRef::TypeDef(missing),
+            class_flags,
+        );
+        let _child_of_unattributed = file.TypeDef(
+            "Tests.Def",
+            "ChildOfUnattributedDefault",
+            writer::TypeDefOrRef::TypeDef(unattributed_default),
+            class_flags,
+        );
+        let _child_of_broken_async = file.TypeDef(
+            "Tests.Def",
+            "ChildOfBrokenAsyncDefault",
+            writer::TypeDefOrRef::TypeDef(broken_async_default),
+            class_flags,
+        );
+
         let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
         let ctx = super::ParseContext::uncached(&index);
 
@@ -6387,6 +6406,32 @@ mod iface_tests {
             assert!(err.contains("Tests.Def.BrokenVectorDefault"), "{err}");
             assert!(err.contains("unresolved generic argument"), "{err}");
         }
+
+        let child_missing_err =
+            super::parse_class_from_ctx(ctx, "Tests.Def", "ChildOfMissingDefault").unwrap_err();
+        assert!(
+            child_missing_err.contains("Tests.Def.MissingDefault")
+                && child_missing_err.contains("Tests.Def.IMissing"),
+            "{child_missing_err}"
+        );
+
+        let child_unattr_err =
+            super::parse_class_from_ctx(ctx, "Tests.Def", "ChildOfUnattributedDefault")
+                .unwrap_err();
+        assert!(
+            child_unattr_err.contains("Tests.Def.UnattributedDefault")
+                && child_unattr_err.contains("Tests.Def.IUnattributed")
+                && child_unattr_err.contains("missing GuidAttribute"),
+            "{child_unattr_err}"
+        );
+
+        let child_async_err =
+            super::parse_class_from_ctx(ctx, "Tests.Def", "ChildOfBrokenAsyncDefault").unwrap_err();
+        assert!(
+            child_async_err.contains("Tests.Def.BrokenAsyncDefault")
+                && child_async_err.contains("unresolved generic argument"),
+            "{child_async_err}"
+        );
     }
 
     #[test]
