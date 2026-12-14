@@ -43,6 +43,14 @@ Related docs:
   early on `adopt=True`—CPython does not copy capsule names, and under
   `3.14t`/`3.15t` `repr(cap)` (`capsule_repr`) reads `capsule->name`
   concurrently without holding Rust locks (UAF).
+- **Free-threaded CPython (`3.14t`/`3.15t`) buffer aliasing:** Relaxed atomic
+  loads and root critical sections do not synchronize against concurrent
+  sibling `memoryview` writes; require immutable exact-`bytes` backing for
+  retained counted-buffer builders.
+- **CPython version-dependent eager stdlib side-effects:** Avoid top-level
+  `importlib.metadata` (which triggers `email -> socket -> WSAStartup()` on
+  CPython 3.11–3.12); verify lazy DLL and subsystem isolation in fresh
+  subprocesses across supported Python versions.
 - **Node N-API callback lifetimes, env cleanup & Promise/Realm hygiene:**
   Separately track TSFN event-loop ref/unref (`weak`/unref so long-lived TSFNs
   do not keep the event loop alive), JS callback GC strong refs, and native COM
@@ -123,6 +131,18 @@ Related docs:
   invalidated on every exit path (normal return and exception), and hold the
   storage lock/lease across the native dereference in pointer-reading helpers
   (`copy_callback_*`) so concurrent `release()` cannot race freed memory.
+- **JS & Python TOCTOU / reentrancy hazards:**
+  - Capture JS initializer/option properties once into locals before validation
+    and native writes (preventing stateful-getter TOCTOU).
+  - Normalize Python integer/flag inputs once via exact built-in
+    `int.__int__(operator.index(v))` after rejecting `bool` (defeating
+    `int`-subclass `__lt__`/`__gt__`/`__and__`/`__int__` spoofing).
+  - Forward atomic `expected_length` to `DynWin32.*data_pointer` for both
+    counted and fixed-size buffers so `__index__()` shrinkage or free-threaded
+    mutation cannot bypass pre-checks.
+  - Guard host aggregate storage with non-blocking `try_lock` busy checks
+    across *all* public read, write, snapshot, and result paths so synchronous
+    native callbacks fail fast instead of deadlocking.
 - **No silent error swallowing or over-broad error remapping:** Scrutinize
   `let _ = ...`, catch-all handlers, and broad remaps (`Err(_) => TypeError`)
   that discard `HRESULT`, `GetLastError()`, or cleanup failures—or disguise
