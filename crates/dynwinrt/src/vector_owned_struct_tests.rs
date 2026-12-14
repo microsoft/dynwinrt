@@ -2064,7 +2064,7 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
         assert_eq!(map_reentered.load(Ordering::SeqCst), before + 1);
     }
 
-    // Replace existing key resolves canonical key identity (+1 temp release) and
+    // Replace existing key hits the cached identity fast path (zero QI) and
     // drops both displaced value and unused staged key strictly outside lock.
     {
         let before = map_reentered.load(Ordering::SeqCst);
@@ -2081,18 +2081,18 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
             S_OK
         );
         assert!(rep);
-        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 3);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
     }
 
-    // Remove resolves search needle canonical identity (+1 temp release) and drops
-    // removed key and value strictly outside lock.
+    // Remove hits the cached identity fast path (zero QI) and drops removed key
+    // and value strictly outside lock.
     {
         let before = map_reentered.load(Ordering::SeqCst);
         assert_eq!(
             unsafe { (map_vtbl.remove)(map_ptr, map_key_hook.as_raw()) },
             S_OK
         );
-        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 3);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
     }
 
     // Re-insert and Clear drops key and value outside lock.

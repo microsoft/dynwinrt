@@ -270,6 +270,18 @@ impl MapEntries {
         }
     }
 
+    /// Pure in-memory key lookup reusing cached `ComObjectIdentity` entries
+    /// whenever every non-null COM field of `needle` already appears in
+    /// `self.keys` (zero COM callbacks, lock-safe).
+    #[inline]
+    unsafe fn try_find_key_cached(&self, needle: BorrowedItem) -> Option<Option<usize>> {
+        if let Some(index) = &self.key_index {
+            Some(index.find(&self.keys, needle))
+        } else {
+            self.keys.try_position_cached(needle)
+        }
+    }
+
     unsafe fn reserve_for_insert(&mut self) -> std::result::Result<(), HRESULT> {
         let next_len = self
             .keys
@@ -516,13 +528,20 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        let _keep_alive = if me.key_spec.com_eq_field_count() > 0 {
-            match Self::retain_mutation(this) {
-                Some(guard) => Some(guard),
-                None => return E_POINTER,
+        {
+            let entries = lock_or!(me.entries, E_FAIL);
+            if let Some(found) = entries.try_find_key_cached(key) {
+                return match found {
+                    Some(i) => match entries.values.write_out(i, result.cast::<u8>()) {
+                        Ok(()) => S_OK,
+                        Err(hr) => hr,
+                    },
+                    None => E_BOUNDS,
+                };
             }
-        } else {
-            None
+        }
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
         };
         let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
@@ -568,13 +587,15 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        let _keep_alive = if me.key_spec.com_eq_field_count() > 0 {
-            match Self::retain_mutation(this) {
-                Some(guard) => Some(guard),
-                None => return E_POINTER,
+        {
+            let entries = lock_or!(me.entries, E_FAIL);
+            if let Some(found) = entries.try_find_key_cached(key) {
+                *result = found.is_some();
+                return S_OK;
             }
-        } else {
-            None
+        }
+        let Some(_keep_alive) = Self::retain_mutation(this) else {
+            return E_POINTER;
         };
         let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
@@ -662,17 +683,46 @@ impl SingleThreadedMap {
             Ok(staged) => staged,
             Err(hr) => return hr,
         };
-        let staged_value = match StagedElement::stage_untracked(&me.value_spec, value) {
+        let mut staged_value = match StagedElement::stage_untracked(&me.value_spec, value) {
             Ok(staged) => staged,
             Err(hr) => {
                 drop(staged_key);
                 return hr;
             }
         };
-        // Eagerly resolve COM key identity strictly outside `me.entries` mutex.
-        if let Err(hr) = staged_key.resolve_identities(&me.key_spec) {
-            drop((staged_key, staged_value));
-            return hr;
+        // Fast path for replacing an already-stored exact COM pointer without
+        // invoking QueryInterface; misses resolve outside `me.entries` mutex.
+        if me.key_spec.com_eq_field_count() > 0 {
+            enum CachedReplace {
+                Replaced(StagedElement, DisplacedElement),
+                NeedsResolve(StagedElement, StagedElement),
+            }
+            let step = {
+                let mut entries = lock_or!(me.entries, E_FAIL);
+                match entries.try_find_key_cached(staged_key.as_borrowed()) {
+                    Some(Some(i)) => {
+                        let old_value = entries.values.replace_staged_infallible(i, staged_value);
+                        *replaced = true;
+                        CachedReplace::Replaced(staged_key, old_value)
+                    }
+                    _ => CachedReplace::NeedsResolve(staged_key, staged_value),
+                }
+            };
+            match step {
+                CachedReplace::Replaced(unused_key, displaced) => {
+                    drop((unused_key, displaced));
+                    return S_OK;
+                }
+                CachedReplace::NeedsResolve(k, v) => {
+                    staged_key = k;
+                    staged_value = v;
+                }
+            }
+            // Eagerly resolve COM key identity strictly outside `me.entries` mutex.
+            if let Err(hr) = staged_key.resolve_identities(&me.key_spec) {
+                drop((staged_key, staged_value));
+                return hr;
+            }
         }
         let (hr, unused_key, unused_value, displaced) = {
             let mut entries = lock_or!(me.entries, E_FAIL);
@@ -716,6 +766,28 @@ impl SingleThreadedMap {
         let value_slot = match RemovalSlot::prepare_untracked(&me.value_spec) {
             Ok(slot) => slot,
             Err(hr) => return hr,
+        };
+        enum CachedRemove {
+            Done(HRESULT, Option<(DisplacedElement, DisplacedElement)>),
+            NeedsResolve(RemovalSlot, RemovalSlot),
+        }
+        let step = {
+            let mut entries = lock_or!(me.entries, E_FAIL);
+            match entries.try_find_key_cached(key) {
+                Some(Some(i)) => {
+                    let pair = entries.remove_with_slots(i, key_slot, value_slot);
+                    CachedRemove::Done(S_OK, Some(pair))
+                }
+                Some(None) => CachedRemove::Done(E_BOUNDS, None),
+                None => CachedRemove::NeedsResolve(key_slot, value_slot),
+            }
+        };
+        let (key_slot, value_slot) = match step {
+            CachedRemove::Done(hr, removed) => {
+                drop(removed);
+                return hr;
+            }
+            CachedRemove::NeedsResolve(k, v) => (k, v),
         };
         let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
@@ -854,11 +926,16 @@ impl SingleThreadedMapView {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
-        let _keep_alive = if me.entries.keys.spec().com_eq_field_count() > 0 {
-            IUnknown::from_raw_borrowed(&this).map(Clone::clone)
-        } else {
-            None
-        };
+        if let Some(found) = me.entries.try_find_key_cached(key) {
+            return match found {
+                Some(i) => match me.entries.values.write_out(i, result.cast::<u8>()) {
+                    Ok(()) => S_OK,
+                    Err(hr) => hr,
+                },
+                None => E_BOUNDS,
+            };
+        }
+        let _keep_alive = IUnknown::from_raw_borrowed(&this).map(Clone::clone);
         let resolved = match ResolvedNeedle::resolve(me.entries.keys.spec(), key) {
             Ok(needle) => needle,
             Err(hr) => return hr,
@@ -898,11 +975,11 @@ impl SingleThreadedMapView {
             return E_POINTER;
         }
         let me = Self::from_view_ptr(this);
-        let _keep_alive = if me.entries.keys.spec().com_eq_field_count() > 0 {
-            IUnknown::from_raw_borrowed(&this).map(Clone::clone)
-        } else {
-            None
-        };
+        if let Some(found) = me.entries.try_find_key_cached(key) {
+            *result = found.is_some();
+            return S_OK;
+        }
+        let _keep_alive = IUnknown::from_raw_borrowed(&this).map(Clone::clone);
         let resolved = match ResolvedNeedle::resolve(me.entries.keys.spec(), key) {
             Ok(needle) => needle,
             Err(hr) => return hr,
@@ -2325,5 +2402,174 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("deadlock detected during reentrant QueryInterface on IMap");
         worker.join().expect("reentrancy worker panicked");
+    }
+
+    #[test]
+    fn test_map_cached_identity_fast_path_avoids_qi_recursion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[repr(C)]
+        struct UnguardedMapKey {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            qi_calls: Arc<AtomicUsize>,
+            map_ptr: AtomicUsize,
+        }
+
+        impl UnguardedMapKey {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_k,
+                get_runtime_class_name: Self::get_runtime_class_name_k,
+                get_trust_level: Self::get_trust_level_k,
+            };
+            inspectable_stubs!(k);
+
+            fn create(qi_calls: Arc<AtomicUsize>) -> (IUnknown, *const Self) {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    qi_calls,
+                    map_ptr: AtomicUsize::new(0),
+                }));
+                (unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }, raw)
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                me.qi_calls.fetch_add(1, Ordering::SeqCst);
+                // Unguarded HasKey(self) + Lookup(self) inside QueryInterface.
+                let mp = me.map_ptr.load(Ordering::SeqCst) as *mut c_void;
+                if !mp.is_null() {
+                    let vt = &**(mp as *const *const MapVtbl);
+                    let mut has = false;
+                    assert_eq!((vt.has_key)(mp, this, &mut has), S_OK);
+                    assert!(has);
+                    let mut val = 0i32;
+                    assert_eq!((vt.lookup)(mp, this, (&mut val as *mut i32).cast()), S_OK);
+                    assert_eq!(val, 99);
+                }
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.object(), &table.i32_type());
+        let raw_map =
+            create_map_from_values(&[], &table.object(), &table.i32_type(), iids.clone()).unwrap();
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+
+        let qi_calls = Arc::new(AtomicUsize::new(0));
+        let (key, raw_key) = UnguardedMapKey::create(qi_calls.clone());
+
+        let mut replaced = true;
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, key.as_raw(), 77usize as *mut c_void, &mut replaced)
+            },
+            S_OK
+        );
+        assert!(!replaced);
+
+        // Reset counter and verify HasKey / Lookup / Insert(replace) / GetView / Remove
+        // on the stored key all execute with ZERO QueryInterface calls.
+        qi_calls.store(0, Ordering::SeqCst);
+        let mut has = false;
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, key.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(has);
+        let mut val = 0i32;
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(map_ptr, key.as_raw(), (&mut val as *mut i32).cast()) },
+            S_OK
+        );
+        assert_eq!(val, 77);
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, key.as_raw(), 88usize as *mut c_void, &mut replaced)
+            },
+            S_OK
+        );
+        assert!(replaced);
+
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) }, S_OK);
+        let view_guard = unsafe { IUnknown::from_raw(view_ptr) };
+        let view_vtbl = unsafe { &**(view_ptr as *const *const MapViewVtbl) };
+        has = false;
+        val = 0;
+        assert_eq!(
+            unsafe { (view_vtbl.has_key)(view_ptr, key.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(has);
+        assert_eq!(
+            unsafe { (view_vtbl.lookup)(view_ptr, key.as_raw(), (&mut val as *mut i32).cast()) },
+            S_OK
+        );
+        assert_eq!(val, 88);
+
+        assert_eq!(unsafe { (map_vtbl.remove)(map_ptr, key.as_raw()) }, S_OK);
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 0);
+
+        // Re-insert with value 99, arm unguarded HasKey(self) + Lookup(self) inside QI,
+        // and invoke QI directly: must complete with exactly 1 QI call and zero recursion.
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, key.as_raw(), 99usize as *mut c_void, &mut replaced)
+            },
+            S_OK
+        );
+        assert!(!replaced);
+        unsafe { (*raw_key).map_ptr.store(map_ptr as usize, Ordering::SeqCst) };
+        qi_calls.store(0, Ordering::SeqCst);
+        let mut unk_out = std::ptr::null_mut();
+        assert_eq!(unsafe { key.query(&IUnknown::IID, &mut unk_out) }, S_OK);
+        let _ = unsafe { IUnknown::from_raw(unk_out) };
+        assert_eq!(qi_calls.load(Ordering::SeqCst), 1);
+
+        unsafe { (*raw_key).map_ptr.store(0, Ordering::SeqCst) };
+        drop((view_guard, key, map_guard, raw_map));
     }
 }

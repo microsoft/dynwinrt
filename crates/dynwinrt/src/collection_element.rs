@@ -2610,18 +2610,34 @@ impl ElementStorage {
         std::mem::replace(self, replacement)
     }
 
-    /// Clone all stored elements. Never invokes `IUnknown::Release()` on
-    /// failure, making it safe to call while holding a collection mutex.
+    /// Clone all stored elements and (when tracked) their identity sidecar.
+    /// Never invokes `IUnknown::Release()` on failure, making it safe to call
+    /// while holding a collection mutex.
     pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
+        self.try_clone_with_tracking(self.track_com_identities)
+    }
+
+    /// Clone all stored elements without copying the COM identity sidecar
+    /// (used for `IIterator<T>` snapshots, which never perform equality lookups).
+    pub(crate) fn try_clone_without_identities(&self) -> std::result::Result<Self, HRESULT> {
+        self.try_clone_with_tracking(false)
+    }
+
+    fn try_clone_with_tracking(
+        &self,
+        track_com_identities: bool,
+    ) -> std::result::Result<Self, HRESULT> {
         // Clone the COM-free identity sidecar FIRST so failure never drops a
         // cloned COM-bearing `StorageBuffer` while holding a collection mutex.
-        let mut cloned_identities = if self.com_identities.is_empty() {
+        let mut cloned_identities = if !track_com_identities || self.com_identities.is_empty() {
             Vec::new()
         } else {
             vec_with_capacity(self.com_identities.len())?
         };
-        for slot in &self.com_identities {
-            cloned_identities.push(slot.try_clone()?);
+        if track_com_identities {
+            for slot in &self.com_identities {
+                cloned_identities.push(slot.try_clone()?);
+            }
         }
 
         let cloned_buffer = match &self.buffer {
@@ -2643,8 +2659,13 @@ impl ElementStorage {
         Ok(Self {
             buffer: cloned_buffer,
             com_identities: cloned_identities,
-            track_com_identities: self.track_com_identities,
+            track_com_identities,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn com_identities_len(&self) -> usize {
+        self.com_identities.len()
     }
 
     pub(crate) fn clone_element(&self, index: usize) -> std::result::Result<OwnedElement, HRESULT> {
@@ -2767,6 +2788,110 @@ impl ElementStorage {
                 Ok(())
             }
             StorageBuffer::Aligned(buf) => buf.write_many_out(start, count, dst),
+        }
+    }
+
+    /// Pure in-memory lookup that reuses already-cached `ComObjectIdentity`
+    /// entries whenever every non-null COM field in `needle` already appears as
+    /// an exact raw pointer in `self.com_identities` (zero COM vtable calls,
+    /// exact lowest-index semantics).
+    ///
+    /// Returns:
+    /// - `Some(Some(idx))`: definitively found at lowest index `idx`,
+    /// - `Some(None)`: definitively not present,
+    /// - `None`: at least one non-null COM field of `needle` is not currently
+    ///   stored as an exact raw pointer and must be resolved outside the lock.
+    pub(crate) unsafe fn try_position_cached(&self, needle: BorrowedItem) -> Option<Option<usize>> {
+        if self.is_empty() {
+            return Some(None);
+        }
+        match (&self.buffer, needle) {
+            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
+                if !spec.is_object() {
+                    return Some(
+                        items
+                            .iter()
+                            .position(|&stored| spec.words_equal(stored, word)),
+                    );
+                }
+                debug_assert_eq!(self.com_identities.len(), items.len());
+                let cached_id = if word == 0 {
+                    &ComObjectIdentity::NULL
+                } else {
+                    self.com_identities.iter().find(|id| id.raw_ptr == word)?
+                };
+                Some(
+                    self.com_identities
+                        .iter()
+                        .position(|stored| stored.equal(cached_id)),
+                )
+            }
+            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
+                let count = self.effective_com_eq_count();
+                if count == 0 {
+                    return Some(buf.position(ptr));
+                }
+                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
+                if count == 1 {
+                    let raw = ptr
+                        .add(buf.spec.com_eq_offsets[0])
+                        .cast::<*mut c_void>()
+                        .read_unaligned() as usize;
+                    let cached_id = if raw == 0 {
+                        &ComObjectIdentity::NULL
+                    } else {
+                        self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                    };
+                    for i in 0..buf.len() {
+                        let stored_ids = &self.com_identities[i..i + 1];
+                        if buf.spec.bytes_equal_with_identities(
+                            buf.as_slice(i),
+                            stored_ids,
+                            needle_slice,
+                            std::slice::from_ref(cached_id),
+                        ) {
+                            return Some(Some(i));
+                        }
+                    }
+                    return Some(None);
+                }
+                for &offset in buf.spec.com_eq_offsets.iter() {
+                    let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
+                    if raw != 0 && !self.com_identities.iter().any(|id| id.raw_ptr == raw) {
+                        return None;
+                    }
+                }
+                for i in 0..buf.len() {
+                    let stored_ids = &self.com_identities[i * count..(i + 1) * count];
+                    let mut com_idx = 0usize;
+                    let mut matched = true;
+                    for field in buf.spec.eq_fields.iter() {
+                        let field_eq = if field.kind == EqFieldKind::ComPointer {
+                            let raw = ptr.add(field.offset).cast::<*mut c_void>().read_unaligned()
+                                as usize;
+                            let cached_id = if raw == 0 {
+                                &ComObjectIdentity::NULL
+                            } else {
+                                self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                            };
+                            let eq = stored_ids[com_idx].equal(cached_id);
+                            com_idx += 1;
+                            eq
+                        } else {
+                            field.equal_non_com(buf.as_slice(i), needle_slice)
+                        };
+                        if !field_eq {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    if matched {
+                        return Some(Some(i));
+                    }
+                }
+                Some(None)
+            }
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::try_position_cached"),
         }
     }
 
