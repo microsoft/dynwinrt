@@ -801,6 +801,7 @@ fn real_win32_overloaded_interface_projects_deterministically_for_python() {
         "Windows.Win32.Graphics.Direct2D",
         "ID2D1Device1",
     )
+    .unwrap()
     .expect("parse ID2D1Device1");
     let output =
         com::generate_py_com_interface_files_with_session(&meta, winmd.to_str().unwrap(), &session)
@@ -3231,6 +3232,7 @@ fn phase3_sinks_borrowed_copy_and_native_audio_completion_pass_mypy_and_pyright_
             "Windows.Win32.Media.MediaFoundation",
             blocked,
         )
+        .unwrap()
         .expect("parse MF buffer interface");
         assert!(
             com::generate_py_com_interface_files_with_session(

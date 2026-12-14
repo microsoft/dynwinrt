@@ -44,7 +44,7 @@ pub(super) fn project_com_interface(
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
     let owned_session = if !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };
@@ -3356,7 +3356,7 @@ fn detect_interop_target(
         .unwrap_or(stripped_i)
         .to_string();
     let Some((namespace, _, iid)) =
-        resolve_projected_default_iid(winmd_paths, session, &class_name)
+        resolve_projected_default_iid(winmd_paths, session, &class_name)?
     else {
         return Err(format!(
             "Classic-COM interop generator: cannot resolve default IID for the projected \
@@ -3454,6 +3454,7 @@ mod tests {
             "Windows.Win32.Media.Audio",
             "IMMDevice",
         )
+        .unwrap()
         .unwrap();
         let validated = model::validate_interface(&meta).unwrap();
         let projected = project_validated_interface(&validated, &winmd, None).unwrap();
@@ -3602,8 +3603,9 @@ mod tests {
         else {
             return;
         };
-        let interfaces =
-            crate::com_metadata::parse_all_com_interfaces(&winmd).expect("parse Win32 metadata");
+        let interfaces = crate::com_metadata::parse_all_com_interfaces(&winmd)
+            .unwrap()
+            .expect("parse Win32 metadata");
         let (meta, output) = interfaces
             .iter()
             .filter(|meta| meta.is_iunknown_rooted && !meta.base_iids.is_empty())
@@ -3639,6 +3641,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .unwrap();
 
         let validated = model::validate_interface(&meta).unwrap();
@@ -3708,6 +3711,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "IShellLinkW",
         )
+        .unwrap()
         .unwrap();
         let validated = model::validate_interface(&meta).unwrap();
         let projected = project_validated_interface(&validated, &winmd, None).unwrap();
@@ -3738,6 +3742,7 @@ mod tests {
             "Windows.Win32.Web.InternetExplorer",
             "ITargetNotify2",
         )
+        .unwrap()
         .unwrap();
         let projected = project_com_interface(&meta, &winmd).unwrap();
         let method = projected
@@ -3765,6 +3770,7 @@ mod tests {
             "Windows.Win32.System.TaskScheduler",
             "IExecAction2",
         )
+        .unwrap()
         .unwrap();
         let input_projected = project_com_interface(&input_meta, &winmd).unwrap();
         assert!(input_projected.methods.iter().any(|method| {
@@ -3790,6 +3796,7 @@ mod tests {
             "Windows.Win32.Media.PictureAcquisition",
             "IPhotoAcquireDeviceSelectionDialog",
         )
+        .unwrap()
         .unwrap();
         let photo = model::validate_interface(&photo).unwrap();
         let error = project_validated_interface(&photo, &winmd, None).unwrap_err();
@@ -3800,6 +3807,7 @@ mod tests {
             "Windows.Win32.Storage.Imapi",
             "IDiscRecorder",
         )
+        .unwrap()
         .unwrap();
         let recorder = model::validate_interface(&recorder).unwrap();
         let projected = project_validated_interface(&recorder, &winmd, None).unwrap();
@@ -3836,6 +3844,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "IFileSearchBand",
         )
+        .unwrap()
         .unwrap();
         let method_index = meta
             .raw_methods

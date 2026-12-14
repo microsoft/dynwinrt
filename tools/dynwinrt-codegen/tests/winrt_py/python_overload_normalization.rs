@@ -234,6 +234,7 @@ fn real_storage_folder_default_options_method_is_normalized() {
         return;
     };
     let class = meta::parse_class(winmd.to_str().unwrap(), "Windows.Storage", "StorageFolder")
+        .unwrap()
         .expect("StorageFolder metadata");
     let known = HashSet::from([
         "CreationCollisionOption".into(),
@@ -370,8 +371,8 @@ fn single_definition() -> Member {
 }
 
 fn real_class(winmd: &str, namespace: &str, name: &str) -> Option<(ClassMeta, String, String)> {
-    let class = meta::parse_class(winmd, namespace, name)?;
-    let deps = meta::resolve_python_dependencies(winmd, &[class.clone()], &[], &[]);
+    let class = meta::parse_class(winmd, namespace, name).unwrap()?;
+    let deps = meta::resolve_python_dependencies(winmd, &[class.clone()], &[], &[]).unwrap();
     let mut known = HashSet::from([class.name.clone()]);
     known.extend(deps.classes.iter().map(|class| class.name.clone()));
     known.extend(
@@ -695,7 +696,8 @@ fn real_former_standalone_names_keep_calling_their_own_overload() {
     let winmd = winmd.to_str().unwrap();
     // INumberFormatter.Format(UInt64) was `format_u_int`. Through `format`,
     // format_u_int(5) would reach Format(Int64); the alias must keep UInt64.
-    let interfaces = meta::parse_interfaces(winmd, "Windows.Globalization.NumberFormatting");
+    let interfaces =
+        meta::parse_interfaces(winmd, "Windows.Globalization.NumberFormatting").unwrap();
     let formatter = interfaces
         .iter()
         .find(|interface| interface.name == "INumberFormatter")

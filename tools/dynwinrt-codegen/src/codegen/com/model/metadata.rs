@@ -2999,6 +2999,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .unwrap();
         let semantic = map_interface(&interface).unwrap();
 
@@ -3113,6 +3114,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "IDataTransferManagerInterop",
         )
+        .unwrap()
         .unwrap();
         let method = interface
             .raw_methods
@@ -3140,6 +3142,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "IShellLinkW",
         )
+        .unwrap()
         .unwrap();
         let semantic = map_interface(&interface).unwrap();
         assert_windows_rs_iid::<windows::Win32::UI::Shell::IShellLinkW>(&semantic);
@@ -3291,7 +3294,9 @@ mod tests {
         name: &str,
         is_iunknown_rooted: bool,
     ) {
-        let interface = crate::com_metadata::parse_com_interface(winmd, namespace, name).unwrap();
+        let interface = crate::com_metadata::parse_com_interface(winmd, namespace, name)
+            .unwrap()
+            .unwrap();
         let semantic = map_interface(&interface).unwrap();
         assert_eq!(semantic.is_iunknown_rooted(), is_iunknown_rooted);
         assert_windows_rs_iid::<T>(&semantic);
@@ -3657,8 +3662,9 @@ mod tests {
             ),
             ("Windows.Win32.Graphics.Imaging", "IWICImagingFactory"),
         ] {
-            let interface =
-                crate::com_metadata::parse_com_interface(&winmd, namespace, name).unwrap();
+            let interface = crate::com_metadata::parse_com_interface(&winmd, namespace, name)
+                .unwrap()
+                .unwrap();
             map_interface(&interface)
                 .unwrap_or_else(|error| panic!("{namespace}.{name} failed to map: {error}"));
         }
@@ -3674,6 +3680,7 @@ mod tests {
             "Windows.Win32.Web.InternetExplorer",
             "ITargetNotify2",
         )
+        .unwrap()
         .unwrap();
         let semantic = map_interface(&interface).unwrap();
         let method = semantic
@@ -3687,6 +3694,7 @@ mod tests {
             "Windows.Win32.System.TaskScheduler",
             "IExecAction2",
         )
+        .unwrap()
         .unwrap();
         let input_semantic = map_interface(&input_interface).unwrap();
         let input = input_semantic
@@ -3738,6 +3746,7 @@ mod tests {
         ] {
             let interface =
                 crate::com_metadata::parse_com_interface(&winmd, namespace, interface_name)
+                    .unwrap()
                     .unwrap();
             let semantic = map_interface(&interface).unwrap_or_else(|error| {
                 panic!("{namespace}.{interface_name} failed to map: {error}")
@@ -3770,6 +3779,7 @@ mod tests {
             "Windows.Win32.System.TaskScheduler",
             "IExecAction2",
         )
+        .unwrap()
         .unwrap();
         let inherited = interface
             .raw_methods
@@ -3807,6 +3817,7 @@ mod tests {
             "Windows.Win32.System.ApplicationInstallationAndServicing",
             "IPMExtensionFileSavePickerInfo",
         )
+        .unwrap()
         .unwrap();
         let error = map_interface(&interface).unwrap_err().to_string();
         assert!(error.contains("unknown ownership"), "{error}");
@@ -3816,6 +3827,7 @@ mod tests {
             "Windows.Win32.System.RemoteDesktop",
             "ITSGPolicyEngine",
         )
+        .unwrap()
         .unwrap();
         let semantic = map_interface(&interface).unwrap();
         let resource_names = semantic
@@ -3843,6 +3855,7 @@ mod tests {
             "Windows.Win32.Web.InternetExplorer",
             "ITargetNotify2",
         )
+        .unwrap()
         .unwrap();
         let parameter = interface
             .raw_methods
@@ -3894,6 +3907,7 @@ mod tests {
             "Windows.Win32.System.Com",
             "IPersistFile",
         )
+        .unwrap()
         .unwrap();
         let get_cur_file = interface
             .raw_methods

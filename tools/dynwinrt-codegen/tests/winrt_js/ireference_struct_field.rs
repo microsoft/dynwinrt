@@ -183,7 +183,7 @@ fn synthetic_ireference_point_field_uses_native_optional_projection() {
     );
 
     if std::path::Path::new(WINDOWS_WINMD).exists() {
-        let dependencies = resolve_dependencies(WINDOWS_WINMD, &[class], &[], &[]);
+        let dependencies = resolve_dependencies(WINDOWS_WINMD, &[class], &[], &[]).unwrap();
         let wrapper = dependencies
             .interfaces
             .iter()
@@ -423,7 +423,9 @@ fn sdk_http_progress_ireference_u64_fields_are_native_optional_values() {
         return;
     }
 
-    let class = parse_class(WINDOWS_WINMD, "Windows.Web.Http", "HttpClient").unwrap();
+    let class = parse_class(WINDOWS_WINMD, "Windows.Web.Http", "HttpClient")
+        .unwrap()
+        .unwrap();
     let known = HashSet::from(["HttpClient".to_string(), "HttpProgressStage".to_string()]);
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
     let pyi = common::generate_class_stub(&class, &known, &HashSet::new(), &HashSet::new());

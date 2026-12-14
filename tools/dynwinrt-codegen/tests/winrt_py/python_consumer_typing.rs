@@ -2659,6 +2659,7 @@ fn detach_stream_results_require_none_guards_on_classes_and_interfaces() {
     let declarations = ["DataWriter", "DataReader"].map(|name| {
         dynwinrt_codegen::meta::parse_class(winmd, "Windows.Storage.Streams", name)
             .unwrap()
+            .unwrap()
             .default_interface
             .unwrap()
     });
@@ -2678,7 +2679,8 @@ fn detach_stream_results_require_none_guards_on_classes_and_interfaces() {
             })
             .collect(),
     );
-    let resolved = dynwinrt_codegen::meta::resolve_python_dependencies(winmd, &[], &[seed], &[]);
+    let resolved =
+        dynwinrt_codegen::meta::resolve_python_dependencies(winmd, &[], &[seed], &[]).unwrap();
     let context = python::PythonProjectionContext::new(
         resolved
             .classes

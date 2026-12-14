@@ -345,7 +345,11 @@ fn assert_stock_delegate_contracts(path: &str) {
         assert!(!definition.flags().contains(TypeAttributes::Interface));
         assert!(definition.generic_params().next().is_none());
         assert!(definition.find_attribute("GuidAttribute").is_some());
-        assert!(meta::parse_public_interface(path, NAMESPACE, name).is_none());
+        assert!(
+            meta::parse_public_interface(path, NAMESPACE, name)
+                .unwrap()
+                .is_none()
+        );
 
         let root = meta::parse_delegate(path, NAMESPACE, name)
             .unwrap()
@@ -354,8 +358,8 @@ fn assert_stock_delegate_contracts(path: &str) {
             root.type_identity().kind(),
             Some(TypeIdentityKind::Delegate)
         );
-        let class = meta::parse_class(path, NAMESPACE, class).unwrap();
-        let dependencies = meta::resolve_dependencies(path, &[class], &[], &[]);
+        let class = meta::parse_class(path, NAMESPACE, class).unwrap().unwrap();
+        let dependencies = meta::resolve_dependencies(path, &[class], &[], &[]).unwrap();
         let dependency = dependencies
             .interfaces
             .iter()
@@ -1239,6 +1243,7 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
     let metadata = fixture.0.join("Signatures.winmd");
     fs::write(&metadata, full_signature_fixture()).unwrap();
     let host = meta::parse_public_interface(metadata.to_str().unwrap(), "Tests.Callbacks", "IHost")
+        .unwrap()
         .unwrap();
     assert!(matches!(
         host.methods[0].params[0].typ,

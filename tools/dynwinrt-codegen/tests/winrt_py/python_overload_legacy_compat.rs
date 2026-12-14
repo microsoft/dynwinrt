@@ -804,15 +804,22 @@ fn colliding_legacy_support_names_keep_metadata_types_and_native_targets() {
     ];
     let classes = class_names
         .iter()
-        .map(|name| meta::parse_class(winmd_path, NAMESPACE, name).unwrap())
+        .map(|name| {
+            meta::parse_class(winmd_path, NAMESPACE, name)
+                .unwrap()
+                .unwrap()
+        })
         .collect::<Vec<_>>();
-    let interface =
-        meta::parse_public_interface(winmd_path, NAMESPACE, "IIntGuardDispatch").unwrap();
+    let interface = meta::parse_public_interface(winmd_path, NAMESPACE, "IIntGuardDispatch")
+        .unwrap()
+        .unwrap();
     let identities = meta::parse_namespace(winmd_path, NAMESPACE)
+        .unwrap()
         .iter()
         .map(|class| TypeIdentity::named(TypeIdentityKind::Class, NAMESPACE, &class.name))
         .chain(
             meta::parse_interfaces(winmd_path, NAMESPACE)
+                .unwrap()
                 .iter()
                 .map(InterfaceMeta::type_identity),
         )

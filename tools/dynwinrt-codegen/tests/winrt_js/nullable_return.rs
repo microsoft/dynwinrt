@@ -21,13 +21,13 @@ fn nullable_runtime_class_returns_are_guarded_without_type_changes() {
     }
 
     let Some(accelerometer) =
-        meta::parse_class(WINDOWS_WINMD, "Windows.Devices.Sensors", "Accelerometer")
+        meta::parse_class(WINDOWS_WINMD, "Windows.Devices.Sensors", "Accelerometer").unwrap()
     else {
         panic!("Accelerometer metadata not found");
     };
 
     let roots = vec![accelerometer];
-    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]);
+    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]).unwrap();
     let mut classes = roots;
     classes.extend(deps.classes);
     let interfaces = deps.interfaces;
@@ -105,12 +105,13 @@ fn ireference_values_are_projected_as_native_nullable_values() {
         WINDOWS_WINMD,
         "Windows.ApplicationModel.Contacts",
         "ContactDate",
-    ) else {
+    )
+    .unwrap() else {
         panic!("ContactDate metadata not found");
     };
 
     let roots = vec![contact_date];
-    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]);
+    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]).unwrap();
     let mut classes = roots;
     classes.extend(deps.classes);
     let interfaces = deps.interfaces;

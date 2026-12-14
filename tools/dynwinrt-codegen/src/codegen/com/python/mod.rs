@@ -42,7 +42,7 @@ pub(super) fn generate_py_com_interface_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<PyComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };
@@ -76,10 +76,12 @@ pub(super) fn render_projected_py_interface_closure(
             )
         })?;
         let referenced =
-            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)
+            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)?
                 .ok_or_else(|| {
-                format!("owning array element interface {namespace}.{name} could not be resolved")
-            })?;
+                    format!(
+                        "owning array element interface {namespace}.{name} could not be resolved"
+                    )
+                })?;
         let (referenced_projected, referenced_flags) =
             project::project_com_interface_with_flags_and_session(
                 &referenced,
@@ -126,7 +128,7 @@ pub(super) fn generate_py_com_coclass_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<PyComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };

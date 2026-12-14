@@ -29,7 +29,7 @@ pub(super) fn generate_com_interface_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<render::ComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };
@@ -60,10 +60,12 @@ pub(super) fn render_projected_interface_closure(
             )
         })?;
         let referenced =
-            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)
+            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)?
                 .ok_or_else(|| {
-                format!("owning array element interface {namespace}.{name} could not be resolved")
-            })?;
+                    format!(
+                        "owning array element interface {namespace}.{name} could not be resolved"
+                    )
+                })?;
         let referenced_projected =
             project::project_com_interface_with_session(&referenced, winmd_paths, Some(session))
                 .or_else(|_| project::project_com_reference_interface(&referenced))?;
@@ -102,7 +104,7 @@ pub(super) fn generate_com_coclass_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<render::ComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };

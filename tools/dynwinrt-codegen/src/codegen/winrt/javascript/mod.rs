@@ -36,7 +36,7 @@ pub fn resolve_dependencies(
     classes: &[ClassMeta],
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
-) -> crate::meta::ResolvedDeps {
+) -> Result<crate::meta::ResolvedDeps, String> {
     resolve_dependencies_with_structs(winmd_paths, classes, interfaces, enums, &[])
 }
 
@@ -46,13 +46,13 @@ pub fn resolve_dependencies_with_structs(
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
     structs: &[TypeMeta],
-) -> crate::meta::ResolvedDeps {
-    let Some(session) = crate::meta::MetadataSession::open(winmd_paths) else {
-        return crate::meta::ResolvedDeps {
+) -> Result<crate::meta::ResolvedDeps, String> {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd_paths)? else {
+        return Ok(crate::meta::ResolvedDeps {
             classes: vec![],
             interfaces: vec![],
             enums: vec![],
-        };
+        });
     };
     resolve_dependencies_with_structs_session(&session, classes, interfaces, enums, structs)
 }
@@ -62,7 +62,7 @@ pub fn resolve_dependencies_with_session(
     classes: &[ClassMeta],
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
-) -> crate::meta::ResolvedDeps {
+) -> Result<crate::meta::ResolvedDeps, String> {
     resolve_dependencies_with_structs_session(session, classes, interfaces, enums, &[])
 }
 
@@ -72,7 +72,7 @@ pub fn resolve_dependencies_with_structs_session(
     interfaces: &[InterfaceMeta],
     enums: &[TypeMeta],
     structs: &[TypeMeta],
-) -> crate::meta::ResolvedDeps {
+) -> Result<crate::meta::ResolvedDeps, String> {
     session.resolve_dependencies_with_projection_and_structs(
         classes,
         interfaces,

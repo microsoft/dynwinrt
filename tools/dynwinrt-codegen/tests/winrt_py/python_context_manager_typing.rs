@@ -228,7 +228,8 @@ fn real_stream_requirements_include_transitive_closable_without_inheriting_metho
     let Some(winmd) = common::resolve_windows_winmd() else {
         return;
     };
-    let interfaces = meta::parse_interfaces(winmd.to_str().unwrap(), "Windows.Storage.Streams");
+    let interfaces =
+        meta::parse_interfaces(winmd.to_str().unwrap(), "Windows.Storage.Streams").unwrap();
     for name in [
         "IInputStream",
         "IOutputStream",
@@ -376,7 +377,7 @@ fn closed_generic_required_interface_closure_is_not_its_type_argument_closure() 
     let winmd = fixture.0.join("ClosableGenerics.winmd");
     fs::write(&winmd, file.into_stream()).unwrap();
     let inputs = format!("{};{}", winmd.display(), windows_winmd.display());
-    let roots = meta::parse_interfaces(&inputs, "Contoso");
+    let roots = meta::parse_interfaces(&inputs, "Contoso").unwrap();
     let root = roots
         .iter()
         .find(|interface| interface.name == "IRoot")
@@ -388,7 +389,7 @@ fn closed_generic_required_interface_closure_is_not_its_type_argument_closure() 
         .find(|interface| interface.name == "IContainer")
         .unwrap();
     assert_helpers(container, false, false);
-    let dependencies = meta::resolve_python_dependencies(&inputs, &[], &roots, &[]);
+    let dependencies = meta::resolve_python_dependencies(&inputs, &[], &roots, &[]).unwrap();
     for name in ["IResource_String", "IDerived_String", "IVector_IClosable"] {
         let interface = dependencies
             .interfaces

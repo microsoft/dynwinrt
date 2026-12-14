@@ -571,7 +571,7 @@ fn parse_flags_collision_fixture(name: &str) -> InterfaceMeta {
         std::process::id()
     ));
     std::fs::write(&path, file.into_stream()).unwrap();
-    let parsed = meta::parse_interfaces(path.to_str().unwrap(), NS);
+    let parsed = meta::parse_interfaces(path.to_str().unwrap(), NS).unwrap();
     std::fs::remove_file(path).unwrap();
     let interface = parsed
         .into_iter()

@@ -751,8 +751,9 @@ fn real_automation_bstr_interfaces_render_natural_string_apis() {
         ("Windows.Win32.Storage.Imapi", "IDiscRecorder"),
         ("Windows.Win32.System.TaskScheduler", "IExecAction2"),
     ] {
-        let meta =
-            crate::com_metadata::parse_com_interface(&winmd, namespace, interface_name).unwrap();
+        let meta = crate::com_metadata::parse_com_interface(&winmd, namespace, interface_name)
+            .unwrap()
+            .unwrap();
         let projected = crate::codegen::com::project::project_com_interface(&meta, &winmd)
             .unwrap_or_else(|error| panic!("{namespace}.{interface_name}: {error}"));
         let output = render_com_interface(&projected).unwrap();

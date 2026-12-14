@@ -565,7 +565,7 @@ fn b07_and_a13_pure_struct_namespace_numerics_and_ergonomics() {
     let winmd_str = winmd.to_str().unwrap();
 
     // 1. Verify parse_structs excludes API contract markers and HResult
-    let foundation_structs = meta::parse_structs(winmd_str, "Windows.Foundation");
+    let foundation_structs = meta::parse_structs(winmd_str, "Windows.Foundation").unwrap();
     let foundation_names: HashSet<String> = foundation_structs
         .iter()
         .filter_map(|t| match t {
@@ -580,7 +580,7 @@ fn b07_and_a13_pure_struct_namespace_numerics_and_ergonomics() {
     assert!(!foundation_names.contains("FoundationContract"));
     assert!(!foundation_names.contains("UniversalApiContract"));
 
-    let numeric_structs = meta::parse_structs(winmd_str, "Windows.Foundation.Numerics");
+    let numeric_structs = meta::parse_structs(winmd_str, "Windows.Foundation.Numerics").unwrap();
     let numeric_names: HashSet<String> = numeric_structs
         .iter()
         .filter_map(|t| match t {
@@ -902,7 +902,9 @@ fn b25_deprecated_emits_pep702_in_stubs_and_runtime_for_311_to_315() {
     let winmd_str = winmd.to_str().unwrap();
 
     // 1. Verify WinMD [DeprecatedAttribute] extraction directly from Windows.winmd
-    let user = meta::parse_class(winmd_str, "Windows.System", "User").expect("User metadata");
+    let user = meta::parse_class(winmd_str, "Windows.System", "User")
+        .unwrap()
+        .expect("User metadata");
     let has_dep = user
         .all_interfaces()
         .flat_map(|i| i.methods.iter())

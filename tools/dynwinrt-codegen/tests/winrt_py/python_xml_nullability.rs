@@ -201,6 +201,7 @@ impl Fixture {
                 // declarations independently, then exercise the standalone renderer.
                 let declarations = ["XmlDocument", "XmlElement"].map(|name| {
                     meta::parse_class(&winmd_paths, "Windows.Data.Xml.Dom", name)
+                        .unwrap()
                         .expect("XML class in native SDK metadata")
                         .default_interface
                         .expect("native XML default interface")
@@ -222,7 +223,8 @@ impl Fixture {
                         .collect(),
                     ..Default::default()
                 };
-                let resolved = meta::resolve_python_dependencies(&winmd_paths, &[], &[seed], &[]);
+                let resolved =
+                    meta::resolve_python_dependencies(&winmd_paths, &[], &[seed], &[]).unwrap();
                 let context = python::PythonProjectionContext::new(
                     resolved
                         .classes

@@ -158,11 +158,11 @@ fn setup_metadata(
     HashMap<String, String>,
     HashMap<String, Vec<String>>,
 )> {
-    let classes = match meta::parse_class(winmd, ns, class_name) {
+    let classes = match meta::parse_class(winmd, ns, class_name).unwrap() {
         Some(c) => vec![c],
         None => return None,
     };
-    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]);
+    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let all_interfaces = deps.interfaces;
@@ -418,14 +418,14 @@ fn js_dts_structural_consistency_storage_file() {
 #[test]
 fn js_dts_structural_consistency_user_watcher() {
     let winmd = WINDOWS_WINMD;
-    let classes = match meta::parse_class(winmd, "Windows.System", "UserWatcher") {
+    let classes = match meta::parse_class(winmd, "Windows.System", "UserWatcher").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping: Windows.winmd not found");
             return;
         }
     };
-    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]);
+    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let all_interfaces = deps.interfaces;

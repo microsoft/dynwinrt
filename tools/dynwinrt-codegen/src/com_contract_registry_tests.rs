@@ -24,6 +24,7 @@ fn declared_method(index: &reader::Index, selector: &ContractSelector) -> RawCom
         &selector.interface.name,
     )
     .unwrap()
+    .unwrap()
     .raw_methods
     .unwrap()
     .into_iter()
@@ -245,6 +246,7 @@ fn migrated_null_and_direction_overrides_fail_closed_on_source_drift() {
             &entry.selector.interface.namespace,
             &entry.selector.interface.name,
         )
+        .unwrap()
         .unwrap();
         let compatibility = interface
             .interface
@@ -300,7 +302,9 @@ fn pinned_source_drift_cannot_escape_through_safe_unsafe_or_census_paths() {
         ("Windows.Win32.System.Com", "IEnumUnknown", 3),
         ("Windows.Win32.System.Search", "IEnumSubscription", 3),
     ] {
-        let mut interface = parse_com_interface_from_index(&index, namespace, name).unwrap();
+        let mut interface = parse_com_interface_from_index(&index, namespace, name)
+            .unwrap()
+            .unwrap();
         crate::codegen::com::generate_com_interface_files(&interface, &winmd).unwrap();
         crate::codegen::com::generate_unsafe_interface_files_with_metadata(&interface, &metadata)
             .unwrap();
@@ -351,6 +355,7 @@ fn nullable_safearray_pointees_preserve_required_cells_and_declaring_evidence() 
     }
     let inherited =
         parse_com_interface_from_index(&index, "Windows.Win32.UI.Accessibility", "ITextProvider2")
+            .unwrap()
             .unwrap();
     let selection = inherited
         .raw_methods

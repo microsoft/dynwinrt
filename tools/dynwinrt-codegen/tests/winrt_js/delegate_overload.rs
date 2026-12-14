@@ -19,13 +19,13 @@ fn delegate_overloads_emit_local_delegate_values() {
     }
 
     let Some(dispatcher_queue) =
-        meta::parse_class(WINDOWS_WINMD, "Windows.System", "DispatcherQueue")
+        meta::parse_class(WINDOWS_WINMD, "Windows.System", "DispatcherQueue").unwrap()
     else {
         panic!("DispatcherQueue metadata not found");
     };
 
     let roots = vec![dispatcher_queue];
-    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]);
+    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &roots, &[], &[]).unwrap();
     let mut classes = roots;
     classes.extend(deps.classes);
     let interfaces = deps.interfaces;
