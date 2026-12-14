@@ -2147,6 +2147,11 @@ fn parse_class_from_ctx(
         .collect();
     let mut required_iface_names: Vec<(String, String)> = Vec::new();
     for iface_impl in def.interface_impls() {
+        if iface_impl.has_attribute("DefaultAttribute")
+            && !iface_impl.has_attribute("OverridableAttribute")
+        {
+            continue;
+        }
         let iface_ty = iface_impl.interface(&def_generics);
         let (iface_ns, iface_name) = match &iface_ty {
             windows_metadata::Type::Name(tn) => (tn.namespace.clone(), tn.name.clone()),
@@ -3828,21 +3833,210 @@ fn validate_default_interface_type(
     }
 }
 
+fn decode_default_typespec_named_ref(
+    owner: &str,
+    row: reader::Row<'_>,
+    bytes: &[u8],
+    cursor: &mut usize,
+) -> Result<(String, String), String> {
+    let tail = bytes.get(*cursor..).ok_or_else(|| {
+        format!(
+            "malformed DefaultAttribute on {owner}: truncated TypeDefOrRef in default interface TypeSpec signature"
+        )
+    })?;
+    let (code, len) = read_compressed_u32(tail).map_err(|()| {
+        format!(
+            "malformed DefaultAttribute on {owner}: invalid compressed TypeDefOrRef in default interface TypeSpec signature"
+        )
+    })?;
+    *cursor += len;
+    let tag = code & 0x3;
+    let rid = code >> 2;
+    if tag > 1 || rid == 0 {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: invalid TypeDefOrRef coded index 0x{code:x} in default interface TypeSpec signature"
+        ));
+    }
+    match <reader::TypeDefOrRef as reader::Decode>::decode(row.index, row.file, code) {
+        reader::TypeDefOrRef::TypeDef(d) => Ok((d.namespace().to_string(), d.name().to_string())),
+        reader::TypeDefOrRef::TypeRef(r) => Ok((r.namespace().to_string(), r.name().to_string())),
+        reader::TypeDefOrRef::TypeSpec(_) => Err(format!(
+            "malformed DefaultAttribute on {owner}: nested TypeSpec reference in default interface TypeSpec signature"
+        )),
+    }
+}
+
+fn decode_default_typespec_type_code(
+    owner: &str,
+    row: reader::Row<'_>,
+    bytes: &[u8],
+    cursor: &mut usize,
+    depth: usize,
+) -> Result<windows_metadata::Type, String> {
+    if depth > 64 {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec nesting exceeds maximum depth"
+        ));
+    }
+    let &tag = bytes.get(*cursor).ok_or_else(|| {
+        format!(
+            "malformed DefaultAttribute on {owner}: truncated default interface TypeSpec signature"
+        )
+    })?;
+    *cursor += 1;
+    match tag {
+        0x02 => Ok(windows_metadata::Type::Bool),
+        0x03 => Ok(windows_metadata::Type::Char),
+        0x04 => Ok(windows_metadata::Type::I8),
+        0x05 => Ok(windows_metadata::Type::U8),
+        0x06 => Ok(windows_metadata::Type::I16),
+        0x07 => Ok(windows_metadata::Type::U16),
+        0x08 => Ok(windows_metadata::Type::I32),
+        0x09 => Ok(windows_metadata::Type::U32),
+        0x0A => Ok(windows_metadata::Type::I64),
+        0x0B => Ok(windows_metadata::Type::U64),
+        0x0C => Ok(windows_metadata::Type::F32),
+        0x0D => Ok(windows_metadata::Type::F64),
+        0x0E => Ok(windows_metadata::Type::String),
+        0x18 => Ok(windows_metadata::Type::ISize),
+        0x19 => Ok(windows_metadata::Type::USize),
+        0x1C => Ok(windows_metadata::Type::Object),
+        0x11 | 0x12 => {
+            let (namespace, name) = decode_default_typespec_named_ref(owner, row, bytes, cursor)?;
+            Ok(windows_metadata::Type::Name(windows_metadata::TypeName {
+                namespace,
+                name,
+                generics: Vec::new(),
+            }))
+        }
+        0x15 => {
+            let &kind = bytes.get(*cursor).ok_or_else(|| {
+                format!(
+                    "malformed DefaultAttribute on {owner}: truncated GENERICINST in default interface TypeSpec signature"
+                )
+            })?;
+            *cursor += 1;
+            if !matches!(kind, 0x11 | 0x12) {
+                return Err(format!(
+                    "malformed DefaultAttribute on {owner}: invalid GENERICINST kind 0x{kind:02x} in default interface TypeSpec signature"
+                ));
+            }
+            let (namespace, name) = decode_default_typespec_named_ref(owner, row, bytes, cursor)?;
+            let tail = bytes.get(*cursor..).ok_or_else(|| {
+                format!(
+                    "malformed DefaultAttribute on {owner}: truncated GENERICINST arity in default interface TypeSpec signature"
+                )
+            })?;
+            let (arg_count, len) = read_compressed_u32(tail).map_err(|()| {
+                format!(
+                    "malformed DefaultAttribute on {owner}: invalid compressed GENERICINST arity in default interface TypeSpec signature"
+                )
+            })?;
+            *cursor += len;
+            let mut generics =
+                Vec::with_capacity(arg_count.min(bytes.len().saturating_sub(*cursor)));
+            for _ in 0..arg_count {
+                generics.push(decode_default_typespec_type_code(
+                    owner,
+                    row,
+                    bytes,
+                    cursor,
+                    depth + 1,
+                )?);
+            }
+            Ok(windows_metadata::Type::Name(windows_metadata::TypeName {
+                namespace,
+                name,
+                generics,
+            }))
+        }
+        0x13 => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains open generic type parameter (VAR)"
+        )),
+        0x1E => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported method generic parameter (MVAR)"
+        )),
+        0x1D => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported SZARRAY element type"
+        )),
+        0x14 => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported ARRAY element type"
+        )),
+        0x0F => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported PTR element type"
+        )),
+        0x10 => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported BYREF element type"
+        )),
+        other => Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface TypeSpec contains unsupported element type 0x{other:02x}"
+        )),
+    }
+}
+
+fn decode_default_typespec_blob(
+    owner: &str,
+    ts: &reader::TypeSpec<'_>,
+    bytes: &[u8],
+) -> Result<windows_metadata::Type, String> {
+    if bytes.is_empty() {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: empty default interface TypeSpec signature"
+        ));
+    }
+    let mut cursor = 0usize;
+    let ty = decode_default_typespec_type_code(owner, ts.to_row(), bytes, &mut cursor, 0)?;
+    if cursor != bytes.len() {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: trailing bytes in default interface TypeSpec signature"
+        ));
+    }
+    Ok(ty)
+}
+
+fn decode_default_interface_impl(
+    owner: &str,
+    iface_impl: &reader::InterfaceImpl<'_>,
+) -> Result<windows_metadata::TypeName, String> {
+    let code = iface_impl.usize(1);
+    let tag = code & 0x3;
+    let rid = code >> 2;
+    if tag > 2 || rid == 0 {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: invalid InterfaceImpl.Interface coded index 0x{code:x}"
+        ));
+    }
+    let ty = match iface_impl.decode::<reader::TypeDefOrRef>(1) {
+        reader::TypeDefOrRef::TypeDef(d) => {
+            windows_metadata::Type::Name(windows_metadata::TypeName {
+                namespace: d.namespace().to_string(),
+                name: d.name().to_string(),
+                generics: Vec::new(),
+            })
+        }
+        reader::TypeDefOrRef::TypeRef(r) => {
+            windows_metadata::Type::Name(windows_metadata::TypeName {
+                namespace: r.namespace().to_string(),
+                name: r.name().to_string(),
+                generics: Vec::new(),
+            })
+        }
+        reader::TypeDefOrRef::TypeSpec(ts) => {
+            let bytes = drain_blob(ts.blob(0));
+            decode_default_typespec_blob(owner, &ts, &bytes)?
+        }
+    };
+    validate_default_interface_type(owner, ty)
+}
+
 pub(crate) fn find_default_interface_name(
     def: &reader::TypeDef,
 ) -> Result<Option<windows_metadata::TypeName>, String> {
     let owner = format_type_def_name(def);
-    let def_generics: Vec<windows_metadata::Type> = def
-        .generic_params()
-        .enumerate()
-        .map(|(index, _)| windows_metadata::Type::Generic(index as u16))
-        .collect();
     let candidates = def
         .interface_impls()
         .filter(|iface_impl| iface_impl.has_attribute("DefaultAttribute"))
-        .map(|iface_impl| {
-            validate_default_interface_type(&owner, iface_impl.interface(&def_generics))
-        });
+        .map(|iface_impl| decode_default_interface_impl(&owner, &iface_impl));
     select_unique_default_interface(&owner, candidates, Clone::clone, format_winmd_type_name)
 }
 
@@ -6222,7 +6416,7 @@ mod iface_tests {
             &Type::Name(windows_metadata::TypeName {
                 namespace: "Windows.Foundation.Collections".into(),
                 name: "IVector`1".into(),
-                generics: vec![Type::I32],
+                generics: vec![Type::named("Tests.CorruptSpec", "DummyArg")],
             }),
         );
         file.Attribute(
@@ -6233,13 +6427,16 @@ mod iface_tests {
         let valid_bytes = file.into_stream();
         crate::win32_metadata::validate_winmd_bytes(&valid_bytes).unwrap();
 
-        // 1. Truncated TypeSpec.Signature blob: `[0x15, 0x12]` (truncated GENERICINST).
+        // Original GENERICINST for `IVector<DummyArg>` is
+        // `[0x06, 0x15, 0x12, <IVector1_tok>, 0x01, 0x11, <DummyArg_tok>]`.
         let sig_pos = valid_bytes
-            .windows(6)
+            .windows(7)
             .position(|w| {
-                w[0] == 0x05 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x08
+                w[0] == 0x06 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x11
             })
             .expect("locate TypeSpec GENERICINST blob");
+
+        // 1. Truncated TypeSpec.Signature blob: `[0x15, 0x12]` (truncated GENERICINST).
         let mut truncated = valid_bytes.clone();
         truncated[sig_pos] = 0x02;
         let trunc_err = crate::win32_metadata::validate_winmd_bytes(&truncated).unwrap_err();
@@ -6266,7 +6463,54 @@ mod iface_tests {
             "{trailing_err}"
         );
 
-        // 4. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3)
+        // 4. Tags that `Blob::read_type_code` panics on (`SZARRAY`, `MVAR`, `PTR`, `BYREF`, `CMOD_OPT`)
+        //    must be rejected by BOTH `validate_winmd_bytes` AND direct `find_default_interface_name`.
+        for (label, replacement, expected_direct) in [
+            ("SZARRAY", &[0x02u8, 0x1D, 0x08][..], "SZARRAY"),
+            ("MVAR", &[0x02u8, 0x1E, 0x00][..], "MVAR"),
+            ("PTR", &[0x02u8, 0x0F, 0x08][..], "PTR"),
+            ("BYREF", &[0x02u8, 0x10, 0x08][..], "BYREF"),
+            ("CMOD_OPT", &[0x03u8, 0x20, 0x05, 0x08][..], "0x20"),
+        ] {
+            let mut patched = valid_bytes.clone();
+            patched[sig_pos..sig_pos + replacement.len()].copy_from_slice(replacement);
+            let preflight_err = crate::win32_metadata::validate_winmd_bytes(&patched).unwrap_err();
+            assert!(
+                preflight_err.contains("unsupported element type")
+                    && preflight_err.contains("TypeSpec.Signature"),
+                "{label}: {preflight_err}"
+            );
+            // Also exercise `find_default_interface_name` directly (without preflight) to verify
+            // our bounded decoder never panics even on raw reader::Index inputs.
+            let raw_index = reader::Index::new(vec![reader::File::new(patched).unwrap()]);
+            let bad_def = raw_index.expect("Tests.CorruptSpec", "BadClass");
+            let direct_err = super::find_default_interface_name(&bad_def).unwrap_err();
+            assert!(
+                direct_err.contains("Tests.CorruptSpec.BadClass")
+                    && direct_err.contains(expected_direct),
+                "{label}: {direct_err}"
+            );
+        }
+
+        // 5. Out-of-range `ELEMENT_TYPE_VAR(99)` inside `[Default] IVector<VAR(99)>` on a
+        //    non-generic runtime class passes `validate_winmd_bytes` (VAR is valid on generic
+        //    definitions) and must be rejected cleanly by `find_default_interface_name` without
+        //    indexing `generics[99]`.
+        let mut var99 = valid_bytes.clone();
+        var99[sig_pos + 5] = 0x13;
+        var99[sig_pos + 6] = 0x63;
+        crate::win32_metadata::validate_winmd_bytes(&var99).unwrap();
+        let var99_index = reader::Index::new(vec![reader::File::new(var99).unwrap()]);
+        let var99_def = var99_index.expect("Tests.CorruptSpec", "BadClass");
+        let var99_err = super::find_default_interface_name(&var99_def).unwrap_err();
+        assert!(
+            var99_err.contains("Tests.CorruptSpec.BadClass")
+                && var99_err.contains("open generic")
+                && var99_err.contains("VAR"),
+            "{var99_err}"
+        );
+
+        // 6. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3)
         //    and out-of-bounds TypeSpec RID (`(2 << 2) | 2 = 0x000A`).
         let bsjb = valid_bytes
             .windows(4)

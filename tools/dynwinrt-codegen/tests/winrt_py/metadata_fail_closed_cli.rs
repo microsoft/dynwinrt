@@ -631,7 +631,9 @@ fn corrupt_guid_ctor_and_blob_metadata_cli_fails_closed_with_exit_1() {
     ];
 
     for (name, bytes, expected_snippets) in fixtures {
-        let winmd_path = temp.0.join(name);
+        let fixture_dir = temp.0.join(name.trim_end_matches(".winmd"));
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let winmd_path = fixture_dir.join(name);
         fs::write(&winmd_path, bytes).unwrap();
         for lang in ["js", "py"] {
             let out_dir = temp.0.join(format!("out-{name}-{lang}"));
@@ -699,7 +701,7 @@ fn build_valid_generic_default_winmd() -> Vec<u8> {
         &Type::Name(windows_metadata::TypeName {
             namespace: "Windows.Foundation.Collections".into(),
             name: "IVector`1".into(),
-            generics: vec![Type::I32],
+            generics: vec![Type::named("Tests.CorruptDefault", "DummyArg")],
         }),
     );
     file.Attribute(
@@ -756,11 +758,11 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
     let base = build_valid_generic_default_winmd();
 
     // 1. In-bounds truncated TypeSpec.Signature blob: original GENERICINST for
-    //    `IVector<I32>` is `[0x05, 0x15, 0x12, <TypeRef coded idx>, 0x01, 0x08]`.
-    //    Shrink length byte from 5 to 2 -> in-bounds `[0x15, 0x12]` (truncated GENERICINST).
+    //    `IVector<DummyArg>` is `[0x06, 0x15, 0x12, <IVector1_tok>, 0x01, 0x11, <DummyArg_tok>]`.
+    //    Shrink length byte from 6 to 2 -> in-bounds `[0x15, 0x12]` (truncated GENERICINST).
     let sig_pos = base
-        .windows(6)
-        .position(|w| w[0] == 0x05 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x08)
+        .windows(7)
+        .position(|w| w[0] == 0x06 && w[1] == 0x15 && w[2] == 0x12 && w[4] == 0x01 && w[5] == 0x11)
         .expect("locate TypeSpec GENERICINST blob");
     let mut truncated_typespec = base.clone();
     truncated_typespec[sig_pos] = 0x02;
@@ -769,7 +771,22 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
     let mut empty_typespec = base.clone();
     empty_typespec[sig_pos] = 0x00;
 
-    // 3. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3).
+    // 3. `[Default]` pointing to a `TypeSpec` with `ELEMENT_TYPE_SZARRAY` (`[0x1D, 0x08]`).
+    let mut szarray_typespec = base.clone();
+    szarray_typespec[sig_pos..sig_pos + 3].copy_from_slice(&[0x02, 0x1D, 0x08]);
+
+    // 4. `[Default]` pointing to a `TypeSpec` with `ELEMENT_TYPE_MVAR` (`[0x1E, 0x00]`).
+    let mut mvar_typespec = base.clone();
+    mvar_typespec[sig_pos..sig_pos + 3].copy_from_slice(&[0x02, 0x1E, 0x00]);
+
+    // 5. `[Default]` pointing to `IVector<VAR(99)>` (`[0x15, 0x12, <IVector1_tok>, 0x01, 0x13, 0x63]`)
+    //    on a 0-generic-param runtime class — passes WinMD preflight (VAR is legal on generic
+    //    definitions) and must be rejected cleanly by `find_default_interface_name` without panic.
+    let mut var99_typespec = base.clone();
+    var99_typespec[sig_pos + 5] = 0x13;
+    var99_typespec[sig_pos + 6] = 0x63;
+
+    // 6. Invalid / out-of-bounds InterfaceImpl.Interface coded index (`0xFFFF`, tag 3).
     let mut invalid_iface_impl = base;
     patch_interface_impl_interface_coded_index(&mut invalid_iface_impl, 0xFFFF);
 
@@ -785,6 +802,26 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
             &["TypeSpec.Signature", "empty"],
         ),
         (
+            "szarray-typespec.winmd",
+            &szarray_typespec,
+            &["TypeSpec.Signature", "unsupported element type 0x1d"],
+        ),
+        (
+            "mvar-typespec.winmd",
+            &mvar_typespec,
+            &["TypeSpec.Signature", "unsupported element type 0x1e"],
+        ),
+        (
+            "var99-default-typespec.winmd",
+            &var99_typespec,
+            &[
+                "Tests.CorruptDefault.CorruptDefaultClass",
+                "malformed DefaultAttribute",
+                "open generic",
+                "VAR",
+            ],
+        ),
+        (
             "invalid-interface-impl.winmd",
             &invalid_iface_impl,
             &["InterfaceImpl.Interface", "TypeDefOrRef"],
@@ -792,7 +829,9 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
     ];
 
     for (name, bytes, expected_snippets) in fixtures {
-        let winmd_path = temp.0.join(name);
+        let fixture_dir = temp.0.join(name.trim_end_matches(".winmd"));
+        fs::create_dir_all(&fixture_dir).unwrap();
+        let winmd_path = fixture_dir.join(name);
         fs::write(&winmd_path, bytes).unwrap();
         for lang in ["js", "py"] {
             let out_dir = temp.0.join(format!("out-{name}-{lang}"));

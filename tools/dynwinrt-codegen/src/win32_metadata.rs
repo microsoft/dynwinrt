@@ -312,7 +312,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         }
         Ok(())
     }
-    fn validate_type_signature(
+    fn validate_type_code(
         bytes: &[u8],
         cursor: &mut usize,
         row_counts: &[usize; 64],
@@ -328,19 +328,17 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         match tag {
             // VOID, BOOLEAN, CHAR, I1..R8, STRING, I, U, OBJECT, AttributeEnum (0x55)
             0x01..=0x0E | 0x18 | 0x19 | 0x1C | 0x55 => Ok(()),
-            // PTR, BYREF, SZARRAY
-            0x0F | 0x10 | 0x1D => validate_type_signature(bytes, cursor, row_counts, depth + 1),
             // VALUETYPE, CLASS
             0x11 | 0x12 => {
                 let code = read_compressed_u32(bytes, cursor)?;
                 validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature")
             }
-            // VAR, MVAR
-            0x13 | 0x1E => {
+            // VAR (valid on generic TypeDef/InterfaceImpl TypeSpecs such as IVector<T> : IIterable<T>)
+            0x13 => {
                 let _ = read_compressed_u32(bytes, cursor)?;
                 Ok(())
             }
-            // ARRAY: element_type, rank, num_sizes, sizes..., num_lo_bounds, lo_bounds...
+            // ARRAY: element_type (read_type_signature), rank, num_sizes, sizes..., num_lo_bounds, lo_bounds...
             0x14 => {
                 validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
                 let _rank = read_compressed_u32(bytes, cursor)?;
@@ -354,7 +352,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 }
                 Ok(())
             }
-            // GENERICINST: (VALUETYPE|CLASS) TypeDefOrRef(TypeDef|TypeRef) arg_count args...
+            // GENERICINST: (VALUETYPE|CLASS) TypeDefOrRef(TypeDef|TypeRef) arg_count args (read_type_code)...
             0x15 => {
                 let &kind = bytes.get(*cursor).ok_or_else(|| {
                     "win32.metadata: truncated GENERICINST in TypeSpec.Signature".to_string()
@@ -374,36 +372,44 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 )?;
                 let arg_count = read_compressed_u32(bytes, cursor)?;
                 for _ in 0..arg_count {
-                    validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                    validate_type_code(bytes, cursor, row_counts, depth + 1)?;
                 }
                 Ok(())
-            }
-            // FNPTR: calling_conv [gen_param_count] param_count return_type param_types...
-            0x1B => {
-                let &flags = bytes.get(*cursor).ok_or_else(|| {
-                    "win32.metadata: truncated FNPTR in TypeSpec.Signature".to_string()
-                })?;
-                *cursor += 1;
-                if (flags & 0x10) != 0 {
-                    let _gen_param_count = read_compressed_u32(bytes, cursor)?;
-                }
-                let param_count = read_compressed_u32(bytes, cursor)?;
-                validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
-                for _ in 0..param_count {
-                    validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
-                }
-                Ok(())
-            }
-            // CMOD_REQD, CMOD_OPT
-            0x1F | 0x20 => {
-                let code = read_compressed_u32(bytes, cursor)?;
-                validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature modifier")?;
-                validate_type_signature(bytes, cursor, row_counts, depth + 1)
             }
             other => Err(format!(
                 "win32.metadata: unsupported element type 0x{other:02x} in TypeSpec.Signature"
             )),
         }
+    }
+    // Mirrors `windows_metadata::reader::Blob::read_type_signature` (used inside `ELEMENT_TYPE_ARRAY`).
+    fn validate_type_signature(
+        bytes: &[u8],
+        cursor: &mut usize,
+        row_counts: &[usize; 64],
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("win32.metadata: TypeSpec.Signature nesting exceeds maximum depth".into());
+        }
+        while matches!(bytes.get(*cursor), Some(0x1F | 0x20)) {
+            *cursor += 1;
+            let code = read_compressed_u32(bytes, cursor)?;
+            validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature modifier")?;
+        }
+        if bytes.get(*cursor) == Some(&0x10) {
+            *cursor += 1;
+        }
+        if bytes.get(*cursor) == Some(&0x01) {
+            *cursor += 1;
+            return Ok(());
+        }
+        if bytes.get(*cursor) == Some(&0x1D) {
+            *cursor += 1;
+        }
+        while bytes.get(*cursor) == Some(&0x0F) {
+            *cursor += 1;
+        }
+        validate_type_code(bytes, cursor, row_counts, depth + 1)
     }
     let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
         blob_slice(heap, offset).map(<[u8]>::to_vec)
@@ -1024,7 +1030,7 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 return Err(err("empty TypeSpec.Signature blob"));
             }
             let mut cursor = 0usize;
-            validate_type_signature(sig_bytes, &mut cursor, &row_counts, 0)?;
+            validate_type_code(sig_bytes, &mut cursor, &row_counts, 0)?;
             if cursor != sig_bytes.len() {
                 return Err(err("trailing bytes in TypeSpec.Signature blob"));
             }
