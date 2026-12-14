@@ -277,6 +277,15 @@ impl TypeHandle {
         self.table.signature_string_kind(self.kind)
     }
 
+    pub fn try_signature_string(&self) -> crate::result::Result<String> {
+        self.table.try_signature_string_kind(self.kind)
+    }
+
+    /// Non-panicking human-readable type name for error messages and diagnostics.
+    pub fn display_name(&self) -> String {
+        self.table.display_name_kind(self.kind)
+    }
+
     pub fn iid(&self) -> Option<GUID> {
         self.table.iid_kind(self.kind)
     }

@@ -75,6 +75,46 @@ impl MetadataTable {
             .expect("Type has no valid WinRT signature")
     }
 
+    pub(crate) fn try_signature_string_kind(
+        &self,
+        kind: TypeKind,
+    ) -> crate::result::Result<String> {
+        self.signature_string_kind_pure(kind, true)
+            .map_err(Self::invalid_signature)
+    }
+
+    /// Non-panicking human-readable type name for diagnostics and error messages.
+    /// Uses the canonical WinRT signature when available, formats arrays as
+    /// `<elem>[]`, and falls back to `Debug` for non-signature ABI kinds.
+    pub(crate) fn display_name_kind(&self, kind: TypeKind) -> String {
+        self.display_name_kind_inner(kind, 0)
+    }
+
+    fn display_name_kind_inner(&self, kind: TypeKind, depth: usize) -> String {
+        if depth > 64 {
+            return format!("{kind:?}");
+        }
+        if let Ok(sig) = self.signature_string_kind_pure(kind, true) {
+            return sig;
+        }
+        match kind {
+            TypeKind::Array(idx) => {
+                format!(
+                    "{}[]",
+                    self.display_name_kind_inner(self.get_inner_type(idx), depth + 1)
+                )
+            }
+            TypeKind::OutValue(idx) => {
+                format!(
+                    "out({})",
+                    self.display_name_kind_inner(self.get_inner_type(idx), depth + 1)
+                )
+            }
+            TypeKind::ArrayOfIUnknown => "IUnknown[]".to_string(),
+            _ => format!("{kind:?}"),
+        }
+    }
+
     pub(crate) fn try_closed_signature_string_kind(
         &self,
         kind: TypeKind,
@@ -664,5 +704,33 @@ mod tests {
             unsafe { info.GetDescription() }.unwrap().to_string(),
             "DynWinRT.P1.SentinelDescription"
         );
+    }
+
+    #[test]
+    fn display_name_and_try_signature_string_never_panic_on_non_signature_kinds() {
+        let table = MetadataTable::new();
+        assert_eq!(table.i32_type().display_name(), "i4");
+        assert_eq!(table.hstring().display_name(), "string");
+        assert_eq!(table.hstring().try_signature_string().unwrap(), "string");
+
+        let str_arr = table.array(&table.hstring());
+        assert!(str_arr.try_signature_string().is_err());
+        assert_eq!(str_arr.display_name(), "string[]");
+
+        let nested_arr = table.array(&table.array(&table.i32_type()));
+        assert!(nested_arr.try_signature_string().is_err());
+        assert_eq!(nested_arr.display_name(), "i4[][]");
+
+        let out_val = table.out_value(&table.u32_type());
+        assert!(out_val.try_signature_string().is_err());
+        assert_eq!(out_val.display_name(), "out(u4)");
+
+        let arr_unk = table.make(TypeKind::ArrayOfIUnknown);
+        assert!(arr_unk.try_signature_string().is_err());
+        assert_eq!(arr_unk.display_name(), "IUnknown[]");
+
+        let bad_param = table.parameterized(&table.generic(IVECTOR, 1), &[str_arr]);
+        assert!(bad_param.try_signature_string().is_err());
+        assert!(!bad_param.display_name().is_empty());
     }
 }

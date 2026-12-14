@@ -267,24 +267,18 @@ impl EqFieldOp {
             }
         }
     }
+}
 
-    unsafe fn equal(&self, left: &[u8], right: &[u8]) -> bool {
-        if self.kind == EqFieldKind::ComPointer {
-            let left_raw = left
-                .as_ptr()
-                .add(self.offset)
-                .cast::<*mut c_void>()
-                .read_unaligned();
-            let right_raw = right
-                .as_ptr()
-                .add(self.offset)
-                .cast::<*mut c_void>()
-                .read_unaligned();
-            com_objects_equal(left_raw, right_raw)
-        } else {
-            self.equal_non_com(left, right)
-        }
-    }
+#[derive(Clone, Debug)]
+pub(crate) struct IReferenceValueSpec {
+    pub(crate) ireference_iid: GUID,
+    pub(crate) inner_spec: Arc<ElementSpec>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ComEqFieldSpec {
+    pub(crate) offset: usize,
+    pub(crate) ireference: Option<Arc<IReferenceValueSpec>>,
 }
 
 /// Immutable, metadata-compiled descriptor for one collection element type.
@@ -297,7 +291,7 @@ pub(crate) struct ElementSpec {
     abi: ElementAbi,
     owned_fields: Arc<[OwnedFieldOp]>,
     eq_fields: Arc<[EqFieldOp]>,
-    com_eq_offsets: Arc<[usize]>,
+    com_eq_fields: Arc<[ComEqFieldSpec]>,
 }
 
 impl ElementSpec {
@@ -360,11 +354,7 @@ impl ElementSpec {
     /// `EqFieldKind::ComPointer` fields).
     #[inline]
     pub(crate) fn com_eq_field_count(&self) -> usize {
-        if self.word_kind() == Some(WordKind::Object) {
-            1
-        } else {
-            self.com_eq_offsets.len()
-        }
+        self.com_eq_fields.len()
     }
 
     /// Descriptor for metadata-free `unsafe create_vector` and `unsafe create_map`.
@@ -375,7 +365,7 @@ impl ElementSpec {
             abi: ElementAbi::WordFastPath(WordKind::RawObject),
             owned_fields: Arc::from([]),
             eq_fields: Arc::from([]),
-            com_eq_offsets: Arc::from([]),
+            com_eq_fields: Arc::from([]),
         }
     }
 
@@ -399,7 +389,7 @@ impl ElementSpec {
             abi: ElementAbi::WordFastPath(kind),
             owned_fields: Arc::from([]),
             eq_fields: Arc::from([]),
-            com_eq_offsets: Arc::from([]),
+            com_eq_fields: Arc::from([]),
         }
     }
 
@@ -633,7 +623,7 @@ impl ElementSpec {
             return self
                 .eq_fields
                 .iter()
-                .all(|field| field.equal(&left_bytes, &right_bytes));
+                .all(|field| field.equal_non_com(&left_bytes, &right_bytes));
         }
         match self.word_kind() {
             Some(WordKind::HString) => {
@@ -650,7 +640,13 @@ impl ElementSpec {
                 normalize_value_word(left, self.layout.size())
                     == normalize_value_word(right, self.layout.size())
             }
-            Some(WordKind::Object) => com_objects_equal(left as *mut c_void, right as *mut c_void),
+            Some(WordKind::Object) => {
+                let ireference = self
+                    .com_eq_fields
+                    .first()
+                    .and_then(|field| field.ireference.as_deref());
+                com_objects_equal_with_spec(left as *mut c_void, right as *mut c_void, ireference)
+            }
             Some(WordKind::RawObject) => left == right,
             None => unreachable!("words_equal called on LibffiByValue spec"),
         }
@@ -660,7 +656,30 @@ impl ElementSpec {
         debug_assert_eq!(left.len(), self.layout.size());
         debug_assert_eq!(right.len(), self.layout.size());
         debug_assert!(!self.eq_fields.is_empty());
-        self.eq_fields.iter().all(|field| field.equal(left, right))
+        let mut com_idx = 0usize;
+        for field in self.eq_fields.iter() {
+            let matched = if field.kind == EqFieldKind::ComPointer {
+                let left_raw = left
+                    .as_ptr()
+                    .add(field.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let right_raw = right
+                    .as_ptr()
+                    .add(field.offset)
+                    .cast::<*mut c_void>()
+                    .read_unaligned();
+                let ireference = self.com_eq_fields[com_idx].ireference.as_deref();
+                com_idx += 1;
+                com_objects_equal_with_spec(left_raw, right_raw, ireference)
+            } else {
+                field.equal_non_com(left, right)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
     }
 
     /// Pure in-memory struct comparison using pre-resolved `ComObjectIdentity`
@@ -674,8 +693,8 @@ impl ElementSpec {
     ) -> bool {
         debug_assert_eq!(left.len(), self.layout.size());
         debug_assert_eq!(right.len(), self.layout.size());
-        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
-        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
+        debug_assert_eq!(left_ids.len(), self.com_eq_fields.len());
+        debug_assert_eq!(right_ids.len(), self.com_eq_fields.len());
         let mut com_idx = 0usize;
         for field in self.eq_fields.iter() {
             let matched = if field.kind == EqFieldKind::ComPointer {
@@ -703,8 +722,8 @@ impl ElementSpec {
     ) -> bool {
         debug_assert_eq!(left.len(), self.layout.size());
         debug_assert_eq!(right.len(), self.layout.size());
-        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
-        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
+        debug_assert_eq!(left_ids.len(), self.com_eq_fields.len());
+        debug_assert_eq!(right_ids.len(), self.com_eq_fields.len());
         let mut com_idx = 0usize;
         for field in self.eq_fields.iter() {
             let matched = if field.kind == EqFieldKind::ComPointer {
@@ -926,14 +945,53 @@ struct ComFieldValidation {
     expected_iid: GUID,
 }
 
+fn ireference_inner_type(typ: &TypeHandle) -> Option<(GUID, TypeHandle)> {
+    let TypeKind::Parameterized(idx) = typ.kind() else {
+        return None;
+    };
+    let (generic_def, args) = typ.table().get_parameterized(idx);
+    let piid = match generic_def {
+        TypeKind::Generic { piid, arity } if arity == 1 && args.len() == 1 => piid,
+        TypeKind::Interface(iid) if args.len() == 1 => iid,
+        _ => return None,
+    };
+    if piid != crate::metadata_table::IREFERENCE {
+        return None;
+    }
+    let iid = typ.iid().filter(|iid| *iid != GUID::zeroed())?;
+    let inner = typ.table().make(args[0]);
+    Some((iid, inner))
+}
+
+fn compile_ireference_spec(
+    typ: &TypeHandle,
+    target: CollectionTarget,
+    depth: usize,
+) -> Result<Option<Arc<IReferenceValueSpec>>> {
+    let Some((ireference_iid, inner)) = ireference_inner_type(typ) else {
+        return Ok(None);
+    };
+    if depth >= 64 {
+        return Err(Error::UnsupportedCollectionElement(typ.kind()));
+    }
+    let inner_plan = ElementPlan::for_target_with_depth(&inner, target, depth + 1)?;
+    Ok(Some(Arc::new(IReferenceValueSpec {
+        ireference_iid,
+        inner_spec: Arc::new(inner_plan.spec),
+    })))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_struct_ops(
     typ: &TypeHandle,
+    target: CollectionTarget,
     offset: usize,
     size: usize,
     depth: usize,
     eq_fields: &mut Vec<EqFieldOp>,
     owned_fields: &mut Vec<OwnedFieldOp>,
     com_validations: &mut Vec<ComFieldValidation>,
+    com_eq_fields: &mut Vec<ComEqFieldSpec>,
 ) -> Result<()> {
     let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
     if depth > 64
@@ -954,12 +1012,14 @@ fn collect_struct_ops(
                     .ok_or_else(unsupported)?;
                 collect_struct_ops(
                     &typ.field_type(index),
+                    target,
                     field_offset,
                     size,
                     depth + 1,
                     eq_fields,
                     owned_fields,
                     com_validations,
+                    com_eq_fields,
                 )?;
             }
             return Ok(());
@@ -986,6 +1046,7 @@ fn collect_struct_ops(
                     .filter(|iid| *iid != GUID::zeroed())
                     .ok_or_else(unsupported)?
             };
+            let ireference = compile_ireference_spec(typ, target, depth)?;
             owned_fields.push(OwnedFieldOp {
                 offset,
                 kind: OwnedFieldKind::ComPointer,
@@ -994,6 +1055,7 @@ fn collect_struct_ops(
                 offset,
                 expected_iid,
             });
+            com_eq_fields.push(ComEqFieldSpec { offset, ireference });
             EqFieldKind::ComPointer
         }
         _ => return Err(unsupported()),
@@ -1043,130 +1105,166 @@ impl ElementPlan {
     }
 
     pub(crate) fn for_target(typ: &TypeHandle, target: CollectionTarget) -> Result<Self> {
+        Self::for_target_with_depth(typ, target, 0)
+    }
+
+    fn for_target_with_depth(
+        typ: &TypeHandle,
+        target: CollectionTarget,
+        depth: usize,
+    ) -> Result<Self> {
         let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
-        if target == CollectionTarget::Unsupported {
+        if target == CollectionTarget::Unsupported || depth > 64 {
             return Err(unsupported());
         }
         let closed_signature = typ.table().try_closed_signature_string_kind(typ.kind())?;
 
-        let (layout, use_libffi, word_kind, eq_fields, owned_fields, com_validations) =
-            match typ.kind() {
-                TypeKind::Bool
-                | TypeKind::I8
-                | TypeKind::U8
-                | TypeKind::I16
-                | TypeKind::U16
-                | TypeKind::Char16
-                | TypeKind::I32
-                | TypeKind::U32
-                | TypeKind::I64
-                | TypeKind::U64
-                | TypeKind::Enum(_)
-                | TypeKind::HResult => {
-                    let size = typ.size_of();
-                    let align = typ.align_of();
-                    let layout = Layout::from_size_align(size, align).map_err(|_| unsupported())?;
-                    if size <= target.word_size() {
-                        (
-                            layout,
-                            false,
-                            Some(WordKind::Value),
-                            Vec::new(),
-                            Vec::new(),
-                            Vec::new(),
-                        )
-                    } else {
-                        let eq = vec![EqFieldOp {
-                            offset: 0,
-                            kind: EqFieldKind::U64,
-                        }];
-                        (layout, true, None, eq, Vec::new(), Vec::new())
-                    }
-                }
-                TypeKind::F32 => (
-                    Layout::new::<f32>(),
-                    true,
-                    None,
-                    vec![EqFieldOp {
-                        offset: 0,
-                        kind: EqFieldKind::F32,
-                    }],
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                TypeKind::F64 => (
-                    Layout::new::<f64>(),
-                    true,
-                    None,
-                    vec![EqFieldOp {
-                        offset: 0,
-                        kind: EqFieldKind::F64,
-                    }],
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                TypeKind::Guid => (
-                    Layout::new::<GUID>(),
-                    true,
-                    None,
-                    vec![EqFieldOp {
-                        offset: 0,
-                        kind: EqFieldKind::Guid,
-                    }],
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                TypeKind::HString => (
-                    Layout::new::<*mut c_void>(),
-                    false,
-                    Some(WordKind::HString),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                kind if kind.is_com_pointer() => {
-                    if kind != TypeKind::Object
-                        && typ
-                            .iid()
-                            .is_none_or(|iid| iid == windows_core::GUID::zeroed())
-                    {
-                        return Err(unsupported());
-                    }
+        let (
+            layout,
+            use_libffi,
+            word_kind,
+            eq_fields,
+            owned_fields,
+            com_validations,
+            com_eq_fields,
+        ) = match typ.kind() {
+            TypeKind::Bool
+            | TypeKind::I8
+            | TypeKind::U8
+            | TypeKind::I16
+            | TypeKind::U16
+            | TypeKind::Char16
+            | TypeKind::I32
+            | TypeKind::U32
+            | TypeKind::I64
+            | TypeKind::U64
+            | TypeKind::Enum(_)
+            | TypeKind::HResult => {
+                let size = typ.size_of();
+                let align = typ.align_of();
+                let layout = Layout::from_size_align(size, align).map_err(|_| unsupported())?;
+                if size <= target.word_size() {
                     (
-                        Layout::new::<*mut c_void>(),
+                        layout,
                         false,
-                        Some(WordKind::Object),
+                        Some(WordKind::Value),
+                        Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
                     )
+                } else {
+                    let eq = vec![EqFieldOp {
+                        offset: 0,
+                        kind: EqFieldKind::U64,
+                    }];
+                    (layout, true, None, eq, Vec::new(), Vec::new(), Vec::new())
                 }
-                TypeKind::Struct(_) => {
-                    let info = struct_layout(typ, 0).map_err(|_| unsupported())?;
-                    let layout = Layout::from_size_align(info.size, info.align)
-                        .map_err(|_| unsupported())?;
-                    let mut eq = Vec::new();
-                    let mut owned = Vec::new();
-                    let mut com_checks = Vec::new();
-                    collect_struct_ops(typ, 0, info.size, 0, &mut eq, &mut owned, &mut com_checks)
-                        .map_err(|_| unsupported())?;
-                    let use_libffi = if !owned.is_empty() {
-                        // All non-POD structs use LibffiByValue + AlignedElementBuffer.
-                        true
-                    } else {
-                        match aggregate_abi(target, info.size, info.homogeneous.is_some()) {
-                            ArgumentAbi::DirectWord => false,
-                            ArgumentAbi::IndirectPointer
-                            | ArgumentAbi::MultipleWords
-                            | ArgumentAbi::FloatingAggregate => true,
-                            ArgumentAbi::Unsupported => return Err(unsupported()),
-                        }
-                    };
-                    let word_kind = (!use_libffi).then_some(WordKind::Value);
-                    (layout, use_libffi, word_kind, eq, owned, com_checks)
+            }
+            TypeKind::F32 => (
+                Layout::new::<f32>(),
+                true,
+                None,
+                vec![EqFieldOp {
+                    offset: 0,
+                    kind: EqFieldKind::F32,
+                }],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            TypeKind::F64 => (
+                Layout::new::<f64>(),
+                true,
+                None,
+                vec![EqFieldOp {
+                    offset: 0,
+                    kind: EqFieldKind::F64,
+                }],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            TypeKind::Guid => (
+                Layout::new::<GUID>(),
+                true,
+                None,
+                vec![EqFieldOp {
+                    offset: 0,
+                    kind: EqFieldKind::Guid,
+                }],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            TypeKind::HString => (
+                Layout::new::<*mut c_void>(),
+                false,
+                Some(WordKind::HString),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            kind if kind.is_com_pointer() => {
+                if kind != TypeKind::Object
+                    && typ
+                        .iid()
+                        .is_none_or(|iid| iid == windows_core::GUID::zeroed())
+                {
+                    return Err(unsupported());
                 }
-                _ => return Err(unsupported()),
-            };
+                let ireference = compile_ireference_spec(typ, target, depth)?;
+                (
+                    Layout::new::<*mut c_void>(),
+                    false,
+                    Some(WordKind::Object),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    vec![ComEqFieldSpec {
+                        offset: 0,
+                        ireference,
+                    }],
+                )
+            }
+            TypeKind::Struct(_) => {
+                let info = struct_layout(typ, depth).map_err(|_| unsupported())?;
+                let layout =
+                    Layout::from_size_align(info.size, info.align).map_err(|_| unsupported())?;
+                let mut eq = Vec::new();
+                let mut owned = Vec::new();
+                let mut com_checks = Vec::new();
+                let mut com_eq = Vec::new();
+                collect_struct_ops(
+                    typ,
+                    target,
+                    0,
+                    info.size,
+                    depth,
+                    &mut eq,
+                    &mut owned,
+                    &mut com_checks,
+                    &mut com_eq,
+                )
+                .map_err(|_| unsupported())?;
+                let use_libffi = if !owned.is_empty() {
+                    // All non-POD structs use LibffiByValue + AlignedElementBuffer.
+                    true
+                } else {
+                    match aggregate_abi(target, info.size, info.homogeneous.is_some()) {
+                        ArgumentAbi::DirectWord => false,
+                        ArgumentAbi::IndirectPointer
+                        | ArgumentAbi::MultipleWords
+                        | ArgumentAbi::FloatingAggregate => true,
+                        ArgumentAbi::Unsupported => return Err(unsupported()),
+                    }
+                };
+                let word_kind = (!use_libffi).then_some(WordKind::Value);
+                (layout, use_libffi, word_kind, eq, owned, com_checks, com_eq)
+            }
+            _ => return Err(unsupported()),
+        };
 
         let arg_abi = build_libffi_abi(typ, closed_signature, layout.size());
         let abi = match (use_libffi, word_kind) {
@@ -1175,17 +1273,12 @@ impl ElementPlan {
             (false, None) => return Err(unsupported()),
         };
 
-        let com_eq_offsets: Vec<usize> = eq_fields
-            .iter()
-            .filter(|op| op.kind == EqFieldKind::ComPointer)
-            .map(|op| op.offset)
-            .collect();
         let spec = ElementSpec {
             layout,
             abi,
             owned_fields: Arc::from(owned_fields),
             eq_fields: Arc::from(eq_fields),
-            com_eq_offsets: Arc::from(com_eq_offsets),
+            com_eq_fields: Arc::from(com_eq_fields),
         };
         Ok(Self {
             typ: typ.clone(),
@@ -1880,6 +1973,14 @@ impl OwnedElement {
         }
     }
 
+    pub(crate) fn as_borrowed(&self) -> BorrowedItem {
+        match self {
+            Self::None => unreachable!("as_borrowed called on empty OwnedElement"),
+            Self::Word(word) => BorrowedItem::Word(word.raw),
+            Self::Aligned(buf) => BorrowedItem::Bytes(buf.ptr.as_ptr()),
+        }
+    }
+
     pub(crate) unsafe fn write_out(&self, dst: *mut u8) -> std::result::Result<(), HRESULT> {
         match self {
             Self::None => unreachable!("write_out called on empty OwnedElement"),
@@ -1889,17 +1990,88 @@ impl OwnedElement {
     }
 }
 
+#[repr(C)]
+struct IReferenceVtbl {
+    base: crate::com_helpers::IInspectableVtbl,
+    get_value: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+}
+
+/// Immutable, pre-extracted value payload of a WinRT `IReference<T>` object.
+///
+/// Extracted strictly outside collection mutexes so locked equality searches
+/// perform only pure in-memory comparisons and snapshot cloning
+/// (`ComObjectIdentity::try_clone`) is an O(1) infallible `Arc::clone` that
+/// never invokes `IUnknown::Release()` under lock.
+pub(crate) struct OwnedIReferenceValue {
+    element: OwnedElement,
+    com_identities: ResolvedComIdentities,
+}
+
+impl std::fmt::Debug for OwnedIReferenceValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedIReferenceValue")
+            .field(
+                "is_libffi",
+                &matches!(self.element, OwnedElement::Aligned(_)),
+            )
+            .field("com_identities", &self.com_identities.as_slice().len())
+            .finish()
+    }
+}
+
+impl OwnedIReferenceValue {
+    #[inline]
+    pub(crate) fn equal(&self, other: &Self) -> bool {
+        match (&self.element, &other.element) {
+            (OwnedElement::Word(left), OwnedElement::Word(right)) => {
+                let spec = &left.spec;
+                if spec.com_eq_field_count() > 0 {
+                    match (
+                        self.com_identities.as_slice(),
+                        other.com_identities.as_slice(),
+                    ) {
+                        ([l], [r]) => l.equal(r),
+                        _ => false,
+                    }
+                } else {
+                    unsafe { spec.words_equal(left.raw, right.raw) }
+                }
+            }
+            (OwnedElement::Aligned(left), OwnedElement::Aligned(right)) => {
+                let spec = &left.spec;
+                if left.len() != 1 || right.len() != 1 {
+                    return false;
+                }
+                unsafe {
+                    if spec.com_eq_field_count() > 0 {
+                        spec.bytes_equal_with_identities(
+                            left.as_slice(0),
+                            self.com_identities.as_slice(),
+                            right.as_slice(0),
+                            other.com_identities.as_slice(),
+                        )
+                    } else {
+                        spec.bytes_equal(left.as_slice(0), right.as_slice(0))
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Pre-resolved equality identity for one COM pointer slot (`WordKind::Object`
 /// or `EqFieldKind::ComPointer`).
 ///
 /// Resolved strictly outside collection mutexes so lookups and writes under
 /// lock perform only pure in-memory comparisons with zero COM callbacks
-/// (`QueryInterface`, `IPropertyValue`, `Release`).
+/// (`QueryInterface`, `IPropertyValue`, `IReference<T>::get_Value`, `Release`).
 #[derive(Clone, Debug)]
 pub(crate) struct ComObjectIdentity {
     raw_ptr: usize,
     canonical_iunknown: usize,
     boxed_string: Option<HSTRING>,
+    ireference_value: Option<Arc<OwnedIReferenceValue>>,
 }
 
 impl ComObjectIdentity {
@@ -1907,27 +2079,36 @@ impl ComObjectIdentity {
         raw_ptr: 0,
         canonical_iunknown: 0,
         boxed_string: None,
+        ireference_value: None,
     };
 
-    /// Resolve canonical COM `IUnknown` identity and optional boxed
-    /// `PropertyType::String` payload strictly outside any collection mutex.
+    /// Resolve equality identity for a COM pointer slot, additionally reading
+    /// `IReference<T>::get_Value` (vtable slot 6) when `ireference` is `Some`.
     ///
     /// Fails fast with `E_FAIL` if the same raw pointer is already being probed
     /// on the current thread (preventing unbounded recursion when an unstored
-    /// object's `QueryInterface` re-enters `IndexOf` / `HasKey` / `Lookup` /
-    /// `Append` / `Insert` on `self`).
-    pub(crate) unsafe fn resolve(raw: *mut c_void) -> std::result::Result<Self, HRESULT> {
+    /// object's `QueryInterface` or `get_Value` re-enters `IndexOf` / `HasKey` /
+    /// `Lookup` / `Append` / `Insert` on `self`).
+    pub(crate) unsafe fn resolve_with_spec(
+        raw: *mut c_void,
+        ireference: Option<&IReferenceValueSpec>,
+    ) -> std::result::Result<Self, HRESULT> {
         if raw.is_null() {
             return Ok(Self::NULL);
         }
         let _probe_guard = ActiveComProbeGuard::enter(raw as usize)?;
         let canonical_iunknown =
             query_canonical_iunknown(raw).map_or(0, |unk| unk.as_raw() as usize);
-        let boxed_string = boxed_hstring(raw);
+        let (boxed_string, ireference_value) = if let Some(ref_spec) = ireference {
+            (None, read_ireference_value(raw, ref_spec)?)
+        } else {
+            (boxed_hstring(raw), None)
+        };
         Ok(Self {
             raw_ptr: raw as usize,
             canonical_iunknown,
             boxed_string,
+            ireference_value,
         })
     }
 
@@ -1944,17 +2125,27 @@ impl ComObjectIdentity {
             raw_ptr: self.raw_ptr,
             canonical_iunknown: self.canonical_iunknown,
             boxed_string,
+            ireference_value: self.ireference_value.clone(),
         })
     }
 
     /// Pure in-memory comparison (zero COM vtable calls, zero `Release`s).
     #[inline]
     pub(crate) fn equal(&self, other: &Self) -> bool {
-        if self.raw_ptr == other.raw_ptr {
+        if self.raw_ptr == 0 && other.raw_ptr == 0 {
             return true;
         }
         if self.raw_ptr == 0 || other.raw_ptr == 0 {
             return false;
+        }
+        if let (Some(left), Some(right)) = (&self.ireference_value, &other.ireference_value) {
+            return left.equal(right);
+        }
+        if self.ireference_value.is_some() || other.ireference_value.is_some() {
+            return false;
+        }
+        if self.raw_ptr == other.raw_ptr {
+            return true;
         }
         if self.canonical_iunknown != 0 && self.canonical_iunknown == other.canonical_iunknown {
             return true;
@@ -1996,23 +2187,30 @@ impl ResolvedComIdentities {
         match (spec.is_libffi(), item) {
             (false, BorrowedItem::Word(word)) => {
                 debug_assert_eq!(count, 1);
-                Ok(Self::One(ComObjectIdentity::resolve(word as *mut c_void)?))
+                Ok(Self::One(ComObjectIdentity::resolve_with_spec(
+                    word as *mut c_void,
+                    spec.com_eq_fields[0].ireference.as_deref(),
+                )?))
             }
             (true, BorrowedItem::Bytes(ptr)) => {
                 if ptr.is_null() {
                     return Err(E_POINTER);
                 }
                 if count == 1 {
-                    let raw = ptr
-                        .add(spec.com_eq_offsets[0])
-                        .cast::<*mut c_void>()
-                        .read_unaligned();
-                    Ok(Self::One(ComObjectIdentity::resolve(raw)?))
+                    let field = &spec.com_eq_fields[0];
+                    let raw = ptr.add(field.offset).cast::<*mut c_void>().read_unaligned();
+                    Ok(Self::One(ComObjectIdentity::resolve_with_spec(
+                        raw,
+                        field.ireference.as_deref(),
+                    )?))
                 } else {
                     let mut ids = vec_with_capacity(count)?;
-                    for &offset in spec.com_eq_offsets.iter() {
-                        let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned();
-                        ids.push(ComObjectIdentity::resolve(raw)?);
+                    for field in spec.com_eq_fields.iter() {
+                        let raw = ptr.add(field.offset).cast::<*mut c_void>().read_unaligned();
+                        ids.push(ComObjectIdentity::resolve_with_spec(
+                            raw,
+                            field.ireference.as_deref(),
+                        )?);
                     }
                     Ok(Self::Many(ids))
                 }
@@ -2720,9 +2918,15 @@ impl ElementStorage {
             if com_count > 0 {
                 for i in 0..buf.len() {
                     let slot_ptr = buf.slot_ptr(i);
-                    for &offset in buf.spec.com_eq_offsets.iter() {
-                        let raw = slot_ptr.add(offset).cast::<*mut c_void>().read_unaligned();
-                        com_identities.push(ComObjectIdentity::resolve(raw)?);
+                    for field in buf.spec.com_eq_fields.iter() {
+                        let raw = slot_ptr
+                            .add(field.offset)
+                            .cast::<*mut c_void>()
+                            .read_unaligned();
+                        com_identities.push(ComObjectIdentity::resolve_with_spec(
+                            raw,
+                            field.ireference.as_deref(),
+                        )?);
                     }
                 }
             }
@@ -2761,7 +2965,10 @@ impl ElementStorage {
                 items.push(stored);
             }
             if com_count > 0 {
-                com_identities.push(ComObjectIdentity::resolve(stored as *mut c_void)?);
+                com_identities.push(ComObjectIdentity::resolve_with_spec(
+                    stored as *mut c_void,
+                    spec.com_eq_fields[0].ireference.as_deref(),
+                )?);
             }
         }
         Ok(Self {
@@ -2858,7 +3065,7 @@ impl ElementStorage {
                 let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
                 if count == 1 {
                     let raw = ptr
-                        .add(buf.spec.com_eq_offsets[0])
+                        .add(buf.spec.com_eq_fields[0].offset)
                         .cast::<*mut c_void>()
                         .read_unaligned() as usize;
                     let cached_id = if raw == 0 {
@@ -2881,12 +3088,18 @@ impl ElementStorage {
                 }
                 let mut cached_ids: Vec<&ComObjectIdentity> = Vec::new();
                 cached_ids.try_reserve_exact(count).ok()?;
-                for &offset in buf.spec.com_eq_offsets.iter() {
-                    let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
+                for (field_idx, field) in buf.spec.com_eq_fields.iter().enumerate() {
+                    let raw = ptr.add(field.offset).cast::<*mut c_void>().read_unaligned() as usize;
                     let cached_id = if raw == 0 {
                         &ComObjectIdentity::NULL
                     } else {
-                        self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                        // Restrict lookup to the same field slot so fields with different
+                        // `IReferenceValueSpec` descriptors never cross-reuse cached identities.
+                        self.com_identities
+                            .iter()
+                            .skip(field_idx)
+                            .step_by(count)
+                            .find(|id| id.raw_ptr == raw)?
                     };
                     cached_ids.push(cached_id);
                 }
@@ -3092,31 +3305,120 @@ impl Drop for ActiveComProbeGuard {
     }
 }
 
+/// Query `raw` for `ref_spec.ireference_iid` and extract its boxed `T` via
+/// `IReference<T>::get_Value` (vtable slot 6) strictly outside any collection
+/// mutex.
+///
+/// Panic-free and free of `windows_core::Error` / TLS `IErrorInfo` side effects:
+/// returns `Ok(None)` if `QueryInterface` or `get_Value` returns a COM error so
+/// non-conforming mock objects fall back to canonical COM identity. Propagates
+/// `Err(hr)` on reentrant probe rejection (`E_FAIL`) or allocation failure
+/// (`E_OUTOFMEMORY`).
+unsafe fn read_ireference_value(
+    raw: *mut c_void,
+    ref_spec: &IReferenceValueSpec,
+) -> std::result::Result<Option<Arc<OwnedIReferenceValue>>, HRESULT> {
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(object) = IUnknown::from_raw_borrowed(&raw) else {
+        return Ok(None);
+    };
+    let mut ref_ptr = std::ptr::null_mut();
+    let hr = object.query(&ref_spec.ireference_iid, &mut ref_ptr);
+    if hr.is_err() || ref_ptr.is_null() {
+        if !ref_ptr.is_null() {
+            drop(IUnknown::from_raw(ref_ptr));
+        }
+        return Ok(None);
+    }
+    let _ref_guard = IUnknown::from_raw(ref_ptr);
+    let _ref_probe_guard = if ref_ptr as usize != raw as usize {
+        Some(ActiveComProbeGuard::enter(ref_ptr as usize)?)
+    } else {
+        None
+    };
+
+    let vtbl = &**(ref_ptr as *const *const IReferenceVtbl);
+    let inner_spec = &ref_spec.inner_spec;
+    let element = if inner_spec.is_libffi() {
+        let mut buf = AlignedElementBuffer::with_capacity((**inner_spec).clone(), 1)?;
+        std::ptr::write_bytes(buf.ptr.as_ptr(), 0, inner_spec.element_size());
+        let hr = (vtbl.get_value)(ref_ptr, buf.ptr.as_ptr().cast::<c_void>());
+        if hr.is_err() {
+            return Ok(None);
+        }
+        buf.len = 1;
+        OwnedElement::Aligned(buf)
+    } else {
+        debug_assert!(
+            inner_spec.layout().size() <= size_of::<usize>()
+                && inner_spec.layout().align() <= align_of::<usize>()
+        );
+        let mut word = 0usize;
+        let hr = (vtbl.get_value)(ref_ptr, (&mut word as *mut usize).cast::<c_void>());
+        if hr.is_err() {
+            return Ok(None);
+        }
+        if inner_spec.word_kind() == Some(WordKind::Value) {
+            word = normalize_value_word(word, inner_spec.element_size());
+        }
+        OwnedElement::word(word, (**inner_spec).clone())
+    };
+    let com_identities =
+        ResolvedComIdentities::resolve_borrowed(inner_spec, element.as_borrowed())?;
+    Ok(Some(Arc::new(OwnedIReferenceValue {
+        element,
+        com_identities,
+    })))
+}
+
 /// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)
 /// elements, map keys, and COM-pointer struct fields:
 ///
-/// 1. Fast path: identical raw pointers (including both null) are equal.
-/// 2. Null mismatch: null and non-null are never equal.
-/// 3. Canonical COM `IUnknown` identity: two distinct interface pointers or
+/// 1. Null handling: both null are equal; null and non-null are never equal.
+/// 2. `IReference<T>` value equality (when `ireference` is `Some`): extracts the
+///    boxed `T` via `IReference<T>::get_Value` and compares by `T`'s semantic
+///    `ElementSpec` value equality (including IEEE 754 float `+0.0 == -0.0` /
+///    `NaN != NaN`, `HSTRING` content equality, and padding-ignoring structs).
+/// 3. Fast path: identical raw pointers are equal.
+/// 4. Canonical COM `IUnknown` identity: two distinct interface pointers or
 ///    tear-offs to the same WinRT object compare equal when `QueryInterface`
 ///    for `IID_IUnknown` returns the same canonical identity pointer.
-/// 4. Explicit boxed `IPropertyValue` string equivalence: two distinct
-///    `IPropertyValue` objects whose `Type()` is `PropertyType::String` compare
-///    equal when their `HSTRING` payloads are equal (supporting XAML
-///    `ResourceDictionary` `IMap<Object, Object>` string-key lookups).
+/// 5. Explicit boxed `IPropertyValue` string equivalence (for non-`IReference`
+///    `Object`/interface slots): two distinct `IPropertyValue` objects whose
+///    `Type()` is `PropertyType::String` compare equal when their `HSTRING`
+///    payloads are equal (supporting XAML `ResourceDictionary`
+///    `IMap<Object, Object>` string-key lookups).
 ///
-/// Panic-free even if `QueryInterface` or `IPropertyValue` methods fail.
+/// Panic-free even if `QueryInterface`, `IPropertyValue`, or `IReference<T>`
+/// methods fail.
+#[cfg(test)]
 pub(crate) unsafe fn com_objects_equal(left: *mut c_void, right: *mut c_void) -> bool {
-    if left == right {
+    com_objects_equal_with_spec(left, right, None)
+}
+
+unsafe fn com_objects_equal_with_spec(
+    left: *mut c_void,
+    right: *mut c_void,
+    ireference: Option<&IReferenceValueSpec>,
+) -> bool {
+    if left.is_null() && right.is_null() {
         return true;
     }
     if left.is_null() || right.is_null() {
         return false;
     }
-    let Ok(left_id) = ComObjectIdentity::resolve(left) else {
+    if ireference.is_none() && left == right {
+        return true;
+    }
+    let Ok(left_id) = ComObjectIdentity::resolve_with_spec(left, ireference) else {
         return false;
     };
-    let Ok(right_id) = ComObjectIdentity::resolve(right) else {
+    if left == right {
+        return left_id.equal(&left_id);
+    }
+    let Ok(right_id) = ComObjectIdentity::resolve_with_spec(right, ireference) else {
         return false;
     };
     left_id.equal(&right_id)
@@ -3770,5 +4072,96 @@ mod tests {
         let left_box = pack(box_s1.as_raw(), 3);
         let right_box = pack(box_s2.as_raw(), 3);
         assert!(unsafe { tagged_plan.spec().bytes_equal(&left_box, &right_box) });
+    }
+
+    #[test]
+    fn ireference_element_spec_releases_metadata_table_and_enforces_value_equality() {
+        use crate::metadata_table::IREFERENCE;
+        use crate::reference::box_ireference;
+
+        crate::test_apartment::initialize_mta();
+
+        // 1. IReference<T> ElementSpec (top-level and inside a struct) holds no Arc<MetadataTable>.
+        let (ref_spec, struct_spec, weak) = {
+            let table = MetadataTable::new();
+            let iref_gen = table.generic(IREFERENCE, 1);
+            let iref_i32 = table.parameterized(&iref_gen, &[table.i32_type()]);
+            let holder = table.struct_type("Test.RefHolderDetached", &[iref_i32.clone()]);
+            let ref_plan = ElementPlan::new(&iref_i32).unwrap();
+            let holder_plan = ElementPlan::new(&holder).unwrap();
+            assert!(!ref_plan.spec().supports_map_hash_index());
+            assert!(!holder_plan.spec().supports_map_hash_index());
+            (
+                ref_plan.spec().clone(),
+                holder_plan.spec().clone(),
+                Arc::downgrade(&table),
+            )
+        };
+        assert!(weak.upgrade().is_none());
+        assert_eq!(ref_spec.com_eq_field_count(), 1);
+        assert_eq!(struct_spec.com_eq_field_count(), 1);
+
+        // 2. Invalid inner T (empty struct) inside IReference<T> fails closed.
+        let table = MetadataTable::new();
+        let iref_gen = table.generic(IREFERENCE, 1);
+        let empty_struct = table.struct_type("Test.EmptyForRef", &[]);
+        let bad_iref = table.parameterized(&iref_gen, &[empty_struct]);
+        assert!(ElementPlan::new(&bad_iref).is_err());
+
+        // 3. IReference<f64> value equality: +0.0 == -0.0, NaN != NaN (even same raw pointer),
+        //    null == null, null != non-null.
+        let iref_f64 = table.parameterized(&iref_gen, &[table.f64_type()]);
+        let f64_plan = ElementPlan::new(&iref_f64).unwrap();
+        let pos_zero = box_ireference(WinRTValue::F64(0.0), table.f64_type()).unwrap();
+        let neg_zero = box_ireference(WinRTValue::F64(-0.0), table.f64_type()).unwrap();
+        let nan_a = box_ireference(WinRTValue::F64(f64::NAN), table.f64_type()).unwrap();
+        let nan_b = box_ireference(WinRTValue::F64(f64::NAN), table.f64_type()).unwrap();
+        let p0 = pos_zero.as_object().unwrap().as_raw() as usize;
+        let n0 = neg_zero.as_object().unwrap().as_raw() as usize;
+        let na = nan_a.as_object().unwrap().as_raw() as usize;
+        let nb = nan_b.as_object().unwrap().as_raw() as usize;
+        assert_ne!(p0, n0);
+        unsafe {
+            assert!(f64_plan.spec().words_equal(0, 0));
+            assert!(!f64_plan.spec().words_equal(0, p0));
+            assert!(!f64_plan.spec().words_equal(p0, 0));
+            assert!(f64_plan.spec().words_equal(p0, n0));
+            assert!(!f64_plan.spec().words_equal(na, nb));
+            assert!(!f64_plan.spec().words_equal(na, na));
+        }
+
+        // 4. Multi-COM-field struct mixing `Object` and `IReference<i32>` must NOT
+        //    cross-reuse cached identities across distinct field slots in try_position_cached.
+        let iref_i32 = table.parameterized(&iref_gen, &[table.i32_type()]);
+        let mixed = table.struct_type("Test.MixedObjectAndRef", &[table.object(), iref_i32]);
+        let mixed_plan = ElementPlan::new(&mixed).unwrap();
+        let box7_a = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        let box7_b = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+        let mut stored_struct = mixed.default_value();
+        stored_struct
+            .set_field_object(0, Some(&box7_a.as_object().unwrap()))
+            .unwrap();
+        stored_struct
+            .set_field_object(1, Some(&box7_b.as_object().unwrap()))
+            .unwrap();
+        let mut storage = ElementStorage::with_capacity(mixed_plan.spec().clone(), 1).unwrap();
+        let stored_val = WinRTValue::Struct(stored_struct);
+        let validated = mixed_plan.validate_input(&stored_val).unwrap();
+        storage.push_validated(validated).unwrap();
+
+        // Needle places `box7_a` in field 1 (IReference<i32>) and `box7_a` in field 0 (Object).
+        // Field 1 has never stored `box7_a`'s raw pointer, so try_position_cached must miss
+        // (`None`) and full resolution must match by value (`box7_a` == `box7_b` as IReference<i32>)!
+        let mut needle_struct = mixed.default_value();
+        needle_struct
+            .set_field_object(0, Some(&box7_a.as_object().unwrap()))
+            .unwrap();
+        needle_struct
+            .set_field_object(1, Some(&box7_a.as_object().unwrap()))
+            .unwrap();
+        let needle_item = BorrowedItem::Bytes(needle_struct.as_ptr());
+        assert_eq!(unsafe { storage.try_position_cached(needle_item) }, None);
+        let resolved = unsafe { ResolvedNeedle::resolve(mixed_plan.spec(), needle_item) }.unwrap();
+        assert_eq!(unsafe { storage.position(resolved.as_ref()) }, Some(0));
     }
 }
