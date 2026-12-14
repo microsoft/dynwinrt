@@ -653,7 +653,9 @@ impl Reader<'_> {
                 }
             }
             Data::Boolean(value) => Ok(PyBool::new(py, value).to_owned().into_any().unbind()),
-            Data::String(value) => value.into_py_any(py),
+            Data::String(value) => Ok(crate::utf16::hstring_to_py_str(py, &value)?
+                .into_any()
+                .unbind()),
             Data::Guid(value) => model.uuid(py, value),
             Data::DateTime(value) => model.datetime(py, value),
             Data::TimeSpan(value) => model.timedelta(py, value),
@@ -724,7 +726,11 @@ impl Reader<'_> {
             Data::StringArray(values) => self.array(
                 py,
                 Element::String,
-                values.into_iter().map(|value| value.into_py_any(py)),
+                values.iter().map(|value| {
+                    Ok(crate::utf16::hstring_to_py_str(py, value)?
+                        .into_any()
+                        .unbind())
+                }),
             ),
             Data::InspectableArray(values) => {
                 if depth >= MAX_NESTING {
@@ -942,7 +948,8 @@ impl Boxer<'_> {
             return self.new_box(py, &plain_int(value)?);
         }
         if value.is_exact_instance_of::<PyString>() {
-            return self.new_box(py, &Data::String(value.extract()?));
+            let text = value.cast::<PyString>()?;
+            return self.new_box(py, &Data::String(crate::utf16::py_str_to_hstring(text)?));
         }
         if value.is_exact_instance_of::<PyFloat>() {
             return self.new_box(py, &Data::Double(value.extract()?));
@@ -1240,10 +1247,10 @@ impl Boxer<'_> {
                 Err(_) => return Err(type_error("a bool")),
             },
             Element::String => {
-                if !value.is_instance_of::<PyString>() {
+                let Ok(text) = value.cast::<PyString>() else {
                     return Err(type_error("a str"));
-                }
-                Data::String(value.extract()?)
+                };
+                Data::String(crate::utf16::py_str_to_hstring(text)?)
             }
             Element::DateTime => {
                 if !value.is_instance(model.datetime.bind(py))? {

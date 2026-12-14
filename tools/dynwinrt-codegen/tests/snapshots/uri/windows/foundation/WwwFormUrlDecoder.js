@@ -89,9 +89,10 @@ class WwwFormUrlDecoder {
     /** Element at `index`. Negative indices count from the end (Array.prototype.at semantics). */
     at(index) {
         const n = this.size;
-        const i = index < 0 ? n + index : index;
-        if (i < 0 || i >= n) return undefined;
-        return this.getAt(i);
+        let k = Math.trunc(index) || 0;
+        if (k < 0) k += n;
+        if (k < 0 || k >= n) return undefined;
+        return this.getAt(k);
     }
     /** Materialize as a plain JS array. */
     toArray() {
@@ -147,9 +148,10 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     /** Element at `index`. Negative indices count from the end (Array.prototype.at semantics). */
     at(index) {
         const n = this.size;
-        const i = index < 0 ? n + index : index;
-        if (i < 0 || i >= n) return undefined;
-        return this.getAt(i);
+        let k = Math.trunc(index) || 0;
+        if (k < 0) k += n;
+        if (k < 0 || k >= n) return undefined;
+        return this.getAt(k);
     }
 
     /** Materialize as a plain JS array. */
