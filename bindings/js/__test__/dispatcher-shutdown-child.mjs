@@ -18,14 +18,44 @@ const {
   unregisterWinuiDispatcherQueue,
 } = runtime
 
+const ASYNC_STATUS_STARTED = 0
+const ASYNC_STATUS_COMPLETED = 1
+const COMPLETION_WAIT_TIMEOUT_MS = 30_000
+const COMPLETION_POLL_INTERVAL_MS = 10
+
+async function waitForOperationsCompleted(operations, timeoutMs = COMPLETION_WAIT_TIMEOUT_MS) {
+  const deadline = performance.now() + timeoutMs
+  while (true) {
+    let pending = 0
+    for (const operation of operations) {
+      const status = operation.asyncStatus()
+      if (status === ASYNC_STATUS_STARTED) {
+        pending += 1
+      } else if (status !== ASYNC_STATUS_COMPLETED) {
+        const errorCode = (operation.asyncErrorCode() >>> 0).toString(16).padStart(8, '0')
+        throw new Error(
+          `Expected GetFileFromPathAsync to complete (status=${ASYNC_STATUS_COMPLETED}), got status=${status} (hr=0x${errorCode})`,
+        )
+      }
+    }
+    if (pending === 0) {
+      return
+    }
+    const remainingMs = Math.ceil(deadline - performance.now())
+    if (remainingMs <= 0) {
+      throw new Error(
+        `Timed out after ${timeoutMs}ms waiting for ${pending}/${operations.length} GetFileFromPathAsync operations to complete`,
+      )
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(COMPLETION_POLL_INTERVAL_MS, remainingMs)))
+  }
+}
+
 roInitialize(0)
 
 const staticsIid = WinGuid.parse('5984c710-daf2-43c8-8bb4-a4d3eacfd03f')
 const storageFileIid = WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')
-const storageFileType = DynWinRtType.runtimeClass(
-  'Windows.Storage.StorageFile',
-  DynWinRtType.interface(storageFileIid),
-)
+const storageFileType = DynWinRtType.runtimeClass('Windows.Storage.StorageFile', DynWinRtType.interface(storageFileIid))
 const staticsType = DynWinRtType.registerInterface('IStorageFileStaticsShutdownAsyncTest', staticsIid).addMethod(
   'GetFileFromPathAsync',
   new DynWinRtMethodSig().addIn(DynWinRtType.hstring()).addOut(DynWinRtType.iAsyncOperation(storageFileType)),
@@ -34,7 +64,10 @@ const statics = DynWinRtValue.activationFactory('Windows.Storage.StorageFile').c
 const operations = Array.from({ length: 16 }, () =>
   staticsType.methodByName('GetFileFromPathAsync').invoke(statics, [DynWinRtValue.hstring(process.execPath)]),
 )
-Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 250)
+// Wait on observable IAsyncInfo.Status before calling toPromise() so
+// AsyncCompletion::attach sees Completed and synchronously enqueues every
+// settlement onto the registered WinUI DispatcherQueue without fixed sleeps.
+await waitForOperationsCompleted(operations)
 
 registerWinuiDispatcherQueue()
 const queuedAction = createOwnerAsync(runtime, { kind: 'action', completed: true })
@@ -77,7 +110,6 @@ const promises = operations.map((operation, index) =>
     file.cast(storageFileIid)
   }),
 )
-Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000)
 assert.deepEqual(
   settlementCounts,
   operations.map(() => 0),

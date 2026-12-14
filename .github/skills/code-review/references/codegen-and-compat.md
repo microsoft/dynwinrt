@@ -83,6 +83,17 @@ Related docs:
 - **Flat Win32 contracts:** Preserve Flat Win32's separate contract registry,
   `GetLastError()` / status-return contracts, synchronized resource leases, and
   consuming-call semantics.
+- **Un-SAL-annotated Win32 metadata fail-closed policy:** Domains whose
+  upstream SDK headers lack SAL array/direction annotations (such as
+  `gdiplusflat.h` / `Windows.Win32.Graphics.GdiPlus`) must require explicit,
+  fingerprint-pinned audited function contracts
+  (`requireExplicitFunctionContract: true`) rather than auto-unlocking pointer
+  functions when opaque handles are added.
+- **Failure-path result policy discipline:** Never apply blanket
+  `on_failure = DiscardOwned` overrides to `FreeWith` outputs; default to
+  `ResultPolicy::Undefined` on failure and attach explicit `ResultContract`
+  discard evidence only when Microsoft Learn guarantees allocation/cleanup on
+  failure (e.g., `SHGetKnownFolderPath`).
 - **Codegen surface parity:** When changing how a type is accepted or projected,
   audit all surfaces: instance & static methods, paired & standalone property
   setters, event subscriptions (`on*`, `once*`, `subscribe_*`), unambiguous &
@@ -151,3 +162,7 @@ Related docs:
   `"declaration": true` consumers with `TS4094`/`TS4118` on inferred return
   types unless the helper has a type-only export
   (`export type { __NameComposable };`).
+- **Strict dual-checker Python stub verification:** Run both
+  `mypy --strict --no-site-packages` and `pyright` in `"strict"` mode against
+  staged runtime stubs (including `dynwinrt/__init__.pyi`) plus negative
+  consumer fixtures (`reportUnnecessaryTypeIgnoreComment: "error"`).
