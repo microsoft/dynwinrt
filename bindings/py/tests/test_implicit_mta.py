@@ -370,12 +370,17 @@ def test_explicit_only_apartment_returns_to_uninitialized():
         import ctypes
         from dynwinrt import (
             DynWinRTArray,
+            DynWinRTImplementation,
+            DynWinRTImplementationMethod,
+            DynWinRTInterfacePlan,
+            DynWinRTMethodSig,
             DynWinRTStruct,
             DynWinRTType,
             DynWinRTValue,
             RO_INIT_MULTITHREADED,
             RO_INIT_SINGLETHREADED,
             RoApartment,
+            WinGUID,
         )
 
         combase = ctypes.WinDLL("combase")
@@ -394,6 +399,16 @@ def test_explicit_only_apartment_returns_to_uninitialized():
         hstring_t = DynWinRTType.hstring()
         object_t = DynWinRTType.object()
         obj_struct_t = DynWinRTType.struct_type("Tests.ExplicitOnlyObjectStruct", [object_t])
+        stringable_iid = WinGUID.parse("96369F54-8EB6-48F0-ABCE-C1B211E627C3")
+        to_string_sig = DynWinRTMethodSig().add_out(hstring_t)
+        stringable_t = DynWinRTType.register_interface(
+            "ExplicitOnlyIStringable", stringable_iid
+        ).add_method("ToString", to_string_sig)
+        stringable_plan = DynWinRTInterfacePlan.create(
+            "ExplicitOnlyIStringable",
+            stringable_t,
+            [DynWinRTImplementationMethod("ToString", 6, to_string_sig)],
+        )
         for model in (RO_INIT_SINGLETHREADED, RO_INIT_MULTITHREADED):
             with RoApartment(model):
                 factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
@@ -415,6 +430,12 @@ def test_explicit_only_apartment_returns_to_uninitialized():
                 record.set_object(0, boxed)
                 empty_arr = DynWinRTArray.from_object_values([], object_t)
                 assert len(empty_arr) == 0
+                impl_owner = DynWinRTImplementation.create(
+                    [stringable_plan],
+                    lambda _i, _s, _a: [DynWinRTValue.from_hstring("explicit-impl")],
+                )
+                impl_view = impl_owner.to_value().cast(stringable_iid)
+                assert stringable_t.method(6).get_string(impl_view) == "explicit-impl"
             assert_uninitialized()
         print("explicit-only-uninit-ok", flush=True)
     """)
@@ -576,3 +597,253 @@ def test_unclosed_projected_lifetime_scope_releases_active_count_on_drop():
         print("scope-del-fallback-ok", flush=True)
     """)
     assert "scope-del-fallback-ok" in output
+
+
+def test_implementation_before_lazy_winrt_activation_preserves_apartment_ownership():
+    output = _run_child(r"""
+        import ctypes
+        import threading
+        from dynwinrt import (
+            DynWinRTImplementation,
+            DynWinRTImplementationMethod,
+            DynWinRTInterfacePlan,
+            DynWinRTMethodSig,
+            DynWinRTType,
+            DynWinRTValue,
+            DynWinRtDelegate,
+            RO_INIT_SINGLETHREADED,
+            RoApartment,
+            WinGUID,
+        )
+
+        combase = ctypes.WinDLL("combase")
+        combase.CoGetApartmentType.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        combase.CoGetApartmentType.restype = ctypes.c_long
+
+        def apartment():
+            apt, qual = ctypes.c_int(-1), ctypes.c_int(-1)
+            hr = combase.CoGetApartmentType(ctypes.byref(apt), ctypes.byref(qual))
+            return hr, apt.value, qual.value
+
+        assert apartment()[0] == -2147221008  # CO_E_NOTINITIALIZED
+
+        stringable_iid = WinGUID.parse("96369F54-8EB6-48F0-ABCE-C1B211E627C3")
+        to_string_sig = DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+        stringable_t = DynWinRTType.register_interface(
+            "PreActivationIStringable", stringable_iid
+        ).add_method("ToString", to_string_sig)
+        plan = DynWinRTInterfacePlan.create(
+            "PreActivationIStringable",
+            stringable_t,
+            [DynWinRTImplementationMethod("ToString", 6, to_string_sig)],
+        )
+
+        # Invalid creation calls must stay passive and leave COM uninitialized.
+        for bad_call in (
+            lambda: DynWinRTImplementation.create([], lambda *_a: []),
+            lambda: DynWinRTImplementation.create([plan], None),
+            lambda: DynWinRTImplementation.create([plan], lambda *_a: [], "bad\x00name"),
+        ):
+            try:
+                bad_call()
+            except (OSError, TypeError):
+                pass
+            else:
+                raise AssertionError("expected invalid create() to fail")
+        assert apartment()[0] == -2147221008
+
+        # Create a delegate before any WinRT activation (remains agile across lazy activation).
+        delegate_iid = WinGUID.parse("A6C4BAC0-51F8-4C57-AC3F-156DD1680C4F")
+        delegate_sig = DynWinRTMethodSig().add_in(DynWinRTType.i32_type()).add_out(DynWinRTType.i32_type())
+        delegate_owner = DynWinRtDelegate.create_with_signature(
+            delegate_iid,
+            delegate_sig,
+            lambda x: [DynWinRTValue.from_i32(x.to_int() + 1)],
+        )
+        delegate_val = delegate_owner.to_value()
+
+        # Create a non-agile WinRT implementation BEFORE any WinRT activation.
+        owner = DynWinRTImplementation.create(
+            [plan],
+            lambda _i, _s, _a: [DynWinRTValue.from_hstring("before-and-after")],
+        )
+        assert apartment() == (0, 1, 1)  # APTTYPE_MTA, APTTYPEQUALIFIER_IMPLICIT_MTA
+
+        raw_obj = owner.to_value()
+        view = raw_obj.cast(stringable_iid)
+        assert stringable_t.method(6).get_string(view) == "before-and-after"
+
+        # Trigger lazy WinRT activation via Uri factory + CreateUri.
+        uri_factory_iid = WinGUID.parse("44A9796F-723E-4FDF-A218-033E75B0C084")
+        uri_iid = WinGUID.parse("9E365E57-48B2-4160-956F-C7385120BBFC")
+        uri_factory_t = DynWinRTType.register_interface(
+            "PreActivationUriFactory", uri_factory_iid
+        ).add_method(
+            "CreateUri",
+            DynWinRTMethodSig().add_in(DynWinRTType.hstring()).add_out(DynWinRTType.object()),
+        )
+        uri_t = DynWinRTType.register_interface("PreActivationUri", uri_iid).add_method(
+            "get_AbsoluteUri", DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+        )
+        factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri").cast(uri_factory_iid)
+        uri = uri_factory_t.method(6).invoke(
+            factory, [DynWinRTValue.from_hstring("https://example.org")]
+        ).cast(uri_iid)
+        assert uri_t.method(6).get_string(uri) == "https://example.org/"
+        assert apartment() == (0, 1, 1)
+
+        # Prior implementation view, fresh view, and delegate MUST all keep working.
+        assert stringable_t.method(6).get_string(view) == "before-and-after"
+        view_after = owner.to_value().cast(stringable_iid)
+        assert stringable_t.method(6).get_string(view_after) == "before-and-after"
+        del_out = delegate_val.invoke_delegate(delegate_iid, delegate_sig, [DynWinRTValue.from_i32(41)])
+        assert len(del_out) == 1 and del_out[0].to_int() == 42
+
+        # Cross-thread enforcement must NOT be weakened.
+        worker_errors = []
+
+        def cross_thread():
+            try:
+                stringable_t.method(6).get_string(view)
+            except RuntimeError as err:
+                worker_errors.append(str(err))
+
+        t = threading.Thread(target=cross_thread)
+        t.start()
+        t.join(timeout=15)
+        assert not t.is_alive()
+        assert len(worker_errors) == 1 and "owning COM apartment thread" in worker_errors[0], worker_errors
+
+        # Cross-apartment enforcement (MTA -> STA on same thread) must NOT be weakened.
+        with RoApartment(RO_INIT_SINGLETHREADED):
+            try:
+                stringable_t.method(6).get_string(view)
+            except RuntimeError as err:
+                assert "from MTA to STA" in str(err), str(err)
+            else:
+                raise AssertionError("expected STA call on implicit-MTA implementation to fail")
+
+        # Back in implicit MTA after leaving STA: view is still usable.
+        assert stringable_t.method(6).get_string(view) == "before-and-after"
+
+        view_after.release()
+        view.release()
+        raw_obj.release()
+        owner.dispose()
+        delegate_val.release()
+        delegate_owner.release()
+        uri.release()
+        factory.release()
+        print("impl-before-activation-ok", flush=True)
+    """)
+    assert "impl-before-activation-ok" in output
+
+
+def test_implementation_explicit_sta_and_external_uninit_enforcement():
+    output = _run_child(r"""
+        import ctypes
+        import threading
+        from dynwinrt import (
+            DynWinRTImplementation,
+            DynWinRTImplementationMethod,
+            DynWinRTInterfacePlan,
+            DynWinRTMethodSig,
+            DynWinRTType,
+            DynWinRTValue,
+            RO_INIT_SINGLETHREADED,
+            RoApartment,
+            WinGUID,
+        )
+
+        combase = ctypes.WinDLL("combase")
+        combase.CoGetApartmentType.argtypes = [
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        combase.CoGetApartmentType.restype = ctypes.c_long
+        ole32 = ctypes.WinDLL("ole32")
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+
+        def apartment():
+            apt, qual = ctypes.c_int(-1), ctypes.c_int(-1)
+            hr = combase.CoGetApartmentType(ctypes.byref(apt), ctypes.byref(qual))
+            return hr, apt.value, qual.value
+
+        stringable_iid = WinGUID.parse("96369F54-8EB6-48F0-ABCE-C1B211E627C3")
+        to_string_sig = DynWinRTMethodSig().add_out(DynWinRTType.hstring())
+        stringable_t = DynWinRTType.register_interface(
+            "ExplicitStaIStringable", stringable_iid
+        ).add_method("ToString", to_string_sig)
+        plan = DynWinRTInterfacePlan.create(
+            "ExplicitStaIStringable",
+            stringable_t,
+            [DynWinRTImplementationMethod("ToString", 6, to_string_sig)],
+        )
+
+        assert apartment()[0] == -2147221008
+
+        # 1. Explicit STA: ensure_winrt_apartment is a no-op, cross-thread is rejected,
+        #    and leaving RoApartment drains objects and returns thread to uninitialized.
+        with RoApartment(RO_INIT_SINGLETHREADED):
+            hr, apt, _ = apartment()
+            assert hr == 0 and apt in (0, 3), (hr, apt)
+            sta_owner = DynWinRTImplementation.create(
+                [plan],
+                lambda _i, _s, _a: [DynWinRTValue.from_hstring("sta-only")],
+            )
+            hr, apt, _ = apartment()
+            assert hr == 0 and apt in (0, 3), (hr, apt)
+            sta_view = sta_owner.to_value().cast(stringable_iid)
+            assert stringable_t.method(6).get_string(sta_view) == "sta-only"
+
+            # Activation inside STA must not break STA implementation view.
+            factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+            assert not factory.is_null()
+            assert stringable_t.method(6).get_string(sta_view) == "sta-only"
+
+            worker_errors = []
+
+            def worker():
+                try:
+                    stringable_t.method(6).get_string(sta_view)
+                except RuntimeError as err:
+                    worker_errors.append(str(err))
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=15)
+            assert not t.is_alive()
+            assert len(worker_errors) == 1 and "owning COM apartment thread" in worker_errors[0]
+
+        assert sta_view.is_released()
+        assert apartment()[0] == -2147221008
+
+        # 2. External CoInitializeEx(STA) -> create -> CoUninitialize() -> to_value():
+        #    to_value() must still ensure implicit MTA rather than recording Uninitialized.
+        assert ole32.CoInitializeEx(None, 2) == 0  # COINIT_APARTMENTTHREADED
+        ext_owner = DynWinRTImplementation.create(
+            [plan],
+            lambda _i, _s, _a: [DynWinRTValue.from_hstring("after-external-uninit")],
+        )
+        ole32.CoUninitialize()
+        assert apartment()[0] == -2147221008
+
+        ext_view = ext_owner.to_value().cast(stringable_iid)
+        assert apartment() == (0, 1, 1)
+        assert stringable_t.method(6).get_string(ext_view) == "after-external-uninit"
+        uri_factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+        assert not uri_factory.is_null()
+        assert stringable_t.method(6).get_string(ext_view) == "after-external-uninit"
+
+        uri_factory.release()
+        ext_view.release()
+        ext_owner.dispose()
+        print("impl-sta-and-uninit-ok", flush=True)
+    """)
+    assert "impl-sta-and-uninit-ok" in output
