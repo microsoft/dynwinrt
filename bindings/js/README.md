@@ -1151,6 +1151,7 @@ callbacks.
 ## Links
 
 - 📦 [`@microsoft/dynwinrt-codegen`](https://www.npmjs.com/package/@microsoft/dynwinrt-codegen) — the typed-binding generator
+- 🛠️ [Troubleshooting guide](../../docs/guides/troubleshooting.md) — metadata, apartments, WinAppSDK bootstrap, architecture, and contract diagnostics
 - 🐛 [Source on GitHub](https://github.com/microsoft/dynwinrt) — issues, contributions, internal design docs
 
 ## License

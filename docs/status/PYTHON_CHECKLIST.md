@@ -163,8 +163,9 @@ of a dynamic projection.
 - [x] Add runnable samples for files, notifications, imaging, async, events,
       collections, and custom WinMD consumption.
 - [x] Document generated-code version compatibility with `dynwinrt`.
-- [ ] Add troubleshooting for metadata, apartment, bootstrap, architecture,
-      and wheel compatibility failures.
+- [x] Add troubleshooting for metadata, apartment, bootstrap, architecture,
+      and wheel compatibility failures — see
+      [`docs/guides/troubleshooting.md`](../guides/troubleshooting.md).
 - [x] Add progress-callback tests for worker-thread delivery and operations
       that complete concurrently with callback registration.
 
@@ -187,7 +188,12 @@ of a dynamic projection.
       XAML metadata-provider chain so custom types can be instantiated by name
       from XAML markup.
 - [ ] Make Windows App SDK initialization idempotent and version-aware.
-- [ ] Auto-discover or explicitly provision the bootstrap DLL.
+- [ ] Explicitly provision the bootstrap DLL for non-bundled workflows
+      (explicit `bootstrap_dll_path`, `WINAPPSDK_BOOTSTRAP_DLL_PATH`, and
+      SHA-256-verified generated-package `dynwinrt.winappsdk` entry points
+      from `--winappsdk-version` / `--winappsdk-bootstrap-path` are shipped;
+      ambient `~/.nuget/packages` auto-discovery is intentionally omitted for
+      integrity — see [`docs/guides/troubleshooting.md`](../guides/troubleshooting.md)).
 - [x] Expose the selected framework `resources.pri` path.
 - [x] Add Python-specific implicit XAML metadata provider generation.
 - [x] Generate the specialized `Application.create_with_metadata_provider()`
