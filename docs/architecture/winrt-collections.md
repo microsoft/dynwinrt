@@ -157,12 +157,14 @@ Every `extern "system"` vtable entrypoint across `IUnknown` (`QueryInterface`,
 ## Safety boundary for metadata-free `unsafe` constructors
 
 The low-level Rust constructors `create_vector`, `create_value_vector`, and
-`create_map` remain `unsafe` with their existing documented contracts:
-`create_value_vector` uses packed-byte comparison, while `create_vector` and
-`create_map` compare COM pointers strictly by raw pointer identity without
-invoking `QueryInterface` or `IPropertyValue`. Checked Rust, JavaScript, and
-Python callers use `create_vector_from_values` and `create_map_from_values` for
-canonical `IUnknown` identity and boxed `IPropertyValue` string equality.
+`create_map` remain `unsafe` metadata-free entrypoints: `create_value_vector`
+uses packed-byte comparison, and `create_map` now matches `create_vector` by
+comparing COM pointers strictly by raw pointer identity without invoking
+`QueryInterface` or `IPropertyValue` (whereas previously `create_map` performed
+ad-hoc boxed-string matching). Direct Rust callers needing canonical `IUnknown`
+identity or boxed `IPropertyValue` string key equality should migrate to
+`create_vector_from_values` and `create_map_from_values` (which are already
+used by the JavaScript, Python, and checked Rust paths).
 
 ## Platform verification
 

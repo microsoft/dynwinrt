@@ -1085,9 +1085,9 @@ impl SingleThreadedKeyValuePair {
 /// IMapView<K,V> (via GetView), IKeyValuePair<K,V> (via iteration), and IIterator (via First).
 ///
 /// This metadata-free constructor compares COM pointers strictly by raw pointer
-/// identity without invoking `QueryInterface` or `IPropertyValue`. Prefer
-/// [`create_map_from_values`] for checked construction and canonical
-/// `IUnknown` + boxed-string equality.
+/// identity without invoking `QueryInterface` or `IPropertyValue` boxed-string
+/// matching. Callers needing canonical `IUnknown` identity or boxed-string key
+/// equality should migrate to [`create_map_from_values`].
 ///
 /// # Safety
 ///
