@@ -1178,6 +1178,26 @@ async def _dynwinrt_await_operation(driver, terminal_future, result_box, convert
         result_box = None
         converter = None
 
+async def _dynwinrt_cancel_unstarted_operation(driver, terminal_future, result_box, exc):
+    _asyncio = _get_asyncio()
+    try:
+        driver._begin_cancel()
+        try:
+            if not terminal_future.done():
+                await _asyncio.shield(terminal_future)
+        finally:
+            if not result_box:
+                result_box[:] = ['cancelled', None]
+            if terminal_future.done():
+                driver._finish_terminal_cleanup()
+        raise exc
+    finally:
+        driver._detach()
+        driver = None
+        terminal_future = None
+        result_box = None
+        exc = None
+
 async def _dynwinrt_empty_coroutine():
     return None
 
@@ -1191,6 +1211,21 @@ def _dynwinrt_validate_throw(typ, value, traceback):
         )
     if traceback is not None and not isinstance(traceback, _TracebackType):
         raise TypeError('throw() third argument must be a traceback object')
+
+def _dynwinrt_materialize_throw(typ, value=None, traceback=None):
+    if isinstance(typ, BaseException):
+        exc = typ
+    elif value is None:
+        exc = typ()
+    elif isinstance(value, typ):
+        exc = value
+    elif isinstance(value, tuple):
+        exc = typ(*value)
+    else:
+        exc = typ(value)
+    if traceback is not None:
+        exc = exc.with_traceback(traceback)
+    return exc
 
 def _dynwinrt_link_cancellation(task, future, native=None):
     def cancel_inner(completed):
