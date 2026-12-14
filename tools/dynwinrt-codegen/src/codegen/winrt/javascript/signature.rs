@@ -776,18 +776,12 @@ fn wrap_arg_impl(
                     let reference =
                         nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
                     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
-                    let vector_expr = if own_fn.is_some() {
-                        mark_owned(
-                            format!(
-                                "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}))"
-                            ),
-                            own_fn,
-                        )
-                    } else {
+                    let vector_expr = mark_owned(
                         format!(
-                            "DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}).cast({target_iid_expr})"
-                        )
-                    };
+                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}))"
+                        ),
+                        own_fn,
+                    );
                     format!(
                         "({name} === null ? {null_val} : Array.isArray({name}) ? {vector_expr} : {reference})"
                     )
@@ -1608,5 +1602,55 @@ mod tests {
             ),
             "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packSortEntry(_i))"
         );
+    }
+
+    #[test]
+    fn vector_collection_input_always_releases_intermediate_handle_without_own_fn() {
+        let context = JavaScriptProjectionContext::default();
+        for (name, piid, elem) in [
+            (
+                "IVector`1",
+                "913337e9-11a1-4345-a3a2-4e7f956e222d",
+                TypeMeta::String,
+            ),
+            (
+                "IVectorView`1",
+                "bbe1fa4c-b0e3-4583-baef-1f1b2e483e56",
+                TypeMeta::U32,
+            ),
+            (
+                "IIterable`1",
+                "faa585ea-6214-4217-afda-7f46de5869b3",
+                TypeMeta::String,
+            ),
+        ] {
+            let typ = TypeMeta::Parameterized {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: name.into(),
+                piid: piid.into(),
+                args: vec![elem],
+            };
+            let unowned = wrap_arg(&context, "items", &typ);
+            assert!(
+                unowned.contains("Array.isArray(items) ? ((value) => { try { return value.cast("),
+                "{name}: {unowned}"
+            );
+            assert!(
+                unowned.contains("} finally { value.release(); } })(DynWinRtValue.createVector("),
+                "{name}: {unowned}"
+            );
+            assert!(!unowned.contains("_own("), "{name}: {unowned}");
+
+            let owned = wrap_owned_arg(&context, "items", &typ, "_own");
+            assert!(
+                owned
+                    .contains("Array.isArray(items) ? _own(((value) => { try { return value.cast("),
+                "{name}: {owned}"
+            );
+            assert!(
+                owned.contains("} finally { value.release(); } })(DynWinRtValue.createVector("),
+                "{name}: {owned}"
+            );
+        }
     }
 }

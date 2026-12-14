@@ -248,7 +248,13 @@ fn hint_shaped_factory_and_constructor_keep_three_required_nullable_slots() {
         );
         assert!(
             js.contains(&format!(
-                "Array.isArray({name}) ? DynWinRtValue.createVector("
+                "Array.isArray({name}) ? ((value) => {{ try {{ return value.cast("
+            )),
+            "{js}"
+        );
+        assert!(
+            js.contains(&format!(
+                "}} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map("
             )),
             "{js}"
         );

@@ -1085,6 +1085,8 @@ fn b20_nullable_runtime_class_elements_in_vectors_maps_and_pass_arrays() {
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
+let intermediateVecReleases = 0;
+let intermediateMapReleases = 0;
 class DynWinRtValue {{
   constructor(tag) {{ this.tag = tag; }}
   isNull() {{ return this.tag === 'null'; }}
@@ -1092,9 +1094,11 @@ class DynWinRtValue {{
   release() {{}}
   static nullValue() {{ return new DynWinRtValue('null'); }}
   static hstring(s) {{ return new DynWinRtValue('str:' + s); }}
-  static createVector(items) {{ return {{ cast: () => ({{ kind: 'vec', items }}) }}; }}
+  static createVector(items) {{
+    return {{ cast: () => ({{ kind: 'vec', items }}), release() {{ intermediateVecReleases++; }} }};
+  }}
   static createMap(keys, values) {{
-    return {{ cast: () => ({{ kind: 'map', keys, values }}), release() {{}} }};
+    return {{ cast: () => ({{ kind: 'map', keys, values }}), release() {{ intermediateMapReleases++; }} }};
   }}
 }}
 const DynWinRtArray = {{
@@ -1142,6 +1146,8 @@ assert.equal(seen[1][1].values[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c738512
 assert.equal(seen[1][1].values[1].tag, 'null');
 assert.equal(seen[2][1].items[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c7385120bbfc');
 assert.equal(seen[2][1].items[1].tag, 'null');
+assert.equal(intermediateVecReleases, 1, 'intermediate createVector handle must be released');
+assert.equal(intermediateMapReleases, 1, 'intermediate createMap handle must be released');
 "#,
         serde_json::to_string(&js).unwrap(),
     ));
@@ -4481,5 +4487,311 @@ for (const idx of [0, -1, NaN, undefined, -0.5, Infinity, -Infinity]) {{
 assert.equal(getAtCalls.length, callsBeforeEmpty, 'empty collection .at() must not invoke getAt');
 "#,
         serde_json::to_string(&vec_js).unwrap(),
+    ));
+}
+
+#[test]
+fn vector_input_and_struct_ireference_release_temporary_handles() {
+    const PIID_IREFERENCE: &str = "61c17706-2d65-11e0-9ae8-d48564015472";
+    const PIID_IVECTOR_VIEW: &str = "bbe1fa4c-b0e3-4583-baef-1f1b2e483e56";
+
+    let vec_str = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVector`1".into(),
+        piid: PIID_IVECTOR.into(),
+        args: vec![TypeMeta::String],
+    };
+    let view_u32 = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IVectorView`1".into(),
+        piid: PIID_IVECTOR_VIEW.into(),
+        args: vec![TypeMeta::U32],
+    };
+    let iter_str = TypeMeta::Parameterized {
+        namespace: "Windows.Foundation.Collections".into(),
+        name: "IIterable`1".into(),
+        piid: PIID_IITERABLE.into(),
+        args: vec![TypeMeta::String],
+    };
+
+    let consumer_iface = InterfaceMeta {
+        namespace: "Tests".into(),
+        name: "IVectorInputReleaseProbe".into(),
+        iid: "a1b2c3d4-1111-2222-3333-444455556666".into(),
+        methods: vec![
+            MethodMeta {
+                name: "TakeVector".into(),
+                raw_name: "TakeVector".into(),
+                vtable_index: 6,
+                params: vec![param("items", vec_str)],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TakeView".into(),
+                raw_name: "TakeView".into(),
+                vtable_index: 7,
+                params: vec![param("items", view_u32)],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TakeIterable".into(),
+                raw_name: "TakeIterable".into(),
+                vtable_index: 8,
+                params: vec![param("items", iter_str)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let point_struct = TypeMeta::Struct {
+        namespace: "Windows.Foundation".into(),
+        name: "Point".into(),
+        fields: vec![
+            FieldMeta {
+                name: "X".into(),
+                typ: TypeMeta::F32,
+            },
+            FieldMeta {
+                name: "Y".into(),
+                typ: TypeMeta::F32,
+            },
+        ],
+    };
+    let iref = |inner: TypeMeta| TypeMeta::Parameterized {
+        namespace: "Windows.Foundation".into(),
+        name: "IReference`1".into(),
+        piid: PIID_IREFERENCE.into(),
+        args: vec![inner],
+    };
+    let progress_struct = TypeMeta::Struct {
+        namespace: "Tests".into(),
+        name: "ProgressSnapshot".into(),
+        fields: vec![
+            FieldMeta {
+                name: "TotalBytesToSend".into(),
+                typ: iref(TypeMeta::U64),
+            },
+            FieldMeta {
+                name: "TotalBytesToReceive".into(),
+                typ: iref(TypeMeta::U64),
+            },
+            FieldMeta {
+                name: "Anchor".into(),
+                typ: iref(point_struct),
+            },
+        ],
+    };
+
+    let consumer_js = render_js::render(&project::project_interface(
+        &Default::default(),
+        &consumer_iface,
+        &HashSet::from(["IVectorInputReleaseProbe".into()]),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
+    let standalone_struct_file = project::project_struct(
+        &Default::default(),
+        &progress_struct,
+        &HashSet::from(["ProgressSnapshot".into(), "Point".into()]),
+    )
+    .expect("standalone ProgressSnapshot struct projection");
+    let struct_js = render_js::render(&standalone_struct_file);
+
+    // Standalone struct file must require only standard runtime imports, not extra helpers.
+    assert!(!struct_js.contains("boxOwnedObject"), "{struct_js}");
+    assert!(
+        struct_js.contains("const _owned = []; const _own = (w) => (_owned.push(w), w);"),
+        "{struct_js}"
+    );
+
+    run_node(&format!(
+        r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+
+let throwOnCast = false;
+let throwOnSetObjectIndex = -1;
+const createdVectors = [];
+const createdValues = [];
+const createdStructs = [];
+
+class DynWinRtValue {{
+  constructor(tag, owned = true) {{
+    this.tag = tag;
+    this.owned = owned;
+    this.released = 0;
+    if (owned) createdValues.push(this);
+  }}
+  isNull() {{ return this.tag === 'null'; }}
+  cast(iid) {{
+    if (throwOnCast) throw new Error('cast-boom');
+    return new DynWinRtValue('cast:' + this.tag + ':' + iid, false);
+  }}
+  release() {{ this.released++; }}
+  static nullValue() {{ return new DynWinRtValue('null'); }}
+  static hstring(s) {{ return new DynWinRtValue('str:' + s, false); }}
+  static u32(n) {{ return new DynWinRtValue('u32:' + n, false); }}
+  static u64(n) {{ return new DynWinRtValue('u64:' + n); }}
+  static boxReference(payload, type) {{
+    assert.equal(payload.released, 0, 'payload must stay live during boxReference');
+    return new DynWinRtValue('box:' + payload.tag + ':' + type);
+  }}
+  static createVector(items) {{
+    const v = new DynWinRtValue('rawVec:' + items.length, false);
+    createdVectors.push(v);
+    return v;
+  }}
+}}
+
+class FakeStruct {{
+  constructor(type) {{
+    this.type = type;
+    this.released = 0;
+    this.fields = new Map();
+    createdStructs.push(this);
+  }}
+  setF32(i, v) {{ this.fields.set(i, v); }}
+  setObject(i, v) {{
+    assert.equal(v.released, 0, 'value must stay live during setObject');
+    if (i === throwOnSetObjectIndex) throw new Error('setObject-boom-' + i);
+    this.fields.set(i, v);
+  }}
+  toValue() {{ return new DynWinRtValue('structVal:' + this.type); }}
+  release() {{ this.released++; }}
+}}
+
+const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
+const runtime = {{
+  WinGuid: {{ parse: v => v }},
+  DynWinRtType: {{
+    f32: () => 'f32',
+    u32: () => 'u32',
+    u64: () => 'u64',
+    hstring: () => 'hstring',
+    structType: (name) => 'struct:' + name,
+    parameterized: (piid) => ({{ iid: () => 'iid:' + piid }}),
+    registerInterface: () => ({{
+      addMethod() {{ return this; }},
+      method: () => ({{ invoke() {{}} }}),
+    }}),
+  }},
+  DynWinRtMethodSig: function() {{ return sig; }},
+  DynWinRtValue,
+  DynWinRtStruct: {{ create: (type) => new FakeStruct(type) }},
+}};
+
+const consumerMod = {{}};
+vm.runInNewContext({}, {{
+  exports: consumerMod,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return __realLifetime;
+    throw new Error('unexpected consumer require: ' + id);
+  }},
+}});
+
+const structMod = {{}};
+vm.runInNewContext({}, {{
+  exports: structMod,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return __realLifetime;
+    throw new Error('unexpected standalone struct require: ' + id);
+  }},
+}});
+
+// --- 1. CollectionInput::Vector (own_fn == None) releases intermediate handle on success & throw ---
+const probe = new consumerMod.IVectorInputReleaseProbe({{}});
+probe.takeVector(['a', 'b']);
+probe.takeView([1, 2, 3]);
+probe.takeIterable(['x']);
+assert.equal(createdVectors.length, 3);
+for (const v of createdVectors) {{
+  assert.equal(v.released, 1, 'intermediate createVector handle must be released once on success');
+}}
+
+throwOnCast = true;
+try {{
+  assert.throws(() => probe.takeVector(['boom']), /cast-boom/);
+  assert.equal(createdVectors.length, 4);
+  assert.equal(createdVectors[3].released, 1, 'intermediate createVector handle must be released when cast throws');
+}} finally {{
+  throwOnCast = false;
+}}
+
+// --- 2. struct_field_setter for IReference<T> releases newly allocated temporaries only ---
+createdValues.length = 0;
+createdStructs.length = 0;
+const packedNative = structMod.packProgressSnapshot({{
+  totalBytesToSend: 100n,
+  totalBytesToReceive: null,
+  anchor: {{ x: 1.5, y: 2.5 }},
+}});
+// Inner Point struct was released; outer ProgressSnapshot struct is returned live.
+assert.equal(createdStructs.length, 2);
+assert.equal(createdStructs[0].released, 0, 'outer returned struct must stay live');
+assert.equal(createdStructs[1].released, 1, 'temporary nested Point struct must be released');
+// Every temporary value (u64 payload, boxed u64, nullValue, Point structVal, boxed Point) released once!
+assert.equal(createdValues.length, 5);
+for (const v of createdValues) {{
+  assert.equal(v.released, 1, 'temporary handle ' + v.tag + ' must be released once');
+}}
+packedNative.release();
+
+// Caller-owned DynWinRtValue and IReference_* wrapper (._obj) must NEVER be released.
+createdValues.length = 0;
+createdStructs.length = 0;
+const callerRaw = new DynWinRtValue('caller-raw', false);
+const callerWrappedInner = new DynWinRtValue('caller-wrapped', false);
+let objGetterReads = 0;
+const callerWrapper = {{
+  get _obj() {{
+    objGetterReads++;
+    return callerWrappedInner;
+  }},
+}};
+const packedBorrowed = structMod.packProgressSnapshot({{
+  totalBytesToSend: callerRaw,
+  totalBytesToReceive: callerWrapper,
+  anchor: undefined,
+}});
+assert.equal(packedBorrowed.fields.get(0), callerRaw);
+assert.equal(packedBorrowed.fields.get(1), callerWrappedInner);
+assert.equal(objGetterReads, 1, '_obj getter must be read exactly once');
+assert.equal(callerRaw.released, 0, 'caller-owned DynWinRtValue must not be released');
+assert.equal(callerWrappedInner.released, 0, 'caller-owned wrapper._obj must not be released');
+assert.equal(createdValues.length, 1, 'only undefined -> nullValue() allocates a temporary');
+assert.equal(createdValues[0].released, 1, 'temporary nullValue() must be released');
+packedBorrowed.release();
+
+// When setObject throws, newly boxed temporary AND outer struct are both released,
+// while an already-set caller-owned DynWinRtValue remains untouched.
+createdValues.length = 0;
+createdStructs.length = 0;
+throwOnSetObjectIndex = 1;
+try {{
+  assert.throws(
+    () => structMod.packProgressSnapshot({{
+      totalBytesToSend: callerRaw,
+      totalBytesToReceive: 200n,
+      anchor: null,
+    }}),
+    /setObject-boom-1/,
+  );
+  assert.equal(callerRaw.released, 0, 'caller-owned value must stay untouched on later field error');
+  assert.equal(createdStructs.length, 1);
+  assert.equal(createdStructs[0].released, 1, 'outer struct must be released on setObject throw');
+  assert.equal(createdValues.length, 2, 'u64 payload + boxed ref allocated before throw');
+  for (const v of createdValues) {{
+    assert.equal(v.released, 1, 'temporary handle ' + v.tag + ' must be released on setObject throw');
+  }}
+}} finally {{
+  throwOnSetObjectIndex = -1;
+}}
+"#,
+        serde_json::to_string(&consumer_js).unwrap(),
+        serde_json::to_string(&struct_js).unwrap(),
     ));
 }

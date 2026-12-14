@@ -172,7 +172,13 @@ fn synthetic_ireference_point_field_uses_native_optional_projection() {
         "{js}"
     );
     assert!(
-        js.contains("s.setObject(0, ((value) => value == null ? DynWinRtValue.nullValue()"),
+        js.contains(
+            "{ const _owned = []; const _own = (w) => (_owned.push(w), w); try { s.setObject(0, ((value) => value == null ? _own(DynWinRtValue.nullValue())"
+        ),
+        "{js}"
+    );
+    assert!(
+        js.contains("finally { for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }"),
         "{js}"
     );
     assert!(

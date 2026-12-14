@@ -131,8 +131,14 @@ struct JsPreparedIo {
   pending: JsPendingIo,
 }
 
+enum OverlappedOpState {
+  Prepared(JsPreparedIo),
+  Started,
+  CancelledBeforeStart,
+}
+
 pub struct DynWin32OverlappedOperation {
-  task: Option<JsPreparedIo>,
+  state: RefCell<OverlappedOpState>,
   cancellation: IoCancellation,
 }
 
@@ -144,14 +150,35 @@ boundary::carrier!(
 
 impl DynWin32OverlappedOperation {
   pub fn cancel(&self) {
+    let dropped_prepared = {
+      let mut state = self.state.borrow_mut();
+      if matches!(*state, OverlappedOpState::Prepared(_)) {
+        Some(std::mem::replace(
+          &mut *state,
+          OverlappedOpState::CancelledBeforeStart,
+        ))
+      } else {
+        None
+      }
+    };
+    drop(dropped_prepared);
     self.cancellation.cancel();
   }
 
   pub fn start(&mut self, callback: Function<'static, (), ()>) -> napi::Result<()> {
-    let task = self
-      .task
-      .take()
-      .ok_or_else(|| napi::Error::from_reason("OVERLAPPED operation was already started"))?;
+    let state = self.state.get_mut();
+    let task = match std::mem::replace(state, OverlappedOpState::Started) {
+      OverlappedOpState::Prepared(task) => task,
+      OverlappedOpState::Started => {
+        return Err(napi::Error::from_reason(
+          "OVERLAPPED operation was already started",
+        ));
+      }
+      OverlappedOpState::CancelledBeforeStart => {
+        *state = OverlappedOpState::CancelledBeforeStart;
+        return Err(napi::Error::from_reason("OVERLAPPED operation was aborted"));
+      }
+    };
     let env = callback.value().env;
     if task.pending.buffer.env() != env {
       return Err(napi::Error::from_reason(
@@ -233,12 +260,12 @@ pub(super) fn prepare(
   .map_err(|error| napi::Error::from_reason(error.to_string()))?;
   let cancellation = native.cancellation();
   Ok(DynWin32OverlappedOperation {
-    task: Some(JsPreparedIo {
+    state: RefCell::new(OverlappedOpState::Prepared(JsPreparedIo {
       native,
       pending: JsPendingIo {
         buffer: RetainedBuffer::new(buffer, env),
       },
-    }),
+    })),
     cancellation,
   })
 }
@@ -388,5 +415,70 @@ mod tests {
     PENDING.with(|entries| entries.borrow_mut().insert(id, pending()));
     assert!(take_pending(id).is_some());
     assert!(take_pending(id).is_none());
+  }
+
+  #[test]
+  fn cancel_before_start_releases_resource_lease_and_capacity_immediately() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
+
+    struct TempFile(std::path::PathBuf);
+    impl Drop for TempFile {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+      }
+    }
+
+    let path = TempFile(std::env::temp_dir().join(format!(
+      "dynwinrt-js-win32-io-cancel-{}-{}.bin",
+      std::process::id(),
+      NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed),
+    )));
+    std::fs::write(&path.0, b"abc").unwrap();
+    let file = std::fs::OpenOptions::new()
+      .read(true)
+      .custom_flags(FILE_FLAG_OVERLAPPED.0)
+      .open(&path.0)
+      .unwrap();
+    let resource = unsafe {
+      dynwinrt::win32::OwnedResource::adopt(
+        file.into_raw_handle() as usize,
+        dynwinrt::win32::Cleanup::CloseHandle,
+      )
+    }
+    .unwrap();
+
+    let runtime = IocpRuntime::shared().unwrap();
+    let before_ops = runtime.capacity_usage().operations;
+    let native = runtime.prepare_read(&resource, 3, 0).unwrap();
+    let cancellation = native.cancellation();
+    let op = DynWin32OverlappedOperation {
+      state: RefCell::new(OverlappedOpState::Prepared(JsPreparedIo {
+        native,
+        pending: pending(),
+      })),
+      cancellation,
+    };
+
+    assert!(resource.has_async_leases());
+    assert!(runtime.capacity_usage().operations > before_ops);
+
+    op.cancel();
+    assert!(matches!(
+      *op.state.borrow(),
+      OverlappedOpState::CancelledBeforeStart
+    ));
+    assert!(!resource.has_async_leases());
+    assert_eq!(runtime.capacity_usage().operations, before_ops);
+
+    // Repeated cancel is idempotent and closing the resource succeeds immediately.
+    op.cancel();
+    assert!(matches!(
+      *op.state.borrow(),
+      OverlappedOpState::CancelledBeforeStart
+    ));
+    resource.close().unwrap();
+    assert!(resource.is_closed());
   }
 }
