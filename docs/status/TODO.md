@@ -26,17 +26,14 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       small integers, enums, structs, HSTRING ownership, and nullable object
       references on x64 and i686.
 
-- [ ] **Panic-free WinRT collection entrypoints**. Several internal
-  `extern "system"` implementations still assume Windows supplied valid
-  pointers:
-  - `com_to_usize` / `com_usize_addref_out` and array clone/read paths use
-    `IUnknown::from_raw_borrowed(...).unwrap()` after a non-null check;
-  - generated `IInspectable` stubs still write through output pointers without
-    validating them; and
-  - vector/map/iterator methods still have output writes whose `E_POINTER`
-    coverage must be audited method by method.
-
-  Fix pattern: at every COM ABI entry, validate each out-pointer against null and return `E_POINTER`; convert `.unwrap()` on incoming COM pointers to `Result` + `E_UNEXPECTED`.
+- [x] **Panic-free WinRT collection entrypoints**. Every internal
+      `extern "system"` COM vtable entrypoint across `vector.rs`, `map.rs`,
+      and generated `IInspectable` stubs validates `this` and required/output
+      pointers before dereferencing or mutating state, returning `E_POINTER`
+      without panicking; `com_helpers.rs`, `collection_element.rs`, `map.rs`,
+      and `array.rs` replace COM-pointer `.unwrap()` calls with checked
+      `Result` errors and partial-failure rollback (see
+      [WinRT dynamic collection producers](../architecture/winrt-collections.md)).
 
 - [x] **JS 64-bit integer round trips**. Scalar, array, and struct-field
       boundaries accept range-checked `bigint` or safe integers. Array outputs
@@ -54,10 +51,12 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       validate type, numeric range, and nested struct identity before entering
       core accessors.
 
-- [ ] **Codegen: `extract_iid` silently zero-fills malformed GuidAttribute**.
-      `extract_u8`/`extract_u16`/`extract_u32` return `0` for a mismatched
-      metadata value, producing a plausible-but-wrong IID. Treat a malformed
-      attribute as a hard error or empty IID.
+- [x] **Codegen: `extract_iid` fails closed on malformed `GuidAttribute`**.
+      WinMD `#Blob`/table preflight and raw `GuidAttribute` decoding require
+      exact positional arity (`11`), exact `(U32, U16, U16, U8 x 8)` types,
+      zero named arguments, and consistent duplicate rows, returning a
+      contextual error instead of zero-filling or panicking while preserving
+      `Ok(None)` for unattributed types.
 
 - [x] **Codegen: project concrete generic ancestor interfaces**. Inherited generic
       interfaces are resolved with their concrete arguments, deduplicated by full
@@ -69,18 +68,34 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
   Python control subclasses by arbitrary qualified names and preserves native
   overrides/identity. OS activation remains deliberately outside this boundary.
 
-- [ ] **Codegen: default-interface lookup returns first hit**.
-      `find_default_interface_type` returns the first `DefaultAttribute` it
-      resolves. Validate that malformed metadata cannot expose multiple
-      conflicting defaults, or fail loudly.
+- [x] **Codegen: default-interface lookup fails closed on conflicting or
+      broken `DefaultAttribute`**. Default-interface discovery across WinRT
+      and Classic COM metadata decodes `[Default]` targets with a fallible
+      bounded `TypeSpec` reader and rejects conflicting defaults,
+      non-interface targets, wrong generic arity, missing IIDs, and
+      unresolved recursive generic arguments with contextual errors instead
+      of picking the first hit or falling back silently.
 
-- [ ] **Codegen: snapshot coverage too narrow**. Python snapshots now cover
-  `Windows.Foundation.Uri` and the method-rich
-  `Windows.Storage.Streams.DataWriter`, but event-heavy types, parameterized
-  interfaces, and inherited-interface flattening still need dedicated
-  snapshots.
+- [x] **Codegen: Python snapshot coverage**. Deterministic `.py` and `.pyi`
+      snapshots cover `Windows.Foundation.Uri`,
+      `Windows.Storage.Streams.DataWriter`,
+      `Windows.Foundation.Collections.StringMap` (parameterized generic
+      interfaces, collection mixins, observable map events),
+      `Windows.Devices.Enumeration.DeviceWatcher` (event-heavy
+      `TypedEventHandler` / `EventRegistrationToken` projection), and
+      `Windows.UI.Composition.CompositionColorBrush` (multi-level
+      inherited-interface flattening).
 
-- [ ] **Rust: map key semantics under-specified**. `crates/dynwinrt/src/map.rs:79-120` — pointer identity is the default, with an ad-hoc string extraction path for `IPropertyValue`. Define one contract (identity vs value equality) and enforce it explicitly.
+- [x] **Rust: unified WinRT collection & map key equality contract**.
+      Typed collections (`create_vector_from_values` /
+      `create_map_from_values`) enforce one explicit `EqFieldOp` contract:
+      `HSTRING` content equality, canonical COM `IUnknown` identity plus
+      boxed `IPropertyValue` string equivalence (resolved eagerly outside
+      collection mutexes with same-thread reentrancy guards), numeric
+      `f32`/`f64` equality, and padding-ignoring struct comparison;
+      metadata-free unsafe `create_vector`/`create_map` stay strictly on raw
+      pointer identity (see
+      [WinRT dynamic collection producers](../architecture/winrt-collections.md)).
 
 - [x] **JS: same-thread delegate N-API status handling**. Global lookup,
       callback invocation, exception inspection/clearing, fatal exception
@@ -151,13 +166,15 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       raw environment lifetime.
 
 - [ ] **Python binding follow-ups**. Remaining work is tracked in
-      `PYTHON_CHECKLIST.md`: WinApp CLI integration, consolidated
-      troubleshooting, native ARM64 WinUI E2E, zero-copy buffers, and diagnostics.
+      `PYTHON_CHECKLIST.md`: WinApp CLI integration, native ARM64 WinUI E2E,
+      zero-copy buffers, and diagnostics.
 
-- [ ] **Consolidate troubleshooting docs**. Apartment, bootstrap, package
-      identity, architecture, and capability guidance exists across the root,
-      Python, Node dev-mode, and sample READMEs; add one indexed troubleshooting
-      guide instead of duplicating it further.
+- [x] **Consolidate troubleshooting docs**. Added one indexed
+      [troubleshooting guide](../guides/troubleshooting.md) covering metadata
+      discovery and pinned Win32Metadata, COM/WinRT apartments and UI
+      threads, Windows App SDK bootstrap and package identity, architecture
+      and wheel compatibility, and fail-closed domain boundaries, with
+      cross-links from the root, JS, Python, and sample READMEs.
 
 ## Completed
 
