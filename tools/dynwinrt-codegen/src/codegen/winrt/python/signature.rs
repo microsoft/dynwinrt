@@ -1267,8 +1267,11 @@ pub(crate) fn py_type_guard(
             )
         ),
         TypeMeta::Enum { .. } => py_exact_int_guard(name),
+        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => format!(
+            "isinstance({name}, (DynWinRTArray, bytes, bytearray, memoryview, Sequence)) and not isinstance({name}, str)"
+        ),
         TypeMeta::Array(_) => format!(
-            "isinstance({name}, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance({name}, str)"
+            "isinstance({name}, (DynWinRTArray, Sequence)) and not isinstance({name}, (str, bytes, bytearray, memoryview))"
         ),
         typ if foundation_type(typ) == Some(FoundationType::DateTime) => {
             format!("isinstance({name}, datetime)")
@@ -1976,5 +1979,34 @@ mod tests {
             ),
             "isinstance(value, int) and not isinstance(value, bool) and not isinstance(value, __import__('enum').Enum)"
         );
+    }
+
+    #[test]
+    fn python_array_overload_guards_distinguish_u8_buffers_from_other_arrays() {
+        let context = PythonProjectionContext::default();
+        assert_eq!(
+            py_type_guard("value", &TypeMeta::Array(Box::new(TypeMeta::U8)), &context),
+            "isinstance(value, (DynWinRTArray, bytes, bytearray, memoryview, Sequence)) and not isinstance(value, str)"
+        );
+        for inner in [
+            TypeMeta::String,
+            TypeMeta::I32,
+            TypeMeta::U16,
+            TypeMeta::Enum {
+                namespace: "Contoso".into(),
+                name: "ByteEnum".into(),
+                underlying: Box::new(TypeMeta::U8),
+                members: Vec::new(),
+                is_flags: false,
+                doc: None,
+                deprecated: None,
+            },
+        ] {
+            assert_eq!(
+                py_type_guard("value", &TypeMeta::Array(Box::new(inner.clone())), &context),
+                "isinstance(value, (DynWinRTArray, Sequence)) and not isinstance(value, (str, bytes, bytearray, memoryview))",
+                "unexpected guard for Array({inner:?})"
+            );
+        }
     }
 }
