@@ -2244,6 +2244,7 @@ mod tests {
             return;
         }
         let class = crate::meta::parse_class(WINMD, "Windows.System.Threading", "ThreadPool")
+            .unwrap()
             .expect("ThreadPool metadata");
         assert_eq!(
             class_abi_name_exceptions(&class),
@@ -2744,11 +2745,13 @@ mod tests {
             );
             identities.extend(
                 meta::parse_interfaces(winmd, namespace)
+                    .unwrap()
                     .into_iter()
                     .map(|interface| interface.type_identity()),
             );
             identities.extend(
                 meta::parse_namespace(winmd, namespace)
+                    .unwrap()
                     .into_iter()
                     .map(|class| {
                         crate::types::TypeIdentity::named(
@@ -2766,7 +2769,7 @@ mod tests {
         let mut compatibility_fallbacks = BTreeSet::new();
         let mut interface_fallbacks = BTreeSet::new();
         for namespace in namespaces {
-            for class in meta::parse_namespace(winmd, &namespace) {
+            for class in meta::parse_namespace(winmd, &namespace).unwrap() {
                 let statics = class
                     .factory_interfaces
                     .iter()
@@ -2801,7 +2804,7 @@ mod tests {
                     bool_shadows += count.1;
                 }
             }
-            for interface in meta::parse_interfaces(winmd, &namespace) {
+            for interface in meta::parse_interfaces(winmd, &namespace).unwrap() {
                 if !interface.is_delegate() {
                     let interface_plan = interface_member_plan(&interface, &context);
                     interface_fallbacks.extend(

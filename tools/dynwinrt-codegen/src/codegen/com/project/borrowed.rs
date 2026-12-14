@@ -120,7 +120,9 @@ mod tests {
                 vec!["readCopy", "replaceCopy"],
             ),
         ] {
-            let metadata = parse_com_interface(&paths, namespace, name).unwrap();
+            let metadata = parse_com_interface(&paths, namespace, name)
+                .unwrap()
+                .unwrap();
             let output = generate_com_interface_files(&metadata, &paths).unwrap();
             compare_public_baseline(name, &output.dts);
             for method in public_methods {
@@ -161,7 +163,9 @@ mod tests {
             assert!(!rendered.js.contains("asPointerBigint"));
         }
         for name in ["IAudioClient", "IAudioClient2", "IAudioClient3"] {
-            let metadata = parse_com_interface(&paths, evidence::AUDIO, name).unwrap();
+            let metadata = parse_com_interface(&paths, evidence::AUDIO, name)
+                .unwrap()
+                .unwrap();
             let projected = super::super::project_com_interface(&metadata, &paths).unwrap();
             assert!(projected.borrowed_storage.as_ref().unwrap().copy.is_none());
             assert_eq!(
@@ -182,7 +186,9 @@ mod tests {
             assert!(output.dts.contains("getMixFormat("));
         }
         for name in ["IMF2DBuffer", "IMF2DBuffer2"] {
-            let metadata = parse_com_interface(&paths, evidence::MF, name).unwrap();
+            let metadata = parse_com_interface(&paths, evidence::MF, name)
+                .unwrap()
+                .unwrap();
             assert!(generate_com_interface_files(&metadata, &paths).is_err());
         }
     }
@@ -200,6 +206,7 @@ mod tests {
             evidence::AUDIO,
             "IAudioRenderClient",
         )
+        .unwrap()
         .expect("parse IAudioRenderClient from ComMetadataSession");
 
         // Root parse, transitive dependency lookup (IAudioClient), and pinned SHA-256

@@ -1657,6 +1657,7 @@ mod tests {
             "Windows.UI.Xaml",
             "ResourceDictionary",
         )
+        .unwrap()
         .expect("stock ResourceDictionary metadata");
         let native = overloaded_method("Lookup2", 6, TypeMeta::I32);
         class

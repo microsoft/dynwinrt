@@ -135,6 +135,7 @@ fn parse_classes(custom: &Path, windows_winmd: &Path) -> Vec<ClassMeta> {
         .into_iter()
         .map(|namespace| {
             meta::parse_class(&metadata_set(custom, windows_winmd), namespace, COLLIDING)
+                .unwrap()
                 .unwrap_or_else(|| panic!("parse {namespace}.{COLLIDING}"))
         })
         .collect()

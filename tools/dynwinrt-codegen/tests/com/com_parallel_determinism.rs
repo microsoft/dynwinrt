@@ -201,8 +201,8 @@ fn synthetic_com_parallel_js_and_python_projection_is_byte_identical_to_serial()
     let (serial_session, _) = ComMetadataSession::from_single_bytes(bytes.clone()).unwrap();
     let (parallel_session, _) = ComMetadataSession::from_single_bytes(bytes).unwrap();
 
-    let serial_all = parse_all_com_interfaces_with_com_session(&serial_session);
-    let parallel_all = parse_all_com_interfaces_with_com_session(&parallel_session);
+    let serial_all = parse_all_com_interfaces_with_com_session(&serial_session).unwrap();
+    let parallel_all = parse_all_com_interfaces_with_com_session(&parallel_session).unwrap();
     assert_eq!(serial_all.len(), parallel_all.len());
     let safe_ifaces: Vec<_> = serial_all
         .iter()
@@ -349,6 +349,7 @@ fn real_win32_com_parallel_js_and_python_projection_matches_serial_byte_for_byte
         .iter()
         .map(|(ns, name)| {
             com_metadata::parse_com_interface_with_com_session(&serial_session, ns, name)
+                .unwrap()
                 .unwrap_or_else(|| panic!("missing {ns}.{name}"))
         })
         .collect();

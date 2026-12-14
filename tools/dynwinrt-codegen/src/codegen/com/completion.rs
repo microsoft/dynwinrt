@@ -162,7 +162,7 @@ fn project(facts: &AudioCompletionFacts) -> Result<ProjectedNativeCompletion, St
 }
 
 pub fn generate_audio_completion_files(winmd_paths: &str) -> Result<ComGeneratedOutput, String> {
-    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    let session = crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
     generate_audio_completion_files_with_session(winmd_paths, &session)
 }
@@ -199,7 +199,7 @@ pub fn generate_audio_completion_files_with_session(
 pub fn generate_py_audio_completion_files(
     winmd_paths: &str,
 ) -> Result<PyComGeneratedOutput, String> {
-    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    let session = crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
     generate_py_audio_completion_files_with_session(winmd_paths, &session)
 }

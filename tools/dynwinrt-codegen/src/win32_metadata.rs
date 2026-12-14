@@ -175,6 +175,10 @@ struct MetadataContext {
     type_hashes: RefCell<HashMap<(String, String), String>>,
 }
 
+pub(crate) fn validate_winmd_bytes(bytes: &[u8]) -> Result<(), String> {
+    parse_pe_metadata_info(bytes).map(|_| ())
+}
+
 /// Validates PE section-backed CLR metadata directory bounds, stream headers,
 /// and exact cumulative `#~` table extents before `windows-metadata` parses
 /// the image, returning table counts and `Module`/`Assembly`/`AssemblyRef`
@@ -253,6 +257,177 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             .ok_or_else(|| "win32.metadata: #Blob entry length overflow".to_string())?;
         tail.get(header_len..end)
             .ok_or_else(|| "win32.metadata: #Blob entry extends beyond #Blob heap".to_string())
+    }
+    fn read_compressed_u32(bytes: &[u8], cursor: &mut usize) -> Result<usize, String> {
+        let tail = bytes.get(*cursor..).ok_or_else(|| {
+            "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+        })?;
+        let &b0 = tail.first().ok_or_else(|| {
+            "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+        })?;
+        let (value, len) = if (b0 & 0x80) == 0 {
+            (usize::from(b0), 1usize)
+        } else if (b0 & 0xC0) == 0x80 {
+            let &b1 = tail.get(1).ok_or_else(|| {
+                "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+            })?;
+            (((usize::from(b0 & 0x3F)) << 8) | usize::from(b1), 2usize)
+        } else if (b0 & 0xE0) == 0xC0 {
+            let slice = tail.get(1..4).ok_or_else(|| {
+                "win32.metadata: truncated compressed uint in TypeSpec.Signature".to_string()
+            })?;
+            (
+                ((usize::from(b0 & 0x1F)) << 24)
+                    | (usize::from(slice[0]) << 16)
+                    | (usize::from(slice[1]) << 8)
+                    | usize::from(slice[2]),
+                4usize,
+            )
+        } else {
+            return Err(
+                "win32.metadata: invalid compressed uint prefix in TypeSpec.Signature".into(),
+            );
+        };
+        *cursor += len;
+        Ok(value)
+    }
+    fn validate_type_def_or_ref(
+        code: usize,
+        row_counts: &[usize; 64],
+        allow_type_spec: bool,
+        context: &str,
+    ) -> Result<(), String> {
+        let tag = code & 0x3;
+        let rid = code >> 2;
+        let valid = match tag {
+            0 => rid >= 1 && rid <= row_counts[0x02],
+            1 => rid >= 1 && rid <= row_counts[0x01],
+            2 if allow_type_spec => rid >= 1 && rid <= row_counts[0x1B],
+            _ => false,
+        };
+        if !valid {
+            return Err(format!(
+                "win32.metadata: invalid {context} TypeDefOrRef coded index"
+            ));
+        }
+        Ok(())
+    }
+    fn validate_type_code(
+        bytes: &[u8],
+        cursor: &mut usize,
+        row_counts: &[usize; 64],
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("win32.metadata: TypeSpec.Signature nesting exceeds maximum depth".into());
+        }
+        let &tag = bytes
+            .get(*cursor)
+            .ok_or_else(|| "win32.metadata: truncated TypeSpec.Signature".to_string())?;
+        *cursor += 1;
+        match tag {
+            // VOID, BOOLEAN, CHAR, I1..R8, STRING, I, U, OBJECT, AttributeEnum (0x55)
+            0x01..=0x0E | 0x18 | 0x19 | 0x1C | 0x55 => Ok(()),
+            // VALUETYPE, CLASS
+            0x11 | 0x12 => {
+                let code = read_compressed_u32(bytes, cursor)?;
+                validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature")
+            }
+            // VAR (valid on generic TypeDef/InterfaceImpl TypeSpecs such as IVector<T> : IIterable<T>)
+            0x13 => {
+                let _ = read_compressed_u32(bytes, cursor)?;
+                Ok(())
+            }
+            // ARRAY: element_type (read_type_signature), rank==1, num_sizes==1, size, num_lo_bounds<=1 (lo_bound==0)
+            0x14 => {
+                validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
+                let rank = read_compressed_u32(bytes, cursor)?;
+                if rank != 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY rank {rank} in TypeSpec.Signature"
+                    ));
+                }
+                let num_sizes = read_compressed_u32(bytes, cursor)?;
+                if num_sizes != 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY num_sizes {num_sizes} in TypeSpec.Signature"
+                    ));
+                }
+                let _size = read_compressed_u32(bytes, cursor)?;
+                let num_lo_bounds = read_compressed_u32(bytes, cursor)?;
+                if num_lo_bounds > 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY num_lo_bounds {num_lo_bounds} in TypeSpec.Signature"
+                    ));
+                }
+                if num_lo_bounds == 1 {
+                    let lo_bound = read_compressed_u32(bytes, cursor)?;
+                    if lo_bound != 0 {
+                        return Err(format!(
+                            "win32.metadata: unsupported ARRAY lo_bound {lo_bound} in TypeSpec.Signature"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            // GENERICINST: (VALUETYPE|CLASS) TypeDefOrRef(TypeDef|TypeRef) arg_count args (read_type_code)...
+            0x15 => {
+                let &kind = bytes.get(*cursor).ok_or_else(|| {
+                    "win32.metadata: truncated GENERICINST in TypeSpec.Signature".to_string()
+                })?;
+                *cursor += 1;
+                if !matches!(kind, 0x11 | 0x12) {
+                    return Err(
+                        "win32.metadata: invalid GENERICINST kind in TypeSpec.Signature".into(),
+                    );
+                }
+                let code = read_compressed_u32(bytes, cursor)?;
+                validate_type_def_or_ref(
+                    code,
+                    row_counts,
+                    false,
+                    "TypeSpec.Signature GENERICINST",
+                )?;
+                let arg_count = read_compressed_u32(bytes, cursor)?;
+                for _ in 0..arg_count {
+                    validate_type_code(bytes, cursor, row_counts, depth + 1)?;
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "win32.metadata: unsupported element type 0x{other:02x} in TypeSpec.Signature"
+            )),
+        }
+    }
+    // Mirrors `windows_metadata::reader::Blob::read_type_signature` (used inside `ELEMENT_TYPE_ARRAY`).
+    fn validate_type_signature(
+        bytes: &[u8],
+        cursor: &mut usize,
+        row_counts: &[usize; 64],
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 64 {
+            return Err("win32.metadata: TypeSpec.Signature nesting exceeds maximum depth".into());
+        }
+        while matches!(bytes.get(*cursor), Some(0x1F | 0x20)) {
+            *cursor += 1;
+            let code = read_compressed_u32(bytes, cursor)?;
+            validate_type_def_or_ref(code, row_counts, false, "TypeSpec.Signature modifier")?;
+        }
+        if bytes.get(*cursor) == Some(&0x10) {
+            *cursor += 1;
+        }
+        if bytes.get(*cursor) == Some(&0x01) {
+            *cursor += 1;
+            return Ok(());
+        }
+        if bytes.get(*cursor) == Some(&0x1D) {
+            *cursor += 1;
+        }
+        while bytes.get(*cursor) == Some(&0x0F) {
+            *cursor += 1;
+        }
+        validate_type_code(bytes, cursor, row_counts, depth + 1)
     }
     let read_blob = |heap: &[u8], offset: usize| -> Result<Vec<u8>, String> {
         blob_slice(heap, offset).map(<[u8]>::to_vec)
@@ -634,9 +809,13 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let mut type_ref_table: Option<(usize, usize)> = None;
     let mut type_def_table: Option<(usize, usize)> = None;
     let mut field_table: Option<(usize, usize)> = None;
+    let mut method_def_table: Option<(usize, usize)> = None;
+    let mut interface_impl_table: Option<(usize, usize)> = None;
+    let mut member_ref_table: Option<(usize, usize)> = None;
     let mut constant_table: Option<(usize, usize)> = None;
     let mut custom_attribute_table: Option<(usize, usize)> = None;
     let mut module_ref_table: Option<(usize, usize)> = None;
+    let mut type_spec_table: Option<(usize, usize)> = None;
     let mut assembly_table: Option<(usize, usize)> = None;
     let mut assembly_ref_table: Option<(usize, usize)> = None;
     for (table_id, row_width) in table_specs {
@@ -661,9 +840,13 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             0x01 => type_ref_table = Some((table_cursor, row_width)),
             0x02 => type_def_table = Some((table_cursor, row_width)),
             0x04 => field_table = Some((table_cursor, row_width)),
+            0x06 => method_def_table = Some((table_cursor, row_width)),
+            0x09 => interface_impl_table = Some((table_cursor, row_width)),
+            0x0A => member_ref_table = Some((table_cursor, row_width)),
             0x0B => constant_table = Some((table_cursor, row_width)),
             0x0C => custom_attribute_table = Some((table_cursor, row_width)),
             0x1A => module_ref_table = Some((table_cursor, row_width)),
+            0x1B => type_spec_table = Some((table_cursor, row_width)),
             0x20 => assembly_table = Some((table_cursor, row_width)),
             0x23 => assembly_ref_table = Some((table_cursor, row_width)),
             _ => {}
@@ -757,10 +940,11 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         }
     }
 
-    // Validate all Field.Name/#Blob Field.Signature, Constant.Value, and
-    // CustomAttribute.Value #Blob entries up front so `windows_metadata::File::blob()`
-    // cannot panic on out-of-bounds offsets, truncated compressed lengths, or
-    // entries extending past the #Blob stream.
+    // Validate all Field, MethodDef, MemberRef, Constant, CustomAttribute, and
+    // TypeSpec #Strings/#Blob entries up front so `windows_metadata::File::blob()`
+    // and `Attribute::ctor()` cannot panic on out-of-bounds offsets, reserved
+    // compressed-length prefixes (0xE0..=0xFF), truncated lengths, or payloads
+    // extending past the #Blob stream.
     if let (Some((offset, width)), Some(strings), Some(blobs)) =
         (field_table, strings_heap, blobs_heap)
     {
@@ -770,6 +954,36 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 .ok_or_else(|| err("truncated Field.Name index"))?;
             let sig_idx = read_index(tables, row_offset + 2 + string_index_size, blob_index_size)
                 .ok_or_else(|| err("truncated Field.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (method_def_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x06] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 8, string_index_size)
+                .ok_or_else(|| err("truncated MethodDef.Name index"))?;
+            let sig_idx = read_index(tables, row_offset + 8 + string_index_size, blob_index_size)
+                .ok_or_else(|| err("truncated MethodDef.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (member_ref_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x0A] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + member_ref_parent, string_index_size)
+                .ok_or_else(|| err("truncated MemberRef.Name index"))?;
+            let sig_idx = read_index(
+                tables,
+                row_offset + member_ref_parent + string_index_size,
+                blob_index_size,
+            )
+            .ok_or_else(|| err("truncated MemberRef.Signature index"))?;
             let _ = read_cstr(strings, name_idx)?;
             let _ = blob_slice(blobs, sig_idx)?;
         }
@@ -785,6 +999,22 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     if let (Some((offset, width)), Some(blobs)) = (custom_attribute_table, blobs_heap) {
         for row in 0..row_counts[0x0C] {
             let row_offset = offset + row * width;
+            let ctor_code = read_index(
+                tables,
+                row_offset + has_custom_attribute,
+                custom_attribute_type,
+            )
+            .ok_or_else(|| err("truncated CustomAttribute.Type coded index"))?;
+            let ctor_tag = ctor_code & 0x7;
+            let ctor_rid = ctor_code >> 3;
+            let ctor_valid = match ctor_tag {
+                2 => ctor_rid >= 1 && ctor_rid <= row_counts[0x06],
+                3 => ctor_rid >= 1 && ctor_rid <= row_counts[0x0A],
+                _ => false,
+            };
+            if !ctor_valid {
+                return Err(err("invalid CustomAttribute.Type coded index"));
+            }
             let value_idx = read_index(
                 tables,
                 row_offset + has_custom_attribute + custom_attribute_type,
@@ -792,6 +1022,36 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             )
             .ok_or_else(|| err("truncated CustomAttribute.Value index"))?;
             let _ = blob_slice(blobs, value_idx)?;
+        }
+    }
+    if let Some((offset, width)) = interface_impl_table {
+        let class_idx_size = idx(0x02);
+        for row in 0..row_counts[0x09] {
+            let row_offset = offset + row * width;
+            let class_rid = read_index(tables, row_offset, class_idx_size)
+                .ok_or_else(|| err("truncated InterfaceImpl.Class index"))?;
+            if class_rid < 1 || class_rid > row_counts[0x02] {
+                return Err(err("invalid InterfaceImpl.Class index"));
+            }
+            let iface_code = read_index(tables, row_offset + class_idx_size, type_def_or_ref)
+                .ok_or_else(|| err("truncated InterfaceImpl.Interface coded index"))?;
+            validate_type_def_or_ref(iface_code, &row_counts, true, "InterfaceImpl.Interface")?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (type_spec_table, blobs_heap) {
+        for row in 0..row_counts[0x1B] {
+            let row_offset = offset + row * width;
+            let sig_idx = read_index(tables, row_offset, blob_index_size)
+                .ok_or_else(|| err("truncated TypeSpec.Signature index"))?;
+            let sig_bytes = blob_slice(blobs, sig_idx)?;
+            if sig_bytes.is_empty() {
+                return Err(err("empty TypeSpec.Signature blob"));
+            }
+            let mut cursor = 0usize;
+            validate_type_code(sig_bytes, &mut cursor, &row_counts, 0)?;
+            if cursor != sig_bytes.len() {
+                return Err(err("trailing bytes in TypeSpec.Signature blob"));
+            }
         }
     }
 
@@ -2452,8 +2712,13 @@ fn map_named(
     let Some(definition) = index.get(namespace, name).next() else {
         return named(namespace, name, RawNamedKind::Unknown);
     };
-    let iid = crate::meta::extract_iid(&definition);
-    if definition.extends().is_none() && !iid.is_empty() {
+    let iid = match crate::meta::extract_iid(&definition) {
+        Ok(iid) => iid,
+        Err(error) => return raw_base(RawBaseType::Unknown(error)),
+    };
+    if definition.extends().is_none()
+        && let Some(iid) = iid
+    {
         return named(namespace, name, RawNamedKind::ComInterface { iid });
     }
     let Some(extends) = definition.extends() else {

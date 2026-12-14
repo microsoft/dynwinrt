@@ -1261,6 +1261,7 @@ fn metadata(path: &Path) {
 
 fn helper_interface(path: &Path) -> InterfaceMeta {
     meta::parse_interfaces(path.to_str().unwrap(), "Audit")
+        .unwrap()
         .into_iter()
         .find(|interface| interface.name == "IHelpers")
         .unwrap()
@@ -1332,6 +1333,7 @@ fn registration_metadata(path: &Path, initial_collision: bool) -> (InterfaceMeta
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, file.into_stream()).unwrap();
     let interface = meta::parse_interfaces(path.to_str().unwrap(), "Audit")
+        .unwrap()
         .pop()
         .unwrap();
     let structures = interface
@@ -2056,6 +2058,7 @@ fn cross_role_metadata(path: &Path, enum_fields: bool) -> (InterfaceMeta, [TypeM
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, file.into_stream()).unwrap();
     let interface = meta::parse_interfaces(path.to_str().unwrap(), "Audit")
+        .unwrap()
         .pop()
         .unwrap();
     let types = std::array::from_fn(|index| interface.methods[index].return_type.clone().unwrap());
@@ -2640,10 +2643,12 @@ fn python_enum_closed_generic_collision_preserves_projection_and_native_identity
             .pop()
             .unwrap();
         let local = meta::parse_interfaces(winmd.to_str().unwrap(), "Enums")
+            .unwrap()
             .into_iter()
             .find(|interface| interface.name == "IUse")
             .unwrap();
         let foreign = meta::parse_interfaces(winmd.to_str().unwrap(), "Consumers")
+            .unwrap()
             .pop()
             .unwrap();
         let generic_type = local.methods[0].return_type.clone().unwrap();
@@ -2886,8 +2891,8 @@ fn python_class_companion_aliases_preserve_cli_and_standalone_contracts() {
             let winmd = fixture.0.join("metadata").join("Input.winmd");
             class_companion_metadata(&winmd, peer);
             let package = fixture.package();
-            let classes = meta::parse_namespace(winmd.to_str().unwrap(), "Audit");
-            let interfaces = meta::parse_interfaces(winmd.to_str().unwrap(), "Audit");
+            let classes = meta::parse_namespace(winmd.to_str().unwrap(), "Audit").unwrap();
+            let interfaces = meta::parse_interfaces(winmd.to_str().unwrap(), "Audit").unwrap();
             assert_eq!(classes.len(), 2);
             assert!(
                 classes
@@ -3255,7 +3260,9 @@ fn python_inline_struct_companions_share_declarations_defaults_and_native_conver
             let package = fixture.package();
             let winmd = fixture.0.join("metadata").join("Input.winmd");
             inline_struct_companion_metadata(&winmd, leaf);
-            let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget").unwrap();
+            let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget")
+                .unwrap()
+                .unwrap();
             let interface = class.default_interface.as_ref().unwrap();
             let structs = python::package_structs(std::slice::from_ref(&class), &[]);
             assert_eq!(structs.len(), 2);
@@ -3455,7 +3462,9 @@ fn object_input_helper_consumers(packaged: bool) {
             let package = fixture.package();
             let winmd = fixture.0.join("metadata").join("Input.winmd");
             object_input_metadata(&winmd, leaf, occupied_alias);
-            let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget").unwrap();
+            let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget")
+                .unwrap()
+                .unwrap();
             let interface = class.default_interface.as_ref().unwrap();
             let structs = python::package_structs(std::slice::from_ref(&class), &[]);
             assert_eq!(structs.len(), if occupied_alias { 3 } else { 2 });

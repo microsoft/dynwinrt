@@ -20,7 +20,9 @@ fn sdk_color_palette_resources_projects_inherited_generic_map_interfaces() {
         return;
     }
 
-    let class = parse_class(WINDOWS_WINMD, "Windows.UI.Xaml", "ColorPaletteResources").unwrap();
+    let class = parse_class(WINDOWS_WINMD, "Windows.UI.Xaml", "ColorPaletteResources")
+        .unwrap()
+        .unwrap();
     assert_eq!(
         class
             .ancestor_classes

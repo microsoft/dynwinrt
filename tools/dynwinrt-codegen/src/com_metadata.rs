@@ -627,7 +627,7 @@ struct ComParseCaches {
     raw_named_types: RwLock<HashMap<RowKey, RawComType>>,
     com_named_types: RwLock<HashMap<RowKey, TypeMeta>>,
     com_enums: RwLock<HashMap<RowKey, Option<ComEnumMeta>>>,
-    iids: RwLock<HashMap<RowKey, String>>,
+    iids: RwLock<HashMap<RowKey, Result<Option<String>, String>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -691,9 +691,11 @@ pub struct ComMetadataSession {
     files: OnceLock<Vec<ComSessionFile>>,
     by_namespace: OnceLock<HashMap<String, Vec<RowKey>>>,
     caches: ComParseCaches,
-    runtime_class_default_iids: OnceLock<HashMap<String, Option<(String, String, String)>>>,
+    runtime_class_default_iids:
+        OnceLock<Result<HashMap<String, Option<(String, String, String)>>, String>>,
     sdk_winmd_index: OnceLock<Option<reader::Index>>,
-    sdk_runtime_class_default_iids: OnceLock<HashMap<String, Option<(String, String, String)>>>,
+    sdk_runtime_class_default_iids:
+        OnceLock<Result<HashMap<String, Option<(String, String, String)>>, String>>,
 }
 
 const _: fn() = || {
@@ -703,13 +705,17 @@ const _: fn() = || {
 
 impl ComMetadataSession {
     pub fn open(winmd_paths: &str) -> Option<Self> {
+        Self::try_open(winmd_paths).ok().flatten()
+    }
+
+    pub fn try_open(winmd_paths: &str) -> Result<Option<Self>, String> {
         let paths: Vec<&str> = winmd_paths
             .split(';')
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .collect();
         if paths.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut seen_keys = std::collections::BTreeSet::new();
         let mut reader_files = Vec::with_capacity(paths.len());
@@ -725,7 +731,15 @@ impl ComMetadataSession {
             if !seen_keys.insert(key) {
                 continue;
             }
-            let bytes = std::fs::read(&canonical).ok()?;
+            let bytes = match std::fs::read(&canonical) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!("Failed to read WinMD file `{path}`: {error}"));
+                }
+            };
+            crate::win32_metadata::validate_winmd_bytes(&bytes)
+                .map_err(|error| format!("Failed to validate WinMD `{path}`: {error}"))?;
             let file_name = canonical
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -734,14 +748,15 @@ impl ComMetadataSession {
             // Retain the exact immutable snapshot bytes for lazy SHA-256
             // provenance without ever re-reading from disk.
             let snapshot_bytes = bytes.clone();
-            let file = reader::File::new(bytes)?;
+            let file = reader::File::new(bytes)
+                .ok_or_else(|| format!("Failed to parse WinMD file `{path}`"))?;
             reader_files.push(file);
             raw_files.push((file_name, snapshot_bytes));
         }
         if reader_files.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             index: reader::Index::new(reader_files),
             raw_files: Mutex::new(Some(raw_files)),
             files: OnceLock::new(),
@@ -750,25 +765,40 @@ impl ComMetadataSession {
             runtime_class_default_iids: OnceLock::new(),
             sdk_winmd_index: OnceLock::new(),
             sdk_runtime_class_default_iids: OnceLock::new(),
-        })
+        }))
     }
 
     pub fn from_single_bytes(bytes: Vec<u8>) -> Option<(Self, String)> {
         Self::from_named_bytes("Windows.Win32.winmd", bytes)
     }
 
+    pub fn try_from_single_bytes(bytes: Vec<u8>) -> Result<(Self, String), String> {
+        Self::try_from_named_bytes("Windows.Win32.winmd", bytes)
+    }
+
     pub fn from_named_bytes(
         file_name: impl Into<String>,
         bytes: Vec<u8>,
     ) -> Option<(Self, String)> {
+        Self::try_from_named_bytes(file_name, bytes).ok()
+    }
+
+    pub fn try_from_named_bytes(
+        file_name: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<(Self, String), String> {
+        let file_name = file_name.into();
+        crate::win32_metadata::validate_winmd_bytes(&bytes)
+            .map_err(|error| format!("Failed to validate WinMD `{file_name}`: {error}"))?;
         let sha256 = format!("{:X}", Sha256::digest(&bytes));
-        let file = reader::File::new(bytes)?;
+        let file = reader::File::new(bytes)
+            .ok_or_else(|| format!("Failed to parse WinMD `{file_name}`"))?;
         let files = OnceLock::new();
         let _ = files.set(vec![ComSessionFile {
-            file_name: file_name.into(),
+            file_name,
             sha256: sha256.clone(),
         }]);
-        Some((
+        Ok((
             Self {
                 index: reader::Index::new(vec![file]),
                 raw_files: Mutex::new(None),
@@ -837,6 +867,7 @@ impl ComMetadataSession {
                     return None;
                 }
                 let bytes = std::fs::read(&sdk_winmd).ok()?;
+                crate::win32_metadata::validate_winmd_bytes(&bytes).ok()?;
                 let file = reader::File::new(bytes)?;
                 Some(reader::Index::new(vec![file]))
             })
@@ -848,8 +879,10 @@ pub fn parse_com_interface(
     winmd_paths: &str,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
-    let index = crate::meta::load_index(winmd_paths)?;
+) -> Result<Option<ComInterfaceMeta>, String> {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
+        return Ok(None);
+    };
     let caches = ComParseCaches::default();
     parse_com_interface_from_ctx(
         ComParseContext::with_caches(&index, &caches),
@@ -873,17 +906,17 @@ pub fn classify_com_request_with_metadata_session(
     session: &crate::meta::MetadataSession,
     namespace: &str,
     name: &str,
-) -> ComRequestKind {
+) -> Result<ComRequestKind, String> {
     let index = session.index();
     let Some(def) = index.get(namespace, name).next() else {
-        return ComRequestKind::None;
+        return Ok(ComRequestKind::None);
     };
     if def
         .flags()
         .contains(windows_metadata::TypeAttributes::Interface)
     {
         if interface_is_classic_com_candidate(index, namespace, name) {
-            return ComRequestKind::ClassicComInterface;
+            return Ok(ComRequestKind::ClassicComInterface);
         }
         let has_com_base_chain =
             resolve_com_base_chain(namespace, name, |current_namespace, current_name| {
@@ -909,48 +942,52 @@ pub fn classify_com_request_with_metadata_session(
                     .collect::<Option<Vec<_>>>()
             })
             .is_some();
-        return if has_com_base_chain {
+        return Ok(if has_com_base_chain {
             ComRequestKind::NonClassicComInterface
         } else {
             ComRequestKind::None
-        };
+        });
     }
-    if is_com_coclass(&def) {
-        return ComRequestKind::ComCoclass;
+    if is_com_coclass(&def)? {
+        return Ok(ComRequestKind::ComCoclass);
     }
-    ComRequestKind::None
+    Ok(ComRequestKind::None)
 }
 
 pub fn parse_com_interface_with_com_session(
     session: &ComMetadataSession,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
+) -> Result<Option<ComInterfaceMeta>, String> {
     parse_com_interface_from_ctx(session.ctx(), namespace, name)
 }
 
-pub fn parse_all_com_interfaces(winmd_paths: &str) -> Option<Vec<ComInterfaceMeta>> {
-    let index = crate::meta::load_index(winmd_paths)?;
+pub fn parse_all_com_interfaces(
+    winmd_paths: &str,
+) -> Result<Option<Vec<ComInterfaceMeta>>, String> {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
+        return Ok(None);
+    };
     let caches = ComParseCaches::default();
-    Some(parse_all_com_interfaces_from_ctx(
-        ComParseContext::with_caches(&index, &caches),
-    ))
+    parse_all_com_interfaces_from_ctx(ComParseContext::with_caches(&index, &caches)).map(Some)
 }
 
 pub fn parse_all_com_interfaces_with_com_session(
     session: &ComMetadataSession,
-) -> Vec<ComInterfaceMeta> {
+) -> Result<Vec<ComInterfaceMeta>, String> {
     parse_all_com_interfaces_from_ctx(session.ctx())
 }
 
-fn parse_all_com_interfaces_from_ctx(ctx: ComParseContext<'_>) -> Vec<ComInterfaceMeta> {
+fn parse_all_com_interfaces_from_ctx(
+    ctx: ComParseContext<'_>,
+) -> Result<Vec<ComInterfaceMeta>, String> {
     parse_all_com_interfaces_from_ctx_with_workers(ctx, crate::parallel::worker_count(usize::MAX))
 }
 
 fn parse_all_com_interfaces_from_ctx_with_workers(
     ctx: ComParseContext<'_>,
     max_workers: usize,
-) -> Vec<ComInterfaceMeta> {
+) -> Result<Vec<ComInterfaceMeta>, String> {
     // Base interface methods are still memoized lazily on first derived-interface
     // visit (`store_on_miss = true`), while leaf interfaces skip caching/deep-cloning.
     let bulk_ctx = ComParseContext {
@@ -974,15 +1011,19 @@ fn parse_all_com_interfaces_from_ctx_with_workers(
         })
         .collect();
     candidates.sort();
-    crate::parallel::map_indexed_with_init_and_workers(
+    let results = crate::parallel::map_indexed_with_init_and_workers(
         &candidates,
         max_workers,
         || {},
         |(namespace, name)| parse_com_interface_from_ctx(bulk_ctx, namespace, name),
-    )
-    .into_iter()
-    .flatten()
-    .collect()
+    );
+    let mut parsed = Vec::new();
+    for result in results {
+        if let Some(interface) = result? {
+            parsed.push(interface);
+        }
+    }
+    Ok(parsed)
 }
 
 pub fn parse_com_coclass(
@@ -990,7 +1031,7 @@ pub fn parse_com_coclass(
     namespace: &str,
     name: &str,
 ) -> Result<Option<ComCoclassMeta>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
         return Ok(None);
     };
     let caches = ComParseCaches::default();
@@ -1018,15 +1059,17 @@ pub fn parse_com_enum(winmd_paths: &str, namespace: &str, name: &str) -> Option<
 pub fn first_classic_com_interface_in_namespace(
     winmd_paths: &str,
     namespace: &str,
-) -> Option<String> {
-    let session = crate::meta::MetadataSession::open(winmd_paths)?;
+) -> Result<Option<String>, String> {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd_paths)? else {
+        return Ok(None);
+    };
     first_classic_com_interface_in_namespace_with_session(&session, namespace)
 }
 
 pub fn first_classic_com_interface_in_namespace_with_session(
     session: &crate::meta::MetadataSession,
     namespace: &str,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let index = session.index();
     let names = session
         .defs_in_namespace(namespace)
@@ -1036,16 +1079,19 @@ pub fn first_classic_com_interface_in_namespace_with_session(
         })
         .map(|def| def.name().to_string())
         .collect::<Vec<_>>();
-    names.into_iter().find(|name| {
-        if !interface_is_classic_com_candidate(index, namespace, name) {
-            return false;
+    for name in names {
+        if !interface_is_classic_com_candidate(index, namespace, &name) {
+            continue;
         }
-        parse_com_interface_from_ctx(ComParseContext::uncached(index), namespace, name).is_some_and(
-            |interface| {
+        if parse_com_interface_from_ctx(ComParseContext::uncached(index), namespace, &name)?
+            .is_some_and(|interface| {
                 interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop")
-            },
-        )
-    })
+            })
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 fn interface_is_classic_com_candidate(index: &reader::Index, namespace: &str, name: &str) -> bool {
@@ -1091,11 +1137,14 @@ fn parse_com_interface_from_index(
     index: &reader::Index,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
+) -> Result<Option<ComInterfaceMeta>, String> {
     parse_com_interface_from_ctx(ComParseContext::uncached(index), namespace, name)
 }
 
-fn extract_iid_cached(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> String {
+fn extract_iid_cached(
+    ctx: ComParseContext<'_>,
+    def: &reader::TypeDef,
+) -> Result<Option<String>, String> {
     let key = (def.to_row().file, def.to_row().pos);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
@@ -1202,7 +1251,7 @@ fn parse_methods_cached(
     def: &reader::TypeDef,
     base_offset: usize,
     store_on_miss: bool,
-) -> (Vec<MethodMeta>, Vec<RawComMethod>) {
+) -> Result<(Vec<MethodMeta>, Vec<RawComMethod>), String> {
     let key = (def.to_row().file, def.to_row().pos, base_offset);
     if let Some(caches) = ctx.caches
         && let Some(cached) = caches
@@ -1212,9 +1261,9 @@ fn parse_methods_cached(
             .get(&key)
             .cloned()
     {
-        return cached;
+        return Ok(cached);
     }
-    let parsed = parse_methods(ctx, def, base_offset);
+    let parsed = parse_methods(ctx, def, base_offset)?;
     if store_on_miss && let Some(caches) = ctx.caches {
         caches
             .interface_methods
@@ -1222,22 +1271,24 @@ fn parse_methods_cached(
             .expect("ComParseCaches.interface_methods write lock poisoned")
             .insert(key, parsed.clone());
     }
-    parsed
+    Ok(parsed)
 }
 
 fn parse_com_interface_from_ctx(
     ctx: ComParseContext<'_>,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
+) -> Result<Option<ComInterfaceMeta>, String> {
     let index = ctx.index;
-    let def = index.get(namespace, name).next()?;
+    let Some(def) = index.get(namespace, name).next() else {
+        return Ok(None);
+    };
     if !def
         .flags()
         .contains(windows_metadata::TypeAttributes::Interface)
         || def.generic_params().next().is_some()
     {
-        return None;
+        return Ok(None);
     }
 
     let row_key = (def.to_row().file, def.to_row().pos);
@@ -1249,10 +1300,10 @@ fn parse_com_interface_from_ctx(
             .get(&row_key)
             .cloned()
     {
-        return cached;
+        return Ok(cached);
     }
 
-    let parsed = parse_com_interface_from_def(ctx, &def, namespace, name);
+    let parsed = parse_com_interface_from_def(ctx, &def, namespace, name)?;
     if ctx.cache_parsed_interfaces
         && let Some(caches) = ctx.caches
     {
@@ -1262,7 +1313,7 @@ fn parse_com_interface_from_ctx(
             .expect("ComParseCaches.interfaces write lock poisoned")
             .insert(row_key, parsed.clone());
     }
-    parsed
+    Ok(parsed)
 }
 
 fn parse_com_interface_from_def(
@@ -1270,25 +1321,31 @@ fn parse_com_interface_from_def(
     def: &reader::TypeDef,
     namespace: &str,
     name: &str,
-) -> Option<ComInterfaceMeta> {
+) -> Result<Option<ComInterfaceMeta>, String> {
     let index = ctx.index;
-    let (is_iunknown_rooted, root_offset, base_chain) =
-        resolve_com_base_chain_cached(ctx, def, namespace, name)?;
+    let Some((is_iunknown_rooted, root_offset, base_chain)) =
+        resolve_com_base_chain_cached(ctx, def, namespace, name)
+    else {
+        return Ok(None);
+    };
     let own_methods_start = root_offset
         + base_chain
             .iter()
             .filter(|(_, name, _)| name != "IUnknown" && name != "IInspectable")
             .map(|(_, _, count)| count)
             .sum::<usize>();
-    let base_iids = base_chain
+    let mut base_iids = Vec::new();
+    for (base_namespace, base_name, _) in base_chain
         .iter()
         .filter(|(_, name, _)| name != "IUnknown" && name != "IInspectable")
-        .filter_map(|(namespace, name, _)| {
-            let definition = index.get(namespace, name).next()?;
-            let iid = extract_iid_cached(ctx, &definition);
-            (!iid.is_empty()).then_some(iid)
-        })
-        .collect::<Vec<_>>();
+    {
+        let Some(definition) = index.get(base_namespace, base_name).next() else {
+            continue;
+        };
+        if let Some(iid) = extract_iid_cached(ctx, &definition)? {
+            base_iids.push(iid);
+        }
+    }
 
     let mut methods = Vec::new();
     let mut raw_methods = Vec::new();
@@ -1298,23 +1355,25 @@ fn parse_com_interface_from_def(
         .rev()
         .filter(|(_, name, _)| name != "IUnknown" && name != "IInspectable")
     {
-        let base_def = index.get(base_namespace, base_name).next()?;
+        let Some(base_def) = index.get(base_namespace, base_name).next() else {
+            return Ok(None);
+        };
         let (mut base_methods, mut base_raw_methods) =
-            parse_methods_cached(ctx, &base_def, slot, true);
+            parse_methods_cached(ctx, &base_def, slot, true)?;
         slot += base_methods.len();
         methods.append(&mut base_methods);
         raw_methods.append(&mut base_raw_methods);
     }
 
     if slot != own_methods_start {
-        return None;
+        return Ok(None);
     }
     let (own_methods, own_raw_methods) =
-        parse_methods_cached(ctx, def, slot, ctx.cache_parsed_interfaces);
+        parse_methods_cached(ctx, def, slot, ctx.cache_parsed_interfaces)?;
     methods.extend(own_methods);
     raw_methods.extend(own_raw_methods);
 
-    let iid = extract_iid_cached(ctx, def);
+    let iid = extract_iid_cached(ctx, def)?.unwrap_or_default();
     let interface = InterfaceMeta {
         name: name.to_string(),
         namespace: namespace.to_string(),
@@ -1325,11 +1384,11 @@ fn parse_com_interface_from_def(
         doc: None,
         deprecated: None,
     };
-    let (coclass_name, coclass_clsid) = find_coclass(ctx, namespace, name);
+    let (coclass_name, coclass_clsid) = find_coclass(ctx, namespace, name)?;
     let referenced_enums = collect_referenced_enums(ctx, &interface);
     let raw_referenced_enums = Some(referenced_enums.clone());
 
-    Some(ComInterfaceMeta {
+    Ok(Some(ComInterfaceMeta {
         interface,
         base_offset: root_offset,
         is_iunknown_rooted,
@@ -1341,7 +1400,7 @@ fn parse_com_interface_from_def(
         referenced_enums,
         raw_referenced_enums,
         raw_methods: Some(raw_methods),
-    })
+    }))
 }
 
 fn resolve_com_base_chain(
@@ -1395,46 +1454,45 @@ fn parse_com_coclass_from_ctx(
     let Some(def) = index.get(namespace, name).next() else {
         return Ok(None);
     };
-    if !is_com_coclass(&def) {
+    if !is_com_coclass_shape(&def) {
         return Ok(None);
     }
-    let clsid = extract_iid_cached(ctx, &def);
-    if clsid.is_empty() {
-        return Err(format!(
-            "{namespace}.{name} is coclass-shaped but has no CLSID"
-        ));
-    }
-    let namespace_interfaces = |predicate: &dyn Fn(&str) -> bool| -> Vec<ComInterfaceMeta> {
-        let mut results = Vec::new();
-        let mut visit = |candidate: reader::TypeDef<'_>| {
-            if candidate
-                .flags()
-                .contains(windows_metadata::TypeAttributes::Interface)
-                && predicate(candidate.name())
-                && let Some(interface) =
-                    parse_com_interface_from_ctx(ctx, namespace, candidate.name())
-                        .filter(|interface| interface.is_iunknown_rooted)
-            {
-                results.push(interface);
-            }
-        };
-        if let Some(by_namespace) = ctx.by_namespace {
-            let buckets = by_namespace.get_or_init(|| build_interface_namespace_buckets(index));
-            if let Some(rows) = buckets.get(namespace) {
-                for &(file, pos) in rows {
-                    let candidate = reader::TypeDef::from_row(reader::Row { index, file, pos });
-                    visit(candidate);
-                }
-            }
-        } else {
-            for candidate in index.all() {
-                if candidate.namespace() == namespace {
-                    visit(candidate);
-                }
-            }
-        }
-        results
+    let Some(clsid) = extract_iid_cached(ctx, &def)? else {
+        return Ok(None);
     };
+    let namespace_interfaces =
+        |predicate: &dyn Fn(&str) -> bool| -> Result<Vec<ComInterfaceMeta>, String> {
+            let mut results = Vec::new();
+            let mut visit = |candidate: reader::TypeDef<'_>| -> Result<(), String> {
+                if candidate
+                    .flags()
+                    .contains(windows_metadata::TypeAttributes::Interface)
+                    && predicate(candidate.name())
+                    && let Some(interface) =
+                        parse_com_interface_from_ctx(ctx, namespace, candidate.name())?
+                            .filter(|interface| interface.is_iunknown_rooted)
+                {
+                    results.push(interface);
+                }
+                Ok(())
+            };
+            if let Some(by_namespace) = ctx.by_namespace {
+                let buckets = by_namespace.get_or_init(|| build_interface_namespace_buckets(index));
+                if let Some(rows) = buckets.get(namespace) {
+                    for &(file, pos) in rows {
+                        let candidate = reader::TypeDef::from_row(reader::Row { index, file, pos });
+                        visit(candidate)?;
+                    }
+                }
+            } else {
+                for candidate in index.all() {
+                    if candidate.namespace() == namespace {
+                        visit(candidate)?;
+                    }
+                }
+            }
+            Ok(results)
+        };
     // Windows.Win32.winmd represents coclasses as GUID-bearing ValueType
     // definitions without InterfaceImpl rows. Associate interfaces using the
     // metadata naming convention already used for interface activation, then
@@ -1442,7 +1500,7 @@ fn parse_com_coclass_from_ctx(
     // suffixes never determine which interface is most derived.
     let mut associated_interfaces = namespace_interfaces(&|candidate_name| {
         coclass_interface_matches_name(candidate_name, name)
-    });
+    })?;
     if associated_interfaces.is_empty() {
         // Win32Metadata omits InterfaceImpl rows on coclasses and uses ANSI/Unicode
         // sibling interfaces (for example `IShellLinkA` / `IShellLinkW` for `ShellLink`).
@@ -1450,19 +1508,23 @@ fn parse_com_coclass_from_ctx(
         // `I<Name>A` and exact `I<Name>W` IUnknown-rooted interfaces exist in the same namespace.
         let ansi_sibling = format!("I{name}A");
         let wide_base = format!("I{name}W");
-        let has_exact_iunknown = |iface_name: &str| {
-            index.get(namespace, iface_name).any(|candidate| {
-                candidate
+        let has_exact_iunknown = |iface_name: &str| -> Result<bool, String> {
+            for candidate in index.get(namespace, iface_name) {
+                if candidate
                     .flags()
                     .contains(windows_metadata::TypeAttributes::Interface)
-                    && parse_com_interface_from_ctx(ctx, namespace, candidate.name())
+                    && parse_com_interface_from_ctx(ctx, namespace, candidate.name())?
                         .is_some_and(|interface| interface.is_iunknown_rooted)
-            })
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         };
-        if has_exact_iunknown(&ansi_sibling) && has_exact_iunknown(&wide_base) {
+        if has_exact_iunknown(&ansi_sibling)? && has_exact_iunknown(&wide_base)? {
             associated_interfaces = namespace_interfaces(&|candidate_name| {
                 unicode_pair_coclass_match(candidate_name, &wide_base)
-            });
+            })?;
         }
     }
     associated_interfaces.sort_by(|left, right| {
@@ -1525,18 +1587,87 @@ fn parse_methods(
     ctx: ComParseContext<'_>,
     def: &reader::TypeDef,
     base_offset: usize,
-) -> (Vec<MethodMeta>, Vec<RawComMethod>) {
-    let declaring_iid = extract_iid_cached(ctx, def);
+) -> Result<(Vec<MethodMeta>, Vec<RawComMethod>), String> {
+    let declaring_iid = extract_iid_cached(ctx, def)?.unwrap_or_default();
     let declaring_namespace = def.namespace();
     let declaring_name = def.name();
-    def.methods()
-        .enumerate()
-        .map(|(index_in_interface, method)| {
-            let signature = method.signature(&[]);
-            let absolute_slot = base_offset + index_in_interface;
-            let raw_name = method.name().to_string();
-            let name = method
-                .find_attribute("OverloadAttribute")
+    let mut methods = Vec::new();
+    let mut raw_methods = Vec::new();
+    for (index_in_interface, method) in def.methods().enumerate() {
+        let signature = method.signature(&[]);
+        let absolute_slot = base_offset + index_in_interface;
+        let raw_name = method.name().to_string();
+        let name = method
+            .find_attribute("OverloadAttribute")
+            .and_then(|attribute| {
+                attribute
+                    .value()
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, value)| match value {
+                        windows_metadata::Value::Utf8(value) => Some(value),
+                        _ => None,
+                    })
+            })
+            .unwrap_or(raw_name);
+        let mut params = Vec::new();
+        let mut raw_params = Vec::new();
+        let mut owned_outputs = Vec::new();
+        for (param_index, (param, typ)) in method
+            .params()
+            .filter(|param| param.sequence() > 0)
+            .zip(signature.types.iter())
+            .enumerate()
+        {
+            let mut direction = classify_direction(
+                param.flags(),
+                matches!(typ, windows_metadata::Type::Array(_)),
+            );
+            let raw_direction = raw_param_direction(param.flags());
+            let metadata_array =
+                native_array_info(&param).map(|(count_param_index, count_const)| {
+                    RawArrayRelation {
+                        count_param_index,
+                        count_const,
+                        actual_length_param_index: None,
+                        unit: RawCountUnit::Elements,
+                        two_call: false,
+                        projected_capacity: false,
+                        constness: None,
+                        evidence: vec![RawEvidence::MetadataAttribute("NativeArrayInfoAttribute")],
+                    }
+                });
+            let native_array = known_array_contract_override(
+                declaring_namespace,
+                declaring_name,
+                &declaring_iid,
+                method.name(),
+                absolute_slot,
+                param_index,
+                param.name(),
+                metadata_array,
+            );
+            let mapped_type = map_parameter_type(typ, &direction, ctx)?;
+            let raw_type = map_raw_com_type_ctx(typ, ctx)?;
+            // Use NativeArrayInfo or an exact documented registry contract as the
+            // authoritative source for buffer/count relationships. A `[out]`
+            // `PWSTR`/`PSTR` buffer with an authoritative count becomes a caller-owned
+            // string buffer; any other `[out]`/`[out, in]` array-shaped output with a
+            // count relationship is an unsupported native buffer.
+            if let Some(count_param_index) = native_array
+                .as_ref()
+                .map(|relation| relation.count_param_index)
+            {
+                if direction == ParamDirection::Out && is_string_buffer(&mapped_type) {
+                    if let Some(count_param_index) = count_param_index {
+                        direction = ParamDirection::OutStringBuffer { count_param_index };
+                    }
+                } else if direction.is_output() {
+                    direction = ParamDirection::UnsupportedNativeArray { count_param_index };
+                }
+            }
+            let free_with = param
+                .find_attribute("FreeWithAttribute")
                 .and_then(|attribute| {
                     attribute
                         .value()
@@ -1547,224 +1678,158 @@ fn parse_methods(
                             _ => None,
                         })
                 })
-                .unwrap_or(raw_name);
-            let mut params = Vec::new();
-            let mut raw_params = Vec::new();
-            let mut owned_outputs = Vec::new();
-            for (param_index, (param, typ)) in method
-                .params()
-                .filter(|param| param.sequence() > 0)
-                .zip(signature.types.iter())
-                .enumerate()
-            {
-                let mut direction = classify_direction(
-                    param.flags(),
-                    matches!(typ, windows_metadata::Type::Array(_)),
-                );
-                let raw_direction = raw_param_direction(param.flags());
-                let metadata_array =
-                    native_array_info(&param).map(|(count_param_index, count_const)| {
-                        RawArrayRelation {
-                            count_param_index,
-                            count_const,
-                            actual_length_param_index: None,
-                            unit: RawCountUnit::Elements,
-                            two_call: false,
-                            projected_capacity: false,
-                            constness: None,
-                            evidence: vec![RawEvidence::MetadataAttribute(
-                                "NativeArrayInfoAttribute",
-                            )],
-                        }
-                    });
-                let native_array = known_array_contract_override(
-                    declaring_namespace,
-                    declaring_name,
-                    &declaring_iid,
-                    method.name(),
-                    absolute_slot,
-                    param_index,
-                    param.name(),
-                    metadata_array,
-                );
-                let mapped_type = map_parameter_type(typ, &direction, ctx);
-                let raw_type = map_raw_com_type_ctx(typ, ctx);
-                // Use NativeArrayInfo or an exact documented registry contract as the
-                // authoritative source for buffer/count relationships. A `[out]`
-                // `PWSTR`/`PSTR` buffer with an authoritative count becomes a caller-owned
-                // string buffer; any other `[out]`/`[out, in]` array-shaped output with a
-                // count relationship is an unsupported native buffer.
-                if let Some(count_param_index) = native_array
-                    .as_ref()
-                    .map(|relation| relation.count_param_index)
-                {
-                    if direction == ParamDirection::Out && is_string_buffer(&mapped_type) {
-                        if let Some(count_param_index) = count_param_index {
-                            direction = ParamDirection::OutStringBuffer { count_param_index };
-                        }
-                    } else if direction.is_output() {
-                        direction = ParamDirection::UnsupportedNativeArray { count_param_index };
-                    }
-                }
-                let free_with =
-                    param
-                        .find_attribute("FreeWithAttribute")
-                        .and_then(|attribute| {
-                            attribute.value().into_iter().next().and_then(
-                                |(_, value)| match value {
-                                    windows_metadata::Value::Utf8(value) => Some(value),
-                                    _ => None,
-                                },
-                            )
-                        })
-                        .map(|function| RawFreeWith {
-                            function,
-                            evidence: RawEvidence::MetadataAttribute("FreeWithAttribute"),
-                        })
-                        .or_else(|| {
-                            known_free_with_override(
-                                declaring_namespace,
-                                declaring_name,
-                                &declaring_iid,
-                                method.name(),
-                                absolute_slot,
-                                param_index,
-                                param.name(),
-                                typ,
-                                &direction,
-                            )
-                        });
-                let mut string_pointer_array = native_array.as_ref().and_then(|_| {
-                    classify_raw_string_pointer_array(&raw_type, raw_direction, free_with.as_ref())
-                });
-                if declaring_namespace == "Windows.Win32.System.Com"
-                    && declaring_name == "IEnumString"
-                    && declaring_iid.eq_ignore_ascii_case("00000101-0000-0000-c000-000000000046")
-                    && method.name() == "Next"
-                    && absolute_slot == 3
-                    && param_index == 1
-                    && let Some(string) = &mut string_pointer_array
-                {
-                    string.ownership = RawElementOwnership::CoTaskMemOwned;
-                }
-                if let Some(free_with) = &free_with {
-                    owned_outputs.push(OwnedOutput {
-                        param_index,
-                        free_with: free_with.function.clone(),
-                    });
-                }
-                raw_params.push(RawComParam {
-                    name: param.name().to_string(),
-                    typ: raw_type,
-                    direction: raw_direction,
-                    optional: param
-                        .flags()
-                        .contains(windows_metadata::ParamAttributes::Optional),
-                    const_attribute: param.has_attribute("ConstAttribute"),
-                    native_array,
-                    string_pointer_array,
-                    free_with,
-                    safe_array_evidence: None,
-                    exact_interface_output: None,
-                });
-                params.push(ParamMeta {
-                    name: param.name().to_string(),
-                    typ: mapped_type,
-                    direction,
-                });
-            }
-            let return_type = (signature.return_type != windows_metadata::Type::Void)
-                .then(|| map_return_type(&signature.return_type, ctx));
-            let raw_return_type = map_raw_com_type_ctx(&signature.return_type, ctx);
-            let mut semantic_hresult =
-                if method.has_attribute("CanReturnMultipleSuccessValuesAttribute") {
-                    Some(RawEvidence::MetadataAttribute(
-                        "CanReturnMultipleSuccessValuesAttribute",
-                    ))
-                } else {
-                    known_semantic_hresult_override(
+                .map(|function| RawFreeWith {
+                    function,
+                    evidence: RawEvidence::MetadataAttribute("FreeWithAttribute"),
+                })
+                .or_else(|| {
+                    known_free_with_override(
                         declaring_namespace,
                         declaring_name,
                         &declaring_iid,
                         method.name(),
                         absolute_slot,
+                        param_index,
+                        param.name(),
+                        typ,
+                        &direction,
                     )
-                };
-            let enumerator_next = known_enumerator_next_override(
-                declaring_namespace,
-                declaring_name,
-                &declaring_iid,
-                method.name(),
-                absolute_slot,
-                &raw_params,
-                &raw_return_type,
-            );
-            if semantic_hresult.is_none()
-                && let Some(enumerator) = &enumerator_next
-            {
-                semantic_hresult = Some(enumerator.evidence.clone());
-            }
-            let preserve_hresult = semantic_hresult.is_some();
-            // win32metadata does not embed textual doc comments (no sibling
-            // `.xml` file like WinRT's `xml_doc.rs`), but it does attach a
-            // `DocumentationAttribute` with a `learn.microsoft.com` reference
-            // URL to most methods. Surface that as the method's `doc`, so
-            // generated code can at least link back to the canonical docs.
-            let doc = method
-                .find_attribute("DocumentationAttribute")
-                .and_then(|attribute| {
-                    attribute
-                        .value()
-                        .into_iter()
-                        .next()
-                        .and_then(|(_, value)| match value {
-                            windows_metadata::Value::Utf8(value) => Some(value),
-                            _ => None,
-                        })
                 });
-            let mut compatibility = MethodMeta {
-                name: name.clone(),
-                vtable_index: absolute_slot,
-                params,
-                return_type,
-                preserve_hresult,
-                doc,
-                owned_outputs,
+            let mut string_pointer_array = native_array.as_ref().and_then(|_| {
+                classify_raw_string_pointer_array(&raw_type, raw_direction, free_with.as_ref())
+            });
+            if declaring_namespace == "Windows.Win32.System.Com"
+                && declaring_name == "IEnumString"
+                && declaring_iid.eq_ignore_ascii_case("00000101-0000-0000-c000-000000000046")
+                && method.name() == "Next"
+                && absolute_slot == 3
+                && param_index == 1
+                && let Some(string) = &mut string_pointer_array
+            {
+                string.ownership = RawElementOwnership::CoTaskMemOwned;
+            }
+            if let Some(free_with) = &free_with {
+                owned_outputs.push(OwnedOutput {
+                    param_index,
+                    free_with: free_with.function.clone(),
+                });
+            }
+            raw_params.push(RawComParam {
+                name: param.name().to_string(),
+                typ: raw_type,
+                direction: raw_direction,
+                optional: param
+                    .flags()
+                    .contains(windows_metadata::ParamAttributes::Optional),
+                const_attribute: param.has_attribute("ConstAttribute"),
+                native_array,
+                string_pointer_array,
+                free_with,
+                safe_array_evidence: None,
+                exact_interface_output: None,
+            });
+            params.push(ParamMeta {
+                name: param.name().to_string(),
+                typ: mapped_type,
+                direction,
+            });
+        }
+        let return_type = if signature.return_type == windows_metadata::Type::Void {
+            None
+        } else {
+            Some(map_return_type(&signature.return_type, ctx)?)
+        };
+        let raw_return_type = map_raw_com_type_ctx(&signature.return_type, ctx)?;
+        let mut semantic_hresult =
+            if method.has_attribute("CanReturnMultipleSuccessValuesAttribute") {
+                Some(RawEvidence::MetadataAttribute(
+                    "CanReturnMultipleSuccessValuesAttribute",
+                ))
+            } else {
+                known_semantic_hresult_override(
+                    declaring_namespace,
+                    declaring_name,
+                    &declaring_iid,
+                    method.name(),
+                    absolute_slot,
+                )
             };
-            let mut raw = RawComMethod {
-                declaring_namespace: declaring_namespace.to_string(),
-                declaring_interface: declaring_name.to_string(),
-                declaring_iid: declaring_iid.clone(),
-                metadata_name: method.name().to_string(),
-                projected_name: name,
-                vtable_index: absolute_slot,
-                params: raw_params,
-                return_type: raw_return_type,
-                semantic_hresult,
-                enumerator_next,
-                exact_contract: None,
-                interface_replacement_contracts: Vec::new(),
-                output_ownership_contracts: Vec::new(),
-                exact_null_input_contracts: Vec::new(),
-                exact_parameter_direction_contracts: Vec::new(),
-                exact_interface_output_call: None,
-                safe_array_contract_error: None,
-            };
-            apply_exact_method_contract(
-                declaring_namespace,
-                declaring_name,
-                &declaring_iid,
-                &mut compatibility,
-                &mut raw,
-            );
-            apply_safe_array_evidence(&mut raw);
-            apply_exact_parameter_direction_overrides(&mut compatibility, &mut raw);
-            apply_exact_out_parameter_contracts(&mut compatibility, &mut raw);
-            apply_exact_output_ownership_contracts(&mut compatibility, &mut raw);
-            apply_exact_null_input_contracts(&mut raw);
-            (compatibility, raw)
-        })
-        .unzip()
+        let enumerator_next = known_enumerator_next_override(
+            declaring_namespace,
+            declaring_name,
+            &declaring_iid,
+            method.name(),
+            absolute_slot,
+            &raw_params,
+            &raw_return_type,
+        );
+        if semantic_hresult.is_none()
+            && let Some(enumerator) = &enumerator_next
+        {
+            semantic_hresult = Some(enumerator.evidence.clone());
+        }
+        let preserve_hresult = semantic_hresult.is_some();
+        // win32metadata does not embed textual doc comments (no sibling
+        // `.xml` file like WinRT's `xml_doc.rs`), but it does attach a
+        // `DocumentationAttribute` with a `learn.microsoft.com` reference
+        // URL to most methods. Surface that as the method's `doc`, so
+        // generated code can at least link back to the canonical docs.
+        let doc = method
+            .find_attribute("DocumentationAttribute")
+            .and_then(|attribute| {
+                attribute
+                    .value()
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, value)| match value {
+                        windows_metadata::Value::Utf8(value) => Some(value),
+                        _ => None,
+                    })
+            });
+        let mut compatibility = MethodMeta {
+            name: name.clone(),
+            vtable_index: absolute_slot,
+            params,
+            return_type,
+            preserve_hresult,
+            doc,
+            owned_outputs,
+        };
+        let mut raw = RawComMethod {
+            declaring_namespace: declaring_namespace.to_string(),
+            declaring_interface: declaring_name.to_string(),
+            declaring_iid: declaring_iid.clone(),
+            metadata_name: method.name().to_string(),
+            projected_name: name,
+            vtable_index: absolute_slot,
+            params: raw_params,
+            return_type: raw_return_type,
+            semantic_hresult,
+            enumerator_next,
+            exact_contract: None,
+            interface_replacement_contracts: Vec::new(),
+            output_ownership_contracts: Vec::new(),
+            exact_null_input_contracts: Vec::new(),
+            exact_parameter_direction_contracts: Vec::new(),
+            exact_interface_output_call: None,
+            safe_array_contract_error: None,
+        };
+        apply_exact_method_contract(
+            declaring_namespace,
+            declaring_name,
+            &declaring_iid,
+            &mut compatibility,
+            &mut raw,
+        );
+        apply_safe_array_evidence(&mut raw);
+        apply_exact_parameter_direction_overrides(&mut compatibility, &mut raw);
+        apply_exact_out_parameter_contracts(&mut compatibility, &mut raw);
+        apply_exact_output_ownership_contracts(&mut compatibility, &mut raw);
+        apply_exact_null_input_contracts(&mut raw);
+        methods.push(compatibility);
+        raw_methods.push(raw);
+    }
+    Ok((methods, raw_methods))
 }
 
 struct CanonicalArrayRelation<'a>(&'a RawArrayRelation);
@@ -4517,7 +4582,7 @@ fn map_parameter_type(
     typ: &windows_metadata::Type,
     direction: &ParamDirection,
     ctx: ComParseContext<'_>,
-) -> TypeMeta {
+) -> Result<TypeMeta, String> {
     use windows_metadata::Type;
 
     match typ {
@@ -4525,7 +4590,7 @@ fn map_parameter_type(
             if matches!(direction, ParamDirection::Out | ParamDirection::InOut) && *depth == 1 {
                 map_com_type_ctx(inner, ctx)
             } else {
-                TypeMeta::Object
+                Ok(TypeMeta::Object)
             }
         }
         Type::ConstRef(inner)
@@ -4533,25 +4598,34 @@ fn map_parameter_type(
         {
             map_com_type_ctx(inner, ctx)
         }
-        Type::ConstRef(_) => TypeMeta::Object,
+        Type::ConstRef(_) => Ok(TypeMeta::Object),
         _ => map_com_type_ctx(typ, ctx),
     }
 }
 
-fn map_return_type(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> TypeMeta {
+fn map_return_type(
+    typ: &windows_metadata::Type,
+    ctx: ComParseContext<'_>,
+) -> Result<TypeMeta, String> {
     use windows_metadata::Type;
 
     match typ {
-        Type::PtrMut(_, _) | Type::PtrConst(_, _) | Type::ConstRef(_) => TypeMeta::Object,
+        Type::PtrMut(_, _) | Type::PtrConst(_, _) | Type::ConstRef(_) => Ok(TypeMeta::Object),
         _ => map_com_type_ctx(typ, ctx),
     }
 }
 
-fn map_raw_com_type(typ: &windows_metadata::Type, index: &reader::Index) -> RawComType {
+fn map_raw_com_type(
+    typ: &windows_metadata::Type,
+    index: &reader::Index,
+) -> Result<RawComType, String> {
     map_raw_com_type_ctx(typ, ComParseContext::uncached(index))
 }
 
-fn map_raw_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> RawComType {
+fn map_raw_com_type_ctx(
+    typ: &windows_metadata::Type,
+    ctx: ComParseContext<'_>,
+) -> Result<RawComType, String> {
     map_raw_com_type_inner(typ, ctx, &mut Vec::new())
 }
 
@@ -4559,7 +4633,7 @@ fn map_raw_com_type_inner(
     typ: &windows_metadata::Type,
     ctx: ComParseContext<'_>,
     layout_stack: &mut Vec<RowKey>,
-) -> RawComType {
+) -> Result<RawComType, String> {
     use windows_metadata::Type;
 
     let scalar = |native_type| RawComType {
@@ -4568,19 +4642,19 @@ fn map_raw_com_type_inner(
         pointer_depth: 0,
         constness: RawConstness::Unspecified,
     };
-    match typ {
+    Ok(match typ {
         Type::PtrMut(inner, depth) => add_raw_pointer(
-            map_raw_com_type_inner(inner, ctx, layout_stack),
+            map_raw_com_type_inner(inner, ctx, layout_stack)?,
             *depth,
             RawConstness::Mutable,
         ),
         Type::PtrConst(inner, depth) => add_raw_pointer(
-            map_raw_com_type_inner(inner, ctx, layout_stack),
+            map_raw_com_type_inner(inner, ctx, layout_stack)?,
             *depth,
             RawConstness::Const,
         ),
         Type::ConstRef(inner) => add_raw_pointer(
-            map_raw_com_type_inner(inner, ctx, layout_stack),
+            map_raw_com_type_inner(inner, ctx, layout_stack)?,
             1,
             RawConstness::Const,
         ),
@@ -4603,10 +4677,10 @@ fn map_raw_com_type_inner(
         Type::Object => scalar(RawNativeType::Object),
         Type::Name(name) => {
             if !name.generics.is_empty() {
-                return scalar(RawNativeType::Unknown(format!(
+                return Ok(scalar(RawNativeType::Unknown(format!(
                     "closed generic type {}.{} requires a computed IID",
                     name.namespace, name.name
-                )));
+                ))));
             }
             let definition = ctx.index.get(&name.namespace, &name.name).next();
             let cache_key = if layout_stack.is_empty() {
@@ -4625,18 +4699,31 @@ fn map_raw_com_type_inner(
                     .get(&key)
                     .cloned()
             {
-                return cached;
+                return Ok(cached);
             }
-            let underlying = definition.as_ref().and_then(|definition| {
-                let mut fields = definition.fields().filter(|field| {
-                    !field
-                        .flags()
-                        .contains(windows_metadata::FieldAttributes::Static)
-                });
-                let field = fields.next()?;
-                (matches!(field.name(), "Value" | "value__") && fields.next().is_none())
-                    .then(|| Box::new(map_raw_com_type_inner(&field.ty(), ctx, layout_stack)))
-            });
+            let underlying = match definition.as_ref() {
+                Some(definition) => {
+                    let mut fields = definition.fields().filter(|field| {
+                        !field
+                            .flags()
+                            .contains(windows_metadata::FieldAttributes::Static)
+                    });
+                    match fields.next() {
+                        Some(field)
+                            if matches!(field.name(), "Value" | "value__")
+                                && fields.next().is_none() =>
+                        {
+                            Some(Box::new(map_raw_com_type_inner(
+                                &field.ty(),
+                                ctx,
+                                layout_stack,
+                            )?))
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
             let kind = definition
                 .as_ref()
                 .map_or(RawNamedKind::Unknown, |definition| {
@@ -4657,27 +4744,28 @@ fn map_raw_com_type_inner(
                         RawNamedKind::RuntimeClass
                     }
                 });
-            let iid = definition.as_ref().and_then(|definition| {
-                let iid = if kind == RawNamedKind::RuntimeClass {
+            let iid = match definition.as_ref() {
+                Some(definition) if kind == RawNamedKind::RuntimeClass => {
                     raw_runtime_class_default_iid(definition, ctx)?
-                } else {
-                    extract_iid_cached(ctx, definition)
-                };
-                (!iid.is_empty()).then_some(iid)
-            });
-            let layout = (kind == RawNamedKind::Struct).then(|| {
+                }
+                Some(definition) => extract_iid_cached(ctx, definition)?,
+                None => None,
+            };
+            let layout = if kind == RawNamedKind::Struct {
                 let first_def = definition
                     .as_ref()
                     .expect("RawNamedKind::Struct requires a TypeDef");
                 let first_row = (first_def.to_row().file, first_def.to_row().pos);
-                Box::new(parse_raw_native_layouts(
+                Some(Box::new(parse_raw_native_layouts(
                     ctx,
                     &name.namespace,
                     &name.name,
                     first_row,
                     layout_stack,
-                ))
-            });
+                )?))
+            } else {
+                None
+            };
             let resolved = RawComType {
                 native_type: RawNativeType::Named {
                     namespace: name.namespace.clone(),
@@ -4705,13 +4793,13 @@ fn map_raw_com_type_inner(
             inner,
             ctx,
             layout_stack,
-        )))),
+        )?))),
         Type::ArrayFixed(inner, count) => scalar(RawNativeType::FixedArray {
-            element: Box::new(map_raw_com_type_inner(inner, ctx, layout_stack)),
+            element: Box::new(map_raw_com_type_inner(inner, ctx, layout_stack)?),
             count: *count,
         }),
         unsupported => scalar(RawNativeType::Unknown(format!("{unsupported:?}"))),
-    }
+    })
 }
 
 fn parse_raw_native_layouts(
@@ -4720,12 +4808,12 @@ fn parse_raw_native_layouts(
     name: &str,
     key: RowKey,
     layout_stack: &mut Vec<RowKey>,
-) -> RawNativeLayoutSet {
+) -> Result<RawNativeLayoutSet, String> {
     if layout_stack.contains(&key) {
-        return RawNativeLayoutSet {
+        return Ok(RawNativeLayoutSet {
             recursive: true,
             variants: Vec::new(),
-        };
+        });
     }
     layout_stack.push(key);
     let variants = ctx
@@ -4766,12 +4854,15 @@ fn parse_raw_native_layouts(
                     let field_type = field.ty();
                     let (typ, fixed_count) = match field_type {
                         windows_metadata::Type::ArrayFixed(ref element, count) => (
-                            map_raw_com_type_inner(element, ctx, layout_stack),
+                            map_raw_com_type_inner(element, ctx, layout_stack)?,
                             Some(count),
                         ),
-                        _ => (map_raw_com_type_inner(&field_type, ctx, layout_stack), None),
+                        _ => (
+                            map_raw_com_type_inner(&field_type, ctx, layout_stack)?,
+                            None,
+                        ),
                     };
-                    RawNativeField {
+                    Ok(RawNativeField {
                         name: field.name().to_string(),
                         typ,
                         // windows-metadata 0.59 does not expose the ECMA-335
@@ -4781,24 +4872,24 @@ fn parse_raw_native_layouts(
                         fixed_count,
                         bitfield: field.has_attribute("NativeBitfieldAttribute"),
                         flexible_array: field.has_attribute("FlexibleArrayAttribute"),
-                    }
+                    })
                 })
-                .collect();
-            RawNativeLayout {
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(RawNativeLayout {
                 architectures: supported_architecture_mask(&definition),
                 kind,
                 packing,
                 declared_size,
                 fields,
                 is_union,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>();
     layout_stack.pop();
-    RawNativeLayoutSet {
+    Ok(RawNativeLayoutSet {
         recursive: false,
-        variants,
-    }
+        variants: variants?,
+    })
 }
 
 fn is_known_win32_union(namespace: &str, name: &str) -> bool {
@@ -4841,16 +4932,16 @@ fn supported_architecture_mask(definition: &reader::TypeDef) -> u8 {
 fn raw_runtime_class_default_iid(
     definition: &reader::TypeDef,
     ctx: ComParseContext<'_>,
-) -> Option<String> {
-    definition
-        .interface_impls()
-        .find(|implementation| implementation.has_attribute("DefaultAttribute"))
-        .and_then(|implementation| match implementation.interface(&[]) {
-            windows_metadata::Type::Name(name) => ctx.index.get(&name.namespace, &name.name).next(),
-            _ => None,
-        })
-        .map(|interface| extract_iid_cached(ctx, &interface))
-        .filter(|iid| !iid.is_empty())
+) -> Result<Option<String>, String> {
+    let Some((name, target_def, _)) =
+        crate::meta::resolve_default_interface_def(ctx.index, definition)?
+    else {
+        return Ok(None);
+    };
+    if !name.generics.is_empty() {
+        return Ok(None);
+    }
+    extract_iid_cached(ctx, &target_def)
 }
 
 fn add_raw_pointer(mut inner: RawComType, depth: usize, constness: RawConstness) -> RawComType {
@@ -4876,23 +4967,26 @@ fn add_raw_pointer(mut inner: RawComType, depth: usize, constness: RawConstness)
 
 #[cfg(test)]
 fn map_com_type(typ: &windows_metadata::Type, index: &reader::Index) -> TypeMeta {
-    map_com_type_ctx(typ, ComParseContext::uncached(index))
+    map_com_type_ctx(typ, ComParseContext::uncached(index)).expect("valid COM metadata")
 }
 
-fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> TypeMeta {
+fn map_com_type_ctx(
+    typ: &windows_metadata::Type,
+    ctx: ComParseContext<'_>,
+) -> Result<TypeMeta, String> {
     match typ {
-        windows_metadata::Type::ISize => native_isize_type(),
-        windows_metadata::Type::USize => native_usize_type(),
+        windows_metadata::Type::ISize => Ok(native_isize_type()),
+        windows_metadata::Type::USize => Ok(native_usize_type()),
         windows_metadata::Type::Array(inner) | windows_metadata::Type::ArrayRef(inner) => {
-            TypeMeta::Array(Box::new(map_com_type_ctx(inner, ctx)))
+            Ok(TypeMeta::Array(Box::new(map_com_type_ctx(inner, ctx)?)))
         }
         windows_metadata::Type::Name(name)
             if is_canonical_hstring_name(&name.namespace, &name.name) =>
         {
-            TypeMeta::String
+            Ok(TypeMeta::String)
         }
         windows_metadata::Type::Name(name) if name.namespace == "System" && name.name == "Guid" => {
-            TypeMeta::Guid
+            Ok(TypeMeta::Guid)
         }
         windows_metadata::Type::Name(name) => {
             if let Some(def) = ctx.index.get(&name.namespace, &name.name).next() {
@@ -4906,11 +5000,11 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                             .get(&key)
                             .cloned()
                     {
-                        return cached;
+                        return Ok(cached);
                     }
                     let resolved = if let Some(enum_meta) = parse_com_enum_def_cached(ctx, &def) {
                         enum_meta.as_type_meta()
-                    } else if let Some(delegate) = parse_com_delegate_def_cached(ctx, &def) {
+                    } else if let Some(delegate) = parse_com_delegate_def_cached(ctx, &def)? {
                         delegate
                     } else if def.extends().is_some_and(|base| {
                         base.namespace() == "System" && base.name() == "ValueType"
@@ -4920,14 +5014,16 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                             name: name.name.clone(),
                             fields: def
                                 .fields()
-                                .map(|field| crate::types::FieldMeta {
-                                    name: field.name().to_string(),
-                                    typ: map_com_type_ctx(&field.ty(), ctx),
+                                .map(|field| {
+                                    Ok(crate::types::FieldMeta {
+                                        name: field.name().to_string(),
+                                        typ: map_com_type_ctx(&field.ty(), ctx)?,
+                                    })
                                 })
-                                .collect(),
+                                .collect::<Result<Vec<_>, String>>()?,
                         }
                     } else {
-                        crate::meta::map_winmd_type_with_generics(typ, ctx.index, &[])
+                        crate::meta::map_winmd_type_with_generics(typ, ctx.index, &[])?
                     };
                     if let Some(caches) = ctx.caches {
                         caches
@@ -4936,13 +5032,13 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                             .expect("ComParseCaches.com_named_types write lock poisoned")
                             .insert(key, resolved.clone());
                     }
-                    return resolved;
+                    return Ok(resolved);
                 }
                 if let Some(enum_meta) = parse_com_enum_def_cached(ctx, &def) {
-                    return enum_meta.as_type_meta();
+                    return Ok(enum_meta.as_type_meta());
                 }
-                if let Some(delegate) = parse_com_delegate_def_cached(ctx, &def) {
-                    return delegate;
+                if let Some(delegate) = parse_com_delegate_def_cached(ctx, &def)? {
+                    return Ok(delegate);
                 }
             }
             if name.namespace.is_empty() && name.generics.is_empty() {
@@ -4950,11 +5046,11 @@ fn map_com_type_ctx(typ: &windows_metadata::Type, ctx: ComParseContext<'_>) -> T
                 // namespace in ECMA-335 metadata and are absent from top-level `index.get`.
                 // `map_raw_com_type` resolves nested layouts directly; return the identical
                 // fallback `TypeMeta` here without triggering noisy WinRT stderr warnings.
-                return TypeMeta::Interface {
+                return Ok(TypeMeta::Interface {
                     namespace: String::new(),
                     name: name.name.clone(),
                     iid: String::new(),
-                };
+                });
             }
             crate::meta::map_winmd_type_with_generics(typ, ctx.index, &[])
         }
@@ -4978,15 +5074,15 @@ fn is_com_delegate_def(def: &reader::TypeDef) -> bool {
 fn parse_com_delegate_def_cached(
     ctx: ComParseContext<'_>,
     def: &reader::TypeDef,
-) -> Option<TypeMeta> {
+) -> Result<Option<TypeMeta>, String> {
     if !is_com_delegate_def(def) {
-        return None;
+        return Ok(None);
     }
-    Some(TypeMeta::Delegate {
+    Ok(Some(TypeMeta::Delegate {
         namespace: def.namespace().to_string(),
         name: def.name().to_string(),
-        iid: extract_iid_cached(ctx, def),
-    })
+        iid: extract_iid_cached(ctx, def)?.unwrap_or_default(),
+    }))
 }
 
 fn is_com_enum_def(def: &reader::TypeDef) -> bool {
@@ -5192,9 +5288,9 @@ fn find_coclass(
     ctx: ComParseContext<'_>,
     namespace: &str,
     interface_name: &str,
-) -> (Option<String>, Option<String>) {
+) -> Result<(Option<String>, Option<String>), String> {
     let Some(stripped) = interface_name.strip_prefix('I') else {
-        return (None, None);
+        return Ok((None, None));
     };
     let without_version = stripped.trim_end_matches(|character: char| character.is_ascii_digit());
     let candidates = if without_version != stripped {
@@ -5206,14 +5302,13 @@ fn find_coclass(
         let Some(def) = ctx.index.get(namespace, candidate).next() else {
             continue;
         };
-        if is_com_coclass_ctx(ctx, &def) {
-            let clsid = extract_iid_cached(ctx, &def);
-            if !clsid.is_empty() {
-                return (Some(candidate.to_string()), Some(clsid));
+        if is_com_coclass_shape(&def) {
+            if let Some(clsid) = extract_iid_cached(ctx, &def)? {
+                return Ok((Some(candidate.to_string()), Some(clsid)));
             }
         }
     }
-    (None, None)
+    Ok((None, None))
 }
 
 fn coclass_interface_matches_name(interface_name: &str, coclass_name: &str) -> bool {
@@ -5224,22 +5319,19 @@ fn coclass_interface_matches_name(interface_name: &str, coclass_name: &str) -> b
         || stripped.trim_end_matches(|character: char| character.is_ascii_digit()) == coclass_name
 }
 
-fn is_com_coclass(def: &reader::TypeDef) -> bool {
+fn is_com_coclass_shape(def: &reader::TypeDef) -> bool {
     !def.flags()
         .contains(windows_metadata::TypeAttributes::Interface)
         && def
             .extends()
             .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
-        && !crate::meta::extract_iid(def).is_empty()
 }
 
-fn is_com_coclass_ctx(ctx: ComParseContext<'_>, def: &reader::TypeDef) -> bool {
-    !def.flags()
-        .contains(windows_metadata::TypeAttributes::Interface)
-        && def
-            .extends()
-            .is_some_and(|base| base.namespace() == "System" && base.name() == "ValueType")
-        && !extract_iid_cached(ctx, def).is_empty()
+fn is_com_coclass(def: &reader::TypeDef) -> Result<bool, String> {
+    if !is_com_coclass_shape(def) {
+        return Ok(false);
+    }
+    Ok(crate::meta::extract_iid(def)?.is_some())
 }
 
 fn collect_referenced_enums(
@@ -5285,8 +5377,10 @@ fn is_string_buffer(typ: &TypeMeta) -> bool {
 pub fn find_runtime_class_default_iid(
     winmd_paths: &str,
     simple_name: &str,
-) -> Option<(String, String, String)> {
-    let index = crate::meta::load_index(winmd_paths)?;
+) -> Result<Option<(String, String, String)>, String> {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
+        return Ok(None);
+    };
     find_runtime_class_default_iid_from_index(&index, simple_name)
 }
 
@@ -5294,23 +5388,29 @@ pub fn find_runtime_class_default_iid_with_com_session(
     session: &ComMetadataSession,
     winmd_paths: &str,
     simple_name: &str,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>, String> {
     let session_map = session
         .runtime_class_default_iids
-        .get_or_init(|| build_runtime_class_default_iid_map(session.index()));
-    if let Some(found) = session_map.get(simple_name).and_then(Clone::clone) {
-        return Some(found);
+        .get_or_init(|| build_runtime_class_default_iid_map(session.index()))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if let Some(found) = session_map.get(simple_name) {
+        return Ok(found.clone());
     }
-    let sdk = session.sdk_winmd_index(winmd_paths)?;
+    let Some(sdk) = session.sdk_winmd_index(winmd_paths) else {
+        return Ok(None);
+    };
     let sdk_map = session
         .sdk_runtime_class_default_iids
-        .get_or_init(|| build_runtime_class_default_iid_map(sdk));
-    sdk_map.get(simple_name).and_then(Clone::clone)
+        .get_or_init(|| build_runtime_class_default_iid_map(sdk))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(sdk_map.get(simple_name).and_then(Clone::clone))
 }
 
 fn build_runtime_class_default_iid_map(
     index: &reader::Index,
-) -> HashMap<String, Option<(String, String, String)>> {
+) -> Result<HashMap<String, Option<(String, String, String)>>, String> {
     let mut map: HashMap<String, Option<(String, String, String)>> = HashMap::new();
     for def in index.all() {
         if !def
@@ -5323,46 +5423,30 @@ fn build_runtime_class_default_iid_map(
         {
             continue;
         }
-        for implementation in def.interface_impls() {
-            if !implementation.has_attribute("DefaultAttribute") {
-                continue;
+        let Some((name, _, iid)) = crate::meta::resolve_default_interface_def(index, &def)? else {
+            continue;
+        };
+        if !name.generics.is_empty() {
+            continue;
+        }
+        let candidate = (def.namespace().to_string(), name.name, iid);
+        match map.get_mut(def.name()) {
+            None => {
+                map.insert(def.name().to_string(), Some(candidate));
             }
-            let windows_metadata::Type::Name(name) = implementation.interface(&[]) else {
-                continue;
-            };
-            if !name.generics.is_empty() {
-                continue;
+            Some(Some(existing)) if existing == &candidate => {}
+            Some(slot) => {
+                *slot = None;
             }
-            let Some(interface) = index.get(&name.namespace, &name.name).next() else {
-                // Match `find_runtime_class_default_iid_from_index`: an unresolved
-                // default interface returns `None` for that simple name.
-                map.insert(def.name().to_string(), None);
-                break;
-            };
-            let iid = crate::meta::extract_iid(&interface);
-            if iid.is_empty() {
-                continue;
-            }
-            let candidate = (def.namespace().to_string(), name.name, iid);
-            match map.get_mut(def.name()) {
-                None => {
-                    map.insert(def.name().to_string(), Some(candidate));
-                }
-                Some(Some(existing)) if existing == &candidate => {}
-                Some(slot) => {
-                    *slot = None;
-                }
-            }
-            break;
         }
     }
-    map
+    Ok(map)
 }
 
 fn find_runtime_class_default_iid_from_index(
     index: &reader::Index,
     simple_name: &str,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>, String> {
     let mut found = None;
     let mut collision = false;
     for def in index.all() {
@@ -5376,31 +5460,20 @@ fn find_runtime_class_default_iid_from_index(
         {
             continue;
         }
-        for implementation in def.interface_impls() {
-            if !implementation.has_attribute("DefaultAttribute") {
-                continue;
-            }
-            let windows_metadata::Type::Name(name) = implementation.interface(&[]) else {
-                continue;
-            };
-            if !name.generics.is_empty() {
-                continue;
-            }
-            let interface = index.get(&name.namespace, &name.name).next()?;
-            let iid = crate::meta::extract_iid(&interface);
-            if iid.is_empty() {
-                continue;
-            }
-            let candidate = (def.namespace().to_string(), name.name, iid);
-            match &found {
-                None => found = Some(candidate),
-                Some(existing) if existing == &candidate => {}
-                Some(_) => collision = true,
-            }
-            break;
+        let Some((name, _, iid)) = crate::meta::resolve_default_interface_def(index, &def)? else {
+            continue;
+        };
+        if !name.generics.is_empty() {
+            continue;
+        }
+        let candidate = (def.namespace().to_string(), name.name, iid);
+        match &found {
+            None => found = Some(candidate),
+            Some(existing) if existing == &candidate => {}
+            Some(_) => collision = true,
         }
     }
-    (!collision).then_some(found).flatten()
+    Ok((!collision).then_some(found).flatten())
 }
 
 pub fn discover_newest_windows_winmd() -> Option<String> {
@@ -6125,6 +6198,7 @@ mod tests {
                         entry.declaring_namespace,
                         entry.declaring_interface,
                     )
+                    .unwrap()
                     .unwrap_or_else(|| {
                         panic!(
                             "{}.{} is missing",
@@ -6409,6 +6483,7 @@ mod tests {
             "Windows.Win32.Media.MediaFoundation",
             "IMFAttributes",
         )
+        .unwrap()
         .unwrap();
         let raw_index = interface
             .raw_methods
@@ -6459,8 +6534,9 @@ mod tests {
         else {
             return;
         };
-        let interface =
-            parse_com_interface(&winmd, "Windows.Win32.System.Com", "IDataObject").unwrap();
+        let interface = parse_com_interface(&winmd, "Windows.Win32.System.Com", "IDataObject")
+            .unwrap()
+            .unwrap();
         let raw = interface
             .raw_methods
             .as_ref()
@@ -6490,8 +6566,9 @@ mod tests {
         let Ok(winmd) = std::env::var("DYNWINRT_WIN32_WINMD") else {
             return;
         };
-        let interface =
-            parse_com_interface(&winmd, "Windows.Win32.Media.Audio", "IMMDevice").unwrap();
+        let interface = parse_com_interface(&winmd, "Windows.Win32.Media.Audio", "IMMDevice")
+            .unwrap()
+            .unwrap();
         let method = interface
             .raw_methods
             .as_ref()
@@ -6540,7 +6617,9 @@ mod tests {
         let mut missing = Vec::new();
         for name in ["IMDSPDeviceControl", "IWMDMDeviceControl"] {
             let namespace = "Windows.Win32.Media.DeviceManager";
-            let interface = parse_com_interface(&winmd, namespace, name).unwrap();
+            let interface = parse_com_interface(&winmd, namespace, name)
+                .unwrap()
+                .unwrap();
             let raw = interface
                 .raw_methods
                 .as_ref()
@@ -6585,8 +6664,9 @@ mod tests {
         else {
             return;
         };
-        let interface =
-            parse_com_interface(&winmd, "Windows.Win32.Media.Audio", "IAudioClient3").unwrap();
+        let interface = parse_com_interface(&winmd, "Windows.Win32.Media.Audio", "IAudioClient3")
+            .unwrap()
+            .unwrap();
         let actual = interface
             .raw_methods
             .as_ref()
@@ -6685,7 +6765,9 @@ mod tests {
                 "GetCanonicalFormatEtc",
             ),
         ] {
-            let interface = parse_com_interface(&winmd, namespace, name).unwrap();
+            let interface = parse_com_interface(&winmd, namespace, name)
+                .unwrap()
+                .unwrap();
             let method = interface
                 .raw_methods
                 .as_ref()
@@ -6863,6 +6945,7 @@ mod tests {
             ("Windows.Win32.UI.TextServices", "IEnumITfCompositionView"),
         ] {
             let interface = parse_com_interface(&winmd, namespace, name)
+                .unwrap()
                 .unwrap_or_else(|| panic!("{namespace}.{name} is missing"));
             let next = interface
                 .raw_methods
@@ -6883,8 +6966,9 @@ mod tests {
             );
         }
 
-        let unknown =
-            parse_com_interface(&winmd, "Windows.Win32.System.Com", "IEnumUnknown").unwrap();
+        let unknown = parse_com_interface(&winmd, "Windows.Win32.System.Com", "IEnumUnknown")
+            .unwrap()
+            .unwrap();
         let next = unknown
             .raw_methods
             .as_ref()
@@ -7003,7 +7087,9 @@ mod tests {
             ("Windows.Win32.System.WindowsSync", "IEnumItemIds"),
             ("Windows.Win32.Web.MsHtml", "IEnumPrivacyRecords"),
         ] {
-            let unregistered = parse_com_interface(&winmd, namespace, name).unwrap();
+            let unregistered = parse_com_interface(&winmd, namespace, name)
+                .unwrap()
+                .unwrap();
             let next = unregistered
                 .raw_methods
                 .as_ref()
@@ -7031,7 +7117,8 @@ mod tests {
                 &index,
                 contract.interface_namespace,
                 contract.interface_name,
-            ) else {
+            )
+            .unwrap() else {
                 failures.push(format!(
                     "{}.{} is missing",
                     contract.interface_namespace, contract.interface_name
@@ -7102,6 +7189,7 @@ mod tests {
         }
         let interface =
             parse_com_interface(&winmd, "Windows.Win32.Media.Audio", "IAudioSessionControl")
+                .unwrap()
                 .expect("configured metadata must contain IAudioSessionControl");
         let method_index = interface
             .raw_methods
@@ -7407,9 +7495,13 @@ mod tests {
 
         let (session, _) = ComMetadataSession::from_single_bytes(file.into_stream()).unwrap();
         let cached_derived =
-            parse_com_interface_with_com_session(&session, "Tests.Cache", "IWidget2").unwrap();
+            parse_com_interface_with_com_session(&session, "Tests.Cache", "IWidget2")
+                .unwrap()
+                .unwrap();
         let uncached_derived =
-            parse_com_interface_from_index(session.index(), "Tests.Cache", "IWidget2").unwrap();
+            parse_com_interface_from_index(session.index(), "Tests.Cache", "IWidget2")
+                .unwrap()
+                .unwrap();
         assert_eq!(cached_derived.interface.iid, uncached_derived.interface.iid);
         assert_eq!(cached_derived.base_chain, uncached_derived.base_chain);
         assert_eq!(cached_derived.raw_methods, uncached_derived.raw_methods);
@@ -7458,8 +7550,12 @@ mod tests {
             ("Windows.Win32.Media.Audio", "IAudioClient3"),
             ("Windows.Win32.UI.Shell", "IShellLinkW"),
         ] {
-            let cached = parse_com_interface_with_com_session(&session, ns, name).unwrap();
-            let uncached = parse_com_interface_from_index(session.index(), ns, name).unwrap();
+            let cached = parse_com_interface_with_com_session(&session, ns, name)
+                .unwrap()
+                .unwrap();
+            let uncached = parse_com_interface_from_index(session.index(), ns, name)
+                .unwrap()
+                .unwrap();
             assert_eq!(cached.interface.iid, uncached.interface.iid, "{ns}.{name}");
             assert_eq!(cached.base_chain, uncached.base_chain, "{ns}.{name}");
             assert_eq!(cached.base_iids, uncached.base_iids, "{ns}.{name}");
@@ -7630,7 +7726,7 @@ mod tests {
         let (session, _) = ComMetadataSession::from_single_bytes(file.into_stream()).unwrap();
 
         // Bulk parse must not panic on `IChild<T> : IParent<T>` and must return exact COM interfaces.
-        let mut parsed = parse_all_com_interfaces_with_com_session(&session);
+        let mut parsed = parse_all_com_interfaces_with_com_session(&session).unwrap();
         parsed.sort_by(|left, right| left.interface.name.cmp(&right.interface.name));
         let names: Vec<&str> = parsed.iter().map(|i| i.interface.name.as_str()).collect();
         assert_eq!(names, vec!["IBaseCom", "IDerivedCom"]);
@@ -7641,6 +7737,7 @@ mod tests {
                 &interface.interface.namespace,
                 &interface.interface.name,
             )
+            .unwrap()
             .expect("uncached parse");
             assert_eq!(interface.interface.iid, uncached.interface.iid);
             assert_eq!(interface.base_chain, uncached.base_chain);
@@ -7649,17 +7746,27 @@ mod tests {
 
         // Direct lookups of open generic interfaces (with or without arity suffix) must also fail closed without panicking.
         assert!(
-            parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild`1").is_none()
+            parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild`1")
+                .unwrap()
+                .is_none()
         );
-        assert!(parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild").is_none());
-        assert!(parse_com_interface_with_com_session(&session, "Tests.Mixed", "IParent").is_none());
+        assert!(
+            parse_com_interface_with_com_session(&session, "Tests.Mixed", "IChild")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_com_interface_with_com_session(&session, "Tests.Mixed", "IParent")
+                .unwrap()
+                .is_none()
+        );
 
         // Base interface methods should be lazily cached after parsing derived COM interface.
         assert!(!session.caches.interface_methods.read().unwrap().is_empty());
 
         // Single-threaded vs multi-threaded bulk parse must produce identical ordered output.
-        let serial = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 1);
-        let parallel = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 4);
+        let serial = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 1).unwrap();
+        let parallel = parse_all_com_interfaces_from_ctx_with_workers(session.ctx(), 4).unwrap();
         assert_eq!(serial.len(), parallel.len());
         for (left, right) in serial.iter().zip(parallel.iter()) {
             assert_eq!(left.interface.namespace, right.interface.namespace);
@@ -7668,5 +7775,512 @@ mod tests {
             assert_eq!(left.base_chain, right.base_chain);
             assert_eq!(left.raw_methods, right.raw_methods);
         }
+    }
+
+    #[test]
+    fn extract_iid_cached_and_coclass_fail_closed_on_malformed_and_conflicting_guid() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("ComGuidValidation.winmd");
+        let value_type = file.TypeRef("System", "ValueType");
+        let guid_attr = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+        let valid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let bad_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::I32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+
+        let plain_struct = file.TypeDef(
+            "Tests.ComGuid",
+            "PlainStruct",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        let _ = plain_struct;
+
+        let malformed_coclass = file.TypeDef(
+            "Tests.ComGuid",
+            "BadGuidCoclass",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(malformed_coclass),
+            writer::AttributeType::MemberRef(bad_ctor),
+            &[
+                (String::new(), Value::I32(1)),
+                (String::new(), Value::U16(2)),
+                (String::new(), Value::U16(3)),
+                (String::new(), Value::U8(4)),
+                (String::new(), Value::U8(5)),
+                (String::new(), Value::U8(6)),
+                (String::new(), Value::U8(7)),
+                (String::new(), Value::U8(8)),
+                (String::new(), Value::U8(9)),
+                (String::new(), Value::U8(10)),
+                (String::new(), Value::U8(11)),
+            ],
+        );
+
+        let conflicting_coclass = file.TypeDef(
+            "Tests.ComGuid",
+            "ConflictingCoclass",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        for id in [0x1111_0001u32, 0x2222_0002u32] {
+            file.Attribute(
+                writer::HasAttribute::TypeDef(conflicting_coclass),
+                writer::AttributeType::MemberRef(valid_ctor),
+                &[
+                    (String::new(), Value::U32(id)),
+                    (String::new(), Value::U16(0x1000)),
+                    (String::new(), Value::U16(0x2000)),
+                    (String::new(), Value::U8(1)),
+                    (String::new(), Value::U8(2)),
+                    (String::new(), Value::U8(3)),
+                    (String::new(), Value::U8(4)),
+                    (String::new(), Value::U8(5)),
+                    (String::new(), Value::U8(6)),
+                    (String::new(), Value::U8(7)),
+                    (String::new(), Value::U8(8)),
+                ],
+            );
+        }
+
+        let bytes = file.into_stream();
+        let (com_session, _) = ComMetadataSession::from_single_bytes(bytes.clone()).unwrap();
+        let meta_session = crate::meta::MetadataSession::from_index(reader::Index::new(vec![
+            reader::File::new(bytes).unwrap(),
+        ]));
+
+        // Plain struct without GuidAttribute remains Ok(None) and non-coclass.
+        let plain_def = com_session.index().expect("Tests.ComGuid", "PlainStruct");
+        assert_eq!(
+            extract_iid_cached(com_session.ctx(), &plain_def).unwrap(),
+            None
+        );
+        assert_eq!(
+            classify_com_request_with_metadata_session(
+                &meta_session,
+                "Tests.ComGuid",
+                "PlainStruct"
+            )
+            .unwrap(),
+            ComRequestKind::None
+        );
+        assert!(
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "PlainStruct")
+                .unwrap()
+                .is_none()
+        );
+
+        // Malformed GuidAttribute fails closed with Err cleanly (cached, no panic).
+        let classify_err = classify_com_request_with_metadata_session(
+            &meta_session,
+            "Tests.ComGuid",
+            "BadGuidCoclass",
+        )
+        .unwrap_err();
+        assert!(
+            classify_err.contains("Tests.ComGuid.BadGuidCoclass"),
+            "{classify_err}"
+        );
+        let bad_def = com_session
+            .index()
+            .expect("Tests.ComGuid", "BadGuidCoclass");
+        let first_err = extract_iid_cached(com_session.ctx(), &bad_def).unwrap_err();
+        let cached_err = extract_iid_cached(com_session.ctx(), &bad_def).unwrap_err();
+        assert_eq!(first_err, cached_err);
+        assert!(
+            first_err.contains("Tests.ComGuid.BadGuidCoclass"),
+            "{first_err}"
+        );
+        assert!(first_err.contains("argument 0"), "{first_err}");
+        let coclass_err =
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "BadGuidCoclass")
+                .unwrap_err();
+        assert_eq!(coclass_err, first_err);
+
+        // Conflicting GuidAttributes on coclass fail closed with Err.
+        let conflict_err =
+            parse_com_coclass_with_com_session(&com_session, "Tests.ComGuid", "ConflictingCoclass")
+                .unwrap_err();
+        assert!(
+            conflict_err.contains("Tests.ComGuid.ConflictingCoclass"),
+            "{conflict_err}"
+        );
+        assert!(conflict_err.contains("conflicting"), "{conflict_err}");
+    }
+
+    #[test]
+    fn parse_com_coclass_propagates_malformed_associated_interface_guid_as_err() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("CoclassBadIfaceGuid.winmd");
+        let value_type = file.TypeRef("System", "ValueType");
+        let guid_attr = file.TypeRef("Windows.Win32.Foundation.Metadata", "GuidAttribute");
+        let valid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let short_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![Type::U32],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+
+        let _iunknown = file.TypeDef(
+            "Windows.Win32.System.Com",
+            "IUnknown",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+        );
+        let iface = file.TypeDef(
+            "Tests.BadAssoc",
+            "IBrokenThing",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public | TypeAttributes::Abstract | TypeAttributes::Interface,
+        );
+        file.InterfaceImpl(iface, &Type::named("Windows.Win32.System.Com", "IUnknown"));
+        file.Attribute(
+            writer::HasAttribute::TypeDef(iface),
+            writer::AttributeType::MemberRef(short_ctor),
+            &[(String::new(), Value::U32(0x1234))],
+        );
+
+        let coclass = file.TypeDef(
+            "Tests.BadAssoc",
+            "BrokenThing",
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public | TypeAttributes::Sealed,
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(coclass),
+            writer::AttributeType::MemberRef(valid_ctor),
+            &[
+                (String::new(), Value::U32(0x1111_2222)),
+                (String::new(), Value::U16(0x3333)),
+                (String::new(), Value::U16(0x4444)),
+                (String::new(), Value::U8(1)),
+                (String::new(), Value::U8(2)),
+                (String::new(), Value::U8(3)),
+                (String::new(), Value::U8(4)),
+                (String::new(), Value::U8(5)),
+                (String::new(), Value::U8(6)),
+                (String::new(), Value::U8(7)),
+                (String::new(), Value::U8(8)),
+            ],
+        );
+
+        let (session, _) = ComMetadataSession::from_single_bytes(file.into_stream()).unwrap();
+        let err = parse_com_coclass_with_com_session(&session, "Tests.BadAssoc", "BrokenThing")
+            .unwrap_err();
+        assert!(err.contains("Tests.BadAssoc.IBrokenThing"), "{err}");
+        assert!(err.contains("malformed GuidAttribute"), "{err}");
+    }
+
+    #[test]
+    fn com_runtime_class_default_iid_fails_closed_on_conflicting_and_broken_default_attributes() {
+        use windows_metadata::{
+            MethodCallAttributes, Signature, Type, TypeAttributes, Value, writer,
+        };
+
+        let mut file = writer::File::new("ComDefaultAttr.winmd");
+        let object = file.TypeRef("System", "Object");
+        let guid_attr = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+        let guid_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(guid_attr),
+        );
+        let default_attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
+        let default_ctor = file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![],
+            },
+            writer::MemberRefParent::TypeRef(default_attr),
+        );
+
+        let add_iface = |file: &mut writer::File, name: &str, id: u32| {
+            let def = file.TypeDef(
+                "Tests.ComDef",
+                name,
+                writer::TypeDefOrRef::default(),
+                TypeAttributes::Public
+                    | TypeAttributes::Abstract
+                    | TypeAttributes::Interface
+                    | TypeAttributes::WindowsRuntime,
+            );
+            file.Attribute(
+                writer::HasAttribute::TypeDef(def),
+                writer::AttributeType::MemberRef(guid_ctor),
+                &[
+                    (String::new(), Value::U32(id)),
+                    (String::new(), Value::U16(0x1000)),
+                    (String::new(), Value::U16(0x2000)),
+                    (String::new(), Value::U8(1)),
+                    (String::new(), Value::U8(2)),
+                    (String::new(), Value::U8(3)),
+                    (String::new(), Value::U8(4)),
+                    (String::new(), Value::U8(5)),
+                    (String::new(), Value::U8(6)),
+                    (String::new(), Value::U8(7)),
+                    (String::new(), Value::U8(8)),
+                ],
+            );
+        };
+        add_iface(&mut file, "IAlpha", 0xaaaa_0001);
+        add_iface(&mut file, "IBeta", 0xbbbb_0002);
+        let _unattributed = file.TypeDef(
+            "Tests.ComDef",
+            "IUnattributed",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+
+        let valid_class = file.TypeDef(
+            "Tests.ComDef",
+            "GoodClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let valid_impl = file.InterfaceImpl(valid_class, &Type::named("Tests.ComDef", "IAlpha"));
+        file.Attribute(
+            writer::HasAttribute::InterfaceImpl(valid_impl),
+            writer::AttributeType::MemberRef(default_ctor),
+            &[],
+        );
+
+        let bad_class = file.TypeDef(
+            "Tests.ComDef",
+            "BadClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        for target in ["IAlpha", "IBeta"] {
+            let implementation =
+                file.InterfaceImpl(bad_class, &Type::named("Tests.ComDef", target));
+            file.Attribute(
+                writer::HasAttribute::InterfaceImpl(implementation),
+                writer::AttributeType::MemberRef(default_ctor),
+                &[],
+            );
+        }
+
+        // Reuse real SDK simple name `Uri` with an explicit broken `[Default]` target
+        // to prove session lookup fails closed instead of falling back to Windows.winmd.
+        let missing_default = file.TypeDef(
+            "Tests.ComDef",
+            "Uri",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let missing_impl =
+            file.InterfaceImpl(missing_default, &Type::named("Tests.ComDef", "IMissing"));
+        file.Attribute(
+            writer::HasAttribute::InterfaceImpl(missing_impl),
+            writer::AttributeType::MemberRef(default_ctor),
+            &[],
+        );
+
+        let unattributed_default = file.TypeDef(
+            "Tests.ComDef",
+            "UnattributedClass",
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        );
+        let unattributed_impl = file.InterfaceImpl(
+            unattributed_default,
+            &Type::named("Tests.ComDef", "IUnattributed"),
+        );
+        file.Attribute(
+            writer::HasAttribute::InterfaceImpl(unattributed_impl),
+            writer::AttributeType::MemberRef(default_ctor),
+            &[],
+        );
+
+        let bytes = file.into_stream();
+        let (session, _) = ComMetadataSession::from_single_bytes(bytes.clone()).unwrap();
+        let index = reader::Index::new(vec![reader::File::new(bytes).unwrap()]);
+        let ctx = ComParseContext::uncached(&index);
+
+        let good_def = index.expect("Tests.ComDef", "GoodClass");
+        assert_eq!(
+            raw_runtime_class_default_iid(&good_def, ctx).unwrap(),
+            Some("aaaa0001-1000-2000-0102-030405060708".to_string())
+        );
+        assert_eq!(
+            find_runtime_class_default_iid_from_index(&index, "GoodClass").unwrap(),
+            Some((
+                "Tests.ComDef".to_string(),
+                "IAlpha".to_string(),
+                "aaaa0001-1000-2000-0102-030405060708".to_string(),
+            ))
+        );
+
+        let bad_def = index.expect("Tests.ComDef", "BadClass");
+        let raw_err = raw_runtime_class_default_iid(&bad_def, ctx).unwrap_err();
+        assert!(raw_err.contains("Tests.ComDef.BadClass"), "{raw_err}");
+        assert!(raw_err.contains("conflicting"), "{raw_err}");
+
+        let lookup_err = find_runtime_class_default_iid_from_index(&index, "BadClass").unwrap_err();
+        assert!(lookup_err.contains("Tests.ComDef.BadClass"), "{lookup_err}");
+
+        let missing_def = index.expect("Tests.ComDef", "Uri");
+        let missing_raw_err = raw_runtime_class_default_iid(&missing_def, ctx).unwrap_err();
+        assert!(
+            missing_raw_err.contains("Tests.ComDef.IMissing"),
+            "{missing_raw_err}"
+        );
+        let missing_lookup_err =
+            find_runtime_class_default_iid_from_index(&index, "Uri").unwrap_err();
+        assert!(
+            missing_lookup_err.contains("Tests.ComDef.IMissing"),
+            "{missing_lookup_err}"
+        );
+
+        let unattributed_def = index.expect("Tests.ComDef", "UnattributedClass");
+        let unattributed_err = raw_runtime_class_default_iid(&unattributed_def, ctx).unwrap_err();
+        assert!(
+            unattributed_err.contains("Tests.ComDef.IUnattributed"),
+            "{unattributed_err}"
+        );
+        assert!(
+            unattributed_err.contains("missing GuidAttribute"),
+            "{unattributed_err}"
+        );
+        let unattributed_lookup_err =
+            find_runtime_class_default_iid_from_index(&index, "UnattributedClass").unwrap_err();
+        assert!(
+            unattributed_lookup_err.contains("missing GuidAttribute"),
+            "{unattributed_lookup_err}"
+        );
+
+        let map_err = build_runtime_class_default_iid_map(&index).unwrap_err();
+        assert!(map_err.contains("DefaultAttribute"), "{map_err}");
+
+        let session_err =
+            find_runtime_class_default_iid_with_com_session(&session, "", "Uri").unwrap_err();
+        assert!(session_err.contains("DefaultAttribute"), "{session_err}");
+    }
+
+    #[test]
+    fn win32_metadata_all_typedefs_pass_strict_iid_and_default_interface_validation() {
+        let required = std::env::var("DYNWINRT_REQUIRE_WIN32_METADATA").as_deref() == Ok("1");
+        let winmd = std::env::var("DYNWINRT_WIN32_WINMD")
+            .ok()
+            .filter(|path| std::path::Path::new(path).exists());
+        let Some(winmd) = winmd else {
+            assert!(
+                !required,
+                "DYNWINRT_REQUIRE_WIN32_METADATA=1 requires DYNWINRT_WIN32_WINMD"
+            );
+            return;
+        };
+        let session = ComMetadataSession::try_open(&winmd)
+            .expect("Windows.Win32.winmd preflight")
+            .expect("Windows.Win32.winmd");
+        let index = session.index();
+        let mut checked = 0usize;
+        for def in index.all() {
+            crate::meta::extract_iid(&def).unwrap_or_else(|error| {
+                panic!("strict GuidAttribute check failed on Windows.Win32.winmd: {error}")
+            });
+            crate::meta::resolve_default_interface_def(index, &def).unwrap_or_else(|error| {
+                panic!(
+                    "strict DefaultAttribute target check failed on Windows.Win32.winmd: {error}"
+                )
+            });
+            checked += 1;
+        }
+        assert!(
+            checked > 1000,
+            "expected real Windows.Win32.winmd TypeDefs, found {checked}"
+        );
     }
 }

@@ -39,6 +39,7 @@ impl Fixture {
         let path = directory.0.join("Input.winmd");
         fs::write(&path, bytes).unwrap();
         meta::parse_interfaces(path.to_str().unwrap(), NAMESPACE)
+            .unwrap()
             .into_iter()
             .find(|interface| interface.name == "IProbe")
             .expect("writer-authored WinMD must contain IProbe")
@@ -719,7 +720,7 @@ fn stock_winrt_scalar_out_and_array_signatures_remain_implementable() {
         eprintln!("Skipping stock signature controls: Windows.winmd is unavailable");
         return;
     }
-    let foundation = meta::parse_interfaces(winmd, "Windows.Foundation");
+    let foundation = meta::parse_interfaces(winmd, "Windows.Foundation").unwrap();
     let mut interfaces = ["IStringable", "IClosable", "IPropertyValue"]
         .into_iter()
         .map(|name| {
@@ -732,6 +733,7 @@ fn stock_winrt_scalar_out_and_array_signatures_remain_implementable() {
         .collect::<Vec<_>>();
     interfaces.push(
         meta::parse_class(winmd, "Windows.Storage.Streams", "DataReader")
+            .unwrap()
             .unwrap()
             .default_interface
             .unwrap(),

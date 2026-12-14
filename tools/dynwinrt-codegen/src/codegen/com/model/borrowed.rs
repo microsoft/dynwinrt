@@ -49,7 +49,7 @@ pub(in crate::codegen::com) fn validate(
                 session,
                 &record.namespace,
                 &record.name,
-            )
+            )?
             .ok_or_else(|| format!("Borrowed-copy dependency {identity} is absent"))?;
             evidence::validate_interface(&dependency)?;
             for entry in evidence::catalog_entries(&dependency) {
