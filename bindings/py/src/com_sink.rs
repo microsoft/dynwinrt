@@ -1906,18 +1906,31 @@ def tick(slot, v):
                             }
                         }
                     }
+                    // Join off-GIL: `ctrl.disconnect()` may drop the last strong
+                    // `Arc<ComSinkCallbackCell>`, whose `Drop` attaches to the GIL.
+                    disconnector.join().unwrap();
+                    // Deterministically verify post-disconnect fail-closed even if the
+                    // race loop finished before `disconnector` executed `disconnect()`.
+                    let post_disconnect = unsafe {
+                        method.invoke_values_with_output_kinds(
+                            ptr.0,
+                            &[dynwinrt::com::Value::WinRt(dynwinrt::WinRTValue::I32(1))],
+                        )
+                    };
                     drop(slot);
                     drop(pin);
+                    match post_disconnect {
+                        Err(dynwinrt::Error::WindowsError(e)) => assert_eq!(e.code(), E_FAIL),
+                        other => panic!("expected E_FAIL after disconnect, got {other:?}"),
+                    }
                 });
 
-                disconnector.join().unwrap();
                 assert!(done.load(Ordering::Acquire));
                 assert!(handle.inner.is_disconnected());
                 assert_eq!(
                     succeeded.load(Ordering::Relaxed) + failed_closed.load(Ordering::Relaxed),
                     200
                 );
-                assert!(failed_closed.load(Ordering::Relaxed) > 0);
 
                 view.release_for_test(py).unwrap();
                 handle.inner.dispose_detached(py, true).unwrap();
