@@ -1,34 +1,39 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+import { DynWin32Resource } from "@microsoft/dynwinrt/win32";
 import {
+  HKEY_LOCAL_MACHINE,
+  REG_SAM_FLAGS,
+  WIN32_ERROR,
   regOpenKeyEx,
   regQueryValueEx,
 } from "./generated/win32/windows/win32/system/registry/index.mjs";
-
-const HKEY_LOCAL_MACHINE = 0x80000002n;
-const KEY_READ = 0x20019;
-const ERROR_SUCCESS = 0;
 
 const opened = regOpenKeyEx(
   HKEY_LOCAL_MACHINE,
   "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
   0,
-  KEY_READ,
+  REG_SAM_FLAGS.KEY_READ,
 );
-if (opened.status !== ERROR_SUCCESS || !opened.key) {
+if (
+  opened.status !== WIN32_ERROR.ERROR_SUCCESS ||
+  !(opened.key instanceof DynWin32Resource)
+) {
   throw new Error(`RegOpenKeyEx failed with status ${opened.status}`);
 }
 
+// Use try/finally for Node.js 18+ compatibility. DynWin32Resource also
+// implements [Symbol.dispose]() for `using` in TypeScript and Node.js 24+.
 try {
   const probe = regQueryValueEx(opened.key, "ProductName", null);
-  if (probe.status !== ERROR_SUCCESS) {
+  if (probe.status !== WIN32_ERROR.ERROR_SUCCESS || probe.dataSize === null) {
     throw new Error(`RegQueryValueEx size query failed with status ${probe.status}`);
   }
 
   const data = Buffer.alloc(probe.dataSize);
   const result = regQueryValueEx(opened.key, "ProductName", data);
-  if (result.status !== ERROR_SUCCESS) {
+  if (result.status !== WIN32_ERROR.ERROR_SUCCESS || result.dataSize === null) {
     throw new Error(`RegQueryValueEx failed with status ${result.status}`);
   }
 

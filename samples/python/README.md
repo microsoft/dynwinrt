@@ -27,9 +27,12 @@ when switching samples in a shared interpreter.
 | [`custom-winmd-codegen`](custom-winmd-codegen/) | Generate, type, and import a Python package from an external WinMD |
 | [`winui-tic-tac-toe`](winui-tic-tac-toe/) | XAML, a Python-defined WinUI control, native layout overrides, and Fluent resources |
 | [`winui-tic-tac-toe-code-only`](winui-tic-tac-toe-code-only/) | A larger programmatic WinUI application without XAML |
+| [`win32`](win32/) | Stock-Windows Flat Win32 (Registry, typed POD + PEP 688 `memoryview`, DPAPI, piped process stdout, `FreeWith` known folder, `asyncio` overlapped I/O) and Classic COM (`IShellLinkW`, `IMalloc`) in one wheel |
 
 The Windows App SDK samples require matching metadata, runtime packages, and a
 bootstrap DLL. Their `winapp.yaml` configuration is already checked in, so
 `winapp restore` prepares those inputs and the sample `generate.ps1` creates
 Python bindings from the resulting metadata lockfile. The stock Windows samples
-auto-detect the newest installed Windows SDK `Windows.winmd`.
+auto-detect the newest installed Windows SDK `Windows.winmd`. For setup,
+metadata, apartment, bootstrap, or wheel errors, see the
+[Troubleshooting guide](../../docs/guides/troubleshooting.md).

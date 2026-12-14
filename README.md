@@ -146,7 +146,7 @@ STA threads, or deterministic teardown boundaries, opt in to explicit
 | Local AI inference | [Aion Instruct chat in Electron](samples/js/electron-aion-chat/README.md) |
 | WinRT and Classic COM interop | [Windows Hello in Electron](samples/js/windows-hello/README.md) |
 | Async file operations | [Python file I/O](samples/python/async-file-io/README.md) |
-| Flat Win32 APIs (experimental) | [System information, Registry, and async file I/O](samples/js/win32/README.md) |
+| Flat Win32 APIs (experimental) | [JavaScript Win32 desktop workflows](samples/js/win32/README.md), [Python Win32 + Classic COM desktop sample](samples/python/win32/README.md) |
 
 Each sample documents its Windows version, SDK, package identity, and hardware
 requirements. Browse all [JavaScript/Electron samples](samples/js/README.md) or
@@ -170,6 +170,7 @@ for notifications, file pickers, Phi Silica, and WinML provider integration.
 | Use Classic COM APIs | [Usage guide](docs/guides/windows/classic-com-usage.md) |
 | Use flat Win32 APIs | [Capabilities and contract boundaries](docs/architecture/flat-win32-contracts.md) |
 | Configure package identity and deployment | [Node.js development](docs/guides/node/dev-mode.md), [MSIX packaging](docs/guides/windows/msix-packaging.md) |
+| Troubleshoot metadata, apartments, bootstrap, and wheels | [Troubleshooting guide](docs/guides/troubleshooting.md) |
 
 ## Development
 
