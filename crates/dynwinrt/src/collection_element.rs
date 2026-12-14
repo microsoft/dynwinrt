@@ -685,6 +685,35 @@ impl ElementSpec {
         true
     }
 
+    /// Pure in-memory struct comparison using pre-resolved `&ComObjectIdentity`
+    /// references (zero COM vtable calls, safe while holding a collection mutex).
+    unsafe fn bytes_equal_with_identity_refs(
+        &self,
+        left: &[u8],
+        left_ids: &[ComObjectIdentity],
+        right: &[u8],
+        right_ids: &[&ComObjectIdentity],
+    ) -> bool {
+        debug_assert_eq!(left.len(), self.layout.size());
+        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
+        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
+        let mut com_idx = 0usize;
+        for field in self.eq_fields.iter() {
+            let matched = if field.kind == EqFieldKind::ComPointer {
+                let eq = left_ids[com_idx].equal(right_ids[com_idx]);
+                com_idx += 1;
+                eq
+            } else {
+                field.equal_non_com(left, right)
+            };
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) unsafe fn write_word_out(
         &self,
         raw: usize,
@@ -1875,18 +1904,24 @@ impl ComObjectIdentity {
 
     /// Resolve canonical COM `IUnknown` identity and optional boxed
     /// `PropertyType::String` payload strictly outside any collection mutex.
-    pub(crate) unsafe fn resolve(raw: *mut c_void) -> Self {
+    ///
+    /// Fails fast with `E_FAIL` if the same raw pointer is already being probed
+    /// on the current thread (preventing unbounded recursion when an unstored
+    /// object's `QueryInterface` re-enters `IndexOf` / `HasKey` / `Lookup` /
+    /// `Append` / `Insert` on `self`).
+    pub(crate) unsafe fn resolve(raw: *mut c_void) -> std::result::Result<Self, HRESULT> {
         if raw.is_null() {
-            return Self::NULL;
+            return Ok(Self::NULL);
         }
+        let _probe_guard = ActiveComProbeGuard::enter(raw as usize)?;
         let canonical_iunknown =
             query_canonical_iunknown(raw).map_or(0, |unk| unk.as_raw() as usize);
         let boxed_string = boxed_hstring(raw);
-        Self {
+        Ok(Self {
             raw_ptr: raw as usize,
             canonical_iunknown,
             boxed_string,
-        }
+        })
     }
 
     pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
@@ -1954,7 +1989,7 @@ impl ResolvedComIdentities {
         match (spec.is_libffi(), item) {
             (false, BorrowedItem::Word(word)) => {
                 debug_assert_eq!(count, 1);
-                Ok(Self::One(ComObjectIdentity::resolve(word as *mut c_void)))
+                Ok(Self::One(ComObjectIdentity::resolve(word as *mut c_void)?))
             }
             (true, BorrowedItem::Bytes(ptr)) => {
                 if ptr.is_null() {
@@ -1965,12 +2000,12 @@ impl ResolvedComIdentities {
                         .add(spec.com_eq_offsets[0])
                         .cast::<*mut c_void>()
                         .read_unaligned();
-                    Ok(Self::One(ComObjectIdentity::resolve(raw)))
+                    Ok(Self::One(ComObjectIdentity::resolve(raw)?))
                 } else {
                     let mut ids = vec_with_capacity(count)?;
                     for &offset in spec.com_eq_offsets.iter() {
                         let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned();
-                        ids.push(ComObjectIdentity::resolve(raw));
+                        ids.push(ComObjectIdentity::resolve(raw)?);
                     }
                     Ok(Self::Many(ids))
                 }
@@ -2243,7 +2278,12 @@ impl ElementStorage {
         let mut items = Vec::with_capacity(objects.len());
         let mut com_identities = Vec::with_capacity(objects.len());
         for obj in objects {
-            let id = unsafe { ComObjectIdentity::resolve(obj.as_raw()) };
+            let raw = obj.as_raw();
+            let id = unsafe { ComObjectIdentity::resolve(raw) }.unwrap_or(ComObjectIdentity {
+                raw_ptr: raw as usize,
+                canonical_iunknown: 0,
+                boxed_string: None,
+            });
             items.push(obj.into_raw() as usize);
             com_identities.push(id);
         }
@@ -2698,7 +2738,7 @@ impl ElementStorage {
                     let slot_ptr = buf.slot_ptr(i);
                     for &offset in buf.spec.com_eq_offsets.iter() {
                         let raw = slot_ptr.add(offset).cast::<*mut c_void>().read_unaligned();
-                        com_identities.push(ComObjectIdentity::resolve(raw));
+                        com_identities.push(ComObjectIdentity::resolve(raw)?);
                     }
                 }
             }
@@ -2737,7 +2777,7 @@ impl ElementStorage {
                 items.push(stored);
             }
             if com_count > 0 {
-                com_identities.push(ComObjectIdentity::resolve(stored as *mut c_void));
+                com_identities.push(ComObjectIdentity::resolve(stored as *mut c_void)?);
             }
         }
         Ok(Self {
@@ -2855,37 +2895,25 @@ impl ElementStorage {
                     }
                     return Some(None);
                 }
+                let mut cached_ids: Vec<&ComObjectIdentity> = Vec::new();
+                cached_ids.try_reserve_exact(count).ok()?;
                 for &offset in buf.spec.com_eq_offsets.iter() {
                     let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
-                    if raw != 0 && !self.com_identities.iter().any(|id| id.raw_ptr == raw) {
-                        return None;
-                    }
+                    let cached_id = if raw == 0 {
+                        &ComObjectIdentity::NULL
+                    } else {
+                        self.com_identities.iter().find(|id| id.raw_ptr == raw)?
+                    };
+                    cached_ids.push(cached_id);
                 }
                 for i in 0..buf.len() {
                     let stored_ids = &self.com_identities[i * count..(i + 1) * count];
-                    let mut com_idx = 0usize;
-                    let mut matched = true;
-                    for field in buf.spec.eq_fields.iter() {
-                        let field_eq = if field.kind == EqFieldKind::ComPointer {
-                            let raw = ptr.add(field.offset).cast::<*mut c_void>().read_unaligned()
-                                as usize;
-                            let cached_id = if raw == 0 {
-                                &ComObjectIdentity::NULL
-                            } else {
-                                self.com_identities.iter().find(|id| id.raw_ptr == raw)?
-                            };
-                            let eq = stored_ids[com_idx].equal(cached_id);
-                            com_idx += 1;
-                            eq
-                        } else {
-                            field.equal_non_com(buf.as_slice(i), needle_slice)
-                        };
-                        if !field_eq {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    if matched {
+                    if buf.spec.bytes_equal_with_identity_refs(
+                        buf.as_slice(i),
+                        stored_ids,
+                        needle_slice,
+                        &cached_ids,
+                    ) {
                         return Some(Some(i));
                     }
                 }
@@ -3044,6 +3072,48 @@ unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
     Some(std::mem::transmute::<*mut c_void, HSTRING>(hstr_raw))
 }
 
+thread_local! {
+    static ACTIVE_COM_PROBES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ActiveComProbeGuard {
+    raw: usize,
+}
+
+impl ActiveComProbeGuard {
+    fn enter(raw: usize) -> std::result::Result<Self, HRESULT> {
+        let entered = ACTIVE_COM_PROBES.try_with(|probes| {
+            let Ok(mut list) = probes.try_borrow_mut() else {
+                return Err(crate::com_helpers::E_FAIL);
+            };
+            if list.contains(&raw) {
+                return Err(crate::com_helpers::E_FAIL);
+            }
+            list.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+            list.push(raw);
+            Ok(())
+        });
+        match entered {
+            Ok(Ok(())) => Ok(Self { raw }),
+            Ok(Err(hr)) => Err(hr),
+            Err(_) => Err(crate::com_helpers::E_FAIL),
+        }
+    }
+}
+
+impl Drop for ActiveComProbeGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_COM_PROBES.try_with(|probes| {
+            if let Ok(mut list) = probes.try_borrow_mut()
+                && let Some(pos) = list.iter().rposition(|&entry| entry == self.raw)
+            {
+                list.remove(pos);
+            }
+        });
+    }
+}
+
 /// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)
 /// elements, map keys, and COM-pointer struct fields:
 ///
@@ -3065,7 +3135,13 @@ pub(crate) unsafe fn com_objects_equal(left: *mut c_void, right: *mut c_void) ->
     if left.is_null() || right.is_null() {
         return false;
     }
-    ComObjectIdentity::resolve(left).equal(&ComObjectIdentity::resolve(right))
+    let Ok(left_id) = ComObjectIdentity::resolve(left) else {
+        return false;
+    };
+    let Ok(right_id) = ComObjectIdentity::resolve(right) else {
+        return false;
+    };
+    left_id.equal(&right_id)
 }
 
 // ======================================================================

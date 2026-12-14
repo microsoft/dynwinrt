@@ -3431,4 +3431,123 @@ mod tests {
             raw_vec,
         ));
     }
+
+    #[test]
+    fn test_vector_unstored_reentrant_probe_fails_fast_with_e_fail_without_recursion() {
+        #[repr(C)]
+        struct UnstoredSelfLookupCom {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            vec_ptr: *mut c_void,
+            nested_hrs: Arc<Mutex<Vec<HRESULT>>>,
+        }
+
+        impl UnstoredSelfLookupCom {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_u,
+                get_runtime_class_name: Self::get_runtime_class_name_u,
+                get_trust_level: Self::get_trust_level_u,
+            };
+            inspectable_stubs!(u);
+
+            fn create(vec_ptr: *mut c_void, nested_hrs: Arc<Mutex<Vec<HRESULT>>>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    vec_ptr,
+                    nested_hrs,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                // Unguarded IndexOf(self) while `self` is NOT yet stored in the non-empty vector.
+                let vt = &**(me.vec_ptr as *const *const VectorVtbl);
+                let mut idx = u32::MAX;
+                let mut found = false;
+                let nested = (vt.index_of)(me.vec_ptr, this, &mut idx, &mut found);
+                me.nested_hrs.lock().unwrap().push(nested);
+
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.vector_iids(&table.object());
+        let seed =
+            windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/seed"))
+                .unwrap();
+        let raw_vec = create_vector_from_values(
+            &[crate::WinRTValue::object(seed.cast().unwrap())],
+            &table.object(),
+            iids.clone(),
+        )
+        .unwrap();
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vec.query(&iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+        let nested_hrs = Arc::new(Mutex::new(Vec::new()));
+        let obj = UnstoredSelfLookupCom::create(vec_ptr, nested_hrs.clone());
+
+        // Append into non-empty vector triggers QI -> IndexOf(self): active-probe guard must
+        // fail the nested probe with E_FAIL (zero stack overflow) and let Append succeed.
+        assert_eq!(unsafe { (vec_vtbl.append)(vec_ptr, obj.as_raw()) }, S_OK);
+        let recorded = nested_hrs.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&hr| hr == E_FAIL));
+
+        // Once stored, IndexOf(obj) hits the cached fast path and returns (true, 1).
+        let mut size = 0u32;
+        assert_eq!(unsafe { (vec_vtbl.get_size)(vec_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 2);
+        let mut idx = u32::MAX;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, obj.as_raw(), &mut idx, &mut found) },
+            S_OK
+        );
+        assert_eq!((found, idx), (true, 1));
+
+        drop((obj, vec_guard, raw_vec));
+    }
 }

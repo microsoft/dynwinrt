@@ -2572,4 +2572,138 @@ mod tests {
         unsafe { (*raw_key).map_ptr.store(0, Ordering::SeqCst) };
         drop((view_guard, key, map_guard, raw_map));
     }
+
+    #[test]
+    fn test_map_unstored_reentrant_probe_fails_fast_with_e_fail_without_recursion() {
+        #[repr(C)]
+        struct UnstoredSelfLookupKey {
+            vtable: *const IInspectableVtbl,
+            ref_count: windows_core::imp::RefCount,
+            map_ptr: *mut c_void,
+            nested_hrs: Arc<Mutex<Vec<HRESULT>>>,
+        }
+
+        impl UnstoredSelfLookupKey {
+            const VTBL: IInspectableVtbl = IInspectableVtbl {
+                base: windows_core::IUnknown_Vtbl {
+                    QueryInterface: Self::qi,
+                    AddRef: Self::add_ref,
+                    Release: Self::release,
+                },
+                get_iids: Self::get_iids_u,
+                get_runtime_class_name: Self::get_runtime_class_name_u,
+                get_trust_level: Self::get_trust_level_u,
+            };
+            inspectable_stubs!(u);
+
+            fn create(map_ptr: *mut c_void, nested_hrs: Arc<Mutex<Vec<HRESULT>>>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    map_ptr,
+                    nested_hrs,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                // Unguarded HasKey(self) while `self` is NOT yet stored in the non-empty map.
+                let vt = &**(me.map_ptr as *const *const MapVtbl);
+                let mut has = false;
+                let nested = (vt.has_key)(me.map_ptr, this, &mut has);
+                me.nested_hrs.lock().unwrap().push(nested);
+
+                let iid = &*iid;
+                if *iid == IUnknown::IID || *iid == windows_core::IInspectable::IID {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    drop(Box::from_raw(this as *mut Self));
+                }
+                rem
+            }
+        }
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+        let iids = table.map_iids(&table.object(), &table.i32_type());
+        let seed =
+            windows::Foundation::Uri::CreateUri(windows_core::h!("https://example.com/map-seed"))
+                .unwrap();
+        let raw_map = create_map_from_values(
+            &[(
+                crate::WinRTValue::object(seed.cast().unwrap()),
+                crate::WinRTValue::I32(1),
+            )],
+            &table.object(),
+            &table.i32_type(),
+            iids.clone(),
+        )
+        .unwrap();
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+
+        let nested_hrs = Arc::new(Mutex::new(Vec::new()));
+        let key = UnstoredSelfLookupKey::create(map_ptr, nested_hrs.clone());
+
+        // Insert into non-empty map triggers QI -> HasKey(self): active-probe guard must
+        // fail the nested probe with E_FAIL (zero stack overflow) and let Insert succeed.
+        let mut replaced = true;
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, key.as_raw(), 42usize as *mut c_void, &mut replaced)
+            },
+            S_OK
+        );
+        assert!(!replaced);
+        let recorded = nested_hrs.lock().unwrap().clone();
+        assert!(!recorded.is_empty());
+        assert!(recorded.iter().all(|&hr| hr == E_FAIL));
+
+        // Once stored, HasKey(key) and Lookup(key) hit the cached fast path and succeed.
+        let mut size = 0u32;
+        assert_eq!(unsafe { (map_vtbl.get_size)(map_ptr, &mut size) }, S_OK);
+        assert_eq!(size, 2);
+        let mut has = false;
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, key.as_raw(), &mut has) },
+            S_OK
+        );
+        assert!(has);
+        let mut val = 0i32;
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(map_ptr, key.as_raw(), (&mut val as *mut i32).cast()) },
+            S_OK
+        );
+        assert_eq!(val, 42);
+
+        drop((key, map_guard, raw_map));
+    }
 }
