@@ -413,7 +413,6 @@ export function check(probe: ICollectionProjectionProbe): void {
         let mut options = support::StrictTscOptions {
             module: "NodeNext",
             module_resolution: "NodeNext",
-            include: vec!["consumer.ts"],
             ..support::StrictTscOptions::default()
         };
         if linked_real_runtime {
