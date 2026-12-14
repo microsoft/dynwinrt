@@ -44,8 +44,9 @@ impl Drop for Fixture {
 }
 
 fn generate_real_class(namespace: &str, name: &str) -> Option<String> {
-    let class = meta::parse_class(WINDOWS_WINMD, namespace, name)?;
-    let deps = meta::resolve_python_dependencies(WINDOWS_WINMD, &[class.clone()], &[], &[]);
+    let class = meta::parse_class(WINDOWS_WINMD, namespace, name).unwrap()?;
+    let deps =
+        meta::resolve_python_dependencies(WINDOWS_WINMD, &[class.clone()], &[], &[]).unwrap();
     let mut known = HashSet::new();
     known.insert(class.name.clone());
     known.extend(deps.classes.iter().map(|class| class.name.clone()));

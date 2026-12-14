@@ -46,6 +46,7 @@ fn file_dialog_flags_accept_signed_js_bit_patterns_without_opening_a_dialog() {
     }
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IFileDialog")
+            .unwrap()
             .unwrap();
     let options = interface
         .referenced_enums
@@ -219,8 +220,9 @@ fn project_isolated_com_method(
     interface_name: &str,
     method_name: &str,
 ) -> com::ComGeneratedOutput {
-    let interface =
-        com_metadata::parse_com_interface(&win32_winmd(), namespace, interface_name).unwrap();
+    let interface = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface_name)
+        .unwrap()
+        .unwrap();
     com::generate_com_interface_files(&isolate_com_method(&interface, method_name), &win32_winmd())
         .unwrap()
 }
@@ -248,6 +250,7 @@ fn file_dialog_events_and_drop_target_project_safe_javascript_sinks() {
         "Windows.Win32.UI.Shell",
         "IFileDialogEvents",
     )
+    .unwrap()
     .expect("IFileDialogEvents must exist");
     assert_eq!(events.base_chain, ["IUnknown"]);
     assert_eq!(events.own_methods_start, 3);
@@ -279,6 +282,7 @@ fn file_dialog_events_and_drop_target_project_safe_javascript_sinks() {
 
     let dialog =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IFileDialog")
+            .unwrap()
             .expect("IFileDialog must exist");
     assert_ne!(dialog.base_chain, ["IUnknown"]);
     let output = com::generate_com_interface_files(&dialog, &win32_winmd()).unwrap();
@@ -290,6 +294,7 @@ fn file_dialog_events_and_drop_target_project_safe_javascript_sinks() {
         "Windows.Win32.System.Ole",
         "IDropTarget",
     )
+    .unwrap()
     .expect("IDropTarget must exist");
     assert_eq!(drop_target.base_chain, ["IUnknown"]);
     let output = com::generate_com_interface_files(&drop_target, &win32_winmd()).unwrap();
@@ -311,6 +316,7 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
         "Windows.Win32.System.Com.StructuredStorage",
         "IPropertyBag",
     )
+    .unwrap()
     .expect("IPropertyBag must exist");
     let read = property_bag
         .raw_methods
@@ -339,6 +345,7 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
         "Windows.Win32.UI.Shell.PropertiesSystem",
         "IPropertyStore",
     )
+    .unwrap()
     .expect("IPropertyStore must exist");
     let get_value = property_store
         .raw_methods
@@ -366,6 +373,7 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
         "Windows.Win32.System.Wmi",
         "IWbemContext",
     )
+    .unwrap()
     .expect("IWbemContext must exist");
     let get_names = context
         .raw_methods
@@ -440,6 +448,7 @@ fn real_metadata_preserves_automation_pointer_contracts_and_fails_closed() {
 
     let type_comp =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "ITypeComp")
+            .unwrap()
             .expect("ITypeComp must exist");
     let bind = type_comp
         .raw_methods
@@ -485,6 +494,7 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         "Windows.Win32.UI.Accessibility",
         "IAccessible",
     )
+    .unwrap()
     .expect("IAccessible must exist");
     assert_eq!(
         accessible.interface.iid,
@@ -543,6 +553,7 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         "Windows.Win32.UI.Accessibility",
         "IUIAutomation",
     )
+    .unwrap()
     .expect("IUIAutomation must exist");
     assert_eq!(
         automation.interface.iid,
@@ -625,6 +636,7 @@ fn real_metadata_projects_required_variant_by_value_inputs() {
         "Windows.Win32.System.Com.StructuredStorage",
         "IPropertyBag",
     )
+    .unwrap()
     .expect("IPropertyBag must exist");
     let isolated_write = isolate_com_method(&property_bag, "Write");
     let pointer_variant = isolated_write.raw_methods.as_ref().unwrap()[0]
@@ -742,6 +754,7 @@ fn real_metadata_projects_exact_documented_safearray_families() {
             "Windows.Win32.System.Performance",
             interface,
         )
+        .unwrap()
         .unwrap();
         com::generate_com_interface_files(&parsed, &win32_winmd())
             .unwrap_or_else(|error| panic!("{interface} must project completely: {error}"));
@@ -752,6 +765,7 @@ fn real_metadata_projects_exact_documented_safearray_families() {
         "Windows.Win32.UI.Accessibility",
         "IUIAutomationClientInfo",
     )
+    .unwrap()
     .unwrap();
     assert_eq!(
         client_info.interface.iid,
@@ -856,6 +870,7 @@ fn fragment_embedded_roots_preserve_their_documented_nullable_safearray() {
         "Windows.Win32.UI.Accessibility",
         "IRawElementProviderFragment",
     )
+    .unwrap()
     .unwrap();
     let mut drifted = isolate_com_method(&fragment, "GetEmbeddedFragmentRoots");
     drifted.raw_methods.as_mut().unwrap()[0].params[0].name = "changed".into();
@@ -906,8 +921,9 @@ fn nearest_unproven_safearray_shapes_remain_fail_closed() {
             "GetEnums",
         ),
     ] {
-        let parsed =
-            com_metadata::parse_com_interface(&win32_winmd(), namespace, interface).unwrap();
+        let parsed = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface)
+            .unwrap()
+            .unwrap();
         let error =
             com::generate_com_interface_files(&isolate_com_method(&parsed, method), &win32_winmd())
                 .expect_err("unproven SAFEARRAY shape must fail closed");
@@ -927,6 +943,7 @@ fn real_metadata_projects_complete_idispatch_with_automation_compounds() {
 
     let dispatch =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IDispatch")
+            .unwrap()
             .expect("IDispatch must exist");
     let raw_index = dispatch
         .raw_methods
@@ -1192,6 +1209,7 @@ fn parse_itaskbarlist3_iid() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .expect("ITaskbarList3 must exist in Win32 metadata");
     assert_eq!(com_iface.interface.name, "ITaskbarList3");
     assert_eq!(com_iface.interface.namespace, "Windows.Win32.UI.Shell");
@@ -1215,6 +1233,7 @@ fn parse_itaskbarlist3_vtable_slots() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .expect("ITaskbarList3 must exist");
 
     let by_name = |n: &str| -> usize {
@@ -1269,6 +1288,7 @@ fn itaskbarlist3_is_iunknown_rooted() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     assert_eq!(com_iface.base_offset, 3);
     assert!(com_iface.is_iunknown_rooted);
@@ -1294,6 +1314,7 @@ fn itaskbarlist3_clsid_resolution() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     assert_eq!(
         com_iface.coclass_clsid.as_deref(),
@@ -1378,6 +1399,7 @@ fn param_type_mapping() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
 
     // Generate wrapper as a text bundle we can inspect for the mapping decisions
@@ -1445,6 +1467,7 @@ fn shelllink_scalar_out_pointers_preserve_pointee_types() {
     }
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellLinkW")
+            .unwrap()
             .unwrap();
 
     let get_show_cmd = interface
@@ -1499,6 +1522,7 @@ fn nullable_native_pod_pointer_preserves_null_projection() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let output = com::generate_com_interface_files(&interface, &win32_winmd()).unwrap();
 
@@ -1533,6 +1557,7 @@ fn partial_generation_only_emits_target_interface() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for classic-COM interface");
@@ -1578,6 +1603,7 @@ fn dts_surface_is_natural_and_clean() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for classic-COM interface");
@@ -1656,6 +1682,7 @@ fn js_body_uses_cocreateinstance_and_correct_slots() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for classic-COM interface");
@@ -1710,6 +1737,7 @@ fn taskbarlist3_settabactive_projects_hwndmdi_as_mdi_not_mdi_mixed_case() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for classic-COM interface");
@@ -1749,6 +1777,7 @@ fn taskbarlist3_generated_output_has_lifecycle_members_and_doc_links() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for classic-COM interface");
@@ -1801,6 +1830,7 @@ fn winrt_interfaces_still_use_offset_6() {
     };
     // Take Windows.Foundation.Uri's default interface — pick one that has methods.
     let class = meta::parse_class(&windows_winmd, "Windows.Foundation", "Uri")
+        .unwrap()
         .expect("Windows.Foundation.Uri must be present");
     let default_iface = class
         .default_interface
@@ -1831,7 +1861,8 @@ fn interface_not_found_is_clean_none() {
         &win32_winmd(),
         "Windows.Win32.UI.Shell",
         "IDoesNotExist_XYZ",
-    );
+    )
+    .unwrap();
     assert!(missing.is_none());
 }
 
@@ -1847,6 +1878,7 @@ fn qi_only_interface_has_no_create() {
     // "Persist" coclass anywhere in the metadata — verified via probe.
     let com_iface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IPersist")
+            .unwrap()
             .expect("IPersist must exist in Win32 metadata");
     assert!(
         com_iface.coclass_clsid.is_none(),
@@ -1906,6 +1938,7 @@ fn generation_is_deterministic() {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .unwrap();
         com::generate_com_interface_files(&com, &win32_winmd())
             .expect("codegen must succeed for classic-COM interface")
@@ -1916,6 +1949,7 @@ fn generation_is_deterministic() {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .unwrap();
         com::generate_com_interface_files(&com, &win32_winmd())
             .expect("codegen must succeed for classic-COM interface")
@@ -2022,6 +2056,7 @@ fn snapshot_ishelllinkw_native_pod() {
     }
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellLinkW")
+            .unwrap()
             .expect("IShellLinkW must exist");
     let out = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("codegen must succeed for IShellLinkW");
@@ -2077,6 +2112,7 @@ fn import_name_flag_is_honored_by_com_path() {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .expect("ITaskbarList3 must exist");
         com::generate_com_interface_files(&com_iface, &win32_winmd())
             .expect("codegen must succeed for classic-COM interface")
@@ -2108,6 +2144,7 @@ fn import_name_flag_is_honored_by_com_path() {
             "Windows.Win32.UI.Shell",
             "ITaskbarList3",
         )
+        .unwrap()
         .expect("ITaskbarList3 must exist");
         com::generate_com_interface_files(&com_iface, &win32_winmd())
             .expect("codegen must succeed for classic-COM interface")
@@ -2144,6 +2181,7 @@ fn import_name_flag_is_honored_by_interop_wrapper() {
             "Windows.Win32.UI.Shell",
             "IDataTransferManagerInterop",
         )
+        .unwrap()
         .expect("IDataTransferManagerInterop must exist");
         com::generate_com_interface_files(&com_iface, &win32_winmd())
             .expect("codegen must succeed for classic-COM interop interface")
@@ -2187,6 +2225,7 @@ fn shellitem_getdisplayname_is_not_classified_as_caller_owned_string_buffer() {
 
     let com_iface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellItem")
+            .unwrap()
             .expect("IShellItem must exist");
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for IShellItem");
@@ -2219,6 +2258,7 @@ fn thumbnail_provider_returns_a_delete_object_owned_handle() {
         "Windows.Win32.UI.Shell",
         "IThumbnailProvider",
     )
+    .unwrap()
     .expect("IThumbnailProvider must exist");
     let get_thumbnail = interface
         .raw_methods
@@ -2263,6 +2303,7 @@ fn data_object_projects_hglobal_format_and_medium_values() {
         "Windows.Win32.System.Com",
         "IDataObject",
     )
+    .unwrap()
     .expect("IDataObject must exist");
     let set_data_contract = interface
         .raw_methods
@@ -2320,6 +2361,7 @@ fn data_object_projects_hglobal_format_and_medium_values() {
         "Windows.Win32.System.Com",
         "IAdviseSink",
     )
+    .unwrap()
     .expect("IAdviseSink must exist");
     let advise_output = com::generate_com_interface_files(&advise_sink, &win32_winmd())
         .unwrap_or_else(|error| panic!("IAdviseSink: {error}"));
@@ -2334,6 +2376,7 @@ fn endpoint_activation_projects_a_typed_null_parameter_factory() {
     }
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.Media.Audio", "IMMDevice")
+            .unwrap()
             .unwrap();
     let output = com::generate_com_interface_files(&interface, &win32_winmd()).unwrap();
     assert!(output.dts.contains("activate<T>(InterfaceClass:"));
@@ -2379,6 +2422,7 @@ fn device_control_record_projects_exact_nullable_audio_formats() {
             "Windows.Win32.Media.DeviceManager",
             name,
         )
+        .unwrap()
         .unwrap();
         let output = com::generate_com_interface_files(&interface, &win32_winmd()).unwrap();
         assert!(
@@ -2439,6 +2483,7 @@ fn audio_clients_project_variable_wave_formats_and_exact_ownership() {
     for name in ["IAudioClient", "IAudioClient2", "IAudioClient3"] {
         let interface =
             com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.Media.Audio", name)
+                .unwrap()
                 .unwrap_or_else(|| panic!("{name} must exist"));
         let output = com::generate_com_interface_files(&interface, &win32_winmd())
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2474,6 +2519,7 @@ fn storage_medium_in_out_requires_exact_preservation_evidence() {
         "Windows.Win32.System.Com",
         "IDataObject",
     )
+    .unwrap()
     .unwrap();
     let index = interface
         .raw_methods
@@ -2518,6 +2564,7 @@ fn storage_medium_in_out_requires_exact_preservation_evidence() {
         "Windows.Win32.Devices.ImageAcquisition",
         "IWiaDataTransfer",
     )
+    .unwrap()
     .unwrap();
     let method = wia
         .raw_methods
@@ -2550,6 +2597,7 @@ fn ole_cache_inherited_set_data_is_borrowed_and_fails_closed_on_drift() {
     for name in ["IOleCache", "IOleCache2"] {
         let interface =
             com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Ole", name)
+                .unwrap()
                 .unwrap();
         let output = com::generate_com_interface_files(&interface, &win32_winmd()).unwrap();
         assert!(
@@ -2605,6 +2653,7 @@ fn high_value_exact_contracts_generate_complete_safe_interfaces() {
 
     let generate = |namespace: &str, name: &str| {
         let interface = com_metadata::parse_com_interface(&win32_winmd(), namespace, name)
+            .unwrap()
             .unwrap_or_else(|| panic!("{namespace}.{name} must exist"));
         com::generate_com_interface_files(&interface, &win32_winmd())
             .unwrap_or_else(|error| panic!("{namespace}.{name}: {error}"))
@@ -2677,6 +2726,7 @@ fn u16_input_param_uses_existing_u16_value_ctor_not_u16value() {
     // generated call throws at runtime.
     let com_iface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellLinkW")
+            .unwrap()
             .expect("IShellLinkW must exist");
     let out = com::generate_com_interface_files(&com_iface, &win32_winmd())
         .expect("codegen must succeed for IShellLinkW");
@@ -2705,6 +2755,7 @@ fn sid_buffers_keep_data_pointer_address_semantics() {
         "Windows.Win32.Storage.FileSystem",
         "IDiskQuotaControl",
     )
+    .unwrap()
     .expect("IDiskQuotaControl must exist");
     interface
         .interface
@@ -2743,6 +2794,7 @@ fn typed_counted_buffers_generate_from_real_win32_contracts() {
         "Windows.Win32.System.Com",
         "ISequentialStream",
     )
+    .unwrap()
     .expect("ISequentialStream must exist");
     let output = com::generate_com_interface_files(&stream, &win32_winmd())
         .expect("documented ISequentialStream buffer overrides must project");
@@ -2780,6 +2832,7 @@ fn typed_counted_buffers_generate_from_real_win32_contracts() {
         "Windows.Win32.Storage.Packaging.Opc",
         "IOpcSignatureCustomObject",
     )
+    .unwrap()
     .expect("IOpcSignatureCustomObject must exist");
     let output = com::generate_com_interface_files(&opc, &win32_winmd())
         .expect("documented CoTaskMem byte output must project");
@@ -2806,6 +2859,7 @@ fn recorder_two_call_buffer_uses_bounded_exact_projection() {
         "Windows.Win32.Storage.Imapi",
         "IDiscRecorder",
     )
+    .unwrap()
     .expect("IDiscRecorder must exist");
     let raw = recorder
         .raw_methods
@@ -2858,6 +2912,7 @@ fn imf_attributes_get_blob_uses_exact_fixed_capacity_bytes() {
         "Windows.Win32.Media.MediaFoundation",
         "IMFAttributes",
     )
+    .unwrap()
     .expect("IMFAttributes must exist");
     assert_eq!(
         attributes.interface.iid,
@@ -3023,8 +3078,9 @@ fn get_private_data_families_fail_closed_for_interface_ownership() {
         ),
     ];
     for (namespace, name, iid, slot) in families {
-        let mut interface =
-            com_metadata::parse_com_interface(&win32_winmd(), namespace, name).unwrap();
+        let mut interface = com_metadata::parse_com_interface(&win32_winmd(), namespace, name)
+            .unwrap()
+            .unwrap();
         assert_eq!(interface.interface.iid, iid);
         assert_eq!(interface.base_chain, ["IUnknown"]);
         let raw_index = interface
@@ -3073,6 +3129,7 @@ fn exact_fixed_capacity_byte_contract_mutations_fail_closed() {
             "Windows.Win32.Media.MediaFoundation",
             "IMFAttributes",
         )
+        .unwrap()
         .unwrap();
         let raw_index = interface
             .raw_methods
@@ -3168,6 +3225,7 @@ fn unsupported_counted_buffer_contracts_fail_closed() {
         "Windows.Win32.System.Com",
         "IEnumString",
     )
+    .unwrap()
     .expect("IEnumString must exist");
     com::generate_com_interface_files(&enum_string, &win32_winmd())
         .expect("exact IEnumString ownership must project");
@@ -3219,6 +3277,7 @@ fn unsupported_counted_buffer_contracts_fail_closed() {
         "Windows.Win32.System.Com",
         "ISequentialStream",
     )
+    .unwrap()
     .unwrap();
     let read = stream
         .raw_methods
@@ -3240,6 +3299,7 @@ fn unsupported_counted_buffer_contracts_fail_closed() {
         "Windows.Win32.System.Com",
         "ISequentialStream",
     )
+    .unwrap()
     .unwrap();
     stream
         .raw_methods
@@ -3268,6 +3328,7 @@ fn unsupported_counted_buffer_contracts_fail_closed() {
         "Windows.Win32.Storage.Packaging.Opc",
         "IOpcSignatureCustomObject",
     )
+    .unwrap()
     .unwrap();
     opc.raw_methods.as_mut().unwrap()[0].params[0].free_with = None;
     let error = com::generate_com_interface_files(&opc, &win32_winmd())
@@ -3289,6 +3350,7 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
 
     let guid_enum =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IEnumGUID")
+            .unwrap()
             .expect("IEnumGUID must exist");
     let next = guid_enum
         .raw_methods
@@ -3330,6 +3392,7 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
         "Windows.Win32.System.Com",
         "IEnumConnectionPoints",
     )
+    .unwrap()
     .expect("IEnumConnectionPoints must exist");
     let next = connection_enum
         .raw_methods
@@ -3376,6 +3439,7 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
         "Windows.Win32.System.Ole",
         "IEnumVARIANT",
     )
+    .unwrap()
     .expect("IEnumVARIANT must exist");
     let output = com::generate_com_interface_files(&variant_enum, &win32_winmd())
         .expect("IEnumVARIANT must project completely");
@@ -3394,6 +3458,7 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
         "Windows.Win32.System.Com",
         "IEnumString",
     )
+    .unwrap()
     .expect("IEnumString must exist");
     let output = com::generate_com_interface_files(&string_enum, &win32_winmd())
         .expect("IEnumString must project completely");
@@ -3414,6 +3479,7 @@ fn standard_enumerator_next_projects_partial_arrays_and_exact_interface_ownershi
         "Windows.Win32.UI.TextServices",
         "IEnumITfCompositionView",
     )
+    .unwrap()
     .expect("IEnumITfCompositionView must exist");
     let next = inherited_enum
         .raw_methods
@@ -3493,6 +3559,7 @@ fn enumerator_next_exact_evidence_fails_closed_when_mutated() {
 
     let mut mismatched =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IEnumGUID")
+            .unwrap()
             .unwrap();
     let next = mismatched
         .raw_methods
@@ -3518,6 +3585,7 @@ fn enumerator_next_exact_evidence_fails_closed_when_mutated() {
 
     let mut nonstandard =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IEnumGUID")
+            .unwrap()
             .unwrap();
     nonstandard
         .raw_methods
@@ -3541,6 +3609,7 @@ fn enumerator_next_exact_evidence_fails_closed_when_mutated() {
         "Windows.Win32.System.Ole",
         "IEnumVARIANT",
     )
+    .unwrap()
     .expect("IEnumVARIANT must exist");
     variant_enum
         .raw_methods
@@ -3574,6 +3643,7 @@ fn real_owning_counted_arrays_project_natural_inputs_and_outputs() {
 
     let type_info =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "ITypeInfo")
+            .unwrap()
             .expect("ITypeInfo must exist");
     let get_names = type_info
         .raw_methods
@@ -3846,6 +3916,7 @@ fn real_borrowed_hwnd_outputs_are_exact_numeric_getters() {
 
     let ole =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Ole", "IOleWindow")
+            .unwrap()
             .unwrap();
     let mut drifted = isolate_com_method(&ole, "GetWindow");
     drifted.raw_methods.as_mut().unwrap()[0].declaring_iid =
@@ -3959,7 +4030,9 @@ fn real_iolewindow_family_generates_with_borrowed_inherited_hwnd() {
         ("Windows.Win32.UI.Shell", "IMenuPopup"),
     ];
     for (namespace, interface) in interfaces {
-        let meta = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface).unwrap();
+        let meta = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface)
+            .unwrap()
+            .unwrap();
         let output = com::generate_com_interface_files(&meta, &win32_winmd())
             .unwrap_or_else(|error| panic!("{interface}: {error}"));
         assert!(
@@ -3990,7 +4063,9 @@ fn canonical_iunknown_owning_arrays_use_managed_values_directly() {
         ("Windows.Win32.System.Com.Events", "IEnumEventObject"),
     ];
     for (namespace, interface) in cases {
-        let meta = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface).unwrap();
+        let meta = com_metadata::parse_com_interface(&win32_winmd(), namespace, interface)
+            .unwrap()
+            .unwrap();
         let output = com::generate_com_interface_files(&meta, &win32_winmd()).unwrap();
         assert!(
             output.js.contains("Array.from(DynCom.takeComArray("),
@@ -4044,6 +4119,7 @@ fn dynamic_iid_requires_exact_guid_and_output_pointer_depths() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     for (param_from_end, depth) in [(2usize, 2usize), (1usize, 3usize)] {
         let mut invalid = interface.clone();
@@ -4076,6 +4152,7 @@ fn generalized_dynamic_iid_unlocks_non_positional_real_interfaces() {
         "Windows.Win32.Graphics.DirectComposition",
         "IDCompositionSurface",
     )
+    .unwrap()
     .expect("IDCompositionSurface must exist");
     let output = com::generate_com_interface_files(&surface, &win32_winmd())
         .expect("IDCompositionSurface must project completely");
@@ -4098,6 +4175,7 @@ fn generalized_dynamic_iid_unlocks_non_positional_real_interfaces() {
         "Windows.Win32.Graphics.DirectComposition",
         "IDCompositionTexture",
     )
+    .unwrap()
     .expect("IDCompositionTexture must exist");
     let output = com::generate_com_interface_files(&texture, &win32_winmd())
         .expect("IDCompositionTexture must project completely");
@@ -4123,6 +4201,7 @@ fn generalized_dynamic_iid_unlocks_non_positional_real_interfaces() {
         "Windows.Win32.System.Ole",
         "IClassFactory2",
     )
+    .unwrap()
     .expect("IClassFactory2 must exist");
     let output = com::generate_com_interface_files(&class_factory, &win32_winmd())
         .expect("IClassFactory2 must project completely");
@@ -4167,6 +4246,7 @@ fn real_dynamic_iid_optional_and_multi_interface_shapes_fail_closed() {
         "Windows.Win32.Graphics.Direct3D.Dxc",
         "IDxcResult",
     )
+    .unwrap()
     .expect("IDxcResult must exist");
     let get_output = dxc
         .raw_methods
@@ -4188,6 +4268,7 @@ fn real_dynamic_iid_optional_and_multi_interface_shapes_fail_closed() {
         "Windows.Win32.Graphics.DirectManipulation",
         "IDirectManipulationViewport2",
     )
+    .unwrap()
     .expect("IDirectManipulationViewport2 must exist");
     let get_tag = viewport
         .raw_methods
@@ -4221,6 +4302,7 @@ fn real_dynamic_iid_optional_and_multi_interface_shapes_fail_closed() {
         "Windows.Win32.Media.MediaFoundation",
         "IMFTopologyServiceLookup",
     )
+    .unwrap()
     .expect("IMFTopologyServiceLookup must exist");
     let error = com::generate_com_interface_files(&lookup, &win32_winmd())
         .expect_err("multi-interface lookup array must fail closed");
@@ -4236,6 +4318,7 @@ fn real_dynamic_iid_optional_and_multi_interface_shapes_fail_closed() {
         "Windows.Win32.NetworkManagement.NetManagement",
         "INetCfg",
     )
+    .unwrap()
     .expect("INetCfg must exist");
     let error = com::generate_com_interface_files(&netcfg, &win32_winmd())
         .expect_err("optional QueryNetCfgClass output must no longer be adopted");
@@ -4268,6 +4351,7 @@ fn owned_handle_outputs_fail_without_a_projected_cleanup_owner() {
         "Windows.Win32.UI.Shell",
         "IExtractIconW",
     )
+    .unwrap()
     .expect("IExtractIconW must exist");
     let error = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect_err("owned HICON outputs must not project as borrowed bigint values");
@@ -4288,6 +4372,7 @@ fn production_codegen_requires_validated_raw_com_facts() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .expect("ITaskbarList3 must exist");
     let pbutton = interface
         .raw_methods
@@ -4325,6 +4410,7 @@ fn production_projection_ignores_legacy_abi_fields() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .expect("ITaskbarList3 must exist");
     let baseline = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("baseline generation must succeed");
@@ -4371,6 +4457,7 @@ fn semantic_interface_rejects_reserved_and_duplicate_slots() {
         "Windows.Win32.System.WinRT",
         "ISystemMediaTransportControlsInterop",
     )
+    .unwrap()
     .unwrap();
     inspectable.raw_methods.as_mut().unwrap()[0].vtable_index = 3;
     let error = com::generate_com_interface_files(&inspectable, &win32_winmd()).unwrap_err();
@@ -4384,6 +4471,7 @@ fn semantic_interface_rejects_reserved_and_duplicate_slots() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let methods = taskbar.raw_methods.as_mut().unwrap();
     methods[1].vtable_index = methods[0].vtable_index;
@@ -4427,6 +4515,7 @@ fn unresolved_named_pointer_aliases_fail_closed_before_name_classification() {
         "Windows.Win32.UI.Shell",
         "ITaskbarList3",
     )
+    .unwrap()
     .unwrap();
     let hwnd = interface
         .raw_methods
@@ -4460,6 +4549,7 @@ fn pointer_sized_integers_use_runtime_width() {
         "Windows.Win32.System.ClrHosting",
         "IApartmentCallback",
     )
+    .unwrap()
     .expect("IApartmentCallback must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("pointer-sized parameters should be supported");
@@ -4496,6 +4586,7 @@ fn required_parameters_after_string_buffer_count_remain_required() {
         "Windows.Win32.UI.Shell",
         "IExtractImage",
     )
+    .unwrap()
     .expect("IExtractImage must exist");
     interface
         .interface
@@ -4541,6 +4632,7 @@ fn bstr_outputs_are_decoded_and_freed() {
 
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IErrorInfo")
+            .unwrap()
             .expect("IErrorInfo must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("IErrorInfo generation should succeed");
@@ -4566,6 +4658,7 @@ fn com_p0_interfaces_generate_with_exact_pointer_and_ownership_contracts() {
 
     let malloc =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IMalloc")
+            .unwrap()
             .expect("IMalloc must exist");
     let malloc_output = com::generate_com_interface_files(&malloc, &win32_winmd())
         .expect("IMalloc generation should succeed");
@@ -4611,6 +4704,7 @@ fn com_p0_interfaces_generate_with_exact_pointer_and_ownership_contracts() {
         "Windows.Win32.System.Com",
         "IClassFactory",
     )
+    .unwrap()
     .expect("IClassFactory must exist");
     let class_factory_output = com::generate_com_interface_files(&class_factory, &win32_winmd())
         .expect("IClassFactory generation should succeed");
@@ -4630,6 +4724,7 @@ fn com_p0_interfaces_generate_with_exact_pointer_and_ownership_contracts() {
         "Windows.Win32.System.Ole",
         "ICreateErrorInfo",
     )
+    .unwrap()
     .expect("ICreateErrorInfo must exist");
     let create_error_output = com::generate_com_interface_files(&create_error, &win32_winmd())
         .expect("ICreateErrorInfo generation should succeed");
@@ -4655,6 +4750,7 @@ fn imalloc_exact_contract_fails_closed_on_metadata_drift() {
 
     let mut malloc =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IMalloc")
+            .unwrap()
             .expect("IMalloc must exist");
     let alloc = malloc
         .raw_methods
@@ -4737,6 +4833,7 @@ fn shelllink_getpath_projects_validated_find_data_pod() {
 
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellLinkW")
+            .unwrap()
             .expect("IShellLinkW must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("WIN32_FIND_DATAW has a complete validated POD layout");
@@ -4774,6 +4871,7 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
         "Windows.Win32.System.Ole",
         "IDropTarget",
     )
+    .unwrap()
     .expect("IDropTarget must exist");
     let drop_output = com::generate_com_interface_files(&drop_target, &win32_winmd())
         .expect("POINTL by-value methods must project");
@@ -4807,6 +4905,7 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
 
     let bind_ctx =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IBindCtx")
+            .unwrap()
             .expect("IBindCtx must exist");
     let bind_output = com::generate_com_interface_files(&bind_ctx, &win32_winmd())
         .expect("BIND_OPTS must project with an exact cbStruct initializer");
@@ -4850,6 +4949,7 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
 
     let stream =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IStream")
+            .unwrap()
             .expect("IStream must exist");
     let stream_output = com::generate_com_interface_files(&stream, &win32_winmd())
         .expect("the complete IStream inheritance chain must project");
@@ -4883,6 +4983,7 @@ fn real_win32_pods_cover_value_pointer_out_and_inout_shapes() {
         "Windows.Win32.System.Com",
         "IRunningObjectTable",
     )
+    .unwrap()
     .expect("IRunningObjectTable must exist");
     let rot_output = com::generate_com_interface_files(&running_object_table, &win32_winmd())
         .expect("FILETIME input and output methods must project");
@@ -4917,6 +5018,7 @@ fn istream_stat_exact_contract_fails_closed_on_metadata_drift() {
 
     let mut stream =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IStream")
+            .unwrap()
             .expect("IStream must exist");
     let stat = stream
         .raw_methods
@@ -4934,6 +5036,7 @@ fn istream_stat_exact_contract_fails_closed_on_metadata_drift() {
 
     let mut stream =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.System.Com", "IStream")
+            .unwrap()
             .expect("IStream must exist");
     let stat = stream
         .raw_methods
@@ -4959,6 +5062,7 @@ fn shelllink_other_methods_remain_unchanged_with_pod_support() {
 
     let interface =
         com_metadata::parse_com_interface(&win32_winmd(), "Windows.Win32.UI.Shell", "IShellLinkW")
+            .unwrap()
             .expect("IShellLinkW must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("IShellLinkW generation should succeed");
@@ -5012,6 +5116,7 @@ fn correlation_vector_hstring_output_is_owned_and_projected_as_string() {
         "Windows.Win32.System.WinRT",
         "ICorrelationVectorSource",
     )
+    .unwrap()
     .expect("ICorrelationVectorSource must exist");
     let method = interface
         .interface
@@ -5040,6 +5145,7 @@ fn unresolved_external_interface_fails_until_reference_metadata_is_loaded() {
         "Windows.Win32.System.WinRT.Composition",
         "ICompositorInterop",
     )
+    .unwrap()
     .expect("ICompositorInterop must exist");
     let error = com::generate_com_interface_files(&unresolved, &win32_winmd())
         .expect_err("missing Windows metadata must fail closed");
@@ -5056,6 +5162,7 @@ fn unresolved_external_interface_fails_until_reference_metadata_is_loaded() {
         "Windows.Win32.System.WinRT.Composition",
         "ICompositorInterop",
     )
+    .unwrap()
     .expect("ICompositorInterop must resolve with Windows.winmd");
     let output = com::generate_com_interface_files(&resolved, &metadata)
         .expect("resolved external interface generation must succeed");
@@ -5095,6 +5202,7 @@ fn semantic_hresult_preserves_metadata_and_documented_contracts() {
         "Windows.Win32.System.Com",
         "IPersistFile",
     )
+    .unwrap()
     .expect("IPersistFile must exist");
     let is_dirty = interface
         .interface
@@ -5165,6 +5273,7 @@ fn scalar_typedef_uses_its_underlying_abi_not_pointer_abi() {
         "Windows.Win32.UI.Shell",
         "IPreviewHandlerVisuals",
     )
+    .unwrap()
     .expect("IPreviewHandlerVisuals must exist");
     let output = com::generate_com_interface_files(&interface, &win32_winmd())
         .expect("COLORREF scalar typedef must generate");
@@ -5192,6 +5301,7 @@ fn metadata_delegate_parameter_fails_closed_as_a_delegate() {
         "Windows.Win32.Graphics.Direct2D",
         "ID2D1Factory1",
     )
+    .unwrap()
     .expect("ID2D1Factory1 must exist");
     let register = interface
         .interface
@@ -5228,6 +5338,7 @@ fn by_value_guid_is_not_treated_as_a_dynamic_iid_pointer() {
         "Windows.Win32.System.WinRT.Display",
         "IDisplayDeviceInterop",
     )
+    .unwrap()
     .expect("IDisplayDeviceInterop must exist");
     let open = interface
         .interface
@@ -5713,6 +5824,7 @@ fn generated_unsafe_preserves_direct_void_pointer_returns() {
         "Windows.Win32.Graphics.Direct3D",
         "ID3DBlob",
     )
+    .unwrap()
     .expect("ID3DBlob must exist");
     let output = com::generate_unsafe_interface_files(&interface, &win32_winmd())
         .expect("ID3DBlob unsafe generation");
@@ -7061,6 +7173,7 @@ fn generated_com_runtime_fixes_ref_leak_double_qi_dispose_and_async_sink_safety(
         "Windows.Win32.UI.Shell",
         "IFileDialogEvents",
     )
+    .unwrap()
     .unwrap();
     let events_out = com::generate_com_interface_files(&events, &win32_winmd()).unwrap();
 
@@ -7361,6 +7474,7 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
     // 1. Targeted representative regression checks for all 4 root causes.
     let plan_for = |namespace: &str, name: &str| {
         let iface = com_metadata::parse_com_interface(&winmd, namespace, name)
+            .unwrap()
             .unwrap_or_else(|| panic!("parse {namespace}.{name} returned None"));
         com::plan_unsafe_interface_with_metadata(&iface, &metadata)
             .unwrap_or_else(|e| panic!("plan {namespace}.{name}: {e}"))
@@ -7574,6 +7688,7 @@ fn unsafe_ir_classifier_fixes_eliminate_raw_fallback_across_official_win32_sdk()
 
     // 2. Exhaustive full-SDK audit across ALL 7,929 eligible interfaces in Windows.Win32.winmd.
     let mut interfaces = com_metadata::parse_all_com_interfaces_with_com_session(&session)
+        .unwrap()
         .into_iter()
         .filter(|interface| {
             (interface.is_iunknown_rooted || interface.interface.name.ends_with("Interop"))

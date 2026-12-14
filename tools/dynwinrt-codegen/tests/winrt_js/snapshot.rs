@@ -25,7 +25,7 @@ const WINDOWS_WINMD: &str =
 #[test]
 fn snapshot_uri_class() {
     let winmd = WINDOWS_WINMD;
-    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri") {
+    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping snapshot test: Windows.winmd not found");
@@ -33,7 +33,7 @@ fn snapshot_uri_class() {
         }
     };
 
-    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]);
+    let deps = meta::resolve_dependencies(winmd, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let mut all_interfaces = deps.interfaces;
@@ -292,7 +292,7 @@ fn snapshot_uri_class() {
 #[test]
 fn snapshot_uri_pyi_class() {
     let winmd = WINDOWS_WINMD;
-    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri") {
+    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping snapshot test: Windows.winmd not found");
@@ -300,7 +300,7 @@ fn snapshot_uri_pyi_class() {
         }
     };
 
-    let deps = meta::resolve_python_dependencies(winmd, &classes, &[], &[]);
+    let deps = meta::resolve_python_dependencies(winmd, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let all_interfaces = deps.interfaces;
@@ -395,14 +395,14 @@ fn snapshot_uri_pyi_class() {
 #[test]
 fn snapshot_uri_py_class() {
     let winmd = WINDOWS_WINMD;
-    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri") {
+    let classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping snapshot test: Windows.winmd not found");
             return;
         }
     };
-    let deps = meta::resolve_python_dependencies(winmd, &classes, &[], &[]);
+    let deps = meta::resolve_python_dependencies(winmd, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let all_interfaces = deps.interfaces;
@@ -497,14 +497,15 @@ fn snapshot_uri_py_class() {
 /// Snapshot a method-rich Python class outside Windows.Foundation.
 #[test]
 fn snapshot_data_writer_py_class() {
-    let classes = match meta::parse_class(WINDOWS_WINMD, "Windows.Storage.Streams", "DataWriter") {
-        Some(class) => vec![class],
-        None => {
-            eprintln!("Skipping snapshot test: Windows.winmd not found");
-            return;
-        }
-    };
-    let deps = meta::resolve_python_dependencies(WINDOWS_WINMD, &classes, &[], &[]);
+    let classes =
+        match meta::parse_class(WINDOWS_WINMD, "Windows.Storage.Streams", "DataWriter").unwrap() {
+            Some(class) => vec![class],
+            None => {
+                eprintln!("Skipping snapshot test: Windows.winmd not found");
+                return;
+            }
+        };
+    let deps = meta::resolve_python_dependencies(WINDOWS_WINMD, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let interfaces = deps.interfaces;
@@ -564,14 +565,15 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     let winmd = WINDOWS_WINMD;
 
     // ---- DataWriter: plain IAsyncOperation<T> ------------------------------
-    let dw_classes = match meta::parse_class(winmd, "Windows.Storage.Streams", "DataWriter") {
-        Some(c) => vec![c],
-        None => {
-            eprintln!("Skipping: Windows.winmd not found");
-            return;
-        }
-    };
-    let dw_deps = meta::resolve_dependencies(winmd, &dw_classes, &[], &[]);
+    let dw_classes =
+        match meta::parse_class(winmd, "Windows.Storage.Streams", "DataWriter").unwrap() {
+            Some(c) => vec![c],
+            None => {
+                eprintln!("Skipping: Windows.winmd not found");
+                return;
+            }
+        };
+    let dw_deps = meta::resolve_dependencies(winmd, &dw_classes, &[], &[]).unwrap();
     let mut dw_all_classes = dw_classes;
     dw_all_classes.extend(dw_deps.classes);
     let dw_ifaces = dw_deps.interfaces;
@@ -645,14 +647,14 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
 
     // ---- HttpClient: IAsyncOperationWithProgress<T,P> ----------------------
-    let hc_classes = match meta::parse_class(winmd, "Windows.Web.Http", "HttpClient") {
+    let hc_classes = match meta::parse_class(winmd, "Windows.Web.Http", "HttpClient").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping HttpClient portion: not found");
             return;
         }
     };
-    let hc_deps = meta::resolve_dependencies(winmd, &hc_classes, &[], &[]);
+    let hc_deps = meta::resolve_dependencies(winmd, &hc_classes, &[], &[]).unwrap();
     let mut hc_all_classes = hc_classes;
     hc_all_classes.extend(hc_deps.classes);
     let hc_ifaces = hc_deps.interfaces;
@@ -875,14 +877,14 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     // toString / Symbol.toPrimitive / Symbol.toStringTag automatically so
     // template literals and console.log behave like a string. Verify on Uri,
     // a well-known IStringable implementor.
-    let uri_classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri") {
+    let uri_classes = match meta::parse_class(winmd, "Windows.Foundation", "Uri").unwrap() {
         Some(c) => vec![c],
         None => {
             eprintln!("Skipping Uri portion: not found");
             return;
         }
     };
-    let uri_deps = meta::resolve_dependencies(winmd, &uri_classes, &[], &[]);
+    let uri_deps = meta::resolve_dependencies(winmd, &uri_classes, &[], &[]).unwrap();
     let mut uri_all_classes = uri_classes;
     uri_all_classes.extend(uri_deps.classes);
     let mut uri_known: HashSet<String> = HashSet::new();
@@ -926,14 +928,16 @@ fn data_package_view_projects_text_async_overloads_and_hstring_results() {
         WINDOWS_WINMD,
         "Windows.ApplicationModel.DataTransfer",
         "DataPackageView",
-    ) {
+    )
+    .unwrap()
+    {
         Some(class) => vec![class],
         None => {
             eprintln!("Skipping: Windows.winmd not found");
             return;
         }
     };
-    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &classes, &[], &[]);
+    let deps = meta::resolve_dependencies(WINDOWS_WINMD, &classes, &[], &[]).unwrap();
     let mut all_classes = classes;
     all_classes.extend(deps.classes);
     let interfaces = deps.interfaces;

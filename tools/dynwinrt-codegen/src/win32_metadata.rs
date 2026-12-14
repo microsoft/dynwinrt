@@ -2452,8 +2452,13 @@ fn map_named(
     let Some(definition) = index.get(namespace, name).next() else {
         return named(namespace, name, RawNamedKind::Unknown);
     };
-    let iid = crate::meta::extract_iid_or_empty(&definition);
-    if definition.extends().is_none() && !iid.is_empty() {
+    let iid = match crate::meta::extract_iid(&definition) {
+        Ok(iid) => iid,
+        Err(error) => return raw_base(RawBaseType::Unknown(error)),
+    };
+    if definition.extends().is_none()
+        && let Some(iid) = iid
+    {
         return named(namespace, name, RawNamedKind::ComInterface { iid });
     }
     let Some(extends) = definition.extends() else {

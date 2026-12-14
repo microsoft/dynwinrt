@@ -108,7 +108,7 @@ fn parse_audio_completion_from_index(
             }
             Ok(RawComParam {
                 name: param.name().into(),
-                typ: map_raw_com_type(typ, index),
+                typ: map_raw_com_type(typ, index)?,
                 direction: raw_param_direction(param.flags()),
                 optional: param
                     .flags()
@@ -123,7 +123,7 @@ fn parse_audio_completion_from_index(
         })
         .collect::<Result<Vec<_>, String>>()?;
     let interface = |name: &str, namespace: &str| {
-        parse_com_interface_from_index(index, namespace, name)
+        parse_com_interface_from_index(index, namespace, name)?
             .ok_or_else(|| format!("Missing native completion interface {namespace}.{name}"))
     };
     Ok(AudioCompletionFacts {
@@ -136,7 +136,7 @@ fn parse_audio_completion_from_index(
             calling_convention: method.calling_convention().into(),
             is_static: signature.flags == windows_metadata::MethodCallAttributes::default(),
             params,
-            return_type: map_raw_com_type(&signature.return_type, index),
+            return_type: map_raw_com_type(&signature.return_type, index)?,
             semantic_hresult: method.has_attribute("CanReturnMultipleSuccessValuesAttribute"),
         },
         handler: interface(HANDLER_NAME, AUDIO_NAMESPACE)?,

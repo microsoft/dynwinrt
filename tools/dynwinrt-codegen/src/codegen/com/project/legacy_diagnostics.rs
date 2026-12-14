@@ -632,7 +632,7 @@ fn detect_interop_target(
         .unwrap_or(stripped_i)
         .to_string();
     let Some((namespace, _, iid)) =
-        resolve_projected_default_iid(winmd_paths, session, &class_name)
+        resolve_projected_default_iid(winmd_paths, session, &class_name)?
     else {
         return Err(format!(
             "Classic-COM interop generator: cannot resolve default IID for the projected \

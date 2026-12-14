@@ -122,7 +122,7 @@ fn static_only_class_has_only_qi_checked_projection_entry() {
             ("Windows.UI", "Colors"),
             ("Windows.UI", "ColorHelper"),
         ] {
-            let Some(mut class) = meta::parse_class(WINDOWS_WINMD, namespace, name) else {
+            let Some(mut class) = meta::parse_class(WINDOWS_WINMD, namespace, name).unwrap() else {
                 continue;
             };
             class.is_referenced_as_value =
@@ -192,7 +192,7 @@ fn real_factory_constructors_reference_generated_private_helpers() {
         ("Windows.Foundation.Diagnostics", "LoggingChannel"),
         ("Windows.Management.Update", "WindowsUpdateManager"),
     ] {
-        let Some(class) = meta::parse_class(WINDOWS_WINMD, namespace, name) else {
+        let Some(class) = meta::parse_class(WINDOWS_WINMD, namespace, name).unwrap() else {
             continue;
         };
         checked += 1;
@@ -229,6 +229,7 @@ fn externally_returned_empty_class_keeps_native_projection() {
         "Windows.ApplicationModel.Background",
         "DeviceWatcherTrigger",
     )
+    .unwrap()
     .expect("DeviceWatcherTrigger metadata");
     assert!(class.static_interfaces.is_empty());
     let signature_types =

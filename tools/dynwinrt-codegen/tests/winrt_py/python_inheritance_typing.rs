@@ -158,6 +158,7 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
     }
 
     let stack_panel = meta::parse_class(WINDOWS_WINMD, "Windows.UI.Xaml.Controls", "StackPanel")
+        .unwrap()
         .expect("StackPanel metadata");
     let panel = stack_panel.base_class.as_ref().expect("StackPanel base");
     assert_eq!(panel.namespace, "Windows.UI.Xaml.Controls");
@@ -168,6 +169,7 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
         "Windows.Media.SpeechSynthesis",
         "SpeechSynthesisStream",
     )
+    .unwrap()
     .expect("SpeechSynthesisStream metadata");
     assert!(
         stream
@@ -199,7 +201,8 @@ fn real_windows_metadata_exposes_xaml_and_stream_typing_relationships() {
         ),
         "{stream_stub}"
     );
-    let stream_interfaces = meta::parse_interfaces(WINDOWS_WINMD, "Windows.Storage.Streams");
+    let stream_interfaces =
+        meta::parse_interfaces(WINDOWS_WINMD, "Windows.Storage.Streams").unwrap();
     let with_content_type = stream_interfaces
         .iter()
         .find(|interface| interface.name == "IRandomAccessStreamWithContentType")

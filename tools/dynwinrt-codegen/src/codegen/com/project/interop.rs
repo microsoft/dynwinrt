@@ -5,7 +5,7 @@ pub(super) fn resolve_projected_default_iid(
     winmd_paths: &str,
     session: Option<&crate::com_metadata::ComMetadataSession>,
     simple_class_name: &str,
-) -> Option<(String, String, String)> {
+) -> Result<Option<(String, String, String)>, String> {
     if let Some(session) = session {
         return crate::com_metadata::find_runtime_class_default_iid_with_com_session(
             session,
@@ -15,17 +15,19 @@ pub(super) fn resolve_projected_default_iid(
     }
     if !winmd_paths.is_empty() {
         if let Some(result) =
-            crate::com_metadata::find_runtime_class_default_iid(winmd_paths, simple_class_name)
+            crate::com_metadata::find_runtime_class_default_iid(winmd_paths, simple_class_name)?
         {
-            return Some(result);
+            return Ok(Some(result));
         }
     }
-    let sdk_winmd = crate::com_metadata::discover_newest_windows_winmd()?;
+    let Some(sdk_winmd) = crate::com_metadata::discover_newest_windows_winmd() else {
+        return Ok(None);
+    };
     if winmd_paths
         .split(';')
         .any(|path| path.eq_ignore_ascii_case(&sdk_winmd))
     {
-        return None;
+        return Ok(None);
     }
     crate::com_metadata::find_runtime_class_default_iid(&sdk_winmd, simple_class_name)
 }

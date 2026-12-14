@@ -396,7 +396,9 @@ fn colliding_metadata_declarations_alias_the_as_interface_helper() {
 
     // Standalone modules declare the struct inline, next to the class and its
     // embedded IExtra view.
-    let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget").unwrap();
+    let class = meta::parse_class(winmd.to_str().unwrap(), "Audit", "Widget")
+        .unwrap()
+        .unwrap();
     assert_eq!(class.required_interfaces.len(), 1);
     let structs = python::package_structs(std::slice::from_ref(&class), &[]);
     let identities = [TypeMeta::RuntimeClass {

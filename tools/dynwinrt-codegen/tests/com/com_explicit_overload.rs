@@ -44,8 +44,9 @@ fn ambiguous_native_overloads_expose_exact_callable_slots() {
             "setTexture",
         ),
     ] {
-        let interface =
-            com_metadata::parse_com_interface(winmd, namespace, interface_name).unwrap();
+        let interface = com_metadata::parse_com_interface(winmd, namespace, interface_name)
+            .unwrap()
+            .unwrap();
         let output = com::generate_com_interface_files(&interface, winmd)
             .unwrap_or_else(|error| panic!("{interface_name}: {error}"));
         let slots = interface
@@ -118,6 +119,7 @@ fn generated_explicit_overload_declarations_typecheck() {
     );
     let device =
         com_metadata::parse_com_interface(winmd, "Windows.Win32.Graphics.Direct2D", "ID2D1Device1")
+            .unwrap()
             .unwrap();
     let slots = device
         .raw_methods

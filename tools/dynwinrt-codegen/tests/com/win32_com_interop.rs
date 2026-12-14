@@ -55,6 +55,7 @@ fn parse_data_transfer_manager_interop() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .expect("IDataTransferManagerInterop must exist");
     assert!(com.is_iunknown_rooted);
     assert_eq!(com.base_offset, 3);
@@ -82,6 +83,7 @@ fn parse_smtc_interop() {
         "Windows.Win32.System.WinRT",
         "ISystemMediaTransportControlsInterop",
     )
+    .unwrap()
     .expect("ISystemMediaTransportControlsInterop must exist");
     assert!(
         !com.is_iunknown_rooted,
@@ -110,6 +112,7 @@ fn interop_dts_hides_riid_and_out_ptr_for_datatransfermanager() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must succeed when winmds are present");
@@ -167,6 +170,7 @@ fn interop_js_synthesizes_target_iid_for_datatransfermanager() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must succeed when winmds are present");
@@ -226,6 +230,7 @@ fn smtc_interop_js_uses_inspectable_base_slot_6() {
         "Windows.Win32.System.WinRT",
         "ISystemMediaTransportControlsInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must succeed when winmds are present");
@@ -268,6 +273,7 @@ fn interop_return_is_explicit_winrt_bridge_value() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must succeed when winmds are present");
@@ -299,6 +305,7 @@ fn interop_generation_is_deterministic() {
             "Windows.Win32.UI.Shell",
             "IDataTransferManagerInterop",
         )
+        .unwrap()
         .unwrap();
         com::generate_com_interface_files(&com, &win32_winmd())
             .expect("interop codegen must succeed when winmds are present")
@@ -323,6 +330,7 @@ fn snapshot_datatransfermanager_interop() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must succeed when winmds are present");
@@ -413,6 +421,7 @@ fn fix1_interop_iid_resolution_is_portable_and_asserted() {
         &com_metadata::discover_newest_windows_winmd().unwrap(),
         "DataTransferManager",
     )
+    .unwrap()
     .expect("DataTransferManager must resolve via discovered SDK winmd");
     assert_eq!(ns_dtm, "Windows.ApplicationModel.DataTransfer");
     assert_eq!(iid_dtm, "a5caee9b-8708-49d1-8d36-67d25a8da00c");
@@ -422,6 +431,7 @@ fn fix1_interop_iid_resolution_is_portable_and_asserted() {
         &com_metadata::discover_newest_windows_winmd().unwrap(),
         "SystemMediaTransportControls",
     )
+    .unwrap()
     .expect("SystemMediaTransportControls must resolve via discovered SDK winmd");
     assert_eq!(ns_smtc, "Windows.Media");
     assert_eq!(iid_smtc, "99fa3ff4-1742-42a6-902e-087d41f965ec");
@@ -434,6 +444,7 @@ fn fix1_interop_iid_resolution_is_portable_and_asserted() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .expect("IDataTransferManagerInterop must exist");
     let out = com::generate_com_interface_files(&com, &win32_winmd())
         .expect("interop codegen must resolve IID via newest-SDK fallback");
@@ -470,6 +481,7 @@ fn fix1_interop_iid_prefers_passed_winmds_over_sdk() {
         "Windows.Win32.UI.Shell",
         "IDataTransferManagerInterop",
     )
+    .unwrap()
     .unwrap();
     let out = com::generate_com_interface_files(&com, &combined)
         .expect("interop codegen must succeed when Windows.winmd is in winmd_paths");

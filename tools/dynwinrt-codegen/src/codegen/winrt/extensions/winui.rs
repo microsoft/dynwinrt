@@ -117,17 +117,17 @@ pub fn resolve_application_bootstrap_with(
     })
 }
 
-pub fn add_implicit_classes(winmd: &str, classes: &mut Vec<ClassMeta>) {
+pub fn add_implicit_classes(winmd: &str, classes: &mut Vec<ClassMeta>) -> Result<(), String> {
     let Some(session) = crate::meta::MetadataSession::open(winmd) else {
-        return;
+        return Ok(());
     };
-    add_implicit_classes_with_session(&session, classes);
+    add_implicit_classes_with_session(&session, classes)
 }
 
 pub fn add_implicit_classes_with_session(
     session: &crate::meta::MetadataSession,
     classes: &mut Vec<ClassMeta>,
-) {
+) -> Result<(), String> {
     let spec = &APPLICATION_BOOTSTRAP;
     let mut references = Vec::new();
     if classes.iter().any(is_application) {
@@ -148,17 +148,18 @@ pub fn add_implicit_classes_with_session(
         if classes.iter().any(|class| class.full_name == full_name) {
             continue;
         }
-        if let Some(class) = session.parse_class(reference.namespace, reference.name) {
+        if let Some(class) = session.parse_class(reference.namespace, reference.name)? {
             classes.push(class);
         }
     }
+    Ok(())
 }
 
 pub fn add_implicit_interfaces(
     winmd: &str,
     classes: &[ClassMeta],
     interfaces: &mut Vec<InterfaceMeta>,
-) {
+) -> Result<(), String> {
     if !classes
         .iter()
         .any(|class| class.full_name == ITEMS_REPEATER.full_name())
@@ -167,19 +168,19 @@ pub fn add_implicit_interfaces(
                 && interface.name == ELEMENT_FACTORY.name
         })
     {
-        return;
+        return Ok(());
     }
     let Some(session) = crate::meta::MetadataSession::open(winmd) else {
-        return;
+        return Ok(());
     };
-    add_implicit_interfaces_with_session(&session, classes, interfaces);
+    add_implicit_interfaces_with_session(&session, classes, interfaces)
 }
 
 pub fn add_implicit_interfaces_with_session(
     session: &crate::meta::MetadataSession,
     classes: &[ClassMeta],
     interfaces: &mut Vec<InterfaceMeta>,
-) {
+) -> Result<(), String> {
     if !classes
         .iter()
         .any(|class| class.full_name == ITEMS_REPEATER.full_name())
@@ -188,13 +189,14 @@ pub fn add_implicit_interfaces_with_session(
                 && interface.name == ELEMENT_FACTORY.name
         })
     {
-        return;
+        return Ok(());
     }
     if let Some(interface) =
-        session.parse_public_interface(ELEMENT_FACTORY.namespace, ELEMENT_FACTORY.name)
+        session.parse_public_interface(ELEMENT_FACTORY.namespace, ELEMENT_FACTORY.name)?
     {
         interfaces.push(interface);
     }
+    Ok(())
 }
 
 #[cfg(test)]

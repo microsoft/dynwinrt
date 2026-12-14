@@ -678,7 +678,7 @@ pub fn generate_capability_report_for_lang(
     let winmd_text = winmd
         .to_str()
         .ok_or_else(|| "Windows.Win32.winmd path is not valid UTF-8".to_string())?;
-    let interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session);
+    let interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session)?;
     let parsed_interface_identities = interfaces.len();
     let addressable_type_definitions = session.index().all().count();
     let mut eligible = interfaces
@@ -3940,6 +3940,7 @@ mod tests {
             "Windows.Win32.UI.Shell",
             "IContextMenu",
         )
+        .unwrap()
         .expect("parse IContextMenu from in-memory session");
         let unsafe_output =
             super::super::generate_unsafe_interface_files_with_metadata(&iface, &identity).unwrap();
@@ -4812,6 +4813,7 @@ mod tests {
             return;
         }
         let mut interfaces = crate::com_metadata::parse_all_com_interfaces(&winmd)
+            .unwrap()
             .unwrap()
             .into_iter()
             .filter(is_eligible_interface)

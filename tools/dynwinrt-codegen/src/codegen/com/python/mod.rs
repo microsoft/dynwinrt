@@ -76,10 +76,12 @@ pub(super) fn render_projected_py_interface_closure(
             )
         })?;
         let referenced =
-            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)
+            crate::com_metadata::parse_com_interface_with_com_session(session, &namespace, &name)?
                 .ok_or_else(|| {
-                format!("owning array element interface {namespace}.{name} could not be resolved")
-            })?;
+                    format!(
+                        "owning array element interface {namespace}.{name} could not be resolved"
+                    )
+                })?;
         let (referenced_projected, referenced_flags) =
             project::project_com_interface_with_flags_and_session(
                 &referenced,

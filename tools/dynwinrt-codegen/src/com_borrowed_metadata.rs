@@ -195,7 +195,9 @@ mod tests {
             (WIC, "IWICBitmapLock"),
             (MF, "IMFMediaBuffer"),
         ] {
-            let meta = super::super::parse_com_interface(&winmd, namespace, name).unwrap();
+            let meta = super::super::parse_com_interface(&winmd, namespace, name)
+                .unwrap()
+                .unwrap();
             validate_interface(&meta).unwrap();
             let mut drift = meta.clone();
             drift.raw_methods = None;

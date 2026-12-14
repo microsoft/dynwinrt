@@ -386,8 +386,8 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         return;
     };
     let winmd = winmd.to_str().unwrap();
-    let foundation = meta::parse_interfaces(winmd, "Windows.Foundation");
-    let background = meta::parse_interfaces(winmd, "Windows.ApplicationModel.Background");
+    let foundation = meta::parse_interfaces(winmd, "Windows.Foundation").unwrap();
+    let background = meta::parse_interfaces(winmd, "Windows.ApplicationModel.Background").unwrap();
     for (interfaces, name, method) in [
         (&foundation, "IStringable", "ToString"),
         (&foundation, "IClosable", "Close"),
@@ -430,6 +430,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     assert!(js.contains(".invokeDelegate(") && py.contains(".invoke_delegate("));
     let reader = meta::parse_class(winmd, "Windows.Storage.Streams", "DataReader")
         .unwrap()
+        .unwrap()
         .default_interface
         .unwrap();
     assert!(reader.methods.iter().any(|method| {
@@ -459,7 +460,9 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         py.contains("DynWinRTArray.from_object_values")
             && py.contains("_ImplementableInterfaceBase")
     );
-    let transforms = meta::parse_class(winmd, "Windows.UI.Xaml.Media", "GeneralTransform").unwrap();
+    let transforms = meta::parse_class(winmd, "Windows.UI.Xaml.Media", "GeneralTransform")
+        .unwrap()
+        .unwrap();
     let transform = transforms.default_interface.unwrap();
     assert!(transform.methods.iter().any(|method| {
         method.return_type.is_some()
@@ -471,7 +474,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     let [js, dts, py, pyi] = generated(&transform);
     assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
-    let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams");
+    let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams").unwrap();
     let random_access = streams
         .iter()
         .find(|interface| interface.name == "IRandomAccessStream")

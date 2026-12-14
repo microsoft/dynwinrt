@@ -133,6 +133,7 @@ mod tests {
         for entry in imm_device_activate_targets() {
             let interface =
                 crate::com_metadata::parse_com_interface(&winmd, entry.namespace, entry.interface)
+                    .unwrap()
                     .expect("registered activation target must exist in the configured metadata");
             assert_eq!(interface.interface.iid, entry.iid);
         }

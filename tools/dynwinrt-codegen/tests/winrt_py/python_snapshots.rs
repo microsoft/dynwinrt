@@ -44,9 +44,9 @@ fn resolve_closure(
     namespace: &str,
     class_name: &str,
 ) -> Option<ResolvedPythonClosure> {
-    let root = meta::parse_class(winmd, namespace, class_name)?;
+    let root = meta::parse_class(winmd, namespace, class_name).unwrap()?;
     let root_classes = vec![root];
-    let deps = meta::resolve_python_dependencies(winmd, &root_classes, &[], &[]);
+    let deps = meta::resolve_python_dependencies(winmd, &root_classes, &[], &[]).unwrap();
     let mut classes = root_classes;
     classes.extend(deps.classes);
     let interfaces = deps.interfaces;
@@ -429,6 +429,37 @@ impl Drop for TempDir {
     }
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create dir");
+    for entry in fs::read_dir(src).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == "__pycache__" || name == ".gitignore" {
+            continue;
+        }
+        let src_path = entry.path();
+        let dst_path = dst.join(&name);
+        if entry.file_type().expect("file type").is_dir() {
+            copy_dir_recursive(&src_path, &dst_path);
+        } else {
+            fs::copy(&src_path, &dst_path).expect("copy file");
+        }
+    }
+}
+
+/// Stage a self-contained copy of `bindings/py/python/dynwinrt` plus
+/// `bindings/py/dynwinrt.pyi` (as `dynwinrt/__init__.pyi`) in `dest` so
+/// `mypy --strict --no-site-packages` and `pyright` resolve the exact tracked
+/// runtime stubs without requiring a prebuilt wheel in site-packages.
+fn stage_python_runtime_stubs(dest: &Path) {
+    let py_root = common::python_binding_stubs_dir();
+    let src_pkg = py_root.join("python").join("dynwinrt");
+    let dst_pkg = dest.join("dynwinrt");
+    copy_dir_recursive(&src_pkg, &dst_pkg);
+    fs::copy(py_root.join("dynwinrt.pyi"), dst_pkg.join("__init__.pyi"))
+        .expect("copy dynwinrt.pyi as dynwinrt/__init__.pyi into staged runtime stub root");
+}
+
 #[test]
 fn snapshot_targets_typecheck_with_mypy_strict_and_pyright_when_available() {
     let Some(winmd_path) = common::resolve_windows_winmd() else {
@@ -540,11 +571,13 @@ def use_brush(brush: CompositionColorBrush, anim: CompositionAnimation) -> None:
         r#"# pyright: strict
 from string_map_pkg.windows.foundation.collections import StringMap
 from device_watcher_pkg.windows.devices.enumeration import DeviceWatcher
+from brush_pkg.windows.ui.composition import CompositionColorBrush
 
-def bad(watcher: DeviceWatcher) -> None:
+def bad(watcher: DeviceWatcher, brush: CompositionColorBrush) -> None:
     m = StringMap()
     m.insert("k", 123)
     watcher.off_added("not-a-token")
+    brush.start_animation("Color", 456)
 "#,
     )
     .unwrap();
@@ -553,15 +586,22 @@ def bad(watcher: DeviceWatcher) -> None:
         .iter()
         .map(|(pkg, _, _)| common::python_package_dir(&temp.0.join(pkg)))
         .collect();
+    let stubs_dir = temp.0.join("runtime_stubs");
+    stage_python_runtime_stubs(&stubs_dir);
+
+    let mut search_paths =
+        std::env::split_paths(&common::python_fixture_search_path(&temp.0)).collect::<Vec<_>>();
+    search_paths.push(stubs_dir.clone());
+    let mypy_path = std::env::join_paths(&search_paths).unwrap();
 
     if let Some(python_exe) = mypy {
-        let mypy_path = common::python_fixture_mypy_path(&temp.0, true);
         let cache_dir = temp.0.join(".mypy_cache");
         let output = Command::new(&python_exe)
             .args([
                 "-m",
                 "mypy",
                 "--strict",
+                "--no-site-packages",
                 "--no-incremental",
                 "--no-pretty",
                 "--show-error-codes",
@@ -587,6 +627,7 @@ def bad(watcher: DeviceWatcher) -> None:
                 "-m",
                 "mypy",
                 "--strict",
+                "--no-site-packages",
                 "--no-incremental",
                 "--no-pretty",
                 "--show-error-codes",
@@ -599,20 +640,31 @@ def bad(watcher: DeviceWatcher) -> None:
             .env("MYPYPATH", &mypy_path)
             .output()
             .expect("run mypy --strict negative check");
-        assert!(
-            !neg_output.status.success(),
-            "mypy --strict unexpectedly accepted invalid consumer:\n{}\n{}",
+        let neg_diag = format!(
+            "{}\n{}",
             String::from_utf8_lossy(&neg_output.stdout),
             String::from_utf8_lossy(&neg_output.stderr)
         );
+        assert!(
+            !neg_output.status.success(),
+            "mypy --strict unexpectedly accepted invalid consumer:\n{neg_diag}"
+        );
+        for expected in [
+            "invalid.py:8:",
+            "invalid.py:9:",
+            "invalid.py:10:",
+            "[arg-type]",
+            "DynWinRTValue",
+            "[call-overload]",
+        ] {
+            assert!(
+                neg_diag.contains(expected),
+                "expected mypy diagnostic `{expected}` in:\n{neg_diag}"
+            );
+        }
     }
 
     if let Some(pyright_exe) = pyright {
-        let mut extra_paths =
-            std::env::split_paths(&common::python_fixture_search_path(&temp.0)).collect::<Vec<_>>();
-        if std::env::var("DYNWINRT_TEST_INSTALLED_RUNTIME").as_deref() != Ok("1") {
-            extra_paths.push(common::python_binding_stubs_dir());
-        }
         let mut include = vec!["consumer.py".to_string()];
         for pkg_dir in &packages {
             let rel = pkg_dir
@@ -629,7 +681,7 @@ def bad(watcher: DeviceWatcher) -> None:
                 "typeCheckingMode": "strict",
                 "reportUnusedImport": "none",
                 "reportPrivateUsage": "none",
-                "extraPaths": extra_paths,
+                "extraPaths": search_paths,
                 "include": include,
             })
             .to_string(),
@@ -654,11 +706,27 @@ def bad(watcher: DeviceWatcher) -> None:
             .env_remove("PYTHONPATH")
             .output()
             .expect("run pyright negative check");
-        assert!(
-            !neg_output.status.success(),
-            "pyright unexpectedly accepted invalid consumer:\n{}\n{}",
+        let neg_diag = format!(
+            "{}\n{}",
             String::from_utf8_lossy(&neg_output.stdout),
             String::from_utf8_lossy(&neg_output.stderr)
         );
+        assert!(
+            !neg_output.status.success(),
+            "pyright unexpectedly accepted invalid consumer:\n{neg_diag}"
+        );
+        for expected in [
+            "invalid.py:8:",
+            "invalid.py:9:",
+            "invalid.py:10:",
+            "reportArgumentType",
+            "CompositionAnimationLike",
+            "DynWinRTValue",
+        ] {
+            assert!(
+                neg_diag.contains(expected),
+                "expected pyright diagnostic `{expected}` in:\n{neg_diag}"
+            );
+        }
     }
 }

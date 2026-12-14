@@ -7,6 +7,7 @@ mod common;
 mod support;
 
 mod implementation_naming;
+mod metadata_fail_closed_cli;
 mod python_as_interface;
 mod python_collection_helper_collision;
 mod python_collection_member_collision;
