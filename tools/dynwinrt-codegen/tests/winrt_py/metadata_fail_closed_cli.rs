@@ -230,6 +230,82 @@ fn write_malformed_winmd(path: &Path) {
         &[],
     );
 
+    // 4b. WinRT runtime classes with [Default] IAsyncOperation<IMissing> and IVector<IMissing>
+    let async_op_iface = file.TypeDef(
+        "Windows.Foundation",
+        "IAsyncOperation`1",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    file.GenericParam(
+        "TResult",
+        writer::TypeOrMethodDef::TypeDef(async_op_iface),
+        0,
+        Default::default(),
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(async_op_iface),
+        writer::AttributeType::MemberRef(winrt_valid_ctor),
+        &valid_guid(0x9fc2_b0bb),
+    );
+    let vector_iface = file.TypeDef(
+        "Windows.Foundation.Collections",
+        "IVector`1",
+        writer::TypeDefOrRef::default(),
+        iface_flags,
+    );
+    file.GenericParam(
+        "T",
+        writer::TypeOrMethodDef::TypeDef(vector_iface),
+        0,
+        Default::default(),
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(vector_iface),
+        writer::AttributeType::MemberRef(winrt_valid_ctor),
+        &valid_guid(0x9133_37e9),
+    );
+
+    let broken_async_class = file.TypeDef(
+        "Tests.CliFail",
+        "BrokenAsyncDefaultClass",
+        writer::TypeDefOrRef::TypeRef(object),
+        class_flags,
+    );
+    let broken_async_impl = file.InterfaceImpl(
+        broken_async_class,
+        &Type::Name(windows_metadata::TypeName {
+            namespace: "Windows.Foundation".into(),
+            name: "IAsyncOperation`1".into(),
+            generics: vec![Type::named("Tests.CliFail", "IMissingGenericArg")],
+        }),
+    );
+    file.Attribute(
+        writer::HasAttribute::InterfaceImpl(broken_async_impl),
+        writer::AttributeType::MemberRef(default_ctor),
+        &[],
+    );
+
+    let broken_vector_class = file.TypeDef(
+        "Tests.CliFail",
+        "BrokenVectorDefaultClass",
+        writer::TypeDefOrRef::TypeRef(object),
+        class_flags,
+    );
+    let broken_vector_impl = file.InterfaceImpl(
+        broken_vector_class,
+        &Type::Name(windows_metadata::TypeName {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVector`1".into(),
+            generics: vec![Type::named("Tests.CliFail", "IMissingGenericArg")],
+        }),
+    );
+    file.Attribute(
+        writer::HasAttribute::InterfaceImpl(broken_vector_impl),
+        writer::AttributeType::MemberRef(default_ctor),
+        &[],
+    );
+
     // 5. Classic COM coclass whose associated interface has a malformed 1-arg GuidAttribute
     let _iunknown = file.TypeDef(
         "Windows.Win32.System.Com",
@@ -327,6 +403,24 @@ fn malformed_metadata_cli_fails_closed_without_panicking() {
             ],
         ),
         (
+            "BrokenAsyncDefaultClass",
+            "py",
+            true,
+            &[
+                "Tests.CliFail.BrokenAsyncDefaultClass",
+                "unresolved generic argument",
+            ],
+        ),
+        (
+            "BrokenVectorDefaultClass",
+            "js",
+            true,
+            &[
+                "Tests.CliFail.BrokenVectorDefaultClass",
+                "unresolved generic argument",
+            ],
+        ),
+        (
             "BadComWidget",
             "js",
             false,
@@ -359,14 +453,10 @@ fn malformed_metadata_cli_fails_closed_without_panicking() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(
-            !output.status.success(),
-            "case {target} ({lang}, dry_run={dry_run}) unexpectedly succeeded:\n{combined}"
-        );
-        assert_ne!(
+        assert_eq!(
             output.status.code(),
-            Some(101),
-            "case {target} ({lang}) panicked with exit code 101:\n{combined}"
+            Some(1),
+            "case {target} ({lang}, dry_run={dry_run}) expected exit code 1:\n{combined}"
         );
         assert!(
             !combined.contains("panicked at"),
@@ -377,6 +467,210 @@ fn malformed_metadata_cli_fails_closed_without_panicking() {
                 combined.contains(snippet),
                 "case {target} ({lang}) missing expected diagnostic `{snippet}`:\n{combined}"
             );
+        }
+    }
+}
+
+fn build_valid_single_guid_winmd() -> Vec<u8> {
+    let mut file = writer::File::new("CorruptBlobCli.winmd");
+    let winrt_guid = file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+    let ctor = file.MemberRef(
+        ".ctor",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::Void,
+            types: vec![
+                Type::U32,
+                Type::U16,
+                Type::U16,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+                Type::U8,
+            ],
+        },
+        writer::MemberRefParent::TypeRef(winrt_guid),
+    );
+    let iface = file.TypeDef(
+        "Tests.CorruptCli",
+        "ICorruptTarget",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Abstract
+            | TypeAttributes::Interface
+            | TypeAttributes::WindowsRuntime,
+    );
+    file.Attribute(
+        writer::HasAttribute::TypeDef(iface),
+        writer::AttributeType::MemberRef(ctor),
+        &[
+            (String::new(), Value::U32(0xdead_beef)),
+            (String::new(), Value::U16(0x1111)),
+            (String::new(), Value::U16(0x2222)),
+            (String::new(), Value::U8(0x33)),
+            (String::new(), Value::U8(0x44)),
+            (String::new(), Value::U8(0x55)),
+            (String::new(), Value::U8(0x66)),
+            (String::new(), Value::U8(0x77)),
+            (String::new(), Value::U8(0x88)),
+            (String::new(), Value::U8(0x99)),
+            (String::new(), Value::U8(0xaa)),
+        ],
+    );
+    file.into_stream()
+}
+
+fn patch_custom_attribute_value_blob_index(bytes: &mut [u8], new_index: u16) {
+    // Locate BSJB metadata root and find #~ and #Blob stream offsets.
+    let bsjb = bytes
+        .windows(4)
+        .position(|w| w == b"BSJB")
+        .expect("locate BSJB header");
+    let version_len = u32::from_le_bytes(bytes[bsjb + 12..bsjb + 16].try_into().unwrap()) as usize;
+    let stream_count = u16::from_le_bytes(
+        bytes[bsjb + 18 + version_len..bsjb + 20 + version_len]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut cursor = bsjb + 20 + version_len;
+    let mut tables_off = 0usize;
+    let mut tables_len = 0usize;
+    let mut blob_off = 0usize;
+    for _ in 0..stream_count {
+        let off = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap()) as usize;
+        let name_start = cursor + 8;
+        let nul = bytes[name_start..].iter().position(|&b| b == 0).unwrap();
+        let name = &bytes[name_start..name_start + nul];
+        if name == b"#~" {
+            tables_off = bsjb + off;
+            tables_len = len;
+        } else if name == b"#Blob" {
+            blob_off = bsjb + off;
+        }
+        let aligned = (nul + 4) & !3;
+        cursor = name_start + aligned;
+    }
+    assert!(tables_off > 0 && blob_off > 0);
+    let val_pattern: [u8; 21] = [
+        0x14, 0x01, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x11, 0x11, 0x22, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88, 0x99, 0xaa, 0x00, 0x00,
+    ];
+    let val_abs = bytes
+        .windows(val_pattern.len())
+        .position(|w| w == val_pattern)
+        .expect("locate GuidAttribute value blob");
+    let old_idx = u16::try_from(val_abs - blob_off)
+        .expect("2-byte #Blob index")
+        .to_le_bytes();
+    // In this minimal WinMD, the CustomAttribute row is at the end of #~ and ends with `old_idx`.
+    let tables = &mut bytes[tables_off..tables_off + tables_len];
+    let patch_pos = tables
+        .windows(2)
+        .rposition(|w| w == old_idx)
+        .expect("locate CustomAttribute.Value #Blob index in #~");
+    tables[patch_pos..patch_pos + 2].copy_from_slice(&new_index.to_le_bytes());
+}
+
+#[test]
+fn corrupt_guid_ctor_and_blob_metadata_cli_fails_closed_with_exit_1() {
+    let temp = TempDir::new("dynwinrt-cli-corrupt-blobs");
+    let base = build_valid_single_guid_winmd();
+
+    // 1. Truncated ctor signature claiming 12 params with only 11 param bytes.
+    let sig_pattern: [u8; 15] = [
+        0x0E, 0x20, 0x0B, 0x01, 0x09, 0x07, 0x07, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    ];
+    let sig_pos = base
+        .windows(sig_pattern.len())
+        .position(|w| w == sig_pattern)
+        .expect("locate GuidAttribute ctor signature");
+    let mut truncated_ctor = base.clone();
+    truncated_ctor[sig_pos + 2] = 0x0C;
+
+    // 2. Reserved #Blob compressed-length prefix (0xE0) on GuidAttribute value blob.
+    let val_pattern: [u8; 21] = [
+        0x14, 0x01, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x11, 0x11, 0x22, 0x22, 0x33, 0x44, 0x55, 0x66,
+        0x77, 0x88, 0x99, 0xaa, 0x00, 0x00,
+    ];
+    let val_pos = base
+        .windows(val_pattern.len())
+        .position(|w| w == val_pattern)
+        .expect("locate GuidAttribute value blob");
+    let mut reserved_blob_len = base.clone();
+    reserved_blob_len[val_pos] = 0xE0;
+
+    // 3. Out-of-bounds #Blob offset (0xFFFF) on CustomAttribute.Value.
+    let mut oob_blob_offset = base;
+    patch_custom_attribute_value_blob_index(&mut oob_blob_offset, 0xFFFF);
+
+    let fixtures: &[(&str, &[u8], &[&str])] = &[
+        (
+            "truncated-ctor.winmd",
+            &truncated_ctor,
+            &[
+                "Tests.CorruptCli.ICorruptTarget",
+                "malformed GuidAttribute",
+                "expected 11 positional arguments, found 12",
+            ],
+        ),
+        (
+            "reserved-blob-len.winmd",
+            &reserved_blob_len,
+            &["#Blob", "compressed length prefix"],
+        ),
+        (
+            "oob-blob-offset.winmd",
+            &oob_blob_offset,
+            &["#Blob", "out of bounds"],
+        ),
+    ];
+
+    for (name, bytes, expected_snippets) in fixtures {
+        let winmd_path = temp.0.join(name);
+        fs::write(&winmd_path, bytes).unwrap();
+        for lang in ["js", "py"] {
+            let out_dir = temp.0.join(format!("out-{name}-{lang}"));
+            let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+                .args([
+                    "generate",
+                    "--winmd",
+                    winmd_path.to_str().unwrap(),
+                    "--namespace",
+                    "Tests.CorruptCli",
+                    "--class-name",
+                    "ICorruptTarget",
+                    "--lang",
+                    lang,
+                    "--output",
+                ])
+                .arg(&out_dir)
+                .output()
+                .expect("invoke dynwinrt-codegen");
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "corrupt fixture {name} ({lang}) expected exit code 1:\n{combined}"
+            );
+            assert!(
+                !combined.contains("panicked at"),
+                "corrupt fixture {name} ({lang}) panicked:\n{combined}"
+            );
+            for snippet in *expected_snippets {
+                assert!(
+                    combined.contains(snippet),
+                    "corrupt fixture {name} ({lang}) missing `{snippet}`:\n{combined}"
+                );
+            }
         }
     }
 }

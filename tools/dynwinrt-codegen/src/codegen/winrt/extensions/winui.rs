@@ -118,7 +118,7 @@ pub fn resolve_application_bootstrap_with(
 }
 
 pub fn add_implicit_classes(winmd: &str, classes: &mut Vec<ClassMeta>) -> Result<(), String> {
-    let Some(session) = crate::meta::MetadataSession::open(winmd) else {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd)? else {
         return Ok(());
     };
     add_implicit_classes_with_session(&session, classes)
@@ -170,7 +170,7 @@ pub fn add_implicit_interfaces(
     {
         return Ok(());
     }
-    let Some(session) = crate::meta::MetadataSession::open(winmd) else {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd)? else {
         return Ok(());
     };
     add_implicit_interfaces_with_session(&session, classes, interfaces)

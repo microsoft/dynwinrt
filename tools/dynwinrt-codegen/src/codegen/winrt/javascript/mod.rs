@@ -47,7 +47,7 @@ pub fn resolve_dependencies_with_structs(
     enums: &[TypeMeta],
     structs: &[TypeMeta],
 ) -> Result<crate::meta::ResolvedDeps, String> {
-    let Some(session) = crate::meta::MetadataSession::open(winmd_paths) else {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd_paths)? else {
         return Ok(crate::meta::ResolvedDeps {
             classes: vec![],
             interfaces: vec![],

@@ -705,13 +705,17 @@ const _: fn() = || {
 
 impl ComMetadataSession {
     pub fn open(winmd_paths: &str) -> Option<Self> {
+        Self::try_open(winmd_paths).ok().flatten()
+    }
+
+    pub fn try_open(winmd_paths: &str) -> Result<Option<Self>, String> {
         let paths: Vec<&str> = winmd_paths
             .split(';')
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .collect();
         if paths.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut seen_keys = std::collections::BTreeSet::new();
         let mut reader_files = Vec::with_capacity(paths.len());
@@ -727,7 +731,15 @@ impl ComMetadataSession {
             if !seen_keys.insert(key) {
                 continue;
             }
-            let bytes = std::fs::read(&canonical).ok()?;
+            let bytes = match std::fs::read(&canonical) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(format!("Failed to read WinMD file `{path}`: {error}"));
+                }
+            };
+            crate::win32_metadata::validate_winmd_bytes(&bytes)
+                .map_err(|error| format!("Failed to validate WinMD `{path}`: {error}"))?;
             let file_name = canonical
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -736,14 +748,15 @@ impl ComMetadataSession {
             // Retain the exact immutable snapshot bytes for lazy SHA-256
             // provenance without ever re-reading from disk.
             let snapshot_bytes = bytes.clone();
-            let file = reader::File::new(bytes)?;
+            let file = reader::File::new(bytes)
+                .ok_or_else(|| format!("Failed to parse WinMD file `{path}`"))?;
             reader_files.push(file);
             raw_files.push((file_name, snapshot_bytes));
         }
         if reader_files.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(Self {
+        Ok(Some(Self {
             index: reader::Index::new(reader_files),
             raw_files: Mutex::new(Some(raw_files)),
             files: OnceLock::new(),
@@ -752,25 +765,40 @@ impl ComMetadataSession {
             runtime_class_default_iids: OnceLock::new(),
             sdk_winmd_index: OnceLock::new(),
             sdk_runtime_class_default_iids: OnceLock::new(),
-        })
+        }))
     }
 
     pub fn from_single_bytes(bytes: Vec<u8>) -> Option<(Self, String)> {
         Self::from_named_bytes("Windows.Win32.winmd", bytes)
     }
 
+    pub fn try_from_single_bytes(bytes: Vec<u8>) -> Result<(Self, String), String> {
+        Self::try_from_named_bytes("Windows.Win32.winmd", bytes)
+    }
+
     pub fn from_named_bytes(
         file_name: impl Into<String>,
         bytes: Vec<u8>,
     ) -> Option<(Self, String)> {
+        Self::try_from_named_bytes(file_name, bytes).ok()
+    }
+
+    pub fn try_from_named_bytes(
+        file_name: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<(Self, String), String> {
+        let file_name = file_name.into();
+        crate::win32_metadata::validate_winmd_bytes(&bytes)
+            .map_err(|error| format!("Failed to validate WinMD `{file_name}`: {error}"))?;
         let sha256 = format!("{:X}", Sha256::digest(&bytes));
-        let file = reader::File::new(bytes)?;
+        let file = reader::File::new(bytes)
+            .ok_or_else(|| format!("Failed to parse WinMD `{file_name}`"))?;
         let files = OnceLock::new();
         let _ = files.set(vec![ComSessionFile {
-            file_name: file_name.into(),
+            file_name,
             sha256: sha256.clone(),
         }]);
-        Some((
+        Ok((
             Self {
                 index: reader::Index::new(vec![file]),
                 raw_files: Mutex::new(None),
@@ -839,6 +867,7 @@ impl ComMetadataSession {
                     return None;
                 }
                 let bytes = std::fs::read(&sdk_winmd).ok()?;
+                crate::win32_metadata::validate_winmd_bytes(&bytes).ok()?;
                 let file = reader::File::new(bytes)?;
                 Some(reader::Index::new(vec![file]))
             })
@@ -851,7 +880,7 @@ pub fn parse_com_interface(
     namespace: &str,
     name: &str,
 ) -> Result<Option<ComInterfaceMeta>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
         return Ok(None);
     };
     let caches = ComParseCaches::default();
@@ -936,7 +965,7 @@ pub fn parse_com_interface_with_com_session(
 pub fn parse_all_com_interfaces(
     winmd_paths: &str,
 ) -> Result<Option<Vec<ComInterfaceMeta>>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
         return Ok(None);
     };
     let caches = ComParseCaches::default();
@@ -1002,7 +1031,7 @@ pub fn parse_com_coclass(
     namespace: &str,
     name: &str,
 ) -> Result<Option<ComCoclassMeta>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
         return Ok(None);
     };
     let caches = ComParseCaches::default();
@@ -1031,7 +1060,7 @@ pub fn first_classic_com_interface_in_namespace(
     winmd_paths: &str,
     namespace: &str,
 ) -> Result<Option<String>, String> {
-    let Some(session) = crate::meta::MetadataSession::open(winmd_paths) else {
+    let Some(session) = crate::meta::MetadataSession::try_open(winmd_paths)? else {
         return Ok(None);
     };
     first_classic_com_interface_in_namespace_with_session(&session, namespace)
@@ -5349,7 +5378,7 @@ pub fn find_runtime_class_default_iid(
     winmd_paths: &str,
     simple_name: &str,
 ) -> Result<Option<(String, String, String)>, String> {
-    let Some(index) = crate::meta::load_index(winmd_paths) else {
+    let Some(index) = crate::meta::try_load_index(winmd_paths)? else {
         return Ok(None);
     };
     find_runtime_class_default_iid_from_index(&index, simple_name)
@@ -8233,13 +8262,16 @@ mod tests {
             );
             return;
         };
-        let index = reader::Index::read(&winmd).expect("Windows.Win32.winmd");
+        let session = ComMetadataSession::try_open(&winmd)
+            .expect("Windows.Win32.winmd preflight")
+            .expect("Windows.Win32.winmd");
+        let index = session.index();
         let mut checked = 0usize;
         for def in index.all() {
             crate::meta::extract_iid(&def).unwrap_or_else(|error| {
                 panic!("strict GuidAttribute check failed on Windows.Win32.winmd: {error}")
             });
-            crate::meta::resolve_default_interface_def(&index, &def).unwrap_or_else(|error| {
+            crate::meta::resolve_default_interface_def(index, &def).unwrap_or_else(|error| {
                 panic!(
                     "strict DefaultAttribute target check failed on Windows.Win32.winmd: {error}"
                 )

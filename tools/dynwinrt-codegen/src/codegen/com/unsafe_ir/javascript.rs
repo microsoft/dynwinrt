@@ -25,7 +25,7 @@ use super::{
 };
 
 pub fn measure_stage2_coverage(winmd_paths: &str) -> Result<Stage2Coverage, String> {
-    let session = crate::com_metadata::ComMetadataSession::open(winmd_paths)
+    let session = crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| format!("Failed to load Classic COM metadata from {winmd_paths}"))?;
     let metadata = metadata_set_identity_for_session(&session)?;
     let mut interfaces = crate::com_metadata::parse_all_com_interfaces_with_com_session(&session)?

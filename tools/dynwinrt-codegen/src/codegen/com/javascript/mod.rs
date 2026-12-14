@@ -29,7 +29,7 @@ pub(super) fn generate_com_interface_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<render::ComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };
@@ -104,7 +104,7 @@ pub(super) fn generate_com_coclass_files_with_optional_session(
     session: Option<&crate::com_metadata::ComMetadataSession>,
 ) -> Result<render::ComGeneratedOutput, String> {
     let owned_session = if session.is_none() && !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };

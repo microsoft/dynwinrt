@@ -495,7 +495,11 @@ pub struct MetadataSession {
 
 impl MetadataSession {
     pub fn open(winmd_paths: &str) -> Option<Self> {
-        load_index(winmd_paths).map(Self::from_index)
+        Self::try_open(winmd_paths).ok().flatten()
+    }
+
+    pub fn try_open(winmd_paths: &str) -> Result<Option<Self>, String> {
+        Ok(try_load_index(winmd_paths)?.map(Self::from_index))
     }
 
     pub fn from_index(index: reader::Index) -> Self {
@@ -1048,7 +1052,7 @@ fn is_runtime_class_def(def: &reader::TypeDef) -> bool {
 /// Collect every named type that appears in a WinRT method signature, including
 /// types nested inside arrays and parameterized types.
 pub fn method_signature_type_names(winmd_paths: &str) -> Result<HashSet<(String, String)>, String> {
-    let session = MetadataSession::open(winmd_paths)
+    let session = MetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| "Failed to load metadata method signatures".to_string())?;
     session.method_signature_type_names().cloned()
 }
@@ -1075,7 +1079,7 @@ pub fn parse_class(
     namespace: &str,
     name: &str,
 ) -> Result<Option<ClassMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(None);
     };
     session.parse_class(namespace, name)
@@ -1083,7 +1087,7 @@ pub fn parse_class(
 
 /// Parse all RuntimeClasses in a given namespace.
 pub fn parse_namespace(winmd_paths: &str, namespace: &str) -> Result<Vec<ClassMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(Vec::new());
     };
     session.parse_namespace(namespace)
@@ -1093,7 +1097,7 @@ pub fn parse_namespace(winmd_paths: &str, namespace: &str) -> Result<Vec<ClassMe
 /// Exclusive interfaces (prefixed with I and paired with a RuntimeClass) are skipped
 /// since they are implementation details. We only generate public-facing interfaces.
 pub fn parse_interfaces(winmd_paths: &str, namespace: &str) -> Result<Vec<InterfaceMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(Vec::new());
     };
     session.parse_interfaces(namespace)
@@ -1105,7 +1109,7 @@ pub fn parse_public_interface(
     namespace: &str,
     name: &str,
 ) -> Result<Option<InterfaceMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(None);
     };
     session.parse_public_interface(namespace, name)
@@ -1135,14 +1139,14 @@ pub fn parse_delegate(
     namespace: &str,
     name: &str,
 ) -> Result<Option<InterfaceMeta>, String> {
-    let session = MetadataSession::open(winmd_paths)
+    let session = MetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| "Failed to load WinRT delegate metadata".to_string())?;
     session.parse_delegate(namespace, name)
 }
 
 /// Parse public, non-generic WinRT delegates selected by a namespace root.
 pub fn parse_delegates(winmd_paths: &str, namespace: &str) -> Result<Vec<InterfaceMeta>, String> {
-    let session = MetadataSession::open(winmd_paths)
+    let session = MetadataSession::try_open(winmd_paths)?
         .ok_or_else(|| "Failed to load WinRT delegate metadata".to_string())?;
     session.parse_delegates(namespace)
 }
@@ -1260,7 +1264,7 @@ fn parse_struct_def(ctx: ParseContext<'_>, def: &reader::TypeDef) -> Result<Type
 /// Parse public WinRT structs in a namespace (excluding API contract marker
 /// structs and `Windows.Foundation.HResult`).
 pub fn parse_structs(winmd_paths: &str, namespace: &str) -> Result<Vec<TypeMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(Vec::new());
     };
     session.parse_structs(namespace)
@@ -1272,7 +1276,7 @@ pub fn parse_struct(
     namespace: &str,
     name: &str,
 ) -> Result<Option<TypeMeta>, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(None);
     };
     session.parse_struct(namespace, name)
@@ -1457,7 +1461,7 @@ fn resolve_dependencies_impl(
     preserve_semantic_identity: bool,
     projection_dependencies: fn(&InterfaceMeta) -> Vec<TypeMeta>,
 ) -> Result<ResolvedDeps, String> {
-    let Some(session) = MetadataSession::open(winmd_paths) else {
+    let Some(session) = MetadataSession::try_open(winmd_paths)? else {
         return Ok(ResolvedDeps {
             classes: vec![],
             interfaces: vec![],
@@ -2063,35 +2067,43 @@ pub fn expand_winmd_paths(winmd_paths: &str) -> String {
 }
 
 pub(crate) fn load_index(winmd_paths: &str) -> Option<reader::Index> {
+    try_load_index(winmd_paths).ok().flatten()
+}
+
+pub(crate) fn try_load_index(winmd_paths: &str) -> Result<Option<reader::Index>, String> {
     let paths: Vec<&str> = winmd_paths.split(';').filter(|s| !s.is_empty()).collect();
     if paths.is_empty() {
         eprintln!("warning: no winmd paths provided");
-        return None;
+        return Ok(None);
     }
-    if paths.len() == 1 {
-        let result = reader::Index::read(paths[0]);
-        if result.is_none() {
-            eprintln!("warning: failed to read winmd file: {}", paths[0]);
-        }
-        result
-    } else {
-        let mut files = Vec::new();
-        for path in &paths {
-            if let Some(f) = reader::File::read(path) {
-                files.push(f);
-            } else {
-                eprintln!("warning: failed to read winmd file: {}", path);
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("warning: failed to read winmd file: {path}");
+                continue;
             }
-        }
-        if files.is_empty() {
+            Err(error) => {
+                return Err(format!("Failed to read WinMD file `{path}`: {error}"));
+            }
+        };
+        crate::win32_metadata::validate_winmd_bytes(&bytes)
+            .map_err(|error| format!("Failed to validate WinMD `{path}`: {error}"))?;
+        let file = reader::File::new(bytes)
+            .ok_or_else(|| format!("Failed to parse WinMD file `{path}`"))?;
+        files.push(file);
+    }
+    if files.is_empty() {
+        if paths.len() > 1 {
             eprintln!(
                 "warning: none of the {} winmd files could be loaded",
                 paths.len()
             );
-            None
-        } else {
-            Some(reader::Index::new(files))
         }
+        Ok(None)
+    } else {
+        Ok(Some(reader::Index::new(files)))
     }
 }
 
@@ -3583,51 +3595,112 @@ fn parse_guid_attribute_blob(type_name: &str, bytes: &[u8]) -> Result<String, St
     parse_guid_attribute_args(type_name, &args)
 }
 
-fn parse_guid_attribute(type_name: &str, attr: &reader::Attribute) -> Result<String, String> {
-    use windows_metadata::{MethodCallAttributes, Type};
-
-    let signature = attr.ctor().signature(&[]);
-    if signature.flags != MethodCallAttributes::HASTHIS || signature.return_type != Type::Void {
-        return Err(format!(
-            "malformed GuidAttribute on {type_name}: invalid constructor signature"
-        ));
-    }
-    if signature.types.len() != 11 {
-        return Err(format!(
-            "malformed GuidAttribute on {type_name}: expected 11 positional arguments, found {}",
-            signature.types.len()
-        ));
-    }
-    let expected_types = [
-        ("U32", Type::U32),
-        ("U16", Type::U16),
-        ("U16", Type::U16),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-        ("U8", Type::U8),
-    ];
-    for (index, ((expected_label, expected_ty), actual_ty)) in expected_types
-        .iter()
-        .zip(signature.types.iter())
-        .enumerate()
-    {
-        if actual_ty != expected_ty {
-            return Err(format!(
-                "malformed GuidAttribute on {type_name}: argument {index} expected {expected_label}, found {actual_ty:?}"
-            ));
-        }
-    }
-
-    let mut blob = attr.blob(2);
+fn drain_blob(mut blob: reader::Blob<'_>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(blob.len());
     while !blob.is_empty() {
         bytes.push(blob.read_u8());
     }
+    bytes
+}
+
+fn read_compressed_u32(bytes: &[u8]) -> Result<(usize, usize), ()> {
+    let &b0 = bytes.first().ok_or(())?;
+    if (b0 & 0x80) == 0 {
+        Ok((usize::from(b0), 1))
+    } else if (b0 & 0xC0) == 0x80 {
+        let &b1 = bytes.get(1).ok_or(())?;
+        Ok((((usize::from(b0 & 0x3F)) << 8) | usize::from(b1), 2))
+    } else if (b0 & 0xE0) == 0xC0 {
+        let tail = bytes.get(1..4).ok_or(())?;
+        Ok((
+            ((usize::from(b0 & 0x1F)) << 24)
+                | (usize::from(tail[0]) << 16)
+                | (usize::from(tail[1]) << 8)
+                | usize::from(tail[2]),
+            4,
+        ))
+    } else {
+        Err(())
+    }
+}
+
+fn parse_guid_ctor_signature_blob(type_name: &str, bytes: &[u8]) -> Result<(), String> {
+    const CALLCONV_HASTHIS: u8 = 0x20;
+    const ELEMENT_TYPE_VOID: u8 = 0x01;
+    const ELEMENT_TYPE_U1: u8 = 0x05;
+    const ELEMENT_TYPE_U2: u8 = 0x07;
+    const ELEMENT_TYPE_U4: u8 = 0x09;
+
+    let &flags = bytes.first().ok_or_else(|| {
+        format!("malformed GuidAttribute on {type_name}: truncated constructor signature")
+    })?;
+    if flags != CALLCONV_HASTHIS {
+        return Err(format!(
+            "malformed GuidAttribute on {type_name}: invalid constructor calling convention 0x{flags:02x}"
+        ));
+    }
+    let (param_count, count_len) = read_compressed_u32(&bytes[1..]).map_err(|()| {
+        format!(
+            "malformed GuidAttribute on {type_name}: truncated or invalid constructor parameter count"
+        )
+    })?;
+    let cursor = 1 + count_len;
+    let &return_type = bytes.get(cursor).ok_or_else(|| {
+        format!("malformed GuidAttribute on {type_name}: truncated constructor return type")
+    })?;
+    if return_type != ELEMENT_TYPE_VOID {
+        return Err(format!(
+            "malformed GuidAttribute on {type_name}: invalid constructor return type 0x{return_type:02x}"
+        ));
+    }
+    if param_count != 11 {
+        return Err(format!(
+            "malformed GuidAttribute on {type_name}: expected 11 positional arguments, found {param_count}"
+        ));
+    }
+    let param_bytes = &bytes[cursor + 1..];
+    let expected_types: [(&str, u8); 11] = [
+        ("U32", ELEMENT_TYPE_U4),
+        ("U16", ELEMENT_TYPE_U2),
+        ("U16", ELEMENT_TYPE_U2),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+        ("U8", ELEMENT_TYPE_U1),
+    ];
+    for (index, &(expected_label, expected_byte)) in expected_types.iter().enumerate() {
+        let &actual_byte = param_bytes.get(index).ok_or_else(|| {
+            format!(
+                "malformed GuidAttribute on {type_name}: truncated constructor signature at argument {index}"
+            )
+        })?;
+        if actual_byte != expected_byte {
+            return Err(format!(
+                "malformed GuidAttribute on {type_name}: argument {index} expected {expected_label}, found element type 0x{actual_byte:02x}"
+            ));
+        }
+    }
+    if param_bytes.len() != expected_types.len() {
+        return Err(format!(
+            "malformed GuidAttribute on {type_name}: trailing bytes in constructor signature ({} extra byte(s))",
+            param_bytes.len() - expected_types.len()
+        ));
+    }
+    Ok(())
+}
+
+fn parse_guid_attribute(type_name: &str, attr: &reader::Attribute) -> Result<String, String> {
+    let ctor_sig_bytes = match attr.ctor() {
+        reader::AttributeType::MethodDef(method) => drain_blob(method.blob(4)),
+        reader::AttributeType::MemberRef(member) => drain_blob(member.blob(2)),
+    };
+    parse_guid_ctor_signature_blob(type_name, &ctor_sig_bytes)?;
+
+    let bytes = drain_blob(attr.blob(2));
     parse_guid_attribute_blob(type_name, &bytes)
 }
 
@@ -3811,6 +3884,12 @@ fn resolve_default_interface_type_from_name(
             ));
         }
         _ => {}
+    }
+    if !is_resolved_generic_arg(&resolved) {
+        return Err(format!(
+            "malformed DefaultAttribute on {owner}: default interface `{}` contains unresolved generic argument(s)",
+            format_winmd_type_name(tn)
+        ));
     }
     Ok(resolved)
 }
@@ -5546,6 +5625,127 @@ mod iface_tests {
             "{err11}"
         );
         assert!(err11.contains("named arguments"), "{err11}");
+
+        // 4. Truncated ctor signature blob claiming 12 params with only 11 param bytes,
+        //    and truncated ctor signature claiming 11 params with only 8 param bytes.
+        let trunc12_err = super::parse_guid_ctor_signature_blob(
+            "Tests.ITrunc12",
+            &[
+                0x20, 0x0C, 0x01, 0x09, 0x07, 0x07, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+            ],
+        )
+        .unwrap_err();
+        assert!(trunc12_err.contains("Tests.ITrunc12"), "{trunc12_err}");
+        assert!(
+            trunc12_err.contains("expected 11 positional arguments, found 12"),
+            "{trunc12_err}"
+        );
+
+        let trunc11_err = super::parse_guid_ctor_signature_blob(
+            "Tests.ITrunc11",
+            &[
+                0x20, 0x0B, 0x01, 0x09, 0x07, 0x07, 0x05, 0x05, 0x05, 0x05, 0x05,
+            ],
+        )
+        .unwrap_err();
+        assert!(trunc11_err.contains("Tests.ITrunc11"), "{trunc11_err}");
+        assert!(
+            trunc11_err.contains("truncated constructor signature at argument 8"),
+            "{trunc11_err}"
+        );
+
+        // 5. Real patched WinMD with a truncated GuidAttribute ctor signature (param_count=12,
+        //    11 param bytes) must return Err cleanly without panicking in Blob::read_method_signature.
+        let mut patched_file = writer::File::new("TruncatedCtorSig.winmd");
+        let patched_guid = patched_file.TypeRef("Windows.Foundation.Metadata", "GuidAttribute");
+        let patched_ctor = patched_file.MemberRef(
+            ".ctor",
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type: Type::Void,
+                types: vec![
+                    Type::U32,
+                    Type::U16,
+                    Type::U16,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                    Type::U8,
+                ],
+            },
+            writer::MemberRefParent::TypeRef(patched_guid),
+        );
+        let patched_iface = patched_file.TypeDef(
+            "Tests.Corrupt",
+            "ITruncatedCtorSig",
+            writer::TypeDefOrRef::default(),
+            iface_flags,
+        );
+        patched_file.Attribute(
+            writer::HasAttribute::TypeDef(patched_iface),
+            writer::AttributeType::MemberRef(patched_ctor),
+            &[
+                (String::new(), Value::U32(0xdead_beef)),
+                (String::new(), Value::U16(0x1111)),
+                (String::new(), Value::U16(0x2222)),
+                (String::new(), Value::U8(0x33)),
+                (String::new(), Value::U8(0x44)),
+                (String::new(), Value::U8(0x55)),
+                (String::new(), Value::U8(0x66)),
+                (String::new(), Value::U8(0x77)),
+                (String::new(), Value::U8(0x88)),
+                (String::new(), Value::U8(0x99)),
+                (String::new(), Value::U8(0xaa)),
+            ],
+        );
+        let valid_bytes = patched_file.into_stream();
+        let sig_pattern: [u8; 15] = [
+            0x0E, 0x20, 0x0B, 0x01, 0x09, 0x07, 0x07, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+            0x05,
+        ];
+        let sig_pos = valid_bytes
+            .windows(sig_pattern.len())
+            .position(|window| window == sig_pattern)
+            .expect("locate GuidAttribute ctor signature blob");
+        let mut trunc_ctor_bytes = valid_bytes.clone();
+        trunc_ctor_bytes[sig_pos + 2] = 0x0C; // Claim 12 params with only 11 param bytes.
+        crate::win32_metadata::validate_winmd_bytes(&trunc_ctor_bytes).unwrap();
+        let trunc_index = reader::Index::new(vec![reader::File::new(trunc_ctor_bytes).unwrap()]);
+        let patched_err =
+            super::extract_iid(&trunc_index.expect("Tests.Corrupt", "ITruncatedCtorSig"))
+                .unwrap_err();
+        assert!(
+            patched_err.contains("Tests.Corrupt.ITruncatedCtorSig"),
+            "{patched_err}"
+        );
+        assert!(
+            patched_err.contains("expected 11 positional arguments, found 12"),
+            "{patched_err}"
+        );
+
+        // 6. Real patched WinMD with a reserved #Blob compressed-length prefix (0xE0)
+        //    must be rejected cleanly by WinMD preflight before File::blob() can panic.
+        let val_pattern: [u8; 21] = [
+            0x14, 0x01, 0x00, 0xef, 0xbe, 0xad, 0xde, 0x11, 0x11, 0x22, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99, 0xaa, 0x00, 0x00,
+        ];
+        let val_pos = valid_bytes
+            .windows(val_pattern.len())
+            .position(|window| window == val_pattern)
+            .expect("locate GuidAttribute value blob");
+        let mut reserved_len_bytes = valid_bytes;
+        reserved_len_bytes[val_pos] = 0xE0;
+        let reserved_err =
+            crate::win32_metadata::validate_winmd_bytes(&reserved_len_bytes).unwrap_err();
+        assert!(reserved_err.contains("#Blob"), "{reserved_err}");
+        assert!(
+            reserved_err.contains("compressed length prefix"),
+            "{reserved_err}"
+        );
     }
 
     #[test]
@@ -5790,6 +5990,103 @@ mod iface_tests {
             &Type::named("Tests.Def", "IUnattributed"),
         );
 
+        let async_op_iface = file.TypeDef(
+            "Windows.Foundation",
+            "IAsyncOperation`1",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+        file.GenericParam(
+            "TResult",
+            writer::TypeOrMethodDef::TypeDef(async_op_iface),
+            0,
+            Default::default(),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(async_op_iface),
+            writer::AttributeType::MemberRef(guid_ctor),
+            &[
+                (String::new(), Value::U32(0x9fc2_b0bb)),
+                (String::new(), Value::U16(0x4446)),
+                (String::new(), Value::U16(0x44cb)),
+                (String::new(), Value::U8(0xaa)),
+                (String::new(), Value::U8(0x33)),
+                (String::new(), Value::U8(0x28)),
+                (String::new(), Value::U8(0x52)),
+                (String::new(), Value::U8(0xa9)),
+                (String::new(), Value::U8(0xb1)),
+                (String::new(), Value::U8(0x04)),
+                (String::new(), Value::U8(0x51)),
+            ],
+        );
+        let vector_iface = file.TypeDef(
+            "Windows.Foundation.Collections",
+            "IVector`1",
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Abstract
+                | TypeAttributes::Interface
+                | TypeAttributes::WindowsRuntime,
+        );
+        file.GenericParam(
+            "T",
+            writer::TypeOrMethodDef::TypeDef(vector_iface),
+            0,
+            Default::default(),
+        );
+        file.Attribute(
+            writer::HasAttribute::TypeDef(vector_iface),
+            writer::AttributeType::MemberRef(guid_ctor),
+            &[
+                (String::new(), Value::U32(0x9133_37e9)),
+                (String::new(), Value::U16(0x11a1)),
+                (String::new(), Value::U16(0x4345)),
+                (String::new(), Value::U8(0xa3)),
+                (String::new(), Value::U8(0xa2)),
+                (String::new(), Value::U8(0x4e)),
+                (String::new(), Value::U8(0x7f)),
+                (String::new(), Value::U8(0x95)),
+                (String::new(), Value::U8(0x77)),
+                (String::new(), Value::U8(0x30)),
+                (String::new(), Value::U8(0x17)),
+            ],
+        );
+
+        let broken_async_default = file.TypeDef(
+            "Tests.Def",
+            "BrokenAsyncDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(
+            &mut file,
+            broken_async_default,
+            &Type::Name(windows_metadata::TypeName {
+                namespace: "Windows.Foundation".into(),
+                name: "IAsyncOperation`1".into(),
+                generics: vec![Type::named("Tests.Def", "IMissingArg")],
+            }),
+        );
+
+        let broken_vector_default = file.TypeDef(
+            "Tests.Def",
+            "BrokenVectorDefault",
+            writer::TypeDefOrRef::TypeRef(object),
+            class_flags,
+        );
+        mark_default(
+            &mut file,
+            broken_vector_default,
+            &Type::Name(windows_metadata::TypeName {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: "IVector`1".into(),
+                generics: vec![Type::named("Tests.Def", "IMissingArg")],
+            }),
+        );
+
         let index = reader::Index::new(vec![reader::File::new(file.into_stream()).unwrap()]);
         let ctx = super::ParseContext::uncached(&index);
 
@@ -5878,19 +6175,41 @@ mod iface_tests {
             assert!(err.contains("Tests.Def.IUnattributed"), "{err}");
             assert!(err.contains("missing GuidAttribute"), "{err}");
         }
+
+        let broken_async_def = index.expect("Tests.Def", "BrokenAsyncDefault");
+        for err in [
+            super::find_default_interface_type(&broken_async_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &broken_async_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.BrokenAsyncDefault"), "{err}");
+            assert!(err.contains("unresolved generic argument"), "{err}");
+        }
+
+        let broken_vector_def = index.expect("Tests.Def", "BrokenVectorDefault");
+        for err in [
+            super::find_default_interface_type(&broken_vector_def, ctx).unwrap_err(),
+            super::parse_default_interface(ctx, &broken_vector_def).unwrap_err(),
+        ] {
+            assert!(err.contains("Tests.Def.BrokenVectorDefault"), "{err}");
+            assert!(err.contains("unresolved generic argument"), "{err}");
+        }
     }
 
     #[test]
     fn windows_sdk_all_typedefs_pass_strict_iid_and_default_interface_validation() {
         let winmd = crate::test_metadata::windows_winmd();
-        let index = reader::Index::read(&winmd).expect("pinned Windows.winmd");
+        let session = super::MetadataSession::try_open(&winmd)
+            .expect("pinned Windows.winmd preflight")
+            .expect("pinned Windows.winmd");
+        let index = session.index();
+        let ctx = session.ctx();
         let mut checked = 0usize;
         let mut default_count = 0usize;
         for def in index.all() {
             super::extract_iid(&def).unwrap_or_else(|error| {
                 panic!("strict GuidAttribute check failed on pinned Windows.winmd: {error}")
             });
-            if super::resolve_default_interface_def(&index, &def)
+            if super::resolve_default_interface_def(index, &def)
                 .unwrap_or_else(|error| {
                     panic!(
                         "strict DefaultAttribute target check failed on pinned Windows.winmd: {error}"
@@ -5898,6 +6217,14 @@ mod iface_tests {
                 })
                 .is_some()
             {
+                let resolved_type = super::find_default_interface_type(&def, ctx)
+                    .unwrap_or_else(|error| {
+                        panic!("find_default_interface_type failed on pinned Windows.winmd: {error}")
+                    });
+                assert!(resolved_type.is_some());
+                let _ = super::parse_default_interface(ctx, &def).unwrap_or_else(|error| {
+                    panic!("parse_default_interface failed on pinned Windows.winmd: {error}")
+                });
                 default_count += 1;
             }
             checked += 1;

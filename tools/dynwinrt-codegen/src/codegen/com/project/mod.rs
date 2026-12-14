@@ -44,7 +44,7 @@ pub(super) fn project_com_interface(
     winmd_paths: &str,
 ) -> Result<ProjectedComInterface, String> {
     let owned_session = if !winmd_paths.is_empty() {
-        crate::com_metadata::ComMetadataSession::open(winmd_paths)
+        crate::com_metadata::ComMetadataSession::try_open(winmd_paths)?
     } else {
         None
     };

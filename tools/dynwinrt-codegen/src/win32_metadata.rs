@@ -175,6 +175,10 @@ struct MetadataContext {
     type_hashes: RefCell<HashMap<(String, String), String>>,
 }
 
+pub(crate) fn validate_winmd_bytes(bytes: &[u8]) -> Result<(), String> {
+    parse_pe_metadata_info(bytes).map(|_| ())
+}
+
 /// Validates PE section-backed CLR metadata directory bounds, stream headers,
 /// and exact cumulative `#~` table extents before `windows-metadata` parses
 /// the image, returning table counts and `Module`/`Assembly`/`AssemblyRef`
@@ -634,9 +638,12 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     let mut type_ref_table: Option<(usize, usize)> = None;
     let mut type_def_table: Option<(usize, usize)> = None;
     let mut field_table: Option<(usize, usize)> = None;
+    let mut method_def_table: Option<(usize, usize)> = None;
+    let mut member_ref_table: Option<(usize, usize)> = None;
     let mut constant_table: Option<(usize, usize)> = None;
     let mut custom_attribute_table: Option<(usize, usize)> = None;
     let mut module_ref_table: Option<(usize, usize)> = None;
+    let mut type_spec_table: Option<(usize, usize)> = None;
     let mut assembly_table: Option<(usize, usize)> = None;
     let mut assembly_ref_table: Option<(usize, usize)> = None;
     for (table_id, row_width) in table_specs {
@@ -661,9 +668,12 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             0x01 => type_ref_table = Some((table_cursor, row_width)),
             0x02 => type_def_table = Some((table_cursor, row_width)),
             0x04 => field_table = Some((table_cursor, row_width)),
+            0x06 => method_def_table = Some((table_cursor, row_width)),
+            0x0A => member_ref_table = Some((table_cursor, row_width)),
             0x0B => constant_table = Some((table_cursor, row_width)),
             0x0C => custom_attribute_table = Some((table_cursor, row_width)),
             0x1A => module_ref_table = Some((table_cursor, row_width)),
+            0x1B => type_spec_table = Some((table_cursor, row_width)),
             0x20 => assembly_table = Some((table_cursor, row_width)),
             0x23 => assembly_ref_table = Some((table_cursor, row_width)),
             _ => {}
@@ -757,10 +767,11 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
         }
     }
 
-    // Validate all Field.Name/#Blob Field.Signature, Constant.Value, and
-    // CustomAttribute.Value #Blob entries up front so `windows_metadata::File::blob()`
-    // cannot panic on out-of-bounds offsets, truncated compressed lengths, or
-    // entries extending past the #Blob stream.
+    // Validate all Field, MethodDef, MemberRef, Constant, CustomAttribute, and
+    // TypeSpec #Strings/#Blob entries up front so `windows_metadata::File::blob()`
+    // and `Attribute::ctor()` cannot panic on out-of-bounds offsets, reserved
+    // compressed-length prefixes (0xE0..=0xFF), truncated lengths, or payloads
+    // extending past the #Blob stream.
     if let (Some((offset, width)), Some(strings), Some(blobs)) =
         (field_table, strings_heap, blobs_heap)
     {
@@ -770,6 +781,36 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 .ok_or_else(|| err("truncated Field.Name index"))?;
             let sig_idx = read_index(tables, row_offset + 2 + string_index_size, blob_index_size)
                 .ok_or_else(|| err("truncated Field.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (method_def_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x06] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + 8, string_index_size)
+                .ok_or_else(|| err("truncated MethodDef.Name index"))?;
+            let sig_idx = read_index(tables, row_offset + 8 + string_index_size, blob_index_size)
+                .ok_or_else(|| err("truncated MethodDef.Signature index"))?;
+            let _ = read_cstr(strings, name_idx)?;
+            let _ = blob_slice(blobs, sig_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(strings), Some(blobs)) =
+        (member_ref_table, strings_heap, blobs_heap)
+    {
+        for row in 0..row_counts[0x0A] {
+            let row_offset = offset + row * width;
+            let name_idx = read_index(tables, row_offset + member_ref_parent, string_index_size)
+                .ok_or_else(|| err("truncated MemberRef.Name index"))?;
+            let sig_idx = read_index(
+                tables,
+                row_offset + member_ref_parent + string_index_size,
+                blob_index_size,
+            )
+            .ok_or_else(|| err("truncated MemberRef.Signature index"))?;
             let _ = read_cstr(strings, name_idx)?;
             let _ = blob_slice(blobs, sig_idx)?;
         }
@@ -785,6 +826,22 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
     if let (Some((offset, width)), Some(blobs)) = (custom_attribute_table, blobs_heap) {
         for row in 0..row_counts[0x0C] {
             let row_offset = offset + row * width;
+            let ctor_code = read_index(
+                tables,
+                row_offset + has_custom_attribute,
+                custom_attribute_type,
+            )
+            .ok_or_else(|| err("truncated CustomAttribute.Type coded index"))?;
+            let ctor_tag = ctor_code & 0x7;
+            let ctor_rid = ctor_code >> 3;
+            let ctor_valid = match ctor_tag {
+                2 => ctor_rid >= 1 && ctor_rid <= row_counts[0x06],
+                3 => ctor_rid >= 1 && ctor_rid <= row_counts[0x0A],
+                _ => false,
+            };
+            if !ctor_valid {
+                return Err(err("invalid CustomAttribute.Type coded index"));
+            }
             let value_idx = read_index(
                 tables,
                 row_offset + has_custom_attribute + custom_attribute_type,
@@ -792,6 +849,14 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
             )
             .ok_or_else(|| err("truncated CustomAttribute.Value index"))?;
             let _ = blob_slice(blobs, value_idx)?;
+        }
+    }
+    if let (Some((offset, width)), Some(blobs)) = (type_spec_table, blobs_heap) {
+        for row in 0..row_counts[0x1B] {
+            let row_offset = offset + row * width;
+            let sig_idx = read_index(tables, row_offset, blob_index_size)
+                .ok_or_else(|| err("truncated TypeSpec.Signature index"))?;
+            let _ = blob_slice(blobs, sig_idx)?;
         }
     }
 

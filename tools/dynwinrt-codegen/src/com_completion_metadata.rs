@@ -63,7 +63,7 @@ pub struct AudioCompletionFacts {
 }
 
 pub fn parse_audio_completion(winmd_paths: &str) -> Result<AudioCompletionFacts, String> {
-    let session = ComMetadataSession::open(winmd_paths)
+    let session = ComMetadataSession::try_open(winmd_paths)?
         .ok_or("Cannot load metadata for native audio completion")?;
     parse_audio_completion_from_index(session.index())
 }
