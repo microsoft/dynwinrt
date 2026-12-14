@@ -217,41 +217,45 @@ pub(crate) struct EqFieldOp {
 }
 
 impl EqFieldOp {
-    fn read<const N: usize>(&self, bytes: &[u8]) -> [u8; N] {
-        let mut out = [0u8; N];
-        out.copy_from_slice(&bytes[self.offset..self.offset + N]);
-        out
+    #[inline]
+    fn byte_len(self) -> usize {
+        match self.kind {
+            EqFieldKind::U8 => 1,
+            EqFieldKind::U16 => 2,
+            EqFieldKind::U32 | EqFieldKind::F32 => 4,
+            EqFieldKind::U64 | EqFieldKind::F64 => 8,
+            EqFieldKind::Guid => 16,
+            EqFieldKind::HString | EqFieldKind::ComPointer => size_of::<*mut c_void>(),
+        }
     }
 
-    unsafe fn equal_non_com(&self, left: &[u8], right: &[u8]) -> bool {
+    #[inline]
+    unsafe fn read_ptr<const N: usize>(&self, ptr: *const u8) -> [u8; N] {
+        ptr.add(self.offset).cast::<[u8; N]>().read_unaligned()
+    }
+
+    unsafe fn equal_non_com_ptr(&self, left: *const u8, right: *const u8) -> bool {
         match self.kind {
-            EqFieldKind::U8 => left[self.offset] == right[self.offset],
+            EqFieldKind::U8 => left.add(self.offset).read() == right.add(self.offset).read(),
             EqFieldKind::U16 => {
-                u16::from_ne_bytes(self.read(left)) == u16::from_ne_bytes(self.read(right))
+                u16::from_ne_bytes(self.read_ptr(left)) == u16::from_ne_bytes(self.read_ptr(right))
             }
             EqFieldKind::U32 => {
-                u32::from_ne_bytes(self.read(left)) == u32::from_ne_bytes(self.read(right))
+                u32::from_ne_bytes(self.read_ptr(left)) == u32::from_ne_bytes(self.read_ptr(right))
             }
             EqFieldKind::U64 => {
-                u64::from_ne_bytes(self.read(left)) == u64::from_ne_bytes(self.read(right))
+                u64::from_ne_bytes(self.read_ptr(left)) == u64::from_ne_bytes(self.read_ptr(right))
             }
             EqFieldKind::F32 => {
-                f32::from_ne_bytes(self.read(left)) == f32::from_ne_bytes(self.read(right))
+                f32::from_ne_bytes(self.read_ptr(left)) == f32::from_ne_bytes(self.read_ptr(right))
             }
             EqFieldKind::F64 => {
-                f64::from_ne_bytes(self.read(left)) == f64::from_ne_bytes(self.read(right))
+                f64::from_ne_bytes(self.read_ptr(left)) == f64::from_ne_bytes(self.read_ptr(right))
             }
-            EqFieldKind::Guid => {
-                left[self.offset..self.offset + 16] == right[self.offset..self.offset + 16]
-            }
+            EqFieldKind::Guid => self.read_ptr::<16>(left) == self.read_ptr::<16>(right),
             EqFieldKind::HString => {
-                let left_raw = left
-                    .as_ptr()
-                    .add(self.offset)
-                    .cast::<*mut c_void>()
-                    .read_unaligned();
+                let left_raw = left.add(self.offset).cast::<*mut c_void>().read_unaligned();
                 let right_raw = right
-                    .as_ptr()
                     .add(self.offset)
                     .cast::<*mut c_void>()
                     .read_unaligned();
@@ -263,7 +267,7 @@ impl EqFieldOp {
                 left_h == right_h
             }
             EqFieldKind::ComPointer => {
-                unreachable!("equal_non_com called on EqFieldKind::ComPointer")
+                unreachable!("equal_non_com_ptr called on EqFieldKind::ComPointer")
             }
         }
     }
@@ -393,19 +397,46 @@ impl ElementSpec {
         }
     }
 
+    /// Read a single-word ABI element from `src` without ever reading
+    /// uninitialized struct padding bytes.
+    ///
+    /// For pointer-sized `HString`/`Object`/`RawObject` words, reads via
+    /// `*mut c_void` to preserve pointer provenance. For `WordFastPath` structs
+    /// (`!self.eq_fields.is_empty()`), copies only initialized field ranges
+    /// into a zeroed `[u8; size_of::<usize>()]` so padding and high bytes are
+    /// always initialized `0u8`.
+    pub(crate) unsafe fn read_word_from_abi(&self, src: *const u8) -> usize {
+        debug_assert!(!self.is_libffi());
+        let size = self.layout.size();
+        debug_assert!(size <= size_of::<usize>());
+        if matches!(
+            self.word_kind(),
+            Some(WordKind::HString | WordKind::Object | WordKind::RawObject)
+        ) {
+            return src.cast::<*mut c_void>().read_unaligned() as usize;
+        }
+        let mut bytes = [0u8; size_of::<usize>()];
+        if self.eq_fields.is_empty() {
+            std::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), size);
+        } else {
+            for field in self.eq_fields.iter() {
+                let len = field.byte_len();
+                debug_assert!(field.offset + len <= size);
+                std::ptr::copy_nonoverlapping(
+                    src.add(field.offset),
+                    bytes.as_mut_ptr().add(field.offset),
+                    len,
+                );
+            }
+        }
+        usize::from_ne_bytes(bytes)
+    }
+
     pub(crate) unsafe fn borrow_from_libffi(&self, ptr: *const c_void) -> BorrowedItem {
         if self.is_libffi() {
             BorrowedItem::Bytes(ptr.cast::<u8>())
         } else {
-            let mut word = 0usize;
-            let size = self.layout.size();
-            debug_assert!(size <= size_of::<usize>());
-            std::ptr::copy_nonoverlapping(
-                ptr.cast::<u8>(),
-                (&mut word as *mut usize).cast::<u8>(),
-                size,
-            );
-            BorrowedItem::Word(word)
+            BorrowedItem::Word(self.read_word_from_abi(ptr.cast::<u8>()))
         }
     }
 
@@ -535,17 +566,17 @@ impl ElementSpec {
 
     unsafe fn hash_single_eq_field<H: std::hash::Hasher>(
         field: EqFieldOp,
-        bytes: &[u8],
+        ptr: *const u8,
         hasher: &mut H,
     ) -> bool {
         use std::hash::Hash;
         match field.kind {
-            EqFieldKind::U8 => bytes[field.offset].hash(hasher),
-            EqFieldKind::U16 => u16::from_ne_bytes(field.read(bytes)).hash(hasher),
-            EqFieldKind::U32 => u32::from_ne_bytes(field.read(bytes)).hash(hasher),
-            EqFieldKind::U64 => u64::from_ne_bytes(field.read(bytes)).hash(hasher),
+            EqFieldKind::U8 => ptr.add(field.offset).read().hash(hasher),
+            EqFieldKind::U16 => u16::from_ne_bytes(field.read_ptr(ptr)).hash(hasher),
+            EqFieldKind::U32 => u32::from_ne_bytes(field.read_ptr(ptr)).hash(hasher),
+            EqFieldKind::U64 => u64::from_ne_bytes(field.read_ptr(ptr)).hash(hasher),
             EqFieldKind::F32 => {
-                let value = f32::from_ne_bytes(field.read(bytes));
+                let value = f32::from_ne_bytes(field.read_ptr(ptr));
                 if value.is_nan() {
                     return false;
                 }
@@ -553,14 +584,14 @@ impl ElementSpec {
                 canonical.hash(hasher);
             }
             EqFieldKind::F64 => {
-                let value = f64::from_ne_bytes(field.read(bytes));
+                let value = f64::from_ne_bytes(field.read_ptr(ptr));
                 if value.is_nan() {
                     return false;
                 }
                 let canonical = if value == 0.0 { 0u64 } else { value.to_bits() };
                 canonical.hash(hasher);
             }
-            EqFieldKind::Guid => bytes[field.offset..field.offset + 16].hash(hasher),
+            EqFieldKind::Guid => field.read_ptr::<16>(ptr).as_slice().hash(hasher),
             EqFieldKind::HString | EqFieldKind::ComPointer => return false,
         }
         true
@@ -576,7 +607,7 @@ impl ElementSpec {
         if !self.eq_fields.is_empty() {
             debug_assert_eq!(self.eq_fields.len(), 1);
             let bytes = word.to_ne_bytes();
-            if !Self::hash_single_eq_field(self.eq_fields[0], &bytes, &mut hasher) {
+            if !Self::hash_single_eq_field(self.eq_fields[0], bytes.as_ptr(), &mut hasher) {
                 return None;
             }
             return Some(hasher.finish());
@@ -603,14 +634,14 @@ impl ElementSpec {
 
     pub(crate) unsafe fn hash_bytes(
         &self,
-        bytes: &[u8],
+        ptr: *const u8,
         state: &std::collections::hash_map::RandomState,
     ) -> Option<u64> {
         use std::hash::{BuildHasher, Hasher};
-        debug_assert_eq!(bytes.len(), self.layout.size());
+        debug_assert!(!ptr.is_null());
         debug_assert_eq!(self.eq_fields.len(), 1);
         let mut hasher = state.build_hasher();
-        if !Self::hash_single_eq_field(self.eq_fields[0], bytes, &mut hasher) {
+        if !Self::hash_single_eq_field(self.eq_fields[0], ptr, &mut hasher) {
             return None;
         }
         Some(hasher.finish())
@@ -623,7 +654,7 @@ impl ElementSpec {
             return self
                 .eq_fields
                 .iter()
-                .all(|field| field.equal_non_com(&left_bytes, &right_bytes));
+                .all(|field| field.equal_non_com_ptr(left_bytes.as_ptr(), right_bytes.as_ptr()));
         }
         match self.word_kind() {
             Some(WordKind::HString) => {
@@ -652,20 +683,18 @@ impl ElementSpec {
         }
     }
 
-    pub(crate) unsafe fn bytes_equal(&self, left: &[u8], right: &[u8]) -> bool {
-        debug_assert_eq!(left.len(), self.layout.size());
-        debug_assert_eq!(right.len(), self.layout.size());
+    pub(crate) unsafe fn bytes_equal(&self, left: *const u8, right: *const u8) -> bool {
+        debug_assert!(!left.is_null());
+        debug_assert!(!right.is_null());
         debug_assert!(!self.eq_fields.is_empty());
         let mut com_idx = 0usize;
         for field in self.eq_fields.iter() {
             let matched = if field.kind == EqFieldKind::ComPointer {
                 let left_raw = left
-                    .as_ptr()
                     .add(field.offset)
                     .cast::<*mut c_void>()
                     .read_unaligned();
                 let right_raw = right
-                    .as_ptr()
                     .add(field.offset)
                     .cast::<*mut c_void>()
                     .read_unaligned();
@@ -673,7 +702,7 @@ impl ElementSpec {
                 com_idx += 1;
                 com_objects_equal_with_spec(left_raw, right_raw, ireference)
             } else {
-                field.equal_non_com(left, right)
+                field.equal_non_com_ptr(left, right)
             };
             if !matched {
                 return false;
@@ -686,13 +715,13 @@ impl ElementSpec {
     /// entries (zero COM vtable calls, safe while holding a collection mutex).
     unsafe fn bytes_equal_with_identities(
         &self,
-        left: &[u8],
+        left: *const u8,
         left_ids: &[ComObjectIdentity],
-        right: &[u8],
+        right: *const u8,
         right_ids: &[ComObjectIdentity],
     ) -> bool {
-        debug_assert_eq!(left.len(), self.layout.size());
-        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert!(!left.is_null());
+        debug_assert!(!right.is_null());
         debug_assert_eq!(left_ids.len(), self.com_eq_fields.len());
         debug_assert_eq!(right_ids.len(), self.com_eq_fields.len());
         let mut com_idx = 0usize;
@@ -702,7 +731,7 @@ impl ElementSpec {
                 com_idx += 1;
                 eq
             } else {
-                field.equal_non_com(left, right)
+                field.equal_non_com_ptr(left, right)
             };
             if !matched {
                 return false;
@@ -715,13 +744,13 @@ impl ElementSpec {
     /// references (zero COM vtable calls, safe while holding a collection mutex).
     unsafe fn bytes_equal_with_identity_refs(
         &self,
-        left: &[u8],
+        left: *const u8,
         left_ids: &[ComObjectIdentity],
-        right: &[u8],
+        right: *const u8,
         right_ids: &[&ComObjectIdentity],
     ) -> bool {
-        debug_assert_eq!(left.len(), self.layout.size());
-        debug_assert_eq!(right.len(), self.layout.size());
+        debug_assert!(!left.is_null());
+        debug_assert!(!right.is_null());
         debug_assert_eq!(left_ids.len(), self.com_eq_fields.len());
         debug_assert_eq!(right_ids.len(), self.com_eq_fields.len());
         let mut com_idx = 0usize;
@@ -731,7 +760,7 @@ impl ElementSpec {
                 com_idx += 1;
                 eq
             } else {
-                field.equal_non_com(left, right)
+                field.equal_non_com_ptr(left, right)
             };
             if !matched {
                 return false;
@@ -799,7 +828,14 @@ impl ElementSpec {
                 duplicate_hstring_checked(raw as *mut c_void).map(|ptr| ptr as usize)
             }
             Some(WordKind::Object | WordKind::RawObject) => com_to_usize(raw as *mut c_void),
-            Some(WordKind::Value) => Ok(normalize_value_word(raw, self.layout.size())),
+            Some(WordKind::Value) => {
+                if self.eq_fields.is_empty() {
+                    Ok(normalize_value_word(raw, self.layout.size()))
+                } else {
+                    let bytes = raw.to_ne_bytes();
+                    Ok(self.read_word_from_abi(bytes.as_ptr()))
+                }
+            }
             Some(WordKind::EmptyOnly) | None => {
                 unreachable!("store_abi_word called on non-word storage");
             }
@@ -1355,15 +1391,9 @@ impl ElementPlan {
                 let staged = self.stage_validated_com_struct(data)?;
                 return Ok(ValidatedInput::OwnedStruct(staged));
             }
-            let mut word = 0usize;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    (&mut word as *mut usize).cast::<u8>(),
-                    self.spec.element_size(),
-                );
-            }
-            return Ok(ValidatedInput::Word(word));
+            return Ok(ValidatedInput::Word(unsafe {
+                self.spec.read_word_from_abi(data.as_ptr())
+            }));
         }
 
         if self.spec.is_libffi() {
@@ -1651,11 +1681,6 @@ impl AlignedElementBuffer {
         self.ptr.as_ptr().add(index * self.stride())
     }
 
-    #[inline]
-    unsafe fn as_slice(&self, index: usize) -> &[u8] {
-        std::slice::from_raw_parts(self.slot_ptr(index), self.stride())
-    }
-
     fn reserve_one(&mut self) -> std::result::Result<(), HRESULT> {
         if self.len < self.cap {
             return Ok(());
@@ -1886,9 +1911,8 @@ impl AlignedElementBuffer {
     }
 
     pub(crate) unsafe fn position(&self, needle: *const u8) -> Option<usize> {
-        let needle_slice = std::slice::from_raw_parts(needle, self.stride());
         for i in 0..self.len {
-            if self.spec.bytes_equal(self.as_slice(i), needle_slice) {
+            if self.spec.bytes_equal(self.slot_ptr(i), needle) {
                 return Some(i);
             }
         }
@@ -2045,13 +2069,13 @@ impl OwnedIReferenceValue {
                 unsafe {
                     if spec.com_eq_field_count() > 0 {
                         spec.bytes_equal_with_identities(
-                            left.as_slice(0),
+                            left.slot_ptr(0),
                             self.com_identities.as_slice(),
-                            right.as_slice(0),
+                            right.slot_ptr(0),
                             other.com_identities.as_slice(),
                         )
                     } else {
-                        spec.bytes_equal(left.as_slice(0), right.as_slice(0))
+                        spec.bytes_equal(left.slot_ptr(0), right.slot_ptr(0))
                     }
                 }
             }
@@ -2100,7 +2124,7 @@ impl ComObjectIdentity {
         let canonical_iunknown =
             query_canonical_iunknown(raw).map_or(0, |unk| unk.as_raw() as usize);
         let (boxed_string, ireference_value) = if let Some(ref_spec) = ireference {
-            (None, read_ireference_value(raw, ref_spec)?)
+            (None, Some(read_ireference_value(raw, ref_spec)?))
         } else {
             (boxed_hstring(raw), None)
         };
@@ -2944,18 +2968,9 @@ impl ElementStorage {
         for i in 0..count {
             let slot = src.add(i * stride);
             let raw = match spec.word_kind() {
-                Some(WordKind::Value) => {
-                    let mut word = 0usize;
-                    std::ptr::copy_nonoverlapping(
-                        slot,
-                        (&mut word as *mut usize).cast::<u8>(),
-                        stride,
-                    );
-                    word
-                }
-                Some(WordKind::HString | WordKind::Object | WordKind::RawObject) => {
-                    slot.cast::<*mut c_void>().read_unaligned() as usize
-                }
+                Some(
+                    WordKind::Value | WordKind::HString | WordKind::Object | WordKind::RawObject,
+                ) => spec.read_word_from_abi(slot),
                 Some(WordKind::EmptyOnly) | None => {
                     unreachable!("from_abi_array called on EmptyOnly storage")
                 }
@@ -3062,7 +3077,6 @@ impl ElementStorage {
                 if count == 0 {
                     return Some(buf.position(ptr));
                 }
-                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
                 if count == 1 {
                     let raw = ptr
                         .add(buf.spec.com_eq_fields[0].offset)
@@ -3076,9 +3090,9 @@ impl ElementStorage {
                     for i in 0..buf.len() {
                         let stored_ids = &self.com_identities[i..i + 1];
                         if buf.spec.bytes_equal_with_identities(
-                            buf.as_slice(i),
+                            buf.slot_ptr(i),
                             stored_ids,
-                            needle_slice,
+                            ptr,
                             std::slice::from_ref(cached_id),
                         ) {
                             return Some(Some(i));
@@ -3106,9 +3120,9 @@ impl ElementStorage {
                 for i in 0..buf.len() {
                     let stored_ids = &self.com_identities[i * count..(i + 1) * count];
                     if buf.spec.bytes_equal_with_identity_refs(
-                        buf.as_slice(i),
+                        buf.slot_ptr(i),
                         stored_ids,
-                        needle_slice,
+                        ptr,
                         &cached_ids,
                     ) {
                         return Some(Some(i));
@@ -3144,16 +3158,15 @@ impl ElementStorage {
                 if count == 0 {
                     return buf.position(ptr);
                 }
-                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
                 if needle.com_identities.len() != count {
                     return None;
                 }
                 for i in 0..buf.len() {
                     let stored_ids = &self.com_identities[i * count..(i + 1) * count];
                     if buf.spec.bytes_equal_with_identities(
-                        buf.as_slice(i),
+                        buf.slot_ptr(i),
                         stored_ids,
-                        needle_slice,
+                        ptr,
                         needle.com_identities,
                     ) {
                         return Some(i);
@@ -3179,8 +3192,7 @@ impl ElementStorage {
                 spec.hash_word(word, state)
             }
             (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
-                let slice = std::slice::from_raw_parts(ptr, buf.stride());
-                buf.spec.hash_bytes(slice, state)
+                buf.spec.hash_bytes(ptr, state)
             }
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::hash_map_key"),
         }
@@ -3193,7 +3205,7 @@ impl ElementStorage {
     ) -> Option<u64> {
         match &self.buffer {
             StorageBuffer::Words { items, spec } => spec.hash_word(items[index], state),
-            StorageBuffer::Aligned(buf) => buf.spec.hash_bytes(buf.as_slice(index), state),
+            StorageBuffer::Aligned(buf) => buf.spec.hash_bytes(buf.slot_ptr(index), state),
         }
     }
 
@@ -3206,8 +3218,7 @@ impl ElementStorage {
                 spec.words_equal(items[index], word)
             }
             (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
-                let slice = std::slice::from_raw_parts(ptr, buf.stride());
-                buf.spec.bytes_equal(buf.as_slice(index), slice)
+                buf.spec.bytes_equal(buf.slot_ptr(index), ptr)
             }
             _ => unreachable!("mismatched BorrowedItem for ElementStorage::key_equals_at"),
         }
@@ -3228,6 +3239,9 @@ unsafe fn query_canonical_iunknown(raw: *mut c_void) -> Option<IUnknown> {
     if hr.is_ok() && !unk.is_null() {
         Some(IUnknown::from_raw(unk))
     } else {
+        if !unk.is_null() {
+            drop(IUnknown::from_raw(unk));
+        }
         None
     }
 }
@@ -3246,6 +3260,9 @@ unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
     let mut pv_raw = std::ptr::null_mut();
     let hr = object.query(&windows::Foundation::IPropertyValue::IID, &mut pv_raw);
     if hr.is_err() || pv_raw.is_null() {
+        if !pv_raw.is_null() {
+            drop(IUnknown::from_raw(pv_raw));
+        }
         return None;
     }
     let _pv_guard = IUnknown::from_raw(pv_raw);
@@ -3258,6 +3275,7 @@ unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
     }
     let mut hstr_raw = std::ptr::null_mut();
     if (vtbl.GetString)(pv_raw, &mut hstr_raw).is_err() {
+        delete_hstring_raw(hstr_raw);
         return None;
     }
     Some(std::mem::transmute::<*mut c_void, HSTRING>(hstr_raw))
@@ -3310,19 +3328,16 @@ impl Drop for ActiveComProbeGuard {
 /// mutex.
 ///
 /// Panic-free and free of `windows_core::Error` / TLS `IErrorInfo` side effects:
-/// returns `Ok(None)` if `QueryInterface` or `get_Value` returns a COM error so
-/// non-conforming mock objects fall back to canonical COM identity. Propagates
-/// `Err(hr)` on reentrant probe rejection (`E_FAIL`) or allocation failure
-/// (`E_OUTOFMEMORY`).
+/// fails closed with an error `HRESULT` when `QueryInterface(IReference<T>)` or
+/// `get_Value` fails, on reentrant probe rejection (`E_FAIL`), or on allocation
+/// failure (`E_OUTOFMEMORY`), so an `IReference<T>` slot can never degrade into
+/// a mismatched identity and create duplicate keys in `IMap`.
 unsafe fn read_ireference_value(
     raw: *mut c_void,
     ref_spec: &IReferenceValueSpec,
-) -> std::result::Result<Option<Arc<OwnedIReferenceValue>>, HRESULT> {
-    if raw.is_null() {
-        return Ok(None);
-    }
+) -> std::result::Result<Arc<OwnedIReferenceValue>, HRESULT> {
     let Some(object) = IUnknown::from_raw_borrowed(&raw) else {
-        return Ok(None);
+        return Err(E_POINTER);
     };
     let mut ref_ptr = std::ptr::null_mut();
     let hr = object.query(&ref_spec.ireference_iid, &mut ref_ptr);
@@ -3330,7 +3345,11 @@ unsafe fn read_ireference_value(
         if !ref_ptr.is_null() {
             drop(IUnknown::from_raw(ref_ptr));
         }
-        return Ok(None);
+        return Err(if hr.is_err() {
+            hr
+        } else {
+            crate::com_helpers::E_NOINTERFACE
+        });
     }
     let _ref_guard = IUnknown::from_raw(ref_ptr);
     let _ref_probe_guard = if ref_ptr as usize != raw as usize {
@@ -3346,7 +3365,7 @@ unsafe fn read_ireference_value(
         std::ptr::write_bytes(buf.ptr.as_ptr(), 0, inner_spec.element_size());
         let hr = (vtbl.get_value)(ref_ptr, buf.ptr.as_ptr().cast::<c_void>());
         if hr.is_err() {
-            return Ok(None);
+            return Err(hr);
         }
         buf.len = 1;
         OwnedElement::Aligned(buf)
@@ -3355,22 +3374,20 @@ unsafe fn read_ireference_value(
             inner_spec.layout().size() <= size_of::<usize>()
                 && inner_spec.layout().align() <= align_of::<usize>()
         );
-        let mut word = 0usize;
-        let hr = (vtbl.get_value)(ref_ptr, (&mut word as *mut usize).cast::<c_void>());
+        let mut word_buf = std::mem::MaybeUninit::<usize>::zeroed();
+        let hr = (vtbl.get_value)(ref_ptr, word_buf.as_mut_ptr().cast::<c_void>());
         if hr.is_err() {
-            return Ok(None);
+            return Err(hr);
         }
-        if inner_spec.word_kind() == Some(WordKind::Value) {
-            word = normalize_value_word(word, inner_spec.element_size());
-        }
+        let word = inner_spec.read_word_from_abi(word_buf.as_ptr().cast::<u8>());
         OwnedElement::word(word, (**inner_spec).clone())
     };
     let com_identities =
         ResolvedComIdentities::resolve_borrowed(inner_spec, element.as_borrowed())?;
-    Ok(Some(Arc::new(OwnedIReferenceValue {
+    Ok(Arc::new(OwnedIReferenceValue {
         element,
         com_identities,
-    })))
+    }))
 }
 
 /// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)
@@ -3445,7 +3462,7 @@ mod tests {
         assert_eq!(right.len(), typ.size_of());
         let actual = unsafe {
             if plan.spec().is_libffi() {
-                plan.spec().bytes_equal(left, right)
+                plan.spec().bytes_equal(left.as_ptr(), right.as_ptr())
             } else {
                 plan.spec().words_equal(word(left), word(right))
             }
@@ -3560,7 +3577,7 @@ mod tests {
                 let actual = unsafe {
                     if plan.spec().is_libffi() {
                         plan.spec()
-                            .bytes_equal(&left.to_ne_bytes(), &right.to_ne_bytes())
+                            .bytes_equal(left.to_ne_bytes().as_ptr(), right.to_ne_bytes().as_ptr())
                     } else {
                         plan.spec()
                             .words_equal(word(&left.to_ne_bytes()), word(&right.to_ne_bytes()))
@@ -3572,27 +3589,31 @@ mod tests {
         let f32_plan = ElementPlan::new(&table.f32_type()).unwrap();
         assert!(f32_plan.spec().is_libffi());
         assert!(unsafe {
-            f32_plan
-                .spec()
-                .bytes_equal(&0.0f32.to_ne_bytes(), &(-0.0f32).to_ne_bytes())
+            f32_plan.spec().bytes_equal(
+                0.0f32.to_ne_bytes().as_ptr(),
+                (-0.0f32).to_ne_bytes().as_ptr(),
+            )
         });
         assert!(!unsafe {
-            f32_plan
-                .spec()
-                .bytes_equal(&f32::NAN.to_ne_bytes(), &f32::NAN.to_ne_bytes())
+            f32_plan.spec().bytes_equal(
+                f32::NAN.to_ne_bytes().as_ptr(),
+                f32::NAN.to_ne_bytes().as_ptr(),
+            )
         });
 
         let f64_plan = ElementPlan::new(&table.f64_type()).unwrap();
         assert!(f64_plan.spec().is_libffi());
         assert!(unsafe {
-            f64_plan
-                .spec()
-                .bytes_equal(&0.0f64.to_ne_bytes(), &(-0.0f64).to_ne_bytes())
+            f64_plan.spec().bytes_equal(
+                0.0f64.to_ne_bytes().as_ptr(),
+                (-0.0f64).to_ne_bytes().as_ptr(),
+            )
         });
         assert!(!unsafe {
-            f64_plan
-                .spec()
-                .bytes_equal(&f64::NAN.to_ne_bytes(), &f64::NAN.to_ne_bytes())
+            f64_plan.spec().bytes_equal(
+                f64::NAN.to_ne_bytes().as_ptr(),
+                f64::NAN.to_ne_bytes().as_ptr(),
+            )
         });
     }
 
@@ -4066,12 +4087,28 @@ mod tests {
         let right_same_obj = pack(stringable_a.as_raw(), 7);
         let right_diff_tag = pack(stringable_a.as_raw(), 8);
         let right_diff_obj = pack(uri_b.as_raw(), 7);
-        assert!(unsafe { tagged_plan.spec().bytes_equal(&left, &right_same_obj) });
-        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_tag) });
-        assert!(!unsafe { tagged_plan.spec().bytes_equal(&left, &right_diff_obj) });
+        assert!(unsafe {
+            tagged_plan
+                .spec()
+                .bytes_equal(left.as_ptr(), right_same_obj.as_ptr())
+        });
+        assert!(!unsafe {
+            tagged_plan
+                .spec()
+                .bytes_equal(left.as_ptr(), right_diff_tag.as_ptr())
+        });
+        assert!(!unsafe {
+            tagged_plan
+                .spec()
+                .bytes_equal(left.as_ptr(), right_diff_obj.as_ptr())
+        });
         let left_box = pack(box_s1.as_raw(), 3);
         let right_box = pack(box_s2.as_raw(), 3);
-        assert!(unsafe { tagged_plan.spec().bytes_equal(&left_box, &right_box) });
+        assert!(unsafe {
+            tagged_plan
+                .spec()
+                .bytes_equal(left_box.as_ptr(), right_box.as_ptr())
+        });
     }
 
     #[test]
@@ -4163,5 +4200,1238 @@ mod tests {
         assert_eq!(unsafe { storage.try_position_cached(needle_item) }, None);
         let resolved = unsafe { ResolvedNeedle::resolve(mixed_plan.spec(), needle_item) }.unwrap();
         assert_eq!(unsafe { storage.position(resolved.as_ref()) }, Some(0));
+    }
+
+    #[test]
+    fn padded_struct_ireference_and_direct_collections_never_read_uninit_padding() {
+        use crate::com_helpers::{IInspectableVtbl, S_OK};
+        use crate::map::{MapVtbl, create_map_from_values};
+        use crate::metadata_table::IREFERENCE;
+        use crate::vector::{VectorViewVtbl, VectorVtbl, create_vector_from_values};
+        use std::mem::MaybeUninit;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        crate::test_apartment::initialize_mta();
+
+        #[derive(Clone, Copy)]
+        enum PaddingMode {
+            Uninit,
+            Pattern(u8),
+        }
+
+        trait PaddedStructFields: Sized + Copy + 'static {
+            fn write_only_fields(dst: *mut Self, a: u8, b: u64);
+            fn new_maybe_uninit(a: u8, b: u64, mode: PaddingMode) -> MaybeUninit<Self> {
+                let mut value = MaybeUninit::<Self>::uninit();
+                if let PaddingMode::Pattern(pat) = mode {
+                    unsafe {
+                        std::ptr::write_bytes(
+                            value.as_mut_ptr().cast::<u8>(),
+                            pat,
+                            size_of::<Self>(),
+                        );
+                    }
+                }
+                Self::write_only_fields(value.as_mut_ptr(), a, b);
+                value
+            }
+            fn check_zero_padding_bytes(word_bytes: &[u8]);
+        }
+
+        // Size 4, align 2, 1 padding byte at offset 1 -> WordFastPath on both x64 and i686.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TinyPadded {
+            a: u8,
+            b: u16,
+        }
+        assert_eq!(size_of::<TinyPadded>(), 4);
+        assert_eq!(align_of::<TinyPadded>(), 2);
+        impl PaddedStructFields for TinyPadded {
+            fn write_only_fields(dst: *mut Self, a: u8, b: u64) {
+                unsafe {
+                    std::ptr::addr_of_mut!((*dst).a).write(a);
+                    std::ptr::addr_of_mut!((*dst).b).write(b as u16);
+                }
+            }
+            fn check_zero_padding_bytes(word_bytes: &[u8]) {
+                assert_eq!(word_bytes[1], 0);
+                for &hi in &word_bytes[4..] {
+                    assert_eq!(hi, 0);
+                }
+            }
+        }
+
+        // Size 8, align 4, 3 padding bytes at offsets 1..4 -> WordFastPath on x64, LibffiByValue on i686.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct SmallPadded {
+            a: u8,
+            b: u32,
+        }
+        assert_eq!(size_of::<SmallPadded>(), 8);
+        assert_eq!(align_of::<SmallPadded>(), 4);
+        impl PaddedStructFields for SmallPadded {
+            fn write_only_fields(dst: *mut Self, a: u8, b: u64) {
+                unsafe {
+                    std::ptr::addr_of_mut!((*dst).a).write(a);
+                    std::ptr::addr_of_mut!((*dst).b).write(b as u32);
+                }
+            }
+            fn check_zero_padding_bytes(word_bytes: &[u8]) {
+                assert_eq!(&word_bytes[1..4], &[0, 0, 0]);
+            }
+        }
+
+        // Size 16, align 8, 7 padding bytes at offsets 1..8 -> LibffiByValue on both x64 and i686.
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct LargePadded {
+            a: u8,
+            b: u64,
+        }
+        assert_eq!(size_of::<LargePadded>(), 16);
+        assert_eq!(align_of::<LargePadded>(), 8);
+        impl PaddedStructFields for LargePadded {
+            fn write_only_fields(dst: *mut Self, a: u8, b: u64) {
+                unsafe {
+                    std::ptr::addr_of_mut!((*dst).a).write(a);
+                    std::ptr::addr_of_mut!((*dst).b).write(b);
+                }
+            }
+            fn check_zero_padding_bytes(_word_bytes: &[u8]) {}
+        }
+
+        #[repr(C)]
+        struct PaddedRef<T: PaddedStructFields> {
+            vtable: *const IReferenceVtbl,
+            ref_count: windows_core::imp::RefCount,
+            iid: GUID,
+            a: u8,
+            b: u64,
+            mode: PaddingMode,
+            drops: Arc<AtomicUsize>,
+            _marker: std::marker::PhantomData<T>,
+        }
+
+        impl<T: PaddedStructFields> PaddedRef<T> {
+            const VTBL: IReferenceVtbl = IReferenceVtbl {
+                base: IInspectableVtbl {
+                    base: windows_core::IUnknown_Vtbl {
+                        QueryInterface: Self::qi,
+                        AddRef: Self::add_ref,
+                        Release: Self::release,
+                    },
+                    get_iids: Self::get_iids,
+                    get_runtime_class_name: Self::get_runtime_class_name,
+                    get_trust_level: Self::get_trust_level,
+                },
+                get_value: Self::get_value,
+            };
+
+            fn create(
+                iid: GUID,
+                a: u8,
+                b: u64,
+                mode: PaddingMode,
+                drops: Arc<AtomicUsize>,
+            ) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    iid,
+                    a,
+                    b,
+                    mode,
+                    drops,
+                    _marker: std::marker::PhantomData,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if this.is_null() || iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                let iid = &*iid;
+                if *iid == IUnknown::IID
+                    || *iid == windows_core::IInspectable::IID
+                    || *iid == me.iid
+                {
+                    me.ref_count.add_ref();
+                    *ppv = this;
+                    S_OK
+                } else {
+                    crate::com_helpers::E_NOINTERFACE
+                }
+            }
+
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    let boxed = Box::from_raw(this as *mut Self);
+                    boxed.drops.fetch_add(1, Ordering::SeqCst);
+                }
+                rem
+            }
+
+            unsafe extern "system" fn get_iids(
+                _: *mut c_void,
+                count: *mut u32,
+                iids: *mut *mut GUID,
+            ) -> HRESULT {
+                if !count.is_null() {
+                    *count = 0;
+                }
+                if !iids.is_null() {
+                    *iids = std::ptr::null_mut();
+                }
+                S_OK
+            }
+
+            unsafe extern "system" fn get_runtime_class_name(
+                _: *mut c_void,
+                name: *mut *mut c_void,
+            ) -> HRESULT {
+                if !name.is_null() {
+                    *name = std::ptr::null_mut();
+                }
+                S_OK
+            }
+
+            unsafe extern "system" fn get_trust_level(_: *mut c_void, level: *mut i32) -> HRESULT {
+                if !level.is_null() {
+                    *level = 0;
+                }
+                S_OK
+            }
+
+            unsafe extern "system" fn get_value(this: *mut c_void, out: *mut c_void) -> HRESULT {
+                if this.is_null() || out.is_null() {
+                    return E_POINTER;
+                }
+                let me = &*(this as *const Self);
+                // Construct a MaybeUninit<T> with ONLY fields written (leaving padding bytes
+                // genuinely uninitialized in Uninit mode or stained in Pattern mode) and copy
+                // across ABI memory just like a C++/WinRT struct copy.
+                let src = T::new_maybe_uninit(me.a, me.b, me.mode);
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().cast::<u8>(),
+                    out.cast::<u8>(),
+                    size_of::<T>(),
+                );
+                S_OK
+            }
+        }
+
+        fn exercise_padded_struct<T: PaddedStructFields>(
+            table: &Arc<MetadataTable>,
+            struct_ty: &TypeHandle,
+            expect_libffi: bool,
+        ) {
+            let plan = ElementPlan::new(struct_ty).unwrap();
+            assert_eq!(plan.spec().is_libffi(), expect_libffi);
+            assert_eq!(plan.spec().element_size(), size_of::<T>());
+
+            // 1. Direct padding-safe read_word_from_abi / borrow_from_libffi / from_abi_array /
+            //    position / index_of / insert / lookup / has_key on uninitialized-padding structs.
+            let uninit_a = T::new_maybe_uninit(7, 0x1234, PaddingMode::Uninit);
+            let pattern_aa = T::new_maybe_uninit(7, 0x1234, PaddingMode::Pattern(0xAA));
+            let pattern_55 = T::new_maybe_uninit(7, 0x1234, PaddingMode::Pattern(0x55));
+            let diff_val = T::new_maybe_uninit(7, 0x1235, PaddingMode::Uninit);
+
+            if !expect_libffi {
+                let word_uninit = unsafe {
+                    plan.spec()
+                        .read_word_from_abi(uninit_a.as_ptr().cast::<u8>())
+                };
+                let word_aa = unsafe {
+                    plan.spec()
+                        .read_word_from_abi(pattern_aa.as_ptr().cast::<u8>())
+                };
+                T::check_zero_padding_bytes(&word_uninit.to_ne_bytes());
+                T::check_zero_padding_bytes(&word_aa.to_ne_bytes());
+                assert_eq!(word_uninit, word_aa);
+            }
+
+            let borrowed_uninit =
+                unsafe { plan.spec().borrow_from_libffi(uninit_a.as_ptr().cast()) };
+            let borrowed_aa = unsafe { plan.spec().borrow_from_libffi(pattern_aa.as_ptr().cast()) };
+            let borrowed_55 = unsafe { plan.spec().borrow_from_libffi(pattern_55.as_ptr().cast()) };
+            let borrowed_diff = unsafe { plan.spec().borrow_from_libffi(diff_val.as_ptr().cast()) };
+
+            let abi_pair = [uninit_a, diff_val];
+            let storage = unsafe {
+                ElementStorage::from_abi_array(
+                    plan.spec().clone(),
+                    abi_pair.len(),
+                    abi_pair.as_ptr().cast::<u8>(),
+                )
+            }
+            .unwrap();
+            for (needle, expected) in [
+                (borrowed_uninit, Some(0)),
+                (borrowed_aa, Some(0)),
+                (borrowed_55, Some(0)),
+                (borrowed_diff, Some(1)),
+            ] {
+                assert_eq!(
+                    unsafe { storage.try_position_cached(needle) },
+                    Some(expected)
+                );
+                let resolved = unsafe { ResolvedNeedle::resolve(plan.spec(), needle) }.unwrap();
+                assert_eq!(unsafe { storage.position(resolved.as_ref()) }, expected);
+            }
+
+            // Direct IVector<T> and IMap<T, i32> via MethodHandle + ValueTypeData with stained padding.
+            let make_val = |a: u8, b: u64, pat: u8| {
+                let mut data = struct_ty.default_value();
+                let src = T::new_maybe_uninit(a, b, PaddingMode::Pattern(pat));
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.as_ptr().cast::<u8>(),
+                        data.as_mut_ptr(),
+                        size_of::<T>(),
+                    );
+                }
+                WinRTValue::Struct(data)
+            };
+            let vec_iids = table.vector_iids(struct_ty);
+            let direct_vec = create_vector_from_values(
+                &[make_val(7, 0x1234, 0xAA)],
+                struct_ty,
+                vec_iids.clone(),
+            )
+            .unwrap();
+            let mut vec_ptr = std::ptr::null_mut();
+            unsafe { direct_vec.query(&vec_iids.vector, &mut vec_ptr) }
+                .ok()
+                .unwrap();
+            let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+            let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+            // ReplaceAll directly from MaybeUninit ABI array with uninitialized padding bytes!
+            assert_eq!(
+                unsafe { (vec_vtbl.replace_all)(vec_ptr, 2, abi_pair.as_ptr().cast()) },
+                S_OK
+            );
+            let vec_iface = table
+                .register_interface(
+                    &format!("IVector_Padded_{}", size_of::<T>()),
+                    vec_iids.vector,
+                )
+                .add_method(
+                    "GetAt",
+                    crate::MethodSignature::new(table)
+                        .add_in(table.u32_type())
+                        .add_out(struct_ty.clone()),
+                )
+                .add_method(
+                    "GetSize",
+                    crate::MethodSignature::new(table).add_out(table.u32_type()),
+                )
+                .add_method(
+                    "GetView",
+                    crate::MethodSignature::new(table).add_out(table.object()),
+                )
+                .add_method(
+                    "IndexOf",
+                    crate::MethodSignature::new(table)
+                        .add_in(struct_ty.clone())
+                        .add_out(table.u32_type())
+                        .add_out(table.bool_type()),
+                );
+            let idx_res = vec_iface
+                .method(9)
+                .unwrap()
+                .invoke(vec_ptr, &[make_val(7, 0x1234, 0x55)])
+                .unwrap();
+            assert!(matches!(
+                idx_res.as_slice(),
+                [WinRTValue::U32(0), WinRTValue::Bool(true)]
+            ));
+            let idx_diff = vec_iface
+                .method(9)
+                .unwrap()
+                .invoke(vec_ptr, &[make_val(7, 0x1235, 0xEE)])
+                .unwrap();
+            assert!(matches!(
+                idx_diff.as_slice(),
+                [WinRTValue::U32(1), WinRTValue::Bool(true)]
+            ));
+            drop((vec_guard, direct_vec));
+
+            let map_iids = table.map_iids(struct_ty, &table.i32_type());
+            let direct_map = create_map_from_values(
+                &[
+                    (make_val(7, 0x1234, 0xAA), WinRTValue::I32(10)),
+                    (make_val(7, 0x1234, 0x55), WinRTValue::I32(20)),
+                ],
+                struct_ty,
+                &table.i32_type(),
+                map_iids.clone(),
+            )
+            .unwrap();
+            let mut map_ptr = std::ptr::null_mut();
+            unsafe { direct_map.query(&map_iids.map, &mut map_ptr) }
+                .ok()
+                .unwrap();
+            let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+            let map_iface = table
+                .register_interface(&format!("IMap_Padded_{}", size_of::<T>()), map_iids.map)
+                .add_method(
+                    "Lookup",
+                    crate::MethodSignature::new(table)
+                        .add_in(struct_ty.clone())
+                        .add_out(table.i32_type()),
+                )
+                .add_method(
+                    "GetSize",
+                    crate::MethodSignature::new(table).add_out(table.u32_type()),
+                )
+                .add_method(
+                    "HasKey",
+                    crate::MethodSignature::new(table)
+                        .add_in(struct_ty.clone())
+                        .add_out(table.bool_type()),
+                )
+                .add_method(
+                    "GetView",
+                    crate::MethodSignature::new(table).add_out(table.object()),
+                )
+                .add_method(
+                    "Insert",
+                    crate::MethodSignature::new(table)
+                        .add_in(struct_ty.clone())
+                        .add_in(table.i32_type())
+                        .add_out(table.bool_type()),
+                );
+            assert!(matches!(
+                map_iface
+                    .method(7)
+                    .unwrap()
+                    .invoke(map_ptr, &[])
+                    .unwrap()
+                    .as_slice(),
+                [WinRTValue::U32(1)]
+            ));
+            assert!(matches!(
+                map_iface
+                    .method(8)
+                    .unwrap()
+                    .invoke(map_ptr, &[make_val(7, 0x1234, 0x33)])
+                    .unwrap()
+                    .as_slice(),
+                [WinRTValue::Bool(true)]
+            ));
+            assert!(matches!(
+                map_iface
+                    .method(6)
+                    .unwrap()
+                    .invoke(map_ptr, &[make_val(7, 0x1234, 0x33)])
+                    .unwrap()
+                    .as_slice(),
+                [WinRTValue::I32(20)]
+            ));
+            assert!(matches!(
+                map_iface
+                    .method(10)
+                    .unwrap()
+                    .invoke(map_ptr, &[make_val(7, 0x1234, 0x99), WinRTValue::I32(30)])
+                    .unwrap()
+                    .as_slice(),
+                [WinRTValue::Bool(true)]
+            ));
+            assert!(matches!(
+                map_iface
+                    .method(6)
+                    .unwrap()
+                    .invoke(map_ptr, &[make_val(7, 0x1234, 0x00)])
+                    .unwrap()
+                    .as_slice(),
+                [WinRTValue::I32(30)]
+            ));
+            drop((map_guard, direct_map));
+
+            // 2. IVector<IReference<T>> and IMap<IReference<T>, i32> with uninitialized-padding
+            //    and pattern-stained-padding custom IReference<T> COM fixtures.
+            let iref_gen = table.generic(IREFERENCE, 1);
+            let iref_ty = table.parameterized(&iref_gen, std::slice::from_ref(struct_ty));
+            let iref_iid = iref_ty.iid().unwrap();
+            let drops = Arc::new(AtomicUsize::new(0));
+            let r_uninit_1 =
+                PaddedRef::<T>::create(iref_iid, 7, 0x1234, PaddingMode::Uninit, drops.clone());
+            let r_uninit_2 =
+                PaddedRef::<T>::create(iref_iid, 7, 0x1234, PaddingMode::Uninit, drops.clone());
+            let r_pat_aa = PaddedRef::<T>::create(
+                iref_iid,
+                7,
+                0x1234,
+                PaddingMode::Pattern(0xAA),
+                drops.clone(),
+            );
+            let r_pat_55 = PaddedRef::<T>::create(
+                iref_iid,
+                7,
+                0x1234,
+                PaddingMode::Pattern(0x55),
+                drops.clone(),
+            );
+            let r_diff =
+                PaddedRef::<T>::create(iref_iid, 7, 0x1235, PaddingMode::Uninit, drops.clone());
+
+            let iref_vec_iids = table.vector_iids(&iref_ty);
+            let iref_vec = create_vector_from_values(
+                &[WinRTValue::object(r_uninit_1.clone())],
+                &iref_ty,
+                iref_vec_iids.clone(),
+            )
+            .unwrap();
+            let mut iv_ptr = std::ptr::null_mut();
+            unsafe { iref_vec.query(&iref_vec_iids.vector, &mut iv_ptr) }
+                .ok()
+                .unwrap();
+            let iv_guard = unsafe { IUnknown::from_raw(iv_ptr) };
+            let iv_vtbl = unsafe { &**(iv_ptr as *const *const VectorVtbl) };
+
+            for (probe, expected_found) in [
+                (&r_uninit_2, true),
+                (&r_pat_aa, true),
+                (&r_pat_55, true),
+                (&r_diff, false),
+            ] {
+                let mut idx = 99u32;
+                let mut found = !expected_found;
+                assert_eq!(
+                    unsafe { (iv_vtbl.index_of)(iv_ptr, probe.as_raw(), &mut idx, &mut found) },
+                    S_OK
+                );
+                assert_eq!(found, expected_found);
+                assert_eq!(idx, 0);
+            }
+            assert_eq!(unsafe { (iv_vtbl.append)(iv_ptr, r_diff.as_raw()) }, S_OK);
+            let mut snap_ptr = std::ptr::null_mut();
+            assert_eq!(unsafe { (iv_vtbl.get_view)(iv_ptr, &mut snap_ptr) }, S_OK);
+            let snap_guard = unsafe { IUnknown::from_raw(snap_ptr) };
+            let snap_vtbl = unsafe { &**(snap_ptr as *const *const VectorViewVtbl) };
+            let mut idx = 0u32;
+            let mut found = false;
+            assert_eq!(
+                unsafe { (snap_vtbl.index_of)(snap_ptr, r_pat_55.as_raw(), &mut idx, &mut found) },
+                S_OK
+            );
+            assert!(found && idx == 0);
+            drop((snap_guard, iv_guard, iref_vec));
+
+            let iref_map_iids = table.map_iids(&iref_ty, &table.i32_type());
+            let iref_map = create_map_from_values(
+                &[
+                    (WinRTValue::object(r_uninit_1.clone()), WinRTValue::I32(100)),
+                    (WinRTValue::object(r_pat_aa.clone()), WinRTValue::I32(200)),
+                ],
+                &iref_ty,
+                &table.i32_type(),
+                iref_map_iids.clone(),
+            )
+            .unwrap();
+            let mut im_ptr = std::ptr::null_mut();
+            unsafe { iref_map.query(&iref_map_iids.map, &mut im_ptr) }
+                .ok()
+                .unwrap();
+            let im_guard = unsafe { IUnknown::from_raw(im_ptr) };
+            let im_vtbl = unsafe { &**(im_ptr as *const *const MapVtbl) };
+            let mut size = 0u32;
+            assert_eq!(unsafe { (im_vtbl.get_size)(im_ptr, &mut size) }, S_OK);
+            assert_eq!(size, 1);
+
+            let mut has = false;
+            assert_eq!(
+                unsafe { (im_vtbl.has_key)(im_ptr, r_pat_55.as_raw(), &mut has) },
+                S_OK
+            );
+            assert!(has);
+            let mut out_val = 0i32;
+            assert_eq!(
+                unsafe {
+                    (im_vtbl.lookup)(
+                        im_ptr,
+                        r_uninit_2.as_raw(),
+                        (&mut out_val as *mut i32).cast(),
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(out_val, 200);
+
+            let mut replaced = false;
+            assert_eq!(
+                unsafe {
+                    (im_vtbl.insert)(
+                        im_ptr,
+                        r_pat_55.as_raw(),
+                        300usize as *mut c_void,
+                        &mut replaced,
+                    )
+                },
+                S_OK
+            );
+            assert!(replaced);
+            assert_eq!(unsafe { (im_vtbl.get_size)(im_ptr, &mut size) }, S_OK);
+            assert_eq!(size, 1);
+            assert_eq!(
+                unsafe {
+                    (im_vtbl.lookup)(
+                        im_ptr,
+                        r_uninit_2.as_raw(),
+                        (&mut out_val as *mut i32).cast(),
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(out_val, 300);
+
+            assert_eq!(
+                unsafe {
+                    (im_vtbl.insert)(
+                        im_ptr,
+                        r_diff.as_raw(),
+                        400usize as *mut c_void,
+                        &mut replaced,
+                    )
+                },
+                S_OK
+            );
+            assert!(!replaced);
+            assert_eq!(unsafe { (im_vtbl.get_size)(im_ptr, &mut size) }, S_OK);
+            assert_eq!(size, 2);
+
+            drop((im_guard, iref_map));
+            drop((r_uninit_1, r_uninit_2, r_pat_aa, r_pat_55, r_diff));
+            assert_eq!(drops.load(Ordering::SeqCst), 5);
+        }
+
+        let table = MetadataTable::new();
+        let tiny_ty = table.struct_type("Test.TinyPadded", &[table.u8_type(), table.u16_type()]);
+        let small_ty = table.struct_type("Test.SmallPadded", &[table.u8_type(), table.u32_type()]);
+        let large_ty = table.struct_type("Test.LargePadded", &[table.u8_type(), table.u64_type()]);
+
+        exercise_padded_struct::<TinyPadded>(&table, &tiny_ty, false);
+        exercise_padded_struct::<SmallPadded>(&table, &small_ty, cfg!(target_pointer_width = "32"));
+        exercise_padded_struct::<LargePadded>(&table, &large_ty, true);
+    }
+
+    #[test]
+    fn ireference_get_value_and_qi_failures_propagate_without_duplicate_keys() {
+        use crate::com_helpers::{E_FAIL, E_NOINTERFACE, IInspectableVtbl, S_OK};
+        use crate::map::{
+            MapViewVtbl, MapVtbl, create_map_from_values, create_map_view_from_values,
+        };
+        use crate::metadata_table::IREFERENCE;
+        use crate::reference::box_ireference;
+        use crate::vector::{VectorViewVtbl, VectorVtbl, create_vector_from_values};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Foundation::{IReference, Uri};
+        use windows_collections::IMap;
+
+        crate::test_apartment::initialize_mta();
+
+        // Dual-vtable IReference<i32> whose get_Value succeeds `remaining_ok` times then fails
+        // with E_FAIL. Primary and secondary pointers share canonical IUnknown identity.
+        #[repr(C)]
+        struct FlakyRef {
+            vtable_primary: *const IReferenceVtbl,
+            vtable_secondary: *const IReferenceVtbl,
+            ref_count: windows_core::imp::RefCount,
+            iid: GUID,
+            value: i32,
+            ok_calls: usize,
+            get_value_calls: AtomicUsize,
+            drops: Arc<AtomicUsize>,
+        }
+
+        impl FlakyRef {
+            const PRIMARY_VTBL: IReferenceVtbl = IReferenceVtbl {
+                base: IInspectableVtbl {
+                    base: windows_core::IUnknown_Vtbl {
+                        QueryInterface: Self::qi_primary,
+                        AddRef: Self::add_ref_primary,
+                        Release: Self::release_primary,
+                    },
+                    get_iids: Self::get_iids,
+                    get_runtime_class_name: Self::get_runtime_class_name,
+                    get_trust_level: Self::get_trust_level,
+                },
+                get_value: Self::get_value_primary,
+            };
+
+            const SECONDARY_VTBL: IReferenceVtbl = IReferenceVtbl {
+                base: IInspectableVtbl {
+                    base: windows_core::IUnknown_Vtbl {
+                        QueryInterface: Self::qi_secondary,
+                        AddRef: Self::add_ref_secondary,
+                        Release: Self::release_secondary,
+                    },
+                    get_iids: Self::get_iids,
+                    get_runtime_class_name: Self::get_runtime_class_name,
+                    get_trust_level: Self::get_trust_level,
+                },
+                get_value: Self::get_value_secondary,
+            };
+
+            fn create(
+                iid: GUID,
+                value: i32,
+                ok_calls: usize,
+                drops: Arc<AtomicUsize>,
+            ) -> (IUnknown, *mut c_void) {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtable_primary: &Self::PRIMARY_VTBL,
+                    vtable_secondary: &Self::SECONDARY_VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    iid,
+                    value,
+                    ok_calls,
+                    get_value_calls: AtomicUsize::new(0),
+                    drops,
+                }));
+                let primary = raw.cast::<c_void>();
+                let secondary = unsafe { (raw as *const *const c_void).add(1) as *mut c_void };
+                (unsafe { IUnknown::from_raw(primary) }, secondary)
+            }
+
+            unsafe fn qi_common(
+                me: &Self,
+                identity: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                if !ppv.is_null() {
+                    *ppv = std::ptr::null_mut();
+                }
+                if iid.is_null() || ppv.is_null() {
+                    return E_POINTER;
+                }
+                let iid = &*iid;
+                if *iid == IUnknown::IID
+                    || *iid == windows_core::IInspectable::IID
+                    || *iid == me.iid
+                {
+                    me.ref_count.add_ref();
+                    *ppv = identity;
+                    S_OK
+                } else {
+                    E_NOINTERFACE
+                }
+            }
+
+            unsafe fn get_value_common(me: &Self, out: *mut c_void) -> HRESULT {
+                if out.is_null() {
+                    return E_POINTER;
+                }
+                let call_idx = me.get_value_calls.fetch_add(1, Ordering::SeqCst);
+                if call_idx < me.ok_calls {
+                    out.cast::<i32>().write_unaligned(me.value);
+                    S_OK
+                } else {
+                    E_FAIL
+                }
+            }
+
+            unsafe extern "system" fn qi_primary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                Self::qi_common(&*(this as *const Self), this, iid, ppv)
+            }
+
+            unsafe extern "system" fn add_ref_primary(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release_primary(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    let boxed = Box::from_raw(this as *mut Self);
+                    boxed.drops.fetch_add(1, Ordering::SeqCst);
+                }
+                rem
+            }
+
+            unsafe extern "system" fn get_value_primary(
+                this: *mut c_void,
+                out: *mut c_void,
+            ) -> HRESULT {
+                Self::get_value_common(&*(this as *const Self), out)
+            }
+
+            unsafe extern "system" fn qi_secondary(
+                this: *mut c_void,
+                iid: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                Self::qi_common(&*base, base.cast::<c_void>(), iid, ppv)
+            }
+
+            unsafe extern "system" fn add_ref_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *const Self;
+                (&*base).ref_count.add_ref()
+            }
+
+            unsafe extern "system" fn release_secondary(this: *mut c_void) -> u32 {
+                let base = (this as *const *const c_void).sub(1) as *mut Self;
+                let rem = (&*base).ref_count.release();
+                if rem == 0 {
+                    let boxed = Box::from_raw(base);
+                    boxed.drops.fetch_add(1, Ordering::SeqCst);
+                }
+                rem
+            }
+
+            unsafe extern "system" fn get_value_secondary(
+                this: *mut c_void,
+                out: *mut c_void,
+            ) -> HRESULT {
+                let base = (this as *const *const c_void).sub(1) as *const Self;
+                Self::get_value_common(&*base, out)
+            }
+
+            unsafe extern "system" fn get_iids(
+                _: *mut c_void,
+                count: *mut u32,
+                iids: *mut *mut GUID,
+            ) -> HRESULT {
+                if !count.is_null() {
+                    *count = 0;
+                }
+                if !iids.is_null() {
+                    *iids = std::ptr::null_mut();
+                }
+                S_OK
+            }
+
+            unsafe extern "system" fn get_runtime_class_name(
+                _: *mut c_void,
+                name: *mut *mut c_void,
+            ) -> HRESULT {
+                if !name.is_null() {
+                    *name = std::ptr::null_mut();
+                }
+                S_OK
+            }
+
+            unsafe extern "system" fn get_trust_level(_: *mut c_void, level: *mut i32) -> HRESULT {
+                if !level.is_null() {
+                    *level = 0;
+                }
+                S_OK
+            }
+        }
+
+        let table = MetadataTable::new();
+        let iref_i32 = table.parameterized(&table.generic(IREFERENCE, 1), &[table.i32_type()]);
+        let iref_iid = iref_i32.iid().unwrap();
+        let map_iids = table.map_iids(&iref_i32, &table.i32_type());
+        let vec_iids = table.vector_iids(&iref_i32);
+
+        // 1. create_map_from_values([(r, 1), (r, 2)]) and create_map_view_from_values([(r, 1), (r, 2)])
+        //    must return Err(E_FAIL) when the 2nd get_Value fails (no duplicate keys, no leaks).
+        {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (r, _) = FlakyRef::create(iref_iid, 7, 1, drops.clone());
+            let err = create_map_from_values(
+                &[
+                    (WinRTValue::object(r.clone()), WinRTValue::I32(1)),
+                    (WinRTValue::object(r.clone()), WinRTValue::I32(2)),
+                ],
+                &iref_i32,
+                &table.i32_type(),
+                map_iids.clone(),
+            )
+            .unwrap_err();
+            let Error::WindowsError(win_err) = err else {
+                panic!("expected WindowsError(E_FAIL), got {err:?}");
+            };
+            assert_eq!(win_err.code(), E_FAIL);
+            drop(r);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+        {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let (r, _) = FlakyRef::create(iref_iid, 7, 1, drops.clone());
+            let err = create_map_view_from_values(
+                &[
+                    (WinRTValue::object(r.clone()), WinRTValue::I32(1)),
+                    (WinRTValue::object(r.clone()), WinRTValue::I32(2)),
+                ],
+                &iref_i32,
+                &table.i32_type(),
+                map_iids.clone(),
+            )
+            .unwrap_err();
+            let Error::WindowsError(win_err) = err else {
+                panic!("expected WindowsError(E_FAIL), got {err:?}");
+            };
+            assert_eq!(win_err.code(), E_FAIL);
+            drop(r);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. Insert(r_primary, 1) succeeds (Size == 1), then Insert(r_secondary, 2) on the same
+        //    COM object returns E_FAIL and leaves the map unchanged with zero duplicate keys.
+        let drops_primary = Arc::new(AtomicUsize::new(0));
+        let drops_fail = Arc::new(AtomicUsize::new(0));
+        let (r_primary, r_secondary) = FlakyRef::create(iref_iid, 7, 1, drops_primary.clone());
+        let (r_always_fail, _) = FlakyRef::create(iref_iid, 7, 0, drops_fail.clone());
+        let box7 = box_ireference(WinRTValue::I32(7), table.i32_type()).unwrap();
+
+        let raw_map =
+            create_map_from_values(&[], &iref_i32, &table.i32_type(), map_iids.clone()).unwrap();
+        let map: IMap<IReference<i32>, i32> = raw_map.cast().unwrap();
+        let mut map_ptr = std::ptr::null_mut();
+        unsafe { raw_map.query(&map_iids.map, &mut map_ptr) }
+            .ok()
+            .unwrap();
+        let map_guard = unsafe { IUnknown::from_raw(map_ptr) };
+        let map_vtbl = unsafe { &**(map_ptr as *const *const MapVtbl) };
+
+        // Empty-map Insert with failing get_Value fails closed and leaves map empty.
+        let mut replaced = true;
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(
+                    map_ptr,
+                    r_always_fail.as_raw(),
+                    99usize as *mut c_void,
+                    &mut replaced,
+                )
+            },
+            E_FAIL
+        );
+        assert_eq!(map.Size().unwrap(), 0);
+
+        // First insert succeeds with get_Value -> Ok(7).
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(
+                    map_ptr,
+                    r_primary.as_raw(),
+                    std::ptr::without_provenance_mut(1),
+                    &mut replaced,
+                )
+            },
+            S_OK
+        );
+        assert!(!replaced);
+        assert_eq!(map.Size().unwrap(), 1);
+
+        // Second insert via distinct interface pointer on the SAME object triggers 2nd get_Value
+        // -> E_FAIL, leaving Size == 1 and value == 1 with zero duplicate keys!
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, r_secondary, 2usize as *mut c_void, &mut replaced)
+            },
+            E_FAIL
+        );
+        assert_eq!(map.Size().unwrap(), 1);
+        let mut out_val = 0i32;
+        assert_eq!(
+            unsafe {
+                (map_vtbl.lookup)(
+                    map_ptr,
+                    box7.as_object().unwrap().as_raw(),
+                    (&mut out_val as *mut i32).cast(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(out_val, 1);
+
+        // First() iteration yields exactly 1 entry (zero duplicate keys).
+        let iter = map.First().unwrap();
+        assert!(iter.HasCurrent().unwrap());
+        assert_eq!(iter.Current().unwrap().Value().unwrap(), 1);
+        assert!(!iter.MoveNext().unwrap());
+        drop(iter);
+
+        // HasKey / Lookup / Remove on IMap and IMapView propagate E_FAIL on failing get_Value.
+        let mut has = true;
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, r_always_fail.as_raw(), &mut has) },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe {
+                (map_vtbl.lookup)(
+                    map_ptr,
+                    r_always_fail.as_raw(),
+                    (&mut out_val as *mut i32).cast(),
+                )
+            },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.remove)(map_ptr, r_always_fail.as_raw()) },
+            E_FAIL
+        );
+        assert_eq!(map.Size().unwrap(), 1);
+
+        let mut view_ptr = std::ptr::null_mut();
+        assert_eq!(unsafe { (map_vtbl.get_view)(map_ptr, &mut view_ptr) }, S_OK);
+        let view_guard = unsafe { IUnknown::from_raw(view_ptr) };
+        let view_vtbl = unsafe { &**(view_ptr as *const *const MapViewVtbl) };
+        assert_eq!(
+            unsafe { (view_vtbl.has_key)(view_ptr, r_always_fail.as_raw(), &mut has) },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe {
+                (view_vtbl.lookup)(
+                    view_ptr,
+                    r_always_fail.as_raw(),
+                    (&mut out_val as *mut i32).cast(),
+                )
+            },
+            E_FAIL
+        );
+
+        // Cached exact-pointer re-insert on r_primary replaces cleanly without duplicating keys.
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(
+                    map_ptr,
+                    r_primary.as_raw(),
+                    2usize as *mut c_void,
+                    &mut replaced,
+                )
+            },
+            S_OK
+        );
+        assert!(replaced);
+        assert_eq!(map.Size().unwrap(), 1);
+        assert_eq!(
+            unsafe {
+                (map_vtbl.lookup)(
+                    map_ptr,
+                    r_primary.as_raw(),
+                    (&mut out_val as *mut i32).cast(),
+                )
+            },
+            S_OK
+        );
+        assert_eq!(out_val, 2);
+
+        // 3. IVector<IReference<i32>> and IVectorView<IReference<i32>> propagate E_FAIL without
+        //    mutating the vector.
+        let vec_err = create_vector_from_values(
+            &[WinRTValue::object(r_always_fail.clone())],
+            &iref_i32,
+            vec_iids.clone(),
+        )
+        .unwrap_err();
+        let Error::WindowsError(vec_win_err) = vec_err else {
+            panic!("expected WindowsError(E_FAIL), got {vec_err:?}");
+        };
+        assert_eq!(vec_win_err.code(), E_FAIL);
+
+        let raw_vec =
+            create_vector_from_values(std::slice::from_ref(&box7), &iref_i32, vec_iids.clone())
+                .unwrap();
+        let mut vec_ptr = std::ptr::null_mut();
+        unsafe { raw_vec.query(&vec_iids.vector, &mut vec_ptr) }
+            .ok()
+            .unwrap();
+        let vec_guard = unsafe { IUnknown::from_raw(vec_ptr) };
+        let vec_vtbl = unsafe { &**(vec_ptr as *const *const VectorVtbl) };
+
+        let mut idx = 0u32;
+        let mut found = false;
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, r_always_fail.as_raw(), &mut idx, &mut found) },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.append)(vec_ptr, r_always_fail.as_raw()) },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.insert_at)(vec_ptr, 0, r_always_fail.as_raw()) },
+            E_FAIL
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.set_at)(vec_ptr, 0, r_always_fail.as_raw()) },
+            E_FAIL
+        );
+        let bad_replace = [box7.as_object().unwrap().as_raw(), r_always_fail.as_raw()];
+        assert_eq!(
+            unsafe { (vec_vtbl.replace_all)(vec_ptr, 2, bad_replace.as_ptr()) },
+            E_FAIL
+        );
+        let mut vec_size = 0u32;
+        assert_eq!(unsafe { (vec_vtbl.get_size)(vec_ptr, &mut vec_size) }, S_OK);
+        assert_eq!(vec_size, 1);
+
+        let mut vec_view_ptr = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (vec_vtbl.get_view)(vec_ptr, &mut vec_view_ptr) },
+            S_OK
+        );
+        let vec_view_guard = unsafe { IUnknown::from_raw(vec_view_ptr) };
+        let vec_view_vtbl = unsafe { &**(vec_view_ptr as *const *const VectorViewVtbl) };
+        assert_eq!(
+            unsafe {
+                (vec_view_vtbl.index_of)(vec_view_ptr, r_always_fail.as_raw(), &mut idx, &mut found)
+            },
+            E_FAIL
+        );
+
+        // 4. Non-IReference COM objects in an IReference<i32> slot fail closed with E_NOINTERFACE
+        //    (including QI returning S_OK with null *ppv), while null remains a valid None value.
+        let uri = Uri::CreateUri(windows_core::h!("https://example.com/not-iref")).unwrap();
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(map_ptr, uri.as_raw(), 5usize as *mut c_void, &mut replaced)
+            },
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.has_key)(map_ptr, uri.as_raw(), &mut has) },
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.lookup)(map_ptr, uri.as_raw(), (&mut out_val as *mut i32).cast()) },
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { (map_vtbl.remove)(map_ptr, uri.as_raw()) },
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.append)(vec_ptr, uri.as_raw()) },
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { (vec_vtbl.index_of)(vec_ptr, uri.as_raw(), &mut idx, &mut found) },
+            E_NOINTERFACE
+        );
+        assert_eq!(map.Size().unwrap(), 1);
+        assert_eq!(unsafe { (vec_vtbl.get_size)(vec_ptr, &mut vec_size) }, S_OK);
+        assert_eq!(vec_size, 1);
+
+        // Broken COM object whose QI returns S_OK with null *ppv -> E_NOINTERFACE.
+        // Broken COM object whose QI returns E_FAIL with non-null *ppv -> releases *ppv & E_FAIL.
+        #[repr(C)]
+        struct BrokenQiObj {
+            vtbl: *const windows_core::IUnknown_Vtbl,
+            ref_count: windows_core::imp::RefCount,
+            return_hr: HRESULT,
+            write_self: bool,
+            drops: Arc<AtomicUsize>,
+        }
+        impl BrokenQiObj {
+            const VTBL: windows_core::IUnknown_Vtbl = windows_core::IUnknown_Vtbl {
+                QueryInterface: Self::qi,
+                AddRef: Self::add_ref,
+                Release: Self::release,
+            };
+            fn create(return_hr: HRESULT, write_self: bool, drops: Arc<AtomicUsize>) -> IUnknown {
+                let raw = Box::into_raw(Box::new(Self {
+                    vtbl: &Self::VTBL,
+                    ref_count: windows_core::imp::RefCount::new(1),
+                    return_hr,
+                    write_self,
+                    drops,
+                }));
+                unsafe { IUnknown::from_raw(raw.cast::<c_void>()) }
+            }
+            unsafe extern "system" fn qi(
+                this: *mut c_void,
+                _: *const GUID,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                let me = &*(this as *const Self);
+                if !ppv.is_null() {
+                    if me.write_self {
+                        me.ref_count.add_ref();
+                        *ppv = this;
+                    } else {
+                        *ppv = std::ptr::null_mut();
+                    }
+                }
+                me.return_hr
+            }
+            unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+                (&*(this as *const Self)).ref_count.add_ref()
+            }
+            unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+                let rem = (&*(this as *const Self)).ref_count.release();
+                if rem == 0 {
+                    let boxed = Box::from_raw(this as *mut Self);
+                    boxed.drops.fetch_add(1, Ordering::SeqCst);
+                }
+                rem
+            }
+        }
+        let broken_drops = Arc::new(AtomicUsize::new(0));
+        let ok_null = BrokenQiObj::create(S_OK, false, broken_drops.clone());
+        let err_nonnull = BrokenQiObj::create(E_FAIL, true, broken_drops.clone());
+        let iref_plan = ElementPlan::new(&iref_i32).unwrap();
+        let ref_spec = iref_plan.spec().com_eq_fields[0]
+            .ireference
+            .as_deref()
+            .unwrap();
+        assert_eq!(
+            unsafe { ComObjectIdentity::resolve_with_spec(ok_null.as_raw(), Some(ref_spec)) }
+                .unwrap_err(),
+            E_NOINTERFACE
+        );
+        assert_eq!(
+            unsafe { ComObjectIdentity::resolve_with_spec(err_nonnull.as_raw(), Some(ref_spec)) }
+                .unwrap_err(),
+            E_FAIL
+        );
+        drop((ok_null, err_nonnull));
+        assert_eq!(broken_drops.load(Ordering::SeqCst), 2);
+
+        // Null in an IReference<i32> slot remains a valid None value.
+        assert_eq!(
+            unsafe {
+                (map_vtbl.insert)(
+                    map_ptr,
+                    std::ptr::null_mut(),
+                    77usize as *mut c_void,
+                    &mut replaced,
+                )
+            },
+            S_OK
+        );
+        assert!(!replaced);
+        assert_eq!(map.Size().unwrap(), 2);
+
+        drop((
+            vec_view_guard,
+            vec_guard,
+            raw_vec,
+            view_guard,
+            map_guard,
+            map,
+            raw_map,
+            r_primary,
+            r_always_fail,
+        ));
+        assert_eq!(drops_primary.load(Ordering::SeqCst), 1, "r_primary leaked");
+        assert_eq!(drops_fail.load(Ordering::SeqCst), 1, "r_always_fail leaked");
     }
 }

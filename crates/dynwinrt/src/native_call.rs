@@ -1467,6 +1467,25 @@ pub(crate) fn array_element_types_match(expected: &TypeHandle, actual: &TypeHand
     }
 }
 
+pub(crate) fn validate_array_element_type(
+    elem_type: &TypeHandle,
+    role: &str,
+) -> windows_core::Result<usize> {
+    let elem_size = elem_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT {role} element type {}",
+            elem_type.display_name()
+        ))
+    })?;
+    if elem_type.kind().is_com_pointer() && try_expected_object_iid(elem_type).is_none() {
+        return Err(invalid_argument(&format!(
+            "{role} element COM type {} has no valid WinRT interface IID",
+            elem_type.display_name()
+        )));
+    }
+    Ok(elem_size)
+}
+
 fn validate_fill_array_input(
     expected: &TypeHandle,
     value: &WinRTValue,
@@ -1478,18 +1497,7 @@ fn validate_fill_array_input(
         )));
     }
     let element_type = expected.array_element_type();
-    element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT FillArray element type {}",
-            element_type.display_name()
-        ))
-    })?;
-    if element_type.kind().is_com_pointer() && try_expected_object_iid(&element_type).is_none() {
-        return Err(invalid_argument(&format!(
-            "FillArray element COM type {} has no valid WinRT interface IID",
-            element_type.display_name()
-        )));
-    }
+    validate_array_element_type(&element_type, "FillArray")?;
     let array = value.as_array().ok_or_else(|| {
         invalid_argument(&format!(
             "Expected array argument for FillArray parameter {}, found {:?}",
@@ -1497,12 +1505,7 @@ fn validate_fill_array_input(
             value.get_type_kind()
         ))
     })?;
-    array.element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT FillArray element type {}",
-            array.element_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&array.element_type, "FillArray")?;
     let element_type_matches = if element_type.kind().is_com_pointer() {
         array.element_type.kind().is_com_pointer()
     } else {
@@ -1535,12 +1538,7 @@ fn coerce_input_array_with_element_iid(
     }
 
     let element_type = expected.array_element_type();
-    element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT array element type {}",
-            element_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&element_type, "PassArray")?;
     let array = value.as_array().ok_or_else(|| {
         windows_core::Error::new(
             windows_core::HRESULT(0x80070057u32 as i32),
@@ -1551,19 +1549,14 @@ fn coerce_input_array_with_element_iid(
             ),
         )
     })?;
-    array.element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT array element type {}",
-            array.element_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&array.element_type, "PassArray")?;
     let object_iid = if element_type.kind().is_com_pointer() {
         Some(
             precomputed_element_iid
                 .or_else(|| try_expected_object_iid(&element_type))
                 .ok_or_else(|| {
                     invalid_argument(&format!(
-                        "Array element COM type {} has no valid WinRT interface IID",
+                        "PassArray element COM type {} has no valid WinRT interface IID",
                         element_type.display_name()
                     ))
                 })?,
@@ -2097,12 +2090,7 @@ fn call_direct_receive_array<F>(
 where
     F: FnOnce() -> windows_core::Result<()>,
 {
-    elem_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT ReceiveArray element type {}",
-            elem_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&elem_type, "ReceiveArray")?;
     let mut length: u32 = 0;
     let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let fptr = call::get_vtable_function_ptr(obj, index);
@@ -2150,12 +2138,7 @@ fn call_direct_pass_array_0out<F>(
 where
     F: FnOnce() -> windows_core::Result<()>,
 {
-    array_data.element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT PassArray element type {}",
-            array_data.element_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&array_data.element_type, "PassArray")?;
     let length = u32::try_from(array_data.len())
         .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
     let buffer = array_data.as_abi_bytes();
@@ -2187,12 +2170,7 @@ where
     F: FnOnce() -> windows_core::Result<()>,
     O: FnOnce(*mut std::ffi::c_void) -> windows_core::Result<WinRTValue>,
 {
-    array_data.element_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT PassArray element type {}",
-            array_data.element_type.display_name()
-        ))
-    })?;
+    validate_array_element_type(&array_data.element_type, "PassArray")?;
     let length = u32::try_from(array_data.len())
         .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
     let buffer = array_data.as_abi_bytes();
@@ -2229,12 +2207,7 @@ fn alloc_fill_array_guard(
     elem_type: TypeHandle,
     len: usize,
 ) -> windows_core::Result<(u32, *mut u8, crate::array::CoTaskMemAllocGuard)> {
-    let elem_size = elem_type.try_element_size().ok_or_else(|| {
-        invalid_argument(&format!(
-            "Unsupported WinRT FillArray element type {}",
-            elem_type.display_name()
-        ))
-    })?;
+    let elem_size = validate_array_element_type(&elem_type, "FillArray")?;
     let capacity =
         u32::try_from(len).map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
     let total_bytes = (capacity as usize)
@@ -7141,18 +7114,38 @@ mod tests {
             assert_eq!(err.code(), E_INVALIDARG);
         }
 
-        // Passing ArrayData::empty(array(i32)) to a valid Object[] PassArray must also fail cleanly!
+        // Passing ArrayData::empty(bad_elem) to a valid Object[] PassArray or FillArray must
+        // also fail cleanly with E_INVALIDARG across every malformed element kind.
         let pass_obj_arr = AbiMethodSignature::new(&table)
             .add_in_type(ParameterType::winrt(table.array(&table.object())))
             .build(0);
-        let err = pass_obj_arr
-            .call_dynamic(fake_ptr, std::slice::from_ref(&nested_empty_val))
-            .expect_err("Object[] PassArray must reject ArrayData with nested array element type");
-        assert_eq!(err.code(), E_INVALIDARG);
+        let fill_obj_arr = AbiMethodSignature::new(&table)
+            .add_out_fill_type(ParameterType::winrt(table.array(&table.object())))
+            .build(0);
+        for bad_elem in [&i32_arr, &bad_param_ty] {
+            let bad_empty = WinRTValue::Array(crate::array::ArrayData::empty(bad_elem.clone()));
+            assert_eq!(
+                pass_obj_arr
+                    .call_dynamic(fake_ptr, std::slice::from_ref(&bad_empty))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                fill_obj_arr
+                    .call_dynamic(fake_ptr, std::slice::from_ref(&bad_empty))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+        }
 
-        // 4. Other non-array-element ABI kinds (Generic, OutValue, ArrayOfIUnknown, empty Struct,
-        //    malformed Parameterized) fail with E_INVALIDARG on FillArray, PassArray, and ReceiveArray.
+        // 4. All non-array-element ABI kinds (nested Array, Generic, OutValue, ArrayOfIUnknown,
+        //    empty Struct, and malformed Parameterized such as IVector<Int32[]>) must fail with
+        //    E_INVALIDARG on FillArray, PassArray, and ReceiveArray across BOTH Direct and Libffi
+        //    strategies and BOTH Method and PreparedMethod without invoking any vtable slot.
         for bad_elem in [
+            i32_arr,
             generic_ty,
             out_val_ty,
             arr_iunk_ty,
@@ -7162,9 +7155,33 @@ mod tests {
             let bad_arr_ty = table.array(&bad_elem);
             let empty_bad = WinRTValue::Array(crate::array::ArrayData::empty(bad_elem));
 
+            // FillArray: Direct + Libffi, Method + PreparedMethod.
             let m_fill = AbiMethodSignature::new(&table)
                 .add_out_fill_type(ParameterType::winrt(bad_arr_ty.clone()))
                 .build(0);
+            assert!(matches!(m_fill.strategy.0, CallStrategy::DirectFillArray));
+            let m_fill_prep = AbiMethodSignature::new(&table)
+                .add_out_fill_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build_prepared(0);
+            assert!(matches!(
+                m_fill_prep.strategy.0,
+                CallStrategy::DirectFillArray
+            ));
+            let libffi_fill = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_out_fill_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .add_out_type(ParameterType::winrt(table.u32_type()))
+                .build(0);
+            assert!(matches!(libffi_fill.strategy.0, CallStrategy::Libffi(_)));
+            let libffi_fill_prep = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_out_fill_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .add_out_type(ParameterType::winrt(table.u32_type()))
+                .build_prepared(0);
+            assert!(matches!(
+                libffi_fill_prep.strategy.0,
+                CallStrategy::Libffi(_)
+            ));
             assert_eq!(
                 m_fill
                     .call_dynamic(fake_ptr, std::slice::from_ref(&empty_bad))
@@ -7172,10 +7189,60 @@ mod tests {
                     .code(),
                 E_INVALIDARG
             );
+            assert_eq!(
+                m_fill_prep
+                    .call_dynamic(&table, fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_fill
+                    .call_dynamic(fake_ptr, &[WinRTValue::U32(0), empty_bad.clone()])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_fill_prep
+                    .call_dynamic(&table, fake_ptr, &[WinRTValue::U32(0), empty_bad.clone()])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
 
+            // PassArray: DirectPassArray0Out + DirectPassArray1Out + Libffi, Method + PreparedMethod.
             let m_pass = AbiMethodSignature::new(&table)
                 .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
                 .build(0);
+            assert!(matches!(
+                m_pass.strategy.0,
+                CallStrategy::DirectPassArray0Out
+            ));
+            let m_pass_prep = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build_prepared(0);
+            let m_pass_1out = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .add_out_type(ParameterType::winrt(table.u32_type()))
+                .build(0);
+            assert!(matches!(
+                m_pass_1out.strategy.0,
+                CallStrategy::DirectPassArray1Out
+            ));
+            let m_pass_1out_prep = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .add_out_type(ParameterType::winrt(table.u32_type()))
+                .build_prepared(0);
+            let libffi_pass = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build(0);
+            assert!(matches!(libffi_pass.strategy.0, CallStrategy::Libffi(_)));
+            let libffi_pass_prep = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build_prepared(0);
             assert_eq!(
                 m_pass
                     .call_dynamic(fake_ptr, std::slice::from_ref(&empty_bad))
@@ -7183,38 +7250,126 @@ mod tests {
                     .code(),
                 E_INVALIDARG
             );
+            assert_eq!(
+                m_pass_prep
+                    .call_dynamic(&table, fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                m_pass_1out
+                    .call_dynamic(fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                m_pass_1out_prep
+                    .call_dynamic(&table, fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_pass
+                    .call_dynamic(fake_ptr, &[WinRTValue::U32(0), empty_bad.clone()])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_pass_prep
+                    .call_dynamic(&table, fake_ptr, &[WinRTValue::U32(0), empty_bad])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+
+            // ReceiveArray: DirectReceiveArray + Libffi, Method + PreparedMethod,
+            // both call_dynamic and call_dynamic_single.
+            let direct_recv = AbiMethodSignature::new(&table)
+                .add_out_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build(0);
+            assert!(matches!(
+                direct_recv.strategy.0,
+                CallStrategy::DirectReceiveArray
+            ));
+            let direct_recv_prep = AbiMethodSignature::new(&table)
+                .add_out_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build_prepared(0);
+            assert!(matches!(
+                direct_recv_prep.strategy.0,
+                CallStrategy::DirectReceiveArray
+            ));
+            let libffi_recv = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_out_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build(0);
+            assert!(matches!(libffi_recv.strategy.0, CallStrategy::Libffi(_)));
+            let libffi_recv_prep = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(table.u32_type()))
+                .add_out_type(ParameterType::winrt(bad_arr_ty))
+                .build_prepared(0);
+            assert!(matches!(
+                libffi_recv_prep.strategy.0,
+                CallStrategy::Libffi(_)
+            ));
+
+            assert_eq!(
+                direct_recv.call_dynamic(fake_ptr, &[]).unwrap_err().code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                direct_recv
+                    .call_dynamic_single(fake_ptr, &[])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                direct_recv_prep
+                    .call_dynamic(&table, fake_ptr, &[])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                direct_recv_prep
+                    .call_dynamic_single(&table, fake_ptr, &[])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_recv
+                    .call_dynamic(fake_ptr, &[WinRTValue::U32(0)])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_recv
+                    .call_dynamic_single(fake_ptr, &[WinRTValue::U32(0)])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_recv_prep
+                    .call_dynamic(&table, fake_ptr, &[WinRTValue::U32(0)])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                libffi_recv_prep
+                    .call_dynamic_single(&table, fake_ptr, &[WinRTValue::U32(0)])
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
         }
-
-        let direct_recv_nested = AbiMethodSignature::new(&table)
-            .add_out_type(ParameterType::winrt(nested_arr.clone()))
-            .build(0);
-        assert!(matches!(
-            direct_recv_nested.strategy.0,
-            CallStrategy::DirectReceiveArray
-        ));
-        assert_eq!(
-            direct_recv_nested
-                .call_dynamic(fake_ptr, &[])
-                .unwrap_err()
-                .code(),
-            E_INVALIDARG
-        );
-
-        let libffi_recv_nested = AbiMethodSignature::new(&table)
-            .add_in_type(ParameterType::winrt(table.u32_type()))
-            .add_out_type(ParameterType::winrt(nested_arr))
-            .build(0);
-        assert!(matches!(
-            libffi_recv_nested.strategy.0,
-            CallStrategy::Libffi(_)
-        ));
-        assert_eq!(
-            libffi_recv_nested
-                .call_dynamic(fake_ptr, &[WinRTValue::U32(0)])
-                .unwrap_err()
-                .code(),
-            E_INVALIDARG
-        );
 
         // No native vtable slot was ever invoked for any rejected signature/argument.
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
