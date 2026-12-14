@@ -7,24 +7,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  FILE_CREATION_DISPOSITION,
+  FILE_FLAGS_AND_ATTRIBUTES,
+  FILE_SHARE_MODE,
   createFileW,
   readFileAsync,
   writeFileAsync,
 } from "./generated/win32/windows/win32/storage/file-system/index.mjs";
 
 const GENERIC_READ_WRITE = 0xc0000000;
-const CREATE_ALWAYS = 2;
-const FILE_ATTRIBUTE_NORMAL = 0x80;
-const FILE_FLAG_OVERLAPPED = 0x40000000;
 
 const path = join(tmpdir(), `dynwinrt-overlapped-${process.pid}-${Date.now()}.tmp`);
 const opened = createFileW(
   path,
   GENERIC_READ_WRITE,
-  0,
+  FILE_SHARE_MODE.FILE_SHARE_NONE,
   null,
-  CREATE_ALWAYS,
-  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+  FILE_CREATION_DISPOSITION.CREATE_ALWAYS,
+  FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL |
+    FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED,
   null,
 );
 if (!opened.result) {

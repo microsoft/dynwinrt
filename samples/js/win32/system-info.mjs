@@ -11,15 +11,14 @@ const uptimeMilliseconds = getTickCount64();
 
 const systemTime = createSYSTEMTIME();
 getSystemTime(systemTime);
-const bytes = systemTime.bytes;
 const utc = new Date(Date.UTC(
-  bytes.readUInt16LE(0),
-  bytes.readUInt16LE(2) - 1,
-  bytes.readUInt16LE(6),
-  bytes.readUInt16LE(8),
-  bytes.readUInt16LE(10),
-  bytes.readUInt16LE(12),
-  bytes.readUInt16LE(14),
+  systemTime.wYear,
+  systemTime.wMonth - 1,
+  systemTime.wDay,
+  systemTime.wHour,
+  systemTime.wMinute,
+  systemTime.wSecond,
+  systemTime.wMilliseconds,
 ));
 
 console.log(`Windows uptime: ${uptimeMilliseconds} ms`);

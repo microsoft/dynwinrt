@@ -8,9 +8,10 @@ native call signatures are required.
 
 | Sample | Windows APIs | Demonstrates |
 | --- | --- | --- |
-| [system-info.mjs](system-info.mjs) | `GetTickCount64`, `GetSystemTime` | A `bigint` return and a native `SYSTEMTIME` output structure. |
-| [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Size probing, a caller-owned UTF-16 buffer, status handling, and deterministic `HKEY` cleanup. |
-| [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
+| [system-info.mjs](system-info.mjs) | `GetTickCount64`, `GetSystemTime` | A `bigint` return and the typed `SYSTEMTIME` POD wrapper (`wYear`, `wMonth`, `wDay`, ...). |
+| [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Generated `Apis` constants (`HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, `WIN32_ERROR.ERROR_SUCCESS`), size probing, UTF-16 buffer decoding, and deterministic `HKEY` cleanup. |
+| [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | Generated file enums, IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
+| [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `SetHandleInformation`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`SetHandleInformation` non-inheritable parent ends + `STARTUPINFOW` `stdInput`/`stdOutput`/`stdError` handle leases), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
 
 None of the samples requires administrator privileges, network access at
 runtime, package identity, or WinAppSDK initialization. Application code uses
@@ -67,6 +68,7 @@ Run any sample:
 npm run system-info
 npm run registry
 npm run overlapped-file
+npm run desktop-scenarios
 Pop-Location
 ```
 
@@ -74,15 +76,20 @@ Generated files and `node_modules` are local artifacts and are not tracked.
 
 ## Generated modules
 
-The three namespaces are kept in separate directories:
+The eight namespaces are kept in separate directories:
 
 ```text
 generated\
   package.json
   win32\
-    windows\win32\system\system-information\
-    windows\win32\system\registry\
+    windows\win32\foundation\
+    windows\win32\security\cryptography\
     windows\win32\storage\file-system\
+    windows\win32\system\pipes\
+    windows\win32\system\registry\
+    windows\win32\system\system-information\
+    windows\win32\system\threading\
+    windows\win32\ui\shell\
 ```
 
 Each namespace contains `Apis.js`, `Apis.d.ts`, namespace indexes, and any
@@ -96,8 +103,10 @@ put handwritten files there.
 ### System information
 
 `npm run system-info` prints the system uptime in milliseconds and the current
-UTC time. `createSYSTEMTIME()` allocates the native structure;
-`getSystemTime()` fills it, and the sample reads its 16-bit fields.
+UTC time. `createSYSTEMTIME()` allocates the native structure; `getSystemTime()`
+fills it, and the sample reads the typed POD fields (`wYear`, `wMonth`, `wDay`,
+`wHour`, `wMinute`, `wSecond`, `wMilliseconds`) directly without manual byte
+offsets.
 
 Illustrative output; values change on every run:
 
@@ -109,10 +118,14 @@ System UTC time: 2026-09-11T10:00:00.000Z
 ### Registry product name
 
 `npm run registry` opens
-`HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion` with
-`KEY_READ` and reads `ProductName`. It first passes `null` to obtain the
-required byte count, allocates a `Buffer`, then decodes the filled UTF-16LE
-data. The managed key is closed in `finally`; no registry values are changed.
+`HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion` using the
+generated `HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, and
+`WIN32_ERROR.ERROR_SUCCESS` constants and reads `ProductName`. It first passes
+`null` to obtain the required byte count, allocates a `Buffer`, then decodes the
+filled UTF-16LE data. The managed key is closed deterministically in `finally`
+for Node.js 18+ compatibility (`DynWin32Resource` also implements
+`[Symbol.dispose]()` for `using` in TypeScript and Node.js 24+); no registry
+values are changed.
 
 Example output:
 
@@ -126,9 +139,9 @@ Windows 10 on a Windows 11 installation.
 ### Asynchronous file round trip
 
 `npm run overlapped-file` creates a uniquely named file in the system temporary
-directory with `FILE_FLAG_OVERLAPPED`. It writes and reads the same bytes at
-offset `0n`, checks the transferred byte counts and payload, then closes the
-handle and removes the file in `finally`.
+directory with `FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED`. It writes and
+reads the same bytes at offset `0n`, checks the transferred byte counts and
+payload, then closes the handle and removes the file in `finally`.
 
 ```text
 Hello from OVERLAPPED Win32 I/O
@@ -139,6 +152,35 @@ operation. The generated helpers support cancellation through
 `AbortController.abort()`; cancellation and detached-buffer behavior are
 covered separately by the Win32 E2E runners.
 
+### Desktop scenarios (DPAPI, piped child stdout, and known folders)
+
+`npm run desktop-scenarios` runs three stock-Windows workflows in sequence:
+
+1. **DPAPI round-trip:** encrypts and decrypts a secret payload with optional
+   entropy via `cryptProtectData` / `cryptUnprotectData`, using
+   `createCryptIntegerBlob` and one-shot `takeCryptIntegerBlobData` (which frees
+   the native `LocalFree` buffer after copying bytes).
+2. **Piped child process stdout:** creates inheritable stdin/stdout anonymous
+   pipes with `createPipe`, marks the parent's ends non-inheritable with
+   `setHandleInformation` (`HANDLE_FLAGS.HANDLE_FLAG_INHERIT`, `0`) and closes
+   stdin's write end for clean EOF, borrows all three stdio handles into
+   `STARTUPINFOW` (`createStartupInfoW`), runs
+   `cmd.exe /d /c echo dynwinrt-win32-js` via `createProcessW`, captures stdout
+   with `peekNamedPipe`, and closes process, thread, and pipe handles in
+   `finally`.
+3. **`FreeWith` known folders:** queries `SHGetKnownFolderPath` for
+   `FOLDERID_Profile` and `FOLDERID_Desktop`; the generated wrapper immediately
+   decodes the returned `PWSTR*` and frees it with `CoTaskMemFree`.
+
+Illustrative output:
+
+```text
+DPAPI round-trip: protected 228 bytes, recovered "dynwinrt-win32-js-dpapi-secret"
+Piped child stdout: dynwinrt-win32-js
+Known folder (Profile): C:\Users\example
+Known folder (Desktop): C:\Users\example\Desktop
+```
+
 ## Common setup issues
 
 - Missing `generated` modules: run `generate.ps1` before an npm sample command.
@@ -146,3 +188,5 @@ covered separately by the Win32 E2E runners.
   `npm install` in this sample directory, using a matching Node.js architecture.
 - Metadata mismatch: use the pinned Win32Metadata version above rather than
   substituting the WinRT `Windows.winmd` file.
+- For additional metadata, apartment, architecture, manifest, or contract
+  diagnostics, see the [Troubleshooting guide](../../../docs/guides/troubleshooting.md).

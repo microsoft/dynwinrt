@@ -1750,8 +1750,10 @@ When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
 exposes each failed cleanup target and retained `DynWin32Resource`; call
 `err.retry_cleanup()` after resolving the native condition. See the
-[Flat Win32 contract architecture](../../docs/architecture/flat-win32-contracts.md)
-for coverage, subsystem retention, and ownership details.
+[Flat Win32 contract architecture](../../docs/architecture/flat-win32-contracts.md),
+the [Python Win32 + Classic COM desktop sample](../../samples/python/win32/README.md),
+and the [Troubleshooting guide](../../docs/guides/troubleshooting.md)
+for coverage, subsystem retention, ownership, and setup diagnostics.
 
 ## Develop
 
