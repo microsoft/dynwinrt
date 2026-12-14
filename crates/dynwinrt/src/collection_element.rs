@@ -286,24 +286,6 @@ impl EqFieldOp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FastSlotMatch {
-    ExactMatch,
-    DefinitelyNotEqual,
-    NeedsComResolution,
-}
-
-/// Result of a pure in-memory Phase-1 scan under a collection mutex.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FastMatchResult {
-    /// Definitive match found with zero COM calls.
-    Found(usize),
-    /// Definitely not present with zero COM calls.
-    NotFound,
-    /// Must resolve COM identities strictly outside the mutex before re-checking.
-    NeedsComResolution,
-}
-
 /// Immutable, metadata-compiled descriptor for one collection element type.
 ///
 /// Holds no `Arc<MetadataTable>`, allowing collections, snapshots, and iterators
@@ -674,47 +656,12 @@ impl ElementSpec {
         self.eq_fields.iter().all(|field| field.equal(left, right))
     }
 
-    /// Pure in-memory Phase-1 classification of two struct slots (zero COM calls).
-    unsafe fn bytes_fast_match(&self, left: &[u8], right: &[u8]) -> FastSlotMatch {
-        debug_assert_eq!(left.len(), self.layout.size());
-        debug_assert_eq!(right.len(), self.layout.size());
-        let mut needs_com = false;
-        for field in self.eq_fields.iter() {
-            if field.kind == EqFieldKind::ComPointer {
-                let left_raw = left
-                    .as_ptr()
-                    .add(field.offset)
-                    .cast::<*mut c_void>()
-                    .read_unaligned();
-                let right_raw = right
-                    .as_ptr()
-                    .add(field.offset)
-                    .cast::<*mut c_void>()
-                    .read_unaligned();
-                if left_raw == right_raw {
-                    continue;
-                }
-                if left_raw.is_null() || right_raw.is_null() {
-                    return FastSlotMatch::DefinitelyNotEqual;
-                }
-                needs_com = true;
-            } else if !field.equal_non_com(left, right) {
-                return FastSlotMatch::DefinitelyNotEqual;
-            }
-        }
-        if needs_com {
-            FastSlotMatch::NeedsComResolution
-        } else {
-            FastSlotMatch::ExactMatch
-        }
-    }
-
-    /// Pure in-memory struct comparison using pre-resolved `ComIdentitySlot`s
-    /// (zero COM vtable calls, safe while holding a collection mutex).
+    /// Pure in-memory struct comparison using pre-resolved `ComObjectIdentity`
+    /// entries (zero COM vtable calls, safe while holding a collection mutex).
     unsafe fn bytes_equal_with_identities(
         &self,
         left: &[u8],
-        left_ids: &[ComIdentitySlot],
+        left_ids: &[ComObjectIdentity],
         right: &[u8],
         right_ids: &[ComObjectIdentity],
     ) -> bool {
@@ -725,36 +672,7 @@ impl ElementSpec {
         let mut com_idx = 0usize;
         for field in self.eq_fields.iter() {
             let matched = if field.kind == EqFieldKind::ComPointer {
-                let eq = left_ids[com_idx].equal_resolved_in_memory(&right_ids[com_idx]);
-                com_idx += 1;
-                eq
-            } else {
-                field.equal_non_com(left, right)
-            };
-            if !matched {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Lock-free struct comparison for immutable views (`SingleThreadedVectorView`
-    /// / `SingleThreadedMapView`), resolving any `Unresolved` slot on demand.
-    unsafe fn bytes_equal_unlocked(
-        &self,
-        left: &[u8],
-        left_ids: &[ComIdentitySlot],
-        right: &[u8],
-        right_ids: &[ComObjectIdentity],
-    ) -> bool {
-        debug_assert_eq!(left.len(), self.layout.size());
-        debug_assert_eq!(right.len(), self.layout.size());
-        debug_assert_eq!(left_ids.len(), self.com_eq_offsets.len());
-        debug_assert_eq!(right_ids.len(), self.com_eq_offsets.len());
-        let mut com_idx = 0usize;
-        for field in self.eq_fields.iter() {
-            let matched = if field.kind == EqFieldKind::ComPointer {
-                let eq = left_ids[com_idx].equal_unlocked(&right_ids[com_idx]);
+                let eq = left_ids[com_idx].equal(&right_ids[com_idx]);
                 com_idx += 1;
                 eq
             } else {
@@ -2006,128 +1924,8 @@ impl ComObjectIdentity {
     }
 }
 
-/// One slot in `ElementStorage::com_identities`.
-///
-/// Newly stored non-null COM pointers start as `Unresolved(raw)` so writes and
-/// exact raw-pointer lookups incur zero `QueryInterface`/`Release` calls.
-/// Whenever canonical identity or boxed-string comparison is needed, unresolved
-/// entries are resolved strictly outside the collection mutex and upgraded in
-/// place to `Resolved(ComObjectIdentity)`.
-#[derive(Clone, Debug)]
-pub(crate) enum ComIdentitySlot {
-    Unresolved(usize),
-    Resolved(ComObjectIdentity),
-}
-
-impl ComIdentitySlot {
-    #[inline]
-    pub(crate) fn from_raw_unresolved(raw: usize) -> Self {
-        if raw == 0 {
-            Self::Resolved(ComObjectIdentity::NULL)
-        } else {
-            Self::Unresolved(raw)
-        }
-    }
-
-    pub(crate) fn try_clone(&self) -> std::result::Result<Self, HRESULT> {
-        match self {
-            Self::Unresolved(raw) => Ok(Self::Unresolved(*raw)),
-            Self::Resolved(id) => Ok(Self::Resolved(id.try_clone()?)),
-        }
-    }
-
-    /// Pure in-memory comparison under a collection mutex (never invokes COM).
-    #[inline]
-    pub(crate) fn equal_resolved_in_memory(&self, needle: &ComObjectIdentity) -> bool {
-        match self {
-            Self::Resolved(id) => id.equal(needle),
-            Self::Unresolved(raw) => *raw == needle.raw_ptr,
-        }
-    }
-
-    /// Lock-free comparison for immutable views (resolves `Unresolved` on demand).
-    #[inline]
-    pub(crate) unsafe fn equal_unlocked(&self, needle: &ComObjectIdentity) -> bool {
-        match self {
-            Self::Resolved(id) => id.equal(needle),
-            Self::Unresolved(raw) => {
-                if *raw == needle.raw_ptr {
-                    return true;
-                }
-                if *raw == 0 || needle.raw_ptr == 0 {
-                    return false;
-                }
-                ComObjectIdentity::resolve(*raw as *mut c_void).equal(needle)
-            }
-        }
-    }
-}
-
-/// Compact container for per-element `ComIdentitySlot`s (zero heap allocation
-/// for 0 or 1 COM equality fields).
-pub(crate) enum ComSlotBatch {
-    None,
-    One(ComIdentitySlot),
-    Many(Vec<ComIdentitySlot>),
-}
-
-impl ComSlotBatch {
-    unsafe fn from_borrowed_unresolved(
-        spec: &ElementSpec,
-        item: BorrowedItem,
-        track: bool,
-    ) -> std::result::Result<Self, HRESULT> {
-        let count = if track { spec.com_eq_field_count() } else { 0 };
-        if count == 0 {
-            return Ok(Self::None);
-        }
-        match (spec.is_libffi(), item) {
-            (false, BorrowedItem::Word(word)) => {
-                debug_assert_eq!(count, 1);
-                Ok(Self::One(ComIdentitySlot::from_raw_unresolved(word)))
-            }
-            (true, BorrowedItem::Bytes(ptr)) => {
-                if ptr.is_null() {
-                    return Err(E_POINTER);
-                }
-                if count == 1 {
-                    let raw = ptr
-                        .add(spec.com_eq_offsets[0])
-                        .cast::<*mut c_void>()
-                        .read_unaligned() as usize;
-                    Ok(Self::One(ComIdentitySlot::from_raw_unresolved(raw)))
-                } else {
-                    let mut slots = vec_with_capacity(count)?;
-                    for &offset in spec.com_eq_offsets.iter() {
-                        let raw = ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
-                        slots.push(ComIdentitySlot::from_raw_unresolved(raw));
-                    }
-                    Ok(Self::Many(slots))
-                }
-            }
-            _ => Err(E_UNEXPECTED),
-        }
-    }
-
-    fn from_resolved(ids: &ResolvedComIdentities) -> std::result::Result<Self, HRESULT> {
-        match ids {
-            ResolvedComIdentities::None => Ok(Self::None),
-            ResolvedComIdentities::One(id) => {
-                Ok(Self::One(ComIdentitySlot::Resolved(id.try_clone()?)))
-            }
-            ResolvedComIdentities::Many(list) => {
-                let mut slots = vec_with_capacity(list.len())?;
-                for id in list {
-                    slots.push(ComIdentitySlot::Resolved(id.try_clone()?));
-                }
-                Ok(Self::Many(slots))
-            }
-        }
-    }
-}
-
-/// Pre-resolved COM identities for a search needle (zero heap allocation for
-/// 0 or 1 COM equality fields).
+/// Pre-resolved COM identities for one element or search needle (zero heap
+/// allocation for 0 or 1 COM equality fields).
 pub(crate) enum ResolvedComIdentities {
     None,
     One(ComObjectIdentity),
@@ -2182,6 +1980,13 @@ impl ResolvedComIdentities {
     }
 }
 
+/// Borrowed view of a pre-resolved search needle for pure in-memory lookups.
+#[derive(Clone, Copy)]
+pub(crate) struct NeedleRef<'a> {
+    pub(crate) item: BorrowedItem,
+    pub(crate) com_identities: &'a [ComObjectIdentity],
+}
+
 /// Pre-resolved search needle constructed strictly outside collection mutexes
 /// so locked lookups perform only pure in-memory comparisons.
 pub(crate) struct ResolvedNeedle {
@@ -2200,21 +2005,34 @@ impl ResolvedNeedle {
             com_identities,
         })
     }
+
+    #[inline]
+    pub(crate) fn as_ref(&self) -> NeedleRef<'_> {
+        NeedleRef {
+            item: self.item,
+            com_identities: self.com_identities.as_slice(),
+        }
+    }
+
+    pub(crate) fn into_identities(self) -> ResolvedComIdentities {
+        self.com_identities
+    }
 }
 
-/// Displaced or removed element plus its sidecar identity slots, returned from
+/// Displaced or removed element plus its sidecar identities, returned from
 /// under a collection mutex so both COM `Release` and `HSTRING` teardown happen
 /// strictly after unlocking.
 pub(crate) struct DisplacedElement {
     _element: OwnedElement,
-    _identities: ComSlotBatch,
+    _identities: ResolvedComIdentities,
 }
 
 /// Pre-staged element prepared outside any collection mutex so all fallible
-/// HSTRING duplication and COM AddRef/rollback happen lock-free.
+/// HSTRING duplication, COM `AddRef`/rollback, and canonical COM identity
+/// resolution happen lock-free.
 pub(crate) struct StagedElement {
     payload: StagedPayload,
-    identities: ComSlotBatch,
+    identities: ResolvedComIdentities,
 }
 
 enum StagedPayload {
@@ -2223,24 +2041,23 @@ enum StagedPayload {
 }
 
 impl StagedElement {
+    /// Stage an element and eagerly resolve its COM equality identities
+    /// strictly outside any collection mutex.
     pub(crate) unsafe fn stage(
         spec: &ElementSpec,
         item: BorrowedItem,
     ) -> std::result::Result<Self, HRESULT> {
-        Self::stage_with_tracking(spec, item, true)
+        let mut staged = Self::stage_untracked(spec, item)?;
+        staged.resolve_identities(spec)?;
+        Ok(staged)
     }
 
+    /// Stage an element without resolving COM equality identities (used for
+    /// untracked `IMap` values, and for staging `IMap` keys before values so
+    /// value-staging failure rolls back the key without wasted `QueryInterface`).
     pub(crate) unsafe fn stage_untracked(
         spec: &ElementSpec,
         item: BorrowedItem,
-    ) -> std::result::Result<Self, HRESULT> {
-        Self::stage_with_tracking(spec, item, false)
-    }
-
-    unsafe fn stage_with_tracking(
-        spec: &ElementSpec,
-        item: BorrowedItem,
-        track_com_identities: bool,
     ) -> std::result::Result<Self, HRESULT> {
         if spec.is_libffi() && spec.is_pod() {
             let BorrowedItem::Bytes(ptr) = item else {
@@ -2248,19 +2065,18 @@ impl StagedElement {
             };
             return Ok(Self {
                 payload: StagedPayload::PodBytes(ptr),
-                identities: ComSlotBatch::None,
+                identities: ResolvedComIdentities::None,
             });
         }
-        let identities = ComSlotBatch::from_borrowed_unresolved(spec, item, track_com_identities)?;
         let owned = OwnedElement::from_abi(spec, item)?;
         Ok(Self {
             payload: StagedPayload::Owned(owned),
-            identities,
+            identities: ResolvedComIdentities::None,
         })
     }
 
-    /// Borrow the owned staged payload for lock-free COM identity resolution
-    /// (safe because `self` already owns a `+1` ref on every COM field).
+    /// Borrow the owned staged payload (safe because `self` owns a `+1` ref on
+    /// every COM field).
     pub(crate) fn as_borrowed(&self) -> BorrowedItem {
         match &self.payload {
             StagedPayload::PodBytes(ptr) => BorrowedItem::Bytes(*ptr),
@@ -2274,14 +2090,23 @@ impl StagedElement {
         }
     }
 
-    /// Upgrade staged `Unresolved` identity slots with an already-resolved
-    /// [`ResolvedNeedle`] strictly outside or before committing a new entry.
-    pub(crate) fn set_resolved_identities(
+    /// Eagerly resolve COM identities for `self` strictly outside any mutex.
+    pub(crate) unsafe fn resolve_identities(
         &mut self,
-        needle: &ResolvedNeedle,
+        spec: &ElementSpec,
     ) -> std::result::Result<(), HRESULT> {
-        self.identities = ComSlotBatch::from_resolved(&needle.com_identities)?;
+        self.identities = ResolvedComIdentities::resolve_borrowed(spec, self.as_borrowed())?;
         Ok(())
+    }
+
+    /// Borrow `self` as a pre-resolved [`NeedleRef`] without cloning any
+    /// `HSTRING` payloads.
+    #[inline]
+    pub(crate) fn as_needle_ref(&self) -> NeedleRef<'_> {
+        NeedleRef {
+            item: self.as_borrowed(),
+            com_identities: self.identities.as_slice(),
+        }
     }
 }
 
@@ -2290,7 +2115,7 @@ impl StagedElement {
 /// lock is infallible and performs zero drops or allocations.
 pub(crate) struct RemovalSlot {
     aligned: Option<AlignedElementBuffer>,
-    identities: Vec<ComIdentitySlot>,
+    identities: Vec<ComObjectIdentity>,
 }
 
 impl RemovalSlot {
@@ -2349,12 +2174,12 @@ impl Drop for StorageBuffer {
 
 /// Unified collection storage: `Vec<usize>` fast path for `WordFastPath`
 /// elements and contiguous `AlignedElementBuffer` for `LibffiByValue` elements,
-/// paired with a flat parallel `com_identities` sidecar (empty whenever
-/// `spec.com_eq_field_count() == 0` or untracked) so locked lookups perform
-/// only pure in-memory comparisons with zero COM callbacks.
+/// paired with a flat parallel `com_identities` sidecar of eagerly pre-resolved
+/// `ComObjectIdentity` entries (empty whenever `spec.com_eq_field_count() == 0`
+/// or untracked) so locked lookups perform only pure in-memory comparisons.
 pub(crate) struct ElementStorage {
     buffer: StorageBuffer,
-    com_identities: Vec<ComIdentitySlot>,
+    com_identities: Vec<ComObjectIdentity>,
     track_com_identities: bool,
 }
 
@@ -2418,9 +2243,9 @@ impl ElementStorage {
         let mut items = Vec::with_capacity(objects.len());
         let mut com_identities = Vec::with_capacity(objects.len());
         for obj in objects {
-            let raw = obj.into_raw() as usize;
-            items.push(raw);
-            com_identities.push(ComIdentitySlot::from_raw_unresolved(raw));
+            let id = unsafe { ComObjectIdentity::resolve(obj.as_raw()) };
+            items.push(obj.into_raw() as usize);
+            com_identities.push(id);
         }
         Self {
             buffer: StorageBuffer::Words {
@@ -2510,24 +2335,21 @@ impl ElementStorage {
         &mut self,
         input: ValidatedInput<'_>,
     ) -> std::result::Result<(), HRESULT> {
-        self.push_validated_with_identities(input, None)
+        let com_count = self.effective_com_eq_count();
+        let identities = if com_count == 0 {
+            ResolvedComIdentities::None
+        } else {
+            unsafe { ResolvedComIdentities::resolve_borrowed(self.spec(), input.as_borrowed())? }
+        };
+        self.push_validated_with_identities(input, identities)
     }
 
     pub(crate) fn push_validated_with_identities(
         &mut self,
         input: ValidatedInput<'_>,
-        resolved: Option<&ResolvedNeedle>,
+        identities: ResolvedComIdentities,
     ) -> std::result::Result<(), HRESULT> {
         let com_count = self.effective_com_eq_count();
-        let batch = if com_count == 0 {
-            ComSlotBatch::None
-        } else if let Some(needle) = resolved {
-            ComSlotBatch::from_resolved(&needle.com_identities)?
-        } else {
-            unsafe {
-                ComSlotBatch::from_borrowed_unresolved(self.spec(), input.as_borrowed(), true)?
-            }
-        };
         if com_count > 0 {
             self.com_identities
                 .try_reserve(com_count)
@@ -2545,7 +2367,7 @@ impl ElementStorage {
                 buf.push_from_abi(input.as_byte_ptr())?;
             },
         }
-        self.push_identity_batch_reserved(batch);
+        self.push_identity_batch_reserved(identities);
         debug_assert_eq!(self.com_identities.len(), self.len() * com_count);
         Ok(())
     }
@@ -2557,11 +2379,9 @@ impl ElementStorage {
     ) -> std::result::Result<DisplacedElement, HRESULT> {
         let com_count = self.effective_com_eq_count();
         let batch = if com_count == 0 {
-            ComSlotBatch::None
+            ResolvedComIdentities::None
         } else {
-            unsafe {
-                ComSlotBatch::from_borrowed_unresolved(self.spec(), input.as_borrowed(), true)?
-            }
+            unsafe { ResolvedComIdentities::resolve_borrowed(self.spec(), input.as_borrowed())? }
         };
         let displaced_element = match (&mut self.buffer, input) {
             (StorageBuffer::Words { items, spec }, input) => {
@@ -2583,26 +2403,26 @@ impl ElementStorage {
         })
     }
 
-    fn push_identity_batch_reserved(&mut self, batch: ComSlotBatch) {
+    fn push_identity_batch_reserved(&mut self, batch: ResolvedComIdentities) {
         match batch {
-            ComSlotBatch::None => {}
-            ComSlotBatch::One(slot) => self.com_identities.push(slot),
-            ComSlotBatch::Many(slots) => self.com_identities.extend(slots),
+            ResolvedComIdentities::None => {}
+            ResolvedComIdentities::One(id) => self.com_identities.push(id),
+            ResolvedComIdentities::Many(ids) => self.com_identities.extend(ids),
         }
     }
 
-    fn insert_identity_batch_reserved(&mut self, index: usize, batch: ComSlotBatch) {
+    fn insert_identity_batch_reserved(&mut self, index: usize, batch: ResolvedComIdentities) {
         let count = self.effective_com_eq_count();
         match batch {
-            ComSlotBatch::None => {}
-            ComSlotBatch::One(slot) => {
+            ResolvedComIdentities::None => {}
+            ResolvedComIdentities::One(id) => {
                 debug_assert_eq!(count, 1);
-                self.com_identities.insert(index, slot);
+                self.com_identities.insert(index, id);
             }
-            ComSlotBatch::Many(slots) => {
-                debug_assert_eq!(slots.len(), count);
+            ResolvedComIdentities::Many(ids) => {
+                debug_assert_eq!(ids.len(), count);
                 let pos = index * count;
-                self.com_identities.splice(pos..pos, slots);
+                self.com_identities.splice(pos..pos, ids);
             }
         }
     }
@@ -2610,23 +2430,23 @@ impl ElementStorage {
     fn replace_identity_batch_infallible(
         &mut self,
         index: usize,
-        batch: ComSlotBatch,
-    ) -> ComSlotBatch {
+        batch: ResolvedComIdentities,
+    ) -> ResolvedComIdentities {
         let count = self.effective_com_eq_count();
         match batch {
-            ComSlotBatch::None => ComSlotBatch::None,
-            ComSlotBatch::One(slot) => {
+            ResolvedComIdentities::None => ResolvedComIdentities::None,
+            ResolvedComIdentities::One(id) => {
                 debug_assert_eq!(count, 1);
-                let old = std::mem::replace(&mut self.com_identities[index], slot);
-                ComSlotBatch::One(old)
+                let old = std::mem::replace(&mut self.com_identities[index], id);
+                ResolvedComIdentities::One(old)
             }
-            ComSlotBatch::Many(mut slots) => {
-                debug_assert_eq!(slots.len(), count);
+            ResolvedComIdentities::Many(mut ids) => {
+                debug_assert_eq!(ids.len(), count);
                 let base = index * count;
-                for (offset, incoming) in slots.iter_mut().enumerate() {
+                for (offset, incoming) in ids.iter_mut().enumerate() {
                     std::mem::swap(&mut self.com_identities[base + offset], incoming);
                 }
-                ComSlotBatch::Many(slots)
+                ResolvedComIdentities::Many(ids)
             }
         }
     }
@@ -2730,14 +2550,14 @@ impl ElementStorage {
         };
         let count = self.effective_com_eq_count();
         let identities = if count == 0 {
-            ComSlotBatch::None
+            ResolvedComIdentities::None
         } else if count == 1 {
-            ComSlotBatch::One(self.com_identities.remove(index))
+            ResolvedComIdentities::One(self.com_identities.remove(index))
         } else {
             let start = index * count;
             slot.identities
                 .extend(self.com_identities.drain(start..start + count));
-            ComSlotBatch::Many(slot.identities)
+            ResolvedComIdentities::Many(slot.identities)
         };
         debug_assert_eq!(self.com_identities.len(), self.len() * count);
         DisplacedElement {
@@ -2856,9 +2676,8 @@ impl ElementStorage {
                 for i in 0..buf.len() {
                     let slot_ptr = buf.slot_ptr(i);
                     for &offset in buf.spec.com_eq_offsets.iter() {
-                        let raw =
-                            slot_ptr.add(offset).cast::<*mut c_void>().read_unaligned() as usize;
-                        com_identities.push(ComIdentitySlot::from_raw_unresolved(raw));
+                        let raw = slot_ptr.add(offset).cast::<*mut c_void>().read_unaligned();
+                        com_identities.push(ComObjectIdentity::resolve(raw));
                     }
                 }
             }
@@ -2897,7 +2716,7 @@ impl ElementStorage {
                 items.push(stored);
             }
             if com_count > 0 {
-                com_identities.push(ComIdentitySlot::from_raw_unresolved(stored));
+                com_identities.push(ComObjectIdentity::resolve(stored as *mut c_void));
             }
         }
         Ok(Self {
@@ -2951,178 +2770,19 @@ impl ElementStorage {
         }
     }
 
-    /// Pure in-memory Phase-1 lookup safe to call while holding a collection mutex.
-    ///
-    /// Returns [`FastMatchResult::Found`] or [`FastMatchResult::NotFound`] when
-    /// exact non-COM/raw-pointer comparison is definitive, or
-    /// [`FastMatchResult::NeedsComResolution`] when COM identity resolution must
-    /// run strictly outside the mutex.
-    pub(crate) unsafe fn fast_match(
-        &self,
-        needle: BorrowedItem,
-        unique_keys: bool,
-    ) -> FastMatchResult {
-        if self.is_empty() {
-            return FastMatchResult::NotFound;
-        }
-        match (&self.buffer, needle) {
-            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
-                if !spec.is_object() {
-                    return match items
-                        .iter()
-                        .position(|&stored| spec.words_equal(stored, word))
-                    {
-                        Some(pos) => FastMatchResult::Found(pos),
-                        None => FastMatchResult::NotFound,
-                    };
-                }
-                if word == 0 {
-                    return match items.iter().position(|&stored| stored == 0) {
-                        Some(pos) => FastMatchResult::Found(pos),
-                        None => FastMatchResult::NotFound,
-                    };
-                }
-                if unique_keys {
-                    let mut saw_non_null = false;
-                    for (i, &stored) in items.iter().enumerate() {
-                        if stored == word {
-                            return FastMatchResult::Found(i);
-                        }
-                        if stored != 0 {
-                            saw_non_null = true;
-                        }
-                    }
-                    if saw_non_null {
-                        FastMatchResult::NeedsComResolution
-                    } else {
-                        FastMatchResult::NotFound
-                    }
-                } else {
-                    for (i, &stored) in items.iter().enumerate() {
-                        if stored == word {
-                            return FastMatchResult::Found(i);
-                        }
-                        if stored != 0 {
-                            return FastMatchResult::NeedsComResolution;
-                        }
-                    }
-                    FastMatchResult::NotFound
-                }
-            }
-            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
-                if buf.spec.com_eq_field_count() == 0 {
-                    return match buf.position(ptr) {
-                        Some(pos) => FastMatchResult::Found(pos),
-                        None => FastMatchResult::NotFound,
-                    };
-                }
-                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
-                let mut saw_candidate = false;
-                for i in 0..buf.len() {
-                    match buf.spec.bytes_fast_match(buf.as_slice(i), needle_slice) {
-                        FastSlotMatch::ExactMatch => {
-                            if unique_keys || !saw_candidate {
-                                return FastMatchResult::Found(i);
-                            }
-                        }
-                        FastSlotMatch::DefinitelyNotEqual => {}
-                        FastSlotMatch::NeedsComResolution => {
-                            if !unique_keys {
-                                return FastMatchResult::NeedsComResolution;
-                            }
-                            saw_candidate = true;
-                        }
-                    }
-                }
-                if saw_candidate {
-                    FastMatchResult::NeedsComResolution
-                } else {
-                    FastMatchResult::NotFound
-                }
-            }
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage::fast_match"),
-        }
-    }
-
-    /// Collect owned `IUnknown` clones for any currently `Unresolved` non-null
-    /// COM pointers not yet present in `already_resolved`.
-    ///
-    /// Reserves capacity before calling `AddRef` on any pointer so OOM never
-    /// drops an `IUnknown` while holding a collection mutex.
-    pub(crate) unsafe fn collect_unresolved_com_refs(
-        &self,
-        already_resolved: &[ComObjectIdentity],
-    ) -> std::result::Result<Vec<IUnknown>, HRESULT> {
-        let mut needed = 0usize;
-        for slot in &self.com_identities {
-            if let ComIdentitySlot::Unresolved(raw) = *slot
-                && raw != 0
-                && !already_resolved.iter().any(|id| id.raw_ptr == raw)
-            {
-                needed += 1;
-            }
-        }
-        if needed == 0 {
-            return Ok(Vec::new());
-        }
-        let mut refs: Vec<IUnknown> = vec_with_capacity(needed)?;
-        for slot in &self.com_identities {
-            if let ComIdentitySlot::Unresolved(raw) = *slot
-                && raw != 0
-                && !already_resolved.iter().any(|id| id.raw_ptr == raw)
-                && !refs
-                    .iter()
-                    .any(|existing| existing.as_raw() as usize == raw)
-            {
-                let ptr = raw as *mut c_void;
-                if let Some(borrowed) = IUnknown::from_raw_borrowed(&ptr) {
-                    refs.push(borrowed.clone());
-                }
-            }
-        }
-        Ok(refs)
-    }
-
-    /// Upgrade any `Unresolved` sidecar slots matching `resolved` (pure in-memory
-    /// + `WindowsDuplicateString`; never invokes COM `QueryInterface` or `Release`).
-    pub(crate) fn apply_resolved_identities(
-        &mut self,
-        resolved: &[ComObjectIdentity],
-    ) -> std::result::Result<(), HRESULT> {
-        if resolved.is_empty() {
-            return Ok(());
-        }
-        for slot in &mut self.com_identities {
-            if let ComIdentitySlot::Unresolved(raw) = *slot
-                && let Some(found) = resolved.iter().find(|id| id.raw_ptr == raw)
-            {
-                *slot = ComIdentitySlot::Resolved(found.try_clone()?);
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn has_unresolved_identities(&self) -> bool {
-        self.com_identities
-            .iter()
-            .any(|slot| matches!(slot, ComIdentitySlot::Unresolved(raw) if *raw != 0))
-    }
-
-    /// Pure in-memory lookup using pre-resolved sidecar identities and a
-    /// pre-resolved [`ResolvedNeedle`] (zero COM vtable calls, lock-safe).
-    pub(crate) unsafe fn position_resolved(&self, needle: &ResolvedNeedle) -> Option<usize> {
-        debug_assert!(!self.has_unresolved_identities());
+    /// Pure in-memory lookup using eagerly pre-resolved sidecar identities and
+    /// a pre-resolved [`NeedleRef`] (zero COM vtable calls, lock-safe).
+    pub(crate) unsafe fn position(&self, needle: NeedleRef<'_>) -> Option<usize> {
         match (&self.buffer, needle.item) {
             (StorageBuffer::Words { items, spec }, BorrowedItem::Word(word)) => {
                 if spec.is_object() {
-                    let ResolvedComIdentities::One(needle_id) = &needle.com_identities else {
+                    let [needle_id] = needle.com_identities else {
                         return None;
                     };
                     debug_assert_eq!(self.com_identities.len(), items.len());
                     self.com_identities
                         .iter()
-                        .position(|stored| stored.equal_resolved_in_memory(needle_id))
+                        .position(|stored| stored.equal(needle_id))
                 } else {
                     items
                         .iter()
@@ -3135,8 +2795,7 @@ impl ElementStorage {
                     return buf.position(ptr);
                 }
                 let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
-                let needle_ids = needle.com_identities.as_slice();
-                if needle_ids.len() != count {
+                if needle.com_identities.len() != count {
                     return None;
                 }
                 for i in 0..buf.len() {
@@ -3145,88 +2804,15 @@ impl ElementStorage {
                         buf.as_slice(i),
                         stored_ids,
                         needle_slice,
-                        needle_ids,
+                        needle.com_identities,
                     ) {
                         return Some(i);
                     }
                 }
                 None
             }
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage::position_resolved"),
+            _ => unreachable!("mismatched BorrowedItem for ElementStorage::position"),
         }
-    }
-
-    /// Lock-free search for immutable snapshot views (`SingleThreadedVectorView`
-    /// and `SingleThreadedMapView`), which hold no mutex.
-    pub(crate) unsafe fn position_unlocked(
-        &self,
-        needle: BorrowedItem,
-        unique_keys: bool,
-    ) -> std::result::Result<Option<usize>, HRESULT> {
-        match self.fast_match(needle, unique_keys) {
-            FastMatchResult::Found(pos) => return Ok(Some(pos)),
-            FastMatchResult::NotFound => return Ok(None),
-            FastMatchResult::NeedsComResolution => {}
-        }
-        let resolved = ResolvedNeedle::resolve(self.spec(), needle)?;
-        match (&self.buffer, needle) {
-            (StorageBuffer::Words { items, spec }, BorrowedItem::Word(_)) => {
-                debug_assert!(spec.is_object());
-                let ResolvedComIdentities::One(needle_id) = &resolved.com_identities else {
-                    return Ok(None);
-                };
-                debug_assert_eq!(self.com_identities.len(), items.len());
-                Ok(self
-                    .com_identities
-                    .iter()
-                    .position(|stored| stored.equal_unlocked(needle_id)))
-            }
-            (StorageBuffer::Aligned(buf), BorrowedItem::Bytes(ptr)) => {
-                let count = self.effective_com_eq_count();
-                let needle_slice = std::slice::from_raw_parts(ptr, buf.stride());
-                let needle_ids = resolved.com_identities.as_slice();
-                if needle_ids.len() != count {
-                    return Ok(None);
-                }
-                for i in 0..buf.len() {
-                    let stored_ids = &self.com_identities[i * count..(i + 1) * count];
-                    if buf.spec.bytes_equal_unlocked(
-                        buf.as_slice(i),
-                        stored_ids,
-                        needle_slice,
-                        needle_ids,
-                    ) {
-                        return Ok(Some(i));
-                    }
-                }
-                Ok(None)
-            }
-            _ => unreachable!("mismatched BorrowedItem for ElementStorage::position_unlocked"),
-        }
-    }
-
-    /// Single-owner search used during `create_map_from_values` construction
-    /// (before publication, no mutex held). Upgrades any `Unresolved` slots in
-    /// place and returns the resolved needle if COM resolution ran so the caller
-    /// can insert it already resolved.
-    pub(crate) unsafe fn position_unlocked_mut(
-        &mut self,
-        needle: BorrowedItem,
-        unique_keys: bool,
-    ) -> std::result::Result<(Option<usize>, Option<ResolvedNeedle>), HRESULT> {
-        match self.fast_match(needle, unique_keys) {
-            FastMatchResult::Found(pos) => return Ok((Some(pos), None)),
-            FastMatchResult::NotFound => return Ok((None, None)),
-            FastMatchResult::NeedsComResolution => {}
-        }
-        let resolved_needle = ResolvedNeedle::resolve(self.spec(), needle)?;
-        for slot in &mut self.com_identities {
-            if let ComIdentitySlot::Unresolved(raw) = *slot {
-                *slot = ComIdentitySlot::Resolved(ComObjectIdentity::resolve(raw as *mut c_void));
-            }
-        }
-        let pos = self.position_resolved(&resolved_needle);
-        Ok((pos, Some(resolved_needle)))
     }
 
     pub(crate) fn supports_map_hash_index(&self) -> bool {
@@ -3279,7 +2865,8 @@ impl ElementStorage {
 
     #[cfg(test)]
     pub(crate) unsafe fn find_map_key(&self, needle: BorrowedItem) -> Option<usize> {
-        self.position_unlocked(needle, true).ok().flatten()
+        let resolved = ResolvedNeedle::resolve(self.spec(), needle).ok()?;
+        self.position(resolved.as_ref())
     }
 }
 
@@ -3330,51 +2917,6 @@ unsafe fn boxed_hstring(raw: *mut c_void) -> Option<HSTRING> {
         return None;
     }
     Some(std::mem::transmute::<*mut c_void, HSTRING>(hstr_raw))
-}
-
-const MAX_COM_RESOLUTION_RETRIES: usize = 64;
-
-/// Resolve any `Unresolved` COM identities in a mutex-guarded `ElementStorage`
-/// strictly outside `mutex`, then invoke `finish` under `mutex` once all stored
-/// COM identities are resolved so `finish` performs zero COM callbacks under lock.
-///
-/// Any COM-bearing values produced or retained by `finish` should be returned in
-/// `R` so the caller drops them after `mutex` is released.
-pub(crate) unsafe fn with_resolved_com_storage<T, R>(
-    mutex: &std::sync::Mutex<T>,
-    storage: impl Fn(&T) -> &ElementStorage,
-    storage_mut: impl Fn(&mut T) -> &mut ElementStorage,
-    resolved_needle: &ResolvedNeedle,
-    finish: impl FnOnce(&mut T, &ResolvedNeedle) -> std::result::Result<R, HRESULT>,
-) -> std::result::Result<R, HRESULT> {
-    let mut resolved_cache: Vec<ComObjectIdentity> = Vec::new();
-    for _ in 0..MAX_COM_RESOLUTION_RETRIES {
-        let step = {
-            let mut guard = match mutex.lock() {
-                Ok(guard) => guard,
-                Err(_) => return Err(crate::com_helpers::E_FAIL),
-            };
-            let store = storage_mut(&mut guard);
-            match store.apply_resolved_identities(&resolved_cache) {
-                Ok(()) if !store.has_unresolved_identities() => {
-                    return finish(&mut guard, resolved_needle);
-                }
-                Ok(()) => storage(&guard).collect_unresolved_com_refs(&resolved_cache),
-                Err(hr) => Err(hr),
-            }
-        };
-        let unresolved = step?;
-        if !unresolved.is_empty() {
-            resolved_cache
-                .try_reserve(unresolved.len())
-                .map_err(|_| E_OUTOFMEMORY)?;
-            for obj in &unresolved {
-                resolved_cache.push(ComObjectIdentity::resolve(obj.as_raw()));
-            }
-        }
-        drop(unresolved);
-    }
-    Err(crate::com_helpers::E_FAIL)
 }
 
 /// Canonical WinRT collection equality for COM interface / `Object` (`IInspectable`)

@@ -16,8 +16,8 @@ use std::sync::{
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::collection_element::{
-    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, FastMatchResult, RemovalSlot,
-    ResolvedNeedle, StagedElement, with_resolved_com_storage,
+    BorrowedItem, ElementPlan, ElementSpec, ElementStorage, RemovalSlot, ResolvedNeedle,
+    StagedElement,
 };
 use crate::collection_vtables::VectorVtables;
 use crate::com_helpers::{E_BOUNDS, E_FAIL, E_NOTIMPL, E_POINTER, IInspectableVtbl, S_OK};
@@ -345,28 +345,14 @@ impl SingleThreadedVector {
         this: *mut c_void,
         needle: BorrowedItem,
     ) -> std::result::Result<Option<usize>, HRESULT> {
-        {
-            let items = match self.items.lock() {
-                Ok(items) => items,
-                Err(_) => return Err(E_FAIL),
-            };
-            match items.fast_match(needle, false) {
-                FastMatchResult::Found(pos) => return Ok(Some(pos)),
-                FastMatchResult::NotFound => return Ok(None),
-                FastMatchResult::NeedsComResolution => {}
-            }
-        }
-        let Some(_keep_alive) = Self::retain_mutation(this) else {
-            return Err(E_POINTER);
+        let _keep_alive = if self.spec.com_eq_field_count() > 0 {
+            Some(Self::retain_mutation(this).ok_or(E_POINTER)?)
+        } else {
+            None
         };
-        let resolved_needle = ResolvedNeedle::resolve(&self.spec, needle)?;
-        with_resolved_com_storage(
-            &self.items,
-            |items| items,
-            |items| items,
-            &resolved_needle,
-            |items, resolved| Ok(items.position_resolved(resolved)),
-        )
+        let resolved = ResolvedNeedle::resolve(&self.spec, needle)?;
+        let items = self.items.lock().map_err(|_| E_FAIL)?;
+        Ok(items.position(resolved.as_ref()))
     }
 
     fn notify_changed(&self, collection_change: i32, index: u32) -> HRESULT {
@@ -1033,19 +1019,18 @@ impl SingleThreadedVectorView {
         } else {
             None
         };
-        match me.items.position_unlocked(needle, false) {
-            Ok(Some(pos)) => {
-                *index = pos as u32;
-                *found = true;
-                S_OK
-            }
-            Ok(None) => {
-                *index = 0;
-                *found = false;
-                S_OK
-            }
-            Err(hr) => hr,
+        let resolved = match ResolvedNeedle::resolve(&me.spec, needle) {
+            Ok(resolved) => resolved,
+            Err(hr) => return hr,
+        };
+        if let Some(pos) = me.items.position(resolved.as_ref()) {
+            *index = pos as u32;
+            *found = true;
+        } else {
+            *index = 0;
+            *found = false;
         }
+        S_OK
     }
 
     unsafe extern "system" fn get_many(
@@ -3093,7 +3078,84 @@ mod tests {
             );
             assert_eq!((found, idx), (false, 0));
 
+            // 3. Reentrant mutation during Append / IndexOf (remove old entry + append new entry
+            //    from inside QueryInterface) must never deadlock or poison identities.
+            let mut_vec_raw =
+                create_vector_from_values(&[], &table.object(), iids.clone()).unwrap();
+            let mut mut_vec_ptr = std::ptr::null_mut();
+            unsafe { mut_vec_raw.query(&iids.vector, &mut mut_vec_ptr) }
+                .ok()
+                .unwrap();
+            let mut_vec_guard = unsafe { IUnknown::from_raw(mut_vec_ptr) };
+            let mut_vec_vtbl = unsafe { &**(mut_vec_ptr as *const *const VectorVtbl) };
+
+            let stale = windows::Foundation::PropertyValue::CreateString(windows_core::h!("alpha"))
+                .unwrap();
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.append)(mut_vec_ptr, stale.as_raw()) },
+                S_OK
+            );
+            drop(stale); // Vector holds the sole reference so RemoveAt(0) frees it.
+
+            let mut_vec_addr = mut_vec_ptr as usize;
+            let mutated_once = Arc::new(AtomicBool::new(false));
+            let mutated_once_cb = mutated_once.clone();
+            let (mut_primary, mut_secondary) = ReentrantDualCom::create(move || {
+                if mutated_once_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let p = mut_vec_addr as *mut c_void;
+                let vt = unsafe { &**(p as *const *const VectorVtbl) };
+                assert_eq!(unsafe { (vt.remove_at)(p, 0) }, S_OK);
+                let fresh =
+                    windows::Foundation::PropertyValue::CreateString(windows_core::h!("beta"))
+                        .unwrap();
+                assert_eq!(unsafe { (vt.append)(p, fresh.as_raw()) }, S_OK);
+            });
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.append)(mut_vec_ptr, mut_primary.as_raw()) },
+                S_OK
+            );
+            assert!(mutated_once.load(Ordering::SeqCst));
+
+            let mut mut_size = 0u32;
+            assert_eq!(
+                unsafe { (mut_vec_vtbl.get_size)(mut_vec_ptr, &mut mut_size) },
+                S_OK
+            );
+            assert_eq!(mut_size, 2);
+
+            let check_alpha =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("alpha"))
+                    .unwrap();
+            let check_beta =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("beta")).unwrap();
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, check_alpha.as_raw(), &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (false, 0));
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, check_beta.as_raw(), &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 0));
+            assert_eq!(
+                unsafe {
+                    (mut_vec_vtbl.index_of)(mut_vec_ptr, mut_secondary, &mut idx, &mut found)
+                },
+                S_OK
+            );
+            assert_eq!((found, idx), (true, 1));
+
             drop((
+                mut_primary,
+                mut_vec_guard,
+                mut_vec_raw,
                 sobj_primary,
                 svec_guard,
                 svec_raw,

@@ -1909,7 +1909,8 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
         let _ = unsafe { IUnknown::from_raw(iter_iface) };
     }
 
-    // Out-of-bounds SetAt/InsertAt stage outside lock and drop unused staged element outside lock.
+    // Out-of-bounds SetAt/InsertAt stage outside lock (each resolves canonical
+    // IUnknown identity + drops unused staged element outside lock = 2 releases each).
     let before = vec_reentered.load(Ordering::SeqCst);
     assert_eq!(
         unsafe { set_at(vec_ptr, 99, std::ptr::read(&item0)) },
@@ -1919,16 +1920,18 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
         unsafe { insert_at(vec_ptr, 99, std::ptr::read(&item0)) },
         E_BOUNDS
     );
-    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 2);
+    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 4);
 
-    // Mutators that drop displaced/removed/cleared elements must release outside lock.
+    // Mutators release temporary canonical-IUnknown refs and displaced/removed/cleared
+    // elements strictly outside lock: set_at (1 QI + 1 displaced), remove_at (1),
+    // append (1 QI), remove_at_end (1), clear (1) = 6 releases.
     let before = vec_reentered.load(Ordering::SeqCst);
     assert_eq!(unsafe { set_at(vec_ptr, 0, std::ptr::read(&item1)) }, S_OK);
     assert_eq!(unsafe { (vec_vtbl.remove_at)(vec_ptr, 0) }, S_OK);
     assert_eq!(unsafe { append(vec_ptr, std::ptr::read(&item0)) }, S_OK);
     assert_eq!(unsafe { (vec_vtbl.remove_at_end)(vec_ptr) }, S_OK);
     assert_eq!(unsafe { (vec_vtbl.clear)(vec_ptr) }, S_OK);
-    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 4);
+    assert_eq!(vec_reentered.load(Ordering::SeqCst), before + 6);
 
     // Cleanly drop borrowed item0/item1 HSTRINGs (obj field is borrowed from vec_hook).
     drop(ManuallyDrop::into_inner(item0).text);
@@ -2061,7 +2064,8 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
         assert_eq!(map_reentered.load(Ordering::SeqCst), before + 1);
     }
 
-    // Replace existing key drops both displaced value and unused staged key outside lock.
+    // Replace existing key resolves canonical key identity (+1 temp release) and
+    // drops both displaced value and unused staged key strictly outside lock.
     {
         let before = map_reentered.load(Ordering::SeqCst);
         let mut rep = false;
@@ -2077,17 +2081,18 @@ fn reentrant_release_never_deadlocks_across_vector_and_map_operations_and_rollba
             S_OK
         );
         assert!(rep);
-        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 3);
     }
 
-    // Remove drops key and value outside lock.
+    // Remove resolves search needle canonical identity (+1 temp release) and drops
+    // removed key and value strictly outside lock.
     {
         let before = map_reentered.load(Ordering::SeqCst);
         assert_eq!(
             unsafe { (map_vtbl.remove)(map_ptr, map_key_hook.as_raw()) },
             S_OK
         );
-        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 2);
+        assert_eq!(map_reentered.load(Ordering::SeqCst), before + 3);
     }
 
     // Re-insert and Clear drops key and value outside lock.

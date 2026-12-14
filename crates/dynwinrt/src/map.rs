@@ -12,9 +12,8 @@ use std::sync::{Arc, Mutex};
 use windows_core::{GUID, HRESULT, IUnknown, Interface};
 
 use crate::collection_element::{
-    BorrowedItem, DisplacedElement, ElementPlan, ElementSpec, ElementStorage, FastMatchResult,
+    BorrowedItem, DisplacedElement, ElementPlan, ElementSpec, ElementStorage, NeedleRef,
     OwnedElement, RemovalSlot, ResolvedNeedle, StagedElement, vec_with_capacity,
-    with_resolved_com_storage,
 };
 use crate::collection_vtables::MapVtables;
 use crate::com_helpers::{E_BOUNDS, E_FAIL, E_POINTER, IInspectableVtbl, S_OK};
@@ -261,39 +260,13 @@ impl MapEntries {
         self.keys.len()
     }
 
+    /// Pure in-memory key lookup (zero COM callbacks, lock-safe).
     #[inline]
-    unsafe fn find_key_fast(&self, needle: BorrowedItem) -> FastMatchResult {
+    unsafe fn find_key(&self, needle: NeedleRef<'_>) -> Option<usize> {
         if let Some(index) = &self.key_index {
-            match index.find(&self.keys, needle) {
-                Some(i) => FastMatchResult::Found(i),
-                None => FastMatchResult::NotFound,
-            }
+            index.find(&self.keys, needle.item)
         } else {
-            self.keys.fast_match(needle, true)
-        }
-    }
-
-    #[inline]
-    unsafe fn find_key_unlocked(
-        &self,
-        needle: BorrowedItem,
-    ) -> std::result::Result<Option<usize>, HRESULT> {
-        if let Some(index) = &self.key_index {
-            Ok(index.find(&self.keys, needle))
-        } else {
-            self.keys.position_unlocked(needle, true)
-        }
-    }
-
-    #[inline]
-    unsafe fn find_key_unlocked_mut(
-        &mut self,
-        needle: BorrowedItem,
-    ) -> std::result::Result<(Option<usize>, Option<ResolvedNeedle>), HRESULT> {
-        if let Some(index) = &self.key_index {
-            Ok((index.find(&self.keys, needle), None))
-        } else {
-            self.keys.position_unlocked_mut(needle, true)
+            self.keys.position(needle)
         }
     }
 
@@ -543,39 +516,30 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        {
-            let entries = lock_or!(me.entries, E_FAIL);
-            match entries.find_key_fast(key) {
-                FastMatchResult::Found(i) => {
-                    return match entries.values.write_out(i, result.cast::<u8>()) {
-                        Ok(()) => S_OK,
-                        Err(hr) => hr,
-                    };
-                }
-                FastMatchResult::NotFound => return E_BOUNDS,
-                FastMatchResult::NeedsComResolution => {}
+        let _keep_alive = if me.key_spec.com_eq_field_count() > 0 {
+            match Self::retain_mutation(this) {
+                Some(guard) => Some(guard),
+                None => return E_POINTER,
             }
-        }
-        let Some(_keep_alive) = Self::retain_mutation(this) else {
-            return E_POINTER;
+        } else {
+            None
         };
-        let resolved_needle = match ResolvedNeedle::resolve(&me.key_spec, key) {
+        let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
             Err(hr) => return hr,
         };
-        match with_resolved_com_storage(
-            &me.entries,
-            |e| &e.keys,
-            |e| &mut e.keys,
-            &resolved_needle,
-            |entries, resolved| match entries.keys.position_resolved(resolved) {
-                Some(i) => entries.values.write_out(i, result.cast::<u8>()),
-                None => Err(E_BOUNDS),
-            },
-        ) {
-            Ok(()) => S_OK,
-            Err(hr) => hr,
-        }
+        let hr = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            match entries.find_key(resolved.as_ref()) {
+                Some(i) => match entries.values.write_out(i, result.cast::<u8>()) {
+                    Ok(()) => S_OK,
+                    Err(hr) => hr,
+                },
+                None => E_BOUNDS,
+            }
+        };
+        drop(resolved);
+        hr
     }
 
     unsafe extern "system" fn get_size(this: *mut c_void, result: *mut u32) -> HRESULT {
@@ -604,40 +568,25 @@ impl SingleThreadedMap {
             return E_POINTER;
         }
         let me = Self::from_map_ptr(this);
-        {
-            let entries = lock_or!(me.entries, E_FAIL);
-            match entries.find_key_fast(key) {
-                FastMatchResult::Found(_) => {
-                    *result = true;
-                    return S_OK;
-                }
-                FastMatchResult::NotFound => {
-                    *result = false;
-                    return S_OK;
-                }
-                FastMatchResult::NeedsComResolution => {}
+        let _keep_alive = if me.key_spec.com_eq_field_count() > 0 {
+            match Self::retain_mutation(this) {
+                Some(guard) => Some(guard),
+                None => return E_POINTER,
             }
-        }
-        let Some(_keep_alive) = Self::retain_mutation(this) else {
-            return E_POINTER;
+        } else {
+            None
         };
-        let resolved_needle = match ResolvedNeedle::resolve(&me.key_spec, key) {
+        let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
             Err(hr) => return hr,
         };
-        match with_resolved_com_storage(
-            &me.entries,
-            |e| &e.keys,
-            |e| &mut e.keys,
-            &resolved_needle,
-            |entries, resolved| Ok(entries.keys.position_resolved(resolved).is_some()),
-        ) {
-            Ok(found) => {
-                *result = found;
-                S_OK
-            }
-            Err(hr) => hr,
-        }
+        let found = {
+            let entries = lock_or!(me.entries, E_FAIL);
+            entries.find_key(resolved.as_ref()).is_some()
+        };
+        drop(resolved);
+        *result = found;
+        S_OK
     }
 
     unsafe extern "system" fn get_view(this: *mut c_void, result: *mut *mut c_void) -> HRESULT {
@@ -707,7 +656,9 @@ impl SingleThreadedMap {
             return E_POINTER;
         };
         let me = Self::from_map_ptr(this);
-        let staged_key = match StagedElement::stage(&me.key_spec, key) {
+        // Stage both key and value first so value-staging failure rolls back
+        // the key without running unnecessary COM identity probes.
+        let mut staged_key = match StagedElement::stage_untracked(&me.key_spec, key) {
             Ok(staged) => staged,
             Err(hr) => return hr,
         };
@@ -718,88 +669,32 @@ impl SingleThreadedMap {
                 return hr;
             }
         };
-        enum FastInsertOutcome {
-            Done(
-                HRESULT,
-                Option<StagedElement>,
-                Option<StagedElement>,
-                Option<DisplacedElement>,
-            ),
-            NeedsComResolution(StagedElement, StagedElement),
-        }
-        let phase1 = {
-            let mut entries = lock_or!(me.entries, E_FAIL);
-            match entries.find_key_fast(staged_key.as_borrowed()) {
-                FastMatchResult::Found(i) => {
-                    let old_value = entries.values.replace_staged_infallible(i, staged_value);
-                    *replaced = true;
-                    FastInsertOutcome::Done(S_OK, Some(staged_key), None, Some(old_value))
-                }
-                FastMatchResult::NotFound => {
-                    if let Err(hr) = entries.reserve_for_insert() {
-                        FastInsertOutcome::Done(hr, Some(staged_key), Some(staged_value), None)
-                    } else {
-                        entries.push_staged_reserved(staged_key, staged_value);
-                        *replaced = false;
-                        FastInsertOutcome::Done(S_OK, None, None, None)
-                    }
-                }
-                FastMatchResult::NeedsComResolution => {
-                    FastInsertOutcome::NeedsComResolution(staged_key, staged_value)
-                }
-            }
-        };
-        let (mut staged_key, staged_value) = match phase1 {
-            FastInsertOutcome::Done(hr, unused_key, unused_value, displaced) => {
-                drop((unused_key, unused_value, displaced));
-                return hr;
-            }
-            FastInsertOutcome::NeedsComResolution(k, v) => (k, v),
-        };
-        // Strictly outside `me.entries` mutex: resolve COM key identity.
-        let key_needle = match ResolvedNeedle::resolve(&me.key_spec, staged_key.as_borrowed()) {
-            Ok(needle) => needle,
-            Err(hr) => {
-                drop((staged_key, staged_value));
-                return hr;
-            }
-        };
-        if let Err(hr) = staged_key.set_resolved_identities(&key_needle) {
-            drop((staged_key, staged_value, key_needle));
+        // Eagerly resolve COM key identity strictly outside `me.entries` mutex.
+        if let Err(hr) = staged_key.resolve_identities(&me.key_spec) {
+            drop((staged_key, staged_value));
             return hr;
         }
-        let phase2 = with_resolved_com_storage(
-            &me.entries,
-            |e| &e.keys,
-            |e| &mut e.keys,
-            &key_needle,
-            |entries, resolved| match entries.keys.position_resolved(resolved) {
+        let (hr, unused_key, unused_value, displaced) = {
+            let mut entries = lock_or!(me.entries, E_FAIL);
+            match entries.find_key(staged_key.as_needle_ref()) {
                 Some(i) => {
                     let old_value = entries.values.replace_staged_infallible(i, staged_value);
                     *replaced = true;
-                    Ok((S_OK, Some(staged_key), None, Some(old_value)))
+                    (S_OK, Some(staged_key), None, Some(old_value))
                 }
                 None => {
                     if let Err(hr) = entries.reserve_for_insert() {
-                        Ok((hr, Some(staged_key), Some(staged_value), None))
+                        (hr, Some(staged_key), Some(staged_value), None)
                     } else {
                         entries.push_staged_reserved(staged_key, staged_value);
                         *replaced = false;
-                        Ok((S_OK, None, None, None))
+                        (S_OK, None, None, None)
                     }
                 }
-            },
-        );
-        match phase2 {
-            Ok((hr, unused_key, unused_value, displaced)) => {
-                drop((unused_key, unused_value, displaced, key_needle));
-                hr
             }
-            Err(hr) => {
-                drop(key_needle);
-                hr
-            }
-        }
+        };
+        drop((unused_key, unused_value, displaced));
+        hr
     }
 
     unsafe extern "system" fn remove(this: *mut c_void, key: *mut c_void) -> HRESULT {
@@ -822,57 +717,22 @@ impl SingleThreadedMap {
             Ok(slot) => slot,
             Err(hr) => return hr,
         };
-        enum FastRemoveOutcome {
-            Done(HRESULT, Option<(DisplacedElement, DisplacedElement)>),
-            NeedsComResolution(RemovalSlot, RemovalSlot),
-        }
-        let phase1 = {
-            let mut entries = lock_or!(me.entries, E_FAIL);
-            match entries.find_key_fast(key) {
-                FastMatchResult::Found(i) => {
-                    let pair = entries.remove_with_slots(i, key_slot, value_slot);
-                    FastRemoveOutcome::Done(S_OK, Some(pair))
-                }
-                FastMatchResult::NotFound => FastRemoveOutcome::Done(E_BOUNDS, None),
-                FastMatchResult::NeedsComResolution => {
-                    FastRemoveOutcome::NeedsComResolution(key_slot, value_slot)
-                }
-            }
-        };
-        let (key_slot, value_slot) = match phase1 {
-            FastRemoveOutcome::Done(hr, removed) => {
-                drop(removed);
-                return hr;
-            }
-            FastRemoveOutcome::NeedsComResolution(k, v) => (k, v),
-        };
-        let key_needle = match ResolvedNeedle::resolve(&me.key_spec, key) {
+        let resolved = match ResolvedNeedle::resolve(&me.key_spec, key) {
             Ok(needle) => needle,
             Err(hr) => return hr,
         };
-        let phase2 = with_resolved_com_storage(
-            &me.entries,
-            |e| &e.keys,
-            |e| &mut e.keys,
-            &key_needle,
-            |entries, resolved| match entries.keys.position_resolved(resolved) {
-                Some(i) => Ok((
-                    S_OK,
-                    Some(entries.remove_with_slots(i, key_slot, value_slot)),
-                )),
-                None => Ok((E_BOUNDS, None)),
-            },
-        );
-        match phase2 {
-            Ok((hr, removed)) => {
-                drop((removed, key_needle));
-                hr
+        let (hr, removed) = {
+            let mut entries = lock_or!(me.entries, E_FAIL);
+            match entries.find_key(resolved.as_ref()) {
+                Some(i) => {
+                    let pair = entries.remove_with_slots(i, key_slot, value_slot);
+                    (S_OK, Some(pair))
+                }
+                None => (E_BOUNDS, None),
             }
-            Err(hr) => {
-                drop(key_needle);
-                hr
-            }
-        }
+        };
+        drop((removed, resolved));
+        hr
     }
 
     unsafe extern "system" fn clear(this: *mut c_void) -> HRESULT {
@@ -999,13 +859,16 @@ impl SingleThreadedMapView {
         } else {
             None
         };
-        match me.entries.find_key_unlocked(key) {
-            Ok(Some(i)) => match me.entries.values.write_out(i, result.cast::<u8>()) {
+        let resolved = match ResolvedNeedle::resolve(me.entries.keys.spec(), key) {
+            Ok(needle) => needle,
+            Err(hr) => return hr,
+        };
+        match me.entries.find_key(resolved.as_ref()) {
+            Some(i) => match me.entries.values.write_out(i, result.cast::<u8>()) {
                 Ok(()) => S_OK,
                 Err(hr) => hr,
             },
-            Ok(None) => E_BOUNDS,
-            Err(hr) => hr,
+            None => E_BOUNDS,
         }
     }
 
@@ -1040,13 +903,12 @@ impl SingleThreadedMapView {
         } else {
             None
         };
-        match me.entries.find_key_unlocked(key) {
-            Ok(found) => {
-                *result = found.is_some();
-                S_OK
-            }
-            Err(hr) => hr,
-        }
+        let resolved = match ResolvedNeedle::resolve(me.entries.keys.spec(), key) {
+            Ok(needle) => needle,
+            Err(hr) => return hr,
+        };
+        *result = me.entries.find_key(resolved.as_ref()).is_some();
+        S_OK
     }
 
     unsafe extern "system" fn split(
@@ -1209,10 +1071,10 @@ pub fn create_map_from_values(
     for (key, value) in entries {
         let key_input = key_plan.validate_input(key)?;
         let value_input = value_plan.validate_input(value)?;
-        let (existing, resolved_key) =
-            unsafe { map_entries.find_key_unlocked_mut(key_input.as_borrowed()) }
+        let resolved_key =
+            unsafe { ResolvedNeedle::resolve(key_plan.spec(), key_input.as_borrowed()) }
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-        if let Some(index) = existing {
+        if let Some(index) = unsafe { map_entries.find_key(resolved_key.as_ref()) } {
             let _displaced = map_entries
                 .values
                 .replace_from_validated(index, value_input)
@@ -1235,7 +1097,7 @@ pub fn create_map_from_values(
             }
             map_entries
                 .keys
-                .push_validated_with_identities(key_input, resolved_key.as_ref())
+                .push_validated_with_identities(key_input, resolved_key.into_identities())
                 .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
             map_entries
                 .values
@@ -2298,7 +2160,165 @@ mod tests {
             assert_eq!(unsafe { (map_vtbl.get_size)(map_ptr, &mut size) }, S_OK);
             assert_eq!(size, 0);
 
-            drop((view_guard, key_primary, map_guard, raw_map));
+            // Reentrant remove + insert during Insert and Lookup (anti-ABA):
+            // Removing and freeing "stale-key" and inserting "fresh-key" from inside
+            // QueryInterface must leave each entry with its own eagerly resolved identity.
+            let stale_key =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("stale-key"))
+                    .unwrap();
+            replaced = true;
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.insert)(
+                        map_ptr,
+                        stale_key.as_raw(),
+                        111usize as *mut c_void,
+                        &mut replaced,
+                    )
+                },
+                S_OK
+            );
+            assert!(!replaced);
+            drop(stale_key); // Map holds the sole ref so Remove frees it.
+
+            let mutated_on_insert = Arc::new(AtomicBool::new(false));
+            let mutated_on_insert_cb = mutated_on_insert.clone();
+            let (mut_key_primary, mut_key_secondary) = ReentrantDualMapKey::create(move || {
+                if mutated_on_insert_cb.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let p = map_addr as *mut c_void;
+                let vt = unsafe { &**(p as *const *const MapVtbl) };
+                let rm =
+                    windows::Foundation::PropertyValue::CreateString(windows_core::h!("stale-key"))
+                        .unwrap();
+                assert_eq!(unsafe { (vt.remove)(p, rm.as_raw()) }, S_OK);
+                let fresh =
+                    windows::Foundation::PropertyValue::CreateString(windows_core::h!("fresh-key"))
+                        .unwrap();
+                let mut inner_rep = true;
+                assert_eq!(
+                    unsafe {
+                        (vt.insert)(p, fresh.as_raw(), 333usize as *mut c_void, &mut inner_rep)
+                    },
+                    S_OK
+                );
+                assert!(!inner_rep);
+            });
+            replaced = true;
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.insert)(
+                        map_ptr,
+                        mut_key_primary.as_raw(),
+                        222usize as *mut c_void,
+                        &mut replaced,
+                    )
+                },
+                S_OK
+            );
+            assert!(!replaced);
+            assert!(mutated_on_insert.load(Ordering::SeqCst));
+
+            let check_stale =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("stale-key"))
+                    .unwrap();
+            let check_fresh =
+                windows::Foundation::PropertyValue::CreateString(windows_core::h!("fresh-key"))
+                    .unwrap();
+            value_out = 0;
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.lookup)(
+                        map_ptr,
+                        check_stale.as_raw(),
+                        (&mut value_out as *mut i32).cast(),
+                    )
+                },
+                E_BOUNDS
+            );
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.lookup)(
+                        map_ptr,
+                        check_fresh.as_raw(),
+                        (&mut value_out as *mut i32).cast(),
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(value_out, 333);
+            value_out = 0;
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.lookup)(
+                        map_ptr,
+                        mut_key_secondary,
+                        (&mut value_out as *mut i32).cast(),
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(value_out, 222);
+
+            // Reentrant mutation during Lookup: needle's QI updates the target entry's value
+            // before Lookup acquires me.entries, and Lookup observes the post-mutation value.
+            let mutated_on_lookup = Arc::new(AtomicBool::new(false));
+            let mutated_on_lookup_cb = mutated_on_lookup.clone();
+            let mut_target_addr = mut_key_primary.as_raw() as usize;
+            let (lookup_mut_primary, lookup_mut_secondary) =
+                ReentrantDualMapKey::create(move || {
+                    if mutated_on_lookup_cb.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let p = map_addr as *mut c_void;
+                    let vt = unsafe { &**(p as *const *const MapVtbl) };
+                    let mut inner_rep = false;
+                    assert_eq!(
+                        unsafe {
+                            (vt.insert)(
+                                p,
+                                mut_target_addr as *mut c_void,
+                                444usize as *mut c_void,
+                                &mut inner_rep,
+                            )
+                        },
+                        S_OK
+                    );
+                    assert!(inner_rep);
+                });
+            value_out = 0;
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.lookup)(
+                        map_ptr,
+                        lookup_mut_secondary,
+                        (&mut value_out as *mut i32).cast(),
+                    )
+                },
+                E_BOUNDS
+            );
+            assert!(mutated_on_lookup.load(Ordering::SeqCst));
+            assert_eq!(
+                unsafe {
+                    (map_vtbl.lookup)(
+                        map_ptr,
+                        mut_key_secondary,
+                        (&mut value_out as *mut i32).cast(),
+                    )
+                },
+                S_OK
+            );
+            assert_eq!(value_out, 444);
+
+            drop((
+                lookup_mut_primary,
+                mut_key_primary,
+                view_guard,
+                key_primary,
+                map_guard,
+                raw_map,
+            ));
             let _ = tx.send(());
         });
 

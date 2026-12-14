@@ -111,16 +111,22 @@ duplicate-key coalescing) enforce one unified equality contract in
      freshly boxed string keys. Non-string boxed `IPropertyValue` instances
      (such as `PropertyType::UInt64` or `PropertyType::Int32`) compare only by
      canonical COM identity.
-  5. **Panic-free and lock-free (reentrancy-safe)**: `QueryInterface`,
-     `IPropertyValue::Type`, `IPropertyValue::GetString`, and temporary
-     `Release` calls run strictly outside `me.items` / `me.entries` mutexes
-     (retaining the collection owner across external probes) and use raw
-     vtable queries without `windows_core::Error` / TLS `IErrorInfo` side
-     effects. Resolved `ComObjectIdentity` entries are cached in a flat
-     `ElementStorage` sidecar (empty / zero-allocation when `com_eq_field_count == 0`
-     or untracked such as `IMap` values and iterators) so locked searches
-     perform only pure in-memory comparisons and never deadlock if a COM
-     object's `QueryInterface` re-enters the live collection.
+  5. **Panic-free and lock-free equality probes (reentrancy-safe)**: COM
+     identity and boxed-string probes (`QueryInterface`,
+     `IPropertyValue::Type`/`GetString`, and their temporary `Release`s)
+     execute strictly outside `me.items` / `me.entries` mutexes—eagerly at
+     write staging (`Append`, `SetAt`, `InsertAt`, `ReplaceAll`, `IMap::Insert`,
+     and collection construction) and at search needle preparation (`IndexOf`,
+     `Lookup`, `HasKey`, `Remove`)—while retaining the collection owner across
+     external probes and using raw vtable queries without `windows_core::Error`
+     / TLS `IErrorInfo` side effects. Pre-resolved `ComObjectIdentity` entries
+     are stored in a flat `ElementStorage` sidecar (empty / zero-allocation
+     when `com_eq_field_count == 0` or untracked such as `IMap` values and
+     iterators) so locked equality searches perform only pure in-memory
+     comparisons and never deadlock if a COM object's `QueryInterface`
+     re-enters the live collection. (Output-cloning paths such as `GetAt`,
+     `Lookup`, `GetMany`, `First`, and `GetView` still `AddRef` returned or
+     snapshotted COM elements under lock.)
 - **Hash index consistency (`MapKeyIndex`)**: `ElementSpec::supports_map_hash_index`
   enables `MapKeyIndex` (> 16 entries) only for value-hashable scalar, `GUID`,
   and `HSTRING` keys (hashing `-0.0` as `+0.0` and omitting `NaN` keys from
