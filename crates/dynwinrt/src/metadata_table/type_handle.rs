@@ -277,6 +277,15 @@ impl TypeHandle {
         self.table.signature_string_kind(self.kind)
     }
 
+    pub fn try_signature_string(&self) -> crate::result::Result<String> {
+        self.table.try_signature_string_kind(self.kind)
+    }
+
+    /// Non-panicking human-readable type name for error messages and diagnostics.
+    pub fn display_name(&self) -> String {
+        self.table.display_name_kind(self.kind)
+    }
+
     pub fn iid(&self) -> Option<GUID> {
         self.table.iid_kind(self.kind)
     }
@@ -311,6 +320,13 @@ impl TypeHandle {
 
     pub fn element_size(&self) -> usize {
         self.table.size_of_kind(self.kind)
+    }
+
+    /// Fallible element ABI byte size for valid WinRT array element types.
+    /// Returns `None` without panicking for non-array-element kinds such as
+    /// nested `Array`, open `Generic`, `OutValue`, `ArrayOfIUnknown`, or empty structs.
+    pub fn try_element_size(&self) -> Option<usize> {
+        self.table.try_array_element_size_kind(self.kind)
     }
 
     pub fn default_winrt_value(&self) -> WinRTValue {

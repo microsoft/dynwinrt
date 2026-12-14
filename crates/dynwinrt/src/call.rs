@@ -1617,18 +1617,61 @@ where
             slots[p.value_index] = if p.is_fill_array() {
                 has_fill_array = true;
                 extra_ffi_slots += 1;
-                let array_data = args
-                    .get_value(p.input_index.expect("FillArray input index"))
-                    .as_array()
-                    .expect("Expected WinRTValue::Array with capacity for FillArray parameter");
+                if !p.typ.is_array() {
+                    return Err(windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "FillArray parameter requires a WinRT array type",
+                    ));
+                }
+                let input_index = p.input_index.ok_or_else(|| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "FillArray parameter is missing an input index",
+                    )
+                })?;
+                let array_data = args.get_value(input_index).as_array().ok_or_else(|| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "Expected WinRTValue::Array with capacity for FillArray parameter",
+                    )
+                })?;
                 let elem_type = p.typ.array_element_type();
-                let capacity = array_data.len() as u32;
-                let elem_size = elem_type.element_size();
-                let total_bytes = capacity as usize * elem_size;
+                let elem_size = elem_type.try_element_size().ok_or_else(|| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        format!(
+                            "Unsupported WinRT FillArray element type {}",
+                            elem_type.display_name()
+                        ),
+                    )
+                })?;
+                let capacity = u32::try_from(array_data.len()).map_err(|_| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "FillArray length exceeds UINT32_MAX",
+                    )
+                })?;
+                let total_bytes = (capacity as usize).checked_mul(elem_size).ok_or_else(|| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        "FillArray byte length overflows usize",
+                    )
+                })?;
+                if total_bytes > isize::MAX as usize {
+                    return Err(windows_core::Error::from_hresult(
+                        crate::com_helpers::E_OUTOFMEMORY,
+                    ));
+                }
                 let buffer_ptr =
                     unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
-                assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
-                unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
+                if total_bytes > 0 {
+                    if buffer_ptr.is_null() {
+                        return Err(windows_core::Error::from_hresult(
+                            crate::com_helpers::E_OUTOFMEMORY,
+                        ));
+                    }
+                    unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
+                }
                 OutSlot::FillArray(FillArraySlot {
                     capacity,
                     buffer_ptr,
@@ -1636,10 +1679,20 @@ where
                 })
             } else if p.typ.is_array() {
                 extra_ffi_slots += 1;
+                let elem_type = p.typ.array_element_type();
+                elem_type.try_element_size().ok_or_else(|| {
+                    windows_core::Error::new(
+                        windows_core::HRESULT(0x80070057u32 as i32),
+                        format!(
+                            "Unsupported WinRT ReceiveArray element type {}",
+                            elem_type.display_name()
+                        ),
+                    )
+                })?;
                 OutSlot::ReceiveArray(ArrayOutSlot {
                     length: 0u32,
                     data_ptr: std::ptr::null_mut(),
-                    element_type: p.typ.array_element_type(),
+                    element_type: elem_type,
                 })
             } else if p.typ.is_bstr() {
                 OutSlot::Bstr(BstrCallValue::new(
@@ -1832,10 +1885,31 @@ where
             continue;
         }
         if p.typ.is_array() {
-            let array_data = args
-                .get_value(p.value_index)
-                .as_array()
-                .expect("Expected WinRTValue::Array for array in-parameter");
+            let elem_type = p.typ.array_element_type();
+            elem_type.try_element_size().ok_or_else(|| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    format!(
+                        "Unsupported WinRT PassArray element type {}",
+                        elem_type.display_name()
+                    ),
+                )
+            })?;
+            let array_data = args.get_value(p.value_index).as_array().ok_or_else(|| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    "Expected WinRTValue::Array for array in-parameter",
+                )
+            })?;
+            array_data.element_type.try_element_size().ok_or_else(|| {
+                windows_core::Error::new(
+                    windows_core::HRESULT(0x80070057u32 as i32),
+                    format!(
+                        "Unsupported WinRT PassArray element type {}",
+                        array_data.element_type.display_name()
+                    ),
+                )
+            })?;
             let length = u32::try_from(array_data.len()).map_err(|_| {
                 windows_core::Error::new(
                     windows_core::HRESULT(0x80070057u32 as i32),

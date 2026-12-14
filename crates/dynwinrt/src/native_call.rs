@@ -1353,21 +1353,6 @@ fn try_expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
     }
 }
 
-fn expected_object_iid(typ: &TypeHandle) -> Option<GUID> {
-    match typ.kind() {
-        TypeKind::Object => Some(IInspectable::IID),
-        TypeKind::Interface(_)
-        | TypeKind::Delegate(_)
-        | TypeKind::RuntimeClass(_)
-        | TypeKind::Parameterized(_)
-        | TypeKind::IAsyncAction
-        | TypeKind::IAsyncActionWithProgress(_)
-        | TypeKind::IAsyncOperation(_)
-        | TypeKind::IAsyncOperationWithProgress(_) => typ.iid(),
-        _ => None,
-    }
-}
-
 enum ResolvedInputObject {
     Null,
     /// Provenance already matches the target IID; borrow the caller's pointer
@@ -1459,10 +1444,16 @@ pub(crate) fn coerce_input_object(
     expected: &TypeHandle,
     value: &WinRTValue,
 ) -> windows_core::Result<Option<WinRTValue>> {
-    let Some(iid) = expected_object_iid(expected) else {
+    if !expected.kind().is_com_pointer() {
         return Ok(None);
-    };
-    coerce_input_object_with_iid(&iid, || expected.signature_string(), value)
+    }
+    let iid = try_expected_object_iid(expected).ok_or_else(|| {
+        invalid_argument(&format!(
+            "COM parameter {} has no valid WinRT interface IID",
+            expected.display_name()
+        ))
+    })?;
+    coerce_input_object_with_iid(&iid, || expected.display_name(), value)
 }
 
 pub(crate) fn array_element_types_match(expected: &TypeHandle, actual: &TypeHandle) -> bool {
@@ -1474,6 +1465,57 @@ pub(crate) fn array_element_types_match(expected: &TypeHandle, actual: &TypeHand
         (TypeKind::Char16, TypeKind::U16) | (TypeKind::U16, TypeKind::Char16) => true,
         (expected, actual) => expected == actual,
     }
+}
+
+fn validate_fill_array_input(
+    expected: &TypeHandle,
+    value: &WinRTValue,
+) -> windows_core::Result<()> {
+    if !expected.is_array() {
+        return Err(invalid_argument(&format!(
+            "FillArray parameter requires a WinRT array type, found {}",
+            expected.display_name()
+        )));
+    }
+    let element_type = expected.array_element_type();
+    element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT FillArray element type {}",
+            element_type.display_name()
+        ))
+    })?;
+    if element_type.kind().is_com_pointer() && try_expected_object_iid(&element_type).is_none() {
+        return Err(invalid_argument(&format!(
+            "FillArray element COM type {} has no valid WinRT interface IID",
+            element_type.display_name()
+        )));
+    }
+    let array = value.as_array().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Expected array argument for FillArray parameter {}, found {:?}",
+            expected.display_name(),
+            value.get_type_kind()
+        ))
+    })?;
+    array.element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT FillArray element type {}",
+            array.element_type.display_name()
+        ))
+    })?;
+    let element_type_matches = if element_type.kind().is_com_pointer() {
+        array.element_type.kind().is_com_pointer()
+    } else {
+        array_element_types_match(&element_type, &array.element_type)
+    };
+    if !element_type_matches {
+        return Err(invalid_argument(&format!(
+            "FillArray element type mismatch: expected {}, received {}",
+            element_type.display_name(),
+            array.element_type.display_name(),
+        )));
+    }
+    Ok(())
 }
 
 fn coerce_input_array(
@@ -1493,17 +1535,42 @@ fn coerce_input_array_with_element_iid(
     }
 
     let element_type = expected.array_element_type();
+    element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT array element type {}",
+            element_type.display_name()
+        ))
+    })?;
     let array = value.as_array().ok_or_else(|| {
         windows_core::Error::new(
             windows_core::HRESULT(0x80070057u32 as i32),
             &format!(
                 "Expected array argument for {}, found {:?}",
-                expected.signature_string(),
+                expected.display_name(),
                 value.get_type_kind()
             ),
         )
     })?;
-    let object_iid = precomputed_element_iid.or_else(|| expected_object_iid(&element_type));
+    array.element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT array element type {}",
+            array.element_type.display_name()
+        ))
+    })?;
+    let object_iid = if element_type.kind().is_com_pointer() {
+        Some(
+            precomputed_element_iid
+                .or_else(|| try_expected_object_iid(&element_type))
+                .ok_or_else(|| {
+                    invalid_argument(&format!(
+                        "Array element COM type {} has no valid WinRT interface IID",
+                        element_type.display_name()
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
     let is_object_array = object_iid.is_some();
     let element_type_matches = array_element_types_match(&element_type, &array.element_type);
     if !is_object_array && !element_type_matches {
@@ -1511,8 +1578,8 @@ fn coerce_input_array_with_element_iid(
             windows_core::HRESULT(0x80070057u32 as i32),
             &format!(
                 "Array element type mismatch: expected {}, received {}",
-                element_type.signature_string(),
-                array.element_type.signature_string(),
+                element_type.display_name(),
+                array.element_type.display_name(),
             ),
         ));
     }
@@ -1537,7 +1604,7 @@ fn coerce_input_array_with_element_iid(
     for index in 0..array.len() {
         let value = array.get(index);
         if let Some(coerced) =
-            coerce_input_object_with_iid(&element_iid, || element_type.signature_string(), &value)?
+            coerce_input_object_with_iid(&element_iid, || element_type.display_name(), &value)?
         {
             values.push(coerced);
             changed = true;
@@ -1560,7 +1627,7 @@ fn validate_input_struct(expected: &TypeHandle, value: &WinRTValue) -> windows_c
             windows_core::HRESULT(0x80070057u32 as i32),
             &format!(
                 "Expected struct argument for {}, found {:?}",
-                expected.signature_string(),
+                expected.display_name(),
                 value.get_type_kind()
             ),
         )
@@ -1571,10 +1638,10 @@ fn validate_input_struct(expected: &TypeHandle, value: &WinRTValue) -> windows_c
             &format!(
                 "Struct type mismatch: expected {} ({} bytes, align {}), \
                  received {} ({} bytes, align {})",
-                expected.signature_string(),
+                expected.display_name(),
                 expected.size_of(),
                 expected.align_of(),
-                actual.type_handle().signature_string(),
+                actual.type_handle().display_name(),
                 actual.type_handle().size_of(),
                 actual.type_handle().align_of(),
             ),
@@ -1659,7 +1726,7 @@ pub(crate) fn coerce_scalar_input(
     } else {
         Err(invalid_argument(&format!(
             "Argument type mismatch: expected {}, found {:?}",
-            expected.signature_string(),
+            expected.display_name(),
             value.get_type_kind()
         )))
     }
@@ -1685,7 +1752,13 @@ pub(crate) fn validate_array_element(
     value: &WinRTValue,
     index: usize,
 ) -> windows_core::Result<()> {
-    if expected_object_iid(expected).is_some() {
+    if expected.kind().is_com_pointer() {
+        try_expected_object_iid(expected).ok_or_else(|| {
+            invalid_argument(&format!(
+                "Array element {index}: COM type {} has no valid WinRT interface IID",
+                expected.display_name()
+            ))
+        })?;
         return Ok(());
     }
     if matches!(expected.kind(), TypeKind::Struct(_)) {
@@ -1707,7 +1780,7 @@ pub(crate) fn validate_array_element(
                 windows_core::HRESULT(0x80070057u32 as i32),
                 &format!(
                     "Array element {index} type mismatch: expected {}, found {:?}",
-                    expected.signature_string(),
+                    expected.display_name(),
                     value.get_type_kind()
                 ),
             ));
@@ -1725,7 +1798,7 @@ pub(crate) fn validate_array_element(
             windows_core::HRESULT(0x80070057u32 as i32),
             &format!(
                 "Array element {index} type mismatch: expected {}, found {:?}",
-                expected.signature_string(),
+                expected.display_name(),
                 value.get_type_kind()
             ),
         ));
@@ -2024,6 +2097,12 @@ fn call_direct_receive_array<F>(
 where
     F: FnOnce() -> windows_core::Result<()>,
 {
+    elem_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT ReceiveArray element type {}",
+            elem_type.display_name()
+        ))
+    })?;
     let mut length: u32 = 0;
     let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let fptr = call::get_vtable_function_ptr(obj, index);
@@ -2071,6 +2150,12 @@ fn call_direct_pass_array_0out<F>(
 where
     F: FnOnce() -> windows_core::Result<()>,
 {
+    array_data.element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT PassArray element type {}",
+            array_data.element_type.display_name()
+        ))
+    })?;
     let length = u32::try_from(array_data.len())
         .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
     let buffer = array_data.as_abi_bytes();
@@ -2102,6 +2187,12 @@ where
     F: FnOnce() -> windows_core::Result<()>,
     O: FnOnce(*mut std::ffi::c_void) -> windows_core::Result<WinRTValue>,
 {
+    array_data.element_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT PassArray element type {}",
+            array_data.element_type.display_name()
+        ))
+    })?;
     let length = u32::try_from(array_data.len())
         .map_err(|_| invalid_argument("WinRT array length exceeds UINT32_MAX"))?;
     let buffer = array_data.as_abi_bytes();
@@ -2138,14 +2229,31 @@ fn alloc_fill_array_guard(
     elem_type: TypeHandle,
     len: usize,
 ) -> windows_core::Result<(u32, *mut u8, crate::array::CoTaskMemAllocGuard)> {
+    let elem_size = elem_type.try_element_size().ok_or_else(|| {
+        invalid_argument(&format!(
+            "Unsupported WinRT FillArray element type {}",
+            elem_type.display_name()
+        ))
+    })?;
     let capacity =
         u32::try_from(len).map_err(|_| invalid_argument("FillArray length exceeds UINT32_MAX"))?;
     let total_bytes = (capacity as usize)
-        .checked_mul(elem_type.element_size())
+        .checked_mul(elem_size)
         .ok_or_else(|| invalid_argument("FillArray byte length overflows usize"))?;
+    if total_bytes > isize::MAX as usize {
+        return Err(windows_core::Error::from_hresult(
+            crate::com_helpers::E_OUTOFMEMORY,
+        ));
+    }
     let buffer_ptr = unsafe { windows::Win32::System::Com::CoTaskMemAlloc(total_bytes) as *mut u8 };
-    assert!(!buffer_ptr.is_null(), "CoTaskMemAlloc failed for FillArray");
-    unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
+    if total_bytes > 0 {
+        if buffer_ptr.is_null() {
+            return Err(windows_core::Error::from_hresult(
+                crate::com_helpers::E_OUTOFMEMORY,
+            ));
+        }
+        unsafe { std::ptr::write_bytes(buffer_ptr, 0, total_bytes) };
+    }
     let guard =
         crate::array::CoTaskMemAllocGuard::new(elem_type, buffer_ptr as _, capacity as usize);
     Ok((capacity, buffer_ptr, guard))
@@ -2635,7 +2743,7 @@ impl Method {
         let typ = parameter.typ.as_winrt().expect("validated WinRT setter");
         let iid = parameter
             .expected_iid
-            .or_else(|| expected_object_iid(typ))
+            .or_else(|| try_expected_object_iid(typ))
             .ok_or_else(|| {
                 invalid_argument("set_object requires a COM interface parameter with a valid IID")
             })?;
@@ -2643,7 +2751,7 @@ impl Method {
             self.info.index,
             obj,
             &iid,
-            || typ.signature_string(),
+            || typ.display_name(),
             value,
             self.com_error_info,
         )
@@ -2695,14 +2803,27 @@ impl Method {
         }
 
         let mut args = InvocationArgs::new(args);
-        for parameter in self.info.parameters.iter().filter(|p| p.is_input()) {
+        for parameter in &self.info.parameters {
+            if parameter.is_fill_array() {
+                let input_index = parameter.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
+                let typ = parameter.typ.as_winrt().ok_or_else(|| {
+                    invalid_argument("FillArray parameter requires a WinRT array type")
+                })?;
+                validate_fill_array_input(typ, args.get_value(input_index))?;
+                continue;
+            }
+            if !parameter.is_input() {
+                continue;
+            }
             let input_index = parameter.input_index.expect("input parameter index");
             let value = args.get_value(input_index);
             let coerced = if let Some(typ) = parameter.typ.as_winrt() {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
                 } else if let Some(iid) = parameter.expected_iid {
-                    coerce_input_object_with_iid(&iid, || typ.signature_string(), value)?
+                    coerce_input_object_with_iid(&iid, || typ.display_name(), value)?
                 } else if typ.kind().is_com_pointer() {
                     coerce_input_object(typ, value)?
                 } else {
@@ -3105,7 +3226,12 @@ impl Method {
             .map(DirectResult::One),
             CallStrategy::DirectPassArray0Out => {
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
-                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                let array_data =
+                    args.get_value(in_param.value_index)
+                        .as_array()
+                        .ok_or_else(|| {
+                            invalid_argument("Expected WinRTValue::Array for PassArray parameter")
+                        })?;
                 call_direct_pass_array_0out(
                     self.info.index,
                     obj,
@@ -3118,7 +3244,12 @@ impl Method {
             CallStrategy::DirectPassArray1Out => {
                 let in_param = self.info.parameters.iter().find(|p| p.is_input()).unwrap();
                 let out_param = self.info.parameters.iter().find(|p| p.is_out()).unwrap();
-                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                let array_data =
+                    args.get_value(in_param.value_index)
+                        .as_array()
+                        .ok_or_else(|| {
+                            invalid_argument("Expected WinRTValue::Array for PassArray parameter")
+                        })?;
                 call_direct_pass_array_1out(
                     self.info.index,
                     obj,
@@ -3137,17 +3268,17 @@ impl Method {
             }
             CallStrategy::DirectFillArray => {
                 let param = &self.info.parameters[0];
-                assert!(
-                    param
-                        .input_index
-                        .is_some_and(|index| args.get_value(index).as_array().is_some()),
-                    "DirectFillArray requires a pre-allocated array argument with the desired capacity. \
-                     Pass an ArrayData with the expected number of elements."
-                );
+                let input_index = param.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
                 let len = args
-                    .get_value(param.input_index.unwrap())
+                    .get_value(input_index)
                     .as_array()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        invalid_argument(
+                            "DirectFillArray requires a pre-allocated array argument with the desired capacity",
+                        )
+                    })?
                     .len();
                 call_direct_fill_array(
                     self.info.index,
@@ -3167,10 +3298,17 @@ impl Method {
                     .iter()
                     .find(|p| p.is_fill_array())
                     .unwrap();
+                let input_index = fill_param.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
                 let len = args
-                    .get_value(fill_param.input_index.unwrap())
+                    .get_value(input_index)
                     .as_array()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        invalid_argument(
+                            "Direct1InFillArray requires a pre-allocated array argument with the desired capacity",
+                        )
+                    })?
                     .len();
                 call_direct_1in_fill_array(
                     self.info.index,
@@ -3273,12 +3411,25 @@ impl Method {
             )));
         }
         let mut invocation_args = ComInvocationArgs::new(args);
-        for parameter in self
-            .info
-            .parameters
-            .iter()
-            .filter(|parameter| parameter.is_input())
-        {
+        for parameter in &self.info.parameters {
+            if parameter.is_fill_array() {
+                let input_index = parameter.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
+                let crate::com::Value::WinRt(value) = &args[input_index] else {
+                    return Err(invalid_argument(
+                        "Expected WinRT array argument for FillArray parameter",
+                    ));
+                };
+                let typ = parameter.typ.as_winrt().ok_or_else(|| {
+                    invalid_argument("FillArray parameter requires a WinRT array type")
+                })?;
+                validate_fill_array_input(typ, value)?;
+                continue;
+            }
+            if !parameter.is_input() {
+                continue;
+            }
             let input_index = parameter.input_index.expect("input parameter index");
             if parameter.is_optional_out() {
                 if !matches!(
@@ -3486,7 +3637,7 @@ impl Method {
                 if typ.is_array() {
                     coerce_input_array(typ, value)?
                 } else if let Some(iid) = parameter.expected_iid {
-                    coerce_input_object_with_iid(&iid, || typ.signature_string(), value)?
+                    coerce_input_object_with_iid(&iid, || typ.display_name(), value)?
                 } else if typ.kind().is_com_pointer() {
                     coerce_input_object(typ, value)?
                 } else {
@@ -3878,7 +4029,7 @@ impl PreparedMethod {
         let parameter = &self.parameters[0];
         let iid = parameter
             .expected_iid
-            .or_else(|| expected_object_iid(&table.make(parameter.typ)))
+            .or_else(|| try_expected_object_iid(&table.make(parameter.typ)))
             .ok_or_else(|| {
                 invalid_argument("set_object requires a COM interface parameter with a valid IID")
             })?;
@@ -3886,7 +4037,7 @@ impl PreparedMethod {
             self.index,
             obj,
             &iid,
-            || table.signature_string_kind(parameter.typ),
+            || table.display_name_kind(parameter.typ),
             value,
             false,
         )
@@ -3906,7 +4057,17 @@ impl PreparedMethod {
         }
 
         let mut args = InvocationArgs::new(args);
-        for parameter in self.parameters.iter().filter(|p| p.is_input()) {
+        for parameter in self.parameters.iter() {
+            if parameter.is_fill_array() {
+                let input_index = parameter.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
+                validate_fill_array_input(&table.make(parameter.typ), args.get_value(input_index))?;
+                continue;
+            }
+            if !parameter.is_input() {
+                continue;
+            }
             let input_index = parameter.input_index.expect("input parameter index");
             let value = args.get_value(input_index);
             let coerced = if parameter.array_element_kind.is_some() {
@@ -3918,7 +4079,7 @@ impl PreparedMethod {
             } else if let Some(iid) = parameter.expected_iid {
                 coerce_input_object_with_iid(
                     &iid,
-                    || table.signature_string_kind(parameter.typ),
+                    || table.display_name_kind(parameter.typ),
                     value,
                 )?
             } else if parameter.typ.is_com_pointer() {
@@ -4176,14 +4337,24 @@ impl PreparedMethod {
             .map(Some),
             CallStrategy::DirectPassArray0Out => {
                 let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
-                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                let array_data =
+                    args.get_value(in_param.value_index)
+                        .as_array()
+                        .ok_or_else(|| {
+                            invalid_argument("Expected WinRTValue::Array for PassArray parameter")
+                        })?;
                 call_direct_pass_array_0out(self.index, obj, array_data, false, || Ok(()))?;
                 Ok(None)
             }
             CallStrategy::DirectPassArray1Out => {
                 let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
                 let out_param = self.parameters.iter().find(|p| p.is_out()).unwrap();
-                let array_data = args.get_value(in_param.value_index).as_array().unwrap();
+                let array_data =
+                    args.get_value(in_param.value_index)
+                        .as_array()
+                        .ok_or_else(|| {
+                            invalid_argument("Expected WinRTValue::Array for PassArray parameter")
+                        })?;
                 call_direct_pass_array_1out(
                     self.index,
                     obj,
@@ -4198,17 +4369,17 @@ impl PreparedMethod {
             }
             CallStrategy::DirectFillArray => {
                 let param = &self.parameters[0];
-                assert!(
-                    param
-                        .input_index
-                        .is_some_and(|index| args.get_value(index).as_array().is_some()),
-                    "DirectFillArray requires a pre-allocated array argument with the desired capacity. \
-                     Pass an ArrayData with the expected number of elements."
-                );
+                let input_index = param.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
                 let len = args
-                    .get_value(param.input_index.unwrap())
+                    .get_value(input_index)
                     .as_array()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        invalid_argument(
+                            "DirectFillArray requires a pre-allocated array argument with the desired capacity",
+                        )
+                    })?
                     .len();
                 call_direct_fill_array(
                     self.index,
@@ -4223,10 +4394,17 @@ impl PreparedMethod {
             CallStrategy::Direct1InFillArray => {
                 let in_param = self.parameters.iter().find(|p| p.is_input()).unwrap();
                 let fill_param = self.parameters.iter().find(|p| p.is_fill_array()).unwrap();
+                let input_index = fill_param.input_index.ok_or_else(|| {
+                    invalid_argument("FillArray parameter is missing an input index")
+                })?;
                 let len = args
-                    .get_value(fill_param.input_index.unwrap())
+                    .get_value(input_index)
                     .as_array()
-                    .unwrap()
+                    .ok_or_else(|| {
+                        invalid_argument(
+                            "Direct1InFillArray requires a pre-allocated array argument with the desired capacity",
+                        )
+                    })?
                     .len();
                 call_direct_1in_fill_array(
                     self.index,
@@ -6595,5 +6773,450 @@ mod tests {
         assert!(!del_sig_obj.is_inspectable());
 
         Ok(())
+    }
+
+    #[test]
+    fn invalid_pass_array_and_fill_array_arguments_return_e_invalidarg_without_panicking()
+    -> windows_core::Result<()> {
+        use std::ffi::c_void;
+        use windows_core::{HRESULT, HSTRING};
+
+        const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
+        crate::test_apartment::initialize_mta();
+
+        let table = MetadataTable::new();
+        let str_type = table.hstring();
+        let str_arr_type = table.array(&str_type);
+        let vec_iids = table.vector_iids(&str_type);
+
+        // Real dynamic IVector<HSTRING> and IVectorView<HSTRING> (non-array WinRTValue::Object).
+        let src = crate::vector::create_vector_from_values(
+            &[
+                WinRTValue::HString(HSTRING::from("alpha")),
+                WinRTValue::HString(HSTRING::from("beta")),
+            ],
+            &str_type,
+            vec_iids.clone(),
+        )
+        .unwrap();
+        let dst =
+            crate::vector::create_vector_from_values(&[], &str_type, vec_iids.clone()).unwrap();
+        let src_vec: windows_collections::IVector<HSTRING> = src.cast()?;
+        let src_view: windows_collections::IVectorView<HSTRING> = src_vec.GetView()?;
+        let non_array_obj = WinRTValue::object(src_view.cast()?);
+
+        // Register IVector<HSTRING> methods through slot 17 (ReplaceAll) and slot 16 (GetMany).
+        let mut iface = table.register_interface("IVector_HSTRING_P26_1", vec_iids.vector);
+        for slot in 6..=15 {
+            iface = iface.add_method(&format!("Stub{slot}"), crate::MethodSignature::new(&table));
+        }
+        iface = iface
+            .add_method(
+                "GetMany",
+                crate::MethodSignature::new(&table)
+                    .add_in(table.u32_type())
+                    .add_out_fill(str_arr_type.clone())
+                    .add_out(table.u32_type()),
+            )
+            .add_method(
+                "ReplaceAll",
+                crate::MethodSignature::new(&table).add_in(str_arr_type.clone()),
+            );
+
+        let dst_vec: windows_collections::IVector<HSTRING> = dst.cast()?;
+        let dst_raw = dst_vec.as_raw();
+        let get_many = iface.method(16).unwrap();
+        let replace_all = iface.method(17).unwrap();
+
+        // 1. PassArray (ReplaceAll) with a non-array Object (e.g. IVectorView<HSTRING>) must
+        //    return E_INVALIDARG with formatted `string[]` instead of panicking in signature_string().
+        let err = replace_all
+            .invoke(dst_raw, std::slice::from_ref(&non_array_obj))
+            .expect_err("ReplaceAll with non-array Object must return E_INVALIDARG");
+        let crate::Error::WindowsError(win_err) = err else {
+            panic!("expected WindowsError, got {err:?}");
+        };
+        assert_eq!(win_err.code(), E_INVALIDARG);
+        assert!(
+            win_err.message().contains("string[]"),
+            "expected non-panicking array display name in error: {}",
+            win_err.message()
+        );
+
+        // PassArray with mismatched element type (including nested array element type) must not panic.
+        let nested_arr_val = WinRTValue::Array(crate::array::ArrayData::empty(
+            table.array(&table.i32_type()),
+        ));
+        let err = replace_all
+            .invoke(dst_raw, std::slice::from_ref(&nested_arr_val))
+            .expect_err("ReplaceAll with mismatched nested array must return E_INVALIDARG");
+        let crate::Error::WindowsError(win_err) = err else {
+            panic!("expected WindowsError, got {err:?}");
+        };
+        assert_eq!(win_err.code(), E_INVALIDARG);
+        assert!(win_err.message().contains("i4[]"));
+
+        // 2. Multi-out Libffi FillArray (GetMany) with non-array Object must return E_INVALIDARG.
+        let err = get_many
+            .invoke(dst_raw, &[WinRTValue::U32(0), non_array_obj.clone()])
+            .expect_err("GetMany with non-array Object must return E_INVALIDARG");
+        let crate::Error::WindowsError(win_err) = err else {
+            panic!("expected WindowsError, got {err:?}");
+        };
+        assert_eq!(win_err.code(), E_INVALIDARG);
+        assert!(win_err.message().contains("string[]"));
+
+        // Multi-out Libffi FillArray (GetMany) with mismatched array element type must return E_INVALIDARG.
+        let wrong_elem_arr = WinRTValue::Array(
+            crate::array::ArrayData::from_i32_slice(table.i32_type(), &[0, 0]).unwrap(),
+        );
+        let err = get_many
+            .invoke(dst_raw, &[WinRTValue::U32(0), wrong_elem_arr.clone()])
+            .expect_err("GetMany with i32[] for HSTRING[] must return E_INVALIDARG");
+        let crate::Error::WindowsError(win_err) = err else {
+            panic!("expected WindowsError, got {err:?}");
+        };
+        assert_eq!(win_err.code(), E_INVALIDARG);
+
+        // Multi-out Libffi FillArray (GetMany) with capacity == 0 succeeds cleanly.
+        let empty_str_arr = WinRTValue::Array(crate::array::ArrayData::empty(str_type.clone()));
+        let res = get_many
+            .invoke(src_vec.as_raw(), &[WinRTValue::U32(0), empty_str_arr])
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].as_array().unwrap().len(), 0);
+        assert!(matches!(res[1], WinRTValue::U32(0)));
+
+        // 3. DirectFillArray and Direct1InFillArray (both Method and PreparedMethod) must return
+        //    E_INVALIDARG on non-array / mismatched inputs and succeed cleanly on capacity == 0.
+        unsafe extern "system" fn fill_0in(_this: *mut c_void, cap: u32, buf: *mut i32) -> HRESULT {
+            for i in 0..cap as usize {
+                unsafe { *buf.add(i) = (i as i32) + 10 };
+            }
+            HRESULT(0)
+        }
+        unsafe extern "system" fn fill_1in(
+            _this: *mut c_void,
+            base: i32,
+            cap: u32,
+            buf: *mut i32,
+        ) -> HRESULT {
+            for i in 0..cap as usize {
+                unsafe { *buf.add(i) = base + (i as i32) };
+            }
+            HRESULT(0)
+        }
+        let vtbl = Box::new([fill_0in as *mut c_void, fill_1in as *mut c_void]);
+        let mut fake = FakeComObject {
+            vtable: vtbl.as_ptr(),
+            calls: AtomicU32::new(0),
+        };
+        let fake_ptr = (&mut fake as *mut FakeComObject).cast();
+
+        let i32_arr_type = table.array(&table.i32_type());
+        let direct_fill = AbiMethodSignature::new(&table)
+            .add_out_fill_type(ParameterType::winrt(i32_arr_type.clone()))
+            .build(0);
+        assert!(matches!(
+            direct_fill.strategy.0,
+            CallStrategy::DirectFillArray
+        ));
+        let direct_fill_prepared = AbiMethodSignature::new(&table)
+            .add_out_fill_type(ParameterType::winrt(i32_arr_type.clone()))
+            .build_prepared(0);
+        assert!(matches!(
+            direct_fill_prepared.strategy.0,
+            CallStrategy::DirectFillArray
+        ));
+
+        let direct_1in_fill = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.i32_type()))
+            .add_out_fill_type(ParameterType::winrt(i32_arr_type.clone()))
+            .build(1);
+        assert!(matches!(
+            direct_1in_fill.strategy.0,
+            CallStrategy::Direct1InFillArray
+        ));
+        let direct_1in_fill_prepared = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.i32_type()))
+            .add_out_fill_type(ParameterType::winrt(i32_arr_type.clone()))
+            .build_prepared(1);
+        assert!(matches!(
+            direct_1in_fill_prepared.strategy.0,
+            CallStrategy::Direct1InFillArray
+        ));
+
+        let mismatched_u8 = WinRTValue::Array(
+            crate::array::ArrayData::from_u8_slice(table.u8_type(), &[0, 0]).unwrap(),
+        );
+        for bad in [&non_array_obj, &mismatched_u8] {
+            let err = direct_fill
+                .call_dynamic(fake_ptr, std::slice::from_ref(bad))
+                .expect_err("DirectFillArray Method must reject invalid input");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = direct_fill_prepared
+                .call_dynamic(&table, fake_ptr, std::slice::from_ref(bad))
+                .expect_err("DirectFillArray PreparedMethod must reject invalid input");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = direct_1in_fill
+                .call_dynamic(fake_ptr, &[WinRTValue::I32(5), bad.clone()])
+                .expect_err("Direct1InFillArray Method must reject invalid input");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = direct_1in_fill_prepared
+                .call_dynamic(&table, fake_ptr, &[WinRTValue::I32(5), bad.clone()])
+                .expect_err("Direct1InFillArray PreparedMethod must reject invalid input");
+            assert_eq!(err.code(), E_INVALIDARG);
+        }
+
+        // Capacity == 0 succeeds cleanly on both DirectFillArray and Direct1InFillArray.
+        let empty_i32_arr = WinRTValue::Array(crate::array::ArrayData::empty(table.i32_type()));
+        let out0 = direct_fill
+            .call_dynamic_single(fake_ptr, std::slice::from_ref(&empty_i32_arr))?
+            .expect("empty fill result");
+        assert_eq!(out0.as_array().unwrap().len(), 0);
+
+        let out1 = direct_1in_fill_prepared
+            .call_dynamic_single(&table, fake_ptr, &[WinRTValue::I32(5), empty_i32_arr])?
+            .expect("empty 1-in fill result");
+        assert_eq!(out1.as_array().unwrap().len(), 0);
+
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_array_element_abi_kinds_return_e_invalidarg_without_panicking() {
+        use std::ffi::c_void;
+        use windows_core::HRESULT;
+
+        const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
+
+        unsafe extern "system" fn should_never_run(
+            this: *mut c_void,
+            _a: usize,
+            _b: usize,
+            _c: usize,
+        ) -> HRESULT {
+            let object = unsafe { &*(this as *const FakeComObject) };
+            object.calls.fetch_add(1, Ordering::SeqCst);
+            HRESULT(0)
+        }
+
+        let table = MetadataTable::new();
+        let i32_arr = table.array(&table.i32_type());
+        let nested_arr = table.array(&i32_arr);
+        let generic_ty = table.generic(crate::metadata_table::IVECTOR, 1);
+        let out_val_ty = table.out_value(&table.i32_type());
+        let arr_iunk_ty = table.make(TypeKind::ArrayOfIUnknown);
+        let empty_struct_ty = table.struct_type("Test.EmptyArrayElem", &[]);
+        let valid_struct_ty = table.struct_type("Test.ValidArrayElem", &[table.i32_type()]);
+        let bad_param_ty = table.parameterized(&generic_ty, std::slice::from_ref(&i32_arr));
+
+        // 1. try_element_size succeeds only for valid WinRT array element types.
+        assert_eq!(table.i32_type().try_element_size(), Some(4));
+        assert_eq!(
+            table.hstring().try_element_size(),
+            Some(std::mem::size_of::<*mut c_void>())
+        );
+        assert_eq!(
+            table.object().try_element_size(),
+            Some(std::mem::size_of::<*mut c_void>())
+        );
+        assert_eq!(valid_struct_ty.try_element_size(), Some(4));
+        assert_eq!(i32_arr.try_element_size(), None);
+        assert_eq!(generic_ty.try_element_size(), None);
+        assert_eq!(out_val_ty.try_element_size(), None);
+        assert_eq!(arr_iunk_ty.try_element_size(), None);
+        assert_eq!(empty_struct_ty.try_element_size(), None);
+
+        let vtbl = Box::new([should_never_run as *mut c_void]);
+        let mut fake = FakeComObject {
+            vtable: vtbl.as_ptr(),
+            calls: AtomicU32::new(0),
+        };
+        let fake_ptr = (&mut fake as *mut FakeComObject).cast();
+
+        let inner_elem = WinRTValue::Array(crate::array::ArrayData::empty(table.i32_type()));
+        let nested_empty_val = WinRTValue::Array(crate::array::ArrayData::empty(i32_arr.clone()));
+        let nested_nonempty_val = WinRTValue::Array(crate::array::ArrayData::from_values(
+            i32_arr.clone(),
+            std::slice::from_ref(&inner_elem),
+        ));
+
+        // 2. FillArray (DirectFillArray + Libffi multi-out FillArray, Method + PreparedMethod)
+        //    with array(array(i32)) at BOTH capacity == 0 AND capacity > 0 must return E_INVALIDARG.
+        let direct_fill_nested = AbiMethodSignature::new(&table)
+            .add_out_fill_type(ParameterType::winrt(nested_arr.clone()))
+            .build(0);
+        assert!(matches!(
+            direct_fill_nested.strategy.0,
+            CallStrategy::DirectFillArray
+        ));
+        let direct_fill_nested_prep = AbiMethodSignature::new(&table)
+            .add_out_fill_type(ParameterType::winrt(nested_arr.clone()))
+            .build_prepared(0);
+        let libffi_fill_nested = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.u32_type()))
+            .add_out_fill_type(ParameterType::winrt(nested_arr.clone()))
+            .add_out_type(ParameterType::winrt(table.u32_type()))
+            .build(0);
+        assert!(matches!(
+            libffi_fill_nested.strategy.0,
+            CallStrategy::Libffi(_)
+        ));
+        let libffi_fill_nested_prep = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.u32_type()))
+            .add_out_fill_type(ParameterType::winrt(nested_arr.clone()))
+            .add_out_type(ParameterType::winrt(table.u32_type()))
+            .build_prepared(0);
+
+        for arg in [&nested_empty_val, &nested_nonempty_val] {
+            let err = direct_fill_nested
+                .call_dynamic(fake_ptr, std::slice::from_ref(arg))
+                .expect_err("DirectFillArray Method must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = direct_fill_nested_prep
+                .call_dynamic(&table, fake_ptr, std::slice::from_ref(arg))
+                .expect_err("DirectFillArray PreparedMethod must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = libffi_fill_nested
+                .call_dynamic(fake_ptr, &[WinRTValue::U32(0), arg.clone()])
+                .expect_err("Libffi FillArray Method must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = libffi_fill_nested_prep
+                .call_dynamic(&table, fake_ptr, &[WinRTValue::U32(0), arg.clone()])
+                .expect_err("Libffi FillArray PreparedMethod must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+        }
+
+        // 3. PassArray (DirectPassArray0Out + Libffi PassArray, Method + PreparedMethod)
+        //    with array(array(i32)) at len 0 and len > 0 must return E_INVALIDARG.
+        let direct_pass_nested = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(nested_arr.clone()))
+            .build(0);
+        assert!(matches!(
+            direct_pass_nested.strategy.0,
+            CallStrategy::DirectPassArray0Out
+        ));
+        let direct_pass_nested_prep = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(nested_arr.clone()))
+            .build_prepared(0);
+        let libffi_pass_nested = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.u32_type()))
+            .add_in_type(ParameterType::winrt(nested_arr.clone()))
+            .build(0);
+        assert!(matches!(
+            libffi_pass_nested.strategy.0,
+            CallStrategy::Libffi(_)
+        ));
+        let libffi_pass_nested_prep = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.u32_type()))
+            .add_in_type(ParameterType::winrt(nested_arr.clone()))
+            .build_prepared(0);
+
+        for arg in [&nested_empty_val, &nested_nonempty_val] {
+            let err = direct_pass_nested
+                .call_dynamic(fake_ptr, std::slice::from_ref(arg))
+                .expect_err("DirectPassArray Method must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = direct_pass_nested_prep
+                .call_dynamic(&table, fake_ptr, std::slice::from_ref(arg))
+                .expect_err("DirectPassArray PreparedMethod must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = libffi_pass_nested
+                .call_dynamic(fake_ptr, &[WinRTValue::U32(0), arg.clone()])
+                .expect_err("Libffi PassArray Method must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+
+            let err = libffi_pass_nested_prep
+                .call_dynamic(&table, fake_ptr, &[WinRTValue::U32(0), arg.clone()])
+                .expect_err("Libffi PassArray PreparedMethod must reject array(array(i32))");
+            assert_eq!(err.code(), E_INVALIDARG);
+        }
+
+        // Passing ArrayData::empty(array(i32)) to a valid Object[] PassArray must also fail cleanly!
+        let pass_obj_arr = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.array(&table.object())))
+            .build(0);
+        let err = pass_obj_arr
+            .call_dynamic(fake_ptr, std::slice::from_ref(&nested_empty_val))
+            .expect_err("Object[] PassArray must reject ArrayData with nested array element type");
+        assert_eq!(err.code(), E_INVALIDARG);
+
+        // 4. Other non-array-element ABI kinds (Generic, OutValue, ArrayOfIUnknown, empty Struct,
+        //    malformed Parameterized) fail with E_INVALIDARG on FillArray, PassArray, and ReceiveArray.
+        for bad_elem in [
+            generic_ty,
+            out_val_ty,
+            arr_iunk_ty,
+            empty_struct_ty,
+            bad_param_ty,
+        ] {
+            let bad_arr_ty = table.array(&bad_elem);
+            let empty_bad = WinRTValue::Array(crate::array::ArrayData::empty(bad_elem));
+
+            let m_fill = AbiMethodSignature::new(&table)
+                .add_out_fill_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build(0);
+            assert_eq!(
+                m_fill
+                    .call_dynamic(fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+
+            let m_pass = AbiMethodSignature::new(&table)
+                .add_in_type(ParameterType::winrt(bad_arr_ty.clone()))
+                .build(0);
+            assert_eq!(
+                m_pass
+                    .call_dynamic(fake_ptr, std::slice::from_ref(&empty_bad))
+                    .unwrap_err()
+                    .code(),
+                E_INVALIDARG
+            );
+        }
+
+        let direct_recv_nested = AbiMethodSignature::new(&table)
+            .add_out_type(ParameterType::winrt(nested_arr.clone()))
+            .build(0);
+        assert!(matches!(
+            direct_recv_nested.strategy.0,
+            CallStrategy::DirectReceiveArray
+        ));
+        assert_eq!(
+            direct_recv_nested
+                .call_dynamic(fake_ptr, &[])
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+
+        let libffi_recv_nested = AbiMethodSignature::new(&table)
+            .add_in_type(ParameterType::winrt(table.u32_type()))
+            .add_out_type(ParameterType::winrt(nested_arr))
+            .build(0);
+        assert!(matches!(
+            libffi_recv_nested.strategy.0,
+            CallStrategy::Libffi(_)
+        ));
+        assert_eq!(
+            libffi_recv_nested
+                .call_dynamic(fake_ptr, &[WinRTValue::U32(0)])
+                .unwrap_err()
+                .code(),
+            E_INVALIDARG
+        );
+
+        // No native vtable slot was ever invoked for any rejected signature/argument.
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     }
 }

@@ -371,6 +371,14 @@ fn sdk_http_progress_vector_and_map_with_nullable_and_nonnull_com_fields() {
         TotalBytesToReceive: None,
         Retries: 1,
     };
+    let p_other_ref_diff_num = HttpProgress {
+        Stage: HttpProgressStage::SendingContent,
+        BytesSent: 512,
+        TotalBytesToSend: Some(ref_c.clone()),
+        BytesReceived: 0,
+        TotalBytesToReceive: None,
+        Retries: 1,
+    };
     let p_null_refs = HttpProgress {
         Stage: HttpProgressStage::ReceivingContent,
         BytesSent: 1024,
@@ -401,17 +409,20 @@ fn sdk_http_progress_vector_and_map_with_nullable_and_nonnull_com_fields() {
     );
     assert!(read0.TotalBytesToReceive.is_none());
 
-    // COM pointer identity equality: ref_a matches, distinct ref_b does NOT match.
+    // IReference<u64> fields compare by boxed u64 value equality:
+    // distinct ref_b(1024) matches ref_a(1024), while ref_c(4096) does NOT match.
     let mut index = u32::MAX;
     assert!(vector.IndexOf(&p_with_refs, &mut index).unwrap());
     assert_eq!(index, 0);
-    assert!(!vector.IndexOf(&p_other_ref_same_num, &mut index).unwrap());
+    assert!(vector.IndexOf(&p_other_ref_same_num, &mut index).unwrap());
+    assert_eq!(index, 0);
+    assert!(!vector.IndexOf(&p_other_ref_diff_num, &mut index).unwrap());
     assert!(vector.IndexOf(&p_null_refs, &mut index).unwrap());
     assert_eq!(index, 1);
 
     // Append, SetAt, ReplaceAll, GetMany
-    vector.Append(&p_other_ref_same_num).unwrap();
-    assert!(vector.IndexOf(&p_other_ref_same_num, &mut index).unwrap());
+    vector.Append(&p_other_ref_diff_num).unwrap();
+    assert!(vector.IndexOf(&p_other_ref_diff_num, &mut index).unwrap());
     assert_eq!(index, 2);
     let mut many = [
         HttpProgress::default(),
@@ -434,7 +445,7 @@ fn sdk_http_progress_vector_and_map_with_nullable_and_nonnull_com_fields() {
     );
     assert_eq!(
         many[2].TotalBytesToSend.as_ref().unwrap().Value().unwrap(),
-        1024
+        4096
     );
 
     vector.ReplaceAll(&[p_null_refs.clone()]).unwrap();
@@ -466,12 +477,19 @@ fn sdk_http_progress_vector_and_map_with_nullable_and_nonnull_com_fields() {
     .cast()
     .unwrap();
     assert_eq!(map_k.Lookup(&p_with_refs).unwrap(), 1);
-    assert!(!map_k.HasKey(&p_other_ref_same_num).unwrap());
-    assert!(!map_k.Insert(&p_other_ref_same_num, 3).unwrap());
+    assert!(map_k.HasKey(&p_other_ref_same_num).unwrap());
+    assert_eq!(map_k.Lookup(&p_other_ref_same_num).unwrap(), 1);
+    assert!(map_k.Insert(&p_other_ref_same_num, 3).unwrap());
+    assert_eq!(map_k.Size().unwrap(), 2);
+    assert_eq!(map_k.Lookup(&p_with_refs).unwrap(), 3);
+    assert!(!map_k.HasKey(&p_other_ref_diff_num).unwrap());
+    assert!(!map_k.Insert(&p_other_ref_diff_num, 4).unwrap());
     assert_eq!(map_k.Size().unwrap(), 3);
-    assert_eq!(map_k.Lookup(&p_other_ref_same_num).unwrap(), 3);
+    assert_eq!(map_k.Lookup(&p_other_ref_diff_num).unwrap(), 4);
     map_k.Remove(&p_with_refs).unwrap();
     assert!(!map_k.HasKey(&p_with_refs).unwrap());
+    assert!(!map_k.HasKey(&p_other_ref_same_num).unwrap());
+    assert!(map_k.HasKey(&p_other_ref_diff_num).unwrap());
 
     let map_v: IMap<i32, HttpProgress> = create_map_from_values(
         &[(WinRTValue::I32(7), init0)],
