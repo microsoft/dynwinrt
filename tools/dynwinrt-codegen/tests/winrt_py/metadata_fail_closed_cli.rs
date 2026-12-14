@@ -694,7 +694,7 @@ fn build_valid_generic_default_winmd() -> Vec<u8> {
         "Tests.CorruptDefault",
         "CorruptDefaultClass",
         writer::TypeDefOrRef::TypeRef(object),
-        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
+        TypeAttributes::Public | TypeAttributes::WindowsRuntime,
     );
     let impl_row = file.InterfaceImpl(
         class,
@@ -708,6 +708,12 @@ fn build_valid_generic_default_winmd() -> Vec<u8> {
         writer::HasAttribute::InterfaceImpl(impl_row),
         writer::AttributeType::MemberRef(default_ctor),
         &[],
+    );
+    let _derived = file.TypeDef(
+        "Tests.CorruptDefault",
+        "DerivedChildClass",
+        writer::TypeDefOrRef::TypeDef(class),
+        TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
     );
     file.into_stream()
 }
@@ -790,29 +796,45 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
     let mut invalid_iface_impl = base;
     patch_interface_impl_interface_coded_index(&mut invalid_iface_impl, 0xFFFF);
 
-    let fixtures: &[(&str, &[u8], &[&str])] = &[
+    let fixtures: &[(&str, &str, &[u8], &[&str])] = &[
         (
             "truncated-typespec.winmd",
+            "CorruptDefaultClass",
             &truncated_typespec,
             &["TypeSpec.Signature", "truncated"],
         ),
         (
             "empty-typespec.winmd",
+            "CorruptDefaultClass",
             &empty_typespec,
             &["TypeSpec.Signature", "empty"],
         ),
         (
             "szarray-typespec.winmd",
+            "CorruptDefaultClass",
             &szarray_typespec,
             &["TypeSpec.Signature", "unsupported element type 0x1d"],
         ),
         (
             "mvar-typespec.winmd",
+            "CorruptDefaultClass",
             &mvar_typespec,
             &["TypeSpec.Signature", "unsupported element type 0x1e"],
         ),
         (
             "var99-default-typespec.winmd",
+            "CorruptDefaultClass",
+            &var99_typespec,
+            &[
+                "Tests.CorruptDefault.CorruptDefaultClass",
+                "malformed DefaultAttribute",
+                "open generic",
+                "VAR",
+            ],
+        ),
+        (
+            "var99-derived-child.winmd",
+            "DerivedChildClass",
             &var99_typespec,
             &[
                 "Tests.CorruptDefault.CorruptDefaultClass",
@@ -823,12 +845,13 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
         ),
         (
             "invalid-interface-impl.winmd",
+            "CorruptDefaultClass",
             &invalid_iface_impl,
             &["InterfaceImpl.Interface", "TypeDefOrRef"],
         ),
     ];
 
-    for (name, bytes, expected_snippets) in fixtures {
+    for (name, class_name, bytes, expected_snippets) in fixtures {
         let fixture_dir = temp.0.join(name.trim_end_matches(".winmd"));
         fs::create_dir_all(&fixture_dir).unwrap();
         let winmd_path = fixture_dir.join(name);
@@ -843,7 +866,7 @@ fn corrupt_typespec_and_interface_impl_metadata_cli_fails_closed_with_exit_1() {
                     "--namespace",
                     "Tests.CorruptDefault",
                     "--class-name",
-                    "CorruptDefaultClass",
+                    class_name,
                     "--lang",
                     lang,
                     "--output",

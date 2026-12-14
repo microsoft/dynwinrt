@@ -338,17 +338,35 @@ fn parse_pe_metadata_info(bytes: &[u8]) -> Result<FileMetadataInfo, String> {
                 let _ = read_compressed_u32(bytes, cursor)?;
                 Ok(())
             }
-            // ARRAY: element_type (read_type_signature), rank, num_sizes, sizes..., num_lo_bounds, lo_bounds...
+            // ARRAY: element_type (read_type_signature), rank==1, num_sizes==1, size, num_lo_bounds<=1 (lo_bound==0)
             0x14 => {
                 validate_type_signature(bytes, cursor, row_counts, depth + 1)?;
-                let _rank = read_compressed_u32(bytes, cursor)?;
-                let num_sizes = read_compressed_u32(bytes, cursor)?;
-                for _ in 0..num_sizes {
-                    let _ = read_compressed_u32(bytes, cursor)?;
+                let rank = read_compressed_u32(bytes, cursor)?;
+                if rank != 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY rank {rank} in TypeSpec.Signature"
+                    ));
                 }
+                let num_sizes = read_compressed_u32(bytes, cursor)?;
+                if num_sizes != 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY num_sizes {num_sizes} in TypeSpec.Signature"
+                    ));
+                }
+                let _size = read_compressed_u32(bytes, cursor)?;
                 let num_lo_bounds = read_compressed_u32(bytes, cursor)?;
-                for _ in 0..num_lo_bounds {
-                    let _ = read_compressed_u32(bytes, cursor)?;
+                if num_lo_bounds > 1 {
+                    return Err(format!(
+                        "win32.metadata: unsupported ARRAY num_lo_bounds {num_lo_bounds} in TypeSpec.Signature"
+                    ));
+                }
+                if num_lo_bounds == 1 {
+                    let lo_bound = read_compressed_u32(bytes, cursor)?;
+                    if lo_bound != 0 {
+                        return Err(format!(
+                            "win32.metadata: unsupported ARRAY lo_bound {lo_bound} in TypeSpec.Signature"
+                        ));
+                    }
                 }
                 Ok(())
             }
