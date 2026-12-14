@@ -605,6 +605,17 @@ impl SharedAsyncState {
         )
     }
 
+    pub(crate) fn attached_completion_status(&self) -> PyResult<Option<AsyncStatus>> {
+        let slot = self
+            .completion
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("async completion state lock was poisoned"))?;
+        match &*slot {
+            CompletionSlot::Ready(existing) => Ok(existing.status()),
+            CompletionSlot::Empty | CompletionSlot::Attaching(_) => Ok(None),
+        }
+    }
+
     pub(crate) fn ensure_completion(
         &self,
         py: Python<'_>,
@@ -1089,12 +1100,39 @@ fn current_thread_is_sta() -> PyResult<bool> {
     }
 }
 
+fn loaded_asyncio<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let modules = py.import("sys")?.getattr("modules")?;
+    let module = modules.call_method1("get", ("asyncio",))?;
+    if module.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(module))
+    }
+}
+
 fn has_running_event_loop(py: Python<'_>) -> PyResult<bool> {
-    match py.import("asyncio")?.call_method0("get_running_loop") {
+    let Some(asyncio) = loaded_asyncio(py)? else {
+        return Ok(false);
+    };
+    match asyncio.call_method0("get_running_loop") {
         Ok(_) => Ok(true),
         Err(error) if error.is_instance_of::<PyRuntimeError>(py) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn is_asyncio_cancelled_error(py: Python<'_>, typ: &Bound<'_, PyAny>) -> PyResult<bool> {
+    let Some(asyncio) = loaded_asyncio(py)? else {
+        return Ok(false);
+    };
+    let cancelled_cls = asyncio.getattr("CancelledError")?;
+    if typ.is_instance(&cancelled_cls)? {
+        return Ok(true);
+    }
+    if let Ok(typ_cls) = typ.cast::<pyo3::types::PyType>() {
+        return typ_cls.is_subclass(&cancelled_cls);
+    }
+    Ok(false)
 }
 
 pub(crate) fn wait_for_async(
@@ -1294,8 +1332,44 @@ impl CoroutineProtocol {
             PyRuntimeError::new_err("the WinRT async operation has been released")
         })?;
         let coroutine = operation.await_coroutine(py)?.unbind();
-        *self.lock_state()? = CoroutineExecutionState::Executing(owner.clone_ref(py));
+        self.enter_new_coroutine(py, &owner, &coroutine)?;
         Ok((owner, coroutine))
+    }
+
+    fn enter_new_coroutine(
+        &self,
+        py: Python<'_>,
+        owner: &Py<PyAny>,
+        coroutine: &Py<PyAny>,
+    ) -> PyResult<()> {
+        let mut state = self.lock_state()?;
+        match &*state {
+            CoroutineExecutionState::New => {
+                *state = CoroutineExecutionState::Executing(owner.clone_ref(py));
+                Ok(())
+            }
+            CoroutineExecutionState::Suspended { .. } => {
+                drop(state);
+                let _ = coroutine.call_method0(py, "close");
+                Err(PyRuntimeError::new_err(
+                    "WinRT async coroutine is already being awaited by another task",
+                ))
+            }
+            CoroutineExecutionState::Executing(_) => {
+                drop(state);
+                let _ = coroutine.call_method0(py, "close");
+                Err(PyRuntimeError::new_err(
+                    "WinRT async coroutine is already executing",
+                ))
+            }
+            CoroutineExecutionState::Finished | CoroutineExecutionState::Closed => {
+                drop(state);
+                let _ = coroutine.call_method0(py, "close");
+                Err(PyRuntimeError::new_err(
+                    "cannot reuse already awaited WinRT async coroutine",
+                ))
+            }
+        }
     }
 
     fn finish_call(
@@ -1360,26 +1434,63 @@ impl CoroutineProtocol {
             .getattr("_dynwinrt_validate_throw")?
             .call1((typ.clone_ref(py), validation_value, validation_traceback))?;
 
-        let was_new = {
-            let mut state = self.lock_state()?;
-            if matches!(*state, CoroutineExecutionState::New) {
-                *state = CoroutineExecutionState::Closed;
-                true
-            } else {
-                false
+        let is_new = matches!(*self.lock_state()?, CoroutineExecutionState::New);
+        if is_new {
+            let should_drain_cancel = operation.is_some()
+                && is_asyncio_cancelled_error(py, typ.bind(py))?
+                && has_running_event_loop(py)?;
+            if should_drain_cancel {
+                let operation = operation.expect("checked is_some above");
+                let exc = py
+                    .import("dynwinrt.dynwinrt")?
+                    .getattr("_dynwinrt_materialize_throw")?
+                    .call1((
+                        typ.clone_ref(py),
+                        value
+                            .as_ref()
+                            .map(|value| value.clone_ref(py))
+                            .unwrap_or_else(|| py.None()),
+                        traceback
+                            .as_ref()
+                            .map(|traceback| traceback.clone_ref(py))
+                            .unwrap_or_else(|| py.None()),
+                    ))?;
+                let owner = self.current_owner(py)?;
+                let coroutine = operation.cancel_unstarted_coroutine(py, exc)?.unbind();
+                self.enter_new_coroutine(py, &owner, &coroutine)?;
+                let result = coroutine.call_method1(py, "send", (py.None(),));
+                self.finish_call(py, owner, coroutine, &result)?;
+                let cleanup_result = if result.is_err() {
+                    operation.clear_progress_dispatcher(py)
+                } else {
+                    Ok(())
+                };
+                return finish_with_cleanup(py, result, cleanup_result);
             }
-        };
-        if was_new {
-            let result = py
-                .import("dynwinrt.dynwinrt")?
-                .getattr("_dynwinrt_empty_coroutine")?
-                .call0()
-                .and_then(|coroutine| throw_into_coroutine(py, &coroutine, typ, value, traceback));
-            let cleanup_result = match operation {
-                Some(operation) => operation.stop(py),
-                None => Ok(()),
+
+            let transitioned_to_closed = {
+                let mut state = self.lock_state()?;
+                if matches!(*state, CoroutineExecutionState::New) {
+                    *state = CoroutineExecutionState::Closed;
+                    true
+                } else {
+                    false
+                }
             };
-            return finish_with_cleanup(py, result, cleanup_result);
+            if transitioned_to_closed {
+                let result = py
+                    .import("dynwinrt.dynwinrt")?
+                    .getattr("_dynwinrt_empty_coroutine")?
+                    .call0()
+                    .and_then(|coroutine| {
+                        throw_into_coroutine(py, &coroutine, typ, value, traceback)
+                    });
+                let cleanup_result = match operation {
+                    Some(operation) => operation.stop(py),
+                    None => Ok(()),
+                };
+                return finish_with_cleanup(py, result, cleanup_result);
+            }
         }
 
         let (owner, coroutine) = self.begin_call(operation, py, false)?;
@@ -1499,6 +1610,13 @@ impl CompletionDispatcher {
         self.active.store(false, Ordering::Release);
     }
 
+    fn try_settle(&self, py: Python<'_>, status: i32) -> PyResult<()> {
+        if !self.active.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        self.settle(py, status)
+    }
+
     fn settle(&self, py: Python<'_>, status: i32) -> PyResult<()> {
         if self.event_loop.call_method0(py, "is_closed")?.extract(py)? {
             return Ok(());
@@ -1524,7 +1642,7 @@ struct AsyncOperation {
     shared: Arc<SharedAsyncState>,
     converter: Py<PyAny>,
     state: Mutex<ExecutionState>,
-    completion_dispatcher: Mutex<Option<Arc<CompletionDispatcher>>>,
+    completion_dispatcher: Arc<Mutex<Option<Arc<CompletionDispatcher>>>>,
     progress_dispatcher: Mutex<Option<Arc<ProgressDispatcher>>>,
 }
 
@@ -1605,13 +1723,17 @@ impl AsyncOperation {
             shared,
             converter,
             state: Mutex::new(ExecutionState::Idle),
-            completion_dispatcher: Mutex::new(None),
+            completion_dispatcher: Arc::new(Mutex::new(None)),
             progress_dispatcher: Mutex::new(None),
         })
     }
 
     fn async_info(&self) -> PyResult<&dynwinrt::AsyncInfo> {
         ensure_async(&self.value)
+    }
+
+    fn ensure_access_thread(&self, name: &str) -> PyResult<()> {
+        ensure_native_access_thread(Some(self.shared.owner_thread), self.shared.is_agile(), name)
     }
 
     fn lock_state(&self) -> PyResult<MutexGuard<'_, ExecutionState>> {
@@ -1647,10 +1769,62 @@ impl AsyncOperation {
         Ok(())
     }
 
+    fn settle_completion_dispatcher_if_present(&self, py: Python<'_>) -> PyResult<()> {
+        let has_dispatcher = self
+            .completion_dispatcher
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("completion dispatcher lock was poisoned"))?
+            .is_some();
+        if !has_dispatcher {
+            return Ok(());
+        }
+        let status = match self.shared.attached_completion_status()? {
+            Some(status) => status,
+            None => detach_native(py, self.async_info()?, |info| info.status())
+                .map_err(map_dynwinrt_error)?,
+        };
+        if status == AsyncStatus::Started {
+            return Ok(());
+        }
+        let dispatcher = self
+            .completion_dispatcher
+            .lock()
+            .map_err(|_| PyRuntimeError::new_err("completion dispatcher lock was poisoned"))?
+            .take();
+        if let Some(dispatcher) = dispatcher {
+            dispatcher.try_settle(py, status.0)?;
+        }
+        Ok(())
+    }
+
     fn begin_cancel(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         let progress_result = self.clear_progress_dispatcher(py);
         let cancel_result = self.shared.request_cancel(py, self.async_info()?);
         finish_with_cleanup(py, cancel_result, progress_result)
+    }
+
+    fn finish_native_terminal_cleanup(&self, py: Python<'_>) -> PyResult<()> {
+        self.finish_native_terminal_cleanup_with_timeout(py, DEFAULT_CANCEL_DRAIN_TIMEOUT)
+    }
+
+    fn finish_native_terminal_cleanup_with_timeout(
+        &self,
+        py: Python<'_>,
+        timeout: Duration,
+    ) -> PyResult<()> {
+        let progress_result = self.clear_progress_dispatcher(py);
+        if !self.shared.progress_in_flight.is_idle()
+            && !self.shared.progress_in_flight.is_held_by_current_thread()
+        {
+            let deadline = Instant::now().checked_add(timeout);
+            let settled = py.detach(|| self.shared.progress_in_flight.wait_idle_until(deadline));
+            if !settled {
+                crate::runtime::log_progress_drain_timeout();
+            }
+        }
+        prune_settled_cancelled();
+        progress_result
     }
 
     fn finish_terminal_cleanup(&self, py: Python<'_>) -> PyResult<()> {
@@ -1662,19 +1836,9 @@ impl AsyncOperation {
         py: Python<'_>,
         timeout: Duration,
     ) -> PyResult<()> {
-        let progress_result = self.clear_progress_dispatcher(py);
+        let native_result = self.finish_native_terminal_cleanup_with_timeout(py, timeout);
         let completion_result = self.clear_completion_dispatcher();
-        if !self.shared.progress_in_flight.is_idle()
-            && !self.shared.progress_in_flight.is_held_by_current_thread()
-        {
-            let deadline = Instant::now().checked_add(timeout);
-            let settled = py.detach(|| self.shared.progress_in_flight.wait_idle_until(deadline));
-            if !settled {
-                crate::runtime::log_progress_drain_timeout();
-            }
-        }
-        prune_settled_cancelled();
-        finish_with_cleanup(py, progress_result, completion_result)
+        finish_with_cleanup(py, native_result, completion_result)
     }
 
     fn stop(&self, py: Python<'_>) -> PyResult<()> {
@@ -1777,6 +1941,7 @@ impl AsyncOperation {
         self: &Arc<Self>,
         py: Python<'py>,
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         ensure_python_callbacks_open()?;
         {
             let mut state = self.lock_state()?;
@@ -1847,12 +2012,14 @@ impl AsyncOperation {
                 }
             }
             let weak_dispatcher = Arc::downgrade(&dispatcher);
+            let weak_slot = Arc::downgrade(&self.completion_dispatcher);
             completion.on_complete(move |status| {
                 if !active.load(Ordering::Acquire) || weak_dispatcher.strong_count() == 0 {
                     return;
                 }
                 let active = active.clone();
                 let weak_dispatcher = weak_dispatcher.clone();
+                let weak_slot = weak_slot.clone();
                 run_or_defer_terminal_notification(move || {
                     if !active.load(Ordering::Acquire) || weak_dispatcher.strong_count() == 0 {
                         return;
@@ -1861,11 +2028,22 @@ impl AsyncOperation {
                         let Some(dispatcher) = weak_dispatcher.upgrade() else {
                             return;
                         };
-                        if active.load(Ordering::Acquire)
-                            && let Err(error) = dispatcher.settle(py, status.0)
-                        {
+                        if let Err(error) = dispatcher.try_settle(py, status.0) {
                             error.write_unraisable(py, Some(dispatcher.terminal_future.bind(py)));
                         }
+                        let removed = weak_slot.upgrade().and_then(|slot| {
+                            let mut guard =
+                                slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if guard
+                                .as_ref()
+                                .is_some_and(|current| Arc::ptr_eq(current, &dispatcher))
+                            {
+                                guard.take()
+                            } else {
+                                None
+                            }
+                        });
+                        drop(removed);
                         drop(dispatcher);
                     });
                 });
@@ -1883,7 +2061,14 @@ impl AsyncOperation {
         Ok((terminal_future, result_box))
     }
 
-    fn await_coroutine<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    fn prepare_driver<'py>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+    ) -> PyResult<(
+        Py<DynWinRTAsyncDriver>,
+        Bound<'py, PyAny>,
+        Bound<'py, PyAny>,
+    )> {
         let (terminal_future, result_box) = self.ensure_awaiting_state(py)?;
         let owner_thread = if self.shared.is_agile() {
             current_native_owner_thread(true)
@@ -1899,10 +2084,26 @@ impl AsyncOperation {
             },
         )?;
         track_native_owner(py, driver.clone_ref(py).into_any())?;
+        Ok((driver, terminal_future, result_box))
+    }
+
+    fn await_coroutine<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let (driver, terminal_future, result_box) = self.prepare_driver(py)?;
         let converter = self.converter.clone_ref(py);
         py.import("dynwinrt.dynwinrt")?
             .getattr("_dynwinrt_await_operation")?
             .call1((driver, terminal_future, result_box, converter))
+    }
+
+    fn cancel_unstarted_coroutine<'py>(
+        self: &Arc<Self>,
+        py: Python<'py>,
+        exc: Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (driver, terminal_future, result_box) = self.prepare_driver(py)?;
+        py.import("dynwinrt.dynwinrt")?
+            .getattr("_dynwinrt_cancel_unstarted_operation")?
+            .call1((driver, terminal_future, result_box, exc))
     }
 
     fn await_iter<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -1910,6 +2111,7 @@ impl AsyncOperation {
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         {
             let mut state = self.lock_state()?;
             match &*state {
@@ -1937,20 +2139,25 @@ impl AsyncOperation {
     }
 
     fn wait_terminal(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         let info = self.async_info()?;
         let settled = self.shared.wait_terminal(py, info, timeout)?;
         if settled {
-            self.finish_terminal_cleanup(py)?;
+            let native_cleanup = self.finish_native_terminal_cleanup(py);
+            let settle_result = self.settle_completion_dispatcher_if_present(py);
+            finish_with_cleanup(py, settle_result, native_cleanup)?;
         }
         Ok(settled)
     }
 
     fn id(&self, py: Python<'_>) -> PyResult<u32> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         let info = self.async_info()?;
         detach_native(py, info, |info| info.id()).map_err(map_dynwinrt_error)
     }
 
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         let info = self.async_info()?;
         let raw = detach_native(py, info, |info| info.status()).map_err(map_dynwinrt_error)?;
         let enum_cls = py.import("dynwinrt.dynwinrt")?.getattr("AsyncStatus")?;
@@ -1958,11 +2165,13 @@ impl AsyncOperation {
     }
 
     fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         let info = self.async_info()?;
         detach_native(py, info, |info| info.error_code().map(|hr| hr.0)).map_err(map_dynwinrt_error)
     }
 
     fn get_results(&self, py: Python<'_>, status: i32) -> PyResult<Py<DynWinRTValue>> {
+        self.ensure_access_thread("_DynWinRTAsync")?;
         if status == AsyncStatus::Canceled.0 {
             return Err(map_dynwinrt_error(dynwinrt::Error::Canceled));
         }
@@ -1996,6 +2205,14 @@ impl Drop for DynWinRTAsyncDriver {
 }
 
 impl DynWinRTAsyncDriver {
+    fn ensure_access_thread(&self) -> PyResult<()> {
+        ensure_native_access_thread(
+            self.owner_thread,
+            self.release_any_thread,
+            "_DynWinRTAsyncDriver",
+        )
+    }
+
     fn operation_snapshot(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
             .lock()
@@ -2033,6 +2250,7 @@ impl DynWinRTAsyncDriver {
 #[pymethods]
 impl DynWinRTAsyncDriver {
     fn _begin_cancel(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         if let Some(operation) = self.operation_snapshot()? {
             operation.begin_cancel(py)?;
         }
@@ -2040,6 +2258,7 @@ impl DynWinRTAsyncDriver {
     }
 
     fn _finish_terminal_cleanup(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         if let Some(operation) = self.operation_snapshot()? {
             operation.finish_terminal_cleanup(py)?;
         }
@@ -2047,6 +2266,7 @@ impl DynWinRTAsyncDriver {
     }
 
     fn _get_results(&self, py: Python<'_>, status: i32) -> PyResult<Py<DynWinRTValue>> {
+        self.ensure_access_thread()?;
         let operation = self.operation_snapshot()?.ok_or_else(|| {
             PyRuntimeError::new_err("the WinRT async operation has been released")
         })?;
@@ -2054,7 +2274,13 @@ impl DynWinRTAsyncDriver {
     }
 
     fn _detach(&self) -> PyResult<()> {
-        drop(self.take_operation()?);
+        if let Some(operation) = self.take_operation()? {
+            let safe_foreign = self.release_any_thread && operation.can_drop_on_foreign_thread();
+            if must_quarantine_owner(self.owner_thread, safe_foreign) {
+                std::mem::forget(operation);
+                log_unsafe_native_owner_drop();
+            }
+        }
         Ok(())
     }
 
@@ -2134,6 +2360,10 @@ impl Drop for DynWinRTAsync {
 }
 
 impl DynWinRTAsync {
+    fn ensure_access_thread(&self) -> PyResult<()> {
+        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")
+    }
+
     fn operation_opt(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
             .lock()
@@ -2190,12 +2420,14 @@ impl DynWinRTAsync {
     }
 
     fn __await__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation()?;
         self.coroutine.ensure_awaitable()?;
         operation.await_iter(py)
     }
 
     fn send(&self, py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation_opt()?;
         self.coroutine.send(operation.as_ref(), py, value)
     }
@@ -2208,44 +2440,49 @@ impl DynWinRTAsync {
         value: Option<Py<PyAny>>,
         traceback: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation_opt()?;
         self.coroutine
             .throw(operation.as_ref(), py, typ, value, traceback)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         let operation = self.operation()?;
         self.coroutine.close(&operation, py)
     }
 
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<u32> {
-        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.ensure_access_thread()?;
         self.operation()?.id(py)
     }
 
     #[getter]
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.ensure_access_thread()?;
         self.operation()?.status(py)
     }
 
     #[getter]
     fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
-        ensure_native_access_thread(self.owner_thread, self.release_any_thread, "_DynWinRTAsync")?;
+        self.ensure_access_thread()?;
         self.operation()?.error_code(py)
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         self.operation()?.wait(py)
     }
 
     #[pyo3(signature = (timeout=None))]
     fn wait_terminal(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        self.ensure_access_thread()?;
         self.operation()?.wait_terminal(py, timeout)
     }
 
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         self.operation()?.begin_cancel(py)
     }
 
@@ -2324,6 +2561,14 @@ impl Drop for DynWinRTAsyncWithProgress {
 }
 
 impl DynWinRTAsyncWithProgress {
+    fn ensure_access_thread(&self) -> PyResult<()> {
+        ensure_native_access_thread(
+            self.owner_thread,
+            self.release_any_thread,
+            "_DynWinRTAsyncWithProgress",
+        )
+    }
+
     fn operation_opt(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
             .lock()
@@ -2382,12 +2627,14 @@ impl DynWinRTAsyncWithProgress {
     }
 
     fn __await__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation()?;
         self.coroutine.ensure_awaitable()?;
         operation.await_iter(py)
     }
 
     fn send(&self, py: Python<'_>, value: Py<PyAny>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation_opt()?;
         self.coroutine.send(operation.as_ref(), py, value)
     }
@@ -2400,56 +2647,49 @@ impl DynWinRTAsyncWithProgress {
         value: Option<Py<PyAny>>,
         traceback: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         let operation = self.operation_opt()?;
         self.coroutine
             .throw(operation.as_ref(), py, typ, value, traceback)
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         let operation = self.operation()?;
         self.coroutine.close(&operation, py)
     }
 
     #[getter]
     fn id(&self, py: Python<'_>) -> PyResult<u32> {
-        ensure_native_access_thread(
-            self.owner_thread,
-            self.release_any_thread,
-            "_DynWinRTAsyncWithProgress",
-        )?;
+        self.ensure_access_thread()?;
         self.operation()?.id(py)
     }
 
     #[getter]
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        ensure_native_access_thread(
-            self.owner_thread,
-            self.release_any_thread,
-            "_DynWinRTAsyncWithProgress",
-        )?;
+        self.ensure_access_thread()?;
         self.operation()?.status(py)
     }
 
     #[getter]
     fn error_code(&self, py: Python<'_>) -> PyResult<i32> {
-        ensure_native_access_thread(
-            self.owner_thread,
-            self.release_any_thread,
-            "_DynWinRTAsyncWithProgress",
-        )?;
+        self.ensure_access_thread()?;
         self.operation()?.error_code(py)
     }
 
     fn wait(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.ensure_access_thread()?;
         self.operation()?.wait(py)
     }
 
     #[pyo3(signature = (timeout=None))]
     fn wait_terminal(&self, py: Python<'_>, timeout: Option<f64>) -> PyResult<bool> {
+        self.ensure_access_thread()?;
         self.operation()?.wait_terminal(py, timeout)
     }
 
     fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         self.operation()?.begin_cancel(py)
     }
 
@@ -2494,6 +2734,7 @@ impl DynWinRTAsyncWithProgress {
     }
 
     fn progress(&self, py: Python<'_>, callback: Py<PyAny>) -> PyResult<()> {
+        self.ensure_access_thread()?;
         ensure_python_callbacks_open()?;
         let loop_ = py
             .import("asyncio")?
@@ -3605,5 +3846,137 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn wait_terminal_settles_pending_completion_dispatcher_single_shot() {
+        const ENV_CHILD: &str = "DYNWINRT_ASYNC_WAIT_TERMINAL_CHILD";
+        if std::env::var(ENV_CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "async_runtime::tests::wait_terminal_settles_pending_completion_dispatcher_single_shot",
+                    "--nocapture",
+                ])
+                .env(ENV_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("wait-terminal-single-shot-ok")
+            );
+            return;
+        }
+
+        use std::sync::mpsc;
+        use windows::System::Threading::{ThreadPool, WorkItemHandler};
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        use windows::core::Interface;
+
+        Python::initialize();
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker_gate = gate.clone();
+        let handler = WorkItemHandler::new(move |_| {
+            let _ = started_tx.send(());
+            let (lock, cv) = &*worker_gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+            Ok(())
+        });
+        let action = ThreadPool::RunAsync(&handler).unwrap();
+        started_rx.recv().unwrap();
+
+        let (op, loop_, terminal_future, settle_calls) = Python::attach(|py| {
+            crate::runtime::tests::initialize_embedded_binding(py);
+            let asyncio = py.import("asyncio").unwrap();
+            let loop_ = asyncio.call_method0("new_event_loop").unwrap();
+            let events = py.import("asyncio.events").unwrap();
+            events.call_method1("_set_running_loop", (&loop_,)).unwrap();
+
+            let value = DynWinRTValue::new(dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
+                info: action.cast().unwrap(),
+                async_type: dynwinrt::MetadataTable::new().async_action(),
+            }));
+            let converter = py
+                .eval(c"lambda value: value", None, None)
+                .unwrap()
+                .unbind();
+            let (native, shared) = value.snapshot_async_checked(false).unwrap();
+            let op = Arc::new(AsyncOperation::new(py, native, shared, converter).unwrap());
+            let (terminal_future, _result_box) = op.ensure_awaiting_state(py).unwrap();
+            assert!(op.completion_dispatcher.lock().unwrap().is_some());
+
+            // Wrap loop.call_soon_threadsafe to count how many times settlement is enqueued.
+            let settle_calls = PyList::empty(py);
+            let orig_call_soon = loop_.getattr("call_soon_threadsafe").unwrap();
+            let locals = pyo3::types::PyDict::new(py);
+            locals.set_item("orig", orig_call_soon).unwrap();
+            locals.set_item("calls", &settle_calls).unwrap();
+            let wrapper = py
+                .eval(
+                    c"lambda *args, calls=calls, orig=orig: (calls.append(args), orig(*args))[1]",
+                    None,
+                    Some(&locals),
+                )
+                .unwrap();
+            loop_.setattr("call_soon_threadsafe", wrapper).unwrap();
+
+            events
+                .call_method1("_set_running_loop", (py.None(),))
+                .unwrap();
+            (
+                op,
+                loop_.unbind(),
+                terminal_future.unbind(),
+                settle_calls.unbind(),
+            )
+        });
+
+        // Release native completion while another thread calls op.wait_terminal().
+        let wait_op = op.clone();
+        let waiter = thread::spawn(move || {
+            Python::attach(|py| {
+                assert!(wait_op.wait_terminal(py, Some(5.0)).unwrap());
+            });
+        });
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        waiter.join().unwrap();
+
+        Python::attach(|py| {
+            // Run the event loop until terminal_future settles; it must never hang.
+            let asyncio = py.import("asyncio").unwrap();
+            let wait_for = asyncio
+                .call_method1("wait_for", (terminal_future.bind(py), 5.0))
+                .unwrap();
+            let status: i32 = loop_
+                .bind(py)
+                .call_method1("run_until_complete", (wait_for,))
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(status, AsyncStatus::Completed.0);
+            assert!(op.completion_dispatcher.lock().unwrap().is_none());
+            assert_eq!(
+                settle_calls.bind(py).len(),
+                1,
+                "CompletionDispatcher::try_settle must schedule settlement exactly once"
+            );
+            loop_.bind(py).call_method0("close").unwrap();
+            println!("wait-terminal-single-shot-ok");
+        });
     }
 }
