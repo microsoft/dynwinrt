@@ -449,7 +449,7 @@ fn leaf_property_value_to_javascript<'env>(
     Data::Double(v) => tag_if_needed(to_unknown(env, v)?),
     Data::Char16(v) => tag_if_needed(utf16_unknown(env, &[v])?),
     Data::Boolean(v) => to_unknown(env, v),
-    Data::String(v) => to_unknown(env, v),
+    Data::String(v) => crate::utf16::hstring_to_js(env, &v),
     Data::Guid(v) => tag_if_needed(to_unknown(env, property_value_guid(v))?),
     Data::DateTime(v) => tag_if_needed(create_datetime_object(env, v)?),
     Data::TimeSpan(v) => tag_if_needed(create_timespan_object(env, v)?),
@@ -535,7 +535,10 @@ fn leaf_property_value_to_javascript<'env>(
     }
     Data::Char16Array(v) => tag_if_needed(utf16_array_unknown(env, v)?),
     Data::BooleanArray(v) => tag_if_needed(to_unknown(env, v)?),
-    Data::StringArray(v) => tag_if_needed(to_unknown(env, v)?),
+    Data::StringArray(v) => tag_if_needed(create_array_from_unknowns(
+      env,
+      v.iter().map(|item| crate::utf16::hstring_to_js(env, item)),
+    )?),
     Data::GuidArray(v) => tag_if_needed(to_unknown(
       env,
       v.into_iter().map(property_value_guid).collect::<Vec<_>>(),
@@ -1358,7 +1361,7 @@ fn infer_plain_array(value: &Unknown<'_>) -> napi::Result<Data> {
       .map(Data::BooleanArray),
     UnambiguousArrayKind::String => items
       .iter()
-      .map(|item| unsafe { String::from_napi_value(raw_env, item.raw()) })
+      .map(|item| unsafe { crate::utf16::raw_js_to_hstring(raw_env, item.raw()) })
       .collect::<napi::Result<Vec<_>>>()
       .map(Data::StringArray),
     UnambiguousArrayKind::Guid => items
@@ -1453,7 +1456,7 @@ fn box_as_data(
         ));
       }
       Ok(Data::String(unsafe {
-        String::from_napi_value(raw_env, value.raw())
+        crate::utf16::raw_js_to_hstring(raw_env, value.raw())
       }?))
     }
     BoxTarget::Guid => Ok(Data::Guid(read_guid(value, "PropertyType.Guid")?)),
@@ -1570,7 +1573,7 @@ fn box_as_data(
             format!("PropertyType.StringArray[{i}]: expected a string"),
           ));
         }
-        unsafe { String::from_napi_value(raw_env, item.raw()) }
+        unsafe { crate::utf16::raw_js_to_hstring(raw_env, item.raw()) }
       })
       .collect::<napi::Result<Vec<_>>>()
       .map(Data::StringArray),
@@ -1654,7 +1657,7 @@ fn default_box_data(env: Env, value: &Unknown<'_>, depth: usize) -> napi::Result
       bool::from_napi_value(raw_env, value.raw())
     }?)),
     ValueType::String => Ok(Data::String(unsafe {
-      String::from_napi_value(raw_env, value.raw())
+      crate::utf16::raw_js_to_hstring(raw_env, value.raw())
     }?)),
     ValueType::Number => Err(napi::Error::new(
       napi::Status::InvalidArg,

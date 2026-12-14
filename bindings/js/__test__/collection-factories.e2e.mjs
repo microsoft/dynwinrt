@@ -377,3 +377,52 @@ test('generated factories support owned non-POD structs with HSTRING content equ
   assert.equal(vector.size, 0)
   assert.deepEqual(snapshot.toArray(), [first])
 })
+
+test('generated IVector_String preserves lone UTF-16 surrogates across getAt, getMany, and replaceAll', (t) => {
+  const keep = own(t)
+  const high = '🚀'.slice(0, 1)
+  const low = '\udc00'
+  const items = [high, low, `a\0${high}b${low}`, '', '🚀']
+  const vector = keep(generated.IVector_String.create(items))
+  for (let i = 0; i < items.length; i++) {
+    assert.equal(vector.getAt(i), items[i])
+  }
+  assert.deepEqual(vector.getMany(0, items.length), items)
+  assert.deepEqual(vector.toArray(), items)
+
+  const replacement = [low, high, `${low}\0${high}`]
+  vector.replaceAll(replacement)
+  assert.equal(vector.size, replacement.length)
+  assert.deepEqual(vector.getMany(0, replacement.length), replacement)
+  assert.deepEqual(vector.toArray(), replacement)
+})
+
+test('generated collection .at() matches ECMA-262 Array.prototype.at() semantics', (t) => {
+  const keep = own(t)
+  const items = ['alpha', 'beta', 'gamma']
+  const vector = keep(generated.IVector_String.create(items))
+  const view = keep(vector.getView())
+  for (const col of [vector, view]) {
+    assert.equal(col.at(0), 'alpha')
+    assert.equal(col.at(-1), 'gamma')
+    assert.equal(col.at(1.9), 'beta')
+    assert.equal(col.at(-0.5), 'alpha')
+    assert.equal(col.at(-1.9), 'gamma')
+    assert.equal(col.at(Number.NaN), 'alpha')
+    assert.equal(col.at(undefined), 'alpha')
+    assert.equal(col.at(Number.POSITIVE_INFINITY), undefined)
+    assert.equal(col.at(Number.NEGATIVE_INFINITY), undefined)
+    assert.equal(col.at(99), undefined)
+    assert.equal(col.at(-99), undefined)
+    assert.throws(() => col.at(0n), TypeError)
+  }
+
+  const empty = keep(generated.IVector_String.create([]))
+  const emptyView = keep(empty.getView())
+  for (const col of [empty, emptyView]) {
+    assert.equal(col.at(0), undefined)
+    assert.equal(col.at(Number.NaN), undefined)
+    assert.equal(col.at(-0.5), undefined)
+    assert.equal(col.at(-1), undefined)
+  }
+})
