@@ -68,6 +68,17 @@ Related docs:
 - **N-API native class identity:** Handwritten bridges must use tag-checked
   `native_class_ref::with_ref` / `with_mut`, never JavaScript `instanceof`,
   constructor names, or unguarded `napi_unwrap`.
+- **Core-driven invalidation epochs:** When host bindings retain input
+  pointee/buffer owners for native aggregates, prune retained owners strictly
+  from core per-field invalidation epochs (not root pointer type or global call
+  completion) so read-only inputs sharing an output struct layout (e.g., DPAPI
+  `CRYPT_INTEGER_BLOB`) never suffer UAF on reuse and partial-prepare failures
+  stay exact.
+- **IOCP & handle-sentinel discipline:** Never hold registry locks across
+  blocking OS syscalls; keep IOCP handles open until after all workers join
+  (bounded wait + wake); distinguish `INVALID_SOCKET` (`usize::MAX`, socket `0`
+  is valid) from `INVALID_HANDLE_VALUE` / `NULL`; and do not mark
+  `pending_teardown` on `WSANOTINITIALISED` (`10093`).
 
 ## COM / WinRT threading, apartments & async lifecycle
 
@@ -129,6 +140,13 @@ Related docs:
   re-entrancy guard so re-entrant `close()` fails closed instead of recursing
   (`RecursionError`), deadlocking on drain barriers, or uninitializing COM
   mid-drain.
+- **Callback-capable / thread-affine destructor lock reentrancy:** Never drop
+  `Arc<OwnedResource>` or invoke callback-capable cleanup (e.g.,
+  `DestroyWindow` / `WM_DESTROY`) while holding aggregate, resource, or host
+  mutexes; extract retired owners into a caller-owned `Vec` dropped strictly
+  after lock release, fail fast on thread-affine close or exclusive access
+  under any active borrow (any thread), and reject callback-capable cleanups as
+  owned aggregate output fields.
 - **Pure probes & locked paths — zero implicit `windows_core::Error` /
   `IErrorInfo` side effects:** `windows_core::Error::new` and `HRESULT::ok()`
   implicitly invoke `RoOriginateErrorW` + `GetErrorInfo` (mutating TLS

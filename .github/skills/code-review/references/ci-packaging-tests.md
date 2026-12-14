@@ -76,6 +76,13 @@ Related docs:
   in-process `CoInitializeEx(MTA)` + `CoUninitialize()` (which tears down the
   process-wide implicit MTA observed by sibling parallel test threads); use
   per-thread STA or a subprocess.
+- **Deterministic async readiness over fixed sleeps:** Never rely on
+  `Atomics.wait` or fixed sleeps for OS threadpool async completion readiness
+  in tests; wait on observable completion state (e.g., `IAsyncInfo.Status` or
+  completion callbacks) with a bounded timeout instead.
+- **Process-global subsystem test serialization:** Serialize parallel unit tests
+  that inspect or assert process-wide subsystem lease counts (`Winsock`,
+  `GDI+`) to avoid TOCTOU adopt/drop crashes.
 - **Documentation & PR accuracy:** Confirm README, architecture docs, and PR
   descriptions match observed runtime behavior, failure modes, escape hatches,
   and compatibility boundaries.
