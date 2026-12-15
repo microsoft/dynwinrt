@@ -1102,12 +1102,12 @@ fn current_thread_is_sta() -> PyResult<bool> {
 
 fn loaded_asyncio<'py>(py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let modules = py.import("sys")?.getattr("modules")?;
-    let module = modules.call_method1("get", ("asyncio",))?;
-    if module.is_none() {
-        Ok(None)
-    } else {
-        Ok(Some(module))
+    if modules.call_method1("get", ("asyncio",))?.is_none() {
+        return Ok(None);
     }
+    // Synchronize through Python's per-module import lock when another thread
+    // has inserted `sys.modules["asyncio"]` and is still executing its body.
+    Ok(Some(py.import("asyncio")?.into_any()))
 }
 
 fn has_running_event_loop(py: Python<'_>) -> PyResult<bool> {
@@ -1797,6 +1797,12 @@ impl AsyncOperation {
         Ok(())
     }
 
+    fn settle_or_clear_completion_dispatcher(&self, py: Python<'_>) -> PyResult<()> {
+        let settle_result = self.settle_completion_dispatcher_if_present(py);
+        let clear_result = self.clear_completion_dispatcher();
+        finish_with_cleanup(py, settle_result, clear_result)
+    }
+
     fn begin_cancel(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_access_thread("_DynWinRTAsync")?;
         let progress_result = self.clear_progress_dispatcher(py);
@@ -1837,7 +1843,7 @@ impl AsyncOperation {
         timeout: Duration,
     ) -> PyResult<()> {
         let native_result = self.finish_native_terminal_cleanup_with_timeout(py, timeout);
-        let completion_result = self.clear_completion_dispatcher();
+        let completion_result = self.settle_or_clear_completion_dispatcher(py);
         finish_with_cleanup(py, native_result, completion_result)
     }
 
@@ -2239,7 +2245,7 @@ impl DynWinRTAsyncDriver {
         if let Some(operation) = self.operation_snapshot()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncDriver")?;
             operation.ensure_release_safe(py, target)?;
-            let _ = operation.clear_completion_dispatcher();
+            let _ = operation.settle_or_clear_completion_dispatcher(py);
             let _ = operation.clear_progress_dispatcher(py);
         }
         drop(self.take_operation()?);
@@ -2387,7 +2393,7 @@ impl DynWinRTAsync {
         if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsync")?;
             operation.ensure_release_safe(py, target)?;
-            let _ = operation.clear_completion_dispatcher();
+            let _ = operation.settle_or_clear_completion_dispatcher(py);
             let _ = operation.clear_progress_dispatcher(py);
         }
         drop(self.take_operation()?);
@@ -2592,7 +2598,7 @@ impl DynWinRTAsyncWithProgress {
         if let Some(operation) = self.operation_opt()? {
             ensure_native_owner_thread(self.owner_thread, false, "_DynWinRTAsyncWithProgress")?;
             operation.ensure_release_safe(py, target)?;
-            let _ = operation.clear_completion_dispatcher();
+            let _ = operation.settle_or_clear_completion_dispatcher(py);
             let _ = operation.clear_progress_dispatcher(py);
         }
         drop(self.take_operation()?);
@@ -3978,5 +3984,345 @@ mod tests {
             loop_.bind(py).call_method0("close").unwrap();
             println!("wait-terminal-single-shot-ok");
         });
+    }
+
+    #[test]
+    fn release_owner_settles_pending_completion_dispatcher_single_shot() {
+        const ENV_CHILD: &str = "DYNWINRT_ASYNC_RELEASE_OWNER_SETTLE_CHILD";
+        if std::env::var(ENV_CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "async_runtime::tests::release_owner_settles_pending_completion_dispatcher_single_shot",
+                    "--nocapture",
+                ])
+                .env(ENV_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("release-owner-single-shot-ok")
+            );
+            return;
+        }
+
+        use std::sync::mpsc;
+        use windows::System::Threading::{ThreadPool, WorkItemHandler};
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+        use windows::core::Interface;
+
+        Python::initialize();
+        let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+
+        for owner_kind in ["driver", "async", "async_with_progress"] {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let (started_tx, started_rx) = mpsc::channel();
+            let worker_gate = gate.clone();
+            let handler = WorkItemHandler::new(move |_| {
+                let _ = started_tx.send(());
+                let (lock, cv) = &*worker_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+                Ok(())
+            });
+            let action = ThreadPool::RunAsync(&handler).unwrap();
+            started_rx.recv().unwrap();
+
+            let (op, loop_, terminal_future, settle_calls) = Python::attach(|py| {
+                crate::runtime::tests::initialize_embedded_binding(py);
+                let asyncio = py.import("asyncio").unwrap();
+                let loop_ = asyncio.call_method0("new_event_loop").unwrap();
+                let events = py.import("asyncio.events").unwrap();
+                events.call_method1("_set_running_loop", (&loop_,)).unwrap();
+
+                let value = DynWinRTValue::new(dynwinrt::WinRTValue::Async(dynwinrt::AsyncInfo {
+                    info: action.cast().unwrap(),
+                    async_type: dynwinrt::MetadataTable::new().async_action(),
+                }));
+                let converter = py
+                    .eval(c"lambda value: value", None, None)
+                    .unwrap()
+                    .unbind();
+                let (native, shared) = value.snapshot_async_checked(false).unwrap();
+                let op = Arc::new(
+                    AsyncOperation::new(py, native, shared, converter.clone_ref(py)).unwrap(),
+                );
+                let (terminal_future, _result_box) = op.ensure_awaiting_state(py).unwrap();
+                assert!(op.completion_dispatcher.lock().unwrap().is_some());
+
+                let settle_calls = PyList::empty(py);
+                let orig_call_soon = loop_.getattr("call_soon_threadsafe").unwrap();
+                let locals = pyo3::types::PyDict::new(py);
+                locals.set_item("orig", orig_call_soon).unwrap();
+                locals.set_item("calls", &settle_calls).unwrap();
+                let wrapper = py
+                    .eval(
+                        c"lambda *args, calls=calls, orig=orig: (calls.append(args), orig(*args))[1]",
+                        None,
+                        Some(&locals),
+                    )
+                    .unwrap();
+                loop_.setattr("call_soon_threadsafe", wrapper).unwrap();
+
+                op.begin_cancel(py).unwrap();
+
+                // Hold the GIL while releasing native completion so `on_complete`
+                // cannot acquire the GIL before `release_owner()` runs.
+                {
+                    let (lock, cv) = &*gate;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while op.shared.attached_completion_status().unwrap().is_none() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{owner_kind}: native completion did not publish terminal status"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(
+                    op.completion_dispatcher.lock().unwrap().is_some(),
+                    "{owner_kind}: dispatcher should still be pending while GIL is held"
+                );
+
+                match owner_kind {
+                    "driver" => {
+                        let driver = DynWinRTAsyncDriver {
+                            operation: Mutex::new(Some(op.clone())),
+                            owner_thread: current_native_owner_thread(true),
+                            release_any_thread: true,
+                        };
+                        driver.release_owner(py, ReleaseTarget::Scope).unwrap();
+                    }
+                    "async" => {
+                        let wrapper = DynWinRTAsync {
+                            operation: Mutex::new(Some(op.clone())),
+                            coroutine: CoroutineProtocol::new(),
+                            owner_thread: current_native_owner_thread(true),
+                            release_any_thread: true,
+                        };
+                        wrapper.release_owner(py, ReleaseTarget::Scope).unwrap();
+                    }
+                    "async_with_progress" => {
+                        let wrapper = DynWinRTAsyncWithProgress {
+                            operation: Mutex::new(Some(op.clone())),
+                            coroutine: CoroutineProtocol::new(),
+                            progress_converter: Some(converter),
+                            owner_thread: current_native_owner_thread(true),
+                            release_any_thread: true,
+                        };
+                        wrapper.release_owner(py, ReleaseTarget::Scope).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                assert!(op.completion_dispatcher.lock().unwrap().is_none());
+                assert_eq!(settle_calls.len(), 1);
+
+                events
+                    .call_method1("_set_running_loop", (py.None(),))
+                    .unwrap();
+                (
+                    op,
+                    loop_.unbind(),
+                    terminal_future.unbind(),
+                    settle_calls.unbind(),
+                )
+            });
+
+            // Briefly yield outside the GIL so the worker thread's `on_complete`
+            // finishes racing against the already-settled dispatcher.
+            thread::sleep(Duration::from_millis(20));
+
+            Python::attach(|py| {
+                let asyncio = py.import("asyncio").unwrap();
+                let wait_for = asyncio
+                    .call_method1("wait_for", (terminal_future.bind(py), 5.0))
+                    .unwrap();
+                let status: i32 = loop_
+                    .bind(py)
+                    .call_method1("run_until_complete", (wait_for,))
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert!(
+                    status == AsyncStatus::Canceled.0 || status == AsyncStatus::Completed.0,
+                    "{owner_kind}: unexpected terminal status {status}"
+                );
+                assert!(op.completion_dispatcher.lock().unwrap().is_none());
+                assert_eq!(
+                    settle_calls.bind(py).len(),
+                    1,
+                    "{owner_kind}: release_owner + on_complete must settle terminal_future once"
+                );
+                loop_.bind(py).call_method0("close").unwrap();
+            });
+            drop(op);
+        }
+
+        println!("release-owner-single-shot-ok");
+    }
+
+    #[test]
+    fn loaded_asyncio_waits_for_concurrent_import_completion() {
+        const ENV_CHILD: &str = "DYNWINRT_LOADED_ASYNCIO_CONCURRENT_IMPORT_CHILD";
+        if std::env::var(ENV_CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "async_runtime::tests::loaded_asyncio_waits_for_concurrent_import_completion",
+                    "--nocapture",
+                ])
+                .env(ENV_CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("loaded-asyncio-concurrent-import-ok")
+            );
+            return;
+        }
+
+        Python::initialize();
+
+        let (entered, release) = Python::attach(|py| {
+            let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            assert!(
+                modules.call_method1("get", ("asyncio",)).unwrap().is_none(),
+                "fresh child process must not pre-import asyncio"
+            );
+            assert!(loaded_asyncio(py).unwrap().is_none());
+            assert!(!has_running_event_loop(py).unwrap());
+            assert!(
+                !is_asyncio_cancelled_error(py, &py.get_type::<PyRuntimeError>().into_any())
+                    .unwrap()
+            );
+            assert!(
+                modules.call_method1("get", ("asyncio",)).unwrap().is_none(),
+                "loaded_asyncio fast path must not import asyncio"
+            );
+
+            let globals = pyo3::types::PyDict::new(py);
+            py.run(
+                c"
+import importlib.abc
+import importlib.machinery
+import sys
+import threading
+
+entered = threading.Event()
+release = threading.Event()
+
+class _PausedAsyncioLoader(importlib.abc.Loader):
+    def __init__(self, inner):
+        self._inner = inner
+
+    def create_module(self, spec):
+        if hasattr(self._inner, 'create_module'):
+            return self._inner.create_module(spec)
+        return None
+
+    def exec_module(self, module):
+        entered.set()
+        assert release.wait(5.0), 'timed out waiting to release paused asyncio import'
+        return self._inner.exec_module(module)
+
+class _PausedAsyncioFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname != 'asyncio':
+            return None
+        sys.meta_path.remove(self)
+        spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
+        if spec is not None and spec.loader is not None:
+            spec.loader = _PausedAsyncioLoader(spec.loader)
+        return spec
+
+sys.meta_path.insert(0, _PausedAsyncioFinder())
+",
+                Some(&globals),
+                Some(&globals),
+            )
+            .unwrap();
+            (
+                globals.get_item("entered").unwrap().unwrap().unbind(),
+                globals.get_item("release").unwrap().unwrap().unbind(),
+            )
+        });
+
+        let importer = thread::spawn(|| {
+            Python::attach(|py| {
+                let asyncio = py.import("asyncio").unwrap();
+                assert!(asyncio.hasattr("get_running_loop").unwrap());
+                assert!(asyncio.hasattr("CancelledError").unwrap());
+            });
+        });
+
+        Python::attach(|py| {
+            assert!(
+                entered
+                    .bind(py)
+                    .call_method1("wait", (5.0,))
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                "paused asyncio import never entered exec_module"
+            );
+            let partial = py
+                .import("sys")
+                .unwrap()
+                .getattr("modules")
+                .unwrap()
+                .call_method1("get", ("asyncio",))
+                .unwrap();
+            assert!(!partial.is_none());
+            assert!(!partial.hasattr("get_running_loop").unwrap());
+        });
+
+        let checker_finished = Arc::new(AtomicBool::new(false));
+        let checker_finished_bg = checker_finished.clone();
+        let checker = thread::spawn(move || {
+            let result = Python::attach(|py| {
+                let running = has_running_event_loop(py)?;
+                let runtime_is_cancelled =
+                    is_asyncio_cancelled_error(py, &py.get_type::<PyRuntimeError>().into_any())?;
+                let cancelled_cls = py.import("asyncio")?.getattr("CancelledError")?;
+                let cancelled_is_cancelled = is_asyncio_cancelled_error(py, &cancelled_cls)?;
+                Ok::<_, PyErr>((running, runtime_is_cancelled, cancelled_is_cancelled))
+            });
+            checker_finished_bg.store(true, Ordering::Release);
+            result
+        });
+
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !checker_finished.load(Ordering::Acquire),
+            "loaded_asyncio must block on the per-module import lock instead of observing partial asyncio"
+        );
+
+        Python::attach(|py| {
+            release.bind(py).call_method0("set").unwrap();
+        });
+
+        importer.join().unwrap();
+        let (running, runtime_is_cancelled, cancelled_is_cancelled) =
+            checker.join().unwrap().unwrap();
+        assert!(!running);
+        assert!(!runtime_is_cancelled);
+        assert!(cancelled_is_cancelled);
+        println!("loaded-asyncio-concurrent-import-ok");
     }
 }

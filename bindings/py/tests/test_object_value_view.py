@@ -922,6 +922,13 @@ class Color(IntEnum):
         pytest.param({"a": 1}, id="dict"),
         pytest.param(DynWinRTValue.from_i32(5), id="non-object-DynWinRTValue"),
         pytest.param(values.StringArray([1]), id="invalid-typed-array"),
+        pytest.param("a\ud800b", id="lone-surrogate-str"),
+        pytest.param(["ok", "a\ud800b"], id="lone-surrogate-str-list"),
+        pytest.param(values.StringArray(["ok", "a\ud800b"]), id="lone-surrogate-StringArray"),
+        pytest.param(
+            values.InspectableArray([values.InspectableArray(["a\ud800b"])]),
+            id="lone-surrogate-nested-InspectableArray",
+        ),
     ],
 )
 def test_write_errors_propagate_from_to_winrt_object(value):
@@ -936,6 +943,41 @@ def test_write_errors_propagate_from_to_winrt_object(value):
     with pytest.raises(type(expected.value)):
         view.update(other=value)
     assert dict(view) == {"key": "kept"}
+
+
+def test_lone_surrogate_writes_preserve_existing_property_set_and_valid_utf16_round_trips():
+    properties = property_set()
+    view = object_value_view(properties)
+    exact = object_value_view(properties, preserve_type=True)
+    view["key"] = "kept"
+
+    for bad in (
+        "a\ud800b",
+        ["ok", "a\ud800b"],
+        values.StringArray(["ok", "a\ud800b"]),
+        values.InspectableArray(["a\ud800b"]),
+        values.InspectableArray([values.InspectableArray(["a\ud800b"])]),
+    ):
+        with pytest.raises(UnicodeEncodeError):
+            view["key"] = bad
+        with pytest.raises(UnicodeEncodeError):
+            view.setdefault("missing", bad)
+        with pytest.raises(UnicodeEncodeError):
+            view.update(key=bad)
+
+    assert view["key"] == "kept"
+    assert unbox_object(properties["key"]) == "kept"
+    assert "missing" not in view
+
+    view["emoji"] = "🚀"
+    view["nul"] = "a\0b"
+    view["arr"] = ["🚀", "a\0b"]
+    assert view["emoji"] == "🚀"
+    assert exact["emoji"] == "🚀"
+    assert view["nul"] == "a\0b"
+    assert exact["nul"] == "a\0b"
+    assert view["arr"] == ["🚀", "a\0b"]
+    assert exact["arr"] == values.StringArray(["🚀", "a\0b"])
 
 
 @pytest.mark.parametrize(
