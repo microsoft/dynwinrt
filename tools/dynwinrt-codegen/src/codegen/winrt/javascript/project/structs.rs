@@ -93,7 +93,7 @@ pub(super) fn project_struct_helpers(
                 })
                 .collect();
 
-            let unpack_body = {
+            let (unpack_params, unpack_body) = {
                 let field_exprs: Vec<String> = fields
                     .iter()
                     .enumerate()
@@ -105,10 +105,18 @@ pub(super) fn project_struct_helpers(
                         )
                     })
                     .collect();
-                vec![format!(
+                let read = format!(
                     "const s = v.asStruct(); try {{ return {{ {} }}; }} finally {{ s.release(); }}",
                     field_exprs.join(", ")
-                )]
+                );
+                if super::super::signature::contains_com_storage(s) {
+                    let helpers = super::super::signature::ref_marker("impl");
+                    ("v, parent = undefined", vec![format!(
+                        "return {helpers}.fields(_own => {{ {read} }}, parent);"
+                    )])
+                } else {
+                    ("v", vec![read])
+                }
             };
 
             let pack_body = {
@@ -136,6 +144,7 @@ pub(super) fn project_struct_helpers(
             Some(ProjectedStruct {
                 name: name.clone(),
                 fields: ts_fields,
+                unpack_params,
                 unpack_body,
                 pack_body,
                 type_expr,

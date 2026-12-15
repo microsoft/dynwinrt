@@ -334,7 +334,7 @@ fn type_contains_ireference_input(typ: &TypeMeta) -> bool {
 }
 
 // Packing an aggregate copies even borrowed interface fields into owning storage.
-fn contains_com_storage(typ: &TypeMeta) -> bool {
+pub(super) fn contains_com_storage(typ: &TypeMeta) -> bool {
     match typ {
         TypeMeta::Array(inner) => contains_com_storage(inner),
         TypeMeta::Struct { fields, .. } => fields.iter().any(|f| contains_com_storage(&f.typ)),
@@ -343,7 +343,7 @@ fn contains_com_storage(typ: &TypeMeta) -> bool {
         | TypeMeta::Object
         | TypeMeta::RuntimeClass { .. }
         | TypeMeta::Parameterized { .. } => true,
-        _ => false,
+        _ => typ.is_async(),
     }
 }
 
@@ -1233,11 +1233,17 @@ fn unwrap_nullable_return(expr: &str) -> String {
     format!("((v) => v.isNull() ? null : v)({})", expr)
 }
 
-fn unwrap_nullable_reference_return(expr: &str, wrapper: &str, release_source: bool) -> String {
+pub(super) fn unwrap_nullable_reference_return(
+    expr: &str,
+    wrapper: &str,
+    release_source: bool,
+    parent: Option<&str>,
+) -> String {
     let ctor = if release_source { "_fromOwned" } else { "from" };
     let release = ref_marker("releaseProjected");
+    let read = parent.map_or_else(|| "value".into(), |p| format!("_readValue({p})"));
     format!(
-        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
+        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.{read}; }} finally {{ {release}(_ref); }} }})({expr})"
     )
 }
 
@@ -1264,14 +1270,18 @@ pub(crate) fn convert_array_return(
         TypeMeta::String => "toStringVec",
         TypeMeta::Struct { name, .. } if name == "HResult" => "toI32Vec",
         _ => {
-            let value = if context.delegate_name(inner).is_some() {
-                "v.isNull() ? null : v".into()
+            let reader = if let Some(read) = super::structs::managed_read(context, inner) {
+                format!("(v, i, own) => {read}")
+            } else if context.delegate_name(inner).is_some() {
+                "v => v.isNull() ? null : v".into()
             } else {
-                convert_return_borrowed(context, "v", Some(inner), known_types, deferred)
+                let value =
+                    convert_return_borrowed(context, "v", Some(inner), known_types, deferred);
+                format!("v => {value}")
             };
             let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
             return format!(
-                "{}({raw}, v => {value}{limit})",
+                "{}({raw}, {reader}{limit})",
                 ref_marker("projectOwnedArrayValue")
             );
         }
@@ -1376,7 +1386,7 @@ fn convert_return_impl(
         ) if ireference_inner_type(typ).is_some() => {
             let concrete = context.projected_parameterized_name(namespace, name, piid, args);
             let wrapper = resolve_type_name(&concrete, deferred);
-            unwrap_nullable_reference_return(expr, &wrapper, release_source)
+            unwrap_nullable_reference_return(expr, &wrapper, release_source, None)
         }
         Some(
             typ @ TypeMeta::RuntimeClass {
@@ -1408,9 +1418,17 @@ fn convert_return_impl(
             }
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.toNumber()", expr),
-        Some(TypeMeta::Struct { name, .. }) => {
+        Some(typ @ TypeMeta::Struct { name, .. }) => {
             let unpack = super::structs::struct_unpack_expr(context, name);
-            format!("{}({})", unpack, expr)
+            // Public unpackers borrow their argument. An invocation result
+            // independently retains every managed field even after asStruct().
+            if release_source && contains_com_storage(typ) {
+                format!(
+                    "((v) => {{ try {{ return {unpack}(v); }} finally {{ v.release(); }} }})({expr})"
+                )
+            } else {
+                format!("{unpack}({expr})")
+            }
         }
         Some(TypeMeta::Object) => {
             if context.raw_object_returns() {

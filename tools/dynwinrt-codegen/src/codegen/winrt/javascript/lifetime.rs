@@ -879,28 +879,43 @@ function releaseOutput(item) {\n\
     try { releaseProjected(item); } catch {}\n\
   }\n\
 }\n\
+// A generated unpacker registers only native field acquisitions. Nested\n\
+// unpackers share the enclosing result's rollback boundary until publication.\n\
+function projectStructFields(read, parent) {\n\
+  if (typeof parent === 'function') return read(parent);\n\
+  const fields = [];\n\
+  try { return read(value => { fields.push(value); return value; }); }\n\
+  catch (error) {\n\
+    while (fields.length) releaseOutput(fields.pop());\n\
+    throw error;\n\
+  }\n\
+}\n\
 function projectOwnedValues(values, read, limit = values.length) {\n\
   // A reader borrows its slot unless it returns the same handle or takes it for nested cleanup.\n\
   const results = [];\n\
+  const rollback = [];\n\
+  const own = value => { rollback.push(value); return value; };\n\
   try {\n\
     for (let i = 0; i < values.length && i < limit; i++) {\n\
       const value = values[i];\n\
-      const item = read(value, i);\n\
+      const before = rollback.length;\n\
+      const item = read(value, i, own);\n\
+      if (rollback.length === before) own(item);\n\
       results.push(item);\n\
       if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
     return results;\n\
   } catch (error) {\n\
-    releaseOutput(results);\n\
+    while (rollback.length) releaseOutput(rollback.pop());\n\
     throw error;\n\
   } finally {\n\
     for (const value of values) { try { value?.release(); } catch {} }\n\
   }\n\
 }\n\
 function projectOwnedOutputs(values, readers, countIndex) {\n\
-  const result = projectOwnedValues(values, (v, i) => {\n\
+  const result = projectOwnedValues(values, (v, i, own) => {\n\
     const take = () => { values[i] = undefined; return v; };\n\
-    return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber());\n\
+    return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber(), own);\n\
   }, readers.length);\n\
   return result.length === 1 ? result[0] : result;\n\
 }\n\
@@ -1645,6 +1660,26 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
     for (const source of arrays) if (!borrowed?.has(source)) { try { source.release(); } catch {} }\n\
   }\n\
 }\n\
+// Internal to impl in both support formats. Direct dispatch transfers the live\n\
+// values to JS; only native capture invokes the non-enumerable cleanup hook.\n\
+function implementationOutputs(write) {\n\
+  const owned = [];\n\
+  function release() {\n\
+    let failure;\n\
+    while (owned.length) {\n\
+      try { owned.pop().release?.(); } catch (error) { failure ??= error; }\n\
+    }\n\
+    if (failure) throw failure;\n\
+  }\n\
+  try {\n\
+    const outputs = write(value => { owned.push(value); return value; });\n\
+    if (owned.length) Object.defineProperty(outputs, '__dynwinrtReleaseOutputs', { value: release });\n\
+    return outputs;\n\
+  } catch (error) {\n\
+    release();\n\
+    throw error;\n\
+  }\n\
+}\n\
 function createImplementationDescriptor(plan, dispatch) {\n\
   return Object.freeze({\n\
     plan,\n\
@@ -1935,6 +1970,8 @@ exports.impl = Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
+  fields: projectStructFields,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -1966,6 +2003,8 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
+  fields: projectStructFields,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\

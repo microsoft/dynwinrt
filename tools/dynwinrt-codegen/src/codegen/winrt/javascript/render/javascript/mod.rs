@@ -1337,7 +1337,10 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
 
 fn render_struct_js(out: &mut String, s: &ProjectedStruct) {
     // unpack function
-    out.push_str(&format!("export function unpack{}(v) {{\n", s.name));
+    out.push_str(&format!(
+        "export function unpack{}({}) {{\n",
+        s.name, s.unpack_params
+    ));
     for line in &s.unpack_body {
         out.push_str(&format!("    {}\n", line));
     }
@@ -1753,6 +1756,11 @@ fn render_member_js(
             let with_cast = ref_marker("withTemporaryCast");
             if !prop.getter_expr.is_empty() {
                 out.push_str(&format!("    {}get {}() {{\n", static_kw, prop.name));
+                if let Some(reader) = prop.getter_reader {
+                    out.push_str(&format!(
+                        "        return this.{reader}();\n    }}\n    {reader}(parent) {{\n"
+                    ));
+                }
                 if let Some(ref iid) = prop.getter_cast_iid {
                     out.push_str(&format!(
                         "        return {with_cast}(this._obj, {iid}, __target => {});\n",
