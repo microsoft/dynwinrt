@@ -40,7 +40,10 @@ use crate::errors::{
     non_object_receiver_error, released_input_error, released_native_container_error,
     released_receiver_error,
 };
-use crate::utf16::{hstring_to_py_str, hstring_to_py_str_strict, py_str_to_hstring};
+use crate::utf16::{
+    hstring_to_py_str, hstring_to_py_str_strict, py_str_to_hstring,
+    wide_to_py_str_preserving_surrogates,
+};
 
 /// Shared MetadataTable — created once, used everywhere.
 pub(crate) static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
@@ -3864,7 +3867,7 @@ impl DynWinRTMethodHandle {
         let hs = self.call_method_receiver(py, receiver, "get_string()", move |object| {
             method.call_getter_hstring(object.as_raw())
         })?;
-        hstring_to_py_str(py, &hs)
+        wide_to_py_str_preserving_surrogates(py, &hs)
     }
 
     /// Getter → i32 (0 args, zero Vec allocation)
@@ -3973,7 +3976,7 @@ impl DynWinRTMethodHandle {
         let hs = self.call_method_on_iid(py, obj, iid, "get_string_on_iid()", move |queried| {
             method.call_getter_hstring(queried.as_raw())
         })?;
-        hstring_to_py_str(py, &hs)
+        wide_to_py_str_preserving_surrogates(py, &hs)
     }
 
     fn get_i32_on_iid(
@@ -4321,7 +4324,9 @@ impl DynWinRTMethodHandle {
         }
         .ok_or_else(|| PyRuntimeError::new_err("invoke_hstring_to_str: no result"))?;
         match out {
-            dynwinrt::WinRTValue::HString(res_hs) => hstring_to_py_str(py, &res_hs),
+            dynwinrt::WinRTValue::HString(res_hs) => {
+                wide_to_py_str_preserving_surrogates(py, &res_hs)
+            }
             other => {
                 let kind = other.get_type_kind();
                 if other.contains_com_references() {
@@ -6337,7 +6342,7 @@ impl StringCollectionReader {
                     )),
                 }
             })?;
-        crate::utf16::wide_to_py_str_preserving_surrogates(py, &hs)
+        wide_to_py_str_preserving_surrogates(py, &hs)
     }
 }
 
@@ -7740,6 +7745,13 @@ impl DynWinRTValue {
 
     // -- Conversion methods --
 
+    fn _to_string_exact<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
+        match self.snapshot_value_arc()?.as_deref() {
+            Some(dynwinrt::WinRTValue::HString(s)) => wide_to_py_str_preserving_surrogates(py, s),
+            _ => Err(PyTypeError::new_err("expected an HSTRING")),
+        }
+    }
+
     fn to_string<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyString>> {
         let Some(value) = self.snapshot_value_arc_infallible() else {
             return Ok(PyString::new(py, "Unsupported type"));
@@ -8935,7 +8947,9 @@ impl DynWinRTArray {
             let mut items = Vec::with_capacity(data.len());
             for i in 0..data.len() {
                 let s = match data.get(i) {
-                    dynwinrt::WinRTValue::HString(s) => hstring_to_py_str(py, &s)?,
+                    dynwinrt::WinRTValue::HString(s) => {
+                        wide_to_py_str_preserving_surrogates(py, &s)?
+                    }
                     other => PyString::new(py, &format!("{:?}", other)),
                 };
                 items.push(s);
@@ -9562,7 +9576,7 @@ impl DynWinRTStruct {
         let index = checked_index(index)?;
         let hs =
             self.with_data(|data| data.get_field_hstring(index).map_err(map_dynwinrt_error))?;
-        hstring_to_py_str(py, &hs)
+        wide_to_py_str_preserving_surrogates(py, &hs)
     }
 
     fn set_hstring(&self, index: i64, value: &Bound<'_, PyString>) -> PyResult<()> {

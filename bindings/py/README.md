@@ -205,9 +205,11 @@ and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
 
-String map keys and string vector elements preserve unpaired UTF-16 surrogates
-through Python mapping and sequence operations. A lone surrogate and the
-replacement character `U+FFFD` remain distinct in copies and comparisons.
+Maps with string keys or values and vectors of strings preserve unpaired UTF-16
+surrogates, including in pair properties and `get_many()` results. A lone
+surrogate and the replacement character `U+FFFD` remain distinct in copies
+and comparisons. Regenerate wrappers that call `.to_string()` for projected
+string results and upgrade the Python runtime together.
 The low-level `DynWinRTValue.to_string()` still replaces unpaired surrogates.
 String iterators returned by `first()` preserve these elements too. Vector
 slice edits prepare and convert the complete replacement before one
@@ -215,7 +217,12 @@ slice edits prepare and convert the complete replacement before one
 
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed
-maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
+maps. `update()` snapshots a map or live mapping view backed by the destination's
+native object before writing, including through `object_value_view()`. Native
+`IMapView` sources are also snapshotted because they can be invalidated by
+writes even with a different COM identity. Other iterables stream unless the
+destination requires non-null preflight.
+`extend()` and `+=` accept iterables of valid vector inputs. They do not
 change the types returned by reads. `extend()` returns `None`, and `+=` returns
 the same wrapper.
 
@@ -875,6 +882,11 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 - Writes store `to_winrt_object(value)` and raise its errors unchanged: a
   plain `int` boxes as `Int32` only, and an empty or mixed list needs a typed
   array or an explicit `property_type`.
+- `view.update(other_view)` and `view.update(other_view.items())` copy the
+  original native boxes, including through a `MappingProxyType` over the view.
+  This preserves box identity and strings that cannot round-trip through
+  Python unboxing. Custom item views and transforming mappings supply their
+  own entries. Keyword arguments still use normal write conversion.
 - `view.raw` is the generated map, which keeps returning native
   `DynWinRTValue` objects. Use it to keep a box's COM identity: with
   `preserve_type=True`, a value that is read and written back keeps its

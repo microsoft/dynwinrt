@@ -4,7 +4,7 @@ from ._runtime import (
     Iterable, Iterator, Mapping, TYPE_CHECKING, TypeVar, overload, WinGUID, DynWinRTType,
     DynWinRTMethodSig, DynWinRTValue, _SupportsKeysAndGetItem, _UnsupportedInterfaceBase,
     _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_lazy_reg,
-    _dynwinrt_collection_item, _property, _dynwinrt_new_map, _dynwinrt_symbol,
+    _dynwinrt_collection_item, _property, _dynwinrt_new_map, _dynwinrt_string, _dynwinrt_symbol,
 )
 from dynwinrt.dynwinrt import _WinRTMutableMappingMixin
 
@@ -79,7 +79,7 @@ class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):
         return (_s_IMap_String_String[7] or _m_IMap_String_String(7)).get_u32(self._obj)
 
     def lookup(self, key: str) -> str:
-        return (_s_IMap_String_String[6] or _m_IMap_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_string()
+        return _dynwinrt_string((_s_IMap_String_String[6] or _m_IMap_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]))
 
     def has_key(self, key: str) -> bool:
         return (_s_IMap_String_String[8] or _m_IMap_String_String(8)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_bool()

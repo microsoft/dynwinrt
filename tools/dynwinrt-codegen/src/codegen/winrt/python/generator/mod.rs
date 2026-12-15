@@ -239,6 +239,7 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::AsInterface),
         "_dynwinrt_cache_projected".into(),
         "_dynwinrt_projected_from_native".into(),
+        context.support_symbol_import(PythonSupportSymbol::StringResult),
         "_dynwinrt_symbol".into(),
         "_dynwinrt_track_projected".into(),
         "_dynwinrt_uuid".into(),
@@ -441,6 +442,11 @@ _REQUIRED_METHOD_HANDLE_ATTRS = (
 )
 
 
+def _dynwinrt_string(value):
+    # Older runtimes only expose the lossy diagnostic conversion.
+    return getattr(value, '_to_string_exact', value.to_string)()
+
+
 def _dynwinrt_release_fallback(value):
     rel = getattr(value, 'release', None)
     if callable(rel):
@@ -468,7 +474,7 @@ class _DynWinRTMethodHandleFallback:
                 if _c is None:
                     return r
                 try:
-                    return getattr(r, _c)()
+                    return _dynwinrt_string(r) if _c == 'to_string' else getattr(r, _c)()
                 finally:
                     _dynwinrt_release_fallback(r)
 
@@ -509,7 +515,7 @@ class _DynWinRTMethodHandleFallback:
                 if _c is None:
                     return r
                 try:
-                    return getattr(r, _c)()
+                    return _dynwinrt_string(r) if _c == 'to_string' else getattr(r, _c)()
                 finally:
                     _dynwinrt_release_fallback(r)
 

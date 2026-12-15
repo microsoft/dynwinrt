@@ -674,7 +674,7 @@ mod tests {
         let context = PythonProjectionContext::default();
         assert_eq!(
             py_convert_return("r", Some(&TypeMeta::String), false, &context),
-            "r.to_string()"
+            "_dynwinrt_string(r)"
         );
         assert_eq!(
             py_convert_return("r", Some(&TypeMeta::I32), false, &context),
