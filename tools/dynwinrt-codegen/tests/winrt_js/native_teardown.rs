@@ -34,24 +34,42 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     let root = work.path();
     fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
     let fixture = manifest.join("tests/fixtures/nullable_collection_inputs.winmd");
-    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
-        .args([
-            "generate",
-            "--class-name",
-            concat!(
-                "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
-                "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
-                "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
-                "Windows.Foundation.WwwFormUrlDecoder"
-            ),
-            "--winmd",
-        ])
-        .arg(format!("{};{}", fixture.display(), sdk.display()))
-        .arg("--output")
-        .arg(root.join("generated"))
-        .output()
-        .expect("generate native teardown fixture");
-    assert!(output.status.success(), "codegen failed: {output:?}");
+    let callbacks = root.join("Callbacks.winmd");
+    fs::write(
+        &callbacks,
+        super::delegate_root_selection::full_signature_fixture(),
+    )
+    .unwrap();
+    let roots = concat!(
+        "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
+        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
+        "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
+        "Windows.Foundation.WwwFormUrlDecoder,Tests.Callbacks.IOutputs,",
+        "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory"
+    );
+    let inputs = format!(
+        "{};{};{}",
+        fixture.display(),
+        callbacks.display(),
+        sdk.display()
+    );
+    for (format, directory) in [("cjs", "generated"), ("esm", "generated-esm")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--module-format",
+                format,
+                "--class-name",
+                roots,
+                "--winmd",
+                &inputs,
+                "--output",
+            ])
+            .arg(root.join(directory))
+            .output()
+            .expect("generate native teardown fixture");
+        assert!(output.status.success(), "codegen failed: {output:?}");
+    }
 
     let link = Command::new("node")
         .args([
@@ -66,6 +84,20 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     fs::write(root.join("test.cjs"), include_str!("native_teardown.cjs")).unwrap();
     // Isolate native process teardown: an assertion before exit cannot catch a late crash.
     for mode in ["0", "1"] {
+        for format in ["cjs", "esm"] {
+            for scenario in ["reverseOutputs", "managedFields", "asyncField"] {
+                let result = Command::new("node")
+                    .current_dir(root)
+                    .args(["test.cjs", scenario, mode, format])
+                    .output()
+                    .expect("run callback output teardown child");
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{scenario}({mode}, {format}): {result:?}"
+                );
+            }
+        }
         let result = Command::new("node")
             .current_dir(root)
             .args(["test.cjs", "reverseArray", mode])

@@ -1545,19 +1545,40 @@ function createWinrtSupport(runtime, version, capabilities) {
       } catch {}
     }
   }
+  // Generated unpackers share the enclosing result's rollback boundary.
+  function projectStructFields(read, parent) {
+    if (typeof parent === 'function') return read(parent)
+    const fields = []
+    try {
+      return read((value) => {
+        fields.push(value)
+        return value
+      })
+    } catch (error) {
+      while (fields.length) releaseOutput(fields.pop())
+      throw error
+    }
+  }
   function projectOwnedValues(values, read, limit = values.length) {
     // A reader borrows its slot unless it returns the same handle or takes it for nested cleanup.
     const results = []
+    const rollback = []
+    const own = (value) => {
+      rollback.push(value)
+      return value
+    }
     try {
       for (let i = 0; i < values.length && i < limit; i++) {
         const value = values[i]
-        const item = read(value, i)
+        const before = rollback.length
+        const item = read(value, i, own)
+        if (rollback.length === before) own(item)
         results.push(item)
         if (item === value || item?._obj === value) values[i] = undefined
       }
       return results
     } catch (error) {
-      releaseOutput(results)
+      while (rollback.length) releaseOutput(rollback.pop())
       throw error
     } finally {
       for (const value of values) {
@@ -1570,12 +1591,12 @@ function createWinrtSupport(runtime, version, capabilities) {
   function projectOwnedOutputs(values, readers, countIndex) {
     const result = projectOwnedValues(
       values,
-      (v, i) => {
+      (v, i, own) => {
         const take = () => {
           values[i] = undefined
           return v
         }
-        return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber())
+        return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber(), own)
       },
       readers.length,
     )
@@ -2426,6 +2447,33 @@ function createWinrtSupport(runtime, version, capabilities) {
       }
     }
   }
+  // Keep in sync with the embedded impl helper in lifetime.rs. Only native
+  // capture invokes the hook; direct descriptor callers receive live values.
+  function implementationOutputs(write) {
+    const owned = []
+    function release() {
+      let failure
+      while (owned.length) {
+        try {
+          owned.pop().release?.()
+        } catch (error) {
+          failure ??= error
+        }
+      }
+      if (failure) throw failure
+    }
+    try {
+      const outputs = write((value) => {
+        owned.push(value)
+        return value
+      })
+      if (owned.length) Object.defineProperty(outputs, '__dynwinrtReleaseOutputs', { value: release })
+      return outputs
+    } catch (error) {
+      release()
+      throw error
+    }
+  }
   function createImplementationDescriptor(plan, dispatch) {
     return Object.freeze({
       plan,
@@ -2715,6 +2763,8 @@ function createWinrtSupport(runtime, version, capabilities) {
     reqArrays: requireDelegateArrays,
     reqStructs: requireDelegateStructs,
     project: projectDelegateValues,
+    outputs: implementationOutputs,
+    fields: projectStructFields,
     descriptor: createImplementationDescriptor,
     implement: implementInterface,
     fromOwner: fromImplementationOwner,
