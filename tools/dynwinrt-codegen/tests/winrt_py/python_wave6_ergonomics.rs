@@ -1063,7 +1063,7 @@ from uuid import UUID
 import dynwinrt
 from dynwinrt import DynWinRTValue, RoApartment, WinGUID, projected_lifetime_scope
 from dynwinrt.values import Double, Int32, Int32Array, Point, Single, UInt32
-import sdk._runtime as rt
+from dynwinrt import _projection_v1 as rt
 from sdk.windows.foundation import Uri
 from sdk.windows.foundation.collections import PropertySet
 

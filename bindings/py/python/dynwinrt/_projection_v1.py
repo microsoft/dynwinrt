@@ -1792,3 +1792,58 @@ class _Package:
 def bind_package(package_name: str) -> _Package:
     """Return independent resolvers and wrapper bases for one generated package."""
     return _Package(package_name)
+
+
+if TYPE_CHECKING:
+    # Inline (--no-pyi) projections need nominal bases: a class obtained through
+    # a package context attribute is not a valid base type for static checkers.
+    class _ProjectedBase:
+        _obj: DynWinRTValue
+        _dynwinrt_default_iid: WinGUID | None
+        _dynwinrt_collection_iid: WinGUID | None
+
+        def _set_native(self, obj: DynWinRTValue) -> None: ...
+        @classmethod
+        def _from_native(cls, obj: DynWinRTValue) -> Self: ...
+        @classmethod
+        def _from_native_exact(cls, obj: DynWinRTValue) -> Self: ...
+
+    class _RuntimeClassBase(_ProjectedBase):
+        def as_interface(self, interface_class: _Projector[_T]) -> _T: ...
+
+    class _InterfaceBase:
+        _obj: DynWinRTValue
+        _dynwinrt_interface_iid: WinGUID | None
+
+        def __init__(self, obj: DynWinRTValue) -> None: ...
+        @classmethod
+        def _from_native(cls, obj: DynWinRTValue) -> Self: ...
+        @classmethod
+        def from_value(cls, obj: DynWinRTValue) -> Self: ...
+        def as_interface(self, interface_class: _Projector[_T]) -> _T: ...
+
+    class _UnsupportedInterfaceBase(_InterfaceBase): ...
+
+    class _ImplementableInterfaceBase(_InterfaceBase):
+        @classmethod
+        def implementation(cls, handlers: object) -> DynWinRTImplementationDescriptor: ...
+        @classmethod
+        def implement(
+            cls, handlers: object, *additional: DynWinRTImplementationDescriptor,
+            interfaces: Sequence[tuple[type[object], object]] = (),
+        ) -> DynWinRTImplementationHandle[Self]: ...
+        @classmethod
+        def from_implementation(
+            cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]
+        ) -> Self: ...
+
+    # Both the fast and fallback slot readers implement the native handle API.
+    _GeneratedSlot = Callable[[int], DynWinRTMethodHandle]
+
+    class _ResolvedSymbol(Protocol):
+        _dynwinrt_interface_method: _GeneratedSlot
+        _dynwinrt_interface_reg: DynWinRTType
+
+        def _from_native(self, obj: DynWinRTValue) -> _DynWinRTObject: ...
+        def _from_native_exact(self, obj: DynWinRTValue) -> _DynWinRTObject: ...
+        def from_value(self, obj: DynWinRTValue) -> _DynWinRTObject: ...

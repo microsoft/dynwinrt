@@ -2394,7 +2394,7 @@ def untyped(
             std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
                 .collect::<Vec<_>>();
         if std::env::var("DYNWINRT_TEST_INSTALLED_RUNTIME").as_deref() != Ok("1") {
-            extra_paths.push(common::python_binding_stubs_dir());
+            extra_paths.push(common::python_binding_stubs_dir().join("python"));
         }
         let stubs_config = fixture.0.join("pyrightconfig.stubs.json");
         fs::write(
@@ -3382,11 +3382,6 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
         );
     }
 
-    let runtime_src = fs::read_to_string(pkg.join("_runtime.py")).unwrap();
-    assert!(runtime_src.contains("_dynwinrt_default_iid: 'WinGUID | None' = None"));
-    assert!(runtime_src.contains("_dynwinrt_collection_iid: 'WinGUID | None' = None"));
-    assert!(runtime_src.contains("_dynwinrt_interface_iid: 'WinGUID | None' = None"));
-
     if let Some(py) = common::resolve_mypy() {
         for py_version in [None, Some("3.12")] {
             let cache = fixture
@@ -3430,7 +3425,7 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
     if let Some(pyright) = common::resolve_pyright() {
         let mut paths = std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
             .collect::<Vec<_>>();
-        paths.push(common::python_binding_stubs_dir());
+        paths.push(common::python_binding_stubs_dir().join("python"));
         fs::write(
             fixture.0.join("pyrightconfig.json"),
             serde_json::json!({

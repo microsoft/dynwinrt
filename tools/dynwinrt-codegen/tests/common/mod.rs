@@ -23,6 +23,24 @@ pub fn python_binding_stubs_dir() -> PathBuf {
         .join("py")
 }
 
+/// Let fake native bindings load the real wheel-side projection without installing a wheel.
+pub fn with_projection_stub(script: &str) -> String {
+    let path = python_binding_stubs_dir().join("python").join("dynwinrt");
+    format!(
+        r#"def enable_projection(binding):
+    binding.__path__ = [r"{}"]
+    binding.DynWinRTMethodHandle = object
+    binding.DynWinRTDelegateMethod = object
+    class Handle:
+        _create = NotImplemented
+    binding.DynWinRTImplementationHandle = Handle
+    binding.to_winrt_object = binding.unbox_object = NotImplemented
+
+{script}"#,
+        path.display()
+    )
+}
+
 pub fn require_mypy() -> bool {
     std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() == Ok("1")
 }
@@ -204,7 +222,7 @@ pub fn python_fixture_mypy_path(
 ) -> std::ffi::OsString {
     let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
     if source_runtime {
-        paths.push(python_binding_stubs_dir());
+        paths.push(python_binding_stubs_dir().join("python"));
     }
     std::env::join_paths(paths).unwrap()
 }
@@ -217,7 +235,7 @@ pub fn python_fixture_pyright_config(root: &std::path::Path) {
 pub fn python_fixture_pyright_config_with_runtime(root: &std::path::Path, source_runtime: bool) {
     let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
     if source_runtime {
-        paths.push(python_binding_stubs_dir());
+        paths.push(python_binding_stubs_dir().join("python"));
     }
     std::fs::write(
         root.join("pyrightconfig.json"),
