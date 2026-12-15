@@ -2090,47 +2090,74 @@ fn incremental_runtime_import_must_match_before_publishing() {
         }
         files
     }
-    for custom in [false, true] {
+    for runtime in ["@microsoft/dynwinrt", "./runtime.js", "@my/pkg"] {
         let tmp = support::TempDir::new("runtime-import");
         let out = tmp.path().join("generated");
-        let generate = |class: &str, custom| {
+        let generate = |class: &str, import: &str| {
             let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
             cmd.args(["generate", "--winmd"])
                 .arg(&sdk)
                 .args(["--class-name", class, "--output"])
                 .arg(&out);
-            if custom {
-                cmd.args(["--import-name", "./runtime.js"]);
+            if import != "@microsoft/dynwinrt" {
+                cmd.args(["--import-name", import]);
             }
             cmd.output().unwrap()
         };
-        let first = generate("Windows.Foundation.DeferralCompletedHandler", custom);
+        let first = generate("Windows.Foundation.DeferralCompletedHandler", runtime);
         assert!(first.status.success(), "{first:?}");
         let stamp = out.join(".dynwinrt-js-types");
         let mut inventory: serde_json::Value =
             serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
-        assert_eq!(
-            inventory["runtime_import"],
-            if custom {
-                "./runtime.js"
-            } else {
-                "@microsoft/dynwinrt"
-            }
-        );
-        for legacy in [false, true] {
-            if legacy {
-                inventory.as_object_mut().unwrap().remove("runtime_import");
-                fs::write(&stamp, inventory.to_string()).unwrap();
-            }
+        assert_eq!(inventory["runtime_import"], runtime);
+        let other = if runtime == "@microsoft/dynwinrt" {
+            "./runtime.js"
+        } else {
+            "@microsoft/dynwinrt"
+        };
+        let reject = |import| {
             let before = snapshot(&out);
-            let mismatch = generate("Windows.Foundation.Uri", !custom);
+            let mismatch = generate("Windows.Foundation.Uri", import);
             assert!(!mismatch.status.success());
             assert!(String::from_utf8_lossy(&mismatch.stderr).contains("--import-name"));
             assert_eq!(before, snapshot(&out));
+        };
+        reject(other);
+        inventory.as_object_mut().unwrap().remove("runtime_import");
+        fs::write(&stamp, inventory.to_string()).unwrap();
+        let reexport = out.join("_runtime.d.ts");
+        let lifetime = out.join("lifetime.d.ts");
+        let crlf = |path: &Path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace('\n', "\r\n")
+        };
+        let original = crlf(&lifetime);
+        fs::write(&reexport, crlf(&reexport)).unwrap();
+        fs::write(&lifetime, original.replace(runtime, other)).unwrap();
+        reject(runtime);
+        reject(other);
+        fs::write(&lifetime, &original).unwrap();
+        let regenerated = generate("Windows.Foundation.DeferralCompletedHandler", runtime);
+        assert!(regenerated.status.success(), "{regenerated:?}");
+
+        // preview.25 had an inventory and lifetime declarations but no _runtime.*.
+        fs::write(&stamp, inventory.to_string()).unwrap();
+        for file in [
+            "_runtime.js",
+            "_runtime.mjs",
+            "_runtime.d.ts",
+            "lifetime.d.ts",
+        ] {
+            fs::remove_file(out.join(file)).unwrap();
         }
-        let matched = generate("Windows.Foundation.Uri", custom);
+        reject(runtime);
+        fs::write(&lifetime, original).unwrap();
+        reject(other);
+        let matched = generate("Windows.Foundation.Uri", runtime);
         assert!(matched.status.success(), "{matched:?}");
-        if !custom {
+        if runtime == "@microsoft/dynwinrt" {
             let js = fs::read_to_string(out.join("lifetime.js")).unwrap();
             assert!(
                 js.contains(r#"["arrays","delegates","implementations"]"#),

@@ -127,7 +127,10 @@ per package so types share tracking within that package only. The public
 types match `lifetime.d.ts`; the remaining helpers are internal to generated
 JavaScript. Newly generated standard packages require a runtime exposing this
 subpath. Existing packages and packages generated with a custom `--import-name`
-continue to use embedded helpers.
+continue to use embedded helpers. Keep the same `--import-name` when adding
+types to an existing package. For older inventories, including preview.25,
+codegen verifies the import in the generated declarations. To switch runtimes,
+regenerate the entire package in a clean directory.
 
 ### Generated module layout
 

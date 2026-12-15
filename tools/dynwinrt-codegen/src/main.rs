@@ -2410,13 +2410,7 @@ fn generate_for_types_with_structs_session_view(
     if lang != "py" && output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
         let same_runtime = match previous_javascript_inventory.runtime_import.as_deref() {
             Some(previous) => previous == runtime_import_name,
-            // Older inventories have no import stamp. Verify their generated re-export
-            // rather than assuming that they used the standard runtime.
-            None => output
-                .read_to_string("_runtime.d.ts")
-                .is_ok_and(|declaration| {
-                    declaration == package::render_winrt_runtime_dts(runtime_import_name)
-                }),
+            None => legacy_javascript_runtime_matches(output, runtime_import_name),
         };
         if !same_runtime {
             return Err(format!(
@@ -3091,6 +3085,29 @@ fn validate_python_interface_abi_identities(
 
 const JAVASCRIPT_TYPE_INVENTORY: &str = ".dynwinrt-js-types";
 const JAVASCRIPT_TYPE_INVENTORY_VERSION: u32 = 1;
+
+fn legacy_javascript_runtime_matches(output: &OutputView<'_>, runtime_import: &str) -> bool {
+    // preview.25 predates the runtime re-export. Require at least one declaration
+    // and check both when present, since either may reveal a different runtime.
+    let has_runtime = output.exists("_runtime.d.ts");
+    if has_runtime {
+        let Ok(dts) = output.read_to_string("_runtime.d.ts") else {
+            return false;
+        };
+        if dts.replace("\r\n", "\n") != package::render_winrt_runtime_dts(runtime_import) {
+            return false;
+        }
+    }
+    if !output.exists("lifetime.d.ts") {
+        return has_runtime;
+    }
+    output.read_to_string("lifetime.d.ts").is_ok_and(|dts| {
+        dts.lines().next()
+            == javascript::lifetime::lifetime_module_dts(runtime_import)
+                .lines()
+                .next()
+    })
+}
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct JavaScriptTypeInventory {
