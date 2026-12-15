@@ -803,7 +803,17 @@ class WinRTDateTime(_datetime):
             return False
         if self._universal_time != _dynwinrt_raw_datetime_ticks(plain, offset):
             return False
-        return not _dynwinrt_is_fold_ambiguous(plain)
+        if _dynwinrt_is_fold_ambiguous(plain):
+            return False
+        if other_type is not _datetime and type(_datetime_tzinfo(plain)) is not _timezone:
+            ref = WinRTDateTime._plain_equivalent_datetime(self)
+            if ref is None:
+                return False
+            try:
+                return _datetime.__eq__(ref, other) is True
+            except Exception:
+                return False
+        return True
 
     def __ne__(self, other):
         result = self.__eq__(other)
@@ -841,17 +851,37 @@ class WinRTDateTime(_datetime):
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] >= pair[1]
 
+    def _plain_equivalent_datetime(self):
+        ticks = self._universal_time
+        if ticks % 10 != 0:
+            return None
+        if self._out_of_range:
+            if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
+                offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
+                return _datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset))
+            if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
+                offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
+                return _datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset))
+            return None
+        return _datetime(
+            _datetime_year(self),
+            _datetime_month(self),
+            _datetime_day(self),
+            _datetime_hour(self),
+            _datetime_minute(self),
+            _datetime_second(self),
+            _datetime_microsecond(self),
+            _timezone.utc,
+        )
+
     def __hash__(self):
         ticks = self._universal_time
         if ticks % 10 != 0:
             return hash(('WinRTDateTime', ticks))
         if self._out_of_range:
-            if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
-                offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
-                return hash(_datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset)))
-            if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
-                offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
-                return hash(_datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset)))
+            ref = WinRTDateTime._plain_equivalent_datetime(self)
+            if ref is not None:
+                return _datetime.__hash__(ref)
             return hash(('WinRTDateTime', ticks))
         return _datetime.__hash__(self)
 
