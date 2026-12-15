@@ -278,10 +278,8 @@ fn reference_factories_preserve_managed_nulls_before_querying_every_role() {
             // Class elements in automatically converted arrays/maps must use
             // the same null-preserving expected-IID query as direct inputs.
             if matches!(typ, TypeMeta::Parameterized { .. }) {
-                let nested_guard =
-                    "value instanceof DynWinRtValue && value.isNull() ? value : value.cast(";
                 assert!(factory.contains(&format!(
-                    "{nested_guard}IID_ARG_Windows_ApplicationModel_Contacts_ContactDate)"
+                    "{owned_guard}IID_ARG_Windows_ApplicationModel_Contacts_ContactDate)"
                 )));
             }
         }

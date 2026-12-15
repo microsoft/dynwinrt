@@ -1087,18 +1087,26 @@ const vm = require('node:vm');
 
 let intermediateVecReleases = 0;
 let intermediateMapReleases = 0;
+let castVecReleases = 0;
+let castMapReleases = 0;
 class DynWinRtValue {{
-  constructor(tag) {{ this.tag = tag; }}
+  constructor(tag) {{ this.tag = tag; this.released = 0; }}
   isNull() {{ return this.tag === 'null'; }}
   cast(iid) {{ return new DynWinRtValue('cast:' + this.tag + ':' + iid); }}
-  release() {{}}
+  release() {{ this.released++; }}
   static nullValue() {{ return new DynWinRtValue('null'); }}
   static hstring(s) {{ return new DynWinRtValue('str:' + s); }}
   static createVector(items) {{
-    return {{ cast: () => ({{ kind: 'vec', items }}), release() {{ intermediateVecReleases++; }} }};
+    return {{
+      cast: () => ({{ kind: 'vec', items, release() {{ castVecReleases++; }} }}),
+      release() {{ intermediateVecReleases++; }},
+    }};
   }}
   static createMap(keys, values) {{
-    return {{ cast: () => ({{ kind: 'map', keys, values }}), release() {{ intermediateMapReleases++; }} }};
+    return {{
+      cast: () => ({{ kind: 'map', keys, values, release() {{ castMapReleases++; }} }}),
+      release() {{ intermediateMapReleases++; }},
+    }};
   }}
 }}
 const DynWinRtArray = {{
@@ -1147,7 +1155,10 @@ assert.equal(seen[1][1].values[1].tag, 'null');
 assert.equal(seen[2][1].items[0].tag, 'cast:uri:9e365e57-48b2-4160-956f-c7385120bbfc');
 assert.equal(seen[2][1].items[1].tag, 'null');
 assert.equal(intermediateVecReleases, 1, 'intermediate createVector handle must be released');
+assert.equal(castVecReleases, 1, 'cast vector handle must be released after invocation');
 assert.equal(intermediateMapReleases, 1, 'intermediate createMap handle must be released');
+assert.equal(castMapReleases, 1, 'cast map handle must be released after invocation');
+assert.equal(uri._obj.released, 0, 'caller-provided uri handle must remain live');
 "#,
         serde_json::to_string(&js).unwrap(),
     ));
@@ -3600,21 +3611,28 @@ new Function('exports', 'require', {})(vecMod, req);
 
 const disp = Object.assign(Object.create(classMod.EdgeDispatcher.prototype), {{ _obj: {{}} }});
 
-// (1a) own_fn == None: ordinary method call inside ProjectedLifetimeScope MUST track and dispose MapView snapshot
+// (1a) Ordinary method call with MapView input routes through withOwnedInputs:
+// releases the temporary MapView snapshot immediately after invocation without
+// registering it in ProjectedLifetimeScope (no double-release on scope.dispose()).
 const scopeMethod = lifetime.createProjectedLifetimeScope();
 assert.equal(disp.takeMapView(new Map([['k', 1]])), 6);
 assert.equal(mapViews.length, 1);
-assert.equal(mapViews[0].releases, 0, 'ordinary method call leaves MapView alive until scope.dispose()');
+assert.equal(mapViews[0].releases, 1, 'ordinary method call releases temporary MapView immediately via withOwnedInputs');
 scopeMethod.dispose();
-assert.equal(mapViews[0].releases, 1, 'scope.dispose() must release ordinary method MapView snapshot');
+assert.equal(mapViews[0].releases, 1, 'scope.dispose() must NOT double-release owned MapView snapshot');
 
-// (1b) own_fn == Some: collection .create() inside ProjectedLifetimeScope MUST NOT track/double-release MapView snapshot
+// Also releases deterministically outside any ProjectedLifetimeScope.
+assert.equal(disp.takeMapView(new Map([['k', 2]])), 6);
+assert.equal(mapViews.length, 2);
+assert.equal(mapViews[1].releases, 1, 'ordinary method call outside scope releases temporary MapView immediately');
+
+// (1b) collection .create() inside ProjectedLifetimeScope MUST NOT track/double-release MapView snapshot
 const scopeCreate = lifetime.createProjectedLifetimeScope();
 const vec = vecMod.IVector_IMapView_String_Int32.create([new Map([['k', 1]])]);
-assert.equal(mapViews.length, 2);
-assert.equal(mapViews[1].releases, 1, 'collection create() releases temporary MapView in finally');
+assert.equal(mapViews.length, 3);
+assert.equal(mapViews[2].releases, 1, 'collection create() releases temporary MapView in finally');
 scopeCreate.dispose();
-assert.equal(mapViews[1].releases, 1, 'scope.dispose() must NOT double-release create() MapView snapshot');
+assert.equal(mapViews[2].releases, 1, 'scope.dispose() must NOT double-release create() MapView snapshot');
 assert.equal(vec._obj.releases, 1);
 
 // (2) 3-overload bucket: (string, number) / (IVector<Int32>, IReference<Boolean>) / (IReference<Int32>, IReference<String>)
@@ -4523,7 +4541,7 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
                 name: "TakeVector".into(),
                 raw_name: "TakeVector".into(),
                 vtable_index: 6,
-                params: vec![param("items", vec_str)],
+                params: vec![param("items", vec_str.clone())],
                 ..Default::default()
             },
             MethodMeta {
@@ -4537,10 +4555,95 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
                 name: "TakeIterable".into(),
                 raw_name: "TakeIterable".into(),
                 vtable_index: 8,
-                params: vec![param("items", iter_str)],
+                params: vec![param("items", iter_str.clone())],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "TakeVectorWithTag".into(),
+                raw_name: "TakeVectorWithTag".into(),
+                vtable_index: 9,
+                params: vec![param("items", vec_str.clone()), param("tag", TypeMeta::U32)],
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "get_Items".into(),
+                raw_name: "get_Items".into(),
+                vtable_index: 10,
+                return_type: Some(vec_str.clone()),
+                is_property_getter: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "put_Items".into(),
+                raw_name: "put_Items".into(),
+                vtable_index: 11,
+                params: vec![param("value", vec_str.clone())],
+                is_property_setter: true,
+                ..Default::default()
+            },
+            MethodMeta {
+                name: "put_WriteOnlyItems".into(),
+                raw_name: "put_WriteOnlyItems".into(),
+                vtable_index: 12,
+                params: vec![param("value", vec_str)],
+                is_property_setter: true,
                 ..Default::default()
             },
         ],
+        ..Default::default()
+    };
+
+    let factory_class = ClassMeta {
+        namespace: "Tests".into(),
+        name: "PathLike".into(),
+        full_name: "Tests.PathLike".into(),
+        is_sealed: true,
+        default_interface: Some(InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IPathLike".into(),
+            iid: "b1b2c3d4-1111-2222-3333-444455556667".into(),
+            ..Default::default()
+        }),
+        factory_interfaces: vec![InterfaceMeta {
+            namespace: "Tests".into(),
+            name: "IPathLikeFactory".into(),
+            iid: "b1b2c3d4-1111-2222-3333-444455556668".into(),
+            methods: vec![
+                MethodMeta {
+                    name: "Create".into(),
+                    raw_name: "Create".into(),
+                    vtable_index: 6,
+                    params: vec![param("items", iter_str.clone())],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Tests".into(),
+                        name: "PathLike".into(),
+                        default_interface: Some(Box::new(TypeMeta::Interface {
+                            namespace: "Tests".into(),
+                            name: "IPathLike".into(),
+                            iid: "b1b2c3d4-1111-2222-3333-444455556667".into(),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+                MethodMeta {
+                    name: "CreateWithTag".into(),
+                    raw_name: "CreateWithTag".into(),
+                    vtable_index: 7,
+                    params: vec![param("items", iter_str), param("tag", TypeMeta::U32)],
+                    return_type: Some(TypeMeta::RuntimeClass {
+                        namespace: "Tests".into(),
+                        name: "PathLike".into(),
+                        default_interface: Some(Box::new(TypeMeta::Interface {
+                            namespace: "Tests".into(),
+                            name: "IPathLike".into(),
+                            iid: "b1b2c3d4-1111-2222-3333-444455556667".into(),
+                        })),
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }],
         ..Default::default()
     };
 
@@ -4591,6 +4694,15 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         &HashMap::new(),
         &HashMap::new(),
     ));
+    let factory_js = render_js::render(&project::project_class(
+        &Default::default(),
+        &factory_class,
+        &HashSet::from(["PathLike".into()]),
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashMap::new(),
+        &HashMap::new(),
+    ));
     let standalone_struct_file = project::project_struct(
         &Default::default(),
         &progress_struct,
@@ -4605,6 +4717,10 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         struct_js.contains("const _owned = []; const _own = (w) => (_owned.push(w), w);"),
         "{struct_js}"
     );
+    assert!(
+        factory_js.contains("withOwnedInputs") && consumer_js.contains("withOwnedInputs"),
+        "methods, factories, and setters with vector inputs must use withOwnedInputs:\n{factory_js}\n{consumer_js}"
+    );
 
     run_node(&format!(
         r#"
@@ -4612,36 +4728,50 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 
 let throwOnCast = false;
+let throwOnInvoke = false;
 let throwOnSetObjectIndex = -1;
 const createdVectors = [];
+const createdCasts = [];
+const createdItems = [];
 const createdValues = [];
 const createdStructs = [];
+let nativeInvocations = 0;
 
 class DynWinRtValue {{
-  constructor(tag, owned = true) {{
+  constructor(tag, bucket = 'value') {{
     this.tag = tag;
-    this.owned = owned;
     this.released = 0;
-    if (owned) createdValues.push(this);
+    if (bucket === 'value') createdValues.push(this);
+    else if (bucket === 'vector') createdVectors.push(this);
+    else if (bucket === 'cast') createdCasts.push(this);
+    else if (bucket === 'item') createdItems.push(this);
   }}
-  isNull() {{ return this.tag === 'null'; }}
+  isNull() {{ return this.tag === 'null' || this.tag === 'caller-null'; }}
   cast(iid) {{
     if (throwOnCast) throw new Error('cast-boom');
-    return new DynWinRtValue('cast:' + this.tag + ':' + iid, false);
+    assert.equal(this.released, 0, 'source handle must be live during cast');
+    return new DynWinRtValue('cast:' + this.tag + ':' + iid, 'cast');
   }}
   release() {{ this.released++; }}
-  static nullValue() {{ return new DynWinRtValue('null'); }}
-  static hstring(s) {{ return new DynWinRtValue('str:' + s, false); }}
-  static u32(n) {{ return new DynWinRtValue('u32:' + n, false); }}
-  static u64(n) {{ return new DynWinRtValue('u64:' + n); }}
+  static nullValue() {{ return new DynWinRtValue('null', 'value'); }}
+  static hstring(s) {{ return new DynWinRtValue('str:' + s, 'item'); }}
+  static u32(n) {{
+    if (typeof n !== 'number') throw new TypeError('u32-bad:' + typeof n);
+    return new DynWinRtValue('u32:' + n, 'item');
+  }}
+  static u64(n) {{ return new DynWinRtValue('u64:' + n, 'value'); }}
   static boxReference(payload, type) {{
     assert.equal(payload.released, 0, 'payload must stay live during boxReference');
-    return new DynWinRtValue('box:' + payload.tag + ':' + type);
+    return new DynWinRtValue('box:' + payload.tag + ':' + type, 'value');
   }}
   static createVector(items) {{
-    const v = new DynWinRtValue('rawVec:' + items.length, false);
-    createdVectors.push(v);
-    return v;
+    for (const item of items) {{
+      assert.equal(item.released, 0, 'element handle must stay live during createVector');
+    }}
+    return new DynWinRtValue('rawVec:' + items.length, 'vector');
+  }}
+  static activationFactory() {{
+    return {{ cast: () => new DynWinRtValue('factory', 'none') }};
   }}
 }}
 
@@ -4658,8 +4788,20 @@ class FakeStruct {{
     if (i === throwOnSetObjectIndex) throw new Error('setObject-boom-' + i);
     this.fields.set(i, v);
   }}
-  toValue() {{ return new DynWinRtValue('structVal:' + this.type); }}
+  toValue() {{ return new DynWinRtValue('structVal:' + this.type, 'value'); }}
   release() {{ this.released++; }}
+}}
+
+function verifyLiveDuringCall(args, ret) {{
+  nativeInvocations++;
+  for (const arg of args) {{
+    assert.equal(arg.released, 0, 'argument ' + arg.tag + ' must stay live during native call');
+  }}
+  for (const vec of createdVectors) {{
+    assert.equal(vec.released, 1, 'intermediate createVector handle must already be released before native call');
+  }}
+  if (throwOnInvoke) throw new Error('invoke-boom');
+  return ret;
 }}
 
 const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
@@ -4670,11 +4812,25 @@ const runtime = {{
     u32: () => 'u32',
     u64: () => 'u64',
     hstring: () => 'hstring',
+    interface: () => 'iface',
+    runtimeClass: () => 'rtclass',
     structType: (name) => 'struct:' + name,
     parameterized: (piid) => ({{ iid: () => 'iid:' + piid }}),
-    registerInterface: () => ({{
+    registerInterface: (name) => ({{
       addMethod() {{ return this; }},
-      method: () => ({{ invoke() {{}} }}),
+      method: () => ({{
+        invoke(_obj, args) {{
+          const ret = name === 'IPathLikeFactory' ? new DynWinRtValue('path-inst', 'none') : undefined;
+          return verifyLiveDuringCall(args, ret);
+        }},
+        invokeObj(_obj, arg) {{
+          const ret = name === 'IPathLikeFactory' ? new DynWinRtValue('path-inst', 'none') : undefined;
+          return verifyLiveDuringCall([arg], ret);
+        }},
+        setObj(_obj, arg) {{
+          return verifyLiveDuringCall([arg], undefined);
+        }},
+      }}),
     }}),
   }},
   DynWinRtMethodSig: function() {{ return sig; }},
@@ -4692,6 +4848,16 @@ vm.runInNewContext({}, {{
   }},
 }});
 
+const factoryMod = {{}};
+vm.runInNewContext({}, {{
+  exports: factoryMod,
+  require(id) {{
+    if (id === '@microsoft/dynwinrt') return runtime;
+    if (id === './lifetime.js') return __realLifetime;
+    throw new Error('unexpected factory require: ' + id);
+  }},
+}});
+
 const structMod = {{}};
 vm.runInNewContext({}, {{
   exports: structMod,
@@ -4702,23 +4868,106 @@ vm.runInNewContext({}, {{
   }},
 }});
 
-// --- 1. CollectionInput::Vector (own_fn == None) releases intermediate handle on success & throw ---
+function assertAllReleased(label) {{
+  for (const v of createdVectors) assert.equal(v.released, 1, label + ': intermediate vector ' + v.tag);
+  for (const c of createdCasts) assert.equal(c.released, 1, label + ': cast handle ' + c.tag);
+  for (const item of createdItems) assert.equal(item.released, 1, label + ': item handle ' + item.tag);
+  for (const val of createdValues) assert.equal(val.released, 1, label + ': temp value ' + val.tag);
+}}
+
+function resetCounters() {{
+  createdVectors.length = 0;
+  createdCasts.length = 0;
+  createdItems.length = 0;
+  createdValues.length = 0;
+  nativeInvocations = 0;
+}}
+
+// --- 1. CollectionInput::Vector releases BOTH intermediate AND cast-result handles ---
+// Covers methods, factories (invokeObj & multi-arg), paired setter, write-only setter,
+// error paths (cast throw, later-arg throw, native invoke throw), and caller-provided handles.
 const probe = new consumerMod.IVectorInputReleaseProbe({{}});
+
+resetCounters();
 probe.takeVector(['a', 'b']);
 probe.takeView([1, 2, 3]);
 probe.takeIterable(['x']);
-assert.equal(createdVectors.length, 3);
-for (const v of createdVectors) {{
-  assert.equal(v.released, 1, 'intermediate createVector handle must be released once on success');
-}}
+probe.items = ['paired'];
+probe.writeOnlyItems = ['write-only'];
+const path1 = factoryMod.PathLike.create(['p1', 'p2']);
+const path2 = factoryMod.PathLike.createWithTag(['p3'], 7);
+assert.equal(nativeInvocations, 7);
+assert.equal(createdVectors.length, 7);
+assert.equal(createdCasts.length, 7);
+assert.equal(createdItems.length, 12); // 2 + 3 + 1 + 1 + 1 + 2 + 1 + u32(7)
+assertAllReleased('success calls');
+assert.equal(path1._obj.released, 0, 'returned PathLike instance must stay live');
+assert.equal(path2._obj.released, 0, 'returned PathLike instance must stay live');
 
+// Caller-provided raw DynWinRtValue, wrapper._obj, and managed null must NEVER be released;
+// QI cast results on non-null caller inputs MUST be live during call and released after.
+resetCounters();
+const callerVecRaw = new DynWinRtValue('caller-vec-raw', 'none');
+const callerVecInner = new DynWinRtValue('caller-vec-wrapped', 'none');
+let vecGetterReads = 0;
+const callerVecWrapper = {{ get _obj() {{ vecGetterReads++; return callerVecInner; }} }};
+const callerManagedNull = new DynWinRtValue('caller-null', 'none');
+probe.takeVector(callerVecRaw);
+probe.items = callerVecWrapper;
+probe.writeOnlyItems = callerManagedNull;
+probe.takeVector(null);
+const pathFromCaller = factoryMod.PathLike.create(callerVecRaw);
+assert.equal(nativeInvocations, 5);
+assert.equal(vecGetterReads, 1);
+assert.equal(createdVectors.length, 0);
+assert.equal(createdCasts.length, 3, 'callerVecRaw (x2) + callerVecWrapper QI casts');
+assert.equal(createdValues.length, 1, 'explicit null allocates one nullValue temp');
+assertAllReleased('caller-provided handles');
+assert.equal(callerVecRaw.released, 0, 'caller raw handle must remain live');
+assert.equal(callerVecInner.released, 0, 'caller wrapped._obj must remain live');
+assert.equal(callerManagedNull.released, 0, 'caller managed null must remain live');
+assert.equal(pathFromCaller._obj.released, 0, 'returned PathLike instance must stay live');
+
+// Error path A: cast() throws -> intermediate createVector handle and item temps released.
+resetCounters();
 throwOnCast = true;
 try {{
   assert.throws(() => probe.takeVector(['boom']), /cast-boom/);
-  assert.equal(createdVectors.length, 4);
-  assert.equal(createdVectors[3].released, 1, 'intermediate createVector handle must be released when cast throws');
+  assert.equal(nativeInvocations, 0);
+  assert.equal(createdVectors.length, 1);
+  assert.equal(createdCasts.length, 0);
+  assert.equal(createdItems.length, 1);
+  assertAllReleased('cast throw');
 }} finally {{
   throwOnCast = false;
+}}
+
+// Error path B: later argument throws BEFORE native invocation -> BOTH intermediate AND cast-result released!
+resetCounters();
+assert.throws(() => probe.takeVectorWithTag(['a', 'b'], 'bad-u32'), /u32-bad/);
+assert.throws(() => factoryMod.PathLike.createWithTag(['c'], 'bad-u32'), /u32-bad/);
+assert.throws(() => probe.takeVectorWithTag(callerVecRaw, 'bad-u32'), /u32-bad/);
+assert.equal(nativeInvocations, 0, 'later argument failure must abort before native invoke');
+assert.equal(createdVectors.length, 2);
+assert.equal(createdCasts.length, 3);
+assert.equal(createdItems.length, 3);
+assertAllReleased('later-arg throw');
+assert.equal(callerVecRaw.released, 0, 'caller handle must remain live on later-arg throw');
+
+// Error path C: native invoke throws -> BOTH intermediate AND cast-result released, caller handle live!
+resetCounters();
+throwOnInvoke = true;
+try {{
+  assert.throws(() => probe.takeVector(['err']), /invoke-boom/);
+  assert.throws(() => factoryMod.PathLike.create(['err']), /invoke-boom/);
+  assert.throws(() => {{ probe.items = callerVecRaw; }}, /invoke-boom/);
+  assert.equal(nativeInvocations, 3);
+  assert.equal(createdVectors.length, 2);
+  assert.equal(createdCasts.length, 3);
+  assertAllReleased('native invoke throw');
+  assert.equal(callerVecRaw.released, 0, 'caller handle must remain live on native invoke throw');
+}} finally {{
+  throwOnInvoke = false;
 }}
 
 // --- 2. struct_field_setter for IReference<T> releases newly allocated temporaries only ---
@@ -4743,8 +4992,8 @@ packedNative.release();
 // Caller-owned DynWinRtValue and IReference_* wrapper (._obj) must NEVER be released.
 createdValues.length = 0;
 createdStructs.length = 0;
-const callerRaw = new DynWinRtValue('caller-raw', false);
-const callerWrappedInner = new DynWinRtValue('caller-wrapped', false);
+const callerRaw = new DynWinRtValue('caller-raw', 'none');
+const callerWrappedInner = new DynWinRtValue('caller-wrapped', 'none');
 let objGetterReads = 0;
 const callerWrapper = {{
   get _obj() {{
@@ -4792,6 +5041,7 @@ try {{
 }}
 "#,
         serde_json::to_string(&consumer_js).unwrap(),
+        serde_json::to_string(&factory_js).unwrap(),
         serde_json::to_string(&struct_js).unwrap(),
     ));
 }
