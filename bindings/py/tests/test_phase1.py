@@ -947,7 +947,9 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
         for source in (
             ["x", "y"],
             ("x", "y"),
+            {"x": "1", "y": "2"},
             ProjectedSequence(uri_factory, ["x", "y"]),
+            ProjectedMapping(raw_map, {"a": "1"}),
         ):
             materialized_vec = _dynwinrt_vector_view(
                 source,
@@ -968,7 +970,6 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
         for bad_vec in (
             SimpleNamespace(_obj=uri_factory),
             uri_factory,
-            ProjectedMapping(raw_map, {"a": "1"}),
         ):
             with pytest.raises(OSError) as exc_info:
                 _dynwinrt_vector_view(

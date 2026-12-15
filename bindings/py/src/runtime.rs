@@ -5671,6 +5671,43 @@ impl DynWinRTValue {
         Ok(())
     }
 
+    /// Release resources owned by this value, dropping native COM handles off-GIL.
+    fn release_off_gil(&self, py: Python<'_>) -> PyResult<()> {
+        let current = self.probe_release_owner();
+        let (composition_link, shared, weak_parent, value, com_context) = {
+            let mut state = self.lock_state()?;
+            if matches!(state.lifecycle, Lifecycle::Released) {
+                return Ok(());
+            }
+            ensure_native_owner_thread_for(
+                self.ownership.thread_owner(),
+                self.release_any_thread,
+                "DynWinRTValue",
+                current,
+            )?;
+            self.ensure_no_active_buffer_exports()?;
+            let composition_link = state.composition_link.take();
+            let shared = state.async_state.take();
+            let weak_parent = state.weak_parent.take();
+            let value = state.value.take();
+            let com_context = state.com_context.take();
+            state.lifecycle = Lifecycle::Released;
+            (composition_link, shared, weak_parent, value, com_context)
+        };
+        if let Some(shared) = shared {
+            shared.clear_raw_progress();
+        }
+        drop(composition_link);
+        if value.is_some() || weak_parent.is_some() || com_context.is_some() {
+            detach_native(
+                py,
+                (value.map(PinnedArcReceiver), weak_parent, com_context),
+                drop,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn snapshot_input(
         &self,
         operation: &str,
@@ -6337,19 +6374,6 @@ unsafe impl SameThreadNative for Vec<PreparedNativeItem> {}
 unsafe impl SameThreadNative for Vec<(PreparedNativeItem, PreparedNativeItem)> {}
 unsafe impl SameThreadNative for Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> {}
 
-fn is_foundation_value_struct(name: Option<&str>) -> bool {
-    matches!(
-        name,
-        Some(
-            "Windows.Foundation.DateTime"
-                | "Windows.Foundation.TimeSpan"
-                | "Windows.Foundation.Point"
-                | "Windows.Foundation.Size"
-                | "Windows.Foundation.Rect"
-        )
-    )
-}
-
 fn prepare_native_item_for_slot_off_gil(
     value: dynwinrt::WinRTValue,
     src_type: &dynwinrt::TypeHandle,
@@ -6384,7 +6408,6 @@ fn prepare_native_item_for_slot_off_gil(
     }
     if matches!(value, dynwinrt::WinRTValue::Struct(_))
         && dst_type.ireference_inner_type().as_ref() == Some(src_type)
-        && !is_foundation_value_struct(src_type.struct_name().as_deref())
     {
         let boxed = dynwinrt::box_ireference(value, src_type.clone())?;
         return Ok(PreparedNativeItem::Verbatim(boxed));
@@ -6527,7 +6550,7 @@ fn convert_prepared_item_on_gil(
                 })?;
                 val_ref.get().snapshot_input(operation, slot)
             });
-            let release_res = temp.get().release();
+            let release_res = temp.get().release_off_gil(py);
             let value = snapshot_res?;
             release_res?;
             Ok(value)
@@ -6823,6 +6846,7 @@ pub(crate) fn _dynwinrt_try_copy_native_array_from_source(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
     py: Python<'_>,
     raw: &Bound<'_, DynWinRTValue>,
@@ -6831,6 +6855,7 @@ pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
     wrap: &Bound<'_, PyAny>,
     dst_element_type: &DynWinRTType,
     as_array: bool,
+    read_only_view: bool,
 ) -> PyResult<Option<Py<DynWinRTValue>>> {
     let src_key = src_key_type.0.clone();
     let src_val = src_value_type.0.clone();
@@ -6878,6 +6903,8 @@ pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
     };
     let operation = if as_array {
         "DynWinRTArray.from_values()"
+    } else if read_only_view {
+        "DynWinRTValue.create_vector_view()"
     } else {
         "DynWinRTValue.create_vector()"
     };
@@ -6885,8 +6912,11 @@ pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
         convert_prepared_items_on_gil(py, prepared, wrap, operation, InputSlot::Element)?;
     let detached = detach_native(py, converted, move |items| {
         if let Some(dst_iids) = dst_iids {
-            let result =
-                dynwinrt::vector::create_vector_value_from_values(&items, &dst_elem, dst_iids)?;
+            let result = if read_only_view {
+                dynwinrt::vector::create_vector_view_value_from_values(&items, &dst_elem, dst_iids)?
+            } else {
+                dynwinrt::vector::create_vector_value_from_values(&items, &dst_elem, dst_iids)?
+            };
             DetachedValue::resolve(result)
         } else {
             let array = dynwinrt::ArrayData::try_from_values(dst_elem, &items)

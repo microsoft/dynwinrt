@@ -926,12 +926,7 @@ def _dynwinrt_native_collection(value):
     return None
 
 def _dynwinrt_is_native_collection_wrapper(value):
-    cls = type(value)
-    return (
-        isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin))
-        or bool(getattr(cls, '_dynwinrt_interface_type', False))
-        or bool(getattr(cls, '_dynwinrt_runtime_class_type', False))
-    )
+    return isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin))
 
 def _dynwinrt_nointerface_error():
     return OSError(0, 'No such interface supported', None, _WINRT_E_NOINTERFACE)
@@ -972,7 +967,7 @@ def _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type):
         raise _dynwinrt_nointerface_error()
     return None
 
-def _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, as_array):
+def _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, as_array, read_only_view):
     get_types = getattr(type(value), '_dynwinrt_collection_types', None)
     if callable(get_types):
         src_types = get_types()
@@ -983,7 +978,7 @@ def _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, as_ar
             and isinstance(src_types[1], DynWinRTType)
         ):
             copied = _dynwinrt_try_copy_native_map_keys_from_source(
-                raw, src_types[0], src_types[1], wrap, element_type, as_array
+                raw, src_types[0], src_types[1], wrap, element_type, as_array, read_only_view
             )
             if copied is not None:
                 return copied
@@ -1025,7 +1020,9 @@ def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
     if isinstance(value, _Mapping):
         raw = _dynwinrt_native_collection(value)
         if raw is not None:
-            copied = _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, True)
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, True, False
+            )
             if copied is not None:
                 return copied
     elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
@@ -1052,14 +1049,21 @@ def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
         try:
             cast_val = raw.cast(target_iid)
         except OSError as exc:
-            if (
-                getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE
-                and isinstance(value, _Iterable)
-                and not isinstance(value, (str, bytes, bytearray, _Mapping))
-            ):
-                copied = _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, True)
-                if copied is not None:
-                    return copied
+            if getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE:
+                if isinstance(value, _Mapping):
+                    copied = _dynwinrt_copy_native_map_keys_or_fail(
+                        value, raw, wrap, element_type, False, True
+                    )
+                    if copied is not None:
+                        return copied
+                elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+                    copied = _dynwinrt_copy_native_vector_or_fail(
+                        value, raw, wrap, element_type, True
+                    )
+                    if copied is not None:
+                        return copied
+                else:
+                    raise
             else:
                 raise
         else:
@@ -1071,7 +1075,9 @@ def _dynwinrt_new_vector(value, wrap, element_type):
     if isinstance(value, _Mapping):
         raw = _dynwinrt_native_collection(value)
         if raw is not None:
-            copied = _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, False)
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, False, False
+            )
             if copied is not None:
                 return copied
     elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):

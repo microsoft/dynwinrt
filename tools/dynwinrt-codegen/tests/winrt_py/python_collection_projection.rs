@@ -711,7 +711,9 @@ with RoApartment(1):
                 received.append(("str_vec_view", None))
             else:
                 is_mutable = value._obj._try_query_interface(IID_IVector_String)
-                received.append(("str_vec_view", (value._obj.identity_raw(), list(value), is_mutable)))
+                has_ak = value.index_of("a\ud800b")[1]
+                has_ar = value.index_of("a\ufffdb")[1]
+                received.append(("str_vec_view", (value._obj.identity_raw(), list(value), is_mutable, has_ak, has_ar)))
         def take_json_vector_view(self, value):
             if value is None:
                 received.append(("json_vec_view", None))
@@ -842,7 +844,7 @@ with RoApartment(1):
         assert ps_copy.has_key(ak) and unbox_object(ps_copy.lookup(ak)) == "one"
         assert ps_copy.has_key(ar) and unbox_object(ps_copy.lookup(ar)) == "two"
 
-        # Iterating native map keys into IVector_String / replace_all also preserves lone surrogates
+        # Iterating native map keys into IVector_String / replace_all / IVectorView_String preserves lone surrogates
         keys_vec = IVector_String.create(cross_src)
         assert keys_vec.index_of(ak)[1] is True
         assert keys_vec.index_of(ar)[1] is True
@@ -850,6 +852,24 @@ with RoApartment(1):
         keys_arr_dst.replace_all(cross_src)
         assert keys_arr_dst.index_of(ak)[1] is True
         assert keys_arr_dst.index_of(ar)[1] is True
+        for map_key_src in (cross_src, cross_src.get_view(), cross_sm):
+            probe.take_string_vector_view(map_key_src)
+            assert received[-1][1][2] is False, "mapping -> IVectorView must materialize immutable SingleThreadedVectorView"
+            assert received[-1][1][3] is True, "lone surrogate key must survive mapping -> IVectorView"
+            assert received[-1][1][4] is True, "replacement key must survive mapping -> IVectorView"
+
+        # User Python subclass of a non-collection runtime class (e.g. Uri) implementing __iter__
+        # must iterate normally instead of being misclassified as an untyped native collection!
+        class CustomIterableUri(Uri):
+            def __iter__(self):
+                yield "custom-a"
+                yield "custom-b"
+
+        custom_uri = CustomIterableUri("https://example.com")
+        assert list(IVector_String.create(custom_uri)) == ["custom-a", "custom-b"]
+        probe.take_string_vector_view(custom_uri)
+        assert received[-1][1][1] == ["custom-a", "custom-b"]
+        assert received[-1][1][2] is False
 
         # Cross-type VALUE or ELEMENT containing an unpaired UTF-16 surrogate must fail closed with UnicodeEncodeError!
         bad_val_map = IMap_String_String.create({"ok": ak})
@@ -940,7 +960,7 @@ with RoApartment(1):
         except RuntimeError as exc:
             assert "has been released" in str(exc)
 
-        # Fail closed on unrelated COM object, Mapping passed to IVectorView,
+        # Fail closed on unrelated COM object, untyped legacy native map passed to IVectorView,
         # released view, and read-only IMapView passed to mutable IMap!
         try:
             probe.take_map_view(uri)
@@ -948,8 +968,13 @@ with RoApartment(1):
         except OSError as exc:
             assert exc.winerror == -2147467262
         try:
-            probe.take_string_vector_view(sm)
-            raise AssertionError("expected E_NOINTERFACE for StringMap -> IVectorView")
+            probe.take_string_vector_view(uri)
+            raise AssertionError("expected E_NOINTERFACE for non-iterable Uri -> IVectorView")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
+        try:
+            probe.take_string_vector_view(LegacyNativeMap(cross_src))
+            raise AssertionError("expected E_NOINTERFACE for untyped legacy map -> IVectorView")
         except OSError as exc:
             assert exc.winerror == -2147467262
         try:
