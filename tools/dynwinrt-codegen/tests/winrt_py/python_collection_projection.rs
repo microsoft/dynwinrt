@@ -143,7 +143,7 @@ fn build_collection_projection_fixture() -> Vec<u8> {
         ),
         (
             "RefUInt32Iterable",
-            closed(COLLECTIONS, "IIterable`1", vec![ref_u32]),
+            closed(COLLECTIONS, "IIterable`1", vec![ref_u32.clone()]),
         ),
         (
             "StringVector",
