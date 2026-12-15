@@ -187,6 +187,7 @@ pub struct ProjectedProperty {
     pub doc: Option<DocInfo>,
     /// Full expression for getter return value (e.g. `_IFoo.method(6).invoke(this._obj, []).toString()`)
     pub getter_expr: String,
+    pub getter_reader: Option<&'static str>,
     /// Full invocation line for setter (e.g. `_IFoo.method(7).invoke(this._obj, [DynWinRtValue.hstring(value)]);`)
     pub setter_line: Option<String>,
     /// Temporary required-interface IID cast around the getter body.

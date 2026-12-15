@@ -21,10 +21,11 @@ require.cache[require.resolve('@microsoft/dynwinrt')].exports = {
 };
 
 // Keep native handles reachable until after the call so GC cannot mask missed releases.
-function capture(target, method) {
+function capture(target, method, before) {
   const original = target[method];
   const calls = [];
   function record(...args) {
+    before?.(calls);
     const result = original.apply(this, args);
     calls.push({ args, result, receiver: this });
     return result;
@@ -96,23 +97,73 @@ const scenarios = {
     const uri = g.Uri.createUri('https://example.com/');
     const good = { peer: uri._obj, count: 7, label: 'ok' };
     const bad = { ...good, count: broken };
+    const leaf = { peer: uri._obj };
+    const failing = g.IReference_UInt32.from(broken);
+    let check = failing;
+    const envelope = () => ({ value: leaf, check });
     const owner = g.IOutputs.implement(handlers({
       readCell: () => bad,
       readNested: () => ({ cell: good, count: broken }),
       readCells: () => [good, bad],
       readPair: () => ({ first: good, result: bad }),
       readBatch: () => ({ items: [good], result: bad }),
+      readEnvelope: envelope,
+      readOptionalPair: () => ({ first: leaf, result: check }),
+      readOptionalBatch: () => ({ items: [leaf, null, leaf], result: check }),
+      readLeaf: () => leaf,
+      readLeaves: () => [leaf, null, leaf],
     }));
-    const reads = capture(Struct.prototype, 'getObject');
+    let failSecondLeaf = false;
+    const reads = capture(Struct.prototype, 'getObject', calls => {
+      if (failSecondLeaf && calls.length === 1) throw Error('second leaf failed');
+    });
     try {
       for (const [method, peers] of [
         ['readCell', 1], ['readNested', 1], ['readCells', 2], ['readPair', 2], ['readBatch', 2],
+        ['readEnvelope', 2], ['readOptionalPair', 1], ['readOptionalBatch', 2],
       ]) {
         assert.throws(() => owner.value[method]());
         assert.match(counter.takeError(), /count failed/, method);
         const fields = reads.splice(0).filter(call => call.args[0] === 0);
         assert.equal(fields.length, peers, method);
         for (const field of fields) released(field.result);
+      }
+      const container = g.packEnvelope(envelope());
+      const source = container.toValue();
+      container.release();
+      try {
+        for (let i = 0; i < 2; ++i) {
+          assert.throws(() => g.unpackEnvelope(source));
+          assert.match(counter.takeError(), /count failed/);
+          const fields = reads.splice(0).filter(call => call.args[0] === 0);
+          assert.equal(fields.length, 2);
+          for (const field of fields) released(field.result);
+        }
+      } finally {
+        source.release();
+      }
+      check = 7;
+      failSecondLeaf = true;
+      assert.throws(() => owner.value.readLeaves(), /second leaf failed/);
+      failSecondLeaf = false;
+      released(reads.pop().result);
+      const standalone = owner.value.readLeaf();
+      const success = g.packEnvelope(envelope());
+      const borrowed = success.toValue();
+      success.release();
+      const unpacked = g.unpackEnvelope(borrowed);
+      borrowed.release();
+      assert.equal(unpacked.check, 7);
+      const result = owner.value.readEnvelope();
+      const [single, pairCheck] = owner.value.readOptionalPair();
+      const [batch, batchCheck] = owner.value.readOptionalBatch();
+      const leaves = owner.value.readLeaves();
+      assert.deepEqual([result.check, pairCheck, batchCheck], [7, 7, 7]);
+      assert.equal(batch[1], null);
+      assert.equal(leaves[1], null);
+      for (const item of [standalone, unpacked.value, result.value, single, batch[0], batch[2], leaves[0], leaves[2]]) {
+        assert.ok(sameWinrtObject(item.peer, uri));
+        item.peer.release();
       }
       const packed = g.packCell(good);
       const input = packed.toValue();
@@ -126,6 +177,7 @@ const scenarios = {
       assert.equal(second.count, 7);
     } finally {
       owner.dispose();
+      releaseProjected(failing);
       broken.release();
       counter.dispose();
       releaseProjected(uri);
@@ -172,6 +224,8 @@ const scenarios = {
       batch, holder, fill: batch, receive: batch, pair: () => ({ number: 7, result: uri }),
       readCell: assert.fail, readNested: assert.fail, readCells: assert.fail,
       readTicket: assert.fail, readPair: assert.fail, readBatch: assert.fail,
+      readEnvelope: assert.fail, readOptionalPair: assert.fail, readOptionalBatch: assert.fail,
+      readLeaf: assert.fail, readLeaves: assert.fail,
     };
     const owner = g.IOutputs.implement(outputs);
     try {

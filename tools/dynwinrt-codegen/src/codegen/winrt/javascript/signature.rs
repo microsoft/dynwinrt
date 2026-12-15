@@ -1233,11 +1233,17 @@ fn unwrap_nullable_return(expr: &str) -> String {
     format!("((v) => v.isNull() ? null : v)({})", expr)
 }
 
-fn unwrap_nullable_reference_return(expr: &str, wrapper: &str, release_source: bool) -> String {
+pub(super) fn unwrap_nullable_reference_return(
+    expr: &str,
+    wrapper: &str,
+    release_source: bool,
+    parent: Option<&str>,
+) -> String {
     let ctor = if release_source { "_fromOwned" } else { "from" };
     let release = ref_marker("releaseProjected");
+    let read = parent.map_or_else(|| "value".into(), |p| format!("_readValue({p})"));
     format!(
-        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
+        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.{read}; }} finally {{ {release}(_ref); }} }})({expr})"
     )
 }
 
@@ -1264,8 +1270,8 @@ pub(crate) fn convert_array_return(
         TypeMeta::String => "toStringVec",
         TypeMeta::Struct { name, .. } if name == "HResult" => "toI32Vec",
         _ => {
-            let reader = if let Some(unpack) = super::structs::managed_unpacker(context, inner) {
-                format!("(v, i, own) => {unpack}(v, own)")
+            let reader = if let Some(read) = super::structs::managed_read(context, inner) {
+                format!("(v, i, own) => {read}")
             } else if context.delegate_name(inner).is_some() {
                 "v => v.isNull() ? null : v".into()
             } else {
@@ -1380,7 +1386,7 @@ fn convert_return_impl(
         ) if ireference_inner_type(typ).is_some() => {
             let concrete = context.projected_parameterized_name(namespace, name, piid, args);
             let wrapper = resolve_type_name(&concrete, deferred);
-            unwrap_nullable_reference_return(expr, &wrapper, release_source)
+            unwrap_nullable_reference_return(expr, &wrapper, release_source, None)
         }
         Some(
             typ @ TypeMeta::RuntimeClass {

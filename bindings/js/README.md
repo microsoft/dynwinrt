@@ -781,7 +781,8 @@ packing boxes the field automatically and unpacking returns the native value.
 Generated `unpack*` helpers borrow their input. Returned object fields own
 independent handles. If a later field, array element, or output slot fails to
 convert, the projection releases the handles acquired for the unpublished
-result in reverse order. Generated method calls also release their temporary
+result in reverse order, including fields inside `IReference<T>` values.
+Generated method calls also release their temporary
 struct carriers, including those containing async operations.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide

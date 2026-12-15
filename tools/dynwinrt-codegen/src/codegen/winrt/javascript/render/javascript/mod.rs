@@ -1756,6 +1756,11 @@ fn render_member_js(
             let with_cast = ref_marker("withTemporaryCast");
             if !prop.getter_expr.is_empty() {
                 out.push_str(&format!("    {}get {}() {{\n", static_kw, prop.name));
+                if let Some(reader) = prop.getter_reader {
+                    out.push_str(&format!(
+                        "        return this.{reader}();\n    }}\n    {reader}(parent) {{\n"
+                    ));
+                }
                 if let Some(ref iid) = prop.getter_cast_iid {
                     out.push_str(&format!(
                         "        return {with_cast}(this._obj, {iid}, __target => {});\n",

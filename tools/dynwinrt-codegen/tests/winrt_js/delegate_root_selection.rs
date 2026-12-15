@@ -897,6 +897,12 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
     let cells = Type::Array(Box::new(cell.clone()));
     let nested = Type::named("Tests.Callbacks", "NestedCell");
     let ticket = Type::named("Tests.Callbacks", "Ticket");
+    let leaf = closed(
+        "Windows.Foundation",
+        "IReference`1",
+        Type::named("Tests.Callbacks", "Leaf"),
+    );
+    let envelope = Type::named("Tests.Callbacks", "Envelope");
     let job = closed(
         "Windows.Foundation",
         "IAsyncOperation`1",
@@ -916,6 +922,11 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
             vec![("Cell", cell.clone()), ("Count", optional.clone())],
         ),
         ("Ticket", vec![("Job", job), ("Stamp", Type::U32)]),
+        ("Leaf", vec![("Peer", Type::Object)]),
+        (
+            "Envelope",
+            vec![("Value", leaf.clone()), ("Check", optional.clone())],
+        ),
     ] {
         file.TypeDef(
             "Tests.Callbacks",
@@ -1264,12 +1275,25 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
         (
             "Receive",
             Type::Void,
-            vec![("items", Type::ArrayRef(Box::new(optional)))],
+            vec![("items", Type::ArrayRef(Box::new(optional.clone())))],
         ),
         ("ReadCell", cell.clone(), vec![]),
         ("ReadNested", nested, vec![]),
         ("ReadCells", cells, vec![]),
         ("ReadTicket", ticket, vec![]),
+        ("ReadEnvelope", envelope, vec![]),
+        (
+            "ReadOptionalPair",
+            optional.clone(),
+            vec![("first", leaf.clone())],
+        ),
+        (
+            "ReadOptionalBatch",
+            optional,
+            vec![("items", Type::ArrayRef(Box::new(leaf.clone())))],
+        ),
+        ("ReadLeaf", leaf.clone(), vec![]),
+        ("ReadLeaves", Type::Array(Box::new(leaf)), vec![]),
         ("ReadPair", cell.clone(), vec![("first", cell.clone())]),
         (
             "ReadBatch",

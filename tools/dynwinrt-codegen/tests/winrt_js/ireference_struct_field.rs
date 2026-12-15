@@ -111,6 +111,39 @@ fn generate_javascript(class: &ClassMeta, known: &HashSet<String>) -> (String, S
 }
 
 #[test]
+fn nullable_managed_field_joins_the_enclosing_unpacker_rollback() {
+    let leaf = TypeMeta::Struct {
+        namespace: "Synthetic".into(),
+        name: "Leaf".into(),
+        fields: vec![FieldMeta {
+            name: "Peer".into(),
+            typ: TypeMeta::Object,
+        }],
+    };
+    let envelope = TypeMeta::Struct {
+        namespace: "Synthetic".into(),
+        name: "Envelope".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Value".into(),
+                typ: ireference(leaf),
+            },
+            FieldMeta {
+                name: "Check".into(),
+                typ: ireference(TypeMeta::U32),
+            },
+        ],
+    };
+    let (js, dts) = generate_javascript(
+        &class_with_struct("UsesEnvelope", envelope),
+        &HashSet::new(),
+    );
+    assert!(js.contains("return _ref._readValue(_own);"), "{js}");
+    assert!(js.contains("return _ref.value;"), "{js}");
+    assert!(!dts.contains("_readValue"));
+}
+
+#[test]
 fn synthetic_ireference_point_field_uses_native_optional_projection() {
     let class = synthetic_class();
     let js_reference_name = javascript::parameterized_name(

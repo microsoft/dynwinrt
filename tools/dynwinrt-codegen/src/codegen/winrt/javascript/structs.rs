@@ -29,16 +29,34 @@ pub(crate) fn struct_unpack_expr(context: &JavaScriptProjectionContext, name: &s
     }
 }
 
-pub(super) fn managed_unpacker(
+pub(super) fn is_managed_struct(typ: &TypeMeta) -> bool {
+    matches!(typ, TypeMeta::Struct { .. }) && contains_com_storage(typ)
+}
+
+pub(super) fn managed_read(
     context: &JavaScriptProjectionContext,
     typ: &TypeMeta,
 ) -> Option<String> {
-    if let TypeMeta::Struct { name, .. } = typ
-        && contains_com_storage(typ)
-    {
-        Some(struct_unpack_expr(context, name))
-    } else {
-        None
+    match typ {
+        TypeMeta::Struct { name, .. } if contains_com_storage(typ) => {
+            Some(format!("{}(v, own)", struct_unpack_expr(context, name)))
+        }
+        TypeMeta::Parameterized {
+            namespace,
+            name,
+            piid,
+            args,
+        } if ireference_inner_type(typ).is_some_and(is_managed_struct) => {
+            let wrapper =
+                ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
+            Some(super::signature::unwrap_nullable_reference_return(
+                "v",
+                &wrapper,
+                false,
+                Some("own"),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -102,7 +120,7 @@ pub(crate) fn struct_field_getter(
     typ: &TypeMeta,
     index: usize,
 ) -> String {
-    if ireference_inner_type(typ).is_some() {
+    if let Some(inner) = ireference_inner_type(typ) {
         let TypeMeta::Parameterized {
             namespace,
             name,
@@ -115,8 +133,13 @@ pub(crate) fn struct_field_getter(
         let wrapper =
             ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
         let release = ref_marker("releaseProjected");
+        let read = if is_managed_struct(inner) {
+            "_ref._readValue(_own)"
+        } else {
+            "_ref.value"
+        };
         return format!(
-            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
+            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return {read}; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
         );
     }
 
