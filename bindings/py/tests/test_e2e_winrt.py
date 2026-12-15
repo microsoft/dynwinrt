@@ -39,10 +39,90 @@ from dynwinrt import (
 from dynwinrt.dynwinrt import (
     _DynWinRTAsyncWithProgress,
     _dynwinrt_track_projected,
+    _dynwinrt_vector,
 )
 
 # Initialize WinRT once for the entire module
 ro_initialize(1)
+
+
+def test_file_io_write_lines_accepts_winrt_iterator(storage_sdk, tmp_path):
+    class CustomIterableUri(storage_sdk.Uri):
+        def __iter__(self):
+            return iter(["custom", "lines"])
+
+    async def run():
+        path = tmp_path / "lines.txt"
+        path.touch()
+        file = await storage_sdk.StorageFile.get_file_from_path_async(str(path))
+        vec = storage_sdk.IVector_String.create(["one", "two"])
+        wrap = DynWinRTValue.from_hstring
+        element = DynWinRTType.hstring()
+        view = vec.get_view()
+        assert _dynwinrt_vector(vec, wrap, element) is vec._obj
+        assert _dynwinrt_vector(vec._obj, wrap, element) is vec._obj
+        assert _dynwinrt_vector(view, wrap, element) is view._obj
+        with pytest.raises(OSError) as mismatch:
+            view._obj.cast(storage_sdk.IVector_String._dynwinrt_interface_iid)
+        assert mismatch.value.winerror == -2147467262  # E_NOINTERFACE
+
+        write = storage_sdk.FileIO.write_lines_async
+        await write(file, vec.first())
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["one", "two"]
+        remaining = vec.first()
+        assert next(remaining) == "one"
+        await write(file, remaining)
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["two"]
+        assert list(remaining) == []
+        await write(file, CustomIterableUri("https://example.org"))
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["custom", "lines"]
+        with pytest.raises(OSError) as error:
+            await write(file, storage_sdk.Uri("https://example.org"))
+        assert error.value.winerror == -2147467262  # E_NOINTERFACE
+
+        native_map = storage_sdk.StringMap()
+        native_map["key"] = "value"
+        mapping = storage_sdk.IMap_String_String.create({"key": "value"})
+        for source in (native_map, mapping, mapping.get_view()):
+            await write(file, source)
+            assert path.read_text(encoding="utf-8-sig").splitlines() == ["key"]
+
+        path.write_bytes(b"keep")
+        invalid = storage_sdk.IVector_String.create(["a\ud800b"])
+        for source in (invalid, invalid.first()):
+            with pytest.raises(OSError) as error:
+                await write(file, source)
+            assert error.value.winerror & 0xFFFFFFFF == 0x80070459
+            assert path.read_bytes() == b"keep"
+
+    with projected_lifetime_scope():
+        asyncio.run(run())
+
+
+def test_native_iterator_copies_preserve_remaining_utf16(storage_sdk):
+    vector = storage_sdk.IVector_String
+    with projected_lifetime_scope():
+        source = vector.create(["skip", "a\ud800b"])
+        cursor = source.first()
+        assert next(cursor) == "skip"
+        copied = vector.create(cursor)
+        assert copied.index_of("a\ud800b") == (0, True)
+        assert not copied.index_of("a\ufffdb")[1]
+        copied.replace_all(cursor)
+        assert len(copied) == 0
+        copied.replace_all(source.first())
+        assert copied.index_of("a\ud800b") == (1, True)
+        assert not copied.index_of("a\ufffdb")[1]
+
+        # The legacy IIterable helper cannot infer a different source type.
+        cursor = source.first()
+        with pytest.raises(OSError) as mismatch:
+            _dynwinrt_vector(cursor, DynWinRTValue.from_u32, DynWinRTType.u32_type())
+        assert mismatch.value.winerror == -2147467262
+        assert next(cursor) == "skip"
+        cursor._obj.release()
+        with pytest.raises(RuntimeError, match="released"):
+            vector.create(cursor)
 
 
 # ======================================================================

@@ -6191,16 +6191,24 @@ fn open_native_iterator_off_gil(
     }
 }
 
-fn collect_native_iterable_items_off_gil(
+fn collect_native_items_off_gil(
     receiver: &dynwinrt::WinRTValue,
-    iterable_iid: &GUID,
-    iterator_iid: GUID,
+    iids: &dynwinrt::vector::VectorIids,
     element_type: &dynwinrt::TypeHandle,
+    from_iterator: bool,
 ) -> dynwinrt::Result<Option<Vec<dynwinrt::WinRTValue>>> {
-    let Some(iterable) = query_iterable_off_gil(receiver, iterable_iid)? else {
-        return Ok(None);
+    let iterator = if from_iterator {
+        // Query the cursor itself: First() would restart an already advanced iterator.
+        let Some(cursor) = query_iterable_off_gil(receiver, &iids.iterator)? else {
+            return Ok(None);
+        };
+        cursor.into()
+    } else {
+        let Some(iterable) = query_iterable_off_gil(receiver, &iids.iterable)? else {
+            return Ok(None);
+        };
+        open_native_iterator_off_gil(&iterable, iids.iterator)?
     };
-    let iterator = open_native_iterator_off_gil(&iterable, iterator_iid)?;
     let current_fn = dynwinrt::MethodHandle::from_signature(
         Arc::clone(&TABLE),
         6,
@@ -6831,7 +6839,7 @@ pub(crate) fn _dynwinrt_try_copy_native_map_from_source(
     tracked_detached_value(py, detached).map(Some)
 }
 
-#[pyfunction]
+#[pyfunction(signature = (raw, src_element_type, wrap, dst_element_type, read_only_view, *, from_iterator=false))]
 pub(crate) fn _dynwinrt_try_copy_native_vector_from_source(
     py: Python<'_>,
     raw: &Bound<'_, DynWinRTValue>,
@@ -6839,6 +6847,7 @@ pub(crate) fn _dynwinrt_try_copy_native_vector_from_source(
     wrap: &Bound<'_, PyAny>,
     dst_element_type: &DynWinRTType,
     read_only_view: bool,
+    from_iterator: bool,
 ) -> PyResult<Option<Py<DynWinRTValue>>> {
     let src_elem = src_element_type.0.clone();
     let dst_elem = dst_element_type.0.clone();
@@ -6857,12 +6866,8 @@ pub(crate) fn _dynwinrt_try_copy_native_vector_from_source(
         (PinnedArcReceiver(value_arc), com_context),
         move |(receiver, com_context)| {
             ensure_pinned_com_idle(&receiver.0, &com_context)?;
-            let items = collect_native_iterable_items_off_gil(
-                &receiver.0,
-                &src_iids.iterable,
-                src_iids.iterator,
-                &src_elem,
-            )?;
+            let items =
+                collect_native_items_off_gil(&receiver.0, &src_iids, &src_elem, from_iterator)?;
             drop((receiver, com_context));
             let Some(items) = items else {
                 return Ok(None);
@@ -6901,13 +6906,14 @@ pub(crate) fn _dynwinrt_try_copy_native_vector_from_source(
     tracked_detached_value(py, detached).map(Some)
 }
 
-#[pyfunction]
+#[pyfunction(signature = (raw, src_element_type, wrap, dst_element_type, *, from_iterator=false))]
 pub(crate) fn _dynwinrt_try_copy_native_array_from_source(
     py: Python<'_>,
     raw: &Bound<'_, DynWinRTValue>,
     src_element_type: &DynWinRTType,
     wrap: &Bound<'_, PyAny>,
     dst_element_type: &DynWinRTType,
+    from_iterator: bool,
 ) -> PyResult<Option<Py<DynWinRTValue>>> {
     let src_elem = src_element_type.0.clone();
     let dst_elem = dst_element_type.0.clone();
@@ -6923,12 +6929,8 @@ pub(crate) fn _dynwinrt_try_copy_native_array_from_source(
         (PinnedArcReceiver(value_arc), com_context),
         move |(receiver, com_context)| {
             ensure_pinned_com_idle(&receiver.0, &com_context)?;
-            let items = collect_native_iterable_items_off_gil(
-                &receiver.0,
-                &src_iids.iterable,
-                src_iids.iterator,
-                &src_elem,
-            )?;
+            let items =
+                collect_native_items_off_gil(&receiver.0, &src_iids, &src_elem, from_iterator)?;
             drop((receiver, com_context));
             let Some(items) = items else {
                 return Ok(None);
@@ -7054,11 +7056,31 @@ pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
 }
 
 #[pyfunction]
+pub(crate) fn _dynwinrt_try_copy_native_iterator(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    element_type: &DynWinRTType,
+    read_only_view: bool,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    copy_native_vector(py, raw, element_type, read_only_view, true)
+}
+
+#[pyfunction]
 pub(crate) fn _dynwinrt_try_copy_native_vector(
     py: Python<'_>,
     raw: &Bound<'_, DynWinRTValue>,
     element_type: &DynWinRTType,
     read_only_view: bool,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    copy_native_vector(py, raw, element_type, read_only_view, false)
+}
+
+fn copy_native_vector(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    element_type: &DynWinRTType,
+    read_only_view: bool,
+    from_iterator: bool,
 ) -> PyResult<Option<Py<DynWinRTValue>>> {
     let element_type = element_type.0.clone();
     let iids = TABLE
@@ -7072,12 +7094,8 @@ pub(crate) fn _dynwinrt_try_copy_native_vector(
         (PinnedArcReceiver(value_arc), com_context),
         move |(receiver, com_context)| {
             ensure_pinned_com_idle(&receiver.0, &com_context)?;
-            let items = collect_native_iterable_items_off_gil(
-                &receiver.0,
-                &iids.iterable,
-                iids.iterator,
-                &element_type,
-            )?;
+            let items =
+                collect_native_items_off_gil(&receiver.0, &iids, &element_type, from_iterator)?;
             drop((receiver, com_context));
             let Some(items) = items else {
                 return Ok(None);
@@ -7138,11 +7156,12 @@ pub(crate) fn _dynwinrt_try_copy_native_map(
     detached.map(|v| tracked_detached_value(py, v)).transpose()
 }
 
-#[pyfunction]
+#[pyfunction(signature = (raw, element_type, *, from_iterator=false))]
 pub(crate) fn _dynwinrt_try_copy_native_array(
     py: Python<'_>,
     raw: &Bound<'_, DynWinRTValue>,
     element_type: &DynWinRTType,
+    from_iterator: bool,
 ) -> PyResult<Option<Py<DynWinRTValue>>> {
     let element_type = element_type.0.clone();
     let iids = TABLE
@@ -7156,12 +7175,8 @@ pub(crate) fn _dynwinrt_try_copy_native_array(
         (PinnedArcReceiver(value_arc), com_context),
         move |(receiver, com_context)| {
             ensure_pinned_com_idle(&receiver.0, &com_context)?;
-            let items = collect_native_iterable_items_off_gil(
-                &receiver.0,
-                &iids.iterable,
-                iids.iterator,
-                &element_type,
-            )?;
+            let items =
+                collect_native_items_off_gil(&receiver.0, &iids, &element_type, from_iterator)?;
             drop((receiver, com_context));
             let Some(items) = items else {
                 return Ok(None);

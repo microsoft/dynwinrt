@@ -38,6 +38,9 @@ class IIterator_IWwwFormUrlDecoderEntry(_WinRTIteratorMixin, _UnsupportedInterfa
     _dynwinrt_interface_reg = _dynwinrt_lazy_reg(_get_IIterator_IWwwFormUrlDecoderEntry)
     _dynwinrt_interface_method = staticmethod(_m_IIterator_IWwwFormUrlDecoderEntry)
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IIterator_IWwwFormUrlDecoderEntry cannot be implemented: generic interface implementations are not supported"
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')),)
 
     @_property
     def current(self) -> IWwwFormUrlDecoderEntry | None:

@@ -210,7 +210,7 @@ fn newly_dispatched_methods_end_with_their_guard_free_legacy_tier() {
             "load_async",
             "items",
             "_load_async_12",
-            "_dynwinrt_vector(items",
+            "_dynwinrt_vector_view(items",
         ),
     ] {
         let body = member_body(wrapper, name);

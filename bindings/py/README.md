@@ -153,6 +153,10 @@ runtime wrappers remain private.
 Regenerated bindings no longer block inside async methods. Existing code that
 expects an immediate result must use `await operation` or `operation.wait()`.
 
+Until a result is cached, await the operation on the loop that first awaited
+it. Awaiting from another loop raises `RuntimeError` without cancelling the
+original operation.
+
 `asyncio` task cancellation (including `task.cancel()`, `asyncio.wait_for()`,
 and `asyncio.timeout()`) immediately disables Python progress delivery, calls
 `IAsyncInfo.Cancel()` synchronously on the event-loop thread, and awaits the
@@ -214,6 +218,13 @@ mappings or iterables of key/value pairs, plus keyword entries for string-keyed
 maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
 change the types returned by reads. `extend()` returns `None`, and `+=` returns
 the same wrapper.
+
+Regenerated `IIterable<T>` inputs reuse a compatible native interface or
+copy elements (keys for mappings) into a read-only view. Passing a WinRT
+iterator such as `vector.first()` consumes only its remaining items, preserving
+native strings without decoding them through Python. Mutable `IVector<T>`
+inputs retain the native identity of wrapped vectors and reject read-only
+views rather than mutating a temporary copy.
 
 If metadata already exposes a native member with a helper's Python name, that
 native method, property or compatibility alias keeps its existing meaning.
@@ -753,7 +764,9 @@ remain intact. Boxed values map to Python values:
   raise `OverflowError` if the result exceeds signed 64-bit ticks; because
   CPython's `datetime` accepts `timedelta` subclasses directly, use
   `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
-  ticks) for exact 100ns arithmetic with a plain `datetime`. Unrelated
+  ticks) for exact 100ns arithmetic with a plain `datetime`. Adding or
+  subtracting a span keeps the `WinRTDateTime` subclass even at whole
+  microseconds, so subsequent operations retain 100ns precision. Unrelated
   third-party sibling subclasses of `datetime`/`timedelta` placed on the
   left-hand side of a comparison use CPython's inherited microsecond comparison
   without delegating to `WinRTDateTime`/`WinRTTimeSpan`;

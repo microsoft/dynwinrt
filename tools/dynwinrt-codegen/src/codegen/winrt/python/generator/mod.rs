@@ -97,7 +97,10 @@ fn emit_collection_types(
             ));
         }
         (
-            CollectionKind::Sequence | CollectionKind::MutableSequence | CollectionKind::Iterable,
+            CollectionKind::Sequence
+            | CollectionKind::MutableSequence
+            | CollectionKind::Iterable
+            | CollectionKind::Iterator,
             [element],
         ) => {
             out.push_str(&format!(
@@ -1554,7 +1557,7 @@ mod tests {
         assert!(!generated.contains("def _dynwinrt_box_reference("));
         assert!(generated.contains("_dynwinrt_box_reference"));
         assert!(generated.contains(
-            "_dynwinrt_vector(value, lambda item: _dynwinrt_collection_item(item, lambda item: _dynwinrt_box_reference("
+            "_dynwinrt_vector_view(value, lambda item: _dynwinrt_collection_item(item, lambda item: _dynwinrt_box_reference("
         ));
         assert!(generated.contains(
             "_dynwinrt_map(value, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item)"
