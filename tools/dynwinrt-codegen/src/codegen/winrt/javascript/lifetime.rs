@@ -1645,6 +1645,26 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
     for (const source of arrays) if (!borrowed?.has(source)) { try { source.release(); } catch {} }\n\
   }\n\
 }\n\
+// Internal to impl in both support formats. Direct dispatch transfers the live\n\
+// values to JS; only native capture invokes the non-enumerable cleanup hook.\n\
+function implementationOutputs(write) {\n\
+  const owned = [];\n\
+  function release() {\n\
+    let failure;\n\
+    while (owned.length) {\n\
+      try { owned.pop().release?.(); } catch (error) { failure ??= error; }\n\
+    }\n\
+    if (failure) throw failure;\n\
+  }\n\
+  try {\n\
+    const outputs = write(value => { owned.push(value); return value; });\n\
+    if (owned.length) Object.defineProperty(outputs, '__dynwinrtReleaseOutputs', { value: release });\n\
+    return outputs;\n\
+  } catch (error) {\n\
+    release();\n\
+    throw error;\n\
+  }\n\
+}\n\
 function createImplementationDescriptor(plan, dispatch) {\n\
   return Object.freeze({\n\
     plan,\n\
@@ -1935,6 +1955,7 @@ exports.impl = Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -1966,6 +1987,7 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\

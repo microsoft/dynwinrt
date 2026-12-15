@@ -2426,6 +2426,33 @@ function createWinrtSupport(runtime, version, capabilities) {
       }
     }
   }
+  // Keep in sync with the embedded impl helper in lifetime.rs. Only native
+  // capture invokes the hook; direct descriptor callers receive live values.
+  function implementationOutputs(write) {
+    const owned = []
+    function release() {
+      let failure
+      while (owned.length) {
+        try {
+          owned.pop().release?.()
+        } catch (error) {
+          failure ??= error
+        }
+      }
+      if (failure) throw failure
+    }
+    try {
+      const outputs = write((value) => {
+        owned.push(value)
+        return value
+      })
+      if (owned.length) Object.defineProperty(outputs, '__dynwinrtReleaseOutputs', { value: release })
+      return outputs
+    } catch (error) {
+      release()
+      throw error
+    }
+  }
   function createImplementationDescriptor(plan, dispatch) {
     return Object.freeze({
       plan,
@@ -2715,6 +2742,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     reqArrays: requireDelegateArrays,
     reqStructs: requireDelegateStructs,
     project: projectDelegateValues,
+    outputs: implementationOutputs,
     descriptor: createImplementationDescriptor,
     implement: implementInterface,
     fromOwner: fromImplementationOwner,

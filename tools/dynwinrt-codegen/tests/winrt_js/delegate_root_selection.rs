@@ -825,7 +825,7 @@ fn bounded_native(command: &mut Command) -> Output {
     output
 }
 
-fn full_signature_fixture() -> Vec<u8> {
+pub(super) fn full_signature_fixture() -> Vec<u8> {
     let mut file = writer::File::new("DelegateSignatures");
     let value_type = file.TypeRef("System", "ValueType");
     file.TypeDef(
@@ -880,11 +880,27 @@ fn full_signature_fixture() -> Vec<u8> {
     let notices = Type::Array(Box::new(notice(Type::String)));
     let hosts = Type::Array(Box::new(Type::named("Tests.Callbacks", "IHost")));
     let boxed = closed("Windows.Foundation", "IReference`1", Type::I32);
+    let optional = closed("Windows.Foundation", "IReference`1", Type::U32);
+    let optionals = Type::Array(Box::new(optional.clone()));
+    let holder = Type::named("Tests.Callbacks", "OptionalHolder");
+    file.TypeDef(
+        "Tests.Callbacks",
+        "OptionalHolder",
+        writer::TypeDefOrRef::TypeRef(value_type),
+        TypeAttributes::Public
+            | TypeAttributes::Sealed
+            | TypeAttributes::WindowsRuntime
+            | TypeAttributes::SequentialLayout,
+    );
+    file.Field("Number", &optional, FieldAttributes::Public);
     let boxed_args = vec![
         ("value", boxed.clone(), ParamAttributes::In),
         ("values", Type::Array(Box::new(boxed)), ParamAttributes::In),
     ];
     for (name, id, return_type, parameters) in [
+        ("OptionalFactory", 0x5d516910, optional.clone(), vec![]),
+        ("OptionalBatch", 0x5d516911, optionals.clone(), vec![]),
+        ("HolderFactory", 0x5d516912, holder.clone(), vec![]),
         (
             "Visit",
             0x5d516909,
@@ -1189,6 +1205,46 @@ fn full_signature_fixture() -> Vec<u8> {
         );
         for (index, (name, _, direction)) in parameters.into_iter().enumerate() {
             file.Param(name, (index + 1) as u16, direction);
+        }
+    }
+    let outputs = file.TypeDef(
+        "Tests.Callbacks",
+        "IOutputs",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let mut values = vec![Value::U32(0x5d516913), Value::U16(2), Value::U16(3)];
+    values.extend((4..12).map(Value::U8));
+    guid(&mut file, outputs, values);
+    for (name, return_type, params) in [
+        ("Batch", optionals.clone(), vec![]),
+        ("Holder", holder, vec![]),
+        ("Pair", Type::Object, vec![("number", optional.clone())]),
+        ("Fill", Type::Void, vec![("items", optionals)]),
+        (
+            "Receive",
+            Type::Void,
+            vec![("items", Type::ArrayRef(Box::new(optional)))],
+        ),
+    ] {
+        file.MethodDef(
+            name,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type,
+                types: params.iter().map(|(_, typ)| typ.clone()).collect(),
+            },
+            MethodAttributes::Public
+                | MethodAttributes::Virtual
+                | MethodAttributes::Abstract
+                | MethodAttributes::NewSlot,
+            MethodImplAttributes::default(),
+        );
+        for (index, (name, _)) in params.into_iter().enumerate() {
+            file.Param(name, (index + 1) as u16, ParamAttributes::Out);
         }
     }
     let peer = file.TypeDef(

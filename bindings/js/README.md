@@ -416,6 +416,12 @@ references. Forwarding the original native `args` array to a generated
 `descriptor.dispatch(slot, args)` transfers the original inputs in unchanged
 slots to the projection. Replaced inputs and values in caller-created arrays
 are borrowed, even on failure.
+Return the original `descriptor.dispatch` result array to the native bridge:
+it releases generated boxes and array/struct carriers after copying the outputs,
+including on conversion failure. A direct JS caller instead receives live results
+and must release newly created values. Handles supplied by the handler remain
+caller-owned in both cases.
+
 A callback that rejects an input without retaining it should release
 that `DynWinRtValue`, including on a throwing path. Waiting for garbage collection
 can keep a delegate's event-loop resource alive. Conversely, a value deliberately

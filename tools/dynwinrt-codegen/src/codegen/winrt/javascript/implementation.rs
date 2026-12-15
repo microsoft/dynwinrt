@@ -46,6 +46,27 @@ fn needs_boxing(typ: &ImplementationType) -> bool {
     }
 }
 
+fn callback_outputs(method: &ImplementationMethod, outputs: &[String]) -> String {
+    let values = format!("[{}]", outputs.join(", "));
+    let has_carriers = method
+        .parameters
+        .iter()
+        .filter(|p| p.output_index.is_some())
+        .map(|p| &p.typ)
+        .chain(&method.return_type)
+        .any(|typ| {
+            matches!(
+                typ.abi,
+                ImplementationAbi::Array(_) | ImplementationAbi::Struct(_)
+            ) || ireference_inner_type(&typ.metadata).is_some()
+        });
+    if has_carriers {
+        format!("__impl.outputs(_own => {values})")
+    } else {
+        values
+    }
+}
+
 fn project_values(
     values: &str,
     owned_slots: &[usize],
@@ -150,7 +171,6 @@ struct Projector<'a> {
     delegate_type_names: &'a HashSet<String>,
     plan: &'a WinRtImplementationPlan,
     interface: &'a InterfaceMeta,
-    hoisted: bool,
 }
 
 impl Projector<'_> {
@@ -637,6 +657,24 @@ impl Projector<'_> {
         )
     }
 
+    // Register only fresh carriers, never a raw reference or a wrapper's _obj.
+    fn write_output(
+        &self,
+        typ: &ImplementationType,
+        value: &str,
+        label: &str,
+        capacity: Option<&str>,
+    ) -> String {
+        if let Some(inner) = ireference_inner_type(&typ.metadata) {
+            return self.write_reference(inner, value, label, true);
+        }
+        let expr = self.write(typ, value, label, capacity);
+        match typ.abi {
+            ImplementationAbi::Array(_) | ImplementationAbi::Struct(_) => format!("_own({expr})"),
+            _ => expr,
+        }
+    }
+
     fn write(
         &self,
         typ: &ImplementationType,
@@ -664,25 +702,20 @@ impl Projector<'_> {
                 ))
             }
             ImplementationAbi::Array(element) => {
-                if self.hoisted {
-                    let owned_array_fn = super::signature::ref_marker("ovrOwnedArray");
-                    format!(
-                        "{owned_array_fn}({value}, {}, {}, {}, {}, v => {}, DynWinRtArray)",
-                        quote(label),
-                        element.metadata == TypeMeta::U8,
-                        capacity.unwrap_or("undefined"),
-                        self.native(element),
-                        self.write(element, "v", &format!("{label}[]"), None),
-                    )
+                let array = super::signature::temporary_array_value(&format!(
+                    "DynWinRtArray.fromObjectValues(__impl.array({value}, {}, {}, {}).map(v => {}), {})",
+                    quote(label),
+                    element.metadata == TypeMeta::U8,
+                    capacity.unwrap_or("undefined"),
+                    self.write_output(element, "v", &format!("{label}[]"), None),
+                    self.native(element)
+                ));
+                // fromObjectValues captures the elements independently. Direct
+                // dispatch callers only receive the outer toValue() carrier.
+                if needs_boxing(element) || matches!(element.abi, ImplementationAbi::Struct(_)) {
+                    format!("{}(_own => {array})", ref_marker("withOwnedInputs"))
                 } else {
-                    super::signature::temporary_array_value(&format!(
-                        "DynWinRtArray.fromObjectValues(__impl.array({value}, {}, {}, {}).map(v => {}), {})",
-                        quote(label),
-                        element.metadata == TypeMeta::U8,
-                        capacity.unwrap_or("undefined"),
-                        self.write(element, "v", &format!("{label}[]"), None),
-                        self.native(element)
-                    ))
+                    array
                 }
             }
             ImplementationAbi::Struct(_) => format!(
@@ -750,10 +783,11 @@ impl Projector<'_> {
                 );
                 let setter = match &field_typ.abi {
                     ImplementationAbi::Reference => {
-                        if self.hoisted && ireference_inner_type(&field_typ.metadata).is_some() {
+                        if let Some(inner) = ireference_inner_type(&field_typ.metadata) {
                             format!(
-                                "{{ const _src = {access}; const _f = {}; try {{ s.setObject({index}, _f); }} finally {{ if (_src !== null && _f !== _src && _f !== _src?._obj) _f.release?.(); }} }}",
-                                self.write(field_typ, "_src", &label, None)
+                                "{}(_own => s.setObject({index}, {}))",
+                                ref_marker("withOwnedInputs"),
+                                self.write_reference(inner, &access, &label, true)
                             )
                         } else {
                             format!(
@@ -810,7 +844,7 @@ impl Projector<'_> {
         capacity: Option<&str>,
         input: bool,
     ) -> String {
-        if input && let Some(inner) = ireference_inner_type(&typ.metadata) {
+        if let Some(inner) = ireference_inner_type(&typ.metadata) {
             return self.write_reference(inner, value, label, true);
         }
         if let ImplementationAbi::Array(element) = &typ.abi
@@ -826,7 +860,11 @@ impl Projector<'_> {
         if managed_struct(typ) {
             return self.delegate_struct_fields(typ, value, label, input);
         }
-        self.write(typ, value, label, capacity)
+        if input {
+            self.write(typ, value, label, capacity)
+        } else {
+            self.write_output(typ, value, label, capacity)
+        }
     }
 
     fn delegate_struct_fields(
@@ -1166,7 +1204,6 @@ pub(crate) fn delegate_callback_type(
         delegate_type_names,
         plan: &plan,
         interface: iface,
-        hoisted: false,
     };
     for delegate in &plan.delegates {
         projector.parameters(&delegate.invoke, true)?;
@@ -1251,8 +1288,8 @@ fn project_delegate_root(
         )
     } else {
         format!(
-            "DynWinRtDelegate.createWithSignature(IID_{name}, {signature}, (...args) => {{\n        const result = __impl.sync({callback_call}, {label});\n        return [{}];\n    }})",
-            outputs.join(", "),
+            "DynWinRtDelegate.createWithSignature(IID_{name}, {signature}, (...args) => {{\n        const result = __impl.sync({callback_call}, {label});\n        return {};\n    }})",
+            callback_outputs(method, &outputs),
         )
     };
     let impl_ref = ref_marker("impl");
@@ -1334,7 +1371,6 @@ fn project_validated(
         delegate_type_names,
         plan,
         interface: iface,
-        hoisted: false,
     };
     let mut support = String::new();
     let mut declarations = String::new();
@@ -1428,7 +1464,7 @@ fn project_validated(
                 )
             };
             let capacity = fill.map(|index| format!("args[{index}].toNumber()"));
-            outputs.push(projector.write(
+            outputs.push(projector.write_output(
                 typ,
                 &value,
                 &format!("{label}.{}", names[index]),
@@ -1436,8 +1472,8 @@ fn project_validated(
             ));
         }
         dispatch.push_str(&format!(
-            "                    return [{}];\n                }}\n",
-            outputs.join(", ")
+            "                    return {};\n                }}\n",
+            callback_outputs(method, &outputs)
         ));
     }
     declarations.push_str("}\n");
@@ -1570,7 +1606,6 @@ pub(crate) fn project_overridable_interface(
         delegate_type_names,
         plan: &plan,
         interface: iface,
-        hoisted: true,
     };
 
     let mut uses_structs = false;
@@ -1697,7 +1732,7 @@ pub(crate) fn project_overridable_interface(
                 )
             };
             let capacity = fill.map(|index| format!("args[{index}].toNumber()"));
-            reverse_outputs.push(projector.write(
+            reverse_outputs.push(projector.write_output(
                 typ,
                 &value,
                 &format!("{label}.{}", names[index]),
@@ -1708,9 +1743,9 @@ pub(crate) fn project_overridable_interface(
             format!("{sync_fn}({target_call}, {}); return [];", quote(&label))
         } else {
             format!(
-                "const result = {sync_fn}({target_call}, {}); return [{}];",
+                "const result = {sync_fn}({target_call}, {}); return {};",
                 quote(&label),
-                reverse_outputs.join(", ")
+                callback_outputs(method, &reverse_outputs)
             )
         };
         if invoke_body.contains("__impl.") {

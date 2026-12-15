@@ -38,8 +38,7 @@ const arrays = capture(ArrayHandle, 'fromObjectValues');
 const arrayValues = capture(ArrayHandle.prototype, 'toValue');
 const structs = capture(Struct, 'create');
 const structValues = capture(Struct.prototype, 'toValue');
-const g = require('./generated/index.js');
-const { releaseProjected } = g;
+let g, releaseProjected;
 
 function released(value) {
   // Unlike isNull(), this distinguishes a released handle from a live WinRT null.
@@ -72,6 +71,99 @@ function callerBox(type, number) {
 }
 
 const scenarios = {
+  reverseOutputs() {
+    const handlers = overrides => new Proxy(overrides, {
+      getOwnPropertyDescriptor(target, key) {
+        return Object.getOwnPropertyDescriptor(target, key) ?? { configurable: true, value: assert.fail };
+      },
+    });
+    const box = callerBox('u32', 9);
+    const uri = g.Uri.createUri('https://example.com/');
+    let occurrences = 7;
+    const recurrence = g.IAppointmentRecurrence.implement(handlers({ getOccurrences: () => occurrences }));
+    const property = g.IPropertyValue.implement(handlers({ getInspectableArray: () => [uri] }));
+    const batch = () => [box, 7, null];
+    const holder = () => ({ number: 7 });
+    const outputs = { batch, holder, fill: batch, receive: batch, pair: () => ({ number: 7, result: uri }) };
+    const owner = g.IOutputs.implement(outputs);
+    try {
+      assert.equal(recurrence.value.occurrences, 7);
+      // Native ESM imports bypass the CommonJS static factory spies.
+      if (process.argv[4] === 'cjs') assert.equal(boxes.length, 1);
+      checkTemps();
+      occurrences = null;
+      assert.equal(recurrence.value.occurrences, null);
+      occurrences = box;
+      assert.equal(recurrence.value.occurrences, 9);
+      const entries = property.value.getInspectableArray();
+      assert.ok(sameWinrtObject(entries[0], uri));
+      releaseProjected(...entries);
+      assert.deepEqual(owner.value.batch(), [9, 7, null]);
+      assert.deepEqual(owner.value.holder(), { number: 7 });
+      assert.deepEqual(owner.value.receive(), [9, 7, null]);
+      assert.deepEqual(owner.value.fill([null, null, null]), [9, 7, null]);
+      assert.ok(arrayValues.length >= 4);
+      checkTemps();
+      for (const { result } of arrayValues.splice(0)) released(result);
+
+      const descriptor = g.IOutputs.implementation(outputs);
+      const [direct] = descriptor.dispatch(6, []);
+      assert.ok(direct.isArray());
+      direct.release();
+      const [fresh, borrowed] = descriptor.dispatch(8, []);
+      assert.ok(!fresh.isNull());
+      assert.equal(borrowed, uri._obj);
+      fresh.release();
+      checkTemps();
+      const invalid = g.IOutputs.implementation({
+        ...outputs, pair: () => ({ number: 7 }), batch: () => [box, 7, 'invalid'],
+      });
+      assert.throws(() => invalid.dispatch(8, []), /missing data field/);
+      assert.throws(() => invalid.dispatch(6, []), /invalid implementation result/);
+      checkTemps();
+
+      // Fail in Rust after cloning the first slot, including with a pending JS exception.
+      let first;
+      const native = runtime.DynWinRtImplementation.create([descriptor.plan], (_, slot, args) => {
+        const values = descriptor.dispatch(slot, args);
+        first = values[0];
+        Object.defineProperty(values, 1, {
+          get() {
+            assert.ok(!first.isNull(), 'first output must stay live throughout capture');
+            throw Error('second output failed');
+          },
+        });
+        return values;
+      });
+      try {
+        const probe = g.IOutputs.fromImplementation(native);
+        try { assert.throws(() => probe.pair()); } finally { releaseProjected(probe); }
+        assert.match(native.takeError(), /second output failed/);
+        released(first);
+        checkTemps();
+      } finally { native.dispose(); }
+
+      for (const [name, callback, expected] of [
+        ['OptionalFactory', () => 7, 7],
+        ['OptionalBatch', batch, [9, 7, null]],
+        ['HolderFactory', holder, { number: 7 }],
+      ]) {
+        const raw = g[name + 'Create'](callback);
+        const invoke = g[name + 'FromValue'](raw);
+        try { assert.deepEqual(invoke(), expected); }
+        finally { releaseProjected(invoke); raw.release(); }
+        checkTemps();
+      }
+    } finally {
+      owner.dispose();
+      property.dispose();
+      recurrence.dispose();
+      assert.equal(uri.host, 'example.com');
+      assert.ok(!box.isNull());
+      releaseProjected(uri);
+      box.release();
+    }
+  },
   decoderArray() {
     const decoder = new g.WwwFormUrlDecoder('a=one&b=two');
     const x = decoder.getAt(0), y = decoder.getAt(1);
@@ -331,18 +423,23 @@ const scenarios = {
   },
 };
 
-const scenario = process.argv[2];
-for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
-  const apt = enterRoApartment(mode);
-  try {
-    const scope = g.createProjectedLifetimeScope();
+async function main() {
+  g = process.argv[4] === 'esm' ? await import('./generated-esm/index.js') : require('./generated/index.js');
+  releaseProjected = g.releaseProjected;
+  const scenario = process.argv[2];
+  for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
+    const apt = enterRoApartment(mode);
     try {
-      scope.run(scenarios[scenario]);
-      checkTemps();
+      const scope = g.createProjectedLifetimeScope();
+      try {
+        scope.run(scenarios[scenario]);
+        checkTemps();
+      } finally {
+        scope.dispose();
+      }
     } finally {
-      scope.dispose();
+      apt.dispose();
     }
-  } finally {
-    apt.dispose();
   }
 }
+main().catch(error => { console.error(error); process.exitCode = 1; });

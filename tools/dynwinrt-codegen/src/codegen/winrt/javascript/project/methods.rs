@@ -182,6 +182,34 @@ pub(super) fn convert_projected_return(
     }
 }
 
+fn convert_progress(
+    context: &JavaScriptProjectionContext,
+    typ: Option<&TypeMeta>,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Option<String> {
+    // createProgressAsync already releases rawProgress after unpacking.
+    let value = match typ {
+        Some(TypeMeta::Struct { .. }) => super::super::signature::convert_return_borrowed(
+            context,
+            "_p",
+            typ,
+            known_types,
+            &NO_DEFERRED,
+        ),
+        _ => convert_projected_return(
+            context,
+            "_p",
+            typ,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
+    };
+    (value != "_p").then_some(value)
+}
+
 fn is_com_object_type(typ: &TypeMeta) -> bool {
     matches!(
         typ,
@@ -1016,18 +1044,13 @@ pub(super) fn project_static_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        // Build conversion expression for progress value
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,
@@ -1428,17 +1451,13 @@ pub(super) fn project_instance_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_type_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,

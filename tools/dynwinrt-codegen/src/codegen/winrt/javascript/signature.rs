@@ -1408,9 +1408,17 @@ fn convert_return_impl(
             }
         }
         Some(TypeMeta::Struct { name, .. }) if name == "HResult" => format!("{}.toNumber()", expr),
-        Some(TypeMeta::Struct { name, .. }) => {
+        Some(typ @ TypeMeta::Struct { name, .. }) => {
             let unpack = super::structs::struct_unpack_expr(context, name);
-            format!("{}({})", unpack, expr)
+            // Public unpackers borrow their argument. An invocation result
+            // independently retains every managed field even after asStruct().
+            if release_source && contains_com_storage(typ) {
+                format!(
+                    "((v) => {{ try {{ return {unpack}(v); }} finally {{ v.release(); }} }})({expr})"
+                )
+            } else {
+                format!("{unpack}({expr})")
+            }
         }
         Some(TypeMeta::Object) => {
             if context.raw_object_returns() {
