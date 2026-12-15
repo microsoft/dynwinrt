@@ -265,10 +265,10 @@ impl TypeHandle {
         }
     }
 
-    /// Returns the registered WinRT struct full name when this handle is a struct.
-    pub fn struct_name(&self) -> Option<String> {
+    /// Returns the registered WinRT struct full name and field kinds when this handle is a struct.
+    pub fn struct_name_and_fields(&self) -> Option<(String, Vec<TypeKind>)> {
         match self.kind {
-            TypeKind::Struct(idx) => Some(self.table.get_struct_name_and_fields(idx).0),
+            TypeKind::Struct(idx) => Some(self.table.get_struct_name_and_fields(idx)),
             _ => None,
         }
     }

@@ -6471,48 +6471,67 @@ fn strict_native_scalar_to_py(
         dynwinrt::WinRTValue::HString(hs) => {
             Ok(hstring_to_py_str_strict(py, hs)?.into_any().unbind())
         }
-        dynwinrt::WinRTValue::Struct(data) => match src_type.struct_name().as_deref() {
-            Some("Windows.Foundation.DateTime") => Ok(py
-                .import("dynwinrt.dynwinrt")?
-                .getattr("_dynwinrt_ticks_to_datetime")?
-                .call1((data.get_field::<i64>(0),))?
-                .unbind()),
-            Some("Windows.Foundation.TimeSpan") => Ok(py
-                .import("dynwinrt.dynwinrt")?
-                .getattr("_dynwinrt_ticks_to_timedelta")?
-                .call1((data.get_field::<i64>(0),))?
-                .unbind()),
-            Some("Windows.Foundation.Point") => Ok(py
-                .import("dynwinrt.values")?
-                .getattr("Point")?
-                .call1((
-                    f64::from(data.get_field::<f32>(0)),
-                    f64::from(data.get_field::<f32>(1)),
-                ))?
-                .unbind()),
-            Some("Windows.Foundation.Size") => Ok(py
-                .import("dynwinrt.values")?
-                .getattr("Size")?
-                .call1((
-                    f64::from(data.get_field::<f32>(0)),
-                    f64::from(data.get_field::<f32>(1)),
-                ))?
-                .unbind()),
-            Some("Windows.Foundation.Rect") => Ok(py
-                .import("dynwinrt.values")?
-                .getattr("Rect")?
-                .call1((
-                    f64::from(data.get_field::<f32>(0)),
-                    f64::from(data.get_field::<f32>(1)),
-                    f64::from(data.get_field::<f32>(2)),
-                    f64::from(data.get_field::<f32>(3)),
-                ))?
-                .unbind()),
-            _ => Err(PyTypeError::new_err(format!(
-                "Cannot losslessly convert WinRT struct '{}' across collection element types",
-                src_type.display_name()
-            ))),
-        },
+        dynwinrt::WinRTValue::Struct(data) => {
+            if data.type_handle() != src_type {
+                return Err(PyTypeError::new_err(format!(
+                    "WinRT struct value '{}' does not match declared collection element type '{}'",
+                    data.type_handle().display_name(),
+                    src_type.display_name()
+                )));
+            }
+            let Some((name, fields)) = data.type_handle().struct_name_and_fields() else {
+                return Err(PyTypeError::new_err(format!(
+                    "Cannot losslessly convert WinRT struct '{}' across collection element types",
+                    src_type.display_name()
+                )));
+            };
+            use dynwinrt::TypeKind;
+            match (name.as_str(), fields.as_slice()) {
+                ("Windows.Foundation.DateTime", [TypeKind::I64]) => Ok(py
+                    .import("dynwinrt.dynwinrt")?
+                    .getattr("_dynwinrt_ticks_to_datetime")?
+                    .call1((data.get_field::<i64>(0),))?
+                    .unbind()),
+                ("Windows.Foundation.TimeSpan", [TypeKind::I64]) => Ok(py
+                    .import("dynwinrt.dynwinrt")?
+                    .getattr("_dynwinrt_ticks_to_timedelta")?
+                    .call1((data.get_field::<i64>(0),))?
+                    .unbind()),
+                ("Windows.Foundation.Point", [TypeKind::F32, TypeKind::F32]) => Ok(py
+                    .import("dynwinrt.values")?
+                    .getattr("Point")?
+                    .call1((
+                        f64::from(data.get_field::<f32>(0)),
+                        f64::from(data.get_field::<f32>(1)),
+                    ))?
+                    .unbind()),
+                ("Windows.Foundation.Size", [TypeKind::F32, TypeKind::F32]) => Ok(py
+                    .import("dynwinrt.values")?
+                    .getattr("Size")?
+                    .call1((
+                        f64::from(data.get_field::<f32>(0)),
+                        f64::from(data.get_field::<f32>(1)),
+                    ))?
+                    .unbind()),
+                (
+                    "Windows.Foundation.Rect",
+                    [TypeKind::F32, TypeKind::F32, TypeKind::F32, TypeKind::F32],
+                ) => Ok(py
+                    .import("dynwinrt.values")?
+                    .getattr("Rect")?
+                    .call1((
+                        f64::from(data.get_field::<f32>(0)),
+                        f64::from(data.get_field::<f32>(1)),
+                        f64::from(data.get_field::<f32>(2)),
+                        f64::from(data.get_field::<f32>(3)),
+                    ))?
+                    .unbind()),
+                _ => Err(PyTypeError::new_err(format!(
+                    "Cannot losslessly convert WinRT struct '{}' across collection element types",
+                    src_type.display_name()
+                ))),
+            }
+        }
         other => Err(PyTypeError::new_err(format!(
             "Cannot convert WinRT value ({}) across collection element types",
             value_kind(other)

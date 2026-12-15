@@ -1151,6 +1151,159 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
         uri_factory.release()
 
 
+def test_cross_type_foundation_struct_conversion_validates_exact_field_layout():
+    import subprocess
+    import textwrap
+
+    cases = [
+        (
+            "short_point",
+            """
+            point = T.struct_type("Windows.Foundation.Point", [T.f32_type()])
+            s = S.create(point)
+            s.set_f32(0, 1.0)
+            src = make_map_source(point, s)
+            try:
+                _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+                raise AssertionError("expected TypeError for short Point layout")
+            except TypeError:
+                pass
+            finally:
+                src._obj.release()
+            """,
+        ),
+        (
+            "wrong_kind_point",
+            """
+            point = T.struct_type("Windows.Foundation.Point", [T.i32_type(), T.i32_type()])
+            s = S.create(point)
+            s.set_i32(0, 1)
+            s.set_i32(1, 2)
+            src = make_map_source(point, s)
+            try:
+                _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+                raise AssertionError("expected TypeError for Point([I32, I32])")
+            except TypeError:
+                pass
+            finally:
+                src._obj.release()
+            """,
+        ),
+        (
+            "wrong_kind_datetime",
+            """
+            dt = T.struct_type("Windows.Foundation.DateTime", [T.u64_type()])
+            s = S.create(dt)
+            s.set_u64(0, 100)
+            vec_src = make_vec_source(dt, s)
+            try:
+                _dynwinrt_new_vector(vec_src, to_winrt_object, T.object())
+                raise AssertionError("expected TypeError for DateTime([U64])")
+            except TypeError:
+                pass
+            finally:
+                vec_src._obj.release()
+            """,
+        ),
+        (
+            "canonical_point_control",
+            """
+            from dynwinrt.values import Point
+            point = T.struct_type("Windows.Foundation.Point", [T.f32_type(), T.f32_type()])
+            s = S.create(point)
+            s.set_f32(0, 1.0)
+            s.set_f32(1, 2.0)
+            src = make_map_source(point, s)
+            copied = _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+            try:
+                map_iid = T.parameterized(
+                    WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+                    [T.hstring(), T.object()],
+                ).iid()
+                reader = T.register_interface("Subproc.ObjMap", map_iid).add_method(
+                    "Lookup",
+                    DynWinRTMethodSig().add_in(T.hstring()).add_out(T.object()),
+                )
+                typed = copied.cast(map_iid)
+                try:
+                    raw_val = reader.method(6).invoke(typed, [V.from_hstring("x")])
+                    try:
+                        assert unbox_object(raw_val) == Point(1.0, 2.0)
+                    finally:
+                        raw_val.release()
+                finally:
+                    typed.release()
+            finally:
+                copied.release()
+                src._obj.release()
+            """,
+        ),
+    ]
+
+    preamble = textwrap.dedent(
+        """
+        from dynwinrt import (
+            DynWinRTMethodSig,
+            DynWinRTStruct as S,
+            DynWinRTType as T,
+            DynWinRTValue as V,
+            RoApartment,
+            WinGUID,
+            to_winrt_object,
+            unbox_object,
+        )
+        from dynwinrt.dynwinrt import (
+            _WinRTMappingMixin,
+            _WinRTSequenceMixin,
+            _dynwinrt_new_map,
+            _dynwinrt_new_vector,
+        )
+
+        def make_map_source(val_type, struct_val):
+            raw = V.create_map([V.from_hstring("x")], [struct_val.to_value()], T.hstring(), val_type)
+            class MapSource(_WinRTMappingMixin):
+                _obj = raw
+                @staticmethod
+                def _dynwinrt_collection_types():
+                    return (T.hstring(), val_type)
+                @property
+                def size(self): return 0
+                def has_key(self, key): return False
+                def lookup(self, key): raise KeyError(key)
+                def _iter_pairs(self): return iter(())
+            return MapSource()
+
+        def make_vec_source(elem_type, struct_val):
+            raw = V.create_vector([struct_val.to_value()], elem_type)
+            class VecSource(_WinRTSequenceMixin):
+                _obj = raw
+                @staticmethod
+                def _dynwinrt_collection_types():
+                    return (elem_type,)
+                @property
+                def size(self): return 0
+                def get_at(self, idx): raise IndexError(idx)
+            return VecSource()
+
+        with RoApartment(1):
+        """
+    )
+
+    for label, snippet in cases:
+        body = textwrap.indent(textwrap.dedent(snippet).strip(), "    ")
+        script = f"{preamble}{body}\n"
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (
+            f"case {label} failed (rc={result.returncode}):\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
+
+
 def test_com_identity_and_element_factory_callback_release():
     element_factory_iid = WinGUID.parse(
         "75FABA47-2CF2-54AE-91E6-0581556FDDAA"
