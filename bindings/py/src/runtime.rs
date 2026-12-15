@@ -6267,8 +6267,16 @@ impl StringCollectionReader {
     fn for_vector(iid: &WinGUID) -> Option<Self> {
         static IDS: std::sync::LazyLock<dynwinrt::vector::VectorIids> =
             std::sync::LazyLock::new(|| TABLE.vector_iids(&TABLE.hstring()));
-        (iid.0 == IDS.vector || iid.0 == IDS.vector_view).then_some(Self {
-            iid: *iid,
+        // IObservableVector exposes events; GetAt belongs to its required IVector.
+        let target = if iid.0 == IDS.vector || iid.0 == IDS.observable_vector {
+            IDS.vector
+        } else if iid.0 == IDS.vector_view {
+            IDS.vector_view
+        } else {
+            return None;
+        };
+        Some(Self {
+            iid: WinGUID(target),
             indexed: true,
         })
     }

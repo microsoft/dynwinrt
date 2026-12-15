@@ -689,6 +689,26 @@ def _string_vector_interface(iid):
     return interface
 
 
+def test_observable_string_vector_reads_exact_element_through_required_vector():
+    from dynwinrt.dynwinrt import _StringCollectionReader
+
+    string = DynWinRTType.hstring()
+    iid = DynWinRTType.parameterized(
+        WinGUID.parse("5917eb53-50b4-4a0d-b309-65862b3f1dbc"), [string]
+    ).iid()
+    original = "a\ud800b"
+    with RoApartment(1):
+        vector = DynWinRTValue.create_vector([DynWinRTValue.from_hstring(original)], string)
+        observable = vector.cast(iid)
+        try:
+            reader = _StringCollectionReader.for_vector(iid)
+            assert reader is not None
+            assert reader(observable, 0) == original
+        finally:
+            observable.release()
+            vector.release()
+
+
 def test_string_vector_exact_search_and_slice_mutation():
     from dynwinrt.dynwinrt import _WinRTMutableSequenceMixin
 
