@@ -2408,6 +2408,16 @@ fn generate_for_types_with_structs_session_view(
         (JavaScriptTypeInventory::default(), BTreeMap::new())
     };
     if lang != "py" && output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        let same_runtime = match previous_javascript_inventory.runtime_import.as_deref() {
+            Some(previous) => previous == runtime_import_name,
+            None => legacy_javascript_runtime_matches(output, runtime_import_name),
+        };
+        if !same_runtime {
+            return Err(format!(
+                "Existing JavaScript bindings in '{}' do not match requested --import-name {runtime_import_name:?}. Use the original --import-name or clean the output directory and regenerate.",
+                output.logical_root().display()
+            ));
+        }
         if previous_javascript_inventory.module_format != module_format {
             return Err(format!(
                 "Existing JavaScript bindings in '{}' use --module-format {}, which conflicts \
@@ -2867,6 +2877,7 @@ fn generate_for_types_with_structs_session_view(
                 &emitted_records,
                 module_format,
                 runtime_classes_mode,
+                context.runtime_import_name(),
             )?;
             write_runtime_classes_module_view(output, context, &emitted_records)?;
             write_js_barrel_and_manifest_with_runtime_view(
@@ -3075,9 +3086,33 @@ fn validate_python_interface_abi_identities(
 const JAVASCRIPT_TYPE_INVENTORY: &str = ".dynwinrt-js-types";
 const JAVASCRIPT_TYPE_INVENTORY_VERSION: u32 = 1;
 
+fn legacy_javascript_runtime_matches(output: &OutputView<'_>, runtime_import: &str) -> bool {
+    // preview.25 predates the runtime re-export. Require at least one declaration
+    // and check both when present, since either may reveal a different runtime.
+    let has_runtime = output.exists("_runtime.d.ts");
+    if has_runtime {
+        let Ok(dts) = output.read_to_string("_runtime.d.ts") else {
+            return false;
+        };
+        if dts.replace("\r\n", "\n") != package::render_winrt_runtime_dts(runtime_import) {
+            return false;
+        }
+    }
+    if !output.exists("lifetime.d.ts") {
+        return has_runtime;
+    }
+    output.read_to_string("lifetime.d.ts").is_ok_and(|dts| {
+        dts.lines().next()
+            == javascript::lifetime::lifetime_module_dts(runtime_import)
+                .lines()
+                .next()
+    })
+}
+
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct JavaScriptTypeInventory {
     version: u32,
+    runtime_import: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "javascript::JavaScriptModuleFormat::is_default"
@@ -4124,9 +4159,11 @@ fn write_javascript_type_inventory_view(
     records: &[javascript::JavaScriptTypeLayoutRecord],
     module_format: javascript::JavaScriptModuleFormat,
     runtime_classes: javascript::JavaScriptRuntimeClassesMode,
+    runtime_import: &str,
 ) -> Result<(), String> {
     let inventory = JavaScriptTypeInventory {
         version: JAVASCRIPT_TYPE_INVENTORY_VERSION,
+        runtime_import: Some(runtime_import.to_owned()),
         module_format,
         runtime_classes,
         records: records.to_vec(),
@@ -5618,7 +5655,7 @@ fn write_js_barrel_and_manifest_with_runtime_view(
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
-    write_lifetime_module_with_runtime_view(output, runtime_import, module_format)?;
+    write_lifetime_module_with_runtime_view(output, runtime_import, module_format, plan)?;
     write_runtime_module_with_format_view(output, runtime_import, module_format)?;
     if runtime_classes_mode == javascript::JavaScriptRuntimeClassesMode::OnDemand {
         let rc_mod = plan
@@ -5777,6 +5814,7 @@ fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
         &OutputView::direct(output_dir),
         "@microsoft/dynwinrt",
         javascript::JavaScriptModuleFormat::Cjs,
+        &Default::default(),
     )
 }
 
@@ -5813,14 +5851,33 @@ fn write_lifetime_module_with_runtime_view(
     output: &OutputView<'_>,
     runtime_import: &str,
     module_format: javascript::JavaScriptModuleFormat,
+    plan: &dynwinrt_codegen::codegen::projected::GenerationPlan,
 ) -> Result<(), String> {
     output.ensure_safe_destination("lifetime.js")?;
     output.ensure_safe_destination("lifetime.d.ts")?;
+    let shim;
+    let js = if runtime_import == "@microsoft/dynwinrt" {
+        let mut capabilities = javascript::lifetime::SupportCapabilities::default();
+        for (name, module) in &plan.modules {
+            if matches!(name.as_str(), "lifetime" | "_runtime_classes") {
+                continue;
+            }
+            if let Some(js) = &module.javascript {
+                capabilities.include_module(js);
+            } else {
+                let retained = output
+                    .read_to_string(format!("{name}.js"))
+                    .map_err(|e| format!("Failed to read retained module {name}.js: {e}"))?;
+                capabilities.include_module(&retained);
+            }
+        }
+        shim = capabilities.shim(module_format);
+        &shim
+    } else {
+        javascript::lifetime::lifetime_module_js(module_format)
+    };
     output
-        .write_str(
-            "lifetime.js",
-            javascript::lifetime::lifetime_module_js(module_format),
-        )
+        .write_str("lifetime.js", js)
         .map_err(|e| format!("Failed to write lifetime.js: {e}"))?;
     output
         .write_str(
@@ -9382,6 +9439,7 @@ mod tests {
             records,
             javascript::JavaScriptModuleFormat::Cjs,
             javascript::JavaScriptRuntimeClassesMode::Eager,
+            "@microsoft/dynwinrt",
         )
     }
 

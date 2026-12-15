@@ -42,6 +42,9 @@ test('both entries check the actual addon against the generated contract', () =>
     assert.deepEqual(Object.keys(api).sort(), ['WINRT_SUPPORT_VERSION', 'createWinrtSupport', 'requireWinrtSupport'])
     assert.equal(api.WINRT_SUPPORT_VERSION, 1)
     api.requireWinrtSupport(runtime, 1, [
+      'arrays',
+      'structs',
+      'implementations',
       'array-release',
       'delegate-arrays',
       'delegate-structs',
@@ -165,6 +168,39 @@ test('capability checks name each missing dependency and leave unrelated feature
     'DynWinRtCompositionOwner.prototype.takeError',
   )
   rejects('array-release', 'DynWinRtArray.prototype.release')
+  rejects('implementations', 'DynWinRtInterfacePlan.create', 'DynWinRtImplementationHandle.prototype.value')
+  for (const name of ['DynWinRtImplementation', 'DynWinRtImplementationHandle']) {
+    rejects(
+      'implementations',
+      `${name}.create`,
+      ...['toValue', 'release', 'disconnect', 'dispose', 'isClosed', 'takeError'].map(
+        (method) => `${name}.prototype.${method}`,
+      ),
+    )
+  }
+  rejects(
+    'arrays',
+    'DynWinRtType.arrayType',
+    'DynWinRtMethodSig.prototype.addOutFill',
+    'DynWinRtValue.prototype.asArray',
+    'DynWinRtArray.fromObjectValues',
+    'DynWinRtArray.fromStringValues',
+    'DynWinRtArray.fromHresultValues',
+    'DynWinRtArray.fromI32Values',
+    'DynWinRtArray.fromUint8Array',
+    'DynWinRtArray.prototype.toBuffer',
+    'DynWinRtArray.prototype.toStringVec',
+    'DynWinRtArray.prototype.toF32Vec',
+    'DynWinRtArray.prototype.toValue',
+    'DynWinRtArray.prototype.toValues',
+  )
+  rejects(
+    'structs',
+    'DynWinRtType.structType',
+    'DynWinRtStruct.create',
+    'DynWinRtStruct.prototype.release',
+    'DynWinRtValue.prototype.asStruct',
+  )
   rejects(
     'delegate-arrays',
     'DynWinRtValue.prototype.arrayValues',
@@ -219,6 +255,15 @@ test('capability checks name each missing dependency and leave unrelated feature
   cjs.requireWinrtSupport(without('DynWinRtValue.prototype.waitTerminal'), 1, ['async', 'progress'])
   cjs.requireWinrtSupport(without('DynWinRtValue.prototype.isTerminal'), 1, ['async', 'progress'])
   cjs.requireWinrtSupport(without('DynWinRtArray.prototype.release'), 1, ['delegate-arrays'])
+  for (const optional of [
+    'DynWinRtValue.prototype.arrayValues',
+    'DynWinRtMethodHandle.prototype.invokeComposed',
+    'DynWinRtValue.prototype.castBase',
+    'DynWinRtCompositionOwner',
+    'DynWinRtMethodHandle.prototype.getString',
+  ]) {
+    cjs.requireWinrtSupport(without(optional), 1, ['arrays', 'structs', 'implementations'])
+  }
   cjs.requireWinrtSupport(without('DynWinRtInterfacePlan.create'), 1, ['delegates'])
   cjs.requireWinrtSupport(without('sameWinrtObject'), 1, ['composition'])
 })

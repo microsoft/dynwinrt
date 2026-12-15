@@ -286,6 +286,10 @@ fn stock_delegate_roots_match_automatic_dependencies_in_both_languages() {
             );
 
             generate_ok(&winmd, &automatic, Some(delegate), language, no_pyi);
+            if language == "js" {
+                let shim = fs::read_to_string(automatic.join("lifetime.js")).unwrap();
+                assert!(shim.contains(r#""delegates""#), "{shim}");
+            }
             assert_delegate(&automatic, delegate, language, no_pyi);
             assert_same_modules(
                 &incremental,
@@ -789,17 +793,17 @@ fn js_runtime_package(output: &Path, runtime: &Path) {
         .join("node_modules")
         .join("@microsoft")
         .join("dynwinrt");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        package.join("package.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "name": "@microsoft/dynwinrt",
-            "main": runtime.join("dist").join("winrt.js"),
-            "types": runtime.join("dist").join("winrt.d.ts")
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    fs::create_dir_all(package.parent().unwrap()).unwrap();
+    let link = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+        ])
+        .arg(runtime)
+        .arg(package)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "runtime link failed: {link:?}");
 }
 
 fn bounded_native(command: &mut Command) -> Output {
@@ -1513,6 +1517,15 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
             false,
         );
         assert!(result.status.success(), "{}", diagnostics(&result));
+        if language == "js" {
+            let shim = fs::read_to_string(output.join("lifetime.js")).unwrap();
+            assert!(
+                shim.contains(
+                    r#"["delegate-arrays","delegate-structs","delegates","implementations"]"#
+                ),
+                "{shim}"
+            );
+        }
         if language == "py" {
             let has_runtime = has_python_delegate_runtime();
             if has_runtime {

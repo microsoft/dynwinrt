@@ -2114,30 +2114,13 @@ async function main() {
     process.exit(2);
   }
 
-  // Fix imports in generated files (both ESM `import ... from` and CJS `require`)
   const absRuntime = path.resolve(runtimePath).replace(/\\/g, "/");
-  const generatedModules: string[] = [];
-  const collectGeneratedModules = (directory: string): void => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const entryPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) collectGeneratedModules(entryPath);
-      else if (entry.name.endsWith(".js") || entry.name.endsWith(".mjs"))
-        generatedModules.push(entryPath);
-    }
-  };
-  collectGeneratedModules(generatedDir);
-  for (const filePath of generatedModules) {
-    let content = fs.readFileSync(filePath, "utf8");
-    content = content.replace(
-      /from '@microsoft\/dynwinrt'/g,
-      `from 'file://${absRuntime}'`,
-    );
-    content = content.replace(
-      /require\(['"]@microsoft\/dynwinrt['"]\)/g,
-      `require('${absRuntime}')`,
-    );
-    fs.writeFileSync(filePath, content);
-  }
+  const generatedRequire = createRequire(path.resolve(generatedDir, "index.js"));
+  assert.equal(
+    fs.realpathSync(generatedRequire.resolve("@microsoft/dynwinrt")),
+    fs.realpathSync(absRuntime),
+    "Generated bindings must resolve the selected runtime package",
+  );
 
   // Import runtime and init
   const runtime = await import(`file://${absRuntime}`);

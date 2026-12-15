@@ -415,6 +415,7 @@ void [orient, tag, fromPanel, leaf, badNum];
         r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&mock_pkg, false);
     fs::write(
         mock_pkg.join("index.js"),
         r#"

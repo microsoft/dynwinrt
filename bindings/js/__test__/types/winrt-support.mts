@@ -12,7 +12,7 @@ import {
   type ProjectedType,
 } from '@microsoft/dynwinrt/winrt-support/v1'
 
-requireWinrtSupport(runtime, WINRT_SUPPORT_VERSION, ['full-methods'])
+requireWinrtSupport(runtime, WINRT_SUPPORT_VERSION, ['arrays', 'structs', 'implementations', 'full-methods'])
 export const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-structs'])
 export const { withProjectedLifetimeScope, releaseProjected, ProjectedLifetimeErrorCode: codes } = support
 const scope: ProjectedLifetimeScope = support.createProjectedLifetimeScope()
