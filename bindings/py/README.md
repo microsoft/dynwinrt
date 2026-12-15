@@ -885,7 +885,8 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 - `view.update(other_view)` and `view.update(other_view.items())` copy the
   original native boxes, including through a `MappingProxyType` over the view.
   This preserves box identity and strings that cannot round-trip through
-  Python unboxing. Keyword arguments still use normal write conversion.
+  Python unboxing. Custom item views and transforming mappings supply their
+  own entries. Keyword arguments still use normal write conversion.
 - `view.raw` is the generated map, which keeps returning native
   `DynWinRTValue` objects. Use it to keep a box's COM identity: with
   `preserve_type=True`, a value that is read and written back keeps its

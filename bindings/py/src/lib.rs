@@ -93,6 +93,7 @@ from collections.abc import (
     Iterable as _Iterable,
     Iterator as _Iterator,
     ItemsView as _ItemsView,
+    KeysView as _KeysView,
     Mapping as _Mapping,
     MappingView as _MappingView,
     MutableMapping as _MutableMapping,
@@ -1532,23 +1533,38 @@ def _dynwinrt_update_may_alias(target, source):
         return True
     return _dynwinrt_native_collection(source).identity_raw() == _dynwinrt_native_collection(target).identity_raw()
 
+def _dynwinrt_unmodified_pairs(other, source, keys):
+    if other is source:
+        return True
+    if type(other) in (_ItemsView, _WinRTItemsView):
+        return other._mapping is source
+    if type(other) is _MappingProxyType and type(keys) is _KeysView:
+        items = other.items()
+        return type(items) in (_ItemsView, _WinRTItemsView) and items._mapping is source
+    return False
+
 def _dynwinrt_update_source(target, other, *, preflight=False, raw_objects=False):
+    values = _sys_modules.get('dynwinrt.values')
+    view_type = getattr(values, 'ObjectValueView', ())
+    keys = None
     source = other
-    if isinstance(source, _MappingProxyType):
-        # The proxy forwards the backing mapping's views.
-        source = source.keys()
-    if isinstance(source, _MappingView):
-        source = getattr(source, '_mapping', None)
-    view_type = getattr(_sys_modules.get('dynwinrt.values'), 'ObjectValueView', ())
+    if isinstance(other, _MappingView):
+        source = getattr(other, '_mapping', None)
+    elif isinstance(other, _Mapping) and not isinstance(other, (_WinRTMappingMixin, view_type, dict)):
+        keys = other.keys()
+        source = getattr(keys, '_mapping', other)
     if isinstance(source, view_type):
+        # A backing map proves possible aliasing, not which pairs a caller
+        # selected or whether it transformed their values.
+        if (raw_objects and type(source) in (view_type, values.MutableObjectValueView)
+                and _dynwinrt_unmodified_pairs(other, source, keys)):
+            other = source.raw.items()
         source = source.raw
-        # A converted read may replace UTF-16 units or discard PropertyType.
-        # Only mappings and item views represent the original key/box pairs.
-        if raw_objects and isinstance(other, (_Mapping, _ItemsView)):
-            other = source.items()
     if not preflight and not _dynwinrt_update_may_alias(target, source):
         return other
     # A write invalidates live WinRT iterators, even when replacing an existing value.
+    if isinstance(other, _Mapping):
+        return [(key, other[key]) for key in other]
     if hasattr(other, 'keys'):
         return [(key, other[key]) for key in other.keys()]
     return list(other)

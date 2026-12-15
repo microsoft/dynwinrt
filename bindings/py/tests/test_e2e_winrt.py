@@ -14,7 +14,7 @@ Requires: Windows 10/11 with standard SDK (no extra installs needed).
 """
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, ItemsView, Mapping
 from contextvars import ContextVar
 import gc
 import http.server
@@ -212,6 +212,39 @@ def test_object_view_updates_copy_original_boxes(storage_sdk, name):
             assert read(raw["array"]).get_string_array() == strings
             nested = read(raw["nested"]).get_inspectable_array()
             assert read(nested[0]).get_string_array() == strings
+
+
+def test_object_view_update_respects_custom_items_and_transformed_mappings(storage_sdk):
+    from dynwinrt.values import object_value_view
+
+    class OnlyA(ItemsView):
+        def __iter__(self):
+            for key, value in super().__iter__():
+                if key == "a":
+                    yield key, value
+
+    class Transformed(Mapping):
+        def __getitem__(self, key):
+            return source[key].upper()
+
+        def __iter__(self):
+            return iter(source)
+
+        def __len__(self):
+            return len(source)
+
+        def keys(self):
+            return source.keys()
+
+    with projected_lifetime_scope():
+        source = object_value_view(storage_sdk.PropertySet())
+        source.update(a="copy", b="omit")
+        dest = object_value_view(storage_sdk.ValueSet())
+        dest["b"] = "keep"
+        dest.update(OnlyA(source))
+        assert dest == {"a": "copy", "b": "keep"}
+        source.update(MappingProxyType(Transformed()))
+        assert source == {"a": "COPY", "b": "OMIT"}
 
 
 def test_object_view_keys_and_values_still_supply_iterable_pairs(storage_sdk):
@@ -536,64 +569,37 @@ class TestPropertyValue:
         bool_t = DynWinRTType.bool_type()
         hstr = DynWinRTType.hstring()
 
-        # IPropertyValueStatics: vtable[6..39]
-        # We only register the methods we need with placeholder skips
-        statics_methods = [
-            ("CreateEmpty", [], [obj]),           # [6]
-            ("CreateUInt8", [DynWinRTType.u8_type()], [obj]),  # [7]
-            ("CreateInt16", [DynWinRTType.i16_type()], [obj]), # [8]
-            ("CreateUInt16", [DynWinRTType.u16_type()], [obj]),# [9]
-            ("CreateInt32", [i32], [obj]),         # [10]
-            ("CreateUInt32", [DynWinRTType.u32_type()], [obj]),# [11]
-            ("CreateInt64", [DynWinRTType.i64_type()], [obj]), # [12]
-            ("CreateUInt64", [DynWinRTType.u64_type()], [obj]),# [13]
-            ("CreateSingle", [DynWinRTType.f32_type()], [obj]),# [14]
-            ("CreateDouble", [f64], [obj]),        # [15]
-            ("CreateChar16", [DynWinRTType.char16()], [obj]),  # [16]
-            ("CreateBoolean", [bool_t], [obj]),    # [17]
-            ("CreateString", [hstr], [obj]),       # [18]
-            ("CreateInspectable", [obj], [obj]),   # [19]
-            ("SkippedCreateGuid", [], []),         # [20]
-            ("CreateDateTime", [DynWinRTType.struct_type(
-                "Windows.Foundation.DateTime", [DynWinRTType.i64_type()]
-            )], [obj]),                            # [21]
-            ("SkippedCreateTimeSpan", [], []),     # [22]
-            ("SkippedCreatePoint", [], []),        # [23]
-            ("SkippedCreateSize", [], []),         # [24]
-            ("SkippedCreateRect", [], []),         # [25]
-            ("CreateUInt8Array", [DynWinRTType.array_type(DynWinRTType.u8_type())], [obj]), # [26]
-            ("SkippedCreateInt16Array", [], []),   # [27]
-            ("SkippedCreateUInt16Array", [], []),  # [28]
-            ("CreateInt32Array", [DynWinRTType.array_type(i32)], [obj]), # [29]
-            ("SkippedCreateUInt32Array", [], []),  # [30]
-            ("SkippedCreateInt64Array", [], []),   # [31]
-            ("SkippedCreateUInt64Array", [], []),  # [32]
-            ("SkippedCreateSingleArray", [], []),  # [33]
-            ("SkippedCreateDoubleArray", [], []),  # [34]
-            ("CreateChar16Array", [DynWinRTType.array_type(
-                DynWinRTType.char16()
-            )], [obj]),                             # [35]
-        ]
-        _, statics_iid, statics_h = _register("E2E_IPropertyValueStatics", self.IPVSTATICS_IID, statics_methods)
-
-        # IPropertyValue getter methods (vtable[6..])
-        pv_methods = [
-            ("get_Type", [], [i32]),              # [6] PropertyType enum
-            ("get_IsNumericScalar", [], [bool_t]), # [7]
-            ("GetUInt8", [], [DynWinRTType.u8_type()]),  # [8]
-            ("GetInt16", [], [DynWinRTType.i16_type()]), # [9]
-            ("GetUInt16", [], [DynWinRTType.u16_type()]),# [10]
-            ("GetInt32", [], [i32]),               # [11]
-            ("GetUInt32", [], [DynWinRTType.u32_type()]),# [12]
-            ("GetInt64", [], [DynWinRTType.i64_type()]), # [13]
-            ("GetUInt64", [], [DynWinRTType.u64_type()]),# [14]
-            ("GetSingle", [], [DynWinRTType.f32_type()]),# [15]
-            ("GetDouble", [], [f64]),              # [16]
-            ("GetChar16", [], [DynWinRTType.char16()]),  # [17]
-            ("GetBoolean", [], [bool_t]),          # [18]
-            ("GetString", [], [hstr]),             # [19]
-        ]
-        _, pv_iid, pv_h = _register("E2E_IPropertyValue", self.IPV_IID, pv_methods)
+        # Bind only the slots under test without publishing partial tables
+        # under the same IIDs as the generated PropertyValue projection.
+        statics_iid = WinGUID.parse(self.IPVSTATICS_IID)
+        pv_iid = WinGUID.parse(self.IPV_IID)
+        statics_h = {
+            name: DynWinRTMethodSig().add_in(arg).add_out(obj)._bind_slot(slot)
+            for name, slot, arg in (
+                ("CreateInt32", 10, i32),
+                ("CreateInt64", 12, DynWinRTType.i64_type()),
+                ("CreateDouble", 15, f64),
+                ("CreateChar16", 16, DynWinRTType.char16()),
+                ("CreateBoolean", 17, bool_t),
+                ("CreateString", 18, hstr),
+                ("CreateDateTime", 21, DynWinRTType.struct_type(
+                    "Windows.Foundation.DateTime", [DynWinRTType.i64_type()]
+                )),
+                ("CreateUInt8Array", 26, DynWinRTType.array_type(DynWinRTType.u8_type())),
+                ("CreateInt32Array", 29, DynWinRTType.array_type(i32)),
+                ("CreateChar16Array", 35, DynWinRTType.array_type(DynWinRTType.char16())),
+            )
+        }
+        pv_h = {
+            name: DynWinRTMethodSig().add_out(result)._bind_slot(slot)
+            for name, slot, result in (
+                ("get_IsNumericScalar", 7, bool_t),
+                ("GetInt32", 11, i32),
+                ("GetDouble", 16, f64),
+                ("GetBoolean", 18, bool_t),
+                ("GetString", 19, hstr),
+            )
+        }
 
         factory = DynWinRTValue.activation_factory("Windows.Foundation.PropertyValue")
         factory_cast = factory.cast(statics_iid)
