@@ -1644,6 +1644,8 @@ struct AsyncOperation {
     state: Mutex<ExecutionState>,
     completion_dispatcher: Arc<Mutex<Option<Arc<CompletionDispatcher>>>>,
     progress_dispatcher: Mutex<Option<Arc<ProgressDispatcher>>>,
+    task_cancel_draining: AtomicBool,
+    active_result_drivers: AtomicUsize,
 }
 
 struct ProgressDispatcher {
@@ -1725,6 +1727,8 @@ impl AsyncOperation {
             state: Mutex::new(ExecutionState::Idle),
             completion_dispatcher: Arc::new(Mutex::new(None)),
             progress_dispatcher: Mutex::new(None),
+            task_cancel_draining: AtomicBool::new(false),
+            active_result_drivers: AtomicUsize::new(0),
         })
     }
 
@@ -1898,7 +1902,7 @@ impl AsyncOperation {
 
     fn check_execution_state(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
         let subject = target.subject();
-        let terminal_future = {
+        let awaiting = {
             let state = self.lock_state()?;
             match &*state {
                 ExecutionState::Blocking => {
@@ -1912,18 +1916,29 @@ impl AsyncOperation {
                     )));
                 }
                 ExecutionState::Awaiting {
-                    terminal_future, ..
-                } => Some(terminal_future.clone_ref(py)),
+                    terminal_future,
+                    result_box,
+                } => Some((terminal_future.clone_ref(py), result_box.clone_ref(py))),
                 ExecutionState::Idle => None,
             }
         };
-        if let Some(future) = &terminal_future
-            && !self.shared.cancel_requested()
-            && !future.call_method0(py, "done")?.extract::<bool>(py)?
-        {
-            return Err(PyRuntimeError::new_err(format!(
-                "cannot close {subject} while a WinRT async future is pending; await or explicitly cancel it, then retry on the owner thread"
-            )));
+        if let Some((future, result_box)) = awaiting {
+            let loop_is_closed: bool = future
+                .call_method0(py, "get_loop")?
+                .call_method0(py, "is_closed")?
+                .extract(py)?;
+            if !loop_is_closed {
+                let future_done: bool = future.call_method0(py, "done")?.extract(py)?;
+                let pending_future =
+                    !self.task_cancel_draining.load(Ordering::Acquire) && !future_done;
+                let pending_result = self.active_result_drivers.load(Ordering::Acquire) > 0
+                    && result_box.bind(py).len()? == 0;
+                if pending_future || pending_result {
+                    return Err(PyRuntimeError::new_err(format!(
+                        "cannot close {subject} while a WinRT async future is pending; await or explicitly cancel it, then retry on the owner thread"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -2070,6 +2085,7 @@ impl AsyncOperation {
     fn prepare_driver<'py>(
         self: &Arc<Self>,
         py: Python<'py>,
+        tracks_result_driver: bool,
     ) -> PyResult<(
         Py<DynWinRTAsyncDriver>,
         Bound<'py, PyAny>,
@@ -2081,24 +2097,38 @@ impl AsyncOperation {
         } else {
             Some(self.shared.owner_thread)
         };
+        if tracks_result_driver {
+            self.active_result_drivers.fetch_add(1, Ordering::AcqRel);
+        }
         let driver = Py::new(
             py,
             DynWinRTAsyncDriver {
                 operation: Mutex::new(Some(self.clone())),
                 owner_thread,
                 release_any_thread: self.shared.is_agile(),
+                tracks_result_driver: AtomicBool::new(tracks_result_driver),
             },
         )?;
-        track_native_owner(py, driver.clone_ref(py).into_any())?;
+        if let Err(error) = track_native_owner(py, driver.clone_ref(py).into_any()) {
+            let _ = driver.get().take_operation();
+            return Err(error);
+        }
         Ok((driver, terminal_future, result_box))
     }
 
     fn await_coroutine<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let (driver, terminal_future, result_box) = self.prepare_driver(py)?;
+        let await_helper = py
+            .import("dynwinrt.dynwinrt")?
+            .getattr("_dynwinrt_await_operation")?;
+        let (driver, terminal_future, result_box) = self.prepare_driver(py, true)?;
         let converter = self.converter.clone_ref(py);
-        py.import("dynwinrt.dynwinrt")?
-            .getattr("_dynwinrt_await_operation")?
-            .call1((driver, terminal_future, result_box, converter))
+        match await_helper.call1((driver.clone_ref(py), terminal_future, result_box, converter)) {
+            Ok(coroutine) => Ok(coroutine),
+            Err(error) => {
+                let _ = driver.get().take_operation();
+                Err(error)
+            }
+        }
     }
 
     fn cancel_unstarted_coroutine<'py>(
@@ -2106,10 +2136,20 @@ impl AsyncOperation {
         py: Python<'py>,
         exc: Bound<'py, PyAny>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (driver, terminal_future, result_box) = self.prepare_driver(py)?;
-        py.import("dynwinrt.dynwinrt")?
-            .getattr("_dynwinrt_cancel_unstarted_operation")?
-            .call1((driver, terminal_future, result_box, exc))
+        let cancel_helper = py
+            .import("dynwinrt.dynwinrt")?
+            .getattr("_dynwinrt_cancel_unstarted_operation")?;
+        let (driver, terminal_future, result_box) = self.prepare_driver(py, false)?;
+        match cancel_helper.call1((driver.clone_ref(py), terminal_future, result_box, exc)) {
+            Ok(coroutine) => {
+                self.task_cancel_draining.store(true, Ordering::Release);
+                Ok(coroutine)
+            }
+            Err(error) => {
+                let _ = driver.get().take_operation();
+                Err(error)
+            }
+        }
     }
 
     fn await_iter<'py>(self: &Arc<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
@@ -2195,12 +2235,14 @@ pub(crate) struct DynWinRTAsyncDriver {
     operation: Mutex<Option<Arc<AsyncOperation>>>,
     owner_thread: Option<NativeOwner>,
     release_any_thread: bool,
+    tracks_result_driver: AtomicBool,
 }
 
 impl Drop for DynWinRTAsyncDriver {
     fn drop(&mut self) {
         let op = self.operation.get_mut().ok().and_then(|slot| slot.take());
         if let Some(operation) = op {
+            self.release_result_driver(&operation);
             let safe_foreign = self.release_any_thread && operation.can_drop_on_foreign_thread();
             if must_quarantine_owner(self.owner_thread, safe_foreign) {
                 std::mem::forget(operation);
@@ -2219,6 +2261,14 @@ impl DynWinRTAsyncDriver {
         )
     }
 
+    fn release_result_driver(&self, operation: &AsyncOperation) {
+        if self.tracks_result_driver.swap(false, Ordering::AcqRel) {
+            operation
+                .active_result_drivers
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     fn operation_snapshot(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
         self.operation
             .lock()
@@ -2227,10 +2277,15 @@ impl DynWinRTAsyncDriver {
     }
 
     fn take_operation(&self) -> PyResult<Option<Arc<AsyncOperation>>> {
-        self.operation
+        let operation = self
+            .operation
             .lock()
             .map(|mut slot| slot.take())
-            .map_err(|_| PyRuntimeError::new_err("async driver state lock was poisoned"))
+            .map_err(|_| PyRuntimeError::new_err("async driver state lock was poisoned"))?;
+        if let Some(op) = &operation {
+            self.release_result_driver(op);
+        }
+        Ok(operation)
     }
 
     fn check_release(&self, py: Python<'_>, target: ReleaseTarget) -> PyResult<()> {
@@ -2258,6 +2313,10 @@ impl DynWinRTAsyncDriver {
     fn _begin_cancel(&self, py: Python<'_>) -> PyResult<()> {
         self.ensure_access_thread()?;
         if let Some(operation) = self.operation_snapshot()? {
+            self.release_result_driver(&operation);
+            operation
+                .task_cancel_draining
+                .store(true, Ordering::Release);
             operation.begin_cancel(py)?;
         }
         Ok(())
@@ -4071,6 +4130,9 @@ mod tests {
                     .unwrap();
                 loop_.setattr("call_soon_threadsafe", wrapper).unwrap();
 
+                // Direct op.cancel() without task cancellation must keep
+                // release_owner() failing closed while the task still needs
+                // driver._get_results(status).
                 op.begin_cancel(py).unwrap();
 
                 // Hold the GIL while releasing native completion so `on_complete`
@@ -4092,15 +4154,29 @@ mod tests {
                     op.completion_dispatcher.lock().unwrap().is_some(),
                     "{owner_kind}: dispatcher should still be pending while GIL is held"
                 );
+                assert!(
+                    op.ensure_release_safe(py, ReleaseTarget::Scope).is_err(),
+                    "{owner_kind}: direct op.cancel() must fail closed before task consumes result"
+                );
+
+                // Once a task enters cancellation drain (`driver._begin_cancel()`),
+                // release_owner() is safe and must settle `terminal_future` single-shot.
+                op.active_result_drivers.fetch_add(1, Ordering::AcqRel);
+                let cancelling_driver = DynWinRTAsyncDriver {
+                    operation: Mutex::new(Some(op.clone())),
+                    owner_thread: current_native_owner_thread(true),
+                    release_any_thread: true,
+                    tracks_result_driver: AtomicBool::new(true),
+                };
+                cancelling_driver._begin_cancel(py).unwrap();
+                assert_eq!(op.active_result_drivers.load(Ordering::Acquire), 0);
+                assert!(op.task_cancel_draining.load(Ordering::Acquire));
 
                 match owner_kind {
                     "driver" => {
-                        let driver = DynWinRTAsyncDriver {
-                            operation: Mutex::new(Some(op.clone())),
-                            owner_thread: current_native_owner_thread(true),
-                            release_any_thread: true,
-                        };
-                        driver.release_owner(py, ReleaseTarget::Scope).unwrap();
+                        cancelling_driver
+                            .release_owner(py, ReleaseTarget::Scope)
+                            .unwrap();
                     }
                     "async" => {
                         let wrapper = DynWinRTAsync {
@@ -4110,6 +4186,7 @@ mod tests {
                             release_any_thread: true,
                         };
                         wrapper.release_owner(py, ReleaseTarget::Scope).unwrap();
+                        cancelling_driver._detach().unwrap();
                     }
                     "async_with_progress" => {
                         let wrapper = DynWinRTAsyncWithProgress {
@@ -4120,6 +4197,7 @@ mod tests {
                             release_any_thread: true,
                         };
                         wrapper.release_owner(py, ReleaseTarget::Scope).unwrap();
+                        cancelling_driver._detach().unwrap();
                     }
                     _ => unreachable!(),
                 }

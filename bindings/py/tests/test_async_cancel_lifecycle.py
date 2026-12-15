@@ -2743,6 +2743,143 @@ def test_scope_close_after_cancelled_native_completion_does_not_strand_task():
         asyncio.run(run())
 
 
+@requires_test_hooks
+def test_direct_op_cancel_preserves_result_driver_until_awaited():
+    """Direct op.cancel() must keep scope.close() failing closed until an awaiting task consumes GetResults()."""
+    with RoApartment():
+        async def run():
+            cases = [
+                ("async", "slow_cancel"),
+                ("async", "race_complete"),
+                ("async_with_progress", "slow_cancel"),
+                ("async_with_progress", "race_complete"),
+            ]
+            for iteration in range(12):
+                kind, mode = cases[iteration % len(cases)]
+                expected_text = f"direct-cancel-{kind}-{mode}-{iteration}"
+                with _TestSlowCancelResource() as ctx:
+                    scope = projected_lifetime_scope()
+                    scope.__enter__()
+                    try:
+                        raw, probe = ctx.start_operation(
+                            mode=mode,
+                            agile=True,
+                            progress_interval_ms=2,
+                            cancel_delay_ms=15,
+                            post_cancel_progress=2,
+                            result_text=expected_text,
+                        )
+                        if kind == "async":
+                            op = _DynWinRTAsync(raw, lambda v: v.to_string())
+                        else:
+                            op = _DynWinRTAsyncWithProgress(
+                                raw, lambda v: v.to_string(), lambda v: v.to_string()
+                            )
+                            op.progress(lambda _: None)
+
+                        task = asyncio.create_task(op)
+                        await asyncio.sleep(0)
+
+                        # Direct op.cancel() (NOT task.cancel()) leaves `task` in the
+                        # normal await branch that still needs `driver._get_results()`.
+                        op.cancel()
+
+                        # Wait for native completion WITHOUT yielding to asyncio so
+                        # scope.close() races ahead of event-loop delivery.
+                        deadline = time.monotonic() + 3.0
+                        while probe.completed_invocations == 0:
+                            assert time.monotonic() < deadline, (
+                                f"{expected_text}: worker never completed"
+                            )
+
+                        # 1. Premature scope.close() before event-loop delivery must fail
+                        #    closed (retryable) without detaching `driver.operation`.
+                        with pytest.raises(
+                            RuntimeError, match="WinRT async future is pending"
+                        ):
+                            scope.close()
+                        assert not scope.disposed
+
+                        # 2. Even if `terminal_future` has settled on the loop before the
+                        #    task resumes to run `_get_results()`, scope.close() must still
+                        #    fail closed until `task` finishes consuming the result.
+                        if mode == "slow_cancel":
+                            with pytest.raises(asyncio.CancelledError):
+                                await asyncio.wait_for(task, timeout=3.0)
+                        else:
+                            value = await asyncio.wait_for(task, timeout=3.0)
+                            assert value == expected_text
+
+                        # 3. Retry scope.close() succeeds cleanly once `task` has finished.
+                        scope.close()
+                        assert scope.disposed
+                    finally:
+                        scope.__exit__(None, None, None)
+
+                    assert ctx.active_ops == 0
+                    assert probe.wait_worker_exit(5000)
+                assert not ctx.closed_while_active
+
+            # Deterministic post-terminal_future.done() window: `terminal_future` is
+            # already done on the open loop, but the coroutine has not yet resumed to
+            # invoke `driver._get_results(status)` (`result_box` is still empty).
+            for kind, mode in cases:
+                expected_text = f"post-done-{kind}-{mode}"
+                with _TestSlowCancelResource() as ctx:
+                    scope = projected_lifetime_scope()
+                    scope.__enter__()
+                    try:
+                        raw, probe = ctx.start_operation(
+                            mode=mode,
+                            agile=True,
+                            progress_interval_ms=2,
+                            cancel_delay_ms=10,
+                            post_cancel_progress=1,
+                            result_text=expected_text,
+                        )
+                        if kind == "async":
+                            op = _DynWinRTAsync(raw, lambda v: v.to_string())
+                        else:
+                            op = _DynWinRTAsyncWithProgress(
+                                raw, lambda v: v.to_string(), lambda v: v.to_string()
+                            )
+                            op.progress(lambda _: None)
+
+                        yielded = op.send(None)
+                        assert isinstance(yielded, asyncio.Future)
+                        settled = asyncio.Event()
+                        yielded.add_done_callback(lambda _: settled.set())
+
+                        op.cancel()
+                        await asyncio.wait_for(settled.wait(), timeout=3.0)
+                        assert yielded.done()
+
+                        with pytest.raises(
+                            RuntimeError, match="WinRT async future is pending"
+                        ):
+                            scope.close()
+                        assert not scope.disposed
+
+                        if mode == "slow_cancel":
+                            with pytest.raises(asyncio.CancelledError):
+                                op.send(None)
+                        else:
+                            with pytest.raises(StopIteration) as stop_info:
+                                op.send(None)
+                            assert stop_info.value.value == expected_text
+
+                        scope.close()
+                        assert scope.disposed
+                    finally:
+                        scope.__exit__(None, None, None)
+
+                    assert ctx.active_ops == 0
+                    assert probe.wait_worker_exit(5000)
+                assert not ctx.closed_while_active
+
+        asyncio.run(run())
+
+
 def test_wait_and_wait_terminal_synchronize_concurrent_asyncio_import_subprocess():
     """loaded_asyncio must keep cold imports asyncio-free and synchronize with concurrent `import asyncio`."""
     result = _run_child("""
