@@ -3157,7 +3157,8 @@ def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
     just_over = _dynwinrt_ticks_to_datetime(2_650_467_744_000_000_000)
     assert just_over.out_of_range is True
     shifted_back = just_over - timedelta(days=1)
-    assert type(shifted_back) is datetime and shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
+    assert isinstance(shifted_back, WinRTDateTime) and not shifted_back.out_of_range
+    assert shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
 
     # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip
     # and compare at exact 100ns precision (not truncated microseconds).
@@ -3202,10 +3203,10 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
 
     # Tick-exact WinRTDateTime +/- WinRTTimeSpan in both operand orders.
     dt_aligned = dt1 + WinRTTimeSpan(9)
-    assert type(dt_aligned) is datetime
+    assert isinstance(dt_aligned, WinRTDateTime)
     assert dt_aligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
     dt_raligned = WinRTTimeSpan(9) + dt1
-    assert type(dt_raligned) is datetime
+    assert isinstance(dt_raligned, WinRTDateTime)
     assert dt_raligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
     dt_sub_ts = WinRTDateTime(10) - WinRTTimeSpan(3)
     assert isinstance(dt_sub_ts, WinRTDateTime) and dt_sub_ts.universal_time == 7

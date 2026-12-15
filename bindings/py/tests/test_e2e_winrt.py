@@ -39,10 +39,49 @@ from dynwinrt import (
 from dynwinrt.dynwinrt import (
     _DynWinRTAsyncWithProgress,
     _dynwinrt_track_projected,
+    _dynwinrt_vector,
 )
 
 # Initialize WinRT once for the entire module
 ro_initialize(1)
+
+
+def test_file_io_write_lines_accepts_winrt_iterator(storage_sdk, tmp_path):
+    class CustomIterableUri(storage_sdk.Uri):
+        def __iter__(self):
+            return iter(["custom", "lines"])
+
+    async def run():
+        path = tmp_path / "lines.txt"
+        path.touch()
+        file = await storage_sdk.StorageFile.get_file_from_path_async(str(path))
+        vec = storage_sdk.IVector_String.create(["one", "two"])
+        wrap = DynWinRTValue.from_hstring
+        element = DynWinRTType.hstring()
+        view = vec.get_view()
+        assert _dynwinrt_vector(vec, wrap, element) is vec._obj
+        assert _dynwinrt_vector(vec._obj, wrap, element) is vec._obj
+        assert _dynwinrt_vector(view, wrap, element) is view._obj
+        with pytest.raises(OSError) as mismatch:
+            view._obj.cast(storage_sdk.IVector_String._dynwinrt_interface_iid)
+        assert mismatch.value.winerror == -2147467262  # E_NOINTERFACE
+
+        write = storage_sdk.FileIO.write_lines_async
+        await write(file, vec.first())
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["one", "two"]
+        remaining = vec.first()
+        assert next(remaining) == "one"
+        await write(file, remaining)
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["two"]
+        assert list(remaining) == []
+        await write(file, CustomIterableUri("https://example.org"))
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["custom", "lines"]
+        with pytest.raises(OSError) as error:
+            await write(file, storage_sdk.Uri("https://example.org"))
+        assert error.value.winerror == -2147467262  # E_NOINTERFACE
+
+    with projected_lifetime_scope():
+        asyncio.run(run())
 
 
 # ======================================================================

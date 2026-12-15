@@ -914,7 +914,7 @@ class WinRTDateTime(_datetime):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_ticks_to_datetime(self._universal_time + other_ticks)
+        return WinRTDateTime(self._universal_time + other_ticks)
 
     def __radd__(self, other):
         return self.__add__(other)
@@ -922,7 +922,7 @@ class WinRTDateTime(_datetime):
     def __sub__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is not None:
-            return _dynwinrt_ticks_to_datetime(self._universal_time - other_ticks)
+            return WinRTDateTime(self._universal_time - other_ticks)
         other_type = type(other)
         if issubclass(other_type, WinRTDateTime):
             return _dynwinrt_datetime_diff_result(self._universal_time - other._universal_time)
@@ -1127,9 +1127,16 @@ def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
     return DynWinRTArray.from_values([wrap(item) for item in value], element_type).to_value()
 
 def _dynwinrt_vector(value, wrap, element_type):
+    if isinstance(value, DynWinRTValue):
+        return value
     raw = getattr(value, '_obj', value)
     if isinstance(raw, DynWinRTValue):
-        return raw
+        if (raw.is_null() or _dynwinrt_is_native_collection_wrapper(value)
+                or not isinstance(value, _Iterable)
+                or isinstance(value, (str, bytes, bytearray, _Mapping))):
+            return raw
+        # An IIterator is a Python iterable, not a native IIterable.
+        raw = value
     return DynWinRTValue.create_vector([wrap(item) for item in raw], element_type)
 
 def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
@@ -1559,6 +1566,9 @@ async def _dynwinrt_await_operation(driver, terminal_future, result_box, convert
     try:
         if result_box:
             return _dynwinrt_replay_result(result_box)
+        # The coroutine may first run on a different loop than its creator.
+        if terminal_future.get_loop() is not _asyncio.get_running_loop():
+            raise RuntimeError('Task got Future attached to a different loop')
         try:
             status = await _asyncio.shield(terminal_future)
         except _asyncio.CancelledError:

@@ -153,6 +153,10 @@ runtime wrappers remain private.
 Regenerated bindings no longer block inside async methods. Existing code that
 expects an immediate result must use `await operation` or `operation.wait()`.
 
+Until a result is cached, await the operation on the loop that first awaited
+it. Awaiting from another loop raises `RuntimeError` without cancelling the
+original operation.
+
 `asyncio` task cancellation (including `task.cancel()`, `asyncio.wait_for()`,
 and `asyncio.timeout()`) immediately disables Python progress delivery, calls
 `IAsyncInfo.Cancel()` synchronously on the event-loop thread, and awaits the
@@ -200,6 +204,10 @@ protocols: vectors behave as sequences, maps as mappings, and WinRT iterables
 and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
+
+Passing a WinRT iterator such as `vector.first()` to an `IIterable<T>` input
+consumes its remaining items into a new vector. Passing the vector itself
+keeps its native identity.
 
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed
@@ -745,7 +753,9 @@ remain intact. Boxed values map to Python values:
   raise `OverflowError` if the result exceeds signed 64-bit ticks; because
   CPython's `datetime` accepts `timedelta` subclasses directly, use
   `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
-  ticks) for exact 100ns arithmetic with a plain `datetime`. Unrelated
+  ticks) for exact 100ns arithmetic with a plain `datetime`. Adding or
+  subtracting a span keeps the `WinRTDateTime` subclass even at whole
+  microseconds, so subsequent operations retain 100ns precision. Unrelated
   third-party sibling subclasses of `datetime`/`timedelta` placed on the
   left-hand side of a comparison use CPython's inherited microsecond comparison
   without delegating to `WinRTDateTime`/`WinRTTimeSpan`;

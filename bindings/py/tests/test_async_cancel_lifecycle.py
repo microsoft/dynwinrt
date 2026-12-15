@@ -11,6 +11,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 import weakref
 
 import pytest
@@ -1881,6 +1882,55 @@ def test_immediate_cancel_unstarted_httpclient_task_drains_before_return_subproc
         print("http-immediate-cancel-ok", flush=True)
     """)
     assert "http-immediate-cancel-ok" in result.stdout
+
+
+@requires_test_hooks
+@pytest.mark.parametrize("unstarted", [False, True])
+def test_cross_loop_await_does_not_cancel_first_waiter(unstarted):
+    with (
+        RoApartment(),
+        _TestSlowCancelResource() as ctx,
+        asyncio.Runner() as owner,
+        asyncio.Runner() as other,
+    ):
+        raw, probe = ctx.start_operation(mode="ignore_cancel", agile=True, result_text="owner result")
+        op = _DynWinRTAsyncWithProgress(raw, lambda v: v.to_string(), lambda v: v.to_string())
+
+        async def wait():
+            return await op
+
+        async def start():
+            task = asyncio.create_task(wait())
+            await asyncio.sleep(0)
+            return task, op.__await__() if unstarted else None
+
+        @types.coroutine
+        def resume(iterator):
+            return (yield from iterator)
+
+        async def wrong_loop():
+            with pytest.raises(RuntimeError, match="attached to a different loop"):
+                if unstarted:
+                    await resume(iterator)
+                else:
+                    await op
+            if not unstarted:
+                with pytest.raises(RuntimeError, match="attached to a different loop"):
+                    op.__await__()
+
+        task, iterator = owner.run(start())
+        try:
+            assert probe.status == 0 and not task.done()
+            other.run(wrong_loop())
+            assert probe.cancel_count == 0
+        finally:
+            probe.release_hung()
+            result = owner.run(asyncio.wait_for(task, timeout=5))
+        assert result == "owner result"
+        assert other.run(wait()) == result
+        assert probe.cancel_count == 0
+        op.release()
+        raw.release()
 
 
 @requires_test_hooks
