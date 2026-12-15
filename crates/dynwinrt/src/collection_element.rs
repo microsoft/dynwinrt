@@ -1155,22 +1155,18 @@ impl ElementPlan {
         depth: usize,
     ) -> Result<Self> {
         let unsupported = || Error::UnsupportedCollectionElement(typ.kind());
-        if target == CollectionTarget::Unsupported || depth > 64 {
+        if target == CollectionTarget::Unsupported
+            || depth > 64
+            || !typ
+                .table()
+                .is_valid_closed_winrt_type_kind(typ.kind(), depth)
+        {
             return Err(unsupported());
         }
-        let closed_signature = typ.table().try_closed_signature_string_kind(typ.kind())?;
-        if !typ
+        let closed_signature = typ
             .table()
-            .is_valid_closed_winrt_type_kind(typ.kind(), depth)
-        {
-            return Err(Error::WindowsError(windows_core::Error::new(
-                windows_core::HRESULT(0x80070057u32 as i32),
-                format!(
-                    "Invalid WinRT collection element type {}",
-                    typ.display_name()
-                ),
-            )));
-        }
+            .try_closed_signature_string_kind(typ.kind())
+            .map_err(|_| unsupported())?;
 
         let (
             layout,
@@ -5459,10 +5455,11 @@ mod tests {
         use crate::metadata_table::{IMAP, IREFERENCE, IVECTOR};
         use crate::vector::create_vector_value_from_values;
 
-        const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
-
         let table = MetadataTable::new();
         let u = table.i32_type();
+        let control_map_iids = table.map_iids(&u, &u);
+        let control_vec_iids = table.vector_iids(&u);
+
         let bad_ivector = table.parameterized(&table.generic(IVECTOR, 2), &[u.clone(), u.clone()]);
         let wrap = |t: &TypeHandle| {
             table.parameterized(&table.generic(IVECTOR, 1), std::slice::from_ref(t))
@@ -5472,17 +5469,22 @@ mod tests {
         let bad_imap = table.parameterized(&table.generic(IMAP, 1), std::slice::from_ref(&u));
         let bad_iref = table.parameterized(&table.generic(IREFERENCE, 2), &[u.clone(), u.clone()]);
         let struct_with_bad = table.struct_type("Test.CollectionBadStruct", &[bad_imap.clone()]);
+        let zero_iface = table.interface(GUID::zeroed());
+        let struct_with_zero_iid = table.struct_type(
+            "Test.CollectionZeroIidField",
+            std::slice::from_ref(&zero_iface),
+        );
         let zero_in_param = table.parameterized(
             &table.generic(IVECTOR, 1),
-            &[table.interface(GUID::zeroed())],
+            std::slice::from_ref(&zero_iface),
         );
 
-        let assert_e_invalidarg = |res: Result<WinRTValue>, label: &str| {
+        let assert_unsupported = |res: Result<WinRTValue>, expected: TypeKind, label: &str| {
             let err = res.expect_err(label);
-            let Error::WindowsError(win_err) = err else {
-                panic!("{label}: expected WindowsError(E_INVALIDARG), got {err:?}");
-            };
-            assert_eq!(win_err.code(), E_INVALIDARG, "{label}");
+            assert!(
+                matches!(err, Error::UnsupportedCollectionElement(kind) if kind == expected),
+                "{label}: expected Error::UnsupportedCollectionElement({expected:?}), got {err:?}"
+            );
         };
 
         for bad in [
@@ -5492,33 +5494,47 @@ mod tests {
             &bad_imap,
             &bad_iref,
             &struct_with_bad,
+            &zero_iface,
+            &struct_with_zero_iid,
             &zero_in_param,
         ] {
-            // Exercise legacy `map_iids` and `vector_iids` (used by pre-#358 host bindings):
-            // neither IID helper nor checked collection constructors may panic!
-            let map_iids_k = table.map_iids(bad, &u);
-            assert_e_invalidarg(
-                create_map_value_from_values(&[], bad, &u, map_iids_k.clone()),
+            let expected = bad.kind();
+            assert!(
+                matches!(
+                    ElementPlan::new(bad),
+                    Err(Error::UnsupportedCollectionElement(kind)) if kind == expected
+                ),
+                "ElementPlan::new must return UnsupportedCollectionElement for {expected:?}"
+            );
+
+            // Element-plan validation runs before IID comparison, so passing valid
+            // control IIDs tests constructor rejection without invoking legacy
+            // `table.map_iids(bad, ...)` / `table.vector_iids(bad)`.
+            assert_unsupported(
+                create_map_value_from_values(&[], bad, &u, control_map_iids.clone()),
+                expected,
                 "create_map_value_from_values(bad key)",
             );
-            assert_e_invalidarg(
-                create_map_view_value_from_values(&[], bad, &u, map_iids_k),
+            assert_unsupported(
+                create_map_view_value_from_values(&[], bad, &u, control_map_iids.clone()),
+                expected,
                 "create_map_view_value_from_values(bad key)",
             );
 
-            let map_iids_v = table.map_iids(&u, bad);
-            assert_e_invalidarg(
-                create_map_value_from_values(&[], &u, bad, map_iids_v.clone()),
+            assert_unsupported(
+                create_map_value_from_values(&[], &u, bad, control_map_iids.clone()),
+                expected,
                 "create_map_value_from_values(bad value)",
             );
-            assert_e_invalidarg(
-                create_map_view_value_from_values(&[], &u, bad, map_iids_v),
+            assert_unsupported(
+                create_map_view_value_from_values(&[], &u, bad, control_map_iids.clone()),
+                expected,
                 "create_map_view_value_from_values(bad value)",
             );
 
-            let vec_iids = table.vector_iids(bad);
-            assert_e_invalidarg(
-                create_vector_value_from_values(&[], bad, vec_iids),
+            assert_unsupported(
+                create_vector_value_from_values(&[], bad, control_vec_iids.clone()),
+                expected,
                 "create_vector_value_from_values(bad elem)",
             );
         }
