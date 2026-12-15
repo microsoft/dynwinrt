@@ -559,7 +559,7 @@ sys.modules.pop("contract_pkg", None)
 missing_cap = types.ModuleType("dynwinrt")
 def _missing_require(min_abi, max_abi_exclusive, caps=()):
     assert min_abi == 1 and max_abi_exclusive == 2
-    assert "winrt-core" in caps and "try-query-interface" in caps
+    assert "winrt-core" in caps and "try-query-interface" in caps and "collection-views" in caps
     assert "interface-implementations" in caps, caps
     raise RuntimeError("Incompatible dynwinrt runtime: missing required capabilities interface-implementations")
 missing_cap._require_runtime_contract = _missing_require

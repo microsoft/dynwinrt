@@ -1797,7 +1797,7 @@ fn composable_overrides_capability_is_conditional_and_preserved_incrementally() 
     let python_exe = common::resolve_python();
     let probe = format!(
         r#"import sys, types
-BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface"}})
+BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface", "collection-views"}})
 seen_caps = []
 def _req(min_abi, max_abi, caps=()):
     seen_caps.append(tuple(caps))

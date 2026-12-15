@@ -459,16 +459,11 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         } else if piid == "3c2925fe-8519-45c1-aa79-197b6718c1c1" && iface.generic_args.len() == 2 {
             let key_type = py_dynwinrt_type(&iface.generic_args[0]);
             let val_type = py_dynwinrt_type(&iface.generic_args[1]);
-            let key_annotation =
-                crate::codegen::winrt::python::type_helpers::py_collection_input_type(
-                    &iface.generic_args[0],
-                    context,
-                );
-            let val_annotation =
-                crate::codegen::winrt::python::type_helpers::py_collection_input_type(
-                    &iface.generic_args[1],
-                    context,
-                );
+            let mapping_input = crate::codegen::winrt::python::type_helpers::py_mapping_input_type(
+                &iface.generic_args[0],
+                &iface.generic_args[1],
+                context,
+            );
             let wrap_key = py_wrap_collection_item(
                 "item",
                 &iface.generic_args[0],
@@ -485,8 +480,8 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 || type_needs_object_temps(&iface.generic_args[1]);
             body.push_str("    @staticmethod\n");
             body.push_str(&format!(
-                "    def create(items: Mapping[{}, {}]) -> '{}':\n",
-                key_annotation, val_annotation, iface.name
+                "    def create(items: {}) -> '{}':\n",
+                mapping_input, iface.name
             ));
             if needs_temps {
                 let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
@@ -1353,7 +1348,7 @@ mod tests {
         let reference = generate_interface(&context, &iface(reference_key));
         let create = reference
             .lines()
-            .find(|line| line.contains("def create(items: Mapping["))
+            .find(|line| line.contains("def create(items: _DynWinRTMapping["))
             .expect("map factory");
         assert!(
             create.contains("None"),
@@ -1365,6 +1360,7 @@ mod tests {
 
         for key in [TypeMeta::String, TypeMeta::Guid] {
             let generated = generate_interface(&context, &iface(key));
+            assert!(generated.contains("def create(items: Mapping["));
             assert!(generated.contains("False, 'map key'"));
             assert!(!generated.contains("Mapping[str | None"));
             assert!(!generated.contains("Mapping[UUID | None"));

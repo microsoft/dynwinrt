@@ -805,7 +805,9 @@ impl DynWinRTValue {
     items: Vec<&DynWinRTValue>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
-    let iids = TABLE.vector_iids(&element_type.0);
+    let iids = TABLE
+      .try_vector_iids(&element_type.0)
+      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
     let mut wrt_items = Vec::with_capacity(items.len());
     for item in &items {
       wrt_items.push(item.clone_checked_winrt_value()?);
@@ -836,7 +838,9 @@ impl DynWinRTValue {
         "createMap: keys and values must have the same length",
       ));
     }
-    let iids = TABLE.map_iids(&key_type.0, &value_type.0);
+    let iids = TABLE
+      .try_map_iids(&key_type.0, &value_type.0)
+      .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
     let mut all_inputs = Vec::with_capacity(keys.len() + values.len());
     let mut entries = Vec::with_capacity(keys.len());
     for (key, value) in keys.iter().zip(values.iter()) {

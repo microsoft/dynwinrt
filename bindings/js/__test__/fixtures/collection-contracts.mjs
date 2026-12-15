@@ -227,6 +227,16 @@ export function checkCollectionContracts(g, runtime) {
     assert.throws(() => probe.takeVector(['bad']), numberExpected)
     assert.throws(() => probe.takeMap(new Map([['bad', 'bad']])), numberExpected)
     assert.throws(() => probe.takeMapView(new Map([['bad', 'bad']])), numberExpected)
+    const invalidArrayType = runtime.DynWinRtType.arrayType(runtime.DynWinRtType.i32())
+    assert.throws(() => runtime.DynWinRtValue.createVector([], invalidArrayType), /Unsupported dynamic collection element/)
+    assert.throws(
+      () => runtime.DynWinRtValue.createMap([], [], invalidArrayType, runtime.DynWinRtType.hstring()),
+      /Unsupported dynamic collection element/,
+    )
+    assert.throws(
+      () => runtime.DynWinRtValue.createMap([], [], runtime.DynWinRtType.hstring(), invalidArrayType),
+      /Unsupported dynamic collection element/,
+    )
     assert.equal(received.length, count, 'conversion failures must not dispatch')
     assert.equal(owner.takeError(), null)
     return { automaticBoxing: true, ownedMapViews: true, nullableReadbacks: true, reads, keyReads, valueReads }

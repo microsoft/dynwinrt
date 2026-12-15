@@ -642,6 +642,10 @@ class DynWinRTValue:
         items: Sequence[DynWinRTValue], element_type: DynWinRTType
     ) -> DynWinRTValue: ...
     @staticmethod
+    def create_vector_view(
+        items: Sequence[DynWinRTValue], element_type: DynWinRTType
+    ) -> DynWinRTValue: ...
+    @staticmethod
     def create_map(
         keys: Sequence[DynWinRTValue],
         values: Sequence[DynWinRTValue],

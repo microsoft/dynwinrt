@@ -22,6 +22,7 @@ pub(crate) enum PythonSupportSymbol {
     ObjectReturn,
     ObjectInputValue,
     MappingInput,
+    CovariantMapping,
     MappingKey,
     MappingDefault,
     AsInterface,
@@ -67,6 +68,7 @@ impl PythonSupportSymbol {
             Self::ObjectReturn => "_DynWinRTObjectReturn",
             Self::ObjectInputValue => "_DynWinRTObjectInput",
             Self::MappingInput => "_SupportsKeysAndGetItem",
+            Self::CovariantMapping => "_DynWinRTMapping",
             Self::MappingKey => "_MapUpdateKeyT",
             Self::MappingDefault => "_MapDefaultT",
             Self::AsInterface => "_dynwinrt_as_interface",
@@ -1200,6 +1202,7 @@ impl PythonProjectionContext {
             PythonSupportSymbol::ObjectReturn,
             PythonSupportSymbol::ObjectInputValue,
             PythonSupportSymbol::MappingInput,
+            PythonSupportSymbol::CovariantMapping,
             PythonSupportSymbol::MappingKey,
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
@@ -1998,6 +2001,7 @@ mod tests {
         let others = [
             PythonSupportSymbol::ObjectInput,
             PythonSupportSymbol::MappingInput,
+            PythonSupportSymbol::CovariantMapping,
             PythonSupportSymbol::MappingKey,
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
@@ -2065,6 +2069,7 @@ mod tests {
     #[test]
     fn mapping_input_helper_yields_to_visible_roles_without_renaming_metadata() {
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::MappingInput);
+        assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::CovariantMapping);
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::MappingKey);
     }
 

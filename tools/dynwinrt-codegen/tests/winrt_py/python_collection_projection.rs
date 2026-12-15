@@ -84,6 +84,7 @@ fn build_collection_projection_fixture() -> Vec<u8> {
     add_interface(&mut file, "ICollectionProjectionProbe", 0x9b441f01);
 
     let ref_i32 = closed("Windows.Foundation", "IReference`1", vec![Type::I32]);
+    let ref_u32 = closed("Windows.Foundation", "IReference`1", vec![Type::U32]);
     let ref_guid = closed(
         "Windows.Foundation",
         "IReference`1",
@@ -115,6 +116,14 @@ fn build_collection_projection_fixture() -> Vec<u8> {
         (
             "RefIntVector",
             closed(COLLECTIONS, "IVector`1", vec![ref_i32.clone()]),
+        ),
+        (
+            "UInt32Vector",
+            closed(COLLECTIONS, "IVector`1", vec![Type::U32]),
+        ),
+        (
+            "RefUInt32VectorView",
+            closed(COLLECTIONS, "IVectorView`1", vec![ref_u32.clone()]),
         ),
         (
             "StringVector",
@@ -168,7 +177,7 @@ fn has_python_runtime(python: &Path) -> bool {
         .args([
             "-B",
             "-c",
-            "from dynwinrt import DynWinRTValue; assert hasattr(DynWinRTValue, 'create_map_view')",
+            "from dynwinrt import DynWinRTValue; assert hasattr(DynWinRTValue, 'create_map_view') and hasattr(DynWinRTValue, 'create_vector_view')",
         ])
         .output()
         .is_ok_and(|output| output.status.success())
@@ -247,12 +256,16 @@ fn python_and_js_collection_projection_and_ireference_keys_e2e() {
     fs::write(
         &py_consumer,
         r#"
+from collections.abc import Mapping
 from types import MappingProxyType
+from typing import assert_type
 from uuid import UUID
 from py_pkg import (
     ICollectionProjectionProbe,
+    IMap_IReference_Int32_Int32,
     IMap_String_String,
     IVector_String,
+    IVector_UInt32,
     PaymentAddress,
     PlatformDiagnosticActions,
     PlatformDiagnosticEscalationType,
@@ -277,6 +290,33 @@ def check_types(probe: ICollectionProjectionProbe) -> None:
     probe.take_string_vector_view(["x"])
     probe.take_string_vector_view(v3)
     probe.take_string_vector_view(v_view)
+    u = IVector_UInt32.create([5, 6])
+    u_view = u.get_view()
+    assert u_view is not None
+    probe.take_ref_uint32_vector_view(u_view)
+
+    # Nullable-key map creation, copying, get_view(), and IMap/IMapView parameter passing
+    ref_m = IMap_IReference_Int32_Int32.create({3: 5, None: 10})
+    ref_m_int = IMap_IReference_Int32_Int32.create({3: 5})
+    ref_m_empty = IMap_IReference_Int32_Int32.create({})
+    ref_m_copy = IMap_IReference_Int32_Int32.create(ref_m)
+    ref_view = ref_m.get_view()
+    assert ref_view is not None
+    assert_type(ref_view, Mapping[int | None, int])
+    ref_m_from_view = IMap_IReference_Int32_Int32.create(ref_view)
+    probe.take_ref_int_map(ref_m)
+    probe.take_ref_int_map(ref_m_int)
+    probe.take_ref_int_map(ref_m_empty)
+    probe.take_ref_int_map(ref_m_copy)
+    probe.take_ref_int_map(ref_m_from_view)
+    probe.take_ref_int_map({3: 5})
+    probe.take_ref_int_map({3: 5, None: 10})
+    probe.take_ref_int_map_view(ref_m)
+    probe.take_ref_int_map_view(ref_view)
+    probe.take_ref_int_map_view({3: 5})
+    probe.take_ref_int_map_view({3: 5, None: 10})
+    probe.take_ref_int_map_view({})
+
     addr = PaymentAddress()
     addr.address_lines = ["line1"]
     PlatformDiagnosticActions.try_escalate_scenario(
@@ -295,11 +335,14 @@ def check_types(probe: ICollectionProjectionProbe) -> None:
     fs::write(
         &py_negative_consumer,
         r#"
-from py_pkg import ICollectionProjectionProbe
+from py_pkg import ICollectionProjectionProbe, IMap_IReference_Int32_Int32
 
 def check_invalid(probe: ICollectionProjectionProbe) -> None:
     probe.take_map_view(["not", "a", "mapping"])
     probe.take_ref_int_map({"not_an_int": 1})
+    probe.take_ref_int_map_view({"not_an_int": 1})
+    IMap_IReference_Int32_Int32.create({"bad": 5})
+    IMap_IReference_Int32_Int32.create([(3, 5)])
 "#,
     )
     .unwrap();
@@ -344,12 +387,18 @@ def check_invalid(probe: ICollectionProjectionProbe) -> None:
             )
             .output()
             .expect("run negative mypy");
+        let mypy_neg_text = String::from_utf8_lossy(&mypy_neg.stdout);
         assert_eq!(
             mypy_neg.status.code(),
             Some(1),
-            "expected mypy to reject invalid collection inputs:\n{}",
-            String::from_utf8_lossy(&mypy_neg.stdout)
+            "expected mypy to reject invalid collection inputs:\n{mypy_neg_text}"
         );
+        for line in [5, 6, 7, 8, 9] {
+            assert!(
+                mypy_neg_text.contains(&format!("py_negative_consumer.py:{line}: error:")),
+                "expected mypy error on line {line}:\n{mypy_neg_text}"
+            );
+        }
     }
 
     if let Some(pyright) = common::resolve_pyright() {
@@ -366,11 +415,17 @@ def check_invalid(probe: ICollectionProjectionProbe) -> None:
             .current_dir(dir.path())
             .output()
             .expect("run negative pyright");
+        let pyright_neg_text = String::from_utf8_lossy(&pyright_neg.stdout);
         assert!(
             !pyright_neg.status.success(),
-            "expected pyright to reject invalid collection inputs:\n{}",
-            String::from_utf8_lossy(&pyright_neg.stdout)
+            "expected pyright to reject invalid collection inputs:\n{pyright_neg_text}"
         );
+        for line in [5, 6, 7, 8, 9] {
+            assert!(
+                pyright_neg_text.contains(&format!("py_negative_consumer.py:{line}:")),
+                "expected pyright error on line {line}:\n{pyright_neg_text}"
+            );
+        }
     }
 
     // Strict TypeScript declaration checking (tsc --noEmit --strict, skipLibCheck: false)
@@ -438,6 +493,7 @@ from py_pkg import (
     ICollectionProjectionProbe,
     IMap_String_String,
     IVector_String,
+    IVector_UInt32,
     IVector_UInt8,
     JsonArray,
     JsonValue,
@@ -448,6 +504,8 @@ from py_pkg import (
     Uri,
 )
 
+IID_IVector_String = IVector_String._dynwinrt_interface_iid
+
 def find_export(prefix):
     matches = [name for name in dir(py_pkg) if name.startswith(prefix) and not name.startswith("IID_")]
     assert len(matches) == 1, f"Expected one export for {prefix}, got {matches}"
@@ -456,6 +514,19 @@ def find_export(prefix):
 IMap_RefI32_I32 = find_export("IMap_IReference_Int32_Int32")
 IMap_RefGuid_Str = find_export("IMap_IReference_Guid_String")
 IVector_RefI32 = find_export("IVector_IReference_Int32")
+IID_IVector_RefU32 = dynwinrt.DynWinRTType.parameterized(
+    dynwinrt.WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+    [
+        dynwinrt.DynWinRTType.parameterized(
+            dynwinrt.WinGUID.parse("61c17706-2d65-11e0-9ae8-d48564015472"),
+            [dynwinrt.DynWinRTType.u32_type()],
+        )
+    ],
+).iid()
+IID_IVector_IJsonValue = dynwinrt.DynWinRTType.parameterized(
+    dynwinrt.WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+    [dynwinrt.DynWinRTType.interface(dynwinrt.WinGUID.parse("a3219ecb-f0b3-4dcd-beee-19d48cd3ed1e"))],
+).iid()
 
 with RoApartment(1):
     # =========================================================================
@@ -549,7 +620,10 @@ with RoApartment(1):
 
     class ProbeImpl:
         def take_map_view(self, value):
-            received.append(("map_view", None if value is None else (value._obj.identity_raw(), dict(value))))
+            if value is None:
+                received.append(("map_view", None))
+            else:
+                received.append(("map_view", (value._obj.identity_raw(), dict(value), value.has_key('x\ud800y'), value.lookup('x\ud800y') if value.has_key('x\ud800y') else None, value.lookup('x\ufffdy') if value.has_key('x\ufffdy') else None)))
         def take_mutable_map(self, value):
             received.append(("mutable_map", None if value is None else dict(value)))
         def take_ref_int_map(self, value):
@@ -560,12 +634,29 @@ with RoApartment(1):
             received.append(("ref_guid_map", None if value is None else dict(value)))
         def take_ref_int_vector(self, value):
             received.append(("ref_int_vec", None if value is None else list(value)))
+        def take_uint32_vector(self, value):
+            received.append(("u32_vec", None if value is None else list(value)))
+        def take_ref_uint32_vector_view(self, value):
+            if value is None:
+                received.append(("ref_u32_vec_view", None))
+            else:
+                # Must be immutable SingleThreadedVectorView (rejects QI for IVector<IReference<UInt32>>)
+                is_mutable = value._obj._try_query_interface(IID_IVector_RefU32)
+                received.append(("ref_u32_vec_view", (value._obj.identity_raw(), list(value), is_mutable)))
         def take_string_vector(self, value):
             received.append(("str_vec", None if value is None else list(value)))
         def take_string_vector_view(self, value):
-            received.append(("str_vec_view", None if value is None else (value._obj.identity_raw(), list(value))))
+            if value is None:
+                received.append(("str_vec_view", None))
+            else:
+                is_mutable = value._obj._try_query_interface(IID_IVector_String)
+                received.append(("str_vec_view", (value._obj.identity_raw(), list(value), is_mutable)))
         def take_json_vector_view(self, value):
-            received.append(("json_vec_view", None if value is None else (value._obj.identity_raw(), [item.stringify() for item in value])))
+            if value is None:
+                received.append(("json_vec_view", None))
+            else:
+                is_mutable = value._obj._try_query_interface(IID_IVector_IJsonValue)
+                received.append(("json_vec_view", (value._obj.identity_raw(), [item.stringify() for item in value], is_mutable)))
         def take_byte_vector(self, value):
             received.append(("byte_vec", None if value is None else list(value)))
         def take_bytes(self, value):
@@ -575,7 +666,7 @@ with RoApartment(1):
         probe = impl.value
         live_view = m1.get_view()
         probe.take_map_view({})
-        assert received[-1] == ("map_view", (received[-1][1][0], {}))
+        assert received[-1][1][1] == {}
         probe.take_map_view({"a": "b"})
         assert received[-1][1][1] == {"a": "b"}
         probe.take_map_view(MappingProxyType({"p": "q"}))
@@ -598,9 +689,92 @@ with RoApartment(1):
         json_view = json_arr.get_view()
         probe.take_json_vector_view(json_arr)
         assert received[-1][1][1] == ['"hello"']
+        assert received[-1][1][2] is False, "fallback IVectorView must not QI to mutable IVector"
         probe.take_json_vector_view(json_view)
         assert received[-1][1][0] == json_view._obj.identity_raw()
         assert received[-1][1][1] == ['"hello"']
+
+        # Mismatched element type IVectorView<UInt32> -> IVectorView<IReference<UInt32>> must
+        # materialize an immutable SingleThreadedVectorView (rejects IVector QI).
+        u32_vec = IVector_UInt32.create([5, 6])
+        probe.take_ref_uint32_vector_view(u32_vec.get_view())
+        assert received[-1][1][1] == [5, 6]
+        assert received[-1][1][2] is False, "mismatched fallback IVectorView must not QI to IVector"
+        probe.take_string_vector_view(["plain", "list"])
+        assert received[-1][1][1] == ["plain", "list"]
+        assert received[-1][1][2] is False, "plain list -> IVectorView must not QI to IVector"
+
+        # =========================================================================
+        # Lossless lone-surrogate UTF-16 preservation across native copies & views
+        # =========================================================================
+        k_surr, k_repl = "x\ud800y", "x\ufffdy"
+        surr_map = IMap_String_String.create({k_surr: "original", k_repl: "replacement"})
+        assert len(surr_map) == 2
+        assert surr_map.has_key(k_surr) and surr_map[k_surr] == "original"
+        assert surr_map.has_key(k_repl) and surr_map[k_repl] == "replacement"
+        # _WinRTItemsView and _WinRTValuesView iterate pairs directly (no KeyError!)
+        assert len(list(surr_map.items())) == 2
+        assert set(surr_map.values()) == {"original", "replacement"}
+
+        for copy_target in (
+            IMap_String_String.create(surr_map),
+            IMap_String_String.create(surr_map.get_view()),
+        ):
+            assert copy_target._obj.identity_raw() != surr_map._obj.identity_raw()
+            assert len(copy_target) == 2
+            assert copy_target.has_key(k_surr) and copy_target[k_surr] == "original"
+            assert copy_target.has_key(k_repl) and copy_target[k_repl] == "replacement"
+
+        surr_sm = StringMap()
+        surr_sm[k_surr] = "original"
+        surr_sm[k_repl] = "replacement"
+        sm_copy = IMap_String_String.create(surr_sm)
+        assert len(sm_copy) == 2
+        assert sm_copy.has_key(k_surr) and sm_copy[k_surr] == "original"
+        assert sm_copy.has_key(k_repl) and sm_copy[k_repl] == "replacement"
+
+        for map_source in (surr_map, surr_sm):
+            probe.take_map_view(map_source)
+            assert received[-1][1][2] is True
+            assert received[-1][1][3] == "original"
+            assert received[-1][1][4] == "replacement"
+
+        surr_vec = IVector_String.create([k_surr, k_repl])
+        for copied_vec in (
+            IVector_String.create(surr_vec),
+            IVector_String.create(surr_vec.get_view()),
+        ):
+            assert copied_vec._obj.identity_raw() != surr_vec._obj.identity_raw()
+            assert copied_vec.index_of(k_surr) == (0, True)
+            assert copied_vec.index_of(k_repl) == (1, True)
+
+        surr_dst = IVector_String.create([])
+        for arr_source in (surr_vec, surr_vec.get_view()):
+            surr_dst.replace_all(arr_source)
+            assert surr_dst.index_of(k_surr) == (0, True)
+            assert surr_dst.index_of(k_repl) == (1, True)
+
+        # Released native collections must still fail closed on .create(...) and replace_all(...)
+        rel_vec = IVector_String.create(["z"])
+        release_projected(rel_vec)
+        try:
+            IVector_String.create(rel_vec)
+            raise AssertionError("expected RuntimeError for released IVector in create()")
+        except RuntimeError as exc:
+            assert "has been released" in str(exc)
+        try:
+            surr_dst.replace_all(rel_vec)
+            raise AssertionError("expected RuntimeError for released IVector in replace_all()")
+        except RuntimeError as exc:
+            assert "has been released" in str(exc)
+
+        rel_map = IMap_String_String.create({"a": "b"})
+        release_projected(rel_map)
+        try:
+            IMap_String_String.create(rel_map)
+            raise AssertionError("expected RuntimeError for released IMap in create()")
+        except RuntimeError as exc:
+            assert "has been released" in str(exc)
 
         # Fail closed on unrelated COM object, Mapping passed to IVectorView,
         # released view, and read-only IMapView passed to mutable IMap!

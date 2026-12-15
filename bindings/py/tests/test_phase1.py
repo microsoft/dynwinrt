@@ -744,6 +744,10 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
 
     hstring = DynWinRTType.hstring()
     u8_type = DynWinRTType.u8_type()
+    vec_iid = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+        [hstring],
+    ).iid()
     vec_view_iid = DynWinRTType.parameterized(
         WinGUID.parse("bbe1fa4c-b0e3-4583-baef-1f1b2e483e56"),
         [hstring],
@@ -954,6 +958,10 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
             try:
                 probe = materialized_vec.cast(vec_view_iid)
                 probe.release()
+                # Immutable SingleThreadedVectorView must reject QI for mutable IVector.
+                with pytest.raises(OSError) as exc_info:
+                    materialized_vec.cast(vec_iid)
+                assert exc_info.value.winerror == -2147467262
             finally:
                 materialized_vec.release()
 

@@ -245,6 +245,16 @@ def test_released_values_nested_in_inputs_are_rejected_by_position():
             ):
                 DynWinRTValue.create_vector([live, released], objects)
 
+            vector_view = DynWinRTValue.create_vector_view(
+                [live, DynWinRTValue.null_value()], objects
+            )
+            vector_view.release()
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("element 1", "DynWinRTValue.create_vector_view()"),
+            ):
+                DynWinRTValue.create_vector_view([live, released], objects)
+
             strings = DynWinRTType.hstring()
             mapping = DynWinRTValue.create_map([key], [live], strings, objects)
             mapping.release()

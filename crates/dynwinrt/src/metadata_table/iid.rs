@@ -37,7 +37,7 @@ impl MetadataTable {
     /// Pure-Rust parameterized IID computation returning `Err(failing_kind)` when
     /// any argument lacks a valid WinRT signature. Never constructs `windows_core::Error`
     /// or touches thread-local `IErrorInfo`.
-    fn compute_parameterized_iid_pure(
+    pub(crate) fn compute_parameterized_iid_pure(
         &self,
         piid: &GUID,
         type_args: &[TypeKind],

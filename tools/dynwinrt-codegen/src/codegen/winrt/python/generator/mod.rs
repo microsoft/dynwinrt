@@ -147,6 +147,7 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::ObjectReturn),
         context.support_symbol_import(PythonSupportSymbol::ObjectInputValue),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
+        context.support_symbol_import(PythonSupportSymbol::CovariantMapping),
         context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
         context.support_symbol_import(PythonSupportSymbol::RuntimeClassBase),
         context.support_symbol_import(PythonSupportSymbol::InterfaceBase),
