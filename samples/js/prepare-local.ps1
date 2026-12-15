@@ -55,10 +55,14 @@ try {
     Pop-Location
 }
 
+$targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "target" }
+if (-not [IO.Path]::IsPathRooted($targetRoot)) {
+    $targetRoot = Join-Path $repoRoot $targetRoot
+}
 $source = if ($Architecture -eq "arm64") {
-    Join-Path $repoRoot "target\aarch64-pc-windows-msvc\release\dynwinrt-codegen.exe"
+    Join-Path $targetRoot "aarch64-pc-windows-msvc\release\dynwinrt-codegen.exe"
 } else {
-    Join-Path $repoRoot "target\release\dynwinrt-codegen.exe"
+    Join-Path $targetRoot "release\dynwinrt-codegen.exe"
 }
 $destination = Join-Path `
     $repoRoot `

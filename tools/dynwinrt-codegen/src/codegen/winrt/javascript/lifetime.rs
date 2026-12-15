@@ -170,7 +170,7 @@ function defineSymbolDispose(ctor, disposeFn) {\n\
 }\n\
 function trackProjectedValue(value, typeName) {\n\
   if (activeScopeCount === 0) return value;\n\
-  getActiveScope()?.track(value, typeName);\n\
+  getActiveScope()?._track(value, typeName);\n\
   return value;\n\
 }\n\
 function withoutProjectedLifetimeScope(fn) {\n\
@@ -196,7 +196,7 @@ function removeTracking(scope, value) {\n\
 function untrackProjectedValue(value) {\n\
   const scopes = trackedScopes.get(value);\n\
   if (!scopes) return;\n\
-  for (const scope of [...scopes]) scope.untrack(value);\n\
+  for (const scope of [...scopes]) scope._untrack(value);\n\
 }\n\
 function castProjectedValueOwned(value, iid, typeName) {\n\
   let projected;\n\
@@ -1349,7 +1349,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
         return value;\n\
       })();\n\
     },\n\
-    track(value, typeName) {\n\
+    _track(value, typeName) {\n\
       if (disposed || closed) {\n\
         throw createScopeError(\n\
           ProjectedLifetimeErrorCode.SCOPE_DISPOSED,\n\
@@ -1362,7 +1362,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
       if (!scopes) trackedScopes.set(value, scopes = new Set());\n\
       scopes.add(scope);\n\
     },\n\
-    untrack(value) {\n\
+    _untrack(value) {\n\
       registry.delete(value);\n\
       removeTracking(scope, value);\n\
     },\n\
@@ -1416,7 +1416,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
         for (const [value] of [...registry].reverse()) {\n\
-          try { value.release(); scope.untrack(value); }\n\
+          try { value.release(); scope._untrack(value); }\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
         if (hasError) throw firstError;\n\
