@@ -3,7 +3,6 @@
 
 """Configuration discovery for the explicit Windows App SDK initializer."""
 
-from dataclasses import dataclass
 from enum import IntFlag
 import hashlib
 from importlib import import_module as _import_module
@@ -12,7 +11,7 @@ from pathlib import Path
 import re
 import sys
 import sysconfig
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING:
     from importlib.metadata import EntryPoints
@@ -35,8 +34,7 @@ def entry_points(*, group: str) -> "EntryPoints":
     return _entry_points(group=group)
 
 
-@dataclass(frozen=True)
-class _Configuration:
+class _Configuration(NamedTuple):
     source: str
     root: Path
     major: int
