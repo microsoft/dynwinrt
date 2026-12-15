@@ -92,6 +92,13 @@ impl MethodHandle {
         self.method.out_count
     }
 
+    /// Whether the declared signature is exactly `() -> HSTRING`.
+    pub fn is_hstring_getter(&self) -> bool {
+        matches!(self.method.parameters.as_ref(), [parameter]
+            if parameter.kind == crate::native_call::ParamKind::Out
+                && parameter.typ == super::TypeKind::HString)
+    }
+
     /// True when this method handle targets `Windows.Foundation.IMemoryBuffer::CreateReference`.
     pub fn is_memory_buffer_create_reference(&self) -> bool {
         self.is_memory_buffer_create_reference

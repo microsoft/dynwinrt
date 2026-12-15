@@ -733,15 +733,9 @@ def test_string_vector_exact_search_and_slice_mutation():
         def get_at(self, i):
             return interface.method(6).invoke(self._obj, [DynWinRTValue.from_u32(i)]).to_string()
 
-        def set_at(self, i, value):
-            interface.method(10).invoke(
-                self._obj, [DynWinRTValue.from_u32(i), DynWinRTValue.from_hstring(value)]
-            )
-
-        def insert_at(self, i, value):
-            interface.method(11).invoke(
-                self._obj, [DynWinRTValue.from_u32(i), DynWinRTValue.from_hstring(value)]
-            )
+        def replace_all(self, items):
+            replace = DynWinRTMethodSig().add_in(DynWinRTType.array_type(string))._bind_slot(17)
+            replace.invoke(self._obj, [DynWinRTArray.from_string_values(items).to_value()])
 
         def remove_at(self, i):
             interface.method(12).invoke(self._obj, [DynWinRTValue.from_u32(i)])

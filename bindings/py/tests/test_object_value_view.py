@@ -159,11 +159,20 @@ class GeneratedStyle:
 
     def _iter_pairs(self):
         pair = T.parameterized(IKEY_VALUE_PAIR, [self._keys.type, self._value_type])
+        iid, registration = register(
+            IKEY_VALUE_PAIR, self._keys, self._value_type,
+            [("get_Key", [], self._keys.type), ("get_Value", [], self._value_type)],
+        )
+
+        class Pair(GeneratedStylePair):
+            _dynwinrt_interface_iid = iid
+            _dynwinrt_interface_reg = registration
+
         iterable = self._map_obj.cast(T.parameterized(IITERABLE, [pair]).iid())
         iterator = iterable.call_0(6, OBJECT)  # First
         while iterator.call_0(7, T.bool_type()).to_bool():  # get_HasCurrent
             current = iterator.call_0(6, OBJECT)  # get_Current
-            yield GeneratedStylePair(current, self._keys, self._value_type)
+            yield Pair(current, self._keys, self._value_type)
             iterator.call_0(8, T.bool_type())  # MoveNext
 
 

@@ -205,8 +205,9 @@ String map keys and string vector elements preserve unpaired UTF-16 surrogates
 through Python mapping and sequence operations. A lone surrogate and the
 replacement character `U+FFFD` remain distinct in copies and comparisons.
 The low-level `DynWinRTValue.to_string()` still replaces unpaired surrogates.
-Vector slice edits only write the affected positions; a native write failure
-can leave earlier edits applied.
+String iterators returned by `first()` preserve these elements too. Vector
+slice edits prepare and convert the complete replacement before one
+`ReplaceAll` call, so a Python conversion error leaves the vector unchanged.
 
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed

@@ -1374,25 +1374,18 @@ class _WinRTSequenceMixin(_Sequence):
 class _WinRTMutableSequenceMixin(_WinRTSequenceMixin, _MutableSequence):
     def __setitem__(self, index, value):
         if isinstance(index, slice):
-            indices = range(*index.indices(len(self)))
-            items = list(value)
-            if indices.step != 1 and len(items) != len(indices):
-                raise ValueError(f'attempt to assign sequence of size {len(items)} to extended slice of size {len(indices)}')
+            items = list(self)
+            items[index] = value
             _dynwinrt_preflight_non_null_collection(self, items)
-            for i, item in zip(indices, items):
-                self.set_at(i, item)
-            for i in reversed(indices[len(items):]):
-                self.remove_at(i)
-            for i in range(len(indices), len(items)):
-                self.insert_at(indices.start + i, items[i])
+            self.replace_all(items)
             return
         self.set_at(_dynwinrt_normalize_index(index, len(self)), value)
 
     def __delitem__(self, index):
         if isinstance(index, slice):
-            indices = range(*index.indices(len(self)))
-            for i in reversed(indices) if indices.step > 0 else indices:
-                self.remove_at(i)
+            items = list(self)
+            del items[index]
+            self.replace_all(items)
             return
         self.remove_at(_dynwinrt_normalize_index(index, len(self)))
 
@@ -1420,7 +1413,10 @@ class _WinRTIteratorMixin(_Iterator):
     def __next__(self):
         if not self.has_current:
             raise StopIteration
-        value = self.current
+        iid = getattr(type(self), '_dynwinrt_interface_iid', None)
+        reader = _StringCollectionReader.for_iterator(iid) if isinstance(iid, WinGUID) else None
+        raw = getattr(self, '_obj', None) if reader is not None else None
+        value = reader(raw) if isinstance(raw, DynWinRTValue) else self.current
         self.move_next()
         return value
 
@@ -1430,15 +1426,27 @@ def _dynwinrt_map_key_reader(mapping):
     cls = type(mapping)
     dispatch = getattr(cls, '_dynwinrt_map_dispatch', None)
     iid = dispatch[0] if dispatch else getattr(cls, '_dynwinrt_interface_iid', None)
-    if isinstance(iid, WinGUID):
-        types = getattr(cls, '_dynwinrt_collection_types', None)
-        reader = _StringCollectionReader.for_map(iid, types()[1] if types else None)
-        if reader is not None:
-            def key(pair):
-                raw = getattr(pair, '_obj', None)
-                return reader(raw) if isinstance(raw, DynWinRTValue) else pair.key
-            return key
-    return lambda pair: pair.key
+    types = getattr(cls, '_dynwinrt_collection_types', None)
+    if not isinstance(iid, WinGUID):
+        return lambda pair: pair.key
+    reader = _StringCollectionReader.for_map(iid, types()[1]) if types else None
+    pair_type = None
+
+    def key(pair):
+        nonlocal reader, pair_type
+        if not types and type(pair) is not pair_type:
+            # preview.25 has eager pair registrations but no collection descriptors.
+            pair_type = type(pair)
+            pair_iid = getattr(pair_type, '_dynwinrt_interface_iid', None)
+            method = getattr(pair_type, '_dynwinrt_interface_method', None)
+            if method is None:
+                registration = getattr(pair_type, '_dynwinrt_interface_reg', None)
+                method = getattr(registration, 'method', None)
+            reader = (_StringCollectionReader.for_pair_method(pair_iid, method(6))
+                      if isinstance(pair_iid, WinGUID) and callable(method) else None)
+        raw = getattr(pair, '_obj', None) if reader is not None else None
+        return reader(raw) if isinstance(raw, DynWinRTValue) else pair.key
+    return key
 
 def _dynwinrt_pair_has_value(pair):
     return (

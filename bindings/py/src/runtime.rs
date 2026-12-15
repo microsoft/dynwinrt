@@ -6230,7 +6230,7 @@ fn collect_native_iterable_items_off_gil(
     Ok(Some(items))
 }
 
-// Both get_Key and GetAt occupy slot 6, but their signatures differ. Only
+// get_Key, get_Current and GetAt occupy slot 6, but their signatures differ. Only
 // select a reader for the declared projection, then QI the actual receiver.
 #[pyclass(frozen, name = "_StringCollectionReader")]
 pub(crate) struct StringCollectionReader {
@@ -6238,40 +6238,50 @@ pub(crate) struct StringCollectionReader {
     indexed: bool,
 }
 
+static STRING_VECTOR_IDS: std::sync::LazyLock<dynwinrt::vector::VectorIids> =
+    std::sync::LazyLock::new(|| TABLE.vector_iids(&TABLE.hstring()));
+
 #[pymethods]
 impl StringCollectionReader {
     #[staticmethod]
-    #[pyo3(signature = (iid, value_type=None))]
-    fn for_map(iid: &WinGUID, value_type: Option<&DynWinRTType>) -> PyResult<Option<Self>> {
-        // preview.25 emitted dispatch IIDs but no collection type descriptors.
-        let legacy = [TABLE.object(), TABLE.hstring()];
-        let candidates = match value_type {
-            Some(value) => std::slice::from_ref(&value.0),
-            None => &legacy[..],
-        };
-        for value in candidates {
-            let ids = TABLE
-                .try_map_iids(&TABLE.hstring(), value)
-                .map_err(map_dynwinrt_error)?;
-            if iid.0 == ids.map || iid.0 == ids.map_view {
-                return Ok(Some(Self {
-                    iid: WinGUID(ids.kvp),
-                    indexed: false,
-                }));
-            }
-        }
-        Ok(None)
+    fn for_map(iid: &WinGUID, value_type: &DynWinRTType) -> PyResult<Option<Self>> {
+        let ids = TABLE
+            .try_map_iids(&TABLE.hstring(), &value_type.0)
+            .map_err(map_dynwinrt_error)?;
+        Ok((iid.0 == ids.map || iid.0 == ids.map_view).then_some(Self {
+            iid: WinGUID(ids.kvp),
+            indexed: false,
+        }))
+    }
+
+    #[staticmethod]
+    fn for_pair_method(iid: &WinGUID, method: &DynWinRTMethodHandle) -> Option<Self> {
+        (iid.0 != GUID::zeroed()
+            && iid.0 == method.0.interface_iid()
+            && method.0.vtable_index() == 6
+            && method.0.is_hstring_getter())
+        .then_some(Self {
+            iid: *iid,
+            indexed: false,
+        })
+    }
+
+    #[staticmethod]
+    fn for_iterator(iid: &WinGUID) -> Option<Self> {
+        (iid.0 == STRING_VECTOR_IDS.iterator).then_some(Self {
+            iid: *iid,
+            indexed: false,
+        })
     }
 
     #[staticmethod]
     fn for_vector(iid: &WinGUID) -> Option<Self> {
-        static IDS: std::sync::LazyLock<dynwinrt::vector::VectorIids> =
-            std::sync::LazyLock::new(|| TABLE.vector_iids(&TABLE.hstring()));
+        let ids = &*STRING_VECTOR_IDS;
         // IObservableVector exposes events; GetAt belongs to its required IVector.
-        let target = if iid.0 == IDS.vector || iid.0 == IDS.observable_vector {
-            IDS.vector
-        } else if iid.0 == IDS.vector_view {
-            IDS.vector_view
+        let target = if iid.0 == ids.vector || iid.0 == ids.observable_vector {
+            ids.vector
+        } else if iid.0 == ids.vector_view {
+            ids.vector_view
         } else {
             return None;
         };
