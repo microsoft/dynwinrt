@@ -464,7 +464,7 @@ module.exports = {
         method(slot) {
           return {
             invoke() {
-              if (slot === 9 || slot === 10) return { asArray: () => ({ toValues: () => nextArray }) };
+              if (slot === 9 || slot === 10) return { arrayValues: () => nextArray.slice(), release() {} };
               return nextReturn;
             },
           };
@@ -805,7 +805,6 @@ fn w6_1_overload_dispatch_prefers_concrete_types_over_winrt_auto_boxable() {
                 )),
             ],
             required_ifaces: vec![],
-            static_cache_fields: vec![],
             static_accessors: vec![],
             is_closable: false,
             composable: None,
@@ -1002,6 +1001,7 @@ const runtime = {{
   }},
 }};
 const lifetime = {{
+  withActivationFactory(Value, name, iid, fn) {{ return fn(Value.activationFactory(name).cast(iid)); }},
   bindMethodHandle(m) {{ return {{ invoke: (o, a) => m.invoke(o, a), invokeObj: (o, a) => m.invoke(o, [a]) }}; }},
   withOwnedInputs(fn) {{ return fn(() => {{}}); }},
   boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {{ return toWinrtObject(value); }},

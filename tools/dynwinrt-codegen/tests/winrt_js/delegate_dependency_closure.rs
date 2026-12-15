@@ -1100,9 +1100,9 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
     let consumer_js = render_js::render(&consumer_projected);
     let consumer_dts = render_dts::render(&consumer_projected);
     assert!(
-        consumer_js
-            .contains("items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i)))")
-            && !consumer_js.contains(&format!("require('./{notice_name}.js')"))
+        consumer_js.contains(
+            "items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i)))"
+        ) && !consumer_js.contains(&format!("require('./{notice_name}.js')"))
             && !consumer_js.contains("require('./ValueHandler.js')")
             && !consumer_js.contains(&format!("require('./{broken_name}.js')"))
             && !consumer_js.contains("require('./MissingHandler.js')"),

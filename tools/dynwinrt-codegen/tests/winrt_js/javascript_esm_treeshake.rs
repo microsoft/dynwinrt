@@ -2591,7 +2591,7 @@ export const recordedDllDirs = [];
 export function addComponentDllDirectory(dir) { recordedDllDirs.push(dir); }
 export class WinGuid { static parse(s) { return s; } }
 export class DynWinRtValue {
-  static activationFactory() { return { cast() { return {}; } }; }
+  static activationFactory() { return { cast() { return { release() {} }; }, release() {} }; }
   static hstring(s) { return s; }
 }
 export function DynWinRtMethodSig() { return { addIn() { return this; }, addOut() { return this; } }; }

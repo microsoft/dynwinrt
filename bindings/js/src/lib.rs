@@ -20,6 +20,7 @@ pub use com_raw::{
   DynComRaw, DynComRawCleanup, DynComRawMemory, DynComRawOwnedComPointer, DynComRawPointer,
   DynComRawStructLayout, DynComRawUnionLayout,
 };
+mod activation_factory;
 mod async_promise;
 #[cfg(feature = "test-hooks")]
 mod async_test_hooks;

@@ -607,12 +607,12 @@ impl Projector<'_> {
             ImplementationAbi::Array(element)
                 if matches!(element.abi, ImplementationAbi::HResult) =>
             {
-                format!(
-                    "DynWinRtArray.fromHresultValues(__impl.array({value}, {}, false, {}).map(v => {})).toValue()",
+                super::signature::temporary_array_value(&format!(
+                    "DynWinRtArray.fromHresultValues(__impl.array({value}, {}, false, {}).map(v => {}))",
                     quote(label),
                     capacity.unwrap_or("undefined"),
                     self.check_scalar(element, "v", &format!("{label}[]"))
-                )
+                ))
             }
             ImplementationAbi::Array(element) => {
                 if self.hoisted {
@@ -626,14 +626,14 @@ impl Projector<'_> {
                         self.write(element, "v", &format!("{label}[]"), None),
                     )
                 } else {
-                    format!(
-                        "DynWinRtArray.fromObjectValues(__impl.array({value}, {}, {}, {}).map(v => {}), {}).toValue()",
+                    super::signature::temporary_array_value(&format!(
+                        "DynWinRtArray.fromObjectValues(__impl.array({value}, {}, {}, {}).map(v => {}), {})",
                         quote(label),
                         element.metadata == TypeMeta::U8,
                         capacity.unwrap_or("undefined"),
                         self.write(element, "v", &format!("{label}[]"), None),
                         self.native(element)
-                    )
+                    ))
                 }
             }
             ImplementationAbi::Struct(_) => format!(
@@ -855,10 +855,10 @@ impl Projector<'_> {
         if managed_array(typ) {
             items
         } else {
-            format!(
-                "DynWinRtArray.fromObjectValues({items}, {}).toValue()",
+            super::signature::temporary_array_value(&format!(
+                "DynWinRtArray.fromObjectValues({items}, {})",
                 self.native(element)
-            )
+            ))
         }
     }
 
@@ -867,17 +867,17 @@ impl Projector<'_> {
             unreachable!("validated FillArray")
         };
         if matches!(element.abi, ImplementationAbi::HResult) {
-            return format!(
-                "DynWinRtArray.fromHresultValues(Array.from({{ length: __impl.check({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => 0)).toValue()",
+            return super::signature::temporary_array_value(&format!(
+                "DynWinRtArray.fromHresultValues(Array.from({{ length: __impl.check({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => 0))",
                 quote(label)
-            );
+            ));
         }
         let default = self.default_value(element);
-        format!(
-            "DynWinRtArray.fromObjectValues(Array.from({{ length: __impl.check({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => {default}), {}).toValue()",
+        super::signature::temporary_array_value(&format!(
+            "DynWinRtArray.fromObjectValues(Array.from({{ length: __impl.check({capacity}, Number.isInteger({capacity}) && {capacity} >= 0 && {capacity} <= 4294967295, {}) }}, () => {default}), {})",
             quote(label),
             self.native(element)
-        )
+        ))
     }
 
     fn delegate_call_body(

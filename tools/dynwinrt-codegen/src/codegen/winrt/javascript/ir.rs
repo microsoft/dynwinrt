@@ -20,14 +20,14 @@ pub enum InvokeExpr {
         obj_expr: String,
         args: Vec<String>,
     },
-    /// Factory: `Class.f_IFactory().method(idx).invoke(DynWinRtValue.activationFactory('full_name'), [args])`
+    /// Factory: `Class.f_IFactory(factory => method.invoke(factory, args))`
     FactoryInvoke {
         class_name: String,
         factory_accessor: String,
         vtable_index: usize,
         args: Vec<String>,
     },
-    /// Activation: `_IActivationFactory.method(6).invoke(DynWinRtValue.activationFactory('{name}'), [])`
+    /// Activation: `Class._defaultActivationFactory(factory => method.invoke(factory, []))`
     ActivationInvoke { class_full_name: String },
     /// Custom body (e.g. IClosable delegation, Symbol.iterator, collection helpers)
     CustomBody(Vec<String>),
@@ -449,8 +449,6 @@ pub struct ProjectedClass {
     pub doc: Option<DocInfo>,
     pub members: Vec<ProjectedMember>,
     pub required_ifaces: Vec<ProjectedRequiredIface>,
-    /// Static factory/static interface cache field declarations (JS only)
-    pub static_cache_fields: Vec<String>,
     /// Static factory/static interface accessor methods (JS only)
     pub static_accessors: Vec<String>,
     /// Whether this class implements `Windows.Foundation.IClosable`.

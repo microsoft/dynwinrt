@@ -29,6 +29,8 @@ mod javascript_wave6_ergonomics;
 mod javascript_writable_props;
 mod lifetime_scope;
 mod memory_buffer_projection;
+#[cfg(windows)]
+mod native_teardown;
 mod nullable_collection_input;
 mod nullable_return;
 mod observable_map;

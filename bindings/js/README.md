@@ -721,6 +721,16 @@ Parameterized and composable activations support idiomatic forms such as
 `new Uri(base, relative)` and `new StackPanel()`. The generated static factory
 methods remain available for compatibility.
 
+Generated constructors and static calls borrow a factory for one call. The
+runtime caches factories per thread and apartment and clears them before the
+last managed apartment exits or the Windows App SDK shuts down. Regenerate
+older wrappers to remove their class-static factory handles. Temporary boxes,
+casts and packed inputs are released after the native call; passing an existing
+wrapper or raw value does not transfer ownership. Generated array returns
+release their native containers after extraction. Returned wrappers and raw
+elements have independent lifetimes: release them with `releaseProjected`,
+including when you supplied the destination elements to `getMany`.
+
 Generated `IReference<T>` values use `T | null` in JavaScript. Native values,
 `null`, and generated `IReference_*` wrappers are accepted as inputs.
 Collection factories take arrays of these inputs, typed as

@@ -247,7 +247,7 @@ fn factory_candidate(
         let m_call = interface_method_call(&format!("_{}", factory.name), method.vtable_index);
         if public_params.is_empty() {
             format!(
-                "(overrides, dispatch) => {m_call}.invokeComposed({cls}.f_{factory_name}(), [], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch)",
+                "(overrides, dispatch) => {cls}.f_{factory_name}(__factory => {m_call}.invokeComposed(__factory, [], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch))",
                 factory_name = factory.name,
                 cls = class.name,
             )
@@ -268,7 +268,8 @@ fn factory_candidate(
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "(overrides, dispatch) => {{ const _owned = []; const _own = v => (_owned.push(v), v); try {{ return {m_call}.invokeComposed({cls}.f_{factory_name}(), [{wrapped_args}], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch); }} finally {{ for (const _v of _owned) _v.release(); }} }}",
+                "(overrides, dispatch) => {cls}.f_{factory_name}(__factory => {with_owned}(_own => {m_call}.invokeComposed(__factory, [{wrapped_args}], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch)))",
+                with_owned = ref_marker("withOwnedInputs"),
                 factory_name = factory.name,
                 cls = class.name,
             )
