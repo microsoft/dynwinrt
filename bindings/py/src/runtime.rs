@@ -6230,6 +6230,91 @@ fn collect_native_iterable_items_off_gil(
     Ok(Some(items))
 }
 
+// Both get_Key and GetAt occupy slot 6, but their signatures differ. Only
+// select a reader for the declared projection, then QI the actual receiver.
+#[pyclass(frozen, name = "_StringCollectionReader")]
+pub(crate) struct StringCollectionReader {
+    iid: WinGUID,
+    indexed: bool,
+}
+
+#[pymethods]
+impl StringCollectionReader {
+    #[staticmethod]
+    #[pyo3(signature = (iid, value_type=None))]
+    fn for_map(iid: &WinGUID, value_type: Option<&DynWinRTType>) -> PyResult<Option<Self>> {
+        // preview.25 emitted dispatch IIDs but no collection type descriptors.
+        let legacy = [TABLE.object(), TABLE.hstring()];
+        let candidates = match value_type {
+            Some(value) => std::slice::from_ref(&value.0),
+            None => &legacy[..],
+        };
+        for value in candidates {
+            let ids = TABLE
+                .try_map_iids(&TABLE.hstring(), value)
+                .map_err(map_dynwinrt_error)?;
+            if iid.0 == ids.map || iid.0 == ids.map_view {
+                return Ok(Some(Self {
+                    iid: WinGUID(ids.kvp),
+                    indexed: false,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    #[staticmethod]
+    fn for_vector(iid: &WinGUID) -> Option<Self> {
+        static IDS: std::sync::LazyLock<dynwinrt::vector::VectorIids> =
+            std::sync::LazyLock::new(|| TABLE.vector_iids(&TABLE.hstring()));
+        (iid.0 == IDS.vector || iid.0 == IDS.vector_view).then_some(Self {
+            iid: *iid,
+            indexed: true,
+        })
+    }
+
+    #[pyo3(signature = (obj, index=None))]
+    fn __call__<'py>(
+        &self,
+        py: Python<'py>,
+        obj: &Bound<'_, DynWinRTValue>,
+        index: Option<u32>,
+    ) -> PyResult<Bound<'py, PyString>> {
+        static KEY: OnceLock<DynWinRTMethodHandle> = OnceLock::new();
+        static GET_AT: OnceLock<DynWinRTMethodHandle> = OnceLock::new();
+        if self.indexed != index.is_some() {
+            return Err(PyTypeError::new_err("expected an index only for a vector"));
+        }
+        let method = (if self.indexed { &GET_AT } else { &KEY }).get_or_init(|| {
+            let mut sig = dynwinrt::MethodSignature::new(&TABLE);
+            if self.indexed {
+                sig = sig.add_in(TABLE.u32_type());
+            }
+            DynWinRTMethodHandle(dynwinrt::MethodHandle::from_signature(
+                Arc::clone(&TABLE),
+                6,
+                sig.add_out(TABLE.hstring()),
+            ))
+        });
+        let hs =
+            method.call_method_on_iid(py, obj, &self.iid, "string collection read", |object| {
+                let Some(index) = index else {
+                    return method.0.call_getter_hstring(object.as_raw());
+                };
+                match method
+                    .0
+                    .invoke_single(object.as_raw(), &[dynwinrt::WinRTValue::U32(index)])?
+                {
+                    Some(dynwinrt::WinRTValue::HString(value)) => Ok(value),
+                    _ => Err(dynwinrt::Error::WindowsError(
+                        windows::core::Error::from_hresult(E_POINTER),
+                    )),
+                }
+            })?;
+        crate::utf16::wide_to_py_str_preserving_surrogates(py, &hs)
+    }
+}
+
 fn collect_native_map_entries_off_gil(
     receiver: &dynwinrt::WinRTValue,
     iids: &dynwinrt::map::MapIids,

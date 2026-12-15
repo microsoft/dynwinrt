@@ -811,6 +811,8 @@ with RoApartment(1):
         cross_sm[ak] = "one"
         cross_sm[ar] = "two"
         for src_coll in (cross_src, cross_src.get_view(), cross_sm):
+            assert dict(src_coll.items()) == dict(src_coll) == {ak: "one", ar: "two"}
+            assert src_coll == src_coll
             obj_copy = IMap_String_Object.create(src_coll)
             assert len(obj_copy) == 2
             assert obj_copy.has_key(ak) is True
@@ -826,6 +828,10 @@ with RoApartment(1):
         solo_sm = StringMap()
         solo_sm[ak] = "only"
         for solo_coll in (solo_src, solo_src.get_view(), solo_sm):
+            dest = StringMap()
+            dest[ar] = "keep"
+            dest.update(solo_coll.items())
+            assert dict(dest) == {ak: "only", ar: "keep"}
             solo_copy = IMap_String_Object.create(solo_coll)
             assert len(solo_copy) == 1
             assert solo_copy.has_key(ak) is True
@@ -834,6 +840,16 @@ with RoApartment(1):
 
             probe.take_object_map_view(solo_coll)
             assert received[-1] == ("object_map_view", (1, True, False, "only", None))
+
+        vector = IVector_String.create([ak, "b"])
+        vector[1:] = ["c"]
+        assert vector.index_of(ak)[1] and not vector.index_of(ar)[1]
+        for seq in (vector, vector.get_view()):
+            assert ak in seq and ar not in seq
+            assert seq.count(ak) == 1 and seq.count(ar) == 0
+            assert seq.index(ak) == 0
+        vector.remove(ak)
+        assert list(vector) == ["c"]
 
         # PropertySet (IMap<String, Object> with _collection_obj) preserves lone-surrogate keys
         ps = PropertySet()

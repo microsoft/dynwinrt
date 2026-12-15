@@ -163,12 +163,24 @@ class GeneratedStyle:
         iterator = iterable.call_0(6, OBJECT)  # First
         while iterator.call_0(7, T.bool_type()).to_bool():  # get_HasCurrent
             current = iterator.call_0(6, OBJECT)  # get_Current
-            key = current.call_0(6, self._keys.type)  # get_Key
-            value = current.call_0(7, self._value_type)  # get_Value
-            yield SimpleNamespace(
-                key=self._keys.from_native(key), value=None if value.is_null() else value
-            )
+            yield GeneratedStylePair(current, self._keys, self._value_type)
             iterator.call_0(8, T.bool_type())  # MoveNext
+
+
+class GeneratedStylePair:
+    def __init__(self, native, keys, value_type):
+        self._obj = native
+        self._keys = keys
+        self._value_type = value_type
+
+    @property
+    def key(self):
+        return self._keys.from_native(self._obj.call_0(6, self._keys.type))
+
+    @property
+    def value(self):
+        value = self._obj.call_0(7, self._value_type)
+        return None if value.is_null() else value
 
 
 class GeneratedStyleMapView(GeneratedStyle, _WinRTMappingMixin):
@@ -781,27 +793,34 @@ def test_raw_setdefault_propagates_native_failure_without_consuming_default(
 
 @pytest.mark.parametrize("preserve_type", [False, True])
 @pytest.mark.parametrize("collision", [False, True])
-def test_iteration_keeps_values_with_lossy_string_keys(preserve_type, collision):
+def test_iteration_preserves_exact_string_keys(preserve_type, collision):
     properties = property_set()
     original, decoded = "a\ud800b", "a\ufffdb"
     properties[original] = to_winrt_object("one")
     if collision:
         properties[decoded] = to_winrt_object("two")
 
-    expected = ["one", "two"] if collision else ["one"]
+    expected = {original: "one"}
+    if collision:
+        expected[decoded] = "two"
     for mapping in (properties, properties.get_view()):
         view = object_value_view(mapping, preserve_type=preserve_type)
         pairs = list(view.items())
-        assert sorted(pairs) == [(decoded, value) for value in expected]
+        assert sorted(pairs) == sorted(expected.items())
+        assert set(mapping) == set(view) == set(expected)
+        assert dict(view) == expected
+        assert mapping == mapping == properties
+        assert view == view == object_value_view(properties.get_view()) == expected
+        assert view != {decoded: "one"}
         assert list(view.values()) == [value for _, value in pairs]
         assert "one" in view.values()
         assert (original, "one") in view.items()
         assert (decoded, "one") not in view.items()
         assert ((decoded, "two") in view.items()) is collision
-        if collision:
-            assert view != {decoded: "one"}
-        else:
-            assert view == {decoded: "one"}
+        dst = object_value_view(property_set())
+        dst[decoded] = "keep"
+        dst.update(view.items())
+        assert dict(dst) == {decoded: "keep", **expected}
 
 
 @pytest.mark.parametrize("preserve_type", [False, True])
