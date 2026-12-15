@@ -72,6 +72,34 @@ function callerBox(type, number) {
 }
 
 const scenarios = {
+  decoderArray() {
+    const decoder = new g.WwwFormUrlDecoder('a=one&b=two');
+    const x = decoder.getAt(0), y = decoder.getAt(1);
+    const entries = decoder.getMany(0, [x, y]);
+    assert.deepEqual(entries.map(e => e.value), ['one', 'two']);
+    releaseProjected(...entries);
+    assert.deepEqual([x.value, y.value], ['one', 'two']);
+    releaseProjected(x, y, decoder);
+  },
+  nullableArray() {
+    const Vector = projection('IVector_WindowsFoundationIReference_UInt32_');
+    const vector = Vector.create([7]);
+    assert.deepEqual(vector.getMany(0, [null]), [7]);
+    assert.deepEqual(vector.getMany(0, [null, null]), [7]);
+    releaseProjected(vector);
+  },
+  inspectableArray() {
+    const uri = g.Uri.createUri('https://example.com/');
+    const boxed = g.PropertyValue.createInspectableArray([uri]);
+    const property = g.IPropertyValue.from(boxed);
+    const entries = property.getInspectableArray();
+    releaseProjected(property, boxed);
+    assert.equal(entries.length, 1);
+    assert.ok(sameWinrtObject(entries[0], uri));
+    releaseProjected(...entries);
+    assert.equal(uri.host, 'example.com');
+    releaseProjected(uri);
+  },
   stringMap() {
     const map = new g.StringMap();
     map.insert('key', 'value');

@@ -64,6 +64,46 @@ fn run_node(source: &str) {
     );
 }
 
+#[test]
+fn array_outputs_release_containers_unused_elements_and_partial_results() {
+    run_node(
+        r#"
+const assert = require('node:assert/strict');
+const { projectOwnedArrayValue, projectOwnedOutputs, consumeOwnedArrayValue } = __realLifetime;
+const handle = () => ({ releases: 0, release() { this.releases++; } });
+const elements = [handle(), handle(), handle()];
+const raw = { ...handle(), arrayValues: () => elements.slice() };
+const count = { ...handle(), toNumber: () => 1 };
+const [item] = projectOwnedOutputs([raw, count], [
+  (_, take, n) => projectOwnedArrayValue(take(), v => ({ _obj: v }), n),
+], 1);
+assert.equal(item._obj, elements[0]);
+assert.deepEqual([raw, count, ...elements].map(v => v.releases), [1, 1, 0, 1, 1]);
+__realLifetime.releaseProjected(item);
+
+const sources = [handle(), handle(), handle(), handle()];
+const cast = handle();
+const outer = { ...handle(), arrayValues: () => sources.slice() };
+const sibling = handle();
+assert.throws(() => projectOwnedOutputs([outer, sibling], [
+  (_, take) => projectOwnedArrayValue(take(), (v, i) => {
+    if (i === 0) return v;
+    if (i === 1) return { _obj: cast };
+    throw Error('bad item');
+  }),
+  v => v,
+]), /bad item/);
+for (const v of [outer, sibling, cast, ...sources]) assert.equal(v.releases, 1);
+
+const view = handle();
+const typed = { ...handle(), asArray: () => view };
+assert.throws(() => consumeOwnedArrayValue(typed, () => { throw Error('bad vector'); }), /bad vector/);
+assert.equal(view.releases, 1);
+assert.equal(typed.releases, 1);
+"#,
+    );
+}
+
 fn param(name: &str, typ: TypeMeta) -> ParamMeta {
     ParamMeta {
         name: name.into(),
@@ -4164,6 +4204,7 @@ class MockVal {{
 }}
 let storedContent = new MockVal('null');
 let storedItems = [];
+let releasedArrays = 0, releasedViews = 0;
 const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
 const mockToWinrtObject = Object.assign(
   function toWinrtObject(v) {{
@@ -4193,7 +4234,10 @@ const runtime = {{
         method(slot) {{
           if (slot === 6) return {{ getObj() {{ return storedContent; }}, invoke() {{ return storedContent; }} }};
           if (slot === 7) return {{ invoke(_o, [v]) {{ storedContent = v; }} }};
-          if (slot === 8) return {{ invoke() {{ return {{ asArray: () => ({{ toValues: () => storedItems }}) }}; }} }};
+          if (slot === 8) return {{ invoke() {{ return {{
+            asArray: () => ({{ toValues: () => storedItems.slice(), release() {{ releasedViews++; }} }}),
+            release() {{ releasedArrays++; }},
+          }}; }} }};
           if (slot === 9) return {{ invoke(_o, [v]) {{ storedItems = v.items; }} }};
           throw new Error('unexpected slot ' + slot);
         }},
@@ -4208,6 +4252,7 @@ const runtime = {{
 }};
 const runtimeClasses = {{
   projectOwnedObject: (v) => (v == null || v.isNull() ? null : v),
+  projectBorrowedObject: (v) => (v == null || v.isNull() ? null : v),
 }};
 const mod = {{}};
 new Function('exports', 'require', {})(mod, (id) =>
@@ -4235,6 +4280,10 @@ assert.equal(host.items[0], projected._obj);
 assert.equal(host.items[1], raw);
 assert.equal(host.items[2].tag, 'boxed:item-str');
 assert.equal(host.items[3], null);
+assert.equal(releasedArrays, 4);
+assert.equal(releasedViews, 4);
+assert.equal(projected._obj.released, 0);
+assert.equal(raw.released, 0);
 assert.equal(boxedReleased, 2);
 "#,
         serde_json::to_string(&host_js).unwrap(),

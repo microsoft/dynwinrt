@@ -41,7 +41,8 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
             concat!(
                 "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
                 "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
-                "Windows.ApplicationModel.Appointments.Appointment"
+                "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
+                "Windows.Foundation.WwwFormUrlDecoder"
             ),
             "--winmd",
         ])
@@ -72,6 +73,9 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "progress",
         "geopath",
         "appointment",
+        "decoderArray",
+        "nullableArray",
+        "inspectableArray",
     ] {
         let result = Command::new("node")
             .current_dir(root)

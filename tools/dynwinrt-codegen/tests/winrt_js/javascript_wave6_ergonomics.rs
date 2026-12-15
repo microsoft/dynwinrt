@@ -464,7 +464,7 @@ module.exports = {
         method(slot) {
           return {
             invoke() {
-              if (slot === 9 || slot === 10) return { asArray: () => ({ toValues: () => nextArray }) };
+              if (slot === 9 || slot === 10) return { arrayValues: () => nextArray.slice(), release() {} };
               return nextReturn;
             },
           };

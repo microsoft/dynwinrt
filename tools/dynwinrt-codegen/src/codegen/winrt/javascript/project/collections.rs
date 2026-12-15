@@ -254,14 +254,16 @@ pub(super) fn project_collection_helpers(
                     );
                     let arr_convert = convert_array_return(
                         context,
-                        &format!("_r[{fill_index}].asArray()"),
+                        "take()",
                         elem,
                         known_types,
                         &NO_DEFERRED,
+                        Some("count"),
                     );
+                    debug_assert_eq!(fill_index, 0);
                     let return_expr = format!(
-                        "(() => {{ const _r = {invoke}; \
-                         return {arr_convert}.slice(0, _r[{count_index}].toNumber()); }})()"
+                        "{}({invoke}, [(v, take, count) => {arr_convert}], {count_index})",
+                        ref_marker("projectOwnedOutputs")
                     );
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "getMany".into(),

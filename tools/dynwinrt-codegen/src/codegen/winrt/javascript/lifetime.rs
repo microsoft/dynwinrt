@@ -873,43 +873,61 @@ function projectOwnedDelegate(value, fromValue) {\n\
   }\n\
   return projected;\n\
 }\n\
-function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
-  let values;\n\
-  try {\n\
-    values = typeof arrayValue.arrayValues === 'function'\n\
-      ? arrayValue.arrayValues()\n\
-      : arrayValue.asArray().toValues();\n\
-  } catch (error) {\n\
-    try { arrayValue.release(); } catch {}\n\
-    throw error;\n\
+function releaseOutput(item) {\n\
+  if (Array.isArray(item)) { for (const element of item) releaseOutput(element); }\n\
+  else if (item?._obj || typeof item?.release === 'function') {\n\
+    try { releaseProjected(item); } catch {}\n\
   }\n\
-  try { arrayValue.release(); }\n\
-  catch (error) {\n\
-    for (const value of values) {\n\
-      try { value.release(); } catch {}\n\
-    }\n\
-    throw error;\n\
-  }\n\
-  const count = limit === undefined ? values.length : Math.min(values.length, Math.max(0, limit));\n\
+}\n\
+function projectOwnedValues(values, read, limit = values.length) {\n\
+  // A reader borrows its slot unless it returns the same handle or takes it for nested cleanup.\n\
   const results = [];\n\
-  for (let i = 0; i < count; i++) {\n\
-    try { results.push(projectOwnedDelegate(values[i], fromValue)); }\n\
-    catch (error) {\n\
-      for (let j = i + 1; j < values.length; j++) {\n\
-        try { values[j].release(); } catch {}\n\
-      }\n\
-      for (const item of results) {\n\
-        if (item !== null) {\n\
-          try { releaseProjected(item); } catch {}\n\
-        }\n\
-      }\n\
-      throw error;\n\
+  try {\n\
+    for (let i = 0; i < values.length && i < limit; i++) {\n\
+      const value = values[i];\n\
+      const item = read(value, i);\n\
+      results.push(item);\n\
+      if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
+    return results;\n\
+  } catch (error) {\n\
+    releaseOutput(results);\n\
+    throw error;\n\
+  } finally {\n\
+    for (const value of values) { try { value?.release(); } catch {} }\n\
   }\n\
-  for (let j = count; j < values.length; j++) {\n\
-    try { values[j].release(); } catch {}\n\
+}\n\
+function projectOwnedOutputs(values, readers, countIndex) {\n\
+  const result = projectOwnedValues(values, (v, i) => {\n\
+    const take = () => { values[i] = undefined; return v; };\n\
+    return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber());\n\
+  }, readers.length);\n\
+  return result.length === 1 ? result[0] : result;\n\
+}\n\
+function consumeOwnedArrayValue(raw, read) {\n\
+  let elements;\n\
+  try {\n\
+    try {\n\
+      if (!read && typeof raw.arrayValues === 'function') elements = raw.arrayValues();\n\
+      else {\n\
+        const array = raw.asArray();\n\
+        try {\n\
+          if (read) return read(array);\n\
+          elements = array.toValues();\n\
+        } finally { array.release?.(); }\n\
+      }\n\
+      return elements;\n\
+    } finally { raw.release(); }\n\
+  } catch (error) {\n\
+    releaseOutput(elements);\n\
+    throw error;\n\
   }\n\
-  return results;\n\
+}\n\
+function projectOwnedArrayValue(raw, read, limit) {\n\
+  return projectOwnedValues(consumeOwnedArrayValue(raw), read, limit);\n\
+}\n\
+function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
+  return projectOwnedArrayValue(arrayValue, v => v.isNull() ? null : fromValue(v), limit);\n\
 }\n\
 function projectAs(value, type) {\n\
   const source = isObjectLike(value) && '_obj' in value ? value._obj : value;\n\
@@ -1879,6 +1897,9 @@ exports.createWinRtMapIterMeta = createWinRtMapIterMeta;\n\
 exports.iterateWinRtMap = iterateWinRtMap;\n\
 exports.projectOwnedDelegate = projectOwnedDelegate;\n\
 exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
+exports.projectOwnedArrayValue = projectOwnedArrayValue;\n\
+exports.consumeOwnedArrayValue = consumeOwnedArrayValue;\n\
+exports.projectOwnedOutputs = projectOwnedOutputs;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.ProjectedLifetimeErrorCode = ProjectedLifetimeErrorCode;\n\
@@ -1966,6 +1987,9 @@ export {\n\
   iterateWinRtMap,\n\
   projectOwnedDelegate,\n\
   projectOwnedDelegateArray,\n\
+  projectOwnedArrayValue,\n\
+  consumeOwnedArrayValue,\n\
+  projectOwnedOutputs,\n\
   projectAs,\n\
   releaseProjected,\n\
   ProjectedLifetimeErrorCode,\n\

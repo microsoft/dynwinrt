@@ -1233,116 +1233,54 @@ fn unwrap_nullable_return(expr: &str) -> String {
     format!("((v) => v.isNull() ? null : v)({})", expr)
 }
 
-fn unwrap_nullable_reference_return(expr: &str, wrapper: &str) -> String {
+fn unwrap_nullable_reference_return(expr: &str, wrapper: &str, release_source: bool) -> String {
+    let ctor = if release_source { "_fromOwned" } else { "from" };
     let release = ref_marker("releaseProjected");
     format!(
-        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}._fromOwned(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
+        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})({expr})"
     )
 }
 
-/// Convert an array return expression to the appropriate JS array type.
+/// Array element readers borrow their source; the lifetime helper owns rollback.
 pub(crate) fn convert_array_return(
     context: &JavaScriptProjectionContext,
-    arr_expr: &str,
+    raw: &str,
     inner: &TypeMeta,
     known_types: &HashSet<String>,
     deferred: &HashSet<String>,
+    limit: Option<&str>,
 ) -> String {
-    if context.delegate_name(inner).is_some() {
-        return format!("{arr_expr}.toValues().map(v => v.isNull() ? null : v)");
-    }
-    if ireference_inner_type(inner).is_some() {
-        let value = convert_return(context, "v", Some(inner), false, known_types, deferred);
-        return format!("{arr_expr}.toValues().map(v => {value})");
-    }
-    match inner {
-        TypeMeta::I8 => format!("{}.toI8Vec()", arr_expr),
-        // U8 returns: hand back a Node Buffer (Uint8Array view), avoiding the
-        // ~8x V8 heap blow-up of an Array<number>. Buffer is assignment-
-        // compatible with Uint8Array and works with `Array.from(...)`,
-        // `Buffer.from(...)`, indexing, and `.length`.
-        TypeMeta::U8 => format!("{}.toBuffer()", arr_expr),
-        TypeMeta::I16 => format!("{}.toI16Vec()", arr_expr),
-        TypeMeta::U16 | TypeMeta::Char16 => format!("{}.toU16Vec()", arr_expr),
-        TypeMeta::Enum { underlying, .. } => {
-            convert_array_return(context, arr_expr, underlying, known_types, deferred)
-        }
-        TypeMeta::I32 => format!("{}.toI32Vec()", arr_expr),
-        TypeMeta::U32 => format!("{}.toU32Vec()", arr_expr),
-        TypeMeta::I64 => format!("{}.toI64Vec()", arr_expr),
-        TypeMeta::U64 => format!("{}.toU64Vec()", arr_expr),
-        TypeMeta::F32 => format!("{}.toF32Vec()", arr_expr),
-        TypeMeta::F64 => format!("{}.toF64Vec()", arr_expr),
-        TypeMeta::Bool => format!("{}.toValues().map(v => v.toBool())", arr_expr),
-        TypeMeta::String => format!("{}.toStringVec()", arr_expr),
-        TypeMeta::Guid => format!("{}.toValues().map(v => v.toString())", arr_expr),
-        TypeMeta::Struct { name, .. } if name == "HResult" => format!("{}.toI32Vec()", arr_expr),
-        TypeMeta::Struct { name, .. } => {
-            let unpack = super::structs::struct_unpack_expr(context, name);
-            format!("{}.toValues().map(v => {}(v))", arr_expr, unpack)
-        }
-        typ @ TypeMeta::RuntimeClass {
-            namespace, name, ..
-        } if known_types.contains(name) => {
-            let r = resolve_type_name(name, deferred);
-            if context.is_unsealed_runtime_class(namespace, name) {
-                let full_lit =
-                    serde_json::to_string(&context.runtime_class_full_name(namespace, name))
-                        .expect("runtime class full name");
-                let project_cls = ref_marker("projectOwnedClass");
-                format!(
-                    "{}.toValues().map(v => {}(v, {}, {}))",
-                    arr_expr, project_cls, full_lit, r
-                )
-            } else if can_use_exact_sealed_return(context, typ) {
-                format!(
-                    "{}.toValues().map(v => v.isNull() ? null : {}._fromNativeExact(v))",
-                    arr_expr, r
-                )
+    let reader = match inner.underlying_type() {
+        TypeMeta::I8 => "toI8Vec",
+        TypeMeta::U8 => "toBuffer",
+        TypeMeta::I16 => "toI16Vec",
+        TypeMeta::U16 | TypeMeta::Char16 => "toU16Vec",
+        TypeMeta::I32 => "toI32Vec",
+        TypeMeta::U32 => "toU32Vec",
+        TypeMeta::I64 => "toI64Vec",
+        TypeMeta::U64 => "toU64Vec",
+        TypeMeta::F32 => "toF32Vec",
+        TypeMeta::F64 => "toF64Vec",
+        TypeMeta::String => "toStringVec",
+        TypeMeta::Struct { name, .. } if name == "HResult" => "toI32Vec",
+        _ => {
+            let value = if context.delegate_name(inner).is_some() {
+                "v.isNull() ? null : v".into()
             } else {
-                format!(
-                    "{}.toValues().map(v => v.isNull() ? null : {}._fromNative(v))",
-                    arr_expr, r
-                )
-            }
+                convert_return_borrowed(context, "v", Some(inner), known_types, deferred)
+            };
+            let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
+            return format!(
+                "{}({raw}, v => {value}{limit})",
+                ref_marker("projectOwnedArrayValue")
+            );
         }
-        TypeMeta::Interface { name, .. } if known_types.contains(name) => {
-            let r = resolve_type_name(name, deferred);
-            format!(
-                "{}.toValues().map(v => v.isNull() ? null : new {}(v))",
-                arr_expr, r
-            )
-        }
-        TypeMeta::Parameterized {
-            namespace,
-            name,
-            piid,
-            args,
-        } => {
-            let concrete = context.projected_parameterized_name(namespace, name, piid, args);
-            if known_types.contains(&concrete) {
-                let r = resolve_type_name(&concrete, deferred);
-                format!(
-                    "{}.toValues().map(v => v.isNull() ? null : {}._fromOwned(v))",
-                    arr_expr, r
-                )
-            } else {
-                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-            }
-        }
-        TypeMeta::Object => {
-            if context.raw_object_returns() {
-                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-            } else {
-                let project_obj = ref_marker("projectOwnedObject");
-                format!("{}.toValues().map(v => {}(v))", arr_expr, project_obj)
-            }
-        }
-        TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. } => {
-            format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-        }
-        _ => format!("{}.toValues()", arr_expr),
-    }
+    };
+    let slice = limit.map_or_else(String::new, |n| format!(".slice(0, {n})"));
+    format!(
+        "{}({raw}, a => a.{reader}(){slice})",
+        ref_marker("consumeOwnedArrayValue")
+    )
 }
 
 pub(crate) fn convert_return(
@@ -1438,7 +1376,7 @@ fn convert_return_impl(
         ) if ireference_inner_type(typ).is_some() => {
             let concrete = context.projected_parameterized_name(namespace, name, piid, args);
             let wrapper = resolve_type_name(&concrete, deferred);
-            unwrap_nullable_reference_return(expr, &wrapper)
+            unwrap_nullable_reference_return(expr, &wrapper, release_source)
         }
         Some(
             typ @ TypeMeta::RuntimeClass {
@@ -1500,7 +1438,11 @@ fn convert_return_impl(
             let concrete = context.projected_parameterized_name(namespace, name, piid, args);
             if known_types.contains(&concrete) {
                 let r = resolve_type_name(&concrete, deferred);
-                wrap_nullable_parameterized_return(expr, &r)
+                if release_source {
+                    wrap_nullable_parameterized_return(expr, &r)
+                } else {
+                    format!("((v) => v.isNull() ? null : {r}.from(v))({expr})")
+                }
             } else {
                 unwrap_nullable_return(expr)
             }
@@ -1509,8 +1451,7 @@ fn convert_return_impl(
             unwrap_nullable_return(expr)
         }
         Some(TypeMeta::Array(inner)) => {
-            let arr_expr = format!("{}.asArray()", expr);
-            convert_array_return(context, &arr_expr, inner, known_types, deferred)
+            convert_array_return(context, expr, inner, known_types, deferred, None)
         }
         _ => expr.to_string(),
     }
