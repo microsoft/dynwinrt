@@ -15,6 +15,7 @@ from functools import lru_cache, wraps as _functools_wraps
 from importlib import import_module
 from math import isfinite as _math_isfinite
 from threading import Lock as _threading_lock
+from threading import Lock as _ImplementationLock
 from types import ModuleType
 from collections.abc import (
     Callable,
@@ -1118,7 +1119,6 @@ class _DynWinRTMapping(Protocol[_MapKeyT_co, _MapValueT_co]):
     def items(self) -> Iterable[tuple[_MapKeyT_co, _MapValueT_co]]: ...
 
 
-_ImplementationLock = _threading_lock
 _ImplementationSequence = Sequence
 _implementation_plan_lock = _ImplementationLock()
 

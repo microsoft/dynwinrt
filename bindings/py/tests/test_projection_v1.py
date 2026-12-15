@@ -45,12 +45,28 @@ assert dynwinrt.values is sys.modules["dynwinrt.values"]
 """)
 
 
-def test_projection_capability_rejects_stale_extension():
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "_dynwinrt_map_view",
+        "WinGUID.parse",
+        "DynWinRTType.interface",
+        "DynWinRTMethodSig.add_out",
+        "DynWinRTMethodHandle.invoke_all",
+        "DynWinRTValue.is_released",
+        "DynWinRTValue.to_string",
+        "DynWinRTValue.from_hstring",
+        "DynWinRtDelegate.create",
+        "DynWinRTDelegateMethod.invoke",
+        "DynWinRTImplementationHandle.to_value",
+    ],
+)
+def test_projection_capability_rejects_stale_extension(missing):
     dynwinrt._require_runtime_contract(1, 2, ("winrt-core", "projection-support-v1"))
-    _isolated("""
+    _isolated(f"""
 import dynwinrt
 from importlib import reload
-del dynwinrt.dynwinrt._dynwinrt_map_view
+del dynwinrt.dynwinrt.{missing}
 reload(dynwinrt._contract)
 reload(dynwinrt)
 assert "projection-support-v1" not in dynwinrt.RUNTIME_CAPABILITIES
@@ -61,6 +77,25 @@ except RuntimeError as error:
     assert "missing required capabilities projection-support-v1" in str(error)
 else:
     raise AssertionError("stale extension accepted")
+""")
+
+
+def test_projection_capability_accepts_fallbacks():
+    _isolated("""
+import dynwinrt
+from importlib import reload
+native = dynwinrt.dynwinrt
+del native._dynwinrt_projected_from_native_exact
+del native.DynWinRTValue._cached_activation_factory
+del native.DynWinRTMethodHandle.get_obj
+del native.DynWinRTMethodHandle.invoke_hstring
+reload(dynwinrt._contract)
+reload(dynwinrt)
+dynwinrt._require_runtime_contract(1, 2, ("projection-support-v1",))
+from dynwinrt import _projection_v1
+assert _projection_v1._dynwinrt_exact_wrap is _projection_v1._dynwinrt_exact_wrap_fallback
+del native.DynWinRTValue.activation_factory
+assert not dynwinrt._contract._supports_projection_v1(native)
 """)
 
 

@@ -52,21 +52,37 @@ def _supports_projection_v1(native: object) -> bool:
     )
     if not all(callable(getattr(native, name, None)) for name in required):
         return False
-    return all(
-        callable(getattr(getattr(native, owner, None), name, None))
-        for owner, name in (
-            ("_active_projected_lifetime_scope", "set"),
-            ("_active_projected_lifetime_scope", "reset"),
-            ("DynWinRTValue", "_try_query_interface"),
-            ("DynWinRTValue", "_to_string_exact"),
-            ("DynWinRTValue", "invoke_delegate"),
-            ("DynWinRtDelegate", "create_with_signature"),
-            ("DynWinRTDelegateMethod", "create"),
-            ("DynWinRTInterfacePlan", "create"),
-            ("DynWinRTImplementationHandle", "_create"),
-            ("DynWinRTOverrideInterface", "from_plan"),
-        )
-    )
+    members = {
+        "_active_projected_lifetime_scope": ("set", "reset"),
+        "WinGUID": ("parse",),
+        "DynWinRTType": ("register_interface", "add_method", "method", "object", "interface"),
+        "DynWinRTMethodSig": ("add_out",),
+        "DynWinRTMethodHandle": ("invoke", "invoke_all"),
+        "DynWinRTValue": (
+            "_try_query_interface", "_to_string_exact", "invoke_delegate",
+            "is_released", "is_null", "cast", "release", "null_value", "box_reference",
+            # The method-handle fallback uses these conversions instead of fast accessors.
+            "from_hstring", "from_bool", "from_i32", "from_u32", "from_i64",
+            "from_u64", "from_f32", "from_f64", "to_string", "to_number",
+            "to_u32", "to_i64", "to_u64", "to_f64", "to_bool",
+        ),
+        "DynWinRtDelegate": ("create", "create_with_signature", "to_value", "release"),
+        "DynWinRTDelegateMethod": ("create", "invoke"),
+        "DynWinRTInterfacePlan": ("create",),
+        "DynWinRTImplementation": ("create", "to_value"),
+        "DynWinRTImplementationHandle": ("_create", "to_value"),
+        "DynWinRTOverrideInterface": ("from_plan",),
+    }
+    for owner, names in members.items():
+        target = getattr(native, owner, None)
+        if not all(callable(getattr(target, name, None)) for name in names):
+            return False
+    value = getattr(native, "DynWinRTValue")
+    factory = getattr(value, "_cached_activation_factory", None)
+    if factory is None:
+        factory = getattr(value, "activation_factory", None)
+    exact = getattr(native, "_dynwinrt_projected_from_native_exact", None)
+    return callable(factory) and (exact is None or callable(exact))
 
 
 RUNTIME_ABI_VERSION: Final[int] = 1
