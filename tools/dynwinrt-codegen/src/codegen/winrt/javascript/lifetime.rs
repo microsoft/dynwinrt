@@ -1609,24 +1609,31 @@ function requireDelegateArrays(DynWinRtValue) {\n\
 function requireDelegateStructs(DynWinRtStruct) {\n\
   if (typeof DynWinRtStruct.prototype.release !== 'function') throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()');\n\
 }\n\
-function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project) {\n\
+function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project, descriptor = false) {\n\
   const values = raw.slice();\n\
   const owners = new Set();\n\
+  // Public descriptor calls borrow the input carriers, not extracted elements or views.\n\
+  const delivered = descriptor && Object.getOwnPropertyDescriptor(raw, '__dynwinrtOwnedImplementationArgs')?.value;\n\
+  const borrowed = descriptor ? new Set(values.filter((v, i) => delivered?.[i] !== v)) : null;\n\
+  const arrays = arraySlots.map(slot => values[slot]);\n\
   const own = (value, read, adopt = true) => {\n\
-    owners.add(value);\n\
+    const ownsSource = !borrowed?.has(value);\n\
+    if (ownsSource) owners.add(value);\n\
     const item = read(value);\n\
     const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined;\n\
     if (owner !== value) {\n\
-      if (owner instanceof DynWinRtValue) owners.add(owner);\n\
-      value.release();\n\
-      owners.delete(value);\n\
+      if (owner instanceof DynWinRtValue && !borrowed?.has(owner)) owners.add(owner);\n\
+      if (ownsSource) {\n\
+        value.release();\n\
+        owners.delete(value);\n\
+      }\n\
     }\n\
     return item;\n\
   };\n\
   try {\n\
-    for (const slot of ownedSlots) owners.add(raw[slot]);\n\
+    for (const slot of ownedSlots) if (!borrowed?.has(values[slot])) owners.add(values[slot]);\n\
     for (const slot of arraySlots) {\n\
-      const elements = raw[slot].arrayValues();\n\
+      const elements = values[slot].arrayValues();\n\
       for (const element of elements) owners.add(element);\n\
       values[slot] = elements;\n\
     }\n\
@@ -1635,7 +1642,7 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
     for (const value of owners) { try { value.release(); } catch {} }\n\
     throw error;\n\
   } finally {\n\
-    for (const slot of arraySlots) { try { raw[slot].release(); } catch {} }\n\
+    for (const source of arrays) if (!borrowed?.has(source)) { try { source.release(); } catch {} }\n\
   }\n\
 }\n\
 function createImplementationDescriptor(plan, dispatch) {\n\

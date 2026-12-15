@@ -81,6 +81,98 @@ const scenarios = {
     assert.deepEqual([x.value, y.value], ['one', 'two']);
     releaseProjected(x, y, decoder);
   },
+  reverseArray() {
+    const received = [];
+    let retained, retainedView;
+    const handlers = {
+      takeArray(values) { received.push(values); },
+      takeBytes(values) { received.push(values); },
+      takeNumbers(vector) { retained = vector; },
+      takeVectorArray([view, empty]) {
+        assert.equal(empty, null);
+        retainedView = view;
+        throw new Error('handler failed after handoff');
+      },
+      getCollection: assert.fail, setCollection: assert.fail, setWriteOnlyCollection: assert.fail,
+    };
+    for (const name of ['Vector', 'View', 'Iterable', 'Observable', 'Map', 'Keys',
+      'MapView', 'Nested', 'NestedValues', 'NestedKeys', 'Strings', 'Positions']) {
+      handlers[`take${name}`] = assert.fail;
+    }
+    const bytes = ArrayHandle.fromU8Values([3, 9]);
+    const input = bytes.toValue();
+    bytes.release();
+    try {
+      const descriptor = g.IProbe.implementation(handlers);
+      const throwing = g.IProbe.implementation({
+        ...handlers, takeBytes() { throw new Error('borrowed handler failed'); },
+      });
+      descriptor.dispatch(20, [input]);
+      assert.throws(() => throwing.dispatch(20, [input]), /borrowed handler failed/);
+      descriptor.dispatch(20, [input]);
+      assert.equal(input.isArray(), true);
+      assert.deepEqual(received.splice(0), [[3, 9], [3, 9]]);
+
+      const native = runtime.DynWinRtImplementation.create([descriptor.plan], (_, slot, args) => {
+        const delivered = args[0];
+        descriptor.dispatch(slot, [...args]);
+        assert.equal(delivered.isArray(), true);
+        args[0] = input;
+        descriptor.dispatch(slot, args);
+        assert.equal(input.isArray(), true);
+        args[0] = delivered;
+        const outputs = descriptor.dispatch(slot, args);
+        released(delivered);
+        return outputs;
+      });
+      try {
+        const probe = g.IProbe.fromImplementation(native);
+        try { probe.takeBytes([5]); } finally { releaseProjected(probe); }
+        assert.deepEqual(received.splice(0), [[5], [3, 9], [5]]);
+      } finally {
+        native.dispose();
+      }
+    } finally {
+      input.release();
+    }
+    const owner = g.IProbe.implement(handlers);
+    try {
+      owner.value.takeArray([]);
+      owner.value.takeArray([null]);
+      owner.value.takeArray([7, null]);
+      owner.value.takeBytes([1, 2]);
+      assert.deepEqual(received, [[], [null], [7, null], [1, 2]]);
+      owner.value.takeNumbers([42]);
+      const view = retained.getView();
+      try {
+        assert.throws(() => owner.value.takeVectorArray([view, null]), /handler failed after handoff/);
+        const original = Value.prototype.arrayValues;
+        let raw, elements, acquired;
+        try {
+          Value.prototype.arrayValues = function () {
+            raw = this;
+            elements = original.call(this);
+            const cast = elements[0].cast;
+            elements[0].cast = function (iid) { return acquired = cast.call(this, iid); };
+            elements[1].cast = () => { throw new Error('second view failed'); };
+            return elements;
+          };
+          assert.throws(() => owner.value.takeVectorArray([view, view, view]), /second view failed/);
+        } finally {
+          Value.prototype.arrayValues = original;
+        }
+        for (const handle of [raw, acquired, ...elements]) released(handle);
+        assert.equal(view.getAt(0), 42);
+      } finally {
+        releaseProjected(view);
+      }
+    } finally {
+      owner.dispose();
+    }
+    assert.equal(retained.getAt(0), 42);
+    assert.equal(retainedView.getAt(0), 42);
+    releaseProjected(retained, retainedView);
+  },
   nullableArray() {
     const Vector = projection('IVector_WindowsFoundationIReference_UInt32_');
     const vector = Vector.create([7]);
@@ -240,7 +332,7 @@ const scenarios = {
 };
 
 const scenario = process.argv[2];
-for (const mode of scenario === 'uri' ? [1, 0, 1] : [1]) {
+for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
   const apt = enterRoApartment(mode);
   try {
     const scope = g.createProjectedLifetimeScope();

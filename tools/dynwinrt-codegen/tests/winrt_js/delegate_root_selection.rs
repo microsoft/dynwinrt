@@ -981,6 +981,19 @@ fn full_signature_fixture() -> Vec<u8> {
             vec![("values", hosts, ParamAttributes::In)],
         ),
         ("BoxedNotice", 0x5d5168ff, Type::Void, boxed_args.clone()),
+        (
+            "ObjectNotice",
+            0x5d51690b,
+            Type::Void,
+            vec![
+                ("item", Type::Object, ParamAttributes::In),
+                (
+                    "items",
+                    Type::Array(Box::new(Type::Object)),
+                    ParamAttributes::In,
+                ),
+            ],
+        ),
         ("BoxedCheck", 0x5d516900, Type::Bool, boxed_args),
         (
             "ReadBatch",
@@ -1278,6 +1291,11 @@ fn delegate_runtime_import_preserves_same_named_callback_type_in_cjs_and_esm() {
         .map(PathBuf::from)
         .unwrap_or_else(|| repo().join("bindings").join("js"));
     if !runtime.join("dist/winrt.js").is_file() {
+        assert!(
+            std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref() != Ok("1"),
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 requires a built JS runtime at {}",
+            runtime.display()
+        );
         eprintln!("Skipping native JS delegate checks: matching production binding is not built");
         return;
     }
@@ -1610,11 +1628,11 @@ fn nested_delegate_result_and_struct_exports_work_after_incremental_generation()
         (&phased, "PairHandler"),
         (
             &phased,
-            "ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
+            "ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,ObjectNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
         ),
         (
             &fresh,
-            "PairHandler,ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
+            "PairHandler,ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,ObjectNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
         ),
     ] {
         let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -1667,10 +1685,11 @@ void first;
     if !has_built_runtime {
         return;
     }
-    bounded_native(Command::new("node").arg("-e").arg(r#"
+    for mode in ["0", "1"] {
+        bounded_native(Command::new("node").arg("-e").arg(r#"
 const assert = require('node:assert/strict');
 const r = require(process.argv[1]), g = require(process.argv[2]);
-r.roInitialize(1);
+const apt = r.enterRoApartment(Number(process.argv[3]));
 assert.equal(typeof g.packPair, 'function');
 assert.equal(typeof g.unpackPair, 'function');
 const seen = [];
@@ -1681,8 +1700,27 @@ try {
     assert.equal(same.asRaw(), notice.asRaw());
     callNotice(7, [8, null]); callNotice(null, []);
     assert.deepEqual(seen, [[7, [8, null]], [null, []]]);
+    const payload = r.DynWinRtValue.i32(9);
+    const box = r.DynWinRtValue.boxReference(payload, r.DynWinRtType.i32());
+    payload.release();
+    try {
+        assert.throws(() => callNotice(1, [2, box, 'invalid']), /invalid implementation result/);
+        callNotice(box, [box]);
+        assert.deepEqual(seen.at(-1), [9, [9]]);
+        assert.ok(!box.isNull());
+    } finally { box.release(); }
 } finally { same.release(); g.releaseProjected(callNotice); notice.release(); }
 const vector = r.DynWinRtValue.createVector([r.DynWinRtValue.hstring('nested')], r.DynWinRtType.hstring());
+let retained;
+const objectsNotice = g.ObjectNoticeCreate((item, items) => { retained = [item, ...items]; });
+const callObjects = g.ObjectNoticeFromValue(objectsNotice);
+try { callObjects(vector, [vector, null]); }
+finally { g.releaseProjected(callObjects); objectsNotice.release(); }
+assert.equal(retained[2], null);
+for (const raw of retained.slice(0, 2)) {
+    assert.ok(raw instanceof r.DynWinRtValue && r.sameWinrtObject(raw, vector));
+    g.releaseProjected(raw);
+}
 const inner = g.ViewFactoryCreate(() => vector);
 const wrongInterface = g.ViewFactoryCreate(() => inner);
 const invokeWrong = g.ViewFactoryFromValue(wrongInterface);
@@ -1691,7 +1729,7 @@ finally { g.releaseProjected(invokeWrong); wrongInterface.release(); }
 const outer = g.ViewConsumerCreate(getView => {
     const view = getView();
     try { assert.equal(view.getAt(0), 'nested'); return view.size; }
-    finally { g.releaseProjected(view); }
+    finally { g.releaseProjected(view, getView); }
 });
 const invoke = g.ViewConsumerFromValue(outer);
 try { assert.equal(invoke(inner), 1); }
@@ -1823,8 +1861,10 @@ outerScope.dispose();
 assert.ok(returnedDef._obj.isNull());
 assert.ok(!capturedDef._obj.isNull());
 g.releaseProjected(capturedDef);
+apt.dispose();
 console.log(JSON.stringify({callbacks: 2}));
-"#).arg(&runtime).arg(&phased));
+"#).arg(&runtime).arg(&phased).arg(mode));
+    }
 }
 
 #[test]

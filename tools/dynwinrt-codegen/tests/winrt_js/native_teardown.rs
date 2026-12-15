@@ -65,6 +65,18 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     assert!(link.status.success(), "runtime link failed: {link:?}");
     fs::write(root.join("test.cjs"), include_str!("native_teardown.cjs")).unwrap();
     // Isolate native process teardown: an assertion before exit cannot catch a late crash.
+    for mode in ["0", "1"] {
+        let result = Command::new("node")
+            .current_dir(root)
+            .args(["test.cjs", "reverseArray", mode])
+            .output()
+            .expect("run reverse callback teardown child");
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "reverseArray({mode}): {result:?}"
+        );
+    }
     for scenario in [
         "stringMap",
         "uri",

@@ -385,7 +385,11 @@ are unsupported. Dispatch errors fail the native call; `takeError()` returns and
 clears the latest diagnostic, or `null` when there is none.
 
 In this low-level callback API, incoming reference values own retained native
-references. A callback that rejects an input without retaining it should release
+references. Forwarding the original native `args` array to a generated
+`descriptor.dispatch(slot, args)` transfers the original inputs in unchanged
+slots to the projection. Replaced inputs and values in caller-created arrays
+are borrowed, even on failure.
+A callback that rejects an input without retaining it should release
 that `DynWinRtValue`, including on a throwing path. Waiting for garbage collection
 can keep a delegate's event-loop resource alive. Conversely, a value deliberately
 retained before throwing stays valid until explicitly released or collected.

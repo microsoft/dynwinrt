@@ -535,16 +535,43 @@ fn invoke_callback(
   values: &[WinRTValue],
 ) -> napi::Result<Vec<WinRTValue>> {
   invoke_signature_callback(direct, "WinRT implementation", &[], |env| {
-    let js_values = values
-      .iter()
-      .cloned()
-      .map(DynWinRTValue::new)
-      .collect::<Vec<_>>();
     unsafe {
+      let js_values = values
+        .iter()
+        .cloned()
+        .map(|value| {
+          Unknown::from_napi_value(
+            env,
+            DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value))?,
+          )
+        })
+        .collect::<napi::Result<Vec<_>>>()?;
+      let args = Vec::<Unknown>::to_napi_value(env, js_values.clone())?;
+      // Low-level callbacks can replace a slot before forwarding to dispatch.
+      // Keep the original identities, not a second set of native references.
+      let delivered = Vec::<Unknown>::to_napi_value(env, js_values)?;
+      crate::napi_status(
+        "napi_object_freeze(WinRT implementation inputs)",
+        sys::napi_object_freeze(env, delivered),
+      )?;
+      let marker = sys::napi_property_descriptor {
+        utf8name: c"__dynwinrtOwnedImplementationArgs".as_ptr(),
+        name: ptr::null_mut(),
+        method: None,
+        getter: None,
+        setter: None,
+        value: delivered,
+        attributes: 0,
+        data: ptr::null_mut(),
+      };
+      crate::napi_status(
+        "napi_define_properties(WinRT implementation arguments)",
+        sys::napi_define_properties(env, args, 1, &marker),
+      )?;
       Ok(vec![
         u32::to_napi_value(env, interface_index as u32)?,
         u32::to_napi_value(env, vtable_index as u32)?,
-        Vec::<DynWinRTValue>::to_napi_value(env, js_values)?,
+        args,
       ])
     }
   })
