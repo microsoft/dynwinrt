@@ -62,41 +62,8 @@ fn every_as_interface_delegates_to_the_runtime_support_helper() {
     );
 
     let runtime = generate_runtime_support_module();
-    assert!(runtime.contains("class _RuntimeClassBase(_ProjectedBase):\n    def as_interface(self, interface_class):\n        return _dynwinrt_as_interface(self._obj, interface_class)"));
-    assert!(runtime.contains("class _InterfaceBase:") && runtime.contains("def as_interface(self, interface_class):\n        return _dynwinrt_as_interface(self._obj, interface_class)"));
-}
-
-#[test]
-fn as_interface_helper_changes_only_runtime_class_misuse() {
-    let runtime = generate_runtime_support_module();
-    let helper = runtime
-        .split_once("def _dynwinrt_as_interface(native, interface_class):\n")
-        .map(|(_, helper)| helper.split("\n\n\n").next().unwrap_or(helper))
-        .expect("as_interface helper");
-    // Only a generated runtime class without from_value raises TypeError.
-    let (guard, fallback) = helper
-        .split_once("        raise TypeError(")
-        .expect("runtime-class TypeError");
-    for expected in [
-        "isinstance(interface_class, type)",
-        "_dynwinrt_runtime_class_type",
-        "_dynwinrt_projectable_class_type",
-        "not hasattr(interface_class, 'from_value')",
-    ] {
-        assert!(guard.contains(expected), "missing {expected:?}:\n{helper}");
-    }
-    assert!(
-        fallback.contains("Use dynwinrt.project_as(obj, {name}) to cast to a runtime class."),
-        "{helper}"
-    );
-    // Every other target keeps the original from_value lookup and its errors.
-    assert!(
-        fallback
-            .trim_end()
-            .ends_with("return interface_class.from_value(native)"),
-        "{helper}"
-    );
-    assert_eq!(helper.matches("raise ").count(), 1, "{helper}");
+    assert!(runtime.contains("_RuntimeClassBase = _ctx._RuntimeClassBase"));
+    assert!(runtime.contains("_InterfaceBase = _ctx._InterfaceBase"));
 }
 
 /// A metadata struct whose declaration takes the helper's module name.

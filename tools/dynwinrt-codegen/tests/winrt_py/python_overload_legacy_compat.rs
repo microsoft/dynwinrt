@@ -738,20 +738,21 @@ with dw.RoApartment(1):
                 def _try_query_interface(self, _iid): raise controlled
             class OldValue:
                 pass
-            original = runtime.DynWinRTValue
+            from dynwinrt import _projection_v1
+            original = _projection_v1.DynWinRTValue
             try:
-                runtime.DynWinRTValue = FailingValue
+                _projection_v1.DynWinRTValue = FailingValue
                 assert rejects(
                     lambda: runtime._dynwinrt_can_cast(FailingValue(), info_iid), OSError
                 ) is controlled
-                runtime.DynWinRTValue = OldValue
+                _projection_v1.DynWinRTValue = OldValue
                 mismatch = rejects(
                     lambda: runtime._dynwinrt_can_cast(OldValue(), info_iid), RuntimeError
                 )
                 assert "matching dynwinrt runtime" in str(mismatch)
                 assert "regenerate all Python bindings" in str(mismatch)
             finally:
-                runtime.DynWinRTValue = original
+                _projection_v1.DynWinRTValue = original
 
             operation.release()
             assert operation.is_released()

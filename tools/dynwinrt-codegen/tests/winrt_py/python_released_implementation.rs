@@ -129,14 +129,7 @@ fn generated_implementation_results_reject_released_references() {
         "{generated}"
     );
     let runtime = python::generate_runtime_support_module();
-    assert!(
-        runtime.contains("    return raw if raw.is_null() else raw.cast(iid)\n"),
-        "{runtime}"
-    );
-    assert!(
-        !runtime.contains("null_value() if raw.is_null()"),
-        "{runtime}"
-    );
+    assert!(runtime.contains("_implementation_reference,"));
     if !runtime_available() {
         return;
     }

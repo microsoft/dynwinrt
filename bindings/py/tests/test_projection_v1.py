@@ -5,7 +5,6 @@ import ast
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
-import inspect
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,7 +16,7 @@ import pytest
 import dynwinrt
 
 
-def _isolated(script):
+def _isolated(script, *paths):
     subprocess.run(
         [
             sys.executable,
@@ -27,6 +26,7 @@ def _isolated(script):
             "-c",
             "import sys\nsys.path.insert(0, sys.argv[1])\n" + script,
             str(Path(dynwinrt.__file__).resolve().parent.parent),
+            *paths,
         ],
         check=True,
     )
@@ -168,88 +168,64 @@ def test_only_absent_tables_are_optional(tmp_path, monkeypatch):
         import_module("bad_table").ctx.classes()
 
 
-def _context_functions(tree):
-    dependencies = {
-        node.name: {ref.id for ref in ast.walk(node) if isinstance(ref, ast.Name)}
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-    }
-    roots = {"__package__"}
-    while new := {name for name, refs in dependencies.items() if refs & roots} - roots:
-        roots.update(new)
-    return roots - {"__package__"}
+def test_generated_cold_import(storage_sdk):
+    _isolated("""
+sys.path.insert(0, sys.argv[2])
+import storage_sdk
+assert "dynwinrt._projection_v1" not in sys.modules
+assert "storage_sdk._runtime_classes" not in sys.modules
+assert storage_sdk.Uri("https://example.com").host == "example.com"
+assert "dynwinrt._projection_v1" in sys.modules
+assert "asyncio" not in sys.modules
+""", Path(storage_sdk.__file__).parents[1])
 
 
-def _parameters(fn):
-    return [
-        (p.name, p.kind, p.default) for p in inspect.signature(fn).parameters.values()
-    ]
+@pytest.mark.parametrize("module", ["storage_sdk", "storage_sdk._runtime"])
+def test_generated_contract_precedes_support_import(storage_sdk, module):
+    _isolated("""
+import dynwinrt
+import importlib
+import types
+sys.path.insert(0, sys.argv[2])
+dynwinrt._contract.RUNTIME_CAPABILITIES -= {"projection-support-v1"}
+if sys.argv[3].endswith("._runtime"):
+    package = types.ModuleType("storage_sdk")
+    package.__path__ = [sys.argv[2] + "/storage_sdk"]
+    sys.modules["storage_sdk"] = package
+sys.modules["dynwinrt._projection_v1"] = None
+try:
+    importlib.import_module(sys.argv[3])
+except RuntimeError as error:
+    assert "missing required capabilities projection-support-v1" in str(error)
+else:
+    raise AssertionError("stale runtime accepted")
+""", Path(storage_sdk.__file__).parents[1], module)
 
 
-def test_embedded_runtime_parity_and_live_shim(storage_sdk, tmp_path, monkeypatch):
-    # Use the fully assembled runtime, including implementation.rs, not a sample
-    # of the names imported by the selected SDK classes.
-    embedded = import_module(f"{storage_sdk.__name__}._runtime")
-    runtime = Path(embedded.__file__)
-    tree = ast.parse(runtime.read_text(encoding="utf-8"))
-    bound = {name: name.removeprefix("_dynwinrt_") for name in _context_functions(tree)}
-    bound["_dynwinrt_runtime_classes"] = "classes"
-    bound.update({name: name for name in vars(embedded) if name.endswith("Base")})
-    names = {
-        node.name
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
-        and node.name != "_check_runtime_contract"
-    }
-    names.update(
-        name
-        for name in vars(embedded)
-        if name.startswith(("_dynwinrt_", "_implementation_", "_override_"))
-    )
-    names.update(
-        alias.asname or alias.name
-        for node in tree.body
-        if isinstance(node, ast.ImportFrom) and node.module != "__future__"
-        for alias in node.names
-    )
-    assert "_dynwinrt_string" in names
-    for file in runtime.parent.glob("*.py"):
+def test_generated_runtime_and_live_shim(storage_sdk, tmp_path, monkeypatch):
+    original = import_module(f"{storage_sdk.__name__}._runtime")
+    runtime = Path(original.__file__)
+    assert runtime.stat().st_size <= 4096
+    for file in runtime.parent.rglob("*.py"):
         for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
             if isinstance(node, ast.ImportFrom) and node.module == "_runtime":
-                names.update(alias.name for alias in node.names)
+                for alias in node.names:
+                    assert hasattr(original, alias.name), (file, alias.name)
 
-    package = tmp_path / "bound_sdk"
     shutil.copytree(
-        runtime.parent, package, ignore=shutil.ignore_patterns("__pycache__")
+        runtime.parent, tmp_path / "bound_sdk", ignore=shutil.ignore_patterns("__pycache__")
     )
-    shim = [
-        "from dynwinrt import _require_runtime_contract",
-        "_require_runtime_contract(1, 2, ('projection-support-v1',))",
-        "from dynwinrt._projection_v1 import bind_package",
-        "_ctx = bind_package(__package__)",
-    ]
-    for name in sorted(names):
-        shim.append(
-            f"{name} = _ctx.{bound[name]}"
-            if name in bound
-            else f"from dynwinrt._projection_v1 import {name}"
-        )
-    (package / "_runtime.py").write_text("\n".join(shim), encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     sdk = import_module("bound_sdk")
     projected = import_module("bound_sdk._runtime")
-    for name in names:
-        expected, actual = getattr(embedded, name), getattr(projected, name)
-        assert callable(expected) == callable(actual), name
-        if expected is actual or not callable(expected):
-            continue
-        assert _parameters(expected) == _parameters(actual), name
-        if inspect.isclass(expected):
-            for member, value in vars(expected).items():
-                if inspect.isfunction(value) or isinstance(value, classmethod):
-                    assert _parameters(getattr(expected, member)) == _parameters(
-                        getattr(actual, member)
-                    ), member
+    assert original._dynwinrt_runtime_classes() is not projected._dynwinrt_runtime_classes()
+    for package, shim in ((storage_sdk, original), (sdk, projected)):
+        entry = shim._dynwinrt_runtime_classes()["Windows.Foundation.Uri"]
+        assert shim._dynwinrt_symbol(*entry) is package.Uri
+        assert package.Uri.__mro__ == (
+            package.Uri, shim._RuntimeClassBase, shim._ProjectedBase, object
+        )
+        assert shim._ProjectedBase.__module__ == shim.__name__
 
     class Handler:
         def to_string(self):
@@ -263,15 +239,16 @@ def test_embedded_runtime_parity_and_live_shim(storage_sdk, tmp_path, monkeypatc
         uri = sdk.Uri("https://example.com/a")
         assert uri.host == "example.com"
         assert type(uri.combine_uri("b")) is sdk.Uri
-        assert not isinstance(uri, embedded._ProjectedBase)
-        assert (
-            type(
-                projected._dynwinrt_project_object(
-                    uri._obj.cast(uri._dynwinrt_default_iid)
-                )
-            )
-            is sdk.Uri
+        assert not isinstance(uri, original._ProjectedBase)
+        assert not isinstance(uri, storage_sdk.Uri)
+        assert projected._dynwinrt_project_object(
+            uri._obj.cast(uri._dynwinrt_default_iid)
+        ) is uri
+        other = original._dynwinrt_project_object(
+            uri._obj.cast(uri._dynwinrt_default_iid)
         )
+        assert type(other) is storage_sdk.Uri
+        assert not isinstance(other, projected._ProjectedBase)
         mapping = sdk.StringMap()
         mapping["key"] = "\ud800"
         assert mapping["key"] == "\ud800"

@@ -409,6 +409,7 @@ class _StubInnerModule(types.ModuleType):
         raise AttributeError(name)
 
 _stub = types.ModuleType("dynwinrt")
+enable_projection(_stub)
 _stub._require_runtime_contract = lambda *a, **kw: None
 _stub.DynWinRTType = types.SimpleNamespace(
     hstring=lambda: "hstring",
@@ -425,7 +426,6 @@ _stub.DynWinRTInterfacePlan = object
 _stub.DynWinRTImplementationMethod = object
 _stub.DynWinRTImplementation = object
 _stub.DynWinRTImplementationDescriptor = object
-_stub.DynWinRTImplementationHandle = object
 _stub.WinGUID = types.SimpleNamespace(parse=lambda s: s)
 _inner = _StubInnerModule("dynwinrt.dynwinrt")
 _inner._dynwinrt_array = _array_helper
@@ -522,7 +522,7 @@ print("stub-array-overload-ok")
     };
 
     let output = Command::new(&python)
-        .args(["-B", "-c", script])
+        .args(["-B", "-c", &common::with_projection_stub(script)])
         .env("PYTHONPATH", &fixture.0)
         .output()
         .expect("spawn python");

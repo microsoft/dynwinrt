@@ -153,40 +153,6 @@ _DynWinRTObjectInput = (
 )
 ";
 
-pub(super) const NATIVE_OBJECT_PROTOCOL_RUNTIME: &str = "
-
-class _DynWinRTObject(Protocol):
-    @property
-    def _obj(self) -> DynWinRTValue: ...
-
-
-class _WinRTBoxableValue(Protocol):
-    @property
-    def property_type(self) -> IntEnum: ...
-
-
-if TYPE_CHECKING or (isinstance(DynWinRTValue, type) and isinstance(WinGUID, type)):
-    _DynWinRTObjectReturn = DynWinRTValue | _DynWinRTObject | None
-    _DynWinRTObjectInput = (
-        DynWinRTValue
-        | _DynWinRTObject
-        | str
-        | bool
-        | UUID
-        | WinGUID
-        | datetime
-        | timedelta
-        | bytes
-        | bytearray
-        | memoryview
-        | _WinRTBoxableValue
-        | None
-    )
-else:
-    _DynWinRTObjectReturn = object
-    _DynWinRTObjectInput = object
-";
-
 pub(super) const MAPPING_INPUT_PROTOCOL: &str = "
 _MapKeyT = TypeVar('_MapKeyT')
 _MapKeyT_co = TypeVar('_MapKeyT_co', covariant=True)
