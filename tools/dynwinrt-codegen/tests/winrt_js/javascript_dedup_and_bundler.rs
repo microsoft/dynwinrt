@@ -192,13 +192,12 @@ fn js_implementation_helpers_are_deduplicated_and_within_size_budget() {
             !js.contains("function __implementation"),
             "{name}.js must not emit inline implementation helpers:\n{js}"
         );
-        // Single shared `impl` getter instead of per-helper boilerplate.
         assert!(
-            js.contains("const __get_impl = () => __load_lifetime().impl;"),
+            js.contains("const __rt = require('../../lifetime.js');"),
             "{name}.js:\n{js}"
         );
         assert!(js.contains("__impl.handler("), "{name}.js:\n{js}");
-        assert!(js.contains("(__get_impl()).implement("), "{name}.js:\n{js}");
+        assert!(js.contains("__rt.impl.implement("), "{name}.js:\n{js}");
     }
 
     for i in 0..10 {

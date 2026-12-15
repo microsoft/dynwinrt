@@ -62,7 +62,7 @@ fn javascript_projects_copied_ibuffer_conversions() {
     let dts = render_dts::render(&projected);
     assert!(
         js.contains(
-            "(__get_castProjectedValueOwned())(DynWinRtValue.fromBuffer(data), IID_IBuffer, 'IBuffer')"
+            "__rt.castProjectedValueOwned(DynWinRtValue.fromBuffer(data), IID_IBuffer, 'IBuffer')"
         ),
         "{js}"
     );

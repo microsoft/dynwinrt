@@ -295,7 +295,7 @@ fn assert_implementable(interface: &InterfaceMeta) {
         interface.implementation_metadata.diagnostics
     );
     let [js, dts, py, pyi] = generated(interface);
-    assert!(js.contains("(__get_impl()).implement("), "{js}");
+    assert!(js.contains("__rt.impl.implement("), "{js}");
     assert!(
         dts.contains("IProbeHandlers") && !dts.contains("handlers: never"),
         "{dts}"
@@ -322,7 +322,7 @@ fn assert_rejected(interface: &InterfaceMeta, diagnostic: &str) {
         assert!(output.contains(diagnostic), "{extension}: {output}");
         assert!(output.contains("class IProbe"), "{extension}: {output}");
     }
-    assert!(!js.contains("(__get_impl()).implement("));
+    assert!(!js.contains("__rt.impl.implement("));
     assert!(!py.contains("_ImplementableInterfaceBase"));
     assert!(py.contains("_UnsupportedInterfaceBase"));
     assert!(dts.contains("handlers: never"));
@@ -746,7 +746,7 @@ fn stock_winrt_scalar_out_and_array_signatures_remain_implementable() {
             interface.implementation_metadata.diagnostics
         );
         let [js, dts, py, pyi] = generated(&interface);
-        assert!(js.contains("(__get_impl()).implement("), "{js}");
+        assert!(js.contains("__rt.impl.implement("), "{js}");
         assert!(!dts.contains("handlers: never"), "{dts}");
         assert!(
             py.contains("_ImplementableInterfaceBase") && py.contains("_dynwinrt_impl_spec ="),

@@ -183,7 +183,7 @@ fn ireference_values_are_projected_as_native_nullable_values() {
         js.contains("if (v.isNull()) return null;")
             && js.contains("IReference_UInt32")
             && js.contains("return _ref.value;")
-            && js.contains("(__get_releaseProjected())(_ref)"),
+            && js.contains("__rt.releaseProjected(_ref)"),
         "JavaScript IReference getter must unbox nullable values and release the temporary wrapper:\n{js}"
     );
     assert!(js.contains(

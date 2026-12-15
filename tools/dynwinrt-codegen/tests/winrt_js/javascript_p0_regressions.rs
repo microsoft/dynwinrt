@@ -1999,7 +1999,7 @@ fn review_regressions_handle_scope_isolation_qi_overloads_and_multi_param_struct
     ));
     assert!(
         stringable_js.contains(
-            "(__get_impl()).implement(DynWinRtImplementationHandle, this, handlers, additional)"
+            "__rt.impl.implement(DynWinRtImplementationHandle, this, handlers, additional)"
         ),
         "{stringable_js}"
     );
