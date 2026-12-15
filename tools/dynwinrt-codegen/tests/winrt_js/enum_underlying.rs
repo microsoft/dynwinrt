@@ -395,15 +395,15 @@ fn flags_normalization_covers_references_vectors_and_maps() {
     assert!(js.contains("DynWinRtValue.enumValue("), "{js}");
     assert!(js.contains("_flagsU32(value)"), "{js}");
     assert!(
-        js.contains(".map(_i => DynWinRtValue.u32(_flagsU32(_i)))"),
+        js.contains(".map(_i => _own(DynWinRtValue.u32(_flagsU32(_i))))"),
         "{js}"
     );
     assert!(
-        js.contains(".map(_k => DynWinRtValue.u32(_flagsU32(_k)))"),
+        js.contains(".map(_k => _own(DynWinRtValue.u32(_flagsU32(_k))))"),
         "{js}"
     );
     assert!(
-        js.contains(".map(_v => DynWinRtValue.u32(_flagsU32(_v)))"),
+        js.contains(".map(_v => _own(DynWinRtValue.u32(_flagsU32(_v))))"),
         "{js}"
     );
     assert_eq!(js.matches("const _flagsU32 =").count(), 1, "{js}");

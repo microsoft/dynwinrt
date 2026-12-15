@@ -2006,6 +2006,64 @@ test.serial('Win32 IOCP owns buffers through completion, cancellation, EOF and c
   }
 })
 
+test.serial('Win32 IOCP cancel() immediately releases pre-start leases and capacity without start() or GC', async (t) => {
+  t.timeout(20000)
+  const path = join(process.cwd(), '__test__', `win32-iocp-cancel-prestart-${randomUUID()}.bin`)
+  writeFileSync(path, Buffer.from('prestart'))
+  t.teardown(() => unlinkSync(path))
+
+  // Pre-start cancel() on beginReadFile immediately clears file.busy and permits file.close().
+  const readFile = openFile(path)
+  try {
+    const op = DynWin32.beginReadFile(readFile, Buffer.alloc(8), 0n)
+    t.true(readFile.busy)
+    op.cancel()
+    t.false(readFile.busy)
+    // Repeated cancel is idempotent.
+    op.cancel()
+    readFile.close()
+    t.true(readFile.closed)
+    t.throws(() => op.start(() => {}), { message: /aborted/ })
+    t.throws(() => op.start(() => {}), { message: /aborted/ })
+  } finally {
+    readFile.close()
+  }
+
+  // Pre-start cancel() on beginWriteFile immediately clears file.busy and permits file.close().
+  const writeFile = openFile(path)
+  try {
+    const op = DynWin32.beginWriteFile(writeFile, Buffer.from('abcd'), 0n)
+    t.true(writeFile.busy)
+    op.cancel()
+    t.false(writeFile.busy)
+    writeFile.close()
+    t.true(writeFile.closed)
+    t.throws(() => op.start(() => {}), { message: /aborted/ })
+  } finally {
+    writeFile.close()
+  }
+
+  // Cancelling 1024 unstarted operations without calling start() or GC immediately releases all capacity permits.
+  const capFile = openFile(path)
+  try {
+    const pending = Array.from({ length: 1024 }, () => DynWin32.beginReadFile(capFile, Buffer.alloc(0)))
+    t.true(capFile.busy)
+    t.throws(() => DynWin32.beginReadFile(capFile, Buffer.alloc(0)), { message: /operation limit/ })
+    for (const operation of pending) {
+      operation.cancel()
+    }
+    t.false(capFile.busy)
+    const fresh = Buffer.alloc(8)
+    t.is(await start(DynWin32.beginReadFile(capFile, fresh, 0n)), 8)
+    t.is(fresh.toString(), 'prestart')
+    t.throws(() => pending[0].start(() => {}), { message: /aborted/ })
+    capFile.close()
+    t.true(capFile.closed)
+  } finally {
+    capFile.close()
+  }
+})
+
 test.serial('Win32 IOCP submission errors release reservations and leave resources usable', async (t) => {
   t.timeout(20000)
   const event = createEvent()
