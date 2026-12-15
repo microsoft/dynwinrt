@@ -1,7 +1,7 @@
 'use strict';
 const runtime = require('@microsoft/dynwinrt');
 const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');
-const support = createWinrtSupport(runtime, 1, []);
+const support = createWinrtSupport(runtime, 1, ["arrays","implementations"]);
 exports.assertSyncCallback = support.assertSyncCallback;
 exports.defineSymbolDispose = support.defineSymbolDispose;
 exports.trackProjectedValue = support.trackProjectedValue;

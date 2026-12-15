@@ -2074,6 +2074,73 @@ void [syncVal, asyncVal, thenableVal, manualScope, errCode, errCode2, _rtValue, 
 }
 
 #[test]
+fn incremental_runtime_import_must_match_before_publishing() {
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    fn snapshot(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files.extend(snapshot(&path));
+            } else {
+                files.insert(path.clone(), fs::read(path).unwrap());
+            }
+        }
+        files
+    }
+    for custom in [false, true] {
+        let tmp = support::TempDir::new("runtime-import");
+        let out = tmp.path().join("generated");
+        let generate = |class: &str, custom| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+            cmd.args(["generate", "--winmd"])
+                .arg(&sdk)
+                .args(["--class-name", class, "--output"])
+                .arg(&out);
+            if custom {
+                cmd.args(["--import-name", "./runtime.js"]);
+            }
+            cmd.output().unwrap()
+        };
+        let first = generate("Windows.Foundation.DeferralCompletedHandler", custom);
+        assert!(first.status.success(), "{first:?}");
+        let stamp = out.join(".dynwinrt-js-types");
+        let mut inventory: serde_json::Value =
+            serde_json::from_slice(&fs::read(&stamp).unwrap()).unwrap();
+        assert_eq!(
+            inventory["runtime_import"],
+            if custom {
+                "./runtime.js"
+            } else {
+                "@microsoft/dynwinrt"
+            }
+        );
+        for legacy in [false, true] {
+            if legacy {
+                inventory.as_object_mut().unwrap().remove("runtime_import");
+                fs::write(&stamp, inventory.to_string()).unwrap();
+            }
+            let before = snapshot(&out);
+            let mismatch = generate("Windows.Foundation.Uri", !custom);
+            assert!(!mismatch.status.success());
+            assert!(String::from_utf8_lossy(&mismatch.stderr).contains("--import-name"));
+            assert_eq!(before, snapshot(&out));
+        }
+        let matched = generate("Windows.Foundation.Uri", custom);
+        assert!(matched.status.success(), "{matched:?}");
+        if !custom {
+            let js = fs::read_to_string(out.join("lifetime.js")).unwrap();
+            assert!(
+                js.contains(r#"["arrays","delegates","implementations"]"#),
+                "{js}"
+            );
+        }
+    }
+}
+
+#[test]
 fn standard_shims_isolate_packages_and_check_native_capabilities() {
     let Some(sdk) = support::resolve_windows_winmd() else {
         return;
@@ -2083,6 +2150,8 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
     for (dir, format, classes) in [
         ("a", "cjs", "Windows.Foundation.Uri"),
         ("b", "esm", "Windows.Foundation.Uri"),
+        ("property", "cjs", "Windows.Foundation.IPropertyValue"),
+        ("property-esm", "esm", "Windows.Foundation.IPropertyValue"),
         ("async", "cjs", "Windows.Storage.StorageFile"),
     ] {
         let out = root.join(dir);
@@ -2103,11 +2172,15 @@ fn standard_shims_isolate_packages_and_check_native_capabilities() {
         let js = fs::read_to_string(out.join("lifetime.js")).unwrap();
         assert!(js.len() < 4096 && !js.contains("WINRT_SUPPORT_VERSION"));
         assert_eq!(js.matches("createWinrtSupport(runtime, 1, ").count(), 1);
-        if dir == "async" {
-            assert!(js.contains(r#"["async","delegates","progress"]"#), "{js}");
-        } else {
-            assert!(js.contains("createWinrtSupport(runtime, 1, []);"));
-        }
+        let expected = match dir {
+            "async" => r#"["arrays","async","delegates","implementations","progress","structs"]"#,
+            "property" | "property-esm" => r#"["arrays","implementations","structs"]"#,
+            _ => r#"["arrays","implementations"]"#,
+        };
+        assert!(
+            js.contains(&format!("createWinrtSupport(runtime, 1, {expected});")),
+            "{js}"
+        );
         assert_eq!(
             fs::read_to_string(out.join("lifetime.d.ts")).unwrap(),
             dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_DTS
@@ -2130,15 +2203,27 @@ fs.mkdirSync(pkg, {recursive:true});
 fs.copyFileSync(src + '/package.json', pkg + '/package.json');
 // SEA packaging omits all ESM facades.
 fs.cpSync(src + '/dist', pkg + '/dist', {recursive:true, filter: path => !path.endsWith('.mjs')});
+const runtime = require('@microsoft/dynwinrt');
+const entry = require.cache[require.resolve('@microsoft/dynwinrt')];
+for (const [pkg, name, method, instance] of [
+  ['a', 'DynWinRtType', 'arrayType', false],
+  ['a', 'DynWinRtMethodSig', 'addOutFill', true],
+  ['property', 'DynWinRtStruct', 'release', true],
+  ['property', 'DynWinRtValue', 'asStruct', true],
+  ['property', 'DynWinRtInterfacePlan', 'create', false],
+  ['property', 'DynWinRtImplementation', 'create', false],
+  ['async', 'DynWinRtValue', 'onProgress', true],
+]) {
+  class Incomplete extends runtime[name] {}
+  Object.defineProperty(instance ? Incomplete.prototype : Incomplete, method, {value: undefined});
+  entry.exports = {...runtime, [name]: Incomplete};
+  assert.throws(() => require(`./${pkg}/lifetime.js`), e => e.message.includes(`${name}.${instance ? 'prototype.' : ''}${method}`));
+}
+entry.exports = runtime;
 const a = require('./a/lifetime.js');
 assert.equal(Object.keys(a).length, 43);
 assert.equal(require('./a/lifetime.js'), a);
-const runtime = require('@microsoft/dynwinrt');
-const entry = require.cache[require.resolve('@microsoft/dynwinrt')];
-entry.exports = {...runtime, DynWinRtValue: class extends runtime.DynWinRtValue {}};
-Object.defineProperty(entry.exports.DynWinRtValue.prototype, 'onProgress', {value: undefined});
-assert.throws(() => require('./async/lifetime.js'), /lacks DynWinRtValue.prototype.onProgress/);
-entry.exports = runtime;
+require('./property/lifetime.js');
 require('./async/lifetime.js');
 fs.copyFileSync(src + '/dist/winrt-support-v1.mjs', pkg + '/dist/winrt-support-v1.mjs');
 import('./b/lifetime.js').then(b => {

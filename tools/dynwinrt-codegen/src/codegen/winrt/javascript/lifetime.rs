@@ -2068,6 +2068,13 @@ impl SupportCapabilities {
                 return;
             }
             let capability = match ident {
+                "arrayType" | "addOutFill" | "asArray" => "arrays",
+                "structType" | "asStruct" => "structs",
+                "create" if before.ends_with("DynWinRtStruct.") => "structs",
+                "implement" if after.starts_with("(DynWinRtImplementationHandle,") => {
+                    "implementations"
+                }
+                _ if before.ends_with("DynWinRtArray.") => "arrays",
                 "reqArrays" if after.starts_with("(DynWinRtValue)") => "delegate-arrays",
                 "reqStructs" if after.starts_with("(DynWinRtStruct)") => "delegate-structs",
                 "delegate" if after.starts_with("(WinGuid.parse(") => "delegates",
@@ -2090,7 +2097,15 @@ impl SupportCapabilities {
 
     pub fn shim(&self, format: JavaScriptModuleFormat) -> String {
         use std::fmt::Write;
-        let capabilities = serde_json::to_string(&self.0).unwrap();
+        // The v1 managed handoff checks already include the forward contracts.
+        let mut required = self.0.clone();
+        if required.contains("delegate-arrays") {
+            required.remove("arrays");
+        }
+        if required.contains("delegate-structs") {
+            required.remove("structs");
+        }
+        let capabilities = serde_json::to_string(&required).unwrap();
         let mut js = match format {
             JavaScriptModuleFormat::Cjs => String::from(
                 "'use strict';\n\

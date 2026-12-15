@@ -124,12 +124,36 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
       case 'array-release':
         check('DynWinRtArray', ['release'])
         break
+      case 'arrays':
       case 'delegate-arrays':
-        check('DynWinRtValue', ['arrayValues', 'asArray'])
-        check('DynWinRtArray', ['toValue', 'toValues'], ['fromObjectValues'])
+        if (capability === 'delegate-arrays') check('DynWinRtValue', ['arrayValues'])
+        check('DynWinRtValue', ['asArray'])
+        check(
+          'DynWinRtArray',
+          ['toValue', 'toValues', 'toBuffer', 'toStringVec'],
+          ['fromObjectValues', 'fromStringValues', 'fromHresultValues', 'fromU8Values'],
+        )
+        for (const element of ['I8', 'I16', 'U16', 'I32', 'U32', 'I64', 'U64', 'F32', 'F64']) {
+          check('DynWinRtArray', [`to${element}Vec`], [`from${element}Values`])
+        }
+        for (const typed of [
+          'Int8',
+          'Uint8',
+          'Int16',
+          'Uint16',
+          'Int32',
+          'Uint32',
+          'BigInt64',
+          'BigUint64',
+          'Float32',
+          'Float64',
+        ]) {
+          check('DynWinRtArray', [], [`from${typed}Array`])
+        }
         check('DynWinRtType', [], ['arrayType'])
         check('DynWinRtMethodSig', ['addOutFill'])
         break
+      case 'structs':
       case 'delegate-structs':
         check('DynWinRtValue', ['asStruct'])
         check('DynWinRtStruct', ['release', 'toValue'], ['create'])
@@ -152,6 +176,19 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
           check('DynWinRtStruct', [`get${field}`, `set${field}`])
         }
         check('DynWinRtType', [], ['structType'])
+        break
+      case 'implementations':
+        check('DynWinRtInterfacePlan', [], ['create'])
+        for (const name of ['DynWinRtImplementation', 'DynWinRtImplementationHandle']) {
+          check(name, ['toValue', 'release', 'disconnect', 'dispose', 'takeError'], ['create'])
+          // Accessing these getters on the prototype would invoke them without an owner.
+          for (const key of name === 'DynWinRtImplementation' ? ['isClosed'] : ['isClosed', 'value']) {
+            let proto = runtime[name].prototype
+            while (proto && !Object.hasOwn(proto, key)) proto = Object.getPrototypeOf(proto)
+            if (!proto || typeof Object.getOwnPropertyDescriptor(proto, key).get !== 'function')
+              mismatch(`native addon lacks ${name}.prototype.${key}`)
+          }
+        }
         break
       case 'delegates':
         if (typeof runtime.sameWinrtObject !== 'function') mismatch('runtime lacks sameWinrtObject()')

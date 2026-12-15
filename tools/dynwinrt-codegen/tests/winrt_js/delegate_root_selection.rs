@@ -1393,7 +1393,9 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
         if language == "js" {
             let shim = fs::read_to_string(output.join("lifetime.js")).unwrap();
             assert!(
-                shim.contains(r#"["delegate-arrays","delegate-structs","delegates"]"#),
+                shim.contains(
+                    r#"["delegate-arrays","delegate-structs","delegates","implementations"]"#
+                ),
                 "{shim}"
             );
         }

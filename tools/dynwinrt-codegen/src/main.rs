@@ -2408,6 +2408,22 @@ fn generate_for_types_with_structs_session_view(
         (JavaScriptTypeInventory::default(), BTreeMap::new())
     };
     if lang != "py" && output.is_file(JAVASCRIPT_TYPE_INVENTORY) {
+        let same_runtime = match previous_javascript_inventory.runtime_import.as_deref() {
+            Some(previous) => previous == runtime_import_name,
+            // Older inventories have no import stamp. Verify their generated re-export
+            // rather than assuming that they used the standard runtime.
+            None => output
+                .read_to_string("_runtime.d.ts")
+                .is_ok_and(|declaration| {
+                    declaration == package::render_winrt_runtime_dts(runtime_import_name)
+                }),
+        };
+        if !same_runtime {
+            return Err(format!(
+                "Existing JavaScript bindings in '{}' do not match requested --import-name {runtime_import_name:?}. Use the original --import-name or clean the output directory and regenerate.",
+                output.logical_root().display()
+            ));
+        }
         if previous_javascript_inventory.module_format != module_format {
             return Err(format!(
                 "Existing JavaScript bindings in '{}' use --module-format {}, which conflicts \
@@ -2867,6 +2883,7 @@ fn generate_for_types_with_structs_session_view(
                 &emitted_records,
                 module_format,
                 runtime_classes_mode,
+                context.runtime_import_name(),
             )?;
             write_runtime_classes_module_view(output, context, &emitted_records)?;
             write_js_barrel_and_manifest_with_runtime_view(
@@ -3078,6 +3095,7 @@ const JAVASCRIPT_TYPE_INVENTORY_VERSION: u32 = 1;
 #[derive(Debug, Default, Deserialize, Serialize)]
 struct JavaScriptTypeInventory {
     version: u32,
+    runtime_import: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "javascript::JavaScriptModuleFormat::is_default"
@@ -4124,9 +4142,11 @@ fn write_javascript_type_inventory_view(
     records: &[javascript::JavaScriptTypeLayoutRecord],
     module_format: javascript::JavaScriptModuleFormat,
     runtime_classes: javascript::JavaScriptRuntimeClassesMode,
+    runtime_import: &str,
 ) -> Result<(), String> {
     let inventory = JavaScriptTypeInventory {
         version: JAVASCRIPT_TYPE_INVENTORY_VERSION,
+        runtime_import: Some(runtime_import.to_owned()),
         module_format,
         runtime_classes,
         records: records.to_vec(),
@@ -9402,6 +9422,7 @@ mod tests {
             records,
             javascript::JavaScriptModuleFormat::Cjs,
             javascript::JavaScriptRuntimeClassesMode::Eager,
+            "@microsoft/dynwinrt",
         )
     }
 
