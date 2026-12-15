@@ -102,6 +102,18 @@ fn build_collection_projection_fixture() -> Vec<u8> {
             closed(COLLECTIONS, "IMap`2", vec![Type::String, Type::String]),
         ),
         (
+            "ObjectMap",
+            closed(COLLECTIONS, "IMap`2", vec![Type::String, Type::Object]),
+        ),
+        (
+            "ObjectMapView",
+            closed(COLLECTIONS, "IMapView`2", vec![Type::String, Type::Object]),
+        ),
+        (
+            "ObjectVector",
+            closed(COLLECTIONS, "IVector`1", vec![Type::Object]),
+        ),
+        (
             "RefIntMap",
             closed(COLLECTIONS, "IMap`2", vec![ref_i32.clone(), Type::I32]),
         ),
@@ -120,6 +132,10 @@ fn build_collection_projection_fixture() -> Vec<u8> {
         (
             "UInt32Vector",
             closed(COLLECTIONS, "IVector`1", vec![Type::U32]),
+        ),
+        (
+            "RefUInt32Vector",
+            closed(COLLECTIONS, "IVector`1", vec![ref_u32.clone()]),
         ),
         (
             "RefUInt32VectorView",
@@ -193,7 +209,7 @@ fn python_and_js_collection_projection_and_ireference_keys_e2e() {
     fs::write(&fixture_winmd, build_collection_projection_fixture()).unwrap();
 
     let combined_winmd = format!("{};{}", fixture_winmd.display(), windows_winmd.display());
-    let class_list = "Tests.ICollectionProjectionProbe,Windows.Foundation.Collections.StringMap,Windows.Data.Json.JsonArray,Windows.Data.Json.JsonValue,Windows.ApplicationModel.Payments.PaymentAddress,Windows.System.Diagnostics.TraceReporting.PlatformDiagnosticActions,Windows.Foundation.Uri";
+    let class_list = "Tests.ICollectionProjectionProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Collections.PropertySet,Windows.Data.Json.JsonArray,Windows.Data.Json.JsonValue,Windows.ApplicationModel.Payments.PaymentAddress,Windows.System.Diagnostics.TraceReporting.PlatformDiagnosticActions,Windows.Foundation.Uri";
 
     // Generate Python package
     let py_out = dir.path().join("py_pkg");
@@ -263,12 +279,16 @@ from uuid import UUID
 from py_pkg import (
     ICollectionProjectionProbe,
     IMap_IReference_Int32_Int32,
+    IMap_String_Object,
     IMap_String_String,
+    IVector_IReference_UInt32,
+    IVector_Object,
     IVector_String,
     IVector_UInt32,
     PaymentAddress,
     PlatformDiagnosticActions,
     PlatformDiagnosticEscalationType,
+    PropertySet,
     StringMap,
 )
 
@@ -282,17 +302,33 @@ def check_types(probe: ICollectionProjectionProbe) -> None:
     assert view is not None
     probe.take_map_view(view)
     probe.take_map_view(StringMap())
+    om1 = IMap_String_Object.create(m)
+    om2 = IMap_String_Object.create(view)
+    om3 = IMap_String_Object.create(StringMap())
+    om4 = IMap_String_Object.create(PropertySet())
+    probe.take_object_map_view(om1)
+    probe.take_object_map_view(om2)
+    probe.take_object_map_view(om3)
+    probe.take_object_map_view(om4)
+    probe.take_object_map_view(m)
+    probe.take_object_map_view(view)
     v = IVector_String.create(["x", "y"])
     v2 = IVector_String.create(v)
     v_view = v2.get_view()
     assert v_view is not None
     v3 = IVector_String.create(v_view)
+    ov = IVector_Object.create(v)
+    probe.take_object_vector(ov)
     probe.take_string_vector_view(["x"])
     probe.take_string_vector_view(v3)
     probe.take_string_vector_view(v_view)
     u = IVector_UInt32.create([5, 6])
     u_view = u.get_view()
     assert u_view is not None
+    ru = IVector_IReference_UInt32.create(u)
+    ru_from_view = IVector_IReference_UInt32.create(u_view)
+    probe.take_ref_uint32_vector(ru)
+    probe.take_ref_uint32_vector(ru_from_view)
     probe.take_ref_uint32_vector_view(u_view)
 
     # Nullable-key map creation, copying, get_view(), and IMap/IMapView parameter passing
@@ -487,11 +523,15 @@ export function check(probe: ICollectionProjectionProbe): void {
 from types import MappingProxyType
 from uuid import UUID
 import dynwinrt
-from dynwinrt import DynWinRTArray, DynWinRTValue, RoApartment, release_projected
+from dynwinrt import DynWinRTArray, DynWinRTValue, RoApartment, release_projected, unbox_object
+from dynwinrt.dynwinrt import _WinRTMutableMappingMixin
 import py_pkg
 from py_pkg import (
     ICollectionProjectionProbe,
+    IMap_String_Object,
     IMap_String_String,
+    IVector_IReference_UInt32,
+    IVector_Object,
     IVector_String,
     IVector_UInt32,
     IVector_UInt8,
@@ -500,6 +540,7 @@ from py_pkg import (
     PaymentAddress,
     PlatformDiagnosticActions,
     PlatformDiagnosticEscalationType,
+    PropertySet,
     StringMap,
     Uri,
 )
@@ -626,6 +667,24 @@ with RoApartment(1):
                 received.append(("map_view", (value._obj.identity_raw(), dict(value), value.has_key('x\ud800y'), value.lookup('x\ud800y') if value.has_key('x\ud800y') else None, value.lookup('x\ufffdy') if value.has_key('x\ufffdy') else None)))
         def take_mutable_map(self, value):
             received.append(("mutable_map", None if value is None else dict(value)))
+        def take_object_map(self, value):
+            received.append(("object_map", None if value is None else len(value)))
+        def take_object_map_view(self, value):
+            if value is None:
+                received.append(("object_map_view", None))
+            else:
+                received.append((
+                    "object_map_view",
+                    (
+                        len(value),
+                        value.has_key("a\ud800b"),
+                        value.has_key("a\ufffdb"),
+                        unbox_object(value.lookup("a\ud800b")) if value.has_key("a\ud800b") else None,
+                        unbox_object(value.lookup("a\ufffdb")) if value.has_key("a\ufffdb") else None,
+                    ),
+                ))
+        def take_object_vector(self, value):
+            received.append(("object_vec", None if value is None else len(value)))
         def take_ref_int_map(self, value):
             received.append(("ref_int_map", None if value is None else dict(value)))
         def take_ref_int_map_view(self, value):
@@ -636,6 +695,8 @@ with RoApartment(1):
             received.append(("ref_int_vec", None if value is None else list(value)))
         def take_uint32_vector(self, value):
             received.append(("u32_vec", None if value is None else list(value)))
+        def take_ref_uint32_vector(self, value):
+            received.append(("ref_u32_vec", None if value is None else list(value)))
         def take_ref_uint32_vector_view(self, value):
             if value is None:
                 received.append(("ref_u32_vec_view", None))
@@ -700,6 +761,8 @@ with RoApartment(1):
         probe.take_ref_uint32_vector_view(u32_vec.get_view())
         assert received[-1][1][1] == [5, 6]
         assert received[-1][1][2] is False, "mismatched fallback IVectorView must not QI to IVector"
+        assert list(IVector_IReference_UInt32.create(u32_vec)) == [5, 6]
+        assert list(IVector_IReference_UInt32.create(u32_vec.get_view())) == [5, 6]
         probe.take_string_vector_view(["plain", "list"])
         assert received[-1][1][1] == ["plain", "list"]
         assert received[-1][1][2] is False, "plain list -> IVectorView must not QI to IVector"
@@ -738,6 +801,107 @@ with RoApartment(1):
             assert received[-1][1][2] is True
             assert received[-1][1][3] == "original"
             assert received[-1][1][4] == "replacement"
+
+        # Cross-value-type native map copies (IMap<String, String> / IMapView / StringMap -> IMap<String, Object> / IMapView<String, Object>)
+        ak, ar = "a\ud800b", "a\ufffdb"
+        cross_src = IMap_String_String.create({ak: "one", ar: "two"})
+        cross_sm = StringMap()
+        cross_sm[ak] = "one"
+        cross_sm[ar] = "two"
+        for src_coll in (cross_src, cross_src.get_view(), cross_sm):
+            obj_copy = IMap_String_Object.create(src_coll)
+            assert len(obj_copy) == 2
+            assert obj_copy.has_key(ak) is True
+            assert obj_copy.has_key(ar) is True
+            assert unbox_object(obj_copy.lookup(ak)) == "one"
+            assert unbox_object(obj_copy.lookup(ar)) == "two"
+
+            probe.take_object_map_view(src_coll)
+            assert received[-1] == ("object_map_view", (2, True, True, "one", "two"))
+
+        # Lone surrogate WITHOUT collision must NOT be silently renamed to U+FFFD!
+        solo_src = IMap_String_String.create({ak: "only"})
+        solo_sm = StringMap()
+        solo_sm[ak] = "only"
+        for solo_coll in (solo_src, solo_src.get_view(), solo_sm):
+            solo_copy = IMap_String_Object.create(solo_coll)
+            assert len(solo_copy) == 1
+            assert solo_copy.has_key(ak) is True
+            assert solo_copy.has_key(ar) is False
+            assert unbox_object(solo_copy.lookup(ak)) == "only"
+
+            probe.take_object_map_view(solo_coll)
+            assert received[-1] == ("object_map_view", (1, True, False, "only", None))
+
+        # PropertySet (IMap<String, Object> with _collection_obj) preserves lone-surrogate keys
+        ps = PropertySet()
+        ps[ak] = "one"
+        ps[ar] = "two"
+        ps_copy = IMap_String_Object.create(ps)
+        assert len(ps_copy) == 2
+        assert ps_copy.has_key(ak) and unbox_object(ps_copy.lookup(ak)) == "one"
+        assert ps_copy.has_key(ar) and unbox_object(ps_copy.lookup(ar)) == "two"
+
+        # Iterating native map keys into IVector_String / replace_all also preserves lone surrogates
+        keys_vec = IVector_String.create(cross_src)
+        assert keys_vec.index_of(ak)[1] is True
+        assert keys_vec.index_of(ar)[1] is True
+        keys_arr_dst = IVector_String.create([])
+        keys_arr_dst.replace_all(cross_src)
+        assert keys_arr_dst.index_of(ak)[1] is True
+        assert keys_arr_dst.index_of(ar)[1] is True
+
+        # Cross-type VALUE or ELEMENT containing an unpaired UTF-16 surrogate must fail closed with UnicodeEncodeError!
+        bad_val_map = IMap_String_String.create({"ok": ak})
+        for bad_source in (bad_val_map, bad_val_map.get_view()):
+            try:
+                IMap_String_Object.create(bad_source)
+                raise AssertionError("expected UnicodeEncodeError for lone surrogate value in String->Object map copy")
+            except UnicodeEncodeError:
+                pass
+            try:
+                probe.take_object_map_view(bad_source)
+                raise AssertionError("expected UnicodeEncodeError for lone surrogate value in String->Object map view")
+            except UnicodeEncodeError:
+                pass
+
+        bad_str_vec = IVector_String.create([ak])
+        for bad_vec_src in (bad_str_vec, bad_str_vec.get_view()):
+            try:
+                IVector_Object.create(bad_vec_src)
+                raise AssertionError("expected UnicodeEncodeError for lone surrogate in IVector_Object.create(IVector_String)")
+            except UnicodeEncodeError:
+                pass
+            try:
+                IVector_Object.create([]).replace_all(bad_vec_src)
+                raise AssertionError("expected UnicodeEncodeError for lone surrogate in IVector_Object.replace_all(IVector_String)")
+            except UnicodeEncodeError:
+                pass
+
+        # Preview.25-style native map wrapper without _dynwinrt_collection_types must fail closed with E_NOINTERFACE
+        class LegacyNativeMap(_WinRTMutableMappingMixin):
+            def __init__(self, inner):
+                self._obj = inner._obj
+                self._inner = inner
+            @property
+            def size(self):
+                return self._inner.size
+            def has_key(self, key):
+                return self._inner.has_key(key)
+            def lookup(self, key):
+                return self._inner.lookup(key)
+            def _iter_pairs(self):
+                return self._inner._iter_pairs()
+            def insert(self, key, value):
+                return self._inner.insert(key, value)
+            def remove(self, key):
+                return self._inner.remove(key)
+
+        try:
+            IMap_String_Object.create(LegacyNativeMap(cross_src))
+            raise AssertionError("expected E_NOINTERFACE for legacy native map without _dynwinrt_collection_types")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
 
         surr_vec = IVector_String.create([k_surr, k_repl])
         for copied_vec in (

@@ -35,6 +35,9 @@ class IIterable_IKeyValuePair_String_String(_WinRTIterableMixin, _UnsupportedInt
     _dynwinrt_interface_reg = _dynwinrt_lazy_reg(_get_IIterable_IKeyValuePair_String_String)
     _dynwinrt_interface_method = staticmethod(_m_IIterable_IKeyValuePair_String_String)
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IIterable_IKeyValuePair_String_String cannot be implemented: generic interface implementations are not supported"
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()]),)
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
         return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')(value))((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj(self._obj))

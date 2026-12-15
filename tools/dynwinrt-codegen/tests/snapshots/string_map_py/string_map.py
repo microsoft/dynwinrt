@@ -111,6 +111,9 @@ class StringMap(_WinRTMutableMappingMixin, _RuntimeClassBase):
     _dynwinrt_full_name = 'Windows.Foundation.Collections.StringMap'
     _dynwinrt_default_iid = IID_IMap_String_String
     _dynwinrt_map_dispatch = (IID_IMap_String_String, '_obj')
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.hstring(), DynWinRTType.hstring())
     def __new__(cls, *args, **kwargs):
         if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
             return super().__new__(cls, args[0])
@@ -201,6 +204,9 @@ class IIterable_IKeyValuePair_String_String(_WinRTIterableMixin, _InterfaceBase)
     _dynwinrt_interface_type = True
     _dynwinrt_full_name = 'Windows.Foundation.Collections.IIterable_IKeyValuePair_String_String'
     _dynwinrt_interface_iid = IID_IIterable_IKeyValuePair_String_String
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.parameterized(WinGUID.parse('02b51929-c1c4-4a7e-8940-0312b5c18500'), [DynWinRTType.hstring(), DynWinRTType.hstring()]),)
 
     def first(self) -> Iterator[IKeyValuePair_String_String | None] | None:
         return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_key_value_pair_string_string', 'IIterator_IKeyValuePair_String_String')(value))((_s_IIterable_IKeyValuePair_String_String[6] or _m_IIterable_IKeyValuePair_String_String(6)).get_obj(self._obj))

@@ -245,6 +245,34 @@ impl TypeHandle {
         Ok(normalized)
     }
 
+    /// If this type is `Windows.Foundation.IReference<T>`, returns `T`.
+    pub fn ireference_inner_type(&self) -> Option<TypeHandle> {
+        let TypeKind::Parameterized(idx) = self.kind else {
+            return None;
+        };
+        let (generic_def, args) = self.table.get_parameterized(idx);
+        let piid = match generic_def {
+            TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => piid,
+            _ => return None,
+        };
+        if piid == IREFERENCE && args.len() == 1 {
+            Some(TypeHandle {
+                table: Arc::clone(&self.table),
+                kind: args[0],
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the registered WinRT struct full name when this handle is a struct.
+    pub fn struct_name(&self) -> Option<String> {
+        match self.kind {
+            TypeKind::Struct(idx) => Some(self.table.get_struct_name_and_fields(idx).0),
+            _ => None,
+        }
+    }
+
     /// Reverse-lookup an enum member name from its i32 value.
     /// Returns None if not an Enum type or no member matches.
     pub fn enum_member_name(&self, value: i32) -> Option<String> {

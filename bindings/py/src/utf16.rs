@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::ptr;
 
-use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::{PyOverflowError, PyUnicodeEncodeError};
 use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyString;
@@ -86,6 +86,109 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
     // Safety: both `PyUnicode_FromKindAndData` and `PyUnicode_DecodeUTF16`
     // always produce a `str` (`PyUnicodeObject`).
     Ok(unsafe { obj.cast_into_unchecked::<PyString>() })
+}
+
+/// Return the UTF-16 code-unit index of the first unpaired surrogate in `wide`,
+/// or `None` when `wide` is well-formed UTF-16.
+pub(crate) fn first_unpaired_surrogate(wide: &[u16]) -> Option<usize> {
+    let mut i = 0;
+    while i < wide.len() {
+        let unit = wide[i];
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if i + 1 < wide.len() && (0xDC00..=0xDFFF).contains(&wide[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return Some(i);
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn wide_to_py_str_preserving_surrogates<'py>(
+    py: Python<'py>,
+    wide: &[u16],
+) -> PyResult<Bound<'py, PyString>> {
+    let mut codepoints = Vec::<u32>::with_capacity(wide.len());
+    let mut i = 0;
+    while i < wide.len() {
+        let unit = wide[i];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && i + 1 < wide.len()
+            && (0xDC00..=0xDFFF).contains(&wide[i + 1])
+        {
+            let hi = u32::from(unit - 0xD800);
+            let lo = u32::from(wide[i + 1] - 0xDC00);
+            codepoints.push(0x10000 + ((hi << 10) | lo));
+            i += 2;
+        } else {
+            codepoints.push(u32::from(unit));
+            i += 1;
+        }
+    }
+    let len = isize::try_from(codepoints.len())
+        .map_err(|_| PyOverflowError::new_err("HSTRING length exceeds CPython Py_ssize_t"))?;
+    let raw = unsafe {
+        ffi::PyUnicode_FromKindAndData(
+            ffi::PyUnicode_4BYTE_KIND as c_int,
+            codepoints.as_ptr().cast::<c_void>(),
+            len,
+        )
+    };
+    if raw.is_null() {
+        return Err(PyErr::fetch(py));
+    }
+    let obj = unsafe { Bound::from_owned_ptr(py, raw) };
+    Ok(unsafe { obj.cast_into_unchecked::<PyString>() })
+}
+
+/// Convert a WinRT `HSTRING` into a Python `str`, failing closed with
+/// `UnicodeEncodeError` if it contains any unpaired UTF-16 surrogate.
+pub(crate) fn hstring_to_py_str_strict<'py>(
+    py: Python<'py>,
+    hs: &HSTRING,
+) -> PyResult<Bound<'py, PyString>> {
+    wide_to_py_str_strict(py, hs)
+}
+
+pub(crate) fn wide_to_py_str_strict<'py>(
+    py: Python<'py>,
+    wide: &[u16],
+) -> PyResult<Bound<'py, PyString>> {
+    if let Some(utf16_pos) = first_unpaired_surrogate(wide) {
+        let mut cp_pos = 0usize;
+        let mut i = 0;
+        while i < utf16_pos {
+            let unit = wide[i];
+            if (0xD800..=0xDBFF).contains(&unit)
+                && i + 1 < wide.len()
+                && (0xDC00..=0xDFFF).contains(&wide[i + 1])
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            cp_pos += 1;
+        }
+        let unit = wide[utf16_pos];
+        let py_obj = wide_to_py_str_preserving_surrogates(py, wide)
+            .map(|s| s.unbind())
+            .unwrap_or_else(|_| PyString::new(py, "").unbind());
+        return Err(PyUnicodeEncodeError::new_err((
+            "utf-16",
+            py_obj,
+            cp_pos,
+            cp_pos + 1,
+            format!(
+                "unpaired UTF-16 surrogate 0x{unit:04X} cannot be losslessly converted across collection types"
+            ),
+        )));
+    }
+    wide_to_py_str(py, wide)
 }
 
 /// Convert a Python `str` directly into a WinRT `HSTRING` (UTF-16LE).
@@ -295,6 +398,31 @@ mod tests {
             assert_eq!(
                 hstring_to_py_str(py, &hs_lone).unwrap().to_str().unwrap(),
                 "\u{fffd}"
+            );
+
+            // Strict decoding preserves well-formed astral surrogate pairs and
+            // rejects unpaired high/low surrogates with UnicodeEncodeError.
+            let valid_astral = HSTRING::from("a😀b");
+            assert_eq!(
+                hstring_to_py_str_strict(py, &valid_astral)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "a😀b"
+            );
+            let err_hi = hstring_to_py_str_strict(py, &raw_unpaired).unwrap_err();
+            assert!(err_hi.is_instance_of::<PyUnicodeEncodeError>(py));
+            let trailing_low = HSTRING::from_wide(&[0xD83D, 0xDE00, 0xDC00]);
+            let err_lo = hstring_to_py_str_strict(py, &trailing_low).unwrap_err();
+            assert!(err_lo.is_instance_of::<PyUnicodeEncodeError>(py));
+            assert_eq!(
+                err_lo
+                    .value(py)
+                    .getattr("start")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                1
             );
         });
     }

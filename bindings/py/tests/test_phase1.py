@@ -1013,6 +1013,136 @@ def test_collection_projection_helpers_separate_array_factory_and_view_contracts
         assert len(thread_errors) == 1
         assert isinstance(thread_errors[0], RuntimeError)
         assert "owning COM apartment thread" in str(thread_errors[0])
+
+        # 5. Cross-type native map/vector copies preserve matching slots verbatim,
+        # reject unpaired UTF-16 surrogates on converted slots with UnicodeEncodeError,
+        # and fail closed with E_NOINTERFACE when source collection types are unknown.
+        from dynwinrt import to_winrt_object, unbox_object
+        from dynwinrt.dynwinrt import _WinRTMappingMixin, _WinRTSequenceMixin
+
+        obj_type = DynWinRTType.object()
+        obj_map_iid = DynWinRTType.parameterized(
+            WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+            [hstring, obj_type],
+        ).iid()
+        obj_map_reader = (
+            DynWinRTType.register_interface("Phase1.CrossTypeObjMap", obj_map_iid)
+            .add_method("Lookup", DynWinRTMethodSig().add_in(hstring).add_out(obj_type))
+            .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+            .add_method("HasKey", DynWinRTMethodSig().add_in(hstring).add_out(DynWinRTType.bool_type()))
+        )
+
+        class TypedStringMapWrapper(_WinRTMappingMixin):
+            def __init__(self, native):
+                self._obj = native
+            @staticmethod
+            def _dynwinrt_collection_types():
+                return (DynWinRTType.hstring(), DynWinRTType.hstring())
+            @property
+            def size(self):
+                return 0
+            def has_key(self, key):
+                return False
+            def lookup(self, key):
+                raise KeyError(key)
+            def _iter_pairs(self):
+                return iter(())
+
+        class UntypedLegacyMapWrapper(_WinRTMappingMixin):
+            def __init__(self, native):
+                self._obj = native
+            @property
+            def size(self):
+                return 0
+            def has_key(self, key):
+                return False
+            def lookup(self, key):
+                raise KeyError(key)
+            def _iter_pairs(self):
+                return iter(())
+
+        class TypedStringVecWrapper(_WinRTSequenceMixin):
+            def __init__(self, native):
+                self._obj = native
+            @staticmethod
+            def _dynwinrt_collection_types():
+                return (DynWinRTType.hstring(),)
+            @property
+            def size(self):
+                return 0
+            def get_at(self, idx):
+                raise IndexError(idx)
+
+        ak, ar = "a\ud800b", "a\ufffdb"
+        surr_raw_map = DynWinRTValue.create_map(
+            [DynWinRTValue.from_hstring(ak), DynWinRTValue.from_hstring(ar)],
+            [DynWinRTValue.from_hstring("one"), DynWinRTValue.from_hstring("two")],
+            hstring,
+            hstring,
+        )
+        bad_val_raw_map = DynWinRTValue.create_map(
+            [DynWinRTValue.from_hstring("ok")],
+            [DynWinRTValue.from_hstring(ak)],
+            hstring,
+            hstring,
+        )
+        bad_raw_vec = DynWinRTValue.create_vector([DynWinRTValue.from_hstring(ak)], hstring)
+        try:
+            copied_obj_map = _dynwinrt_new_map(
+                TypedStringMapWrapper(surr_raw_map),
+                DynWinRTValue.from_hstring,
+                to_winrt_object,
+                hstring,
+                obj_type,
+            )
+            try:
+                typed_obj = copied_obj_map.cast(obj_map_iid)
+                try:
+                    assert obj_map_reader.method(7).invoke(typed_obj, []).to_u32() == 2
+                    assert obj_map_reader.method(8).invoke(typed_obj, [DynWinRTValue.from_hstring(ak)]).to_bool() is True
+                    assert obj_map_reader.method(8).invoke(typed_obj, [DynWinRTValue.from_hstring(ar)]).to_bool() is True
+                    v1 = obj_map_reader.method(6).invoke(typed_obj, [DynWinRTValue.from_hstring(ak)])
+                    v2 = obj_map_reader.method(6).invoke(typed_obj, [DynWinRTValue.from_hstring(ar)])
+                    try:
+                        assert unbox_object(v1) == "one"
+                        assert unbox_object(v2) == "two"
+                    finally:
+                        v1.release()
+                        v2.release()
+                finally:
+                    typed_obj.release()
+            finally:
+                copied_obj_map.release()
+
+            with pytest.raises(UnicodeEncodeError):
+                _dynwinrt_new_map(
+                    TypedStringMapWrapper(bad_val_raw_map),
+                    DynWinRTValue.from_hstring,
+                    to_winrt_object,
+                    hstring,
+                    obj_type,
+                )
+
+            with pytest.raises(UnicodeEncodeError):
+                _dynwinrt_new_vector(
+                    TypedStringVecWrapper(bad_raw_vec),
+                    to_winrt_object,
+                    obj_type,
+                )
+
+            with pytest.raises(OSError) as exc_info:
+                _dynwinrt_new_map(
+                    UntypedLegacyMapWrapper(surr_raw_map),
+                    DynWinRTValue.from_hstring,
+                    to_winrt_object,
+                    hstring,
+                    obj_type,
+                )
+            assert exc_info.value.winerror == -2147467262
+        finally:
+            bad_raw_vec.release()
+            bad_val_raw_map.release()
+            surr_raw_map.release()
     finally:
         raw_vec.release()
         raw_map_view.release()

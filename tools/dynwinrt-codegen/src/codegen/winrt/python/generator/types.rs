@@ -322,6 +322,13 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             "_obj",
         );
     }
+    if observable_collection.is_none()
+        && property_set_companion.is_none()
+        && let Some(kind) = super::super::collections::projected_interface_kind(iface)
+    {
+        let args = super::super::collections::projected_collection_args(iface);
+        emit_collection_types(&mut body, kind, &args);
+    }
     if let Some(contract) =
         collection_kind.and_then(|kind| non_null_json_collection(kind, &iface.generic_args))
     {

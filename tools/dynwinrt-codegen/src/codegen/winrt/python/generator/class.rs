@@ -450,6 +450,10 @@ pub(crate) fn generate_class_with_plan<'a>(
         };
         emit_map_dispatch(&mut body, &format!("IID_{symbol}"), dispatch);
     }
+    if let (Some(kind), Some(collection_iface)) = (collection_kind, collection_iface) {
+        let args = super::super::collections::projected_collection_args(collection_iface);
+        emit_collection_types(&mut body, kind, &args);
+    }
 
     body.push_str(&generate_python_constructor(
         context,
@@ -992,6 +996,10 @@ pub(crate) fn generate_class_with_plan<'a>(
             Some(CollectionKind::Mapping | CollectionKind::MutableMapping)
         ) {
             emit_map_dispatch(&mut body, &format!("IID_{symbol}"), "_obj");
+        }
+        if let Some(kind) = interface_kind(req_iface) {
+            let args = super::super::collections::projected_collection_args(req_iface);
+            emit_collection_types(&mut body, kind, &args);
         }
         let iface_plan = interface_member_plan(req_iface, context);
         let method_accessor = SlotAccessor::for_local(req_iface, &reg_var);

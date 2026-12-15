@@ -80,6 +80,37 @@ fn emit_map_dispatch(out: &mut String, iid: &str, attribute: &str) {
     ));
 }
 
+fn emit_collection_types(
+    out: &mut String,
+    kind: super::collections::CollectionKind,
+    args: &[TypeMeta],
+) {
+    use super::collections::CollectionKind;
+    match (kind, args) {
+        (CollectionKind::Mapping | CollectionKind::MutableMapping, [key, value]) => {
+            out.push_str(&format!(
+                "    @staticmethod\n\
+                 \x20   def _dynwinrt_collection_types():\n\
+                 \x20       return ({}, {})\n",
+                py_dynwinrt_type(key),
+                py_dynwinrt_type(value),
+            ));
+        }
+        (
+            CollectionKind::Sequence | CollectionKind::MutableSequence | CollectionKind::Iterable,
+            [element],
+        ) => {
+            out.push_str(&format!(
+                "    @staticmethod\n\
+                 \x20   def _dynwinrt_collection_types():\n\
+                 \x20       return ({},)\n",
+                py_dynwinrt_type(element),
+            ));
+        }
+        _ => {}
+    }
+}
+
 /// Emit a `TYPE_CHECKING`-guarded PEP 562 module `__getattr__` so shared required
 /// interface classes (e.g. `uri_mod.IStringable`) and legacy private registration
 /// globals (e.g. `data_writer_mod._IDataWriter`) resolve lazily on demand without

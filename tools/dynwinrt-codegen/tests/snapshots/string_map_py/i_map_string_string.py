@@ -64,6 +64,9 @@ class IMap_String_String(_WinRTMutableMappingMixin, _UnsupportedInterfaceBase):
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IMap_String_String cannot be implemented: generic interface implementations are not supported"
     _dynwinrt_map_dispatch = (IID_IMap_String_String, '_obj')
     @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.hstring(), DynWinRTType.hstring())
+    @staticmethod
     def create(items: Mapping[str, str]) -> 'IMap_String_String':
         return IMap_String_String(_dynwinrt_new_map(items, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map key'), lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.from_hstring(item), False, 'map value'), DynWinRTType.hstring(), DynWinRTType.hstring()))
 

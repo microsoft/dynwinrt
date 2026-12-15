@@ -40,7 +40,7 @@ use crate::errors::{
     non_object_receiver_error, released_input_error, released_native_container_error,
     released_receiver_error,
 };
-use crate::utf16::{hstring_to_py_str, py_str_to_hstring};
+use crate::utf16::{hstring_to_py_str, hstring_to_py_str_strict, py_str_to_hstring};
 
 /// Shared MetadataTable — created once, used everywhere.
 pub(crate) static TABLE: std::sync::LazyLock<Arc<dynwinrt::MetadataTable>> =
@@ -6260,6 +6260,645 @@ fn collect_native_map_entries_off_gil(
         has_current = move_next_fn.call_getter_bool(iterator.as_raw())?;
     }
     Ok(Some(entries))
+}
+
+fn collect_native_map_keys_off_gil(
+    receiver: &dynwinrt::WinRTValue,
+    iids: &dynwinrt::map::MapIids,
+    key_type: &dynwinrt::TypeHandle,
+) -> dynwinrt::Result<Option<Vec<dynwinrt::WinRTValue>>> {
+    let Some(iterable) = query_iterable_off_gil(receiver, &iids.iterable)? else {
+        return Ok(None);
+    };
+    let iterator = open_native_iterator_off_gil(&iterable, iids.iterator)?;
+    let current_fn = dynwinrt::MethodHandle::from_signature(
+        Arc::clone(&TABLE),
+        6,
+        dynwinrt::MethodSignature::new(&TABLE).add_out(TABLE.interface(iids.kvp)),
+    );
+    let has_current_fn = dynwinrt::MethodHandle::from_signature(
+        Arc::clone(&TABLE),
+        7,
+        dynwinrt::MethodSignature::new(&TABLE).add_out(TABLE.bool_type()),
+    );
+    let move_next_fn = dynwinrt::MethodHandle::from_signature(
+        Arc::clone(&TABLE),
+        8,
+        dynwinrt::MethodSignature::new(&TABLE).add_out(TABLE.bool_type()),
+    );
+    let key_fn = dynwinrt::MethodHandle::from_signature(
+        Arc::clone(&TABLE),
+        6,
+        dynwinrt::MethodSignature::new(&TABLE).add_out(key_type.clone()),
+    );
+    let mut keys = Vec::new();
+    let mut has_current = has_current_fn.call_getter_bool(iterator.as_raw())?;
+    while has_current {
+        let pair_val = current_fn
+            .invoke_single(iterator.as_raw(), &[])?
+            .ok_or_else(|| {
+                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+            })?;
+        let dynwinrt::WinRTValue::Object(pair_obj) = pair_val else {
+            return Err(dynwinrt::Error::WindowsError(
+                windows::core::Error::from_hresult(E_POINTER),
+            ));
+        };
+        if pair_obj.as_raw().is_null() {
+            return Err(dynwinrt::Error::WindowsError(
+                windows::core::Error::from_hresult(E_POINTER),
+            ));
+        }
+        let key = key_fn
+            .invoke_single(pair_obj.as_raw(), &[])?
+            .ok_or_else(|| {
+                dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+            })?;
+        keys.push(key);
+        has_current = move_next_fn.call_getter_bool(iterator.as_raw())?;
+    }
+    Ok(Some(keys))
+}
+
+enum PreparedNativeItem {
+    Verbatim(dynwinrt::WinRTValue),
+    Convert {
+        value: dynwinrt::WinRTValue,
+        src_type: dynwinrt::TypeHandle,
+    },
+    ConvertObject(DetachedValue),
+}
+
+// Safety: `PreparedNativeItem` holds only pure native WinRT values and
+// `DetachedValue` metadata (no Python objects or GIL tokens).
+unsafe impl Send for PreparedNativeItem {}
+unsafe impl SameThreadNative for PreparedNativeItem {}
+unsafe impl SameThreadNative for Vec<PreparedNativeItem> {}
+unsafe impl SameThreadNative for Vec<(PreparedNativeItem, PreparedNativeItem)> {}
+unsafe impl SameThreadNative for Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)> {}
+
+fn is_foundation_value_struct(name: Option<&str>) -> bool {
+    matches!(
+        name,
+        Some(
+            "Windows.Foundation.DateTime"
+                | "Windows.Foundation.TimeSpan"
+                | "Windows.Foundation.Point"
+                | "Windows.Foundation.Size"
+                | "Windows.Foundation.Rect"
+        )
+    )
+}
+
+fn prepare_native_item_for_slot_off_gil(
+    value: dynwinrt::WinRTValue,
+    src_type: &dynwinrt::TypeHandle,
+    dst_type: &dynwinrt::TypeHandle,
+) -> dynwinrt::Result<PreparedNativeItem> {
+    if src_type == dst_type {
+        return Ok(PreparedNativeItem::Verbatim(value));
+    }
+    if let Some(inner_type) = src_type.ireference_inner_type()
+        && dst_type.kind() != dynwinrt::TypeKind::Object
+    {
+        match value {
+            dynwinrt::WinRTValue::Null => {
+                return Ok(PreparedNativeItem::Convert {
+                    value: dynwinrt::WinRTValue::Null,
+                    src_type: inner_type,
+                });
+            }
+            dynwinrt::WinRTValue::Object(ref obj) if !obj.as_raw().is_null() => {
+                let get_value = dynwinrt::MethodHandle::from_signature(
+                    Arc::clone(&TABLE),
+                    6,
+                    dynwinrt::MethodSignature::new(&TABLE).add_out(inner_type.clone()),
+                );
+                let inner = get_value.invoke_single(obj.as_raw(), &[])?.ok_or_else(|| {
+                    dynwinrt::Error::WindowsError(windows::core::Error::from_hresult(E_POINTER))
+                })?;
+                return prepare_native_item_for_slot_off_gil(inner, &inner_type, dst_type);
+            }
+            _ => {}
+        }
+    }
+    if matches!(value, dynwinrt::WinRTValue::Struct(_))
+        && dst_type.ireference_inner_type().as_ref() == Some(src_type)
+        && !is_foundation_value_struct(src_type.struct_name().as_deref())
+    {
+        let boxed = dynwinrt::box_ireference(value, src_type.clone())?;
+        return Ok(PreparedNativeItem::Verbatim(boxed));
+    }
+    if matches!(
+        value,
+        dynwinrt::WinRTValue::Object(_) | dynwinrt::WinRTValue::Async(_)
+    ) {
+        return Ok(PreparedNativeItem::ConvertObject(DetachedValue::resolve(
+            value,
+        )?));
+    }
+    Ok(PreparedNativeItem::Convert {
+        value,
+        src_type: src_type.clone(),
+    })
+}
+
+fn strict_native_scalar_to_py(
+    py: Python<'_>,
+    value: &dynwinrt::WinRTValue,
+    src_type: &dynwinrt::TypeHandle,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::IntoPyObjectExt;
+    match value {
+        dynwinrt::WinRTValue::Null => Ok(py.None()),
+        dynwinrt::WinRTValue::Bool(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::I8(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::U8(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::I16(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::U16(v) => {
+            if src_type.kind() == dynwinrt::TypeKind::Char16 {
+                let raw = unsafe { pyo3::ffi::PyUnicode_FromOrdinal(std::ffi::c_int::from(*v)) };
+                if raw.is_null() {
+                    return Err(PyErr::fetch(py));
+                }
+                Ok(unsafe { Bound::from_owned_ptr(py, raw) }.unbind())
+            } else {
+                v.into_py_any(py)
+            }
+        }
+        dynwinrt::WinRTValue::I32(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::U32(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::I64(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::U64(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::F32(v) => f64::from(*v).into_py_any(py),
+        dynwinrt::WinRTValue::F64(v) => v.into_py_any(py),
+        dynwinrt::WinRTValue::HResult(hr) => hr.0.into_py_any(py),
+        dynwinrt::WinRTValue::Enum { value, type_handle } => {
+            if type_handle.underlying_kind() == dynwinrt::TypeKind::U32 {
+                (*value as u32).into_py_any(py)
+            } else {
+                value.into_py_any(py)
+            }
+        }
+        dynwinrt::WinRTValue::Guid(guid) => Ok(py
+            .import("uuid")?
+            .getattr("UUID")?
+            .call1((WinGUID(*guid).to_string(),))?
+            .unbind()),
+        dynwinrt::WinRTValue::HString(hs) => {
+            Ok(hstring_to_py_str_strict(py, hs)?.into_any().unbind())
+        }
+        dynwinrt::WinRTValue::Struct(data) => match src_type.struct_name().as_deref() {
+            Some("Windows.Foundation.DateTime") => Ok(py
+                .import("dynwinrt.dynwinrt")?
+                .getattr("_dynwinrt_ticks_to_datetime")?
+                .call1((data.get_field::<i64>(0),))?
+                .unbind()),
+            Some("Windows.Foundation.TimeSpan") => Ok(py
+                .import("dynwinrt.dynwinrt")?
+                .getattr("_dynwinrt_ticks_to_timedelta")?
+                .call1((data.get_field::<i64>(0),))?
+                .unbind()),
+            Some("Windows.Foundation.Point") => Ok(py
+                .import("dynwinrt.values")?
+                .getattr("Point")?
+                .call1((
+                    f64::from(data.get_field::<f32>(0)),
+                    f64::from(data.get_field::<f32>(1)),
+                ))?
+                .unbind()),
+            Some("Windows.Foundation.Size") => Ok(py
+                .import("dynwinrt.values")?
+                .getattr("Size")?
+                .call1((
+                    f64::from(data.get_field::<f32>(0)),
+                    f64::from(data.get_field::<f32>(1)),
+                ))?
+                .unbind()),
+            Some("Windows.Foundation.Rect") => Ok(py
+                .import("dynwinrt.values")?
+                .getattr("Rect")?
+                .call1((
+                    f64::from(data.get_field::<f32>(0)),
+                    f64::from(data.get_field::<f32>(1)),
+                    f64::from(data.get_field::<f32>(2)),
+                    f64::from(data.get_field::<f32>(3)),
+                ))?
+                .unbind()),
+            _ => Err(PyTypeError::new_err(format!(
+                "Cannot losslessly convert WinRT struct '{}' across collection element types",
+                src_type.display_name()
+            ))),
+        },
+        other => Err(PyTypeError::new_err(format!(
+            "Cannot convert WinRT value ({}) across collection element types",
+            value_kind(other)
+        ))),
+    }
+}
+
+fn convert_prepared_item_on_gil(
+    py: Python<'_>,
+    prepared: PreparedNativeItem,
+    wrap: &Bound<'_, PyAny>,
+    operation: &str,
+    slot: InputSlot,
+) -> PyResult<dynwinrt::WinRTValue> {
+    match prepared {
+        PreparedNativeItem::Verbatim(val) => Ok(val),
+        PreparedNativeItem::ConvertObject(detached) => {
+            let temp = Py::new(
+                py,
+                DynWinRTValue::new_managed_full(
+                    detached.value,
+                    detached.access_any_thread,
+                    detached.release_any_thread,
+                    detached.weak_parent,
+                    None,
+                    detached.identity_raw,
+                    detached.known_iid,
+                    None,
+                ),
+            )?;
+            let call_res = wrap.call1((temp.bind(py),));
+            let snapshot_res = call_res.and_then(|wrapped| {
+                let val_ref = wrapped.cast::<DynWinRTValue>().map_err(|_| {
+                    PyTypeError::new_err(format!("{operation}: wrapper must return DynWinRTValue"))
+                })?;
+                val_ref.get().snapshot_input(operation, slot)
+            });
+            let release_res = temp.get().release();
+            let value = snapshot_res?;
+            release_res?;
+            Ok(value)
+        }
+        PreparedNativeItem::Convert { value, src_type } => {
+            let py_res = strict_native_scalar_to_py(py, &value, &src_type);
+            if value.contains_com_references() {
+                detach_native(py, value, drop);
+            }
+            let py_item = py_res?;
+            let wrapped = wrap.call1((py_item,))?;
+            let val_ref = wrapped.cast::<DynWinRTValue>().map_err(|_| {
+                PyTypeError::new_err(format!("{operation}: wrapper must return DynWinRTValue"))
+            })?;
+            val_ref.get().snapshot_input(operation, slot)
+        }
+    }
+}
+
+fn convert_prepared_items_on_gil(
+    py: Python<'_>,
+    prepared: Vec<PreparedNativeItem>,
+    wrap: &Bound<'_, PyAny>,
+    operation: &str,
+    slot_fn: fn(usize) -> InputSlot,
+) -> PyResult<Vec<dynwinrt::WinRTValue>> {
+    let mut converted = Vec::with_capacity(prepared.len());
+    let mut iter = prepared.into_iter().enumerate();
+    while let Some((index, item)) = iter.next() {
+        match convert_prepared_item_on_gil(py, item, wrap, operation, slot_fn(index)) {
+            Ok(val) => converted.push(val),
+            Err(err) => {
+                let remaining: Vec<PreparedNativeItem> = iter.map(|(_, item)| item).collect();
+                detach_native(py, (converted, remaining), drop);
+                return Err(err);
+            }
+        }
+    }
+    Ok(converted)
+}
+
+fn convert_prepared_entries_on_gil(
+    py: Python<'_>,
+    prepared: Vec<(PreparedNativeItem, PreparedNativeItem)>,
+    wrap_key: &Bound<'_, PyAny>,
+    wrap_value: &Bound<'_, PyAny>,
+    operation: &str,
+) -> PyResult<Vec<(dynwinrt::WinRTValue, dynwinrt::WinRTValue)>> {
+    let mut converted = Vec::with_capacity(prepared.len());
+    let mut iter = prepared.into_iter().enumerate();
+    while let Some((index, (key_item, val_item))) = iter.next() {
+        let key_val = match convert_prepared_item_on_gil(
+            py,
+            key_item,
+            wrap_key,
+            operation,
+            InputSlot::Key(index),
+        ) {
+            Ok(k) => k,
+            Err(err) => {
+                let remaining: Vec<(PreparedNativeItem, PreparedNativeItem)> =
+                    iter.map(|(_, pair)| pair).collect();
+                detach_native(py, (converted, val_item, remaining), drop);
+                return Err(err);
+            }
+        };
+        let val = match convert_prepared_item_on_gil(
+            py,
+            val_item,
+            wrap_value,
+            operation,
+            InputSlot::Value(index),
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                let remaining: Vec<(PreparedNativeItem, PreparedNativeItem)> =
+                    iter.map(|(_, pair)| pair).collect();
+                detach_native(py, (converted, key_val, remaining), drop);
+                return Err(err);
+            }
+        };
+        converted.push((key_val, val));
+    }
+    Ok(converted)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn _dynwinrt_try_copy_native_map_from_source(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    src_key_type: &DynWinRTType,
+    src_value_type: &DynWinRTType,
+    wrap_key: &Bound<'_, PyAny>,
+    wrap_value: &Bound<'_, PyAny>,
+    dst_key_type: &DynWinRTType,
+    dst_value_type: &DynWinRTType,
+    read_only_view: bool,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    let src_key = src_key_type.0.clone();
+    let src_val = src_value_type.0.clone();
+    let dst_key = dst_key_type.0.clone();
+    let dst_val = dst_value_type.0.clone();
+    let src_iids = TABLE
+        .try_map_iids(&src_key, &src_val)
+        .map_err(map_dynwinrt_error)?;
+    let dst_iids = TABLE
+        .try_map_iids(&dst_key, &dst_val)
+        .map_err(map_dynwinrt_error)?;
+    let Some((value_arc, com_context)) = snapshot_live_com_receiver(raw.get())? else {
+        return Ok(None);
+    };
+    let dst_key_prep = dst_key.clone();
+    let dst_val_prep = dst_val.clone();
+    let prepared = detach_native(
+        py,
+        (PinnedArcReceiver(value_arc), com_context),
+        move |(receiver, com_context)| {
+            ensure_pinned_com_idle(&receiver.0, &com_context)?;
+            let entries =
+                collect_native_map_entries_off_gil(&receiver.0, &src_iids, &src_key, &src_val)?;
+            drop((receiver, com_context));
+            let Some(entries) = entries else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let pk = prepare_native_item_for_slot_off_gil(k, &src_key, &dst_key_prep)?;
+                let pv = prepare_native_item_for_slot_off_gil(v, &src_val, &dst_val_prep)?;
+                out.push((pk, pv));
+            }
+            Ok(Some(out))
+        },
+    )
+    .map_err(map_dynwinrt_error)?;
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let operation = if read_only_view {
+        "DynWinRTValue.create_map_view()"
+    } else {
+        "DynWinRTValue.create_map()"
+    };
+    let converted = convert_prepared_entries_on_gil(py, prepared, wrap_key, wrap_value, operation)?;
+    let detached = detach_native(py, converted, move |entries| {
+        let result = if read_only_view {
+            dynwinrt::map::create_map_view_value_from_values(
+                &entries, &dst_key, &dst_val, dst_iids,
+            )?
+        } else {
+            dynwinrt::map::create_map_value_from_values(&entries, &dst_key, &dst_val, dst_iids)?
+        };
+        DetachedValue::resolve(result)
+    })
+    .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, detached).map(Some)
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_try_copy_native_vector_from_source(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    src_element_type: &DynWinRTType,
+    wrap: &Bound<'_, PyAny>,
+    dst_element_type: &DynWinRTType,
+    read_only_view: bool,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    let src_elem = src_element_type.0.clone();
+    let dst_elem = dst_element_type.0.clone();
+    let src_iids = TABLE
+        .try_vector_iids(&src_elem)
+        .map_err(map_dynwinrt_error)?;
+    let dst_iids = TABLE
+        .try_vector_iids(&dst_elem)
+        .map_err(map_dynwinrt_error)?;
+    let Some((value_arc, com_context)) = snapshot_live_com_receiver(raw.get())? else {
+        return Ok(None);
+    };
+    let dst_elem_prep = dst_elem.clone();
+    let prepared = detach_native(
+        py,
+        (PinnedArcReceiver(value_arc), com_context),
+        move |(receiver, com_context)| {
+            ensure_pinned_com_idle(&receiver.0, &com_context)?;
+            let items = collect_native_iterable_items_off_gil(
+                &receiver.0,
+                &src_iids.iterable,
+                src_iids.iterator,
+                &src_elem,
+            )?;
+            drop((receiver, com_context));
+            let Some(items) = items else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(prepare_native_item_for_slot_off_gil(
+                    item,
+                    &src_elem,
+                    &dst_elem_prep,
+                )?);
+            }
+            Ok(Some(out))
+        },
+    )
+    .map_err(map_dynwinrt_error)?;
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let operation = if read_only_view {
+        "DynWinRTValue.create_vector_view()"
+    } else {
+        "DynWinRTValue.create_vector()"
+    };
+    let converted =
+        convert_prepared_items_on_gil(py, prepared, wrap, operation, InputSlot::Element)?;
+    let detached = detach_native(py, converted, move |items| {
+        let result = if read_only_view {
+            dynwinrt::vector::create_vector_view_value_from_values(&items, &dst_elem, dst_iids)?
+        } else {
+            dynwinrt::vector::create_vector_value_from_values(&items, &dst_elem, dst_iids)?
+        };
+        DetachedValue::resolve(result)
+    })
+    .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, detached).map(Some)
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_try_copy_native_array_from_source(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    src_element_type: &DynWinRTType,
+    wrap: &Bound<'_, PyAny>,
+    dst_element_type: &DynWinRTType,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    let src_elem = src_element_type.0.clone();
+    let dst_elem = dst_element_type.0.clone();
+    let src_iids = TABLE
+        .try_vector_iids(&src_elem)
+        .map_err(map_dynwinrt_error)?;
+    let Some((value_arc, com_context)) = snapshot_live_com_receiver(raw.get())? else {
+        return Ok(None);
+    };
+    let dst_elem_prep = dst_elem.clone();
+    let prepared = detach_native(
+        py,
+        (PinnedArcReceiver(value_arc), com_context),
+        move |(receiver, com_context)| {
+            ensure_pinned_com_idle(&receiver.0, &com_context)?;
+            let items = collect_native_iterable_items_off_gil(
+                &receiver.0,
+                &src_iids.iterable,
+                src_iids.iterator,
+                &src_elem,
+            )?;
+            drop((receiver, com_context));
+            let Some(items) = items else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(prepare_native_item_for_slot_off_gil(
+                    item,
+                    &src_elem,
+                    &dst_elem_prep,
+                )?);
+            }
+            Ok(Some(out))
+        },
+    )
+    .map_err(map_dynwinrt_error)?;
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let converted = convert_prepared_items_on_gil(
+        py,
+        prepared,
+        wrap,
+        "DynWinRTArray.from_values()",
+        InputSlot::Element,
+    )?;
+    let detached = detach_native(py, converted, move |items| {
+        let array = dynwinrt::ArrayData::try_from_values(dst_elem, &items)
+            .map_err(dynwinrt::Error::WindowsError)?;
+        if array.contains_com_references() {
+            dynwinrt::ensure_winrt_apartment()?;
+        }
+        DetachedValue::resolve(dynwinrt::WinRTValue::Array(array))
+    })
+    .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, detached).map(Some)
+}
+
+#[pyfunction]
+pub(crate) fn _dynwinrt_try_copy_native_map_keys_from_source(
+    py: Python<'_>,
+    raw: &Bound<'_, DynWinRTValue>,
+    src_key_type: &DynWinRTType,
+    src_value_type: &DynWinRTType,
+    wrap: &Bound<'_, PyAny>,
+    dst_element_type: &DynWinRTType,
+    as_array: bool,
+) -> PyResult<Option<Py<DynWinRTValue>>> {
+    let src_key = src_key_type.0.clone();
+    let src_val = src_value_type.0.clone();
+    let dst_elem = dst_element_type.0.clone();
+    let src_iids = TABLE
+        .try_map_iids(&src_key, &src_val)
+        .map_err(map_dynwinrt_error)?;
+    let dst_iids = if as_array {
+        None
+    } else {
+        Some(
+            TABLE
+                .try_vector_iids(&dst_elem)
+                .map_err(map_dynwinrt_error)?,
+        )
+    };
+    let Some((value_arc, com_context)) = snapshot_live_com_receiver(raw.get())? else {
+        return Ok(None);
+    };
+    let dst_elem_prep = dst_elem.clone();
+    let prepared = detach_native(
+        py,
+        (PinnedArcReceiver(value_arc), com_context),
+        move |(receiver, com_context)| {
+            ensure_pinned_com_idle(&receiver.0, &com_context)?;
+            let keys = collect_native_map_keys_off_gil(&receiver.0, &src_iids, &src_key)?;
+            drop((receiver, com_context));
+            let Some(keys) = keys else {
+                return Ok(None);
+            };
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                out.push(prepare_native_item_for_slot_off_gil(
+                    key,
+                    &src_key,
+                    &dst_elem_prep,
+                )?);
+            }
+            Ok(Some(out))
+        },
+    )
+    .map_err(map_dynwinrt_error)?;
+    let Some(prepared) = prepared else {
+        return Ok(None);
+    };
+    let operation = if as_array {
+        "DynWinRTArray.from_values()"
+    } else {
+        "DynWinRTValue.create_vector()"
+    };
+    let converted =
+        convert_prepared_items_on_gil(py, prepared, wrap, operation, InputSlot::Element)?;
+    let detached = detach_native(py, converted, move |items| {
+        if let Some(dst_iids) = dst_iids {
+            let result =
+                dynwinrt::vector::create_vector_value_from_values(&items, &dst_elem, dst_iids)?;
+            DetachedValue::resolve(result)
+        } else {
+            let array = dynwinrt::ArrayData::try_from_values(dst_elem, &items)
+                .map_err(dynwinrt::Error::WindowsError)?;
+            if array.contains_com_references() {
+                dynwinrt::ensure_winrt_apartment()?;
+            }
+            DetachedValue::resolve(dynwinrt::WinRTValue::Array(array))
+        }
+    })
+    .map_err(map_dynwinrt_error)?;
+    tracked_detached_value(py, detached).map(Some)
 }
 
 #[pyfunction]
