@@ -80,8 +80,49 @@ def test_file_io_write_lines_accepts_winrt_iterator(storage_sdk, tmp_path):
             await write(file, storage_sdk.Uri("https://example.org"))
         assert error.value.winerror == -2147467262  # E_NOINTERFACE
 
+        native_map = storage_sdk.StringMap()
+        native_map["key"] = "value"
+        mapping = storage_sdk.IMap_String_String.create({"key": "value"})
+        for source in (native_map, mapping, mapping.get_view()):
+            await write(file, source)
+            assert path.read_text(encoding="utf-8-sig").splitlines() == ["key"]
+
+        path.write_bytes(b"keep")
+        invalid = storage_sdk.IVector_String.create(["a\ud800b"])
+        for source in (invalid, invalid.first()):
+            with pytest.raises(OSError) as error:
+                await write(file, source)
+            assert error.value.winerror & 0xFFFFFFFF == 0x80070459
+            assert path.read_bytes() == b"keep"
+
     with projected_lifetime_scope():
         asyncio.run(run())
+
+
+def test_native_iterator_copies_preserve_remaining_utf16(storage_sdk):
+    vector = storage_sdk.IVector_String
+    with projected_lifetime_scope():
+        source = vector.create(["skip", "a\ud800b"])
+        cursor = source.first()
+        assert next(cursor) == "skip"
+        copied = vector.create(cursor)
+        assert copied.index_of("a\ud800b") == (0, True)
+        assert not copied.index_of("a\ufffdb")[1]
+        copied.replace_all(cursor)
+        assert len(copied) == 0
+        copied.replace_all(source.first())
+        assert copied.index_of("a\ud800b") == (1, True)
+        assert not copied.index_of("a\ufffdb")[1]
+
+        # The legacy IIterable helper cannot infer a different source type.
+        cursor = source.first()
+        with pytest.raises(OSError) as mismatch:
+            _dynwinrt_vector(cursor, DynWinRTValue.from_u32, DynWinRTType.u32_type())
+        assert mismatch.value.winerror == -2147467262
+        assert next(cursor) == "skip"
+        cursor._obj.release()
+        with pytest.raises(RuntimeError, match="released"):
+            vector.create(cursor)
 
 
 # ======================================================================

@@ -1207,7 +1207,7 @@ fn py_wrap_collection(
             py_dynwinrt_type(value)
         ));
     }
-    if kind == CollectionKind::Sequence {
+    if matches!(kind, CollectionKind::Sequence | CollectionKind::Iterable) {
         let element = args.first()?;
         return Some(format!(
             "_dynwinrt_vector_view({}, lambda item: {}, {}, {}.iid())",
@@ -1217,10 +1217,7 @@ fn py_wrap_collection(
             py_dynwinrt_type(typ),
         ));
     }
-    if matches!(
-        kind,
-        CollectionKind::Iterable | CollectionKind::MutableSequence
-    ) {
+    if kind == CollectionKind::MutableSequence {
         let element = args.first()?;
         return Some(format!(
             "_dynwinrt_vector({}, lambda item: {}, {})",
@@ -1959,6 +1956,18 @@ mod tests {
             ),
             "{wrapped_vec_view}"
         );
+
+        let iterable = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable`1".into(),
+            piid: crate::codegen::winrt::python::collections::IITERABLE_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+        let wrapped_iterable = py_wrap_arg("items", &iterable, &context);
+        assert!(wrapped_iterable.starts_with("_dynwinrt_vector_view(items, "));
+        assert!(wrapped_iterable.ends_with(
+            "DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.hstring()]).iid())"
+        ));
 
         let wrapped_vec = py_wrap_arg("items", &vector, &context);
         assert!(

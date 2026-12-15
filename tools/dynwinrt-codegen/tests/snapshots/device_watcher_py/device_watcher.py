@@ -6,7 +6,7 @@ from ._runtime import (
     _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_struct_replace,
     _dynwinrt_collection_item, _dynwinrt_invoke_iid, _dynwinrt_project_object, _property,
     _dynwinrt_delegate, _dynwinrt_enum, _dynwinrt_once_event, _dynwinrt_subscribe_event,
-    _dynwinrt_symbol, _dynwinrt_vector,
+    _dynwinrt_symbol, _dynwinrt_vector_view,
 )
 
 if TYPE_CHECKING:
@@ -175,7 +175,7 @@ class DeviceWatcher(_RuntimeClassBase):
         (_s_IDeviceWatcher[18] or _m_IDeviceWatcher(18)).invoke(self._obj, [])
 
     def get_background_trigger(self, requested_event_kinds: Iterable['DeviceWatcherEventKind']) -> DeviceWatcherTrigger | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))(_dynwinrt_invoke_iid(self._obj, IID_IDeviceWatcher2, (_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)), [_dynwinrt_vector(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]))]))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))(_dynwinrt_invoke_iid(self._obj, IID_IDeviceWatcher2, (_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)), [_dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid())]))
 
 
 class IDeviceWatcher2(_InterfaceBase):
@@ -184,7 +184,7 @@ class IDeviceWatcher2(_InterfaceBase):
     _dynwinrt_interface_iid = IID_IDeviceWatcher2
 
     def get_background_trigger(self, requested_event_kinds: Iterable['DeviceWatcherEventKind']) -> DeviceWatcherTrigger | None:
-        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))((_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)).invoke_obj(self._obj, _dynwinrt_vector(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]))))
+        return (lambda value: None if value.is_null() else _dynwinrt_symbol('windows__application_model__background_53ec09f52c1141c1', 'DeviceWatcherTrigger')._from_native_exact(value))((_s_IDeviceWatcher2[6] or _m_IDeviceWatcher2(6)).invoke_obj(self._obj, _dynwinrt_vector_view(requested_event_kinds, lambda item: _dynwinrt_collection_item(item, lambda item: DynWinRTValue.enum_value(DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), int(item)), False, 'collection element'), DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2]), DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.enum_type('Windows.Devices.Enumeration.DeviceWatcherEventKind', ['Add', 'Update', 'Remove'], [0, 1, 2])]).iid())))
 
 DeviceWatcherLike = DeviceWatcher
 

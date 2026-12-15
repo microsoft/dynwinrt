@@ -142,6 +142,10 @@ fn build_collection_projection_fixture() -> Vec<u8> {
             closed(COLLECTIONS, "IVectorView`1", vec![ref_u32.clone()]),
         ),
         (
+            "RefUInt32Iterable",
+            closed(COLLECTIONS, "IIterable`1", vec![ref_u32]),
+        ),
+        (
             "StringVector",
             closed(COLLECTIONS, "IVector`1", vec![Type::String]),
         ),
@@ -330,6 +334,7 @@ def check_types(probe: ICollectionProjectionProbe) -> None:
     probe.take_ref_uint32_vector(ru)
     probe.take_ref_uint32_vector(ru_from_view)
     probe.take_ref_uint32_vector_view(u_view)
+    probe.take_ref_uint32_iterable(u)
 
     # Nullable-key map creation, copying, get_view(), and IMap/IMapView parameter passing
     ref_m = IMap_IReference_Int32_Int32.create({3: 5, None: 10})
@@ -520,6 +525,7 @@ export function check(probe: ICollectionProjectionProbe): void {
             .arg("-c")
             .arg(
                 r#"
+from collections.abc import Sequence
 from types import MappingProxyType
 from uuid import UUID
 import dynwinrt
@@ -704,8 +710,11 @@ with RoApartment(1):
                 # Must be immutable SingleThreadedVectorView (rejects QI for IVector<IReference<UInt32>>)
                 is_mutable = value._obj._try_query_interface(IID_IVector_RefU32)
                 received.append(("ref_u32_vec_view", (value._obj.identity_raw(), list(value), is_mutable)))
+        def take_ref_uint32_iterable(self, value):
+            received.append(("iterable", list(value)))
         def take_string_vector(self, value):
-            received.append(("str_vec", None if value is None else list(value)))
+            received.append((value.index_of("a\ud800b"), value.index_of("a\ufffdb")[1]))
+            value.append("written")
         def take_string_vector_view(self, value):
             if value is None:
                 received.append(("str_vec_view", None))
@@ -727,6 +736,35 @@ with RoApartment(1):
 
     with ICollectionProjectionProbe.implement(ProbeImpl()) as impl:
         probe = impl.value
+
+        class Adapter(Sequence):
+            def __init__(self, source):
+                self.source = source
+                self._obj = source._obj
+            def __len__(self):
+                return len(self.source)
+            def __getitem__(self, key):
+                return self.source[key]
+
+        strings = IVector_String.create(["a"])
+        probe.take_string_vector(Adapter(strings))
+        assert list(strings) == ["a", "written"]
+        try:
+            probe.take_string_vector(Adapter(strings.get_view()))
+            raise AssertionError("read-only adapter accepted as mutable")
+        except OSError as exc:
+            assert exc.winerror == -2147467262
+        cursor = IVector_String.create(["skip", "a\ud800b"]).first()
+        assert next(cursor) == "skip"
+        probe.take_string_vector(cursor)
+        assert received[-1] == ((0, True), False)
+        assert list(cursor) == []
+
+        numbers = IVector_UInt32.create([1, 2])
+        for source in (numbers, numbers.first()):
+            probe.take_ref_uint32_iterable(source)
+            assert received[-1] == ("iterable", [1, 2])
+
         live_view = m1.get_view()
         probe.take_map_view({})
         assert received[-1][1][1] == {}

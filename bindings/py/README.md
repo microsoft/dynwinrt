@@ -205,9 +205,12 @@ and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
 
-Passing a WinRT iterator such as `vector.first()` to an `IIterable<T>` input
-consumes its remaining items into a new vector. Passing the vector itself
-keeps its native identity.
+Regenerated `IIterable<T>` inputs reuse a compatible native interface or
+copy elements (keys for mappings) into a read-only view. Passing a WinRT
+iterator such as `vector.first()` consumes only its remaining items, preserving
+native strings without decoding them through Python. Mutable `IVector<T>`
+inputs retain the native identity of wrapped vectors and reject read-only
+views rather than mutating a temporary copy.
 
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed

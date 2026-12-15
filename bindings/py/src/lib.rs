@@ -1019,13 +1019,15 @@ def _dynwinrt_native_collection(value):
     return None
 
 def _dynwinrt_is_native_collection_wrapper(value):
-    return isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin))
+    return isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin, _WinRTIteratorMixin))
 
 def _dynwinrt_nointerface_error():
     return OSError(0, 'No such interface supported', None, _WINRT_E_NOINTERFACE)
 
 def _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, read_only_view):
-    copied = _dynwinrt_try_copy_native_vector(raw, element_type, read_only_view)
+    from_iterator = isinstance(value, _WinRTIteratorMixin)
+    copy = _dynwinrt_try_copy_native_iterator if from_iterator else _dynwinrt_try_copy_native_vector
+    copied = copy(raw, element_type, read_only_view)
     if copied is not None:
         return copied
     get_types = getattr(type(value), '_dynwinrt_collection_types', None)
@@ -1033,7 +1035,7 @@ def _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, read_on
         src_types = get_types()
         if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
             copied = _dynwinrt_try_copy_native_vector_from_source(
-                raw, src_types[0], wrap, element_type, read_only_view
+                raw, src_types[0], wrap, element_type, read_only_view, from_iterator=from_iterator
             )
             if copied is not None:
                 return copied
@@ -1043,7 +1045,8 @@ def _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, read_on
     return None
 
 def _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type):
-    copied = _dynwinrt_try_copy_native_array(raw, element_type)
+    from_iterator = isinstance(value, _WinRTIteratorMixin)
+    copied = _dynwinrt_try_copy_native_array(raw, element_type, from_iterator=from_iterator)
     if copied is not None:
         return copied
     get_types = getattr(type(value), '_dynwinrt_collection_types', None)
@@ -1051,7 +1054,7 @@ def _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type):
         src_types = get_types()
         if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
             copied = _dynwinrt_try_copy_native_array_from_source(
-                raw, src_types[0], wrap, element_type
+                raw, src_types[0], wrap, element_type, from_iterator=from_iterator
             )
             if copied is not None:
                 return copied
@@ -1129,15 +1132,16 @@ def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
 def _dynwinrt_vector(value, wrap, element_type):
     if isinstance(value, DynWinRTValue):
         return value
-    raw = getattr(value, '_obj', value)
+    raw = getattr(value, '_obj', None)
     if isinstance(raw, DynWinRTValue):
-        if (raw.is_null() or _dynwinrt_is_native_collection_wrapper(value)
-                or not isinstance(value, _Iterable)
-                or isinstance(value, (str, bytes, bytearray, _Mapping))):
-            return raw
-        # An IIterator is a Python iterable, not a native IIterable.
-        raw = value
-    return DynWinRTValue.create_vector([wrap(item) for item in raw], element_type)
+        # Older projections also use this mutable path for IIterable inputs.
+        if isinstance(value, _WinRTIteratorMixin) and not (raw.is_null() and not raw.is_released()):
+            copied = _dynwinrt_try_copy_native_iterator(raw, element_type, False)
+            if copied is None:
+                raise _dynwinrt_nointerface_error()
+            return copied
+        return raw
+    return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
 
 def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
     raw = _dynwinrt_native_collection(value)
@@ -1775,6 +1779,10 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         )?)?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_dynwinrt_bytes_array_value,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_iterator,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(

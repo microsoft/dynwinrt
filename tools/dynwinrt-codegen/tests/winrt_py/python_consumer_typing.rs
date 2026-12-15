@@ -3029,7 +3029,7 @@ def string_keys(values: IMap_String_String) -> None:
         let nested_source = python::generate_interface(&nested_context, &nested);
         assert!(!nested_source.contains("def _dynwinrt_box_reference("));
         assert!(nested_source.contains("_dynwinrt_box_reference"));
-        assert!(nested_source.contains("_dynwinrt_vector(value, lambda item:"));
+        assert!(nested_source.contains("_dynwinrt_vector_view(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_map(value, lambda item:"));
         assert!(nested_source.contains("_dynwinrt_box_reference("));
         fs::write(

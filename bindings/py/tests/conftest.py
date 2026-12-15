@@ -17,7 +17,7 @@ def storage_sdk(tmp_path_factory):
     subprocess.run(
         [*command, "generate", "--lang", "py", "--no-pyi", "--class-name",
          "Windows.Storage.FileIO,Windows.Storage.StorageFile,Windows.Storage.Streams.DataWriter,"
-         "Windows.Foundation.Uri",
+         "Windows.Foundation.Uri,Windows.Foundation.Collections.StringMap",
          "--output", str(root / "storage_sdk")],
         cwd=Path(__file__).resolve().parents[3],
         check=True,
