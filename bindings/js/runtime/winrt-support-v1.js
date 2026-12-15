@@ -3,42 +3,44 @@
 
 const WINRT_SUPPORT_VERSION = 1
 
+const fullMethods = [
+  'getString',
+  'getI32',
+  'getU32',
+  'getI64',
+  'getU64',
+  'getF32',
+  'getF64',
+  'getBool',
+  'getObj',
+  'getStringOnIid',
+  'getI32OnIid',
+  'getBoolOnIid',
+  'getU32OnIid',
+  'getF64OnIid',
+  'getObjOnIid',
+  'setHstring',
+  'setBool',
+  'setI32',
+  'setU32',
+  'setI64',
+  'setU64',
+  'setF32',
+  'setF64',
+  'setObj',
+  'invokeHstring',
+  'invokeHstringToString',
+  'invoke2Hstring',
+  'invokeI32',
+  'invokeU32',
+  'invokeF64',
+  'invokeBool',
+  'invokeObj',
+  'invokeObjToBool',
+]
+
 function _hasFullMethodHandleApi(method) {
-  return (
-    typeof method.getString === 'function' &&
-    typeof method.getI32 === 'function' &&
-    typeof method.getU32 === 'function' &&
-    typeof method.getI64 === 'function' &&
-    typeof method.getU64 === 'function' &&
-    typeof method.getF32 === 'function' &&
-    typeof method.getF64 === 'function' &&
-    typeof method.getBool === 'function' &&
-    typeof method.getObj === 'function' &&
-    typeof method.getStringOnIid === 'function' &&
-    typeof method.getI32OnIid === 'function' &&
-    typeof method.getBoolOnIid === 'function' &&
-    typeof method.getU32OnIid === 'function' &&
-    typeof method.getF64OnIid === 'function' &&
-    typeof method.getObjOnIid === 'function' &&
-    typeof method.setHstring === 'function' &&
-    typeof method.setBool === 'function' &&
-    typeof method.setI32 === 'function' &&
-    typeof method.setU32 === 'function' &&
-    typeof method.setI64 === 'function' &&
-    typeof method.setU64 === 'function' &&
-    typeof method.setF32 === 'function' &&
-    typeof method.setF64 === 'function' &&
-    typeof method.setObj === 'function' &&
-    typeof method.invokeHstring === 'function' &&
-    typeof method.invokeHstringToString === 'function' &&
-    typeof method.invoke2Hstring === 'function' &&
-    typeof method.invokeI32 === 'function' &&
-    typeof method.invokeU32 === 'function' &&
-    typeof method.invokeF64 === 'function' &&
-    typeof method.invokeBool === 'function' &&
-    typeof method.invokeObj === 'function' &&
-    typeof method.invokeObjToBool === 'function'
-  )
+  return fullMethods.every((name) => typeof method[name] === 'function')
 }
 
 function requireWinrtSupport(runtime, version, capabilities = []) {
@@ -49,18 +51,72 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
   }
   if (version !== WINRT_SUPPORT_VERSION)
     mismatch(`generated bindings require support v${version}, installed v${WINRT_SUPPORT_VERSION}`)
-  function check(name, methods, statics = []) {
+  function check(name, methods = [], statics = []) {
     const ctor = runtime?.[name]
+    if (typeof ctor !== 'function') mismatch(`runtime lacks ${name}`)
     for (const method of methods) {
-      if (typeof ctor?.prototype?.[method] !== 'function') mismatch(`native addon lacks ${name}.prototype.${method}()`)
+      const fn = ctor.prototype?.[method]
+      if (typeof fn !== 'function' || fn === Object.prototype[method])
+        mismatch(`native addon lacks ${name}.prototype.${method}()`)
     }
     for (const method of statics) {
-      if (typeof ctor?.[method] !== 'function') mismatch(`native addon lacks ${name}.${method}()`)
+      if (typeof ctor[method] !== 'function') mismatch(`native addon lacks ${name}.${method}()`)
     }
   }
-  // bindMethodHandle and withActivationFactory can synthesize the fast paths.
-  check('DynWinRtValue', ['release', 'cast', 'isNull'], ['activationFactory'])
+  // Registration and scalar conversions are shared by generated methods and
+  // bindMethodHandle's fallback. The cached factory and fast methods are optional.
+  check(
+    'DynWinRtValue',
+    ['release', 'cast', 'isNull', 'toNumber', 'toBool', 'toString', 'toF64', 'toI64Bigint', 'toU64Bigint'],
+    [
+      'activationFactory',
+      'nullValue',
+      'hstring',
+      'boolValue',
+      'i8Value',
+      'u8Value',
+      'i16',
+      'u16',
+      'i32',
+      'u32',
+      'i64',
+      'u64',
+      'f32',
+      'f64',
+      'guid',
+      'enumValue',
+      'hresult',
+    ],
+  )
   check('DynWinRtMethodHandle', ['invoke', 'invokeAll'])
+  check('WinGuid', ['toString'], ['parse'])
+  check('DynWinRtMethodSig', ['addIn', 'addOut'])
+  check(
+    'DynWinRtType',
+    ['addMethod', 'method', 'iid'],
+    [
+      'registerInterface',
+      'parameterized',
+      'runtimeClass',
+      'object',
+      'boolType',
+      'char16',
+      'i8Type',
+      'u8',
+      'i16',
+      'u16',
+      'i32',
+      'u32',
+      'i64',
+      'u64',
+      'f32',
+      'f64',
+      'guidType',
+      'enumType',
+      'hresult',
+      'hstring',
+    ],
+  )
   if (!Array.isArray(capabilities)) mismatch('expected a list of native capabilities')
   for (const capability of capabilities) {
     switch (capability) {
@@ -68,20 +124,50 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
         check('DynWinRtArray', ['release'])
         break
       case 'delegate-arrays':
-        check('DynWinRtValue', ['arrayValues'])
+        check('DynWinRtValue', ['arrayValues', 'asArray'])
+        check('DynWinRtArray', ['toValue', 'toValues'], ['fromObjectValues'])
+        check('DynWinRtType', [], ['arrayType'])
+        check('DynWinRtMethodSig', ['addOutFill'])
         break
       case 'delegate-structs':
-        check('DynWinRtStruct', ['release'])
+        check('DynWinRtValue', ['asStruct'])
+        check('DynWinRtStruct', ['release', 'toValue'], ['create'])
+        for (const field of [
+          'Object',
+          'Struct',
+          'Guid',
+          'Hstring',
+          'I8',
+          'U8',
+          'I16',
+          'U16',
+          'I32',
+          'U32',
+          'I64',
+          'U64',
+          'F32',
+          'F64',
+        ]) {
+          check('DynWinRtStruct', [`get${field}`, `set${field}`])
+        }
+        check('DynWinRtType', [], ['structType'])
         break
       case 'delegates':
+        if (typeof runtime.sameWinrtObject !== 'function') mismatch('runtime lacks sameWinrtObject()')
+        check('DynWinRtDelegateMethod', ['invoke'], ['create'])
         check('DynWinRtDelegate', ['release', 'toValue'], ['create', 'createWithSignature'])
         check('DynWinRtValue', ['invokeDelegate'])
+        check('DynWinRtType', [], ['delegate'])
         break
       case 'async':
       case 'progress':
         check('DynWinRtValue', ['toPromise', 'cancel'])
-        if (capability === 'progress')
+        if (capability === 'progress') {
+          check('DynWinRtType', [], ['iAsyncActionWithProgress', 'iAsyncOperationWithProgress'])
           check('DynWinRtValue', ['onProgress', 'asyncId', 'asyncStatus', 'asyncErrorCode'])
+        } else {
+          check('DynWinRtType', [], ['iAsyncAction', 'iAsyncOperation'])
+        }
         break
       case 'scheduled':
         check('DynWinRtMethodHandle', ['invokeScheduled'])
@@ -89,10 +175,13 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
       case 'composition':
         check('DynWinRtMethodHandle', ['invokeComposed'])
         check('DynWinRtValue', ['castBase'])
+        check('DynWinRtInterfacePlan', [], ['create'])
+        check('DynWinRtType', [], ['interface'])
+        check('DynWinRtMethodSig', ['bindSlot'])
+        check('DynWinRtCompositionOwner', ['dispose', 'disconnect', 'takeError'])
         break
       case 'full-methods':
-        if (!_hasFullMethodHandleApi(runtime.DynWinRtMethodHandle.prototype))
-          mismatch('native addon lacks full method handle API')
+        check('DynWinRtMethodHandle', fullMethods)
         break
       default:
         mismatch(`unsupported native capability '${capability}'`)

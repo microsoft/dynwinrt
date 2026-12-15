@@ -2085,10 +2085,13 @@ import {{ types as utilTypes }} from 'node:util';
 import cjs from './embedded.cjs';
 import * as esm from './embedded.mjs';
 {factory}
-const support = createWinrtSupport({{
-  DynWinRtValue: class {{ static activationFactory() {{}} release() {{}} cast() {{}} isNull() {{}} }},
-  DynWinRtMethodHandle: class {{ invoke() {{}} invokeAll() {{}} }},
-}}, 1);
+// This test only compares the helper exports. Actual native capabilities
+// and individual missing members are exercised by the JS package tests.
+const methods = {{ get: () => assert.fail }};
+function Native() {{ assert.fail('unexpected native construction'); }}
+Native.prototype = new Proxy({{}}, methods);
+const ctor = new Proxy(Native, {{ get: (target, key) => key === 'prototype' ? target.prototype : assert.fail }});
+const support = createWinrtSupport(new Proxy({{}}, {{ get: () => ctor }}), 1);
 assert.equal(Object.keys(support).length, 43);
 for (const original of [cjs, esm]) {{
   for (const key of [null, 'ev', 'impl', 'ProjectedLifetimeErrorCode']) {{

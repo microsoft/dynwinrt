@@ -112,7 +112,14 @@ const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-str
 
 `createWinrtSupport` runs `requireWinrtSupport(runtime, version, capabilities)`
 before creating an isolated scope and composition domain. Request only the
-native capabilities the package needs. The shim must supply its expected
+native capabilities the package needs. The base check covers registration,
+scalar conversion, activation and dispatch. `delegates` checks callable
+wrappers and identity; request `delegate-arrays` and `delegate-structs`
+separately for managed handoff. `composition` checks override plans and
+base slots. `async` and `progress` select their respective signature
+constructors, while `scheduled` checks scheduled dispatch. Require
+`array-release` or `full-methods` only when the corresponding fallback
+is insufficient. The shim must supply its expected
 version, not copy the installed `WINRT_SUPPORT_VERSION`. Cache the result
 per package so types share tracking within that package only. The public
 types match `lifetime.d.ts`; the remaining helpers are internal to generated

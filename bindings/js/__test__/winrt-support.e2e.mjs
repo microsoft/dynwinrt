@@ -54,22 +54,173 @@ test('both entries check the actual addon against the generated contract', () =>
     ])
     assert.throws(() => api.createWinrtSupport(runtime, 2), /require support v2, installed v1.*regenerate/)
     assert.throws(() => api.createWinrtSupport(runtime, 1, ['future']), /unsupported native capability 'future'/)
-    const stale = { ...runtime, DynWinRtStruct: class {} }
-    assert.throws(
-      () => api.createWinrtSupport(stale, 1, ['delegate-structs']),
-      /DynWinRtStruct.prototype.release.*\.node/,
-    )
-    assert.throws(() => api.createWinrtSupport({}, 1), /DynWinRtValue.prototype.release.*\.node/)
-    const legacy = {
-      ...runtime,
-      DynWinRtMethodHandle: class {
-        invoke() {}
-        invokeAll() {}
-      },
-    }
-    api.requireWinrtSupport(legacy, 1)
-    assert.throws(() => api.requireWinrtSupport(legacy, 1, ['full-methods']), /full method handle/)
+    assert.throws(() => api.createWinrtSupport({}, 1), /DynWinRtValue.*\.node/)
   }
+})
+
+// Shadow one member at a time without mutating a native class shared by other tests.
+function without(path) {
+  const [name, member, method] = path.split('.')
+  if (!member) return { ...runtime, [name]: undefined }
+  class Incomplete extends runtime[name] {}
+  Object.defineProperty(method ? Incomplete.prototype : Incomplete, method ?? member, { value: undefined })
+  return { ...runtime, [name]: Incomplete }
+}
+
+test('capability checks name each missing dependency and leave unrelated features optional', () => {
+  function rejects(capability, ...paths) {
+    for (const path of paths) {
+      const stale = without(path)
+      if (capability) cjs.requireWinrtSupport(stale, 1)
+      for (const check of [cjs.requireWinrtSupport, esm.createWinrtSupport]) {
+        assert.throws(
+          () => check(stale, 1, capability ? [capability] : []),
+          (error) => error.message.includes(path) && error.message.includes('Install matching'),
+          `${capability ?? 'base'}: ${path}`,
+        )
+      }
+    }
+  }
+  rejects(
+    null,
+    'DynWinRtValue.prototype.release',
+    'DynWinRtValue.prototype.cast',
+    'DynWinRtValue.prototype.isNull',
+    'DynWinRtValue.activationFactory',
+    'DynWinRtValue.nullValue',
+    'DynWinRtValue.hstring',
+    'DynWinRtValue.prototype.toString',
+    ...['toNumber', 'toBool', 'toF64', 'toI64Bigint', 'toU64Bigint'].map((name) => `DynWinRtValue.prototype.${name}`),
+    ...[
+      'boolValue',
+      'i8Value',
+      'u8Value',
+      'i16',
+      'u16',
+      'i32',
+      'u32',
+      'i64',
+      'u64',
+      'f32',
+      'f64',
+      'guid',
+      'enumValue',
+      'hresult',
+    ].map((name) => `DynWinRtValue.${name}`),
+    'DynWinRtMethodHandle.prototype.invoke',
+    'DynWinRtMethodHandle.prototype.invokeAll',
+    'WinGuid.parse',
+    'WinGuid.prototype.toString',
+    'DynWinRtMethodSig.prototype.addIn',
+    'DynWinRtMethodSig.prototype.addOut',
+    'DynWinRtType.registerInterface',
+    'DynWinRtType.prototype.method',
+    'DynWinRtType.prototype.addMethod',
+    'DynWinRtType.prototype.iid',
+    ...[
+      'parameterized',
+      'runtimeClass',
+      'object',
+      'boolType',
+      'char16',
+      'i8Type',
+      'u8',
+      'i16',
+      'u16',
+      'i32',
+      'u32',
+      'i64',
+      'u64',
+      'f32',
+      'f64',
+      'guidType',
+      'enumType',
+      'hresult',
+      'hstring',
+    ].map((name) => `DynWinRtType.${name}`),
+  )
+  rejects(
+    'delegates',
+    'sameWinrtObject',
+    'DynWinRtDelegateMethod',
+    'DynWinRtDelegateMethod.create',
+    'DynWinRtDelegateMethod.prototype.invoke',
+    'DynWinRtDelegate.create',
+    'DynWinRtDelegate.createWithSignature',
+    'DynWinRtDelegate.prototype.release',
+    'DynWinRtDelegate.prototype.toValue',
+    'DynWinRtValue.prototype.invokeDelegate',
+    'DynWinRtType.delegate',
+  )
+  rejects(
+    'composition',
+    'DynWinRtInterfacePlan',
+    'DynWinRtInterfacePlan.create',
+    'DynWinRtType.interface',
+    'DynWinRtMethodSig.prototype.bindSlot',
+    'DynWinRtMethodHandle.prototype.invokeComposed',
+    'DynWinRtValue.prototype.castBase',
+    'DynWinRtCompositionOwner.prototype.dispose',
+    'DynWinRtCompositionOwner.prototype.disconnect',
+    'DynWinRtCompositionOwner.prototype.takeError',
+  )
+  rejects('array-release', 'DynWinRtArray.prototype.release')
+  rejects(
+    'delegate-arrays',
+    'DynWinRtValue.prototype.arrayValues',
+    'DynWinRtValue.prototype.asArray',
+    'DynWinRtArray.fromObjectValues',
+    'DynWinRtArray.prototype.toValue',
+    'DynWinRtArray.prototype.toValues',
+    'DynWinRtType.arrayType',
+    'DynWinRtMethodSig.prototype.addOutFill',
+  )
+  rejects(
+    'delegate-structs',
+    'DynWinRtValue.prototype.asStruct',
+    'DynWinRtStruct.create',
+    'DynWinRtStruct.prototype.release',
+    'DynWinRtStruct.prototype.toValue',
+    ...Object.getOwnPropertyNames(runtime.DynWinRtStruct.prototype)
+      .filter((name) => /^(get|set)/.test(name))
+      .map((name) => `DynWinRtStruct.prototype.${name}`),
+    'DynWinRtType.structType',
+  )
+  rejects(
+    'async',
+    'DynWinRtValue.prototype.toPromise',
+    'DynWinRtValue.prototype.cancel',
+    'DynWinRtType.iAsyncAction',
+    'DynWinRtType.iAsyncOperation',
+  )
+  rejects(
+    'progress',
+    'DynWinRtValue.prototype.toPromise',
+    'DynWinRtValue.prototype.cancel',
+    'DynWinRtValue.prototype.onProgress',
+    'DynWinRtValue.prototype.asyncId',
+    'DynWinRtValue.prototype.asyncStatus',
+    'DynWinRtValue.prototype.asyncErrorCode',
+    'DynWinRtType.iAsyncActionWithProgress',
+    'DynWinRtType.iAsyncOperationWithProgress',
+  )
+  rejects('scheduled', 'DynWinRtMethodHandle.prototype.invokeScheduled')
+  rejects(
+    'full-methods',
+    ...Object.getOwnPropertyNames(runtime.DynWinRtMethodHandle.prototype)
+      .filter(
+        (name) =>
+          /^(get|set|invoke)/.test(name) &&
+          !['invoke', 'invokeAll', 'invokeScheduled', 'invokeComposed'].includes(name),
+      )
+      .map((name) => `DynWinRtMethodHandle.prototype.${name}`),
+  )
+  cjs.requireWinrtSupport(without('DynWinRtValue._cachedActivationFactory'), 1)
+  cjs.requireWinrtSupport(without('DynWinRtValue.prototype.waitTerminal'), 1, ['async', 'progress'])
+  cjs.requireWinrtSupport(without('DynWinRtValue.prototype.isTerminal'), 1, ['async', 'progress'])
+  cjs.requireWinrtSupport(without('DynWinRtArray.prototype.release'), 1, ['delegate-arrays'])
+  cjs.requireWinrtSupport(without('DynWinRtType.interface'), 1, ['delegates'])
+  cjs.requireWinrtSupport(without('sameWinrtObject'), 1, ['composition'])
 })
 
 test('nested packages and concurrent async runs own only their own projections', async () => {
