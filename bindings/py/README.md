@@ -205,18 +205,18 @@ and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
 
+Bulk writes use the same checked inputs as item assignment: `update()` accepts
+mappings or iterables of key/value pairs, plus keyword entries for string-keyed
+maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
+change the types returned by reads. `extend()` returns `None`, and `+=` returns
+the same wrapper.
+
 Regenerated `IIterable<T>` inputs reuse a compatible native interface or
 copy elements (keys for mappings) into a read-only view. Passing a WinRT
 iterator such as `vector.first()` consumes only its remaining items, preserving
 native strings without decoding them through Python. Mutable `IVector<T>`
 inputs retain the native identity of wrapped vectors and reject read-only
 views rather than mutating a temporary copy.
-
-Bulk writes use the same checked inputs as item assignment: `update()` accepts
-mappings or iterables of key/value pairs, plus keyword entries for string-keyed
-maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
-change the types returned by reads. `extend()` returns `None`, and `+=` returns
-the same wrapper.
 
 If metadata already exposes a native member with a helper's Python name, that
 native method, property or compatibility alias keeps its existing meaning.
