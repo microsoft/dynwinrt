@@ -413,7 +413,7 @@ const __watchdog = setTimeout(() => {
     const unobsScope = lifetime.createProjectedLifetimeScope();
     let parentReleased = false;
     let opReleased = false;
-    unobsScope.track({ release() { parentReleased = true; } }, 'Parent');
+    unobsScope._track({ release() { parentReleased = true; } }, 'Parent');
     const ac = new AbortController();
     let opTerminal = false;
     const p = lifetime.awaitAbortableAsync(
@@ -443,7 +443,7 @@ const __watchdog = setTimeout(() => {
     const unobsScope2 = lifetime.createProjectedLifetimeScope();
     let parentReleased2 = false;
     let opReleased2 = false;
-    unobsScope2.track({ release() { parentReleased2 = true; } }, 'Parent');
+    unobsScope2._track({ release() { parentReleased2 = true; } }, 'Parent');
     let opTerminal2 = false;
     const progOp = lifetime.createProgressAsync(
       undefined,
@@ -1103,7 +1103,7 @@ const __watchdog = setTimeout(() => {
 
     // Disposed scope errors: track, createChildScope, run
     let trackCode = null;
-    try { lifoOuter.track({ release() {} }, 'AfterDispose'); } catch (e) { trackCode = e.code; }
+    try { lifoOuter._track({ release() {} }, 'AfterDispose'); } catch (e) { trackCode = e.code; }
     if (trackCode !== EC.SCOPE_DISPOSED) {
       throw new Error(`expected SCOPE_DISPOSED on track, got ${trackCode}`);
     }
@@ -2118,6 +2118,8 @@ const lifetime = require(process.argv[2]);
 
   // 2. Active scope + nested child + withoutProjectedLifetimeScope + double-dispose.
   const outer = lifetime.createProjectedLifetimeScope();
+  assert.equal(typeof outer.track, 'undefined');
+  assert.equal(typeof outer.untrack, 'undefined');
   const child = outer.createChildScope();
   const vOuter = val();
   const vWithout = val();
