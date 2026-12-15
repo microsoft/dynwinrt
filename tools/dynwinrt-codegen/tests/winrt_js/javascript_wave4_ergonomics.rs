@@ -452,7 +452,8 @@ async function main() {
     const origRt = require('@microsoft/dynwinrt');
     let created = 0;
     let released = 0;
-    const TrackedValue = new Proxy(class {}, {
+    // A bound target has no fixed prototype or static methods to conflict with the proxy.
+    const TrackedValue = new Proxy(origRt.DynWinRtValue.bind(null), {
         get(_target, prop) {
             if (prop === Symbol.hasInstance) {
                 return (inst) => inst instanceof origRt.DynWinRtValue;

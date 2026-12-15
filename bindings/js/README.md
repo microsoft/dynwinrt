@@ -102,7 +102,7 @@ with `hresult === undefined` for `AsyncStatus::Canceled`; typed as `DynWinRtErro
 
 `@microsoft/dynwinrt/winrt-support/v1` is a separate CommonJS and ESM entry for
 generated code. Importing it does not load the native addon. A package's
-`lifetime.js` can pass its own runtime and literal contract version once:
+`lifetime.js` passes its own runtime and literal contract version once:
 
 ```js
 const runtime = require('@microsoft/dynwinrt');
@@ -123,7 +123,9 @@ is insufficient. The shim must supply its expected
 version, not copy the installed `WINRT_SUPPORT_VERSION`. Cache the result
 per package so types share tracking within that package only. The public
 types match `lifetime.d.ts`; the remaining helpers are internal to generated
-JavaScript. Existing generated packages continue to use their embedded helpers.
+JavaScript. Newly generated standard packages require a runtime exposing this
+subpath. Existing packages and packages generated with a custom `--import-name`
+continue to use embedded helpers.
 
 ### Generated module layout
 

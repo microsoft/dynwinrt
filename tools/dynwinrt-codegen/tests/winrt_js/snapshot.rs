@@ -221,6 +221,17 @@ fn snapshot_uri_class() {
     assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj :"));
     assert!(uri_js.contains("(__get_WwwFormUrlDecoder())._fromNativeExact(v)"));
 
+    let mut capabilities = javascript::lifetime::SupportCapabilities::default();
+    for (name, js) in &generated {
+        if name.ends_with(".js") {
+            capabilities.include_module(js);
+        }
+    }
+    generated.insert(
+        "lifetime.js".into(),
+        capabilities.shim(javascript::JavaScriptModuleFormat::Cjs),
+    );
+
     // Compare against snapshots
     let snapshot_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/uri");
     assert!(

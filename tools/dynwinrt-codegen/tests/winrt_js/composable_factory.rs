@@ -110,6 +110,14 @@ fn composable_factory_returns_public_instance() {
     assert!(js.contains("this._obj = Widget.createInstance(null)._obj;"));
     assert!(js.contains("__rt.composeWinRtSubclass("));
     assert!(js.contains("invokeComposed("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#"["composition"]"#)
+    );
     assert!(js.contains("measureOverride()"));
     assert!(js.contains("__rt.withBaseCast(this._obj, IID_IWidgetOverrides"));
     assert!(js.contains("bindSlot(6)"));
@@ -652,6 +660,14 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     );
     assert!(js.contains("static startScheduled(callback)"));
     assert!(js.contains(".invokeScheduled("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#""scheduled""#)
+    );
     assert!(!js.contains("registerWinuiDispatcherQueue"));
     assert!(!js.contains("setWinuiDispatcherLoopActive"));
     assert!(js.contains("let _resourcesInitialized = false"));

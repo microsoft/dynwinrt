@@ -5618,7 +5618,7 @@ fn write_js_barrel_and_manifest_with_runtime_view(
 ) -> Result<(), String> {
     use dynwinrt_codegen::codegen::projected::GeneratedModule;
 
-    write_lifetime_module_with_runtime_view(output, runtime_import, module_format)?;
+    write_lifetime_module_with_runtime_view(output, runtime_import, module_format, plan)?;
     write_runtime_module_with_format_view(output, runtime_import, module_format)?;
     if runtime_classes_mode == javascript::JavaScriptRuntimeClassesMode::OnDemand {
         let rc_mod = plan
@@ -5777,6 +5777,7 @@ fn write_lifetime_module(output_dir: &Path) -> Result<(), String> {
         &OutputView::direct(output_dir),
         "@microsoft/dynwinrt",
         javascript::JavaScriptModuleFormat::Cjs,
+        &Default::default(),
     )
 }
 
@@ -5813,14 +5814,33 @@ fn write_lifetime_module_with_runtime_view(
     output: &OutputView<'_>,
     runtime_import: &str,
     module_format: javascript::JavaScriptModuleFormat,
+    plan: &dynwinrt_codegen::codegen::projected::GenerationPlan,
 ) -> Result<(), String> {
     output.ensure_safe_destination("lifetime.js")?;
     output.ensure_safe_destination("lifetime.d.ts")?;
+    let shim;
+    let js = if runtime_import == "@microsoft/dynwinrt" {
+        let mut capabilities = javascript::lifetime::SupportCapabilities::default();
+        for (name, module) in &plan.modules {
+            if matches!(name.as_str(), "lifetime" | "_runtime_classes") {
+                continue;
+            }
+            if let Some(js) = &module.javascript {
+                capabilities.include_module(js);
+            } else {
+                let retained = output
+                    .read_to_string(format!("{name}.js"))
+                    .map_err(|e| format!("Failed to read retained module {name}.js: {e}"))?;
+                capabilities.include_module(&retained);
+            }
+        }
+        shim = capabilities.shim(module_format);
+        &shim
+    } else {
+        javascript::lifetime::lifetime_module_js(module_format)
+    };
     output
-        .write_str(
-            "lifetime.js",
-            javascript::lifetime::lifetime_module_js(module_format),
-        )
+        .write_str("lifetime.js", js)
         .map_err(|e| format!("Failed to write lifetime.js: {e}"))?;
     output
         .write_str(

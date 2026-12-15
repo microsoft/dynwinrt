@@ -66,6 +66,13 @@ fn is_left_ident_boundary(text: &str, i: usize) -> bool {
 /// Fully UTF-8 safe for non-ASCII comments, strings, and Unicode identifiers.
 fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
     let mut idents = std::collections::HashSet::new();
+    visit_js_code_identifiers(code, |_, ident| {
+        idents.insert(ident);
+    });
+    idents
+}
+
+pub(crate) fn visit_js_code_identifiers<'a>(code: &'a str, mut visit: impl FnMut(usize, &'a str)) {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -123,7 +130,7 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
                     break;
                 }
             }
-            idents.insert(&code[start..i]);
+            visit(start, &code[start..i]);
             continue;
         }
         if b >= 0x80 {
@@ -147,7 +154,7 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
                             break;
                         }
                     }
-                    idents.insert(&code[start..i]);
+                    visit(start, &code[start..i]);
                     continue;
                 }
                 i += ch.len_utf8();
@@ -156,7 +163,6 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
         }
         i += 1;
     }
-    idents
 }
 
 /// Render a projected file using the default CommonJS format with lazy sibling requires.

@@ -2389,24 +2389,31 @@ function createWinrtSupport(runtime, version, capabilities) {
     if (typeof DynWinRtStruct.prototype.release !== 'function')
       throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()')
   }
-  function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project) {
+  function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project, descriptor = false) {
     const values = raw.slice()
     const owners = new Set()
+    // Public descriptor calls borrow the input carriers, not extracted elements or views.
+    const delivered = descriptor && Object.getOwnPropertyDescriptor(raw, '__dynwinrtOwnedImplementationArgs')?.value
+    const borrowed = descriptor ? new Set(values.filter((v, i) => delivered?.[i] !== v)) : null
+    const arrays = arraySlots.map((slot) => values[slot])
     const own = (value, read, adopt = true) => {
-      owners.add(value)
+      const ownsSource = !borrowed?.has(value)
+      if (ownsSource) owners.add(value)
       const item = read(value)
       const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined
       if (owner !== value) {
-        if (owner instanceof DynWinRtValue) owners.add(owner)
-        value.release()
-        owners.delete(value)
+        if (owner instanceof DynWinRtValue && !borrowed?.has(owner)) owners.add(owner)
+        if (ownsSource) {
+          value.release()
+          owners.delete(value)
+        }
       }
       return item
     }
     try {
-      for (const slot of ownedSlots) owners.add(raw[slot])
+      for (const slot of ownedSlots) if (!borrowed?.has(values[slot])) owners.add(values[slot])
       for (const slot of arraySlots) {
-        const elements = raw[slot].arrayValues()
+        const elements = values[slot].arrayValues()
         for (const element of elements) owners.add(element)
         values[slot] = elements
       }
@@ -2419,9 +2426,10 @@ function createWinrtSupport(runtime, version, capabilities) {
       }
       throw error
     } finally {
-      for (const slot of arraySlots) {
+      for (const source of arrays) {
+        if (borrowed?.has(source)) continue
         try {
-          raw[slot].release()
+          source.release()
         } catch {}
       }
     }

@@ -6,6 +6,37 @@ mod common;
 #[path = "../support/mod.rs"]
 mod support;
 
+// Partial runtime doubles exercise projection code, not native capability checks.
+fn mock_winrt_support(package: &std::path::Path, esm: bool) {
+    use dynwinrt_codegen::codegen::winrt::javascript::lifetime::{
+        LIFETIME_MODULE_ESM_JS, LIFETIME_MODULE_JS,
+    };
+    use std::fs;
+    fs::create_dir_all(package).unwrap();
+    let path = package.join("package.json");
+    let mut manifest: serde_json::Value = if path.is_file() {
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
+    } else {
+        serde_json::json!({})
+    };
+    manifest["exports"]["."] = "./index.js".into();
+    manifest["exports"]["./winrt-support/v1"] = "./support.js".into();
+    fs::write(path, manifest.to_string()).unwrap();
+    let (embedded, factory) = if esm {
+        (
+            LIFETIME_MODULE_ESM_JS,
+            "import * as helpers from './helpers.js'; export function createWinrtSupport() { return helpers; }",
+        )
+    } else {
+        (
+            LIFETIME_MODULE_JS,
+            "exports.createWinrtSupport = () => require('./helpers.js');",
+        )
+    };
+    fs::write(package.join("helpers.js"), embedded).unwrap();
+    fs::write(package.join("support.js"), factory).unwrap();
+}
+
 mod collection_factory;
 mod composable_factory;
 mod delegate_dependency_closure;

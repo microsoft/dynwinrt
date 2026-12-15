@@ -407,6 +407,7 @@ fn write_mock_esm_runtime(out: &Path) {
         r#"{"name":"@microsoft/dynwinrt","type":"module","main":"index.js","exports":{".":"./index.js"}}"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&mock_pkg, true);
     fs::write(
         mock_pkg.join("index.js"),
         r#"
@@ -467,6 +468,7 @@ fn write_mock_cjs_runtime(out: &Path) {
         r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&mock_pkg, false);
     fs::write(
         mock_pkg.join("index.js"),
         r#"
@@ -860,6 +862,7 @@ fn esm_on_demand_tree_shaking_graph_tsc_and_live_windows_runtime() {
         )
         .unwrap();
         let bundled1 = run_esbuild_bundle(esbuild, &entry1, &bundle1);
+        assert!(bundled1.contains("@microsoft/dynwinrt/winrt-support/v1"));
         assert!(bundled1.contains("Windows.Foundation.Uri"));
         assert!(!bundled1.contains("Windows.Globalization.Calendar"));
         assert!(!bundled1.contains("Windows.Data.Xml.Dom.XmlDocument"));
@@ -2122,6 +2125,7 @@ fn on_demand_preserves_winrt_static_getters_named_runtime_class_metadata() {
         r#"{"name":"@microsoft/dynwinrt","type":"module","main":"index.js","exports":{".":"./index.js"}}"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&mock_pkg, true);
     fs::write(
         mock_pkg.join("index.js"),
         r#"
@@ -2584,6 +2588,7 @@ fn bootstrapped_esm_uses_scoped_side_effects_array_and_treeshakes_unused_classes
 }"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&ext_rt, true);
     fs::write(
         ext_rt.join("index.js"),
         r#"

@@ -1764,6 +1764,8 @@ fn e13_standalone_interfaces_async_op_structs_and_collections_release_handles() 
                 "Windows.Foundation",
                 "--class-name",
                 "Uri",
+                "--import-name",
+                "./runtime.js",
                 "--output",
             ])
             .arg(lifetime_dir.path())

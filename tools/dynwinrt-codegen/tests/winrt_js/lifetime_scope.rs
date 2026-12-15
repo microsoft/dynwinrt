@@ -32,6 +32,9 @@ fn projected_lifetime_scope_is_inactive_until_created() {
             "Windows.Foundation",
             "--class-name",
             "Uri",
+            // The VM fallback cases run without require or an installed addon.
+            "--import-name",
+            "./runtime.js",
             "--output",
         ])
         .arg(&output)
@@ -1998,6 +2001,11 @@ const __watchdog = setTimeout(() => {
     if let Some(tsc) = support::resolve_tsc() {
         support::write_winrt_runtime_stub(&output);
         fs::write(
+            output.join("runtime.d.ts"),
+            "export * from '@microsoft/dynwinrt';\n",
+        )
+        .unwrap();
+        fs::write(
             output.join("consumer_lifetime.ts"),
             r#"import {
     createProjectedLifetimeScope,
@@ -2063,6 +2071,94 @@ void [syncVal, asyncVal, thenableVal, manualScope, errCode, errCode2, _rtValue, 
         support::run_strict_tsc(&tsc, &output);
     }
     let _ = fs::remove_dir_all(&output);
+}
+
+#[test]
+fn standard_shims_isolate_packages_and_check_native_capabilities() {
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let tmp = support::TempDir::new("support-shims");
+    let root = tmp.path();
+    for (dir, format, classes) in [
+        ("a", "cjs", "Windows.Foundation.Uri"),
+        ("b", "esm", "Windows.Foundation.Uri"),
+        ("async", "cjs", "Windows.Storage.StorageFile"),
+    ] {
+        let out = root.join(dir);
+        let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&sdk)
+            .args([
+                "--module-format",
+                format,
+                "--class-name",
+                classes,
+                "--output",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let js = fs::read_to_string(out.join("lifetime.js")).unwrap();
+        assert!(js.len() < 4096 && !js.contains("WINRT_SUPPORT_VERSION"));
+        assert_eq!(js.matches("createWinrtSupport(runtime, 1, ").count(), 1);
+        if dir == "async" {
+            assert!(js.contains(r#"["async","delegates","progress"]"#), "{js}");
+        } else {
+            assert!(js.contains("createWinrtSupport(runtime, 1, []);"));
+        }
+        assert_eq!(
+            fs::read_to_string(out.join("lifetime.d.ts")).unwrap(),
+            dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_DTS
+        );
+    }
+    let runtime = support::repo_root().join("bindings/js");
+    if !runtime.join("dist/winrt.js").is_file() {
+        assert_ne!(
+            std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref(),
+            Ok("1")
+        );
+        return;
+    }
+    let script = r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const pkg = 'node_modules/@microsoft/dynwinrt';
+const src = process.argv[2];
+fs.mkdirSync(pkg, {recursive:true});
+fs.copyFileSync(src + '/package.json', pkg + '/package.json');
+// SEA packaging omits all ESM facades.
+fs.cpSync(src + '/dist', pkg + '/dist', {recursive:true, filter: path => !path.endsWith('.mjs')});
+const a = require('./a/lifetime.js');
+assert.equal(Object.keys(a).length, 43);
+assert.equal(require('./a/lifetime.js'), a);
+const runtime = require('@microsoft/dynwinrt');
+const entry = require.cache[require.resolve('@microsoft/dynwinrt')];
+entry.exports = {...runtime, DynWinRtValue: class extends runtime.DynWinRtValue {}};
+Object.defineProperty(entry.exports.DynWinRtValue.prototype, 'onProgress', {value: undefined});
+assert.throws(() => require('./async/lifetime.js'), /lacks DynWinRtValue.prototype.onProgress/);
+entry.exports = runtime;
+require('./async/lifetime.js');
+fs.copyFileSync(src + '/dist/winrt-support-v1.mjs', pkg + '/dist/winrt-support-v1.mjs');
+import('./b/lifetime.js').then(b => {
+  assert.deepEqual(Object.keys(b).sort(), Object.keys(a).sort());
+  let released = 0;
+  const scope = a.createProjectedLifetimeScope();
+  b.trackProjectedValue({release(){ released++; }}, 'escaped');
+  a.trackProjectedValue({release(){ released += 2; }}, 'local');
+  scope.dispose();
+  assert.equal(released, 2);
+}).catch(error => { console.error(error); process.exitCode = 1; });
+"#;
+    fs::write(root.join("check.cjs"), script).unwrap();
+    let result = Command::new("node")
+        .current_dir(root)
+        .arg("check.cjs")
+        .arg(runtime)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
 }
 
 #[test]
@@ -2567,6 +2663,10 @@ fn cli_rejects_self_reexporting_runtime_import_and_preserves_user_runtime_file()
         user_js
     );
     assert!(legacy_out.join("_runtime.js").is_file());
+    assert_eq!(
+        fs::read_to_string(legacy_out.join("lifetime.js")).unwrap(),
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS
+    );
     let _ = fs::remove_dir_all(&legacy_out);
 }
 
