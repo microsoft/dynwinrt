@@ -7727,6 +7727,33 @@ mod tests {
         let wrong_arity_param =
             table.parameterized(&generic_ivector, &[table.i32_type(), table.i32_type()]);
         let zero_arity_param = table.parameterized(&generic_ivector, &[]);
+        // Host-shaped wrong-arity built-in PIIDs where declared arity == supplied args.len()
+        // (matching Python/JS `parameterized(piid, args)`) plus interface-base spelling and
+        // struct-nested form.
+        let host_ivector_2arg = table.parameterized(
+            &table.generic(crate::metadata_table::IVECTOR, 2),
+            &[table.i32_type(), table.u32_type()],
+        );
+        let iface_ivector_2arg = table.parameterized(
+            &table.interface(crate::metadata_table::IVECTOR),
+            &[table.i32_type(), table.u32_type()],
+        );
+        let host_imap_1arg = table.parameterized(
+            &table.generic(crate::metadata_table::IMAP, 1),
+            &[table.i32_type()],
+        );
+        let struct_with_imap_1arg = table.struct_type(
+            "Test.StructWithHostImap1Arg",
+            std::slice::from_ref(&host_imap_1arg),
+        );
+        let host_iref_2arg = table.parameterized(
+            &table.generic(crate::metadata_table::IREFERENCE, 2),
+            &[table.i32_type(), table.u32_type()],
+        );
+        let host_async_action_1arg = table.parameterized(
+            &table.generic(crate::metadata_table::IASYNC_ACTION, 1),
+            &[table.i32_type()],
+        );
         let open_async_op = table.async_operation(&generic_ivector);
         let open_async_action_prog = table.async_action_with_progress(&generic_ivector);
         let open_async_op_prog =
@@ -7981,26 +8008,28 @@ mod tests {
             );
         };
 
-        for (elem, has_legacy_iid) in [
-            (&open_generic_param, true),
-            (&wrong_arity_param, true),
-            (&zero_arity_param, true),
-            (&open_async_op, true),
-            (&open_async_action_prog, true),
-            (&open_async_op_prog, true),
-            (&open_rc, true),
-            (&struct_with_open_param, false),
+        for (elem, warm_target) in [
+            (&open_generic_param, &open_generic_param),
+            (&wrong_arity_param, &wrong_arity_param),
+            (&zero_arity_param, &zero_arity_param),
+            (&host_ivector_2arg, &host_ivector_2arg),
+            (&iface_ivector_2arg, &iface_ivector_2arg),
+            (&host_imap_1arg, &host_imap_1arg),
+            (&struct_with_imap_1arg, &host_imap_1arg),
+            (&host_iref_2arg, &host_iref_2arg),
+            (&host_async_action_1arg, &host_async_action_1arg),
+            (&open_async_op, &open_async_op),
+            (&open_async_action_prog, &open_async_action_prog),
+            (&open_async_op_prog, &open_async_op_prog),
+            (&open_rc, &open_rc),
+            (&struct_with_open_param, &open_generic_param),
         ] {
             let bundle_before = build_bundle(elem);
             assert_eq!(table.try_iid_kind_pure(elem.kind()), None);
             assert_bundle_rejects(elem, &bundle_before);
 
             // Warm legacy permissive `.iid()` (must NOT poison the validated IID caches).
-            if has_legacy_iid {
-                assert!(elem.iid().is_some());
-            } else {
-                assert!(open_generic_param.iid().is_some());
-            }
+            assert!(warm_target.iid().is_some());
             assert_eq!(table.try_iid_kind_pure(elem.kind()), None);
 
             // Re-run the EXACT SAME built/prepared signatures after `.iid()` warming.
@@ -8011,6 +8040,68 @@ mod tests {
             assert_bundle_rejects(elem, &bundle_after);
         }
 
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+
+        // Positive controls: valid built-in generics (IVector<i32>, IMap<HSTRING, i32>,
+        // IReference<i32>) and third-party custom generic PIIDs with matching declared arity
+        // remain accepted across DirectReceiveArray, Libffi ReceiveArray, PassArray, and FillArray.
+        let mut ok_fake = FakeComObject {
+            vtable: vtbl.as_ptr(),
+            calls: AtomicU32::new(0),
+        };
+        let ok_ptr = (&mut ok_fake as *mut FakeComObject).cast();
+
+        let valid_ivector_i32 = table.parameterized(
+            &table.generic(crate::metadata_table::IVECTOR, 1),
+            &[table.i32_type()],
+        );
+        let valid_imap_str_i32 = table.parameterized(
+            &table.generic(crate::metadata_table::IMAP, 2),
+            &[table.hstring(), table.i32_type()],
+        );
+        let valid_iref_i32 = table.parameterized(
+            &table.generic(crate::metadata_table::IREFERENCE, 1),
+            &[table.i32_type()],
+        );
+        let custom_piid = windows_core::GUID::from_u128(0xdead_beef_cafe_1234_5678_90ab_cdef_0123);
+        let valid_custom_2arg = table.parameterized(
+            &table.generic(custom_piid, 2),
+            &[table.i32_type(), table.u32_type()],
+        );
+
+        let mut expected_ok_calls = 0u32;
+        for valid_elem in [
+            &valid_ivector_i32,
+            &valid_imap_str_i32,
+            &valid_iref_i32,
+            &valid_custom_2arg,
+        ] {
+            assert!(table.try_iid_kind_pure(valid_elem.kind()).is_some());
+            assert_eq!(
+                validate_array_element_type(valid_elem, "ReceiveArray").unwrap(),
+                std::mem::size_of::<*mut c_void>()
+            );
+            let bundle = build_bundle(valid_elem);
+            let empty_arr = WinRTValue::Array(crate::array::ArrayData::empty(valid_elem.clone()));
+
+            // DirectReceiveArray, Libffi ReceiveArray, DirectPassArray0Out, DirectFillArray.
+            assert!(bundle.0.call_dynamic(ok_ptr, &[]).is_ok());
+            assert!(bundle.2.call_dynamic(ok_ptr, &[WinRTValue::U32(0)]).is_ok());
+            assert!(
+                bundle
+                    .4
+                    .call_dynamic(ok_ptr, std::slice::from_ref(&empty_arr))
+                    .is_ok()
+            );
+            assert!(
+                bundle
+                    .10
+                    .call_dynamic(ok_ptr, std::slice::from_ref(&empty_arr))
+                    .is_ok()
+            );
+            expected_ok_calls += 4;
+        }
+        assert_eq!(ok_fake.calls.load(Ordering::SeqCst), expected_ok_calls);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
     }
 }

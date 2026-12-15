@@ -147,10 +147,14 @@ impl MetadataTable {
             }
             TypeKind::Parameterized(idx) => {
                 let (generic_def, args) = self.get_parameterized(idx);
-                let piid = match generic_def {
-                    TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
-                    TypeKind::Interface(iid) => iid,
-                    _ => return Err(kind),
+                let piid = if allow_open_generic {
+                    match generic_def {
+                        TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
+                        TypeKind::Interface(iid) => iid,
+                        _ => return Err(kind),
+                    }
+                } else {
+                    validated_parameterized_piid(generic_def, args.len()).ok_or(kind)?
                 };
                 let arg_sigs: Result<Vec<String>, TypeKind> = args
                     .iter()
@@ -267,14 +271,7 @@ impl MetadataTable {
             }
             TypeKind::Parameterized(idx) => {
                 let (generic_def, args) = self.get_parameterized(idx);
-                let valid_base = match generic_def {
-                    TypeKind::Generic { piid, arity } => {
-                        piid != GUID::zeroed() && !args.is_empty() && arity as usize == args.len()
-                    }
-                    TypeKind::Interface(iid) => iid != GUID::zeroed() && !args.is_empty(),
-                    _ => false,
-                };
-                valid_base
+                validated_parameterized_piid(generic_def, args.len()).is_some()
                     && args
                         .iter()
                         .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
@@ -351,17 +348,7 @@ impl MetadataTable {
                     return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (generic_def, args) = self.get_parameterized(idx);
-                let piid = match generic_def {
-                    TypeKind::Generic { piid, arity }
-                        if piid != GUID::zeroed()
-                            && !args.is_empty()
-                            && arity as usize == args.len() =>
-                    {
-                        piid
-                    }
-                    TypeKind::Interface(iid) if iid != GUID::zeroed() && !args.is_empty() => iid,
-                    _ => return None,
-                };
+                let piid = validated_parameterized_piid(generic_def, args.len())?;
                 if !args
                     .iter()
                     .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
@@ -506,6 +493,80 @@ impl MetadataTable {
             _ => None,
         }
     }
+}
+
+const IREFERENCE_ARRAY: GUID = GUID::from_u128(0x61c17707_2d65_11e0_9ae8_d48564015472);
+const EVENT_HANDLER: GUID = GUID::from_u128(0x9de1c535_6ae1_11e0_84e1_18a905bcc53f);
+const TYPED_EVENT_HANDLER: GUID = GUID::from_u128(0x9de1c534_6ae1_11e0_84e1_18a905bcc53f);
+const IOBSERVABLE_MAP: GUID = GUID::from_u128(0x65df2bf5_bf39_41b5_aebc_5a9d865e472b);
+const MAP_CHANGED_EVENT_HANDLER: GUID = GUID::from_u128(0x179517f3_94ee_41f8_bddc_768a895544f3);
+const IMAP_CHANGED_EVENT_ARGS: GUID = GUID::from_u128(0x9939f4df_050a_4c0f_aa60_77075f9c4777);
+
+/// Authoritative generic parameter count for built-in WinRT generic PIIDs
+/// (`Windows.Foundation` / `Windows.Foundation.Collections`), and `Some(0)` for
+/// built-in non-generic WinRT IIDs that cannot be parameterized.
+///
+/// Returns `None` for third-party / unknown PIIDs so they continue to validate
+/// against their own declared arity.
+fn known_generic_piid_arity(piid: GUID) -> Option<usize> {
+    match piid {
+        // Non-generic built-in WinRT interfaces (cannot be parameterized).
+        IASYNC_ACTION | ASYNC_ACTION_COMPLETED_HANDLER | IVECTOR_CHANGED_EVENT_ARGS => Some(0),
+        // 1-argument built-in WinRT generic interfaces and delegates.
+        IITERABLE
+        | IITERATOR
+        | IVECTOR
+        | IVECTOR_VIEW
+        | IOBSERVABLE_VECTOR
+        | VECTOR_CHANGED_EVENT_HANDLER
+        | IREFERENCE
+        | IREFERENCE_ARRAY
+        | EVENT_HANDLER
+        | IMAP_CHANGED_EVENT_ARGS
+        | IASYNC_OPERATION
+        | IASYNC_ACTION_WITH_PROGRESS
+        | ASYNC_OPERATION_COMPLETED_HANDLER
+        | ASYNC_ACTION_PROGRESS_HANDLER
+        | ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER => Some(1),
+        // 2-argument built-in WinRT generic interfaces and delegates.
+        IMAP
+        | IMAP_VIEW
+        | IOBSERVABLE_MAP
+        | IKEY_VALUE_PAIR
+        | MAP_CHANGED_EVENT_HANDLER
+        | TYPED_EVENT_HANDLER
+        | IASYNC_OPERATION_WITH_PROGRESS
+        | ASYNC_OPERATION_PROGRESS_HANDLER
+        | ASYNC_OPERATION_WITH_PROGRESS_COMPLETED_HANDLER => Some(2),
+        _ => None,
+    }
+}
+
+/// Validate the base generic definition and argument count of a `Parameterized`
+/// descriptor, returning its non-zero PIID when valid.
+///
+/// Enforces:
+/// - `arg_count > 0`
+/// - `piid != GUID::zeroed()`
+/// - for `TypeKind::Generic { piid, arity }`, `arity as usize == arg_count`
+/// - for any known built-in WinRT PIID (whether spelled as `Generic` or
+///   `Interface`), `arg_count` matches [`known_generic_piid_arity`].
+fn validated_parameterized_piid(generic_def: TypeKind, arg_count: usize) -> Option<GUID> {
+    if arg_count == 0 {
+        return None;
+    }
+    let piid = match generic_def {
+        TypeKind::Generic { piid, arity } if arity as usize == arg_count => piid,
+        TypeKind::Interface(piid) => piid,
+        _ => return None,
+    };
+    if piid == GUID::zeroed() {
+        return None;
+    }
+    if !known_generic_piid_arity(piid).is_none_or(|expected| expected == arg_count) {
+        return None;
+    }
+    Some(piid)
 }
 
 #[cfg(test)]
@@ -832,5 +893,122 @@ mod tests {
         let bad_param = table.parameterized(&table.generic(IVECTOR, 1), &[str_arr]);
         assert!(bad_param.try_signature_string().is_err());
         assert!(!bad_param.display_name().is_empty());
+    }
+
+    #[test]
+    fn known_builtin_generic_piids_enforce_authoritative_arity_and_allow_third_party_generics() {
+        let table = MetadataTable::new();
+
+        // Host-shaped wrong-arity descriptors (declared arity == supplied args.len(),
+        // as constructed by Python/JS `parameterized(piid, args)`) and interface-base
+        // spellings must be rejected both cold and after permissive `.iid()`.
+        let wrong_1arg_with_2 = [
+            IITERABLE,
+            IITERATOR,
+            IVECTOR,
+            IVECTOR_VIEW,
+            IOBSERVABLE_VECTOR,
+            VECTOR_CHANGED_EVENT_HANDLER,
+            IREFERENCE,
+            IREFERENCE_ARRAY,
+            EVENT_HANDLER,
+            IMAP_CHANGED_EVENT_ARGS,
+            IASYNC_OPERATION,
+            IASYNC_ACTION_WITH_PROGRESS,
+            ASYNC_OPERATION_COMPLETED_HANDLER,
+            ASYNC_ACTION_PROGRESS_HANDLER,
+            ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER,
+        ];
+        for piid in wrong_1arg_with_2 {
+            assert_eq!(known_generic_piid_arity(piid), Some(1));
+            for base in [table.generic(piid, 2), table.interface(piid)] {
+                let bad = table.parameterized(&base, &[table.i32_type(), table.u32_type()]);
+                assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+                assert!(table.try_closed_signature_string_kind(bad.kind()).is_err());
+                // Warming legacy `.iid()` must not poison the validated cache.
+                assert!(bad.iid().is_some());
+                assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+            }
+            // Valid 1-arg instantiation succeeds.
+            let ok = table.parameterized(&table.generic(piid, 1), &[table.i32_type()]);
+            assert!(table.try_iid_kind_pure(ok.kind()).is_some());
+            assert!(table.is_valid_closed_winrt_type_kind(ok.kind(), 0));
+            assert!(table.try_closed_signature_string_kind(ok.kind()).is_ok());
+        }
+
+        let wrong_2arg_with_1_or_3 = [
+            IMAP,
+            IMAP_VIEW,
+            IOBSERVABLE_MAP,
+            IKEY_VALUE_PAIR,
+            MAP_CHANGED_EVENT_HANDLER,
+            TYPED_EVENT_HANDLER,
+            IASYNC_OPERATION_WITH_PROGRESS,
+            ASYNC_OPERATION_PROGRESS_HANDLER,
+            ASYNC_OPERATION_WITH_PROGRESS_COMPLETED_HANDLER,
+        ];
+        for piid in wrong_2arg_with_1_or_3 {
+            assert_eq!(known_generic_piid_arity(piid), Some(2));
+            for base in [table.generic(piid, 1), table.interface(piid)] {
+                let bad_1 = table.parameterized(&base, &[table.i32_type()]);
+                assert_eq!(table.try_iid_kind_pure(bad_1.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad_1.kind(), 0));
+                assert!(bad_1.iid().is_some());
+                assert_eq!(table.try_iid_kind_pure(bad_1.kind()), None);
+            }
+            let bad_3 = table.parameterized(
+                &table.generic(piid, 3),
+                &[table.i32_type(), table.i32_type(), table.i32_type()],
+            );
+            assert_eq!(table.try_iid_kind_pure(bad_3.kind()), None);
+            assert!(bad_3.iid().is_some());
+            assert_eq!(table.try_iid_kind_pure(bad_3.kind()), None);
+
+            // Valid 2-arg instantiation succeeds.
+            let ok = table.parameterized(
+                &table.generic(piid, 2),
+                &[table.hstring(), table.i32_type()],
+            );
+            assert!(table.try_iid_kind_pure(ok.kind()).is_some());
+            assert!(table.is_valid_closed_winrt_type_kind(ok.kind(), 0));
+            assert!(table.try_closed_signature_string_kind(ok.kind()).is_ok());
+        }
+
+        // Built-in non-generic WinRT IIDs cannot be parameterized.
+        for non_generic in [
+            IASYNC_ACTION,
+            ASYNC_ACTION_COMPLETED_HANDLER,
+            IVECTOR_CHANGED_EVENT_ARGS,
+        ] {
+            assert_eq!(known_generic_piid_arity(non_generic), Some(0));
+            let bad = table.parameterized(&table.generic(non_generic, 1), &[table.i32_type()]);
+            assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+            assert!(bad.iid().is_some());
+            assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+        }
+
+        // Third-party custom generic PIIDs continue working with their own declared arities,
+        // while still rejecting mismatched declared vs supplied counts.
+        let custom_piid = GUID::from_u128(0xabcd_1234_5678_90ab_cdef_0123_4567_89ab);
+        assert_eq!(known_generic_piid_arity(custom_piid), None);
+        let custom_ok = table.parameterized(
+            &table.generic(custom_piid, 2),
+            &[table.i32_type(), table.u32_type()],
+        );
+        assert!(table.try_iid_kind_pure(custom_ok.kind()).is_some());
+        assert!(table.is_valid_closed_winrt_type_kind(custom_ok.kind(), 0));
+        assert!(
+            table
+                .try_closed_signature_string_kind(custom_ok.kind())
+                .is_ok()
+        );
+
+        let custom_mismatch =
+            table.parameterized(&table.generic(custom_piid, 2), &[table.i32_type()]);
+        assert_eq!(table.try_iid_kind_pure(custom_mismatch.kind()), None);
+        assert!(!table.is_valid_closed_winrt_type_kind(custom_mismatch.kind(), 0));
     }
 }
