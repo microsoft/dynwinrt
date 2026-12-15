@@ -839,6 +839,10 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
   `ObjectValueView`, a `Mapping`. Releasing the underlying generated wrapper
   makes native reads and writes through the view raise the usual released-object
   error; a live WinRT null entry still reads as `None`.
+- Iterating `view.items()` or `view.values()` converts each value directly
+  from its map entry. Distinct native string keys can decode to the same
+  Python string, but iteration still yields both values. Membership in
+  `view.items()` looks up the exact key supplied by the caller.
 - Reads return `None` for WinRT null, a runtime object that is not a box as
   its `DynWinRTValue`, and `unbox_object(value, preserve_type=preserve_type)`
   for a box. Where `unbox_object` raises for a box without a Python form, the

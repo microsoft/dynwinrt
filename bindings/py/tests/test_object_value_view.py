@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -163,7 +164,10 @@ class GeneratedStyle:
         while iterator.call_0(7, T.bool_type()).to_bool():  # get_HasCurrent
             current = iterator.call_0(6, OBJECT)  # get_Current
             key = current.call_0(6, self._keys.type)  # get_Key
-            yield SimpleNamespace(key=self._keys.from_native(key))
+            value = current.call_0(7, self._value_type)  # get_Value
+            yield SimpleNamespace(
+                key=self._keys.from_native(key), value=None if value.is_null() else value
+            )
             iterator.call_0(8, T.bool_type())  # MoveNext
 
 
@@ -773,6 +777,55 @@ def test_raw_setdefault_propagates_native_failure_without_consuming_default(
         default.release()
         owner.release()
     assert owner.is_closed
+
+
+@pytest.mark.parametrize("preserve_type", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_iteration_keeps_values_with_lossy_string_keys(preserve_type, collision):
+    properties = property_set()
+    original, decoded = "a\ud800b", "a\ufffdb"
+    properties[original] = to_winrt_object("one")
+    if collision:
+        properties[decoded] = to_winrt_object("two")
+
+    expected = ["one", "two"] if collision else ["one"]
+    for mapping in (properties, properties.get_view()):
+        view = object_value_view(mapping, preserve_type=preserve_type)
+        pairs = list(view.items())
+        assert sorted(pairs) == [(decoded, value) for value in expected]
+        assert list(view.values()) == [value for _, value in pairs]
+        assert "one" in view.values()
+        assert (original, "one") in view.items()
+        assert (decoded, "one") not in view.items()
+        assert ((decoded, "two") in view.items()) is collision
+        if collision:
+            assert view != {decoded: "one"}
+        else:
+            assert view == {decoded: "one"}
+
+
+@pytest.mark.parametrize("preserve_type", [False, True])
+def test_iteration_reads_map_items_once_without_lookup(monkeypatch, preserve_type):
+    properties = property_set()
+    properties["a"] = to_winrt_object(values.UInt32(7))
+    properties["b"] = to_winrt_object("two")
+
+    def unexpected_lookup(*args):
+        pytest.fail("iteration looked up a key")
+
+    for mapping in (properties, properties.get_view()):
+        view = object_value_view(mapping, preserve_type=preserve_type)
+        items = Mock(wraps=mapping.items)
+        monkeypatch.setattr(mapping, "items", items)
+        for name in ("__getitem__", "has_key", "lookup"):
+            monkeypatch.setattr(type(mapping), name, unexpected_lookup)
+        pairs = list(view.items())
+        assert sorted(pairs) == [("a", 7), ("b", "two")]
+        assert type(dict(pairs)["a"]) is (values.UInt32 if preserve_type else int)
+        items.assert_called_once_with()
+        items.reset_mock()
+        assert list(view.values()) == [value for _, value in pairs]
+        items.assert_called_once_with()
 
 
 def test_contains_len_and_iteration_do_not_unbox(monkeypatch):
