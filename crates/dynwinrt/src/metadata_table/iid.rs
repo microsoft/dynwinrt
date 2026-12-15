@@ -211,116 +211,213 @@ impl MetadataTable {
     }
 
     pub(crate) fn iid_kind(&self, kind: TypeKind) -> Option<GUID> {
+        if let Some(iid) = self.try_iid_kind_pure(kind) {
+            return Some(iid);
+        }
+        // Permissive legacy fallback for open/malformed/zero-IID descriptors.
+        // Never populates the validated IID caches so `try_iid_kind_pure` stays
+        // immune to cache poisoning after an unrelated `.iid()` call.
         match kind {
             TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
             TypeKind::RuntimeClass(idx) => {
-                if let Some(iid) = self.get_cached_runtime_class_iid(idx) {
-                    return Some(iid);
-                }
                 let (_, default_interface) = self.get_runtime_class(idx);
-                let iid = self.iid_kind(default_interface)?;
-                Some(self.set_cached_runtime_class_iid(idx, iid))
+                self.iid_kind(default_interface)
             }
             TypeKind::IAsyncAction => Some(IASYNC_ACTION),
             TypeKind::Parameterized(idx) => {
-                if let Some(iid) = self.get_cached_parameterized_iid(idx) {
-                    return Some(iid);
-                }
                 let (generic_def, args) = self.get_parameterized(idx);
                 let piid = match generic_def {
                     TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => piid,
                     _ => panic!("Parameterized base must be Generic or Interface"),
                 };
-                let iid = self.compute_parameterized_iid(&piid, &args);
-                Some(self.set_cached_parameterized_iid(idx, iid))
+                Some(self.compute_parameterized_iid(&piid, &args))
             }
             TypeKind::IAsyncOperation(idx) => {
-                if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
-                }
                 let inner = self.get_inner_type(idx);
-                let iid = self.compute_parameterized_iid(&IASYNC_OPERATION, &[inner]);
-                Some(self.set_cached_async_unary_iid(idx, iid))
+                Some(self.compute_parameterized_iid(&IASYNC_OPERATION, &[inner]))
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
-                if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
-                }
                 let inner = self.get_inner_type(idx);
-                let iid = self.compute_parameterized_iid(&IASYNC_ACTION_WITH_PROGRESS, &[inner]);
-                Some(self.set_cached_async_unary_iid(idx, iid))
+                Some(self.compute_parameterized_iid(&IASYNC_ACTION_WITH_PROGRESS, &[inner]))
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
-                if let Some(iid) = self.get_cached_async_pair_iid(idx) {
-                    return Some(iid);
-                }
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
-                let iid = self.compute_parameterized_iid(
+                Some(self.compute_parameterized_iid(
                     &IASYNC_OPERATION_WITH_PROGRESS,
                     &[result_type, progress_type],
-                );
-                Some(self.set_cached_async_pair_iid(idx, iid))
+                ))
             }
             _ => None,
         }
     }
 
+    /// Pure-Rust recursive check that `kind` is a valid, closed WinRT interface/delegate
+    /// descriptor with non-zero IIDs/PIIDs, matching generic arity, and closed valid
+    /// type arguments. Never constructs `windows_core::Error` or disturbs TLS `IErrorInfo`.
+    fn is_valid_closed_interface_kind(&self, kind: TypeKind, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match kind {
+            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => iid != GUID::zeroed(),
+            TypeKind::IAsyncAction => true,
+            TypeKind::RuntimeClass(idx) => {
+                let (_, default_interface) = self.get_runtime_class(idx);
+                self.is_valid_closed_interface_kind(default_interface, depth + 1)
+            }
+            TypeKind::Parameterized(idx) => {
+                let (generic_def, args) = self.get_parameterized(idx);
+                let valid_base = match generic_def {
+                    TypeKind::Generic { piid, arity } => {
+                        piid != GUID::zeroed() && !args.is_empty() && arity as usize == args.len()
+                    }
+                    TypeKind::Interface(iid) => iid != GUID::zeroed() && !args.is_empty(),
+                    _ => false,
+                };
+                valid_base
+                    && args
+                        .iter()
+                        .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
+            }
+            TypeKind::IAsyncOperation(idx) | TypeKind::IAsyncActionWithProgress(idx) => {
+                let inner = self.get_inner_type(idx);
+                self.is_valid_closed_winrt_type_kind(inner, depth + 1)
+            }
+            TypeKind::IAsyncOperationWithProgress(idx) => {
+                let (result_type, progress_type) = self.get_inner_type_pair(idx);
+                self.is_valid_closed_winrt_type_kind(result_type, depth + 1)
+                    && self.is_valid_closed_winrt_type_kind(progress_type, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Pure-Rust recursive check that `kind` is a valid, closed WinRT value or COM type
+    /// (excluding arrays, open generics, `OutValue`, `ArrayOfIUnknown`, empty structs,
+    /// structs with malformed fields, and zero/malformed COM IIDs).
+    /// Never constructs `windows_core::Error` or disturbs TLS `IErrorInfo`.
+    pub(crate) fn is_valid_closed_winrt_type_kind(&self, kind: TypeKind, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if kind.primitive_size().is_some() {
+            return true;
+        }
+        match kind {
+            TypeKind::HString | TypeKind::Object => true,
+            kind if kind.is_com_pointer() => self.is_valid_closed_interface_kind(kind, depth),
+            TypeKind::Struct(idx) => {
+                if self.try_array_element_size_kind(kind).is_none() {
+                    return false;
+                }
+                let (_, field_kinds) = self.get_struct_name_and_fields(idx);
+                !field_kinds.is_empty()
+                    && field_kinds
+                        .iter()
+                        .all(|field| self.is_valid_closed_winrt_type_kind(*field, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// Pure-Rust, non-panicking cached IID probe used during method preparation.
     ///
-    /// Returns `None` for non-interface or malformed/open parameterized types without
-    /// constructing `windows_core::Error` or modifying thread-local `IErrorInfo`.
+    /// Returns `None` for non-interface, zero-IID, or malformed/open parameterized types
+    /// without constructing `windows_core::Error` or modifying thread-local `IErrorInfo`.
+    /// Only validated, closed, non-zero IIDs are stored in the IID caches.
     pub(crate) fn try_iid_kind_pure(&self, kind: TypeKind) -> Option<GUID> {
+        self.try_iid_kind_pure_depth(kind, 0)
+    }
+
+    fn try_iid_kind_pure_depth(&self, kind: TypeKind, depth: usize) -> Option<GUID> {
+        if depth > 64 {
+            return None;
+        }
         match kind {
-            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
+            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => {
+                (iid != GUID::zeroed()).then_some(iid)
+            }
             TypeKind::RuntimeClass(idx) => {
                 if let Some(iid) = self.get_cached_runtime_class_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (_, default_interface) = self.get_runtime_class(idx);
-                let iid = self.try_iid_kind_pure(default_interface)?;
+                let iid = self.try_iid_kind_pure_depth(default_interface, depth + 1)?;
                 Some(self.set_cached_runtime_class_iid(idx, iid))
             }
             TypeKind::IAsyncAction => Some(IASYNC_ACTION),
             TypeKind::Parameterized(idx) => {
                 if let Some(iid) = self.get_cached_parameterized_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (generic_def, args) = self.get_parameterized(idx);
                 let piid = match generic_def {
-                    TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
-                    TypeKind::Interface(iid) => iid,
+                    TypeKind::Generic { piid, arity }
+                        if piid != GUID::zeroed()
+                            && !args.is_empty()
+                            && arity as usize == args.len() =>
+                    {
+                        piid
+                    }
+                    TypeKind::Interface(iid) if iid != GUID::zeroed() && !args.is_empty() => iid,
                     _ => return None,
                 };
+                if !args
+                    .iter()
+                    .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
+                {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&piid, &args, false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_parameterized_iid(idx, iid))
             }
             TypeKind::IAsyncOperation(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let inner = self.get_inner_type(idx);
+                if !self.is_valid_closed_winrt_type_kind(inner, depth + 1) {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&IASYNC_OPERATION, &[inner], false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let inner = self.get_inner_type(idx);
+                if !self.is_valid_closed_winrt_type_kind(inner, depth + 1) {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&IASYNC_ACTION_WITH_PROGRESS, &[inner], false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_pair_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
+                if !self.is_valid_closed_winrt_type_kind(result_type, depth + 1)
+                    || !self.is_valid_closed_winrt_type_kind(progress_type, depth + 1)
+                {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(
                         &IASYNC_OPERATION_WITH_PROGRESS,
@@ -328,6 +425,9 @@ impl MetadataTable {
                         false,
                     )
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_pair_iid(idx, iid))
             }
             _ => None,
