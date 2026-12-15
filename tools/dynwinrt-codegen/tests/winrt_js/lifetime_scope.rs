@@ -2066,6 +2066,83 @@ void [syncVal, asyncVal, thenableVal, manualScope, errCode, errCode2, _rtValue, 
 }
 
 #[test]
+fn winrt_support_v1_matches_embedded_lifetime() {
+    use dynwinrt_codegen::codegen::winrt::javascript::lifetime::{
+        LIFETIME_MODULE_DTS, LIFETIME_MODULE_ESM_JS, LIFETIME_MODULE_JS,
+    };
+    let output = std::env::temp_dir().join(format!("dynwinrt-support-v1-{}", std::process::id()));
+    fs::create_dir_all(&output).unwrap();
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bindings/js/runtime");
+    fs::write(output.join("embedded.cjs"), LIFETIME_MODULE_JS).unwrap();
+    fs::write(output.join("embedded.mjs"), LIFETIME_MODULE_ESM_JS).unwrap();
+    // Run without a built addon, including in the standalone codegen CI job.
+    let factory = fs::read_to_string(runtime.join("winrt-support-v1.js")).unwrap();
+    let script = format!(
+        r#"
+import assert from 'node:assert/strict';
+import {{ AsyncLocalStorage, AsyncResource }} from 'node:async_hooks';
+import {{ types as utilTypes }} from 'node:util';
+import cjs from './embedded.cjs';
+import * as esm from './embedded.mjs';
+{factory}
+const support = createWinrtSupport({{
+  DynWinRtValue: class {{ static activationFactory() {{}} release() {{}} cast() {{}} isNull() {{}} }},
+  DynWinRtMethodHandle: class {{ invoke() {{}} invokeAll() {{}} }},
+}}, 1);
+assert.equal(Object.keys(support).length, 43);
+for (const original of [cjs, esm]) {{
+  for (const key of [null, 'ev', 'impl', 'ProjectedLifetimeErrorCode']) {{
+    const actual = key ? support[key] : support;
+    const expected = key ? original[key] : original;
+    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort());
+    for (const name of Object.keys(expected)) {{
+      assert.equal(typeof actual[name], typeof expected[name], name);
+      if (typeof expected[name] === 'function') assert.equal(actual[name].length, expected[name].length, name);
+    }}
+  }}
+}}
+"#
+    );
+    fs::write(output.join("check.mjs"), script).unwrap();
+    assert!(
+        Command::new("node")
+            .arg("check.mjs")
+            .current_dir(&output)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    if let Some(tsc) = support::resolve_tsc() {
+        support::write_winrt_runtime_stub(&output);
+        fs::write(output.join("embedded.d.ts"), LIFETIME_MODULE_DTS).unwrap();
+        let name = "winrt-support-v1.d.ts";
+        fs::copy(runtime.join(name), output.join(name)).unwrap();
+        fs::write(
+            output.join("check.ts"),
+            r#"
+import type * as Old from './embedded.js';
+import type * as New from './winrt-support-v1.js';
+import type { WinRtObject } from '@microsoft/dynwinrt';
+type Same<A, B> = [A, B] extends [B, A] ? true : false;
+const keys: Same<keyof typeof Old, keyof New.WinrtSupport> = true;
+const exportsMatch: Same<typeof Old, New.WinrtSupport> = true;
+const scope: Same<Old.ProjectedLifetimeScope, New.ProjectedLifetimeScope> = true;
+const errors: Same<Old.ProjectedLifetimeErrorCode, New.ProjectedLifetimeErrorCode> = true;
+const owner: Same<Old.ProjectedCompositionOwner, New.ProjectedCompositionOwner> = true;
+const type: Same<Old.ProjectedType<WinRtObject>, New.ProjectedType<WinRtObject>> = true;
+declare const support: New.WinrtSupport;
+// @ts-expect-error Generated JS helpers are not part of the public lifetime declarations.
+support.impl;
+"#,
+        )
+        .unwrap();
+        support::run_strict_tsc(&tsc, &output);
+    }
+    fs::remove_dir_all(output).unwrap();
+}
+
+#[test]
 fn lifetime_dts_const_matches_default_runtime_import() {
     assert_eq!(
         dynwinrt_codegen::codegen::winrt::javascript::lifetime::lifetime_module_dts(

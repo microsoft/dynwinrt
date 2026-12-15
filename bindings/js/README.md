@@ -98,6 +98,26 @@ numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for
 `E_NOINTERFACE`) and string `.code` (`'GenericFailure'`, or `'ERR_WINRT_CANCELED'`
 with `hresult === undefined` for `AsyncStatus::Canceled`; typed as `DynWinRtError`).
 
+### Versioned support for generated WinRT packages
+
+`@microsoft/dynwinrt/winrt-support/v1` is a separate CommonJS and ESM entry for
+generated code. Importing it does not load the native addon. A package's
+`lifetime.js` can pass its own runtime and literal contract version once:
+
+```js
+const runtime = require('@microsoft/dynwinrt');
+const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');
+const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-structs']);
+```
+
+`createWinrtSupport` runs `requireWinrtSupport(runtime, version, capabilities)`
+before creating an isolated scope and composition domain. Request only the
+native capabilities the package needs. The shim must supply its expected
+version, not copy the installed `WINRT_SUPPORT_VERSION`. Cache the result
+per package so types share tracking within that package only. The public
+types match `lifetime.d.ts`; the remaining helpers are internal to generated
+JavaScript. Existing generated packages continue to use their embedded helpers.
+
 ### Generated module layout
 
 Generated WinRT implementations use canonical namespace paths. Prefer the root
