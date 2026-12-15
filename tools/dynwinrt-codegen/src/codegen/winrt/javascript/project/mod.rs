@@ -3571,6 +3571,7 @@ fn project_delegate_with_names(
     if !used_structs.is_empty() {
         runtime_symbols.push("DynWinRtStruct".into());
     }
+    let identity = super::implementation::DELEGATE_IDENTITY_BINDING;
     let mut imports = vec![
         ProjectedImport {
             symbols: runtime_symbols,
@@ -3585,7 +3586,7 @@ fn project_delegate_with_names(
                 "DynWinRtMethodSig".into(),
                 "DynWinRtArray".into(),
                 "DynWinRtDelegateMethod".into(),
-                "sameWinrtObject".into(),
+                format!("sameWinrtObject as {identity}"),
             ],
             from: context.runtime_import_name().into(),
             runtime_only: true,

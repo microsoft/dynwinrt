@@ -1115,7 +1115,8 @@ fn render_native_esm(file: &ProjectedFile) -> String {
             continue;
         }
         for sym in &imp.symbols {
-            if used_idents.contains(sym.as_str()) {
+            let (_, local) = commonjs::parse_import_specifier(sym);
+            if used_idents.contains(local) {
                 push_import(&imp.from, sym);
             }
         }
@@ -1283,13 +1284,14 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
             .symbols
             .iter()
             .filter(|s| {
+                let (_, local) = commonjs::parse_import_specifier(s);
                 if !imp.is_runtime_package
-                    && !body_markers.contains(s.as_str())
-                    && !used_idents.contains(s.as_str())
+                    && !body_markers.contains(local)
+                    && !used_idents.contains(local)
                 {
                     return false;
                 }
-                seen_symbols.insert(s.to_string())
+                seen_symbols.insert(local.to_string())
             })
             .map(|s| s.as_str())
             .collect();
