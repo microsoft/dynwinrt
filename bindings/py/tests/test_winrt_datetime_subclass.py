@@ -457,13 +457,21 @@ def test_tzinfo_utcoffset_receives_plain_base_datetime_without_subclass_shift():
         def replace(self, *args, **kwargs):
             return datetime(2000, 1, 1)
 
+    class SubThrowingReplace(datetime):
+        def replace(self, *args, **kwargs):
+            raise RuntimeError("subclass replace() must not be called")
+
+    class DelegatingThrowingReplace(SubThrowingReplace):
+        def __sub__(self, other):
+            return NotImplemented
+
     utc_12 = datetime(2024, 6, 15, 12, 0, tzinfo=timezone.utc)
     utc_13 = datetime(2024, 6, 15, 13, 0, tzinfo=timezone.utc)
     ticks_12 = _dynwinrt_datetime_to_ticks(utc_12)
     wdt_12 = WinRTDateTime.from_datetime(utc_12)
     wdt_13 = WinRTDateTime.from_datetime(utc_13)
 
-    # 1. Subclass overriding .month must NOT cause a 1-hour shift in ticks or subtraction.
+    # 1. Subclass overriding .month must NOT cause a 1-hour shift in ticks, equality, or subtraction.
     dst_tz = SeasonalDstTZ()
     sub_month = SubMonthOverride(2024, 6, 15, 14, 0, tzinfo=dst_tz)
     assert sub_month.month == 1
@@ -471,16 +479,10 @@ def test_tzinfo_utcoffset_receives_plain_base_datetime_without_subclass_shift():
     assert WinRTDateTime.from_datetime(sub_month).universal_time == ticks_12
     assert wdt_12 - sub_month == timedelta(0)
     assert wdt_12.__rsub__(sub_month) == timedelta(0)
-    # Comparison/hash consistency: CPython hash(sub_month) observes sub_month.month == 1
-    # (+01:00 -> 13:00 UTC), which differs from hash(wdt_12) (12:00 UTC). Neither wdt_12
-    # nor wdt_13 may compare equal to sub_month while hashes disagree.
-    assert hash(sub_month) != hash(wdt_12)
-    assert (wdt_12 == sub_month) is False
-    assert (wdt_12 != sub_month) is True
+    assert (wdt_12 == sub_month) is True
+    assert (wdt_12 != sub_month) is False
     assert (wdt_13 == sub_month) is False
     assert (wdt_13 != sub_month) is True
-    table = {wdt_12: "wdt12", sub_month: "sub_month"}
-    assert len(table) == 2 and table[wdt_12] == "wdt12" and table[sub_month] == "sub_month"
 
     # 2. Subclass overriding .fold must NOT shift fold=0 timestamps by 1 hour.
     fold_tz = _FoldAmbiguousTZ()
@@ -494,45 +496,94 @@ def test_tzinfo_utcoffset_receives_plain_base_datetime_without_subclass_shift():
     assert wdt_fold0 - sub_fold == timedelta(0)
     assert wdt_fold0.__rsub__(sub_fold) == timedelta(0)
     assert (wdt_fold0 == sub_fold) is False
+    assert (wdt_fold0 != sub_fold) is True
 
-    # 3. Subclass overriding .replace() must NOT affect a tzinfo calling dt.replace(...).
+    # 3. Subclass overriding or raising in .replace() must NOT affect a tzinfo calling dt.replace(...).
     replace_tz = ReplaceInspectingDstTZ()
     sub_replace = SubReplaceOverride(2024, 6, 15, 14, 0, tzinfo=replace_tz)
     assert _dynwinrt_datetime_to_ticks(sub_replace) == ticks_12
     assert WinRTDateTime.from_datetime(sub_replace).universal_time == ticks_12
     assert wdt_12 - sub_replace == timedelta(0)
     assert wdt_12.__rsub__(sub_replace) == timedelta(0)
-    assert hash(sub_replace) != hash(wdt_12)
-    assert (wdt_12 == sub_replace) is False
+    assert (wdt_12 == sub_replace) is True
+    assert (wdt_12 != sub_replace) is False
     assert (wdt_13 == sub_replace) is False
 
-    # 4. Fold=1 subclass where overridden month only diverges at fold=0 (CPython __hash__).
-    class Fold0MonthDivergeTZ(tzinfo):
-        def utcoffset(self, dt):
-            if dt is None:
-                return None
-            if dt.month == 6 and dt.fold == 0:
-                return timedelta(hours=1)
-            return timedelta(hours=2)
+    throwing = SubThrowingReplace(2024, 6, 15, 14, 0, tzinfo=replace_tz)
+    w_throwing = WinRTDateTime.from_datetime(throwing)
+    assert w_throwing.universal_time == ticks_12
+    assert (w_throwing == throwing) is True
+    assert (w_throwing != throwing) is False
+    assert (w_throwing < throwing) is False
+    assert (w_throwing <= throwing) is True
+    assert (w_throwing > throwing) is False
+    assert (w_throwing >= throwing) is True
+    assert w_throwing - throwing == timedelta(0)
+    assert w_throwing.__rsub__(throwing) == timedelta(0)
 
-        def dst(self, dt):
-            return timedelta(0)
+    delegating_throwing = DelegatingThrowingReplace(2024, 6, 15, 14, 0, tzinfo=replace_tz)
+    assert delegating_throwing - w_throwing == timedelta(0)
+    assert WinRTDateTime(ticks_12 + 1) - delegating_throwing == WinRTTimeSpan(1)
+    assert delegating_throwing - WinRTDateTime(ticks_12 - 1) == WinRTTimeSpan(1)
 
-    class SubMonth6(datetime):
-        @property
-        def month(self):
-            return 6
-
-    sub_f1 = SubMonth6(2024, 7, 15, 14, 0, tzinfo=Fold0MonthDivergeTZ(), fold=1)
-    wdt_jul12 = WinRTDateTime.from_datetime(datetime(2024, 7, 15, 12, 0, tzinfo=timezone.utc))
-    assert _dynwinrt_datetime_to_ticks(sub_f1) == wdt_jul12.universal_time
-    assert hash(sub_f1) != hash(wdt_jul12)
-    assert (wdt_jul12 == sub_f1) is False
-    assert (wdt_jul12 != sub_f1) is True
-
-    # 5. Plain aware datetime with SeasonalDstTZ still compares equal and hashes identically.
+    # 4. Plain aware datetime with SeasonalDstTZ compares equal and hashes identically.
     plain_summer = datetime(2024, 6, 15, 14, 0, tzinfo=dst_tz)
     assert _dynwinrt_datetime_to_ticks(plain_summer) == ticks_12
     assert hash(plain_summer) == hash(wdt_12)
     assert (wdt_12 == plain_summer) is True
     assert (plain_summer == wdt_12) is True
+
+
+def test_winrt_datetime_eq_ignores_subclass_hash_and_allows_unhashable_subclasses():
+    class Fixed(tzinfo):
+        def utcoffset(self, dt):
+            return timedelta(hours=2)
+
+        def dst(self, dt):
+            return timedelta(0)
+
+    class SubDT(datetime):
+        pass
+
+    class UnhashableWinRTDateTime(WinRTDateTime):
+        __hash__ = None  # type: ignore[assignment]
+
+    class CustomHashWinRTDateTime(WinRTDateTime):
+        def __hash__(self):
+            return 1234567
+
+    for fold in (0, 1):
+        d = SubDT(2024, 6, 15, 14, 0, tzinfo=Fixed(), fold=fold)
+
+        # Unhashable WinRTDateTime subclass compares cleanly without invoking __hash__.
+        w_unhashable = UnhashableWinRTDateTime.from_datetime(d)
+        with pytest.raises(TypeError, match="unhashable"):
+            hash(w_unhashable)
+        assert (w_unhashable == d) is True
+        assert (w_unhashable != d) is False
+        assert (d == w_unhashable) is True
+        assert (d != w_unhashable) is False
+
+        # Custom __hash__ on a WinRTDateTime subclass must not alter equality.
+        w_custom = CustomHashWinRTDateTime.from_datetime(d)
+        assert hash(w_custom) == 1234567
+        assert hash(w_custom) != hash(d)
+        assert (w_custom == d) is True
+        assert (w_custom != d) is False
+
+        # Even if a custom __hash__ collides with hash(d), unequal timestamps stay False.
+        d_hash = hash(d)
+
+        class CollidingHashWinRTDateTime(WinRTDateTime):
+            def __hash__(self):
+                return d_hash
+
+        w_different = CollidingHashWinRTDateTime(w_custom.universal_time + 1)
+        assert hash(w_different) == hash(d)
+        assert (w_different == d) is False
+        assert (w_different != d) is True
+
+        # Compliant hashable WinRTDateTime and SubDT still satisfy a == b => hash(a) == hash(b).
+        w_plain = WinRTDateTime.from_datetime(d)
+        assert (w_plain == d) is True
+        assert hash(w_plain) == hash(d)

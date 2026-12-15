@@ -803,23 +803,7 @@ class WinRTDateTime(_datetime):
             return False
         if self._universal_time != _dynwinrt_raw_datetime_ticks(plain, offset):
             return False
-        if _dynwinrt_is_fold_ambiguous(plain):
-            return False
-        if other_type is not _datetime and type(_datetime_tzinfo(plain)) is not _timezone:
-            orig_offset = _datetime_utcoffset(other)
-            if (
-                orig_offset is None
-                or not issubclass(type(orig_offset), _timedelta)
-                or _dynwinrt_raw_timedelta_ticks(orig_offset) != _dynwinrt_raw_timedelta_ticks(offset)
-            ):
-                return False
-            if (
-                _datetime_fold(other) != 0
-                and other_type.__hash__ is _datetime.__hash__
-                and self.__hash__() != _datetime.__hash__(other)
-            ):
-                return False
-        return True
+        return not _dynwinrt_is_fold_ambiguous(plain)
 
     def __ne__(self, other):
         result = self.__eq__(other)
