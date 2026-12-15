@@ -42,7 +42,7 @@ before(() => {
       '--winmd',
       `${winmd};${nullableFixture}`,
       '--class-name',
-      'Windows.Storage.StorageFile,Windows.UI.Notifications.NotificationData,Windows.ApplicationModel.Contacts.ContactPicker,Windows.UI.Xaml.Data.ICollectionView,Tests.IProbe',
+      'Windows.Storage.StorageFile,Windows.UI.Notifications.NotificationData,Windows.ApplicationModel.Contacts.ContactPicker,Windows.UI.Xaml.Data.ICollectionView,Windows.Foundation.Collections.PropertySet,Windows.ApplicationModel.Appointments.Appointment,Tests.IProbe',
       '--output',
       output,
     ],
@@ -88,6 +88,58 @@ function collection(prefix) {
   assert.equal(typeof generated[names[0]].create, 'function')
   return generated[names[0]]
 }
+
+test('expired Uri cannot overwrite a PropertySet entry with null', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const map = keep(new generated.PropertySet())
+  const values = runtime.objectValueView(map)
+  map.set('k', 'keep')
+  const scope = generated.createProjectedLifetimeScope()
+  const uri = scope.run(() => new generated.Uri('https://example.com/'))
+  scope.dispose()
+  assert.throws(() => map.set('k', uri), /released/)
+  assert.equal(values.get('k'), 'keep')
+  map.set('k', null)
+  assert.equal(values.get('k'), null)
+})
+
+test('released TimeSpan reference cannot clear an Appointment reminder', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const appointment = keep(new generated.Appointment())
+  const names = Object.keys(generated).filter((name) => name.startsWith('IReference_WindowsFoundationTimeSpan_'))
+  assert.equal(names.length, 1)
+  const span = keep(runtime.toWinrtObject({ duration: 600000000n }, runtime.PropertyType.TimeSpan))
+  const ref = generated[names[0]].from(span)
+  appointment.reminder = ref
+  const before = appointment.reminder
+  assert.notEqual(before, null)
+  generated.releaseProjected(ref)
+  assert.throws(() => {
+    appointment.reminder = ref
+  }, /released/)
+  assert.deepEqual(appointment.reminder, before)
+  appointment.reminder = null
+  assert.equal(appointment.reminder, null)
+})
+
+test('released UInt32 reference cannot read or delete a real null map key', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const MapType = collection('IMap_WindowsFoundationIReference_UInt32_UInt32_')
+  const map = keep(MapType.create([null, 7], [99, 77]))
+  const boxed = keep(runtime.toWinrtObject(7, runtime.PropertyType.UInt32))
+  const ref = generated.IReference_UInt32.from(boxed)
+  assert.equal(map.get(ref), 77)
+  generated.releaseProjected(ref)
+  generated.releaseProjected(ref)
+  assert.throws(() => map.get(ref), /released/)
+  assert.throws(() => map.delete(ref), /released/)
+  assert.equal(map.get(null), 99)
+  assert.equal(map.get(keep(runtime.DynWinRtValue.nullValue())), 99)
+  assert.equal(map.get(7), 77)
+})
 
 test('generated string vector factory accepts nonempty Unicode strings', (t) => {
   const keep = own(t)

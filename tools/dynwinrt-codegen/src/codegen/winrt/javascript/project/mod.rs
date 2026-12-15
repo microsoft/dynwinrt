@@ -3585,6 +3585,7 @@ fn project_delegate_with_names(
                 "DynWinRtMethodSig".into(),
                 "DynWinRtArray".into(),
                 "DynWinRtDelegateMethod".into(),
+                "sameWinrtObject".into(),
             ],
             from: context.runtime_import_name().into(),
             runtime_only: true,
