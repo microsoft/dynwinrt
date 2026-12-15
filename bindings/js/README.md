@@ -102,7 +102,7 @@ with `hresult === undefined` for `AsyncStatus::Canceled`; typed as `DynWinRtErro
 
 `@microsoft/dynwinrt/winrt-support/v1` is a separate CommonJS and ESM entry for
 generated code. Importing it does not load the native addon. A package's
-`lifetime.js` can pass its own runtime and literal contract version once:
+`lifetime.js` passes its own runtime and literal contract version once:
 
 ```js
 const runtime = require('@microsoft/dynwinrt');
@@ -113,7 +113,9 @@ const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-str
 `createWinrtSupport` runs `requireWinrtSupport(runtime, version, capabilities)`
 before creating an isolated scope and composition domain. Request only the
 native capabilities the package needs. The base check covers registration,
-scalar conversion, activation and dispatch. `delegates` checks callable
+scalar conversion, activation and dispatch. `arrays` and `structs` cover
+forward registration and conversion. `implementations` checks interface plans
+and controllers without requiring subclass composition. `delegates` checks callable
 wrappers and identity; request `delegate-arrays` and `delegate-structs`
 separately for managed handoff. `composition` checks override plans and
 base slots. `async` and `progress` select their respective signature
@@ -123,7 +125,12 @@ is insufficient. The shim must supply its expected
 version, not copy the installed `WINRT_SUPPORT_VERSION`. Cache the result
 per package so types share tracking within that package only. The public
 types match `lifetime.d.ts`; the remaining helpers are internal to generated
-JavaScript. Existing generated packages continue to use their embedded helpers.
+JavaScript. Newly generated standard packages require a runtime exposing this
+subpath. Existing packages and packages generated with a custom `--import-name`
+continue to use embedded helpers. Keep the same `--import-name` when adding
+types to an existing package. For older inventories, including preview.25,
+codegen verifies the import in the generated declarations. To switch runtimes,
+regenerate the entire package in a clean directory.
 
 ### Generated module layout
 

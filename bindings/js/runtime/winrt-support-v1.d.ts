@@ -5,6 +5,9 @@ import type { DynWinRtValue, WinRtObject } from '@microsoft/dynwinrt'
 
 export declare const WINRT_SUPPORT_VERSION: 1
 export type WinrtSupportCapability =
+  | 'arrays'
+  | 'structs'
+  | 'implementations'
   | 'array-release'
   | 'delegate-arrays'
   | 'delegate-structs'

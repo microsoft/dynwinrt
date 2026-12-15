@@ -513,6 +513,7 @@ module.exports = {
         )
         .unwrap();
     }
+    crate::mock_winrt_support(&mock_pkg, is_esm);
 }
 
 fn find_esbuild() -> Option<PathBuf> {
