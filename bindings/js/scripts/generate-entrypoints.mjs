@@ -7,6 +7,26 @@ import { fileURLToPath } from 'node:url'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const distDir = join(packageDir, 'dist')
+// Native import and require share function identity. Bundlers supporting the
+// module condition get static Node imports and can drop the unused factory.
+const support = readFileSync(join(packageDir, 'runtime', 'winrt-support-v1.js'), 'utf8')
+const supportExports = 'WINRT_SUPPORT_VERSION, requireWinrtSupport, createWinrtSupport'
+writeFileSync(join(distDir, 'winrt-support-v1.mjs'), `import support from './winrt-support-v1.cjs'
+export const { ${supportExports} } = support
+`)
+writeFileSync(join(distDir, 'winrt-support-v1.esm.mjs'), `import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
+import { types as utilTypes } from 'node:util'
+${support}
+export { ${supportExports} }
+`)
+writeFileSync(join(distDir, 'winrt-support-v1.cjs'), `'use strict'
+let AsyncLocalStorage, AsyncResource, utilTypes
+try { ({ AsyncLocalStorage, AsyncResource } = require('node:async_hooks')) } catch {}
+try { utilTypes = require('node:util').types } catch {}
+${support}
+module.exports = { ${supportExports} }
+`)
+writeFileSync(join(distDir, 'winrt-support-v1.d.ts'), readFileSync(join(packageDir, 'runtime', 'winrt-support-v1.d.ts')))
 const loader = readFileSync(join(distDir, 'index.js'), 'utf8')
 const nativeExports = [
   ...loader.matchAll(/^module\.exports\.([A-Za-z_$][\w$]*) = nativeBinding\.\1$/gm),
