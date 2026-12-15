@@ -1334,44 +1334,49 @@ def _dynwinrt_mapping_equal(left, right):
             return False
     return not right_values
 
+def _dynwinrt_sequence_getter(sequence):
+    cls = type(sequence)
+    iid = getattr(cls, '_dynwinrt_collection_iid', None) or getattr(cls, '_dynwinrt_interface_iid', None)
+    if isinstance(iid, WinGUID):
+        reader = _StringCollectionReader.for_vector(iid)
+        if reader is not None:
+            raw = _dynwinrt_native_collection(sequence)
+            if raw is not None:
+                return lambda i: reader(raw, i)
+    return sequence.get_at
+
 class _WinRTSequenceMixin(_Sequence):
     def __len__(self):
         return self.size
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return [self.get_at(i) for i in range(*index.indices(len(self)))]
-        return self.get_at(_dynwinrt_normalize_index(index, len(self)))
+            get = _dynwinrt_sequence_getter(self)
+            return [get(i) for i in range(*index.indices(len(self)))]
+        return _dynwinrt_sequence_getter(self)(_dynwinrt_normalize_index(index, len(self)))
 
     def __contains__(self, value):
-        return any(_dynwinrt_collection_equal(item, value) for item in self)
+        get = _dynwinrt_sequence_getter(self)
+        return any(_dynwinrt_collection_equal(get(i), value) for i in range(len(self)))
 
     def index(self, value, start=0, stop=None):
-        start = _index(start)
-        if start < 0:
-            start = max(0, len(self) + start)
-        if stop is not None:
-            stop = _index(stop)
-            if stop < 0:
-                stop += len(self)
-        while stop is None or start < stop:
-            try:
-                item = self[start]
-            except IndexError:
-                break
-            if _dynwinrt_collection_equal(item, value):
-                return start
-            start += 1
+        start, stop, _ = slice(_index(start), stop).indices(len(self))
+        get = _dynwinrt_sequence_getter(self)
+        for i in range(start, stop):
+            if _dynwinrt_collection_equal(get(i), value):
+                return i
         raise ValueError
 
     def count(self, value):
-        return sum(1 for item in self if _dynwinrt_collection_equal(item, value))
+        get = _dynwinrt_sequence_getter(self)
+        return sum(1 for i in range(len(self)) if _dynwinrt_collection_equal(get(i), value))
 
 class _WinRTMutableSequenceMixin(_WinRTSequenceMixin, _MutableSequence):
     def __setitem__(self, index, value):
         if isinstance(index, slice):
             items = list(self)
             items[index] = value
+            _dynwinrt_preflight_non_null_collection(self, items)
             self.replace_all(items)
             return
         self.set_at(_dynwinrt_normalize_index(index, len(self)), value)
@@ -1408,11 +1413,40 @@ class _WinRTIteratorMixin(_Iterator):
     def __next__(self):
         if not self.has_current:
             raise StopIteration
-        value = self.current
+        iid = getattr(type(self), '_dynwinrt_interface_iid', None)
+        reader = _StringCollectionReader.for_iterator(iid) if isinstance(iid, WinGUID) else None
+        raw = getattr(self, '_obj', None) if reader is not None else None
+        value = reader(raw) if isinstance(raw, DynWinRTValue) else self.current
         self.move_next()
         return value
 
 _dynwinrt_missing_pair_value = object()
+
+def _dynwinrt_map_key_reader(mapping):
+    cls = type(mapping)
+    dispatch = getattr(cls, '_dynwinrt_map_dispatch', None)
+    iid = dispatch[0] if dispatch else getattr(cls, '_dynwinrt_interface_iid', None)
+    types = getattr(cls, '_dynwinrt_collection_types', None)
+    if not isinstance(iid, WinGUID):
+        return lambda pair: pair.key
+    reader = _StringCollectionReader.for_map(iid, types()[1]) if types else None
+    pair_type = None
+
+    def key(pair):
+        nonlocal reader, pair_type
+        if not types and type(pair) is not pair_type:
+            # preview.25 has eager pair registrations but no collection descriptors.
+            pair_type = type(pair)
+            pair_iid = getattr(pair_type, '_dynwinrt_interface_iid', None)
+            method = getattr(pair_type, '_dynwinrt_interface_method', None)
+            if method is None:
+                registration = getattr(pair_type, '_dynwinrt_interface_reg', None)
+                method = getattr(registration, 'method', None)
+            reader = (_StringCollectionReader.for_pair_method(pair_iid, method(6))
+                      if isinstance(pair_iid, WinGUID) and callable(method) else None)
+        raw = getattr(pair, '_obj', None) if reader is not None else None
+        return reader(raw) if isinstance(raw, DynWinRTValue) else pair.key
+    return key
 
 def _dynwinrt_pair_has_value(pair):
     return (
@@ -1425,8 +1459,9 @@ class _WinRTItemsView(_ItemsView):
     def __iter__(self):
         iter_pairs = getattr(self._mapping, '_iter_pairs', None)
         if callable(iter_pairs):
+            read_key = _dynwinrt_map_key_reader(self._mapping)
             for pair in iter_pairs():
-                key = pair.key
+                key = read_key(pair)
                 yield (key, pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[key])
             return
         yield from super().__iter__()
@@ -1443,8 +1478,9 @@ class _WinRTValuesView(_ValuesView):
     def __iter__(self):
         iter_pairs = getattr(self._mapping, '_iter_pairs', None)
         if callable(iter_pairs):
+            read_key = _dynwinrt_map_key_reader(self._mapping)
             for pair in iter_pairs():
-                yield (pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[pair.key])
+                yield (pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[read_key(pair)])
             return
         yield from super().__iter__()
 
@@ -1456,8 +1492,9 @@ class _WinRTMappingMixin(_Mapping):
         return self.size
 
     def __iter__(self):
+        read_key = _dynwinrt_map_key_reader(self)
         for pair in self._iter_pairs():
-            yield pair.key
+            yield read_key(pair)
 
     def __getitem__(self, key):
         if not self.has_key(key):
@@ -1670,6 +1707,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::RoApartment>()?;
         m.add_class::<super::runtime::WinGUID>()?;
         m.add_class::<super::runtime::DynWinRTType>()?;
+        m.add_class::<super::runtime::StringCollectionReader>()?;
         m.add_class::<super::runtime::DynWinRTMethodSig>()?;
         m.add_class::<super::runtime::DynWinRTMethodHandle>()?;
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;

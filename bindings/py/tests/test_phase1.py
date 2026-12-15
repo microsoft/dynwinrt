@@ -599,43 +599,8 @@ def test_observable_vector_reports_mutations_and_unsubscribes():
             DynWinRTMethodSig().add_in(DynWinRTType.i64_type()),
         )
 
-        vector_interface = DynWinRTType.register_interface(
-            "IVector_HString_Test",
-            vector_type.iid(),
-        )
-        vector_view_type = DynWinRTType.parameterized(
-            WinGUID.parse("BBE1FA4C-B0E3-4583-BAEF-1F1B2E483E56"),
-            [element_type],
-        )
+        vector_interface = _string_vector_interface(vector_type.iid())
         u32_type = DynWinRTType.u32_type()
-        # This real IID shares metadata with other projections, including readers.
-        # Register its actual ABI prefix rather than padding up to Append's slot.
-        for name, signature in [
-            (
-                "GetAt",
-                DynWinRTMethodSig().add_in(u32_type).add_out(element_type),
-            ),
-            ("get_Size", DynWinRTMethodSig().add_out(u32_type)),
-            ("GetView", DynWinRTMethodSig().add_out(vector_view_type)),
-            (
-                "IndexOf",
-                DynWinRTMethodSig()
-                .add_in(element_type)
-                .add_out(u32_type)
-                .add_out(DynWinRTType.bool_type()),
-            ),
-            (
-                "SetAt",
-                DynWinRTMethodSig().add_in(u32_type).add_in(element_type),
-            ),
-            (
-                "InsertAt",
-                DynWinRTMethodSig().add_in(u32_type).add_in(element_type),
-            ),
-            ("RemoveAt", DynWinRTMethodSig().add_in(u32_type)),
-            ("Append", DynWinRTMethodSig().add_in(element_type)),
-        ]:
-            vector_interface.add_method(name, signature)
 
         event_args_interface = DynWinRTType.register_interface(
             "IVectorChangedEventArgs_Test",
@@ -700,6 +665,108 @@ def test_observable_vector_reports_mutations_and_unsubscribes():
             observable_value.release()
             vector_value.release()
             del delegate
+
+
+def _string_vector_interface(iid):
+    # Register the real ABI prefix: readers and writers share the same IID.
+    string = DynWinRTType.hstring()
+    u32 = DynWinRTType.u32_type()
+    view_type = DynWinRTType.parameterized(
+        WinGUID.parse("bbe1fa4c-b0e3-4583-baef-1f1b2e483e56"), [string]
+    )
+    interface = DynWinRTType.register_interface("IVector_HString_Test", iid)
+    for name, signature in [
+        ("GetAt", DynWinRTMethodSig().add_in(u32).add_out(string)),
+        ("get_Size", DynWinRTMethodSig().add_out(u32)),
+        ("GetView", DynWinRTMethodSig().add_out(view_type)),
+        ("IndexOf", DynWinRTMethodSig().add_in(string).add_out(u32).add_out(DynWinRTType.bool_type())),
+        ("SetAt", DynWinRTMethodSig().add_in(u32).add_in(string)),
+        ("InsertAt", DynWinRTMethodSig().add_in(u32).add_in(string)),
+        ("RemoveAt", DynWinRTMethodSig().add_in(u32)),
+        ("Append", DynWinRTMethodSig().add_in(string)),
+    ]:
+        interface.add_method(name, signature)
+    return interface
+
+
+def test_observable_string_vector_reads_exact_element_through_required_vector():
+    from dynwinrt.dynwinrt import _StringCollectionReader
+
+    string = DynWinRTType.hstring()
+    iid = DynWinRTType.parameterized(
+        WinGUID.parse("5917eb53-50b4-4a0d-b309-65862b3f1dbc"), [string]
+    ).iid()
+    original = "a\ud800b"
+    with RoApartment(1):
+        vector = DynWinRTValue.create_vector([DynWinRTValue.from_hstring(original)], string)
+        observable = vector.cast(iid)
+        try:
+            reader = _StringCollectionReader.for_vector(iid)
+            assert reader is not None
+            assert reader(observable, 0) == original
+        finally:
+            observable.release()
+            vector.release()
+
+
+def test_string_vector_exact_search_and_slice_mutation():
+    from dynwinrt.dynwinrt import _WinRTMutableSequenceMixin
+
+    string = DynWinRTType.hstring()
+    iid = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"), [string]
+    ).iid()
+    interface = _string_vector_interface(iid)
+
+    class Vector(_WinRTMutableSequenceMixin):
+        _dynwinrt_interface_iid = iid
+
+        def __init__(self, items):
+            self._obj = DynWinRTValue.create_vector(
+                [DynWinRTValue.from_hstring(item) for item in items], string
+            ).cast(iid)
+
+        @property
+        def size(self):
+            return interface.method(7).invoke(self._obj, []).to_u32()
+
+        def get_at(self, i):
+            return interface.method(6).invoke(self._obj, [DynWinRTValue.from_u32(i)]).to_string()
+
+        def replace_all(self, items):
+            replace = DynWinRTMethodSig().add_in(DynWinRTType.array_type(string))._bind_slot(17)
+            replace.invoke(self._obj, [DynWinRTArray.from_string_values(items).to_value()])
+
+        def remove_at(self, i):
+            interface.method(12).invoke(self._obj, [DynWinRTValue.from_u32(i)])
+
+    original, replacement = "a\ud800b", "a\ufffdb"
+    with RoApartment(1):
+        v = Vector([original, "b"])
+        try:
+            assert v.get_at(0) == replacement  # Low-level decoding is unchanged.
+            assert original in v and replacement not in v
+            assert v.count(original) == 1 and v.count(replacement) == 0
+            with pytest.raises(ValueError):
+                v.index(replacement)
+            with pytest.raises(ValueError):
+                v.remove(replacement)
+            assert list(v) == [original, "b"]
+            v[1:] = ["c"]
+            assert v[:] == [original, "c"]
+            v[1:1] = [original, "d"]
+            assert v.index(original, 1, -1) == 1
+            with pytest.raises(ValueError):
+                v[::-2] = ["x"]
+            assert v[:] == [original, original, "d", "c"]
+            v[::-2] = ["x", "y"]
+            assert v[:] == [original, "y", "d", "x"]
+            del v[3:0:-2]
+            assert v[:] == [original, "d"]
+            v.remove(original)
+            assert v[:] == ["d"]
+        finally:
+            v._obj.release()
 
 
 def test_new_vector_copies_projected_iterables_for_observable_use():

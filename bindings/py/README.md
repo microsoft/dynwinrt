@@ -201,6 +201,14 @@ and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
 
+String map keys and string vector elements preserve unpaired UTF-16 surrogates
+through Python mapping and sequence operations. A lone surrogate and the
+replacement character `U+FFFD` remain distinct in copies and comparisons.
+The low-level `DynWinRTValue.to_string()` still replaces unpaired surrogates.
+String iterators returned by `first()` preserve these elements too. Vector
+slice edits prepare and convert the complete replacement before one
+`ReplaceAll` call, so a Python conversion error leaves the vector unchanged.
+
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed
 maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
@@ -839,6 +847,9 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
   `ObjectValueView`, a `Mapping`. Releasing the underlying generated wrapper
   makes native reads and writes through the view raise the usual released-object
   error; a live WinRT null entry still reads as `None`.
+- Iterating `view.items()` or `view.values()` converts each value directly
+  from its map entry without looking up the key again. Membership in
+  `view.items()` looks up the exact key supplied by the caller.
 - Reads return `None` for WinRT null, a runtime object that is not a box as
   its `DynWinRTValue`, and `unbox_object(value, preserve_type=preserve_type)`
   for a box. Where `unbox_object` raises for a box without a Python form, the
