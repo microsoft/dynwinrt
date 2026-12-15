@@ -913,17 +913,14 @@ pub(crate) fn py_dynwinrt_type(typ: &TypeMeta) -> String {
 pub(crate) fn py_build_method_sig(method: &MethodMeta) -> String {
     let mut parts = Vec::new();
 
+    // Registration describes ABI slots, not the filtered list of caller arguments.
     for param in &method.params {
-        if param.direction == ParamDirection::In {
-            parts.push(format!(".add_in({})", py_dynwinrt_type(&param.typ)));
-        }
-    }
-    for param in &method.params {
-        if param.direction == ParamDirection::Out {
-            parts.push(format!(".add_out({})", py_dynwinrt_type(&param.typ)));
-        } else if param.direction == ParamDirection::OutFill {
-            parts.push(format!(".add_out_fill({})", py_dynwinrt_type(&param.typ)));
-        }
+        let add = match param.direction {
+            ParamDirection::In => "add_in",
+            ParamDirection::Out => "add_out",
+            ParamDirection::OutFill => "add_out_fill",
+        };
+        parts.push(format!(".{add}({})", py_dynwinrt_type(&param.typ)));
     }
     if let Some(ref return_type) = method.return_type {
         parts.push(format!(".add_out({})", py_dynwinrt_type(return_type)));

@@ -212,6 +212,27 @@ const scenarios = {
       factory.release();
     }
   },
+  forwardOrder() {
+    const owner = g.IOrder.implement({
+      mixed(seq, values) {
+        assert.deepEqual([seq, values], [-17, [3, 5]]);
+        return { label: 'first', items: [5, 3], result: true };
+      },
+      fill(capacity, seq) {
+        assert.deepEqual([capacity, seq], [3, 41]);
+        return { stamp: 79, items: [41, 42, 99], result: 2 };
+      },
+    });
+    const view = owner.value;
+    const raw = view._obj;
+    try {
+      assert.deepEqual(view.mixed(-17, [3, 5]), ['first', [5, 3], true]);
+      assert.deepEqual(view.fill([0, 0, 0], 41), [79, [41, 42]]);
+    } finally {
+      owner.dispose();
+    }
+    released(raw);
+  },
   reverseOutputs() {
     const box = callerBox('u32', 9);
     const uri = g.Uri.createUri('https://example.com/');

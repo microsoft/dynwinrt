@@ -1255,6 +1255,68 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
             file.Param(name, (index + 1) as u16, direction);
         }
     }
+    let order = file.TypeDef(
+        "Tests.Callbacks",
+        "IOrder",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let mut values = vec![Value::U32(0x2e14cba1), Value::U16(2), Value::U16(3)];
+    values.extend((4..12).map(Value::U8));
+    guid(&mut file, order, values);
+    for (name, return_type, params) in [
+        (
+            "Mixed",
+            Type::Bool,
+            vec![
+                ("label", Type::String, ParamAttributes::Out),
+                ("seq", Type::I32, ParamAttributes::In),
+                (
+                    "items",
+                    Type::ArrayRef(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                (
+                    "values",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::In,
+                ),
+            ],
+        ),
+        (
+            "Fill",
+            Type::U32,
+            vec![
+                ("stamp", Type::I32, ParamAttributes::Out),
+                (
+                    "items",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+            ],
+        ),
+    ] {
+        file.MethodDef(
+            name,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type,
+                types: params.iter().map(|(_, typ, _)| typ.clone()).collect(),
+            },
+            MethodAttributes::Public
+                | MethodAttributes::Virtual
+                | MethodAttributes::Abstract
+                | MethodAttributes::NewSlot,
+            MethodImplAttributes::default(),
+        );
+        for (index, (name, _, direction)) in params.into_iter().enumerate() {
+            file.Param(name, (index + 1) as u16, direction);
+        }
+    }
     let outputs = file.TypeDef(
         "Tests.Callbacks",
         "IOutputs",
@@ -1486,6 +1548,92 @@ console.log(JSON.stringify({ callbacks }));
 }
 
 #[test]
+fn python_forward_order_round_trips_through_generated_implementation() {
+    let fixture = Fixture::new();
+    let metadata = fixture.0.join("Order.winmd");
+    fs::write(&metadata, full_signature_fixture()).unwrap();
+    let output = fixture.0.join("generated");
+    let result = generate(
+        &metadata,
+        &output,
+        "Tests.Callbacks",
+        Some("IOrder"),
+        "py",
+        false,
+    );
+    assert!(result.status.success(), "{}", diagnostics(&result));
+    let consumer = fixture.0.join("consumer.py");
+    fs::write(
+        &consumer,
+        r#"# pyright: strict, reportUnnecessaryTypeIgnoreComment=true
+from typing import assert_type
+from generated.tests.callbacks import IOrder
+
+def consume(view: IOrder) -> None:
+    assert_type(view.mixed(-17, [3, 5]), tuple[str, list[int], bool])
+    assert_type(view.fill([0, 0, 0], 41), tuple[int, list[int]])
+    view.fill(41, [0, 0, 0])  # type: ignore[arg-type]
+"#,
+    )
+    .unwrap();
+    if common::resolve_mypy().is_some() {
+        let paths = std::env::split_paths(&common::python_fixture_mypy_path(&fixture.0, true))
+            .collect::<Vec<_>>();
+        let checked = mypy_consumer(&fixture, &paths);
+        assert!(checked.status.success(), "{}", diagnostics(&checked));
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        common::python_fixture_pyright_config_with_runtime(&fixture.0, true);
+        let checked = Command::new(pyright)
+            .current_dir(&fixture.0)
+            .arg(&consumer)
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{}", diagnostics(&checked));
+    }
+    if has_python_delegate_runtime() {
+        for mode in ["0", "1"] {
+            let child = Command::new(python())
+                .env("PYTHONPATH", output.join("src"))
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import sys
+from dynwinrt import RoApartment, projected_lifetime_scope
+from generated.tests.callbacks import IOrder
+
+class Handlers:
+    def mixed(self, seq, values):
+        assert (seq, values) == (-17, [3, 5])
+        return {"label": "first", "items": [5, 3], "result": True}
+
+    def fill(self, items_capacity, seq):
+        assert (items_capacity, seq) == (3, 41)
+        return {"stamp": 79, "items": [41, 42, 99], "result": 2}
+
+with RoApartment(int(sys.argv[1])), projected_lifetime_scope():
+    with IOrder.implement(Handlers()) as owner:
+        view = owner.value
+        raw = view._obj
+        assert view.mixed(-17, [3, 5]) == ("first", [5, 3], True)
+        assert view.fill([0, 0, 0], 41) == (79, [41, 42])
+    assert owner.is_closed and raw.is_released()
+"#,
+                    mode,
+                ])
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", diagnostics(&child));
+        }
+    } else {
+        eprintln!(
+            "Skipping native forward order checks: set DYNWINRT_TEST_PYTHON to the matching wheel"
+        );
+    }
+}
+
+#[test]
 fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
     let fixture = Fixture::new();
     let metadata = fixture.0.join("Signatures.winmd");
@@ -1507,7 +1655,7 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
             &output,
             "Tests.Callbacks",
             Some(
-                "IHost,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices,VoidDelegateHolder",
+                "IHost,IOrder,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices,VoidDelegateHolder",
             ),
             language,
             false,
@@ -1643,6 +1791,11 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
 import { DynWinRtValue } from '@microsoft/dynwinrt';
 import { IHost, IHostHandlers, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCallable, VoidBytesCreate, VoidBytesFromValue, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
 declare const host: IHost;
+declare const order: import('./generated/index.js').IOrder;
+const mixed: [string, number[], boolean] = order.mixed(-17, [3, 5]);
+const filled: [number, number[]] = order.fill([0, 0, 0], 41);
+// @ts-expect-error The capacity buffer precedes the scalar input.
+order.fill(41, [0, 0, 0]);
 declare const rawHost: DynWinRtValue;
 const native = ValueHandlerCreate((a, b, c) => ({ text: 'sum', result: a + b + c }));
 const callback = ValueHandlerFromValue(native)!;

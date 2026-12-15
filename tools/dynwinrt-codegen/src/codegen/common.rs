@@ -463,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn get_in_params_filters_correctly() {
+    fn forward_signatures_preserve_abi_order_while_filtering_caller_inputs() {
         let m = MethodMeta {
             name: "Test".into(),
             vtable_index: 6,
@@ -483,8 +483,13 @@ mod tests {
                     typ: TypeMeta::Array(Box::new(TypeMeta::U8)),
                     direction: ParamDirection::OutFill,
                 },
+                ParamMeta {
+                    name: "d".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                },
             ],
-            return_type: None,
+            return_type: Some(TypeMeta::U32),
             is_property_getter: false,
             is_property_setter: false,
             is_event_add: false,
@@ -492,9 +497,29 @@ mod tests {
             ..Default::default()
         };
         let in_params = get_in_params(&m);
-        assert_eq!(in_params.len(), 2); // In + OutFill
-        assert_eq!(in_params[0].name, "a");
-        assert_eq!(in_params[1].name, "c");
+        assert_eq!(
+            in_params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c", "d"]
+        );
+        assert_eq!(
+            build_method_sig(&m),
+            concat!(
+                "new DynWinRtMethodSig().addIn(DynWinRtType.i32()).addOut(DynWinRtType.i32())",
+                ".addOutFill(DynWinRtType.arrayType(DynWinRtType.u8()))",
+                ".addIn(DynWinRtType.hstring()).addOut(DynWinRtType.u32())"
+            )
+        );
+        assert_eq!(
+            py_build_method_sig(&m),
+            concat!(
+                "DynWinRTMethodSig().add_in(DynWinRTType.i32_type()).add_out(DynWinRTType.i32_type())",
+                ".add_out_fill(DynWinRTType.array_type(DynWinRTType.u8_type()))",
+                ".add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type())"
+            )
+        );
     }
 
     #[test]

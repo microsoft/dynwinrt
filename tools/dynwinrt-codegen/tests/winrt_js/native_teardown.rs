@@ -45,7 +45,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Tests.Callbacks.IOutputs,",
-        "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory"
+        "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
     );
     let inputs = format!(
         "{};{};{}",
@@ -85,7 +85,12 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     // Isolate native process teardown: an assertion before exit cannot catch a late crash.
     for mode in ["0", "1"] {
         for format in ["cjs", "esm"] {
-            for scenario in ["reverseOutputs", "managedFields", "asyncField"] {
+            for scenario in [
+                "forwardOrder",
+                "reverseOutputs",
+                "managedFields",
+                "asyncField",
+            ] {
                 let result = Command::new("node")
                     .current_dir(root)
                     .args(["test.cjs", scenario, mode, format])

@@ -337,9 +337,8 @@ pub(crate) fn get_in_params(method: &MethodMeta) -> Vec<&crate::meta::ParamMeta>
         .collect()
 }
 
-/// WinRT FillArray methods encode the number of filled items as a UInt32
-/// retval. The FillArray ABI already carries that value in its actual-count
-/// pointer, so it must not be registered as a second out parameter.
+/// A UInt32 retval on a FillArray method is the final ABI output. Use it
+/// to trim the projected array instead of exposing a separate result.
 pub(crate) fn fill_array_uses_retval_count(method: &MethodMeta) -> bool {
     method
         .params
