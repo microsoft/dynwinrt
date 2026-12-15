@@ -7,7 +7,7 @@ from ._runtime import (
     _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr, _dynwinrt_ctor_error,
     _dynwinrt_struct_replace, _dynwinrt_collection_item, _dynwinrt_invoke_iid, _property,
     _dynwinrt_bind_overload, _dynwinrt_delegate, _dynwinrt_once_event,
-    _dynwinrt_subscribe_event, _dynwinrt_symbol,
+    _dynwinrt_subscribe_event, _dynwinrt_string, _dynwinrt_symbol,
 )
 from dynwinrt.dynwinrt import _WinRTIterableMixin, _WinRTMutableMappingMixin
 
@@ -145,7 +145,7 @@ class StringMap(_WinRTMutableMappingMixin, _RuntimeClassBase):
         return (_s_IMap_String_String[7] or _m_IMap_String_String(7)).get_u32(self._obj)
 
     def lookup(self, key: str) -> str:
-        return (_s_IMap_String_String[6] or _m_IMap_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_string()
+        return _dynwinrt_string((_s_IMap_String_String[6] or _m_IMap_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]))
 
     def has_key(self, key: str) -> bool:
         return (_s_IMap_String_String[8] or _m_IMap_String_String(8)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_bool()

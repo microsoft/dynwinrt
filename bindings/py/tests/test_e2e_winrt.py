@@ -99,6 +99,96 @@ def test_file_io_write_lines_accepts_winrt_iterator(storage_sdk, tmp_path):
         asyncio.run(run())
 
 
+def test_projected_string_map_reads_and_updates_preserve_utf16(storage_sdk):
+    original, replacement = "a\ud800b", "a\ufffdb"
+    expected = {"a": original, "b": replacement}
+    with projected_lifetime_scope():
+        source = storage_sdk.StringMap()
+        source.update(expected)
+        alias = storage_sdk.IMap_String_String.from_value(source._obj)
+        copied = storage_sdk.IMap_String_String.create(expected)
+        for mapping in (source, alias, alias.get_view(), copied):
+            assert mapping.lookup("a") == mapping["a"] == mapping.get("a") == original
+            assert dict(mapping.items()) == expected
+            assert {pair.key: pair.value for pair in mapping.first()} == expected
+            assert set(mapping.values()) == set(expected.values())
+            assert mapping == expected
+            assert mapping != dict.fromkeys(expected, replacement)
+
+        observable = storage_sdk.IObservableMap_String_String.from_value(source._obj)
+        for other in (source, source.items(), alias, alias.items(), observable):
+            source.update(other)
+            assert alias.lookup("a").encode("utf-16-le", "surrogatepass") == b"a\0\0\xd8b\0"
+            assert source == expected
+        source.update(alias.get_view())
+        source.update(alias.get_view().items())
+        assert source == expected
+        dest = storage_sdk.StringMap()
+        dest.update(source.items())
+        assert dest == expected
+
+
+def test_string_map_update_snapshots_keys_and_values_as_pairs(storage_sdk):
+    with projected_lifetime_scope():
+        mapping = storage_sdk.StringMap()
+        mapping.update(ab="ef", cd="gh")
+        mapping.update(mapping.values())
+        assert mapping == {"ab": "ef", "cd": "gh", "e": "f", "g": "h"}
+        mapping.clear()
+        mapping.update(ab="ef", cd="gh")
+        mapping.update(mapping.keys())
+        assert mapping == {"ab": "ef", "cd": "gh", "a": "b", "c": "d"}
+
+
+def test_projected_string_vector_bulk_reads_preserve_utf16(storage_sdk):
+    strings = ["a\ud800b", "a\ufffdb", "\ufeff\U0001f600\0\udfff"]
+    with projected_lifetime_scope():
+        vector = storage_sdk.IVector_String.create(strings)
+        for sequence in (vector, vector.get_view()):
+            assert sequence.get_at(0) == sequence.first().current == strings[0]
+            assert sequence.get_many(0, [""] * len(strings)) == strings
+            assert sequence.first().get_many([""] * len(strings)) == strings
+            assert list(sequence.first()) == strings
+        vector.replace_all(vector.get_many(0, [""] * len(strings)))
+        for index, value in enumerate(strings):
+            assert vector.index_of(value) == (index, True)
+        assert DynWinRTArray.from_string_values(strings).to_string_list() == strings
+        assert DynWinRTValue.from_hstring(strings[0]).to_string() == strings[1]
+
+
+@pytest.mark.parametrize("name", ["PropertySet", "ValueSet"])
+def test_object_maps_snapshot_live_update_sources(storage_sdk, name):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        mapping = getattr(storage_sdk, name)()
+        view = object_value_view(mapping)
+        expected = {"a\ud800b": "one", "a\ufffdb": "two"}
+        view.update(expected)
+        alias = storage_sdk.IMap_String_Object.from_value(mapping._obj)
+        for source in (mapping, mapping.items(), alias, alias.items()):
+            mapping.update(source)
+            assert view == expected
+        for source in (mapping, view, view.items(), object_value_view(alias), alias.items()):
+            view.update(source)
+            assert view == expected
+
+
+def test_map_update_streams_unrelated_iterables(storage_sdk):
+    with projected_lifetime_scope():
+        mapping = storage_sdk.StringMap()
+
+        def pairs():
+            yield "a", "first"
+            assert mapping["a"] == "first"
+            yield "b", None
+            pytest.fail("update read past a failed write")
+
+        with pytest.raises(TypeError):
+            mapping.update(pairs())
+        assert mapping == {"a": "first"}
+
+
 def test_native_iterator_copies_preserve_remaining_utf16(storage_sdk):
     vector = storage_sdk.IVector_String
     with projected_lifetime_scope():

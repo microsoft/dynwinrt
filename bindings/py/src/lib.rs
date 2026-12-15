@@ -94,6 +94,7 @@ from collections.abc import (
     Iterator as _Iterator,
     ItemsView as _ItemsView,
     Mapping as _Mapping,
+    MappingView as _MappingView,
     MutableMapping as _MutableMapping,
     MutableSequence as _MutableSequence,
     Sequence as _Sequence,
@@ -1521,6 +1522,30 @@ class _WinRTMappingMixin(_Mapping):
     def values(self):
         return _WinRTValuesView(self)
 
+def _dynwinrt_update_may_alias(target, source):
+    if isinstance(source, _MappingView):
+        source = getattr(source, '_mapping', None)
+    if not isinstance(source, _Mapping):
+        return False
+    from dynwinrt.values import ObjectValueView
+    if isinstance(source, ObjectValueView):
+        source = source.raw
+    if not isinstance(source, _WinRTMappingMixin):
+        return False
+    # GetView can have a distinct IUnknown but still expire on writes to its
+    # backing map. IMapView has no API to query that map's identity.
+    if not isinstance(source, _MutableMapping):
+        return True
+    return _dynwinrt_native_collection(source).identity_raw() == _dynwinrt_native_collection(target).identity_raw()
+
+def _dynwinrt_update_source(target, other, *, preflight=False):
+    if not preflight and not _dynwinrt_update_may_alias(target, other):
+        return other
+    # A write invalidates live WinRT iterators, even when replacing an existing value.
+    if hasattr(other, 'keys'):
+        return [(key, other[key]) for key in other.keys()]
+    return list(other)
+
 class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def __setitem__(self, key, value):
         self.insert(key, value)
@@ -1540,12 +1565,10 @@ class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def update(self, other=(), /, **kwargs):
         contract = getattr(type(self), '_dynwinrt_non_null_collection_contract', None)
         native = getattr(self, '_collection_obj', self._obj)
-        if contract is None or not native._matches_runtime_class(*contract):
-            return super().update(other, **kwargs)
-        if hasattr(other, 'keys'):
-            entries = [(key, other[key]) for key in other.keys()]
-        else:
-            entries = list(other)
+        preflight = contract is not None and native._matches_runtime_class(*contract)
+        entries = _dynwinrt_update_source(self, other, preflight=preflight)
+        if not preflight:
+            return super().update(entries, **kwargs)
         entries.extend(kwargs.items())
         for key, _ in entries:
             if key is None:
