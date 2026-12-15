@@ -487,10 +487,13 @@ _datetime_minute = _datetime.minute.__get__
 _datetime_second = _datetime.second.__get__
 _datetime_microsecond = _datetime.microsecond.__get__
 _datetime_tzinfo = _datetime.tzinfo.__get__
+_datetime_fold = _datetime.fold.__get__
 _datetime_utcoffset = _datetime.utcoffset
 _datetime_replace = _datetime.replace
 
-def _dynwinrt_base_datetime_naive(value):
+def _dynwinrt_base_datetime_aware(value):
+    if type(value) is _datetime:
+        return value
     return _datetime(
         _datetime_year(value),
         _datetime_month(value),
@@ -499,22 +502,24 @@ def _dynwinrt_base_datetime_naive(value):
         _datetime_minute(value),
         _datetime_second(value),
         _datetime_microsecond(value),
+        _datetime_tzinfo(value),
+        fold=_datetime_fold(value),
     )
 
-def _dynwinrt_raw_datetime_ticks(value, offset):
+def _dynwinrt_raw_datetime_ticks(plain, offset):
     if not issubclass(type(offset), _timedelta):
         raise TypeError('utcoffset() must return a datetime.timedelta or None')
     return _dynwinrt_raw_timedelta_ticks(
-        _dynwinrt_base_datetime_naive(value) - _WINRT_EPOCH_NAIVE
+        _datetime_replace(plain, tzinfo=None) - _WINRT_EPOCH_NAIVE
     ) - _dynwinrt_raw_timedelta_ticks(offset)
 
 def _dynwinrt_is_fold_ambiguous(value):
     tz = _datetime_tzinfo(value)
     if tz is None or type(tz) is _timezone:
         return False
-    base = _dynwinrt_base_datetime_naive(value)
-    off0 = _datetime_utcoffset(_datetime_replace(base, tzinfo=tz, fold=0))
-    off1 = _datetime_utcoffset(_datetime_replace(base, tzinfo=tz, fold=1))
+    plain = _dynwinrt_base_datetime_aware(value)
+    off0 = _datetime_utcoffset(_datetime_replace(plain, fold=0))
+    off1 = _datetime_utcoffset(_datetime_replace(plain, fold=1))
     if off0 is None or off1 is None:
         return off0 is not off1
     if not issubclass(type(off0), _timedelta) or not issubclass(type(off1), _timedelta):
@@ -780,20 +785,41 @@ class WinRTDateTime(_datetime):
             return None
         if issubclass(other_type, WinRTDateTime):
             return (self._universal_time, other._universal_time)
-        offset = _datetime_utcoffset(other)
+        plain = _dynwinrt_base_datetime_aware(other)
+        offset = _datetime_utcoffset(plain)
         if offset is None:
             return 'naive'
-        return (self._universal_time, _dynwinrt_raw_datetime_ticks(other, offset))
+        return (self._universal_time, _dynwinrt_raw_datetime_ticks(plain, offset))
 
     def __eq__(self, other):
-        pair = self._compare_pair(other)
-        if pair is None:
+        other_type = type(other)
+        if not issubclass(other_type, _datetime):
             return NotImplemented
-        if pair == 'naive':
+        if issubclass(other_type, WinRTDateTime):
+            return self._universal_time == other._universal_time
+        plain = _dynwinrt_base_datetime_aware(other)
+        offset = _datetime_utcoffset(plain)
+        if offset is None:
             return False
-        if not issubclass(type(other), WinRTDateTime) and _dynwinrt_is_fold_ambiguous(other):
+        if self._universal_time != _dynwinrt_raw_datetime_ticks(plain, offset):
             return False
-        return pair[0] == pair[1]
+        if _dynwinrt_is_fold_ambiguous(plain):
+            return False
+        if other_type is not _datetime and type(_datetime_tzinfo(plain)) is not _timezone:
+            orig_offset = _datetime_utcoffset(other)
+            if (
+                orig_offset is None
+                or not issubclass(type(orig_offset), _timedelta)
+                or _dynwinrt_raw_timedelta_ticks(orig_offset) != _dynwinrt_raw_timedelta_ticks(offset)
+            ):
+                return False
+            if (
+                _datetime_fold(other) != 0
+                and other_type.__hash__ is _datetime.__hash__
+                and self.__hash__() != _datetime.__hash__(other)
+            ):
+                return False
+        return True
 
     def __ne__(self, other):
         result = self.__eq__(other)
@@ -887,11 +913,12 @@ class WinRTDateTime(_datetime):
         if issubclass(other_type, WinRTDateTime):
             return _dynwinrt_datetime_diff_result(self._universal_time - other._universal_time)
         if issubclass(other_type, _datetime):
-            offset = _datetime_utcoffset(other)
+            plain = _dynwinrt_base_datetime_aware(other)
+            offset = _datetime_utcoffset(plain)
             if offset is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
             return _dynwinrt_datetime_diff_result(
-                self._universal_time - _dynwinrt_raw_datetime_ticks(other, offset)
+                self._universal_time - _dynwinrt_raw_datetime_ticks(plain, offset)
             )
         return NotImplemented
 
@@ -900,11 +927,12 @@ class WinRTDateTime(_datetime):
         if issubclass(other_type, WinRTDateTime):
             return _dynwinrt_datetime_diff_result(other._universal_time - self._universal_time)
         if issubclass(other_type, _datetime):
-            offset = _datetime_utcoffset(other)
+            plain = _dynwinrt_base_datetime_aware(other)
+            offset = _datetime_utcoffset(plain)
             if offset is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
             return _dynwinrt_datetime_diff_result(
-                _dynwinrt_raw_datetime_ticks(other, offset) - self._universal_time
+                _dynwinrt_raw_datetime_ticks(plain, offset) - self._universal_time
             )
         return NotImplemented
 
@@ -931,10 +959,11 @@ def _dynwinrt_datetime_to_ticks(value):
         return value._universal_time
     if not issubclass(value_type, _datetime):
         raise TypeError('requires datetime.datetime object')
-    offset = _datetime_utcoffset(value)
+    plain = _dynwinrt_base_datetime_aware(value)
+    offset = _datetime_utcoffset(plain)
     if offset is None:
         raise ValueError('requires a timezone-aware datetime.datetime object')
-    ticks = _dynwinrt_raw_datetime_ticks(value, offset)
+    ticks = _dynwinrt_raw_datetime_ticks(plain, offset)
     if ticks < _WINRT_I64_MIN or ticks > _WINRT_I64_MAX:
         raise OverflowError(f'{value!r} is out of range for WinRT DateTime')
     return ticks

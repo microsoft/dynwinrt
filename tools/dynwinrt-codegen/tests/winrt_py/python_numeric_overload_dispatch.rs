@@ -105,67 +105,77 @@ fn python_array_overload_dispatch_handles_memoryview_and_rejects_bytes_for_non_u
         name: "IBuffer".into(),
         iid: "905a0fe0-bc53-11df-8c49-001e4fc686da".into(),
     };
+    let router_iface = InterfaceMeta {
+        name: "IRouter".into(),
+        namespace: "Contoso".into(),
+        iid: "22222222-2222-2222-2222-222222222222".into(),
+        methods: vec![
+            // String[] sorts before U8[] in dispatch order, so bytes/bytearray and
+            // 1D 1-byte 'B' memoryviews must skip String[] and route to U8[].
+            overloaded_method_with_raw(
+                "WriteStrings",
+                "Write",
+                6,
+                TypeMeta::Array(Box::new(TypeMeta::String)),
+            ),
+            overloaded_method_with_raw(
+                "WriteBytes",
+                "Write",
+                7,
+                TypeMeta::Array(Box::new(TypeMeta::U8)),
+            ),
+            // I32[] sorts before U8[] and IBuffer: 1D 1-byte 'B' memoryview / bytes / bytearray
+            // must skip I32[] and route to U8[], while typed integer memoryviews (e.g. 'i' or 'b')
+            // must still route to I32[].
+            overloaded_method_with_raw(
+                "SubmitInts",
+                "Submit",
+                8,
+                TypeMeta::Array(Box::new(TypeMeta::I32)),
+            ),
+            overloaded_method_with_raw("SubmitBuffer", "Submit", 9, ibuffer.clone()),
+            overloaded_method_with_raw(
+                "SubmitBytes",
+                "Submit",
+                10,
+                TypeMeta::Array(Box::new(TypeMeta::U8)),
+            ),
+            overloaded_method_with_raw(
+                "SendInts",
+                "Send",
+                11,
+                TypeMeta::Array(Box::new(TypeMeta::I32)),
+            ),
+            overloaded_method_with_raw("SendBuffer", "Send", 12, ibuffer),
+            // U8[] vs I32: verifies 2D/0D/signed/typed-int memoryviews do NOT match U8[].
+            overloaded_method_with_raw(
+                "EchoBytes",
+                "Echo",
+                13,
+                TypeMeta::Array(Box::new(TypeMeta::U8)),
+            ),
+            overloaded_method_with_raw("EchoInt", "Echo", 14, TypeMeta::I32),
+        ],
+        ..Default::default()
+    };
     let class = ClassMeta {
         name: "Router".into(),
         namespace: "Contoso".into(),
         full_name: "Contoso.Router".into(),
-        default_interface: Some(InterfaceMeta {
-            name: "IRouter".into(),
-            namespace: "Contoso".into(),
-            iid: "22222222-2222-2222-2222-222222222222".into(),
-            methods: vec![
-                // String[] sorts before U8[] in dispatch order, so bytes/bytearray/memoryview
-                // must be excluded from String[] and accepted by U8[].
-                overloaded_method_with_raw(
-                    "WriteStrings",
-                    "Write",
-                    6,
-                    TypeMeta::Array(Box::new(TypeMeta::String)),
-                ),
-                overloaded_method_with_raw(
-                    "WriteBytes",
-                    "Write",
-                    7,
-                    TypeMeta::Array(Box::new(TypeMeta::U8)),
-                ),
-                // I32[] sorts before U8[] and IBuffer, so bytes/bytearray/memoryview must not
-                // hijack I32[] and must route to the U8[] peer overload (or reject when only
-                // IBuffer is a peer).
-                overloaded_method_with_raw(
-                    "SubmitInts",
-                    "Submit",
-                    8,
-                    TypeMeta::Array(Box::new(TypeMeta::I32)),
-                ),
-                overloaded_method_with_raw("SubmitBuffer", "Submit", 9, ibuffer.clone()),
-                overloaded_method_with_raw(
-                    "SubmitBytes",
-                    "Submit",
-                    10,
-                    TypeMeta::Array(Box::new(TypeMeta::U8)),
-                ),
-                overloaded_method_with_raw(
-                    "SendInts",
-                    "Send",
-                    11,
-                    TypeMeta::Array(Box::new(TypeMeta::I32)),
-                ),
-                overloaded_method_with_raw("SendBuffer", "Send", 12, ibuffer),
-            ],
-            ..Default::default()
-        }),
+        default_interface: Some(router_iface.clone()),
         ..Default::default()
     };
-    let known = HashSet::from(["Router".into()]);
+    let known = HashSet::from(["Router".into(), "IRouter".into()]);
 
+    let iface_py = common::generate_interface(&router_iface, &known, &HashSet::new());
     let py = common::generate_class(&class, &known, &HashSet::new(), &HashSet::new());
 
     assert!(
-        py.contains("isinstance(_bound[0], (DynWinRTArray, bytes, bytearray, memoryview, Sequence)) and not isinstance(_bound[0], str)"),
+        py.contains("isinstance(_bound[0], (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance(_bound[0], str) and (not isinstance(_bound[0], memoryview) or (_bound[0].ndim == 1 and _bound[0].itemsize == 1 and _bound[0].format.lstrip('@=<>!') == 'B'))"),
         "{py}"
     );
     assert!(
-        py.contains("isinstance(_bound[0], (DynWinRTArray, Sequence)) and not isinstance(_bound[0], (str, bytes, bytearray, memoryview))"),
+        py.contains("isinstance(_bound[0], (DynWinRTArray, Sequence)) and not isinstance(_bound[0], (str, bytes, bytearray)) and not (isinstance(_bound[0], memoryview) and _bound[0].ndim == 1 and _bound[0].itemsize == 1 and _bound[0].format.lstrip('@=<>!') == 'B')"),
         "{py}"
     );
 
@@ -178,136 +188,179 @@ fn python_array_overload_dispatch_handles_memoryview_and_rejects_bytes_for_non_u
         python::generate_runtime_support_module(),
     )
     .unwrap();
+    fs::write(pkg_dir.join("i_router.py"), &iface_py).unwrap();
     fs::write(pkg_dir.join("router.py"), &py).unwrap();
 
     let python = common::resolve_python();
-    let wheel_installed = Command::new(&python)
-        .args(["-B", "-c", "import dynwinrt"])
+    let require_runtime =
+        std::env::var("DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME").as_deref() == Ok("1");
+    let probe = Command::new(&python)
+        .args([
+            "-B",
+            "-c",
+            "import importlib.util, sys\nif importlib.util.find_spec('dynwinrt') is None:\n    sys.exit(42)\nimport dynwinrt\nassert hasattr(dynwinrt, 'DynWinRTImplementationHandle'), 'missing DynWinRTImplementationHandle'\n",
+        ])
         .output()
-        .is_ok_and(|output| output.status.success());
+        .expect("spawn python");
+    let wheel_installed = if probe.status.success() {
+        true
+    } else if probe.status.code() == Some(42) {
+        assert!(
+            !require_runtime,
+            "DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1 requires the installed dynwinrt Python runtime (python: {})",
+            python.display()
+        );
+        false
+    } else {
+        panic!(
+            "unexpected failure importing dynwinrt with {} (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+            python.display(),
+            probe.status.code(),
+            String::from_utf8_lossy(&probe.stdout),
+            String::from_utf8_lossy(&probe.stderr),
+        );
+    };
 
     let script = if wheel_installed {
         r#"
-import sys
+import array
 import dynwinrt
-from dynwinrt import DynWinRTArray, DynWinRTValue
-from contoso_pkg import router as router_mod
+from dynwinrt import DynWinRTValue, RoApartment, release_projected
+from contoso_pkg.i_router import IRouter
+from contoso_pkg.router import Router
 
 calls = []
 
-class FakeMethodHandle:
-    def __init__(self, slot):
-        self.slot = slot
+class Handlers:
+    def write_strings(self, value):
+        calls.append(("write_strings", list(value)))
 
-    def invoke(self, _obj, args):
-        calls.append((self.slot, args))
-        return None
+    def write_bytes(self, value):
+        calls.append(("write_bytes", bytes(value)))
 
-    def set_obj(self, _obj, value):
-        calls.append((self.slot, [value]))
-        return None
+    def submit_ints(self, value):
+        calls.append(("submit_ints", list(value)))
 
-router_mod._s_IRouter[:] = [FakeMethodHandle(slot) for slot in range(len(router_mod._s_IRouter))]
-instance = object.__new__(router_mod.Router)
-instance._obj = object()
+    def submit_buffer(self, value):
+        calls.append(("submit_buffer", value.to_bytes()))
 
-# memoryview(b"abc") matches U8[] overload and executes cleanly via _dynwinrt_array(..., True).
-mv = memoryview(b"abc")
-try:
-    instance.write(mv)
-    slot, args = calls.pop()
-    assert slot == 7, slot
-    assert args[0].as_array().to_bytes() == b"abc"
-finally:
-    mv.release()
+    def submit_bytes(self, value):
+        calls.append(("submit_bytes", bytes(value)))
 
-# Sliced memoryview also matches U8[] and preserves the slice payload.
-src = bytearray(b"0123456")
-sliced = memoryview(src)[2:6]
-try:
-    instance.write(sliced)
-    slot, args = calls.pop()
-    assert slot == 7, slot
-    assert args[0].as_array().to_bytes() == b"2345"
-finally:
-    sliced.release()
+    def send_ints(self, value):
+        calls.append(("send_ints", list(value)))
 
-# bytes and bytearray skip String[] (slot 6) and route to U8[] (slot 7).
-for payload, expected in [(b"xyz", b"xyz"), (bytearray(b"hi"), b"hi")]:
-    instance.write(payload)
-    slot, args = calls.pop()
-    assert slot == 7, (payload, slot)
-    assert args[0].as_array().to_bytes() == expected
+    def send_buffer(self, value):
+        calls.append(("send_buffer", value.to_bytes()))
 
-# Sequence of strings routes to String[] (slot 6).
-instance.write(["alpha", "beta"])
-slot, args = calls.pop()
-assert slot == 6, slot
-assert args[0].as_array().to_string_list() == ["alpha", "beta"]
+    def echo_bytes(self, value):
+        calls.append(("echo_bytes", bytes(value)))
 
-# Plain str must match neither array overload.
-try:
-    instance.write("not-an-array")
-except TypeError:
-    pass
-else:
-    raise AssertionError("str unexpectedly matched array overload")
+    def echo_int(self, value):
+        calls.append(("echo_int", value))
 
-# Submit(I32[] | IBuffer | U8[]): bytes/bytearray/memoryview skip I32[] and route to U8[].
-mv2 = memoryview(b"buf")
-try:
-    for payload, expected in [(b"raw", b"raw"), (bytearray(b"arr"), b"arr"), (mv2, b"buf")]:
-        instance.submit(payload)
-        slot, args = calls.pop()
-        assert slot == 10, (payload, slot)
-        assert args[0].as_array().to_bytes() == expected
-finally:
-    mv2.release()
+def expect_type_error(fn):
+    try:
+        fn()
+    except TypeError:
+        return
+    raise AssertionError("expected TypeError")
 
-instance.submit([10, 20, 30])
-slot, args = calls.pop()
-assert slot == 8, slot
-assert args[0].as_array().to_i32_list() == [10, 20, 30]
-
-native_buf = DynWinRTValue.from_bytes(b"ibuf")
-try:
-    instance.submit(native_buf)
-    slot, args = calls.pop()
-    assert slot == 9, slot
-    assert args[0] is native_buf
-
-    # Send(I32[] | IBuffer): IBuffer routes to slot 12, ints to slot 11,
-    # and bytes/bytearray/memoryview must NOT misroute into I32[]!
-    instance.send(native_buf)
-    slot, args = calls.pop()
-    assert slot == 12, slot
-    assert args[0] is native_buf
-finally:
-    native_buf.release()
-
-instance.send([1, 2])
-slot, args = calls.pop()
-assert slot == 11, slot
-assert args[0].as_array().to_i32_list() == [1, 2]
-
-mv3 = memoryview(b"nope")
-try:
-    for bad in (b"nope", bytearray(b"nope"), mv3):
+with RoApartment(1), IRouter.implement(Handlers()) as owner:
+    router = Router._from_native(owner.value._obj)
+    try:
+        # 1D unsigned-byte memoryviews (plain, sliced, '@B'), bytes, and bytearray -> Write(U8[]).
+        mv = memoryview(b"abc")
+        mv_at_b = memoryview(b"abc").cast("@B")
+        src = bytearray(b"0123456")
+        sliced = memoryview(src)[2:6]
         try:
-            instance.send(bad)
-        except TypeError:
-            pass
-        else:
-            raise AssertionError(f"{bad!r} unexpectedly matched I32[] overload")
-finally:
-    mv3.release()
+            router.write(mv)
+            assert calls.pop() == ("write_bytes", b"abc")
+            router.write(mv_at_b)
+            assert calls.pop() == ("write_bytes", b"abc")
+            router.write(sliced)
+            assert calls.pop() == ("write_bytes", b"2345")
+        finally:
+            sliced.release()
+            mv_at_b.release()
+            mv.release()
+
+        router.write(b"xyz")
+        assert calls.pop() == ("write_bytes", b"xyz")
+        router.write(bytearray(b"hi"))
+        assert calls.pop() == ("write_bytes", b"hi")
+        router.write(["alpha", "beta"])
+        assert calls.pop() == ("write_strings", ["alpha", "beta"])
+        expect_type_error(lambda: router.write("not-an-array"))
+
+        # Typed integer memoryviews must route to I32[] on both Submit and Send,
+        # while 1D 'B' memoryviews, bytes, and bytearray route to U8[] on Submit and reject on Send.
+        mv_i32 = memoryview(array.array("i", [65536, -5, 61]))
+        mv_signed = memoryview(b"\xff\x01").cast("b")
+        mv_u8 = memoryview(b"abc")
+        mv_u8_at = memoryview(b"buf").cast("@B")
+        mv_2d = memoryview(b"abcd").cast("B", (2, 2))
+        mv_0d = memoryview(b"a").cast("B", ())
+        native_buf = DynWinRTValue.from_bytes(b"ibuf")
+        try:
+            router.submit(mv_i32)
+            assert calls.pop() == ("submit_ints", [65536, -5, 61])
+            router.send(mv_i32)
+            assert calls.pop() == ("send_ints", [65536, -5, 61])
+
+            router.submit(mv_signed)
+            assert calls.pop() == ("submit_ints", [-1, 1])
+            router.send(mv_signed)
+            assert calls.pop() == ("send_ints", [-1, 1])
+
+            router.submit([1, 2, 3])
+            assert calls.pop() == ("submit_ints", [1, 2, 3])
+            router.send([1, 2, 3])
+            assert calls.pop() == ("send_ints", [1, 2, 3])
+
+            for payload, expected in [
+                (b"abc", b"abc"),
+                (bytearray(b"abc"), b"abc"),
+                (mv_u8, b"abc"),
+                (mv_u8_at, b"buf"),
+            ]:
+                router.submit(payload)
+                assert calls.pop() == ("submit_bytes", expected)
+                expect_type_error(lambda p=payload: router.send(p))
+
+            router.submit(native_buf)
+            assert calls.pop() == ("submit_buffer", b"ibuf")
+            router.send(native_buf)
+            assert calls.pop() == ("send_buffer", b"ibuf")
+
+            # Echo(U8[] | I32): only 1D 1-byte 'B' memoryviews match U8[];
+            # 2D, 0D, signed 'b', and typed 'i' memoryviews must NOT match U8[].
+            router.echo(mv_u8)
+            assert calls.pop() == ("echo_bytes", b"abc")
+            router.echo(mv_u8_at)
+            assert calls.pop() == ("echo_bytes", b"buf")
+            router.echo(42)
+            assert calls.pop() == ("echo_int", 42)
+            for non_u8_view in (mv_2d, mv_0d, mv_signed, mv_i32):
+                expect_type_error(lambda v=non_u8_view: router.echo(v))
+        finally:
+            native_buf.release()
+            mv_0d.release()
+            mv_2d.release()
+            mv_u8_at.release()
+            mv_u8.release()
+            mv_signed.release()
+            mv_i32.release()
+    finally:
+        release_projected(router)
 
 assert not calls
 print("live-array-overload-ok")
 "#
     } else {
         r#"
-import sys, types
+import array, sys, types
 
 class _FakeArray:
     pass
@@ -343,6 +396,18 @@ def _array_helper(value, wrap, _element_type, bytes_like=False):
         return ("bytes_like", bytes(value))
     return ("items", [wrap(item) for item in value])
 
+class _StubInnerModule(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("_WinRT") and name.endswith("Mixin"):
+            cls = type(name, (), {})
+            setattr(self, name, cls)
+            return cls
+        if name.startswith("_dynwinrt_") or name == "_active_projected_lifetime_scope":
+            fn = lambda *a, **kw: None
+            setattr(self, name, fn)
+            return fn
+        raise AttributeError(name)
+
 _stub = types.ModuleType("dynwinrt")
 _stub._require_runtime_contract = lambda *a, **kw: None
 _stub.DynWinRTType = types.SimpleNamespace(
@@ -362,22 +427,9 @@ _stub.DynWinRTImplementation = object
 _stub.DynWinRTImplementationDescriptor = object
 _stub.DynWinRTImplementationHandle = object
 _stub.WinGUID = types.SimpleNamespace(parse=lambda s: s)
-_inner = types.ModuleType("dynwinrt.dynwinrt")
-for _name in [
-    "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid", "_dynwinrt_map", "_dynwinrt_new_vector",
-    "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
-    "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native", "_dynwinrt_track_projected",
-    "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_wrap_delegate_callback",
-    "_active_projected_lifetime_scope",
-]:
-    setattr(_inner, _name, lambda *a, **kw: None)
+_inner = _StubInnerModule("dynwinrt.dynwinrt")
 _inner._dynwinrt_array = _array_helper
 _inner._dynwinrt_bind_overload = _bind_overload
-_inner._WinRTIterableMixin = type("_WinRTIterableMixin", (), {})
-_inner._WinRTSequenceMixin = type("_WinRTSequenceMixin", (), {})
-_inner._WinRTMappingMixin = type("_WinRTMappingMixin", (), {})
-_inner._WinRTMutableSequenceMixin = type("_WinRTMutableSequenceMixin", (), {})
-_inner._WinRTMutableMappingMixin = type("_WinRTMutableMappingMixin", (), {})
 _stub.dynwinrt = _inner
 sys.modules["dynwinrt"] = _stub
 sys.modules["dynwinrt.dynwinrt"] = _inner
@@ -398,36 +450,72 @@ class FakeMethodHandle:
         calls.append((self.slot, [value]))
         return None
 
+    def set_i32(self, _obj, value):
+        calls.append((self.slot, [value]))
+        return None
+
+def expect_type_error(fn):
+    try:
+        fn()
+    except TypeError:
+        return
+    raise AssertionError("expected TypeError")
+
 router_mod._s_IRouter[:] = [FakeMethodHandle(slot) for slot in range(len(router_mod._s_IRouter))]
 instance = object.__new__(router_mod.Router)
 instance._obj = object()
 
-mv = memoryview(b"abc")
+mv_i32 = memoryview(array.array("i", [65536, -5, 61]))
+mv_signed = memoryview(b"\xff\x01").cast("b")
+mv_u8 = memoryview(b"abc")
+mv_u8_at = memoryview(b"buf").cast("@B")
+mv_2d = memoryview(b"abcd").cast("B", (2, 2))
+mv_0d = memoryview(b"a").cast("B", ())
 try:
-    instance.write(mv)
+    instance.write(mv_u8)
     assert calls.pop() == (7, [("bytes_like", b"abc")])
+    instance.write(mv_u8_at)
+    assert calls.pop() == (7, [("bytes_like", b"buf")])
+    instance.write(b"xyz")
+    assert calls.pop() == (7, [("bytes_like", b"xyz")])
+    instance.write(bytearray(b"hi"))
+    assert calls.pop() == (7, [("bytes_like", b"hi")])
+    instance.write(["a", "b"])
+    slot, args = calls.pop()
+    assert slot == 6 and args[0][0] == "items"
+
+    instance.submit(mv_i32)
+    slot, args = calls.pop()
+    assert slot == 8 and [v.payload for v in args[0][1]] == [65536, -5, 61]
+    instance.send(mv_i32)
+    slot, args = calls.pop()
+    assert slot == 11 and [v.payload for v in args[0][1]] == [65536, -5, 61]
+
+    for payload, expected in [
+        (b"raw", b"raw"),
+        (bytearray(b"arr"), b"arr"),
+        (mv_u8, b"abc"),
+        (mv_u8_at, b"buf"),
+    ]:
+        instance.submit(payload)
+        assert calls.pop() == (10, [("bytes_like", expected)])
+        expect_type_error(lambda p=payload: instance.send(p))
+
+    instance.echo(mv_u8)
+    assert calls.pop() == (13, [("bytes_like", b"abc")])
+    instance.echo(mv_u8_at)
+    assert calls.pop() == (13, [("bytes_like", b"buf")])
+    instance.echo(42)
+    assert calls.pop() == (14, [42])
+    for non_u8_view in (mv_2d, mv_0d, mv_signed, mv_i32):
+        expect_type_error(lambda v=non_u8_view: instance.echo(v))
 finally:
-    mv.release()
-
-instance.write(b"xyz")
-assert calls.pop() == (7, [("bytes_like", b"xyz")])
-instance.write(bytearray(b"hi"))
-assert calls.pop() == (7, [("bytes_like", b"hi")])
-instance.write(["a", "b"])
-slot, args = calls.pop()
-assert slot == 6 and args[0][0] == "items"
-
-for payload in (b"raw", bytearray(b"arr"), memoryview(b"buf")):
-    instance.submit(payload)
-    assert calls.pop() == (10, [("bytes_like", bytes(payload))])
-
-for bad in (b"nope", bytearray(b"nope"), memoryview(b"nope")):
-    try:
-        instance.send(bad)
-    except TypeError:
-        pass
-    else:
-        raise AssertionError(f"{bad!r} unexpectedly matched I32[] overload")
+    mv_0d.release()
+    mv_2d.release()
+    mv_u8_at.release()
+    mv_u8.release()
+    mv_signed.release()
+    mv_i32.release()
 
 print("stub-array-overload-ok")
 "#

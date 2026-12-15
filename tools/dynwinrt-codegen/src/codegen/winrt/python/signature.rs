@@ -1268,10 +1268,10 @@ pub(crate) fn py_type_guard(
         ),
         TypeMeta::Enum { .. } => py_exact_int_guard(name),
         TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => format!(
-            "isinstance({name}, (DynWinRTArray, bytes, bytearray, memoryview, Sequence)) and not isinstance({name}, str)"
+            "isinstance({name}, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance({name}, str) and (not isinstance({name}, memoryview) or ({name}.ndim == 1 and {name}.itemsize == 1 and {name}.format.lstrip('@=<>!') == 'B'))"
         ),
         TypeMeta::Array(_) => format!(
-            "isinstance({name}, (DynWinRTArray, Sequence)) and not isinstance({name}, (str, bytes, bytearray, memoryview))"
+            "isinstance({name}, (DynWinRTArray, Sequence)) and not isinstance({name}, (str, bytes, bytearray)) and not (isinstance({name}, memoryview) and {name}.ndim == 1 and {name}.itemsize == 1 and {name}.format.lstrip('@=<>!') == 'B')"
         ),
         typ if foundation_type(typ) == Some(FoundationType::DateTime) => {
             format!("isinstance({name}, datetime)")
@@ -1986,7 +1986,7 @@ mod tests {
         let context = PythonProjectionContext::default();
         assert_eq!(
             py_type_guard("value", &TypeMeta::Array(Box::new(TypeMeta::U8)), &context),
-            "isinstance(value, (DynWinRTArray, bytes, bytearray, memoryview, Sequence)) and not isinstance(value, str)"
+            "isinstance(value, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance(value, str) and (not isinstance(value, memoryview) or (value.ndim == 1 and value.itemsize == 1 and value.format.lstrip('@=<>!') == 'B'))"
         );
         for inner in [
             TypeMeta::String,
@@ -2004,7 +2004,7 @@ mod tests {
         ] {
             assert_eq!(
                 py_type_guard("value", &TypeMeta::Array(Box::new(inner.clone())), &context),
-                "isinstance(value, (DynWinRTArray, Sequence)) and not isinstance(value, (str, bytes, bytearray, memoryview))",
+                "isinstance(value, (DynWinRTArray, Sequence)) and not isinstance(value, (str, bytes, bytearray)) and not (isinstance(value, memoryview) and value.ndim == 1 and value.itemsize == 1 and value.format.lstrip('@=<>!') == 'B')",
                 "unexpected guard for Array({inner:?})"
             );
         }
