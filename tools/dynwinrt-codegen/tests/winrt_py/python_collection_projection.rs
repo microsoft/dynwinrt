@@ -158,6 +158,21 @@ fn build_collection_projection_fixture() -> Vec<u8> {
             closed(COLLECTIONS, "IVector`1", vec![Type::U8]),
         ),
         ("Bytes", Type::Array(Box::new(Type::U8))),
+        (
+            "StringRefMap",
+            closed(COLLECTIONS, "IMap`2", vec![Type::String, ref_u32.clone()]),
+        ),
+        (
+            "StringViewMap",
+            closed(
+                COLLECTIONS,
+                "IMap`2",
+                vec![
+                    Type::String,
+                    closed(COLLECTIONS, "IVectorView`1", vec![Type::U32]),
+                ],
+            ),
+        ),
     ] {
         file.MethodDef(
             &format!("Take{name}"),
@@ -724,6 +739,10 @@ with RoApartment(1):
             received.append(("byte_vec", None if value is None else list(value)))
         def take_bytes(self, value):
             received.append(("bytes", list(value)))
+        def take_string_ref_map(self, value):
+            pass
+        def take_string_view_map(self, value):
+            pass
 
     with ICollectionProjectionProbe.implement(ProbeImpl()) as impl:
         probe = impl.value
@@ -811,6 +830,8 @@ with RoApartment(1):
         cross_sm[ak] = "one"
         cross_sm[ar] = "two"
         for src_coll in (cross_src, cross_src.get_view(), cross_sm):
+            assert dict(src_coll.items()) == dict(src_coll) == {ak: "one", ar: "two"}
+            assert src_coll == src_coll
             obj_copy = IMap_String_Object.create(src_coll)
             assert len(obj_copy) == 2
             assert obj_copy.has_key(ak) is True
@@ -826,6 +847,10 @@ with RoApartment(1):
         solo_sm = StringMap()
         solo_sm[ak] = "only"
         for solo_coll in (solo_src, solo_src.get_view(), solo_sm):
+            dest = StringMap()
+            dest[ar] = "keep"
+            dest.update(solo_coll.items())
+            assert dict(dest) == {ak: "only", ar: "keep"}
             solo_copy = IMap_String_Object.create(solo_coll)
             assert len(solo_copy) == 1
             assert solo_copy.has_key(ak) is True
@@ -834,6 +859,49 @@ with RoApartment(1):
 
             probe.take_object_map_view(solo_coll)
             assert received[-1] == ("object_map_view", (1, True, False, "only", None))
+
+        # preview.25 wrappers have pair registrations but no collection descriptors.
+        for suffix, wrap, unwrap in (
+            ("IReference_UInt32", int, int),
+            ("IVectorView_UInt32", lambda n: IVector_UInt32.create([n]).get_view(), lambda v: v[0]),
+        ):
+            map_type = find_export("IMap_String_" + suffix)
+            class LegacyMap(map_type):
+                _dynwinrt_collection_types = None
+            source = LegacyMap(map_type.create({ak: wrap(11)})._obj)
+            dest = map_type.create({ar: wrap(99)})
+            dest.update(source.items())
+            assert len(dest) == 2 and unwrap(dest[ar]) == 99 and unwrap(dest[ak]) == 11
+
+        for index in (slice(0, 2), slice(1, 1), slice(0, 3, 2)):
+            numbers = IVector_UInt32.create([1, 2, 3])
+            try:
+                numbers[index] = [7, -1]
+            except OverflowError:
+                assert list(numbers) == [1, 2, 3]
+            else:
+                raise AssertionError("invalid UInt32 accepted in slice")
+
+        vector = IVector_String.create([ak, "b"])
+        assert list(vector.first()) == [ak, "b"]
+        iterator = vector.first()
+        assert next(iterator) == ak and list(iterator) == ["b"]
+        vector[:] = vector.first()
+        assert vector.index_of(ak) == (0, True) and not vector.index_of(ar)[1]
+        try:
+            vector[:2] = ["new", None]
+        except TypeError:
+            assert vector.index_of(ak) == (0, True) and vector[1] == "b"
+        else:
+            raise AssertionError("null accepted in string slice")
+        vector[1:] = ["c"]
+        assert vector.index_of(ak)[1] and not vector.index_of(ar)[1]
+        for seq in (vector, vector.get_view()):
+            assert ak in seq and ar not in seq
+            assert seq.count(ak) == 1 and seq.count(ar) == 0
+            assert seq.index(ak) == 0
+        vector.remove(ak)
+        assert list(vector) == ["c"]
 
         # PropertySet (IMap<String, Object> with _collection_obj) preserves lone-surrogate keys
         ps = PropertySet()

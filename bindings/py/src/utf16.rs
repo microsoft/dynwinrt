@@ -42,20 +42,10 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
     }
 
     let has_surrogate = wide.iter().any(|&u| (0xD800..=0xDFFF).contains(&u));
-    let raw = if !has_surrogate {
-        let len = isize::try_from(wide.len())
-            .map_err(|_| PyOverflowError::new_err("HSTRING length exceeds CPython Py_ssize_t"))?;
-        // Safety: `wide` is a valid slice of `len` non-surrogate BMP UTF-16 code
-        // units and Python is attached. `PyUnicode_FromKindAndData` copies and
-        // compacts the data into a new owned `PyUnicodeObject`.
-        unsafe {
-            ffi::PyUnicode_FromKindAndData(
-                ffi::PyUnicode_2BYTE_KIND as c_int,
-                wide.as_ptr().cast::<c_void>(),
-                len,
-            )
-        }
-    } else {
+    if !has_surrogate {
+        return bmp_to_py_str(py, wide);
+    }
+    let raw = {
         let byte_len = wide
             .len()
             .checked_mul(size_of::<u16>())
@@ -83,8 +73,7 @@ pub(crate) fn wide_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bou
     }
     // Safety: `raw` is a fresh non-null owned reference to a `PyUnicodeObject`.
     let obj = unsafe { Bound::from_owned_ptr(py, raw) };
-    // Safety: both `PyUnicode_FromKindAndData` and `PyUnicode_DecodeUTF16`
-    // always produce a `str` (`PyUnicodeObject`).
+    // Safety: PyUnicode_DecodeUTF16 always produces a str.
     Ok(unsafe { obj.cast_into_unchecked::<PyString>() })
 }
 
@@ -109,10 +98,29 @@ pub(crate) fn first_unpaired_surrogate(wide: &[u16]) -> Option<usize> {
     None
 }
 
-fn wide_to_py_str_preserving_surrogates<'py>(
+fn bmp_to_py_str<'py>(py: Python<'py>, wide: &[u16]) -> PyResult<Bound<'py, PyString>> {
+    let len = isize::try_from(wide.len())
+        .map_err(|_| PyOverflowError::new_err("HSTRING length exceeds CPython Py_ssize_t"))?;
+    // Safety: CPython copies and compacts the non-surrogate BMP units while attached.
+    let raw = unsafe {
+        ffi::PyUnicode_FromKindAndData(
+            ffi::PyUnicode_2BYTE_KIND as c_int,
+            wide.as_ptr().cast::<c_void>(),
+            len,
+        )
+    };
+    unsafe { Bound::from_owned_ptr_or_err(py, raw) }?
+        .cast_into()
+        .map_err(Into::into)
+}
+
+pub(crate) fn wide_to_py_str_preserving_surrogates<'py>(
     py: Python<'py>,
     wide: &[u16],
 ) -> PyResult<Bound<'py, PyString>> {
+    if !wide.iter().any(|&u| (0xD800..=0xDFFF).contains(&u)) {
+        return bmp_to_py_str(py, wide);
+    }
     let mut codepoints = Vec::<u32>::with_capacity(wide.len());
     let mut i = 0;
     while i < wide.len() {

@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import IntEnum
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -158,13 +159,37 @@ class GeneratedStyle:
 
     def _iter_pairs(self):
         pair = T.parameterized(IKEY_VALUE_PAIR, [self._keys.type, self._value_type])
+        iid, registration = register(
+            IKEY_VALUE_PAIR, self._keys, self._value_type,
+            [("get_Key", [], self._keys.type), ("get_Value", [], self._value_type)],
+        )
+
+        class Pair(GeneratedStylePair):
+            _dynwinrt_interface_iid = iid
+            _dynwinrt_interface_reg = registration
+
         iterable = self._map_obj.cast(T.parameterized(IITERABLE, [pair]).iid())
         iterator = iterable.call_0(6, OBJECT)  # First
         while iterator.call_0(7, T.bool_type()).to_bool():  # get_HasCurrent
             current = iterator.call_0(6, OBJECT)  # get_Current
-            key = current.call_0(6, self._keys.type)  # get_Key
-            yield SimpleNamespace(key=self._keys.from_native(key))
+            yield Pair(current, self._keys, self._value_type)
             iterator.call_0(8, T.bool_type())  # MoveNext
+
+
+class GeneratedStylePair:
+    def __init__(self, native, keys, value_type):
+        self._obj = native
+        self._keys = keys
+        self._value_type = value_type
+
+    @property
+    def key(self):
+        return self._keys.from_native(self._obj.call_0(6, self._keys.type))
+
+    @property
+    def value(self):
+        value = self._obj.call_0(7, self._value_type)
+        return None if value.is_null() else value
 
 
 class GeneratedStyleMapView(GeneratedStyle, _WinRTMappingMixin):
@@ -773,6 +798,62 @@ def test_raw_setdefault_propagates_native_failure_without_consuming_default(
         default.release()
         owner.release()
     assert owner.is_closed
+
+
+@pytest.mark.parametrize("preserve_type", [False, True])
+@pytest.mark.parametrize("collision", [False, True])
+def test_iteration_preserves_exact_string_keys(preserve_type, collision):
+    properties = property_set()
+    original, decoded = "a\ud800b", "a\ufffdb"
+    properties[original] = to_winrt_object("one")
+    if collision:
+        properties[decoded] = to_winrt_object("two")
+
+    expected = {original: "one"}
+    if collision:
+        expected[decoded] = "two"
+    for mapping in (properties, properties.get_view()):
+        view = object_value_view(mapping, preserve_type=preserve_type)
+        pairs = list(view.items())
+        assert sorted(pairs) == sorted(expected.items())
+        assert set(mapping) == set(view) == set(expected)
+        assert dict(view) == expected
+        assert mapping == mapping == properties
+        assert view == view == object_value_view(properties.get_view()) == expected
+        assert view != {decoded: "one"}
+        assert list(view.values()) == [value for _, value in pairs]
+        assert "one" in view.values()
+        assert (original, "one") in view.items()
+        assert (decoded, "one") not in view.items()
+        assert ((decoded, "two") in view.items()) is collision
+        dst = object_value_view(property_set())
+        dst[decoded] = "keep"
+        dst.update(view.items())
+        assert dict(dst) == {decoded: "keep", **expected}
+
+
+@pytest.mark.parametrize("preserve_type", [False, True])
+def test_iteration_reads_map_items_once_without_lookup(monkeypatch, preserve_type):
+    properties = property_set()
+    properties["a"] = to_winrt_object(values.UInt32(7))
+    properties["b"] = to_winrt_object("two")
+
+    def unexpected_lookup(*args):
+        pytest.fail("iteration looked up a key")
+
+    for mapping in (properties, properties.get_view()):
+        view = object_value_view(mapping, preserve_type=preserve_type)
+        items = Mock(wraps=mapping.items)
+        monkeypatch.setattr(mapping, "items", items)
+        for name in ("__getitem__", "has_key", "lookup"):
+            monkeypatch.setattr(type(mapping), name, unexpected_lookup)
+        pairs = list(view.items())
+        assert sorted(pairs) == [("a", 7), ("b", "two")]
+        assert type(dict(pairs)["a"]) is (values.UInt32 if preserve_type else int)
+        items.assert_called_once_with()
+        items.reset_mock()
+        assert list(view.values()) == [value for _, value in pairs]
+        items.assert_called_once_with()
 
 
 def test_contains_len_and_iteration_do_not_unbox(monkeypatch):
