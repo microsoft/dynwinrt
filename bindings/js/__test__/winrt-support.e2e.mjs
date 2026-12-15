@@ -120,6 +120,7 @@ test('capability checks name each missing dependency and leave unrelated feature
     ...[
       'parameterized',
       'runtimeClass',
+      'interface',
       'object',
       'boolType',
       'char16',
@@ -156,7 +157,6 @@ test('capability checks name each missing dependency and leave unrelated feature
     'composition',
     'DynWinRtInterfacePlan',
     'DynWinRtInterfacePlan.create',
-    'DynWinRtType.interface',
     'DynWinRtMethodSig.prototype.bindSlot',
     'DynWinRtMethodHandle.prototype.invokeComposed',
     'DynWinRtValue.prototype.castBase',
@@ -219,7 +219,7 @@ test('capability checks name each missing dependency and leave unrelated feature
   cjs.requireWinrtSupport(without('DynWinRtValue.prototype.waitTerminal'), 1, ['async', 'progress'])
   cjs.requireWinrtSupport(without('DynWinRtValue.prototype.isTerminal'), 1, ['async', 'progress'])
   cjs.requireWinrtSupport(without('DynWinRtArray.prototype.release'), 1, ['delegate-arrays'])
-  cjs.requireWinrtSupport(without('DynWinRtType.interface'), 1, ['delegates'])
+  cjs.requireWinrtSupport(without('DynWinRtInterfacePlan.create'), 1, ['delegates'])
   cjs.requireWinrtSupport(without('sameWinrtObject'), 1, ['composition'])
 })
 

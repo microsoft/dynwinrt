@@ -98,6 +98,7 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
       'registerInterface',
       'parameterized',
       'runtimeClass',
+      'interface',
       'object',
       'boolType',
       'char16',
@@ -176,7 +177,6 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
         check('DynWinRtMethodHandle', ['invokeComposed'])
         check('DynWinRtValue', ['castBase'])
         check('DynWinRtInterfacePlan', [], ['create'])
-        check('DynWinRtType', [], ['interface'])
         check('DynWinRtMethodSig', ['bindSlot'])
         check('DynWinRtCompositionOwner', ['dispose', 'disconnect', 'takeError'])
         break
