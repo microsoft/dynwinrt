@@ -926,3 +926,55 @@ def test_get_runtime_class_name_for_inspectable_non_inspectable_null_and_release
             assert val.get_runtime_class_name() is None
         finally:
             val.release()
+
+
+def test_string_boxing_rejects_lone_surrogates_and_preserves_astral_and_nul():
+    class StrSub(str):
+        pass
+
+    surrogate_inputs = [
+        ("a\ud800b", None),
+        ("a\udfffb", None),
+        ("\ud800\udc00", None),
+        (StrSub("a\ud800b"), None),
+        ("a\ud800b", PropertyType.String),
+        (["ok", "a\ud800b"], None),
+        (["ok", "a\ud800b"], PropertyType.StringArray),
+        (values.StringArray(["ok", "a\ud800b"]), None),
+        (["ok", "a\ud800b"], PropertyType.InspectableArray),
+        (values.InspectableArray(["ok", "a\ud800b"]), None),
+        (values.InspectableArray([values.InspectableArray(["a\ud800b"])]), None),
+        (values.InspectableArray([values.StringArray(["a\ud800b"])]), None),
+        (values.InspectableArray([["ok", "a\ud800b"]]), None),
+    ]
+    for candidate, ptype in surrogate_inputs:
+        with pytest.raises(UnicodeEncodeError):
+            if ptype is None:
+                to_winrt_object(candidate)
+            else:
+                to_winrt_object(candidate, ptype)
+
+    # Valid astral characters (UTF-16 surrogate pairs) and embedded NULs round-trip losslessly.
+    valid_strings = ["🚀", "prefix-🚀-suffix", "a\0b", "\0🚀\0"]
+    for text in valid_strings:
+        boxed = to_winrt_object(text)
+        assert property_type(boxed) == PropertyType.String
+        assert unbox_object(boxed) == text
+        assert unbox_object(boxed, preserve_type=True) == text
+
+        explicit = to_winrt_object(text, PropertyType.String)
+        assert property_type(explicit) == PropertyType.String
+        assert unbox_object(explicit) == text
+
+    boxed_arr = to_winrt_object(valid_strings, PropertyType.StringArray)
+    assert property_type(boxed_arr) == PropertyType.StringArray
+    assert unbox_object(boxed_arr) == valid_strings
+    assert unbox_object(boxed_arr, preserve_type=True) == values.StringArray(valid_strings)
+
+    boxed_nested = to_winrt_object(
+        values.InspectableArray(["🚀", "a\0b", values.StringArray(valid_strings)])
+    )
+    assert unbox_object(boxed_nested) == ["🚀", "a\0b", valid_strings]
+    assert unbox_object(boxed_nested, preserve_type=True) == values.InspectableArray(
+        ["🚀", "a\0b", values.StringArray(valid_strings)]
+    )
