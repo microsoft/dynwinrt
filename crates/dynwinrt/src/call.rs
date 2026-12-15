@@ -1636,15 +1636,12 @@ where
                     )
                 })?;
                 let elem_type = p.typ.array_element_type();
-                let elem_size = elem_type.try_element_size().ok_or_else(|| {
-                    windows_core::Error::new(
-                        windows_core::HRESULT(0x80070057u32 as i32),
-                        format!(
-                            "Unsupported WinRT FillArray element type {}",
-                            elem_type.display_name()
-                        ),
-                    )
-                })?;
+                let elem_size =
+                    crate::native_call::validate_array_element_type(&elem_type, "FillArray")?;
+                crate::native_call::validate_array_element_type(
+                    &array_data.element_type,
+                    "FillArray",
+                )?;
                 let capacity = u32::try_from(array_data.len()).map_err(|_| {
                     windows_core::Error::new(
                         windows_core::HRESULT(0x80070057u32 as i32),
@@ -1680,15 +1677,7 @@ where
             } else if p.typ.is_array() {
                 extra_ffi_slots += 1;
                 let elem_type = p.typ.array_element_type();
-                elem_type.try_element_size().ok_or_else(|| {
-                    windows_core::Error::new(
-                        windows_core::HRESULT(0x80070057u32 as i32),
-                        format!(
-                            "Unsupported WinRT ReceiveArray element type {}",
-                            elem_type.display_name()
-                        ),
-                    )
-                })?;
+                crate::native_call::validate_array_element_type(&elem_type, "ReceiveArray")?;
                 OutSlot::ReceiveArray(ArrayOutSlot {
                     length: 0u32,
                     data_ptr: std::ptr::null_mut(),
@@ -1886,30 +1875,14 @@ where
         }
         if p.typ.is_array() {
             let elem_type = p.typ.array_element_type();
-            elem_type.try_element_size().ok_or_else(|| {
-                windows_core::Error::new(
-                    windows_core::HRESULT(0x80070057u32 as i32),
-                    format!(
-                        "Unsupported WinRT PassArray element type {}",
-                        elem_type.display_name()
-                    ),
-                )
-            })?;
+            crate::native_call::validate_array_element_type(&elem_type, "PassArray")?;
             let array_data = args.get_value(p.value_index).as_array().ok_or_else(|| {
                 windows_core::Error::new(
                     windows_core::HRESULT(0x80070057u32 as i32),
                     "Expected WinRTValue::Array for array in-parameter",
                 )
             })?;
-            array_data.element_type.try_element_size().ok_or_else(|| {
-                windows_core::Error::new(
-                    windows_core::HRESULT(0x80070057u32 as i32),
-                    format!(
-                        "Unsupported WinRT PassArray element type {}",
-                        array_data.element_type.display_name()
-                    ),
-                )
-            })?;
+            crate::native_call::validate_array_element_type(&array_data.element_type, "PassArray")?;
             let length = u32::try_from(array_data.len()).map_err(|_| {
                 windows_core::Error::new(
                     windows_core::HRESULT(0x80070057u32 as i32),

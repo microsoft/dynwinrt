@@ -122,8 +122,19 @@ duplicate-key coalescing) enforce one unified equality contract in
      IEEE 754 float semantics (`+0.0 == -0.0`, and `NaN != NaN` even for the
      exact same raw `IReference<f32>`/`IReference<f64>` pointer), `HSTRING`
      content equality, and padding-ignoring struct comparison.
-  5. If a non-conforming mock object fails `QueryInterface(IReference<T>)` or
-     `get_Value`, equality falls back safely to canonical `IUnknown` identity.
+  5. Non-null pointers in an `IReference<T>` slot fail closed when
+     `QueryInterface(IReference<T>)` fails (or returns `S_OK` with a null
+     pointer, mapped to `E_NOINTERFACE`) or when `IReference<T>::get_Value`
+     returns an error `HRESULT`: the error is propagated from collection
+     constructors, mutators, and lookup methods without mutating the
+     collection, so a transient probe failure can never degrade identity and
+     create duplicate keys in `IMap<IReference<T>, V>`. When an identical raw
+     pointer is already stored in the collection, lookups and in-place
+     replacements (`HasKey`, `Lookup`, `Remove`, `IndexOf`, `Insert`
+     replacement) reuse its cached `ComObjectIdentity` without re-invoking
+     `QueryInterface` or `get_Value`, whereas an uncached pointer or a distinct
+     interface pointer on the same object runs the probe and propagates any
+     failure.
   6. `IReference<T>` keys remain excluded from `MapKeyIndex` (matching COM key
      slots) so lookup and insertion semantics never diverge.
 - **Non-`IReference` COM interface / `Object` (`IInspectable`) elements, map

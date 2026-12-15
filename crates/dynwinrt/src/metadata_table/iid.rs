@@ -142,19 +142,23 @@ impl MetadataTable {
                 Ok(format!(
                     "rc({};{})",
                     name,
-                    self.signature_string_kind_pure(default_interface, false)?
+                    self.signature_string_kind_pure(default_interface, allow_open_generic)?
                 ))
             }
             TypeKind::Parameterized(idx) => {
                 let (generic_def, args) = self.get_parameterized(idx);
-                let piid = match generic_def {
-                    TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
-                    TypeKind::Interface(iid) => iid,
-                    _ => return Err(kind),
+                let piid = if allow_open_generic {
+                    match generic_def {
+                        TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
+                        TypeKind::Interface(iid) => iid,
+                        _ => return Err(kind),
+                    }
+                } else {
+                    validated_parameterized_piid(generic_def, args.len()).ok_or(kind)?
                 };
                 let arg_sigs: Result<Vec<String>, TypeKind> = args
                     .iter()
-                    .map(|a| self.signature_string_kind_pure(*a, false))
+                    .map(|a| self.signature_string_kind_pure(*a, allow_open_generic))
                     .collect();
                 Ok(pinterface_signature_from_strings(
                     &format_guid_braced(&piid),
@@ -165,20 +169,24 @@ impl MetadataTable {
             TypeKind::IAsyncActionWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_ACTION_WITH_PROGRESS,
                 &self.async_type_args(kind),
+                allow_open_generic,
             ),
-            TypeKind::IAsyncOperation(_) => {
-                self.pinterface_signature_pure(&IASYNC_OPERATION, &self.async_type_args(kind))
-            }
+            TypeKind::IAsyncOperation(_) => self.pinterface_signature_pure(
+                &IASYNC_OPERATION,
+                &self.async_type_args(kind),
+                allow_open_generic,
+            ),
             TypeKind::IAsyncOperationWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_OPERATION_WITH_PROGRESS,
                 &self.async_type_args(kind),
+                allow_open_generic,
             ),
             TypeKind::Object => Ok("cinterface(IInspectable)".to_string()),
             TypeKind::HResult => Ok("i4".to_string()),
             TypeKind::Enum(idx) => {
                 let name = self.get_enum_name(idx);
-                let underlying =
-                    self.signature_string_kind_pure(self.underlying_kind(kind), false)?;
+                let underlying = self
+                    .signature_string_kind_pure(self.underlying_kind(kind), allow_open_generic)?;
                 Ok(format!("enum({};{})", name, underlying))
             }
             TypeKind::Struct(idx) => {
@@ -187,7 +195,7 @@ impl MetadataTable {
                 let (name, field_kinds) = self.get_struct_name_and_fields(idx);
                 let field_sigs: Result<Vec<String>, TypeKind> = field_kinds
                     .iter()
-                    .map(|k| self.signature_string_kind_pure(*k, false))
+                    .map(|k| self.signature_string_kind_pure(*k, allow_open_generic))
                     .collect();
                 Ok(format!("struct({};{})", name, field_sigs?.join(";")))
             }
@@ -199,10 +207,11 @@ impl MetadataTable {
         &self,
         piid: &GUID,
         type_args: &[TypeKind],
+        allow_open_generic: bool,
     ) -> Result<String, TypeKind> {
         let arg_sigs: Result<Vec<String>, TypeKind> = type_args
             .iter()
-            .map(|a| self.signature_string_kind_pure(*a, false))
+            .map(|a| self.signature_string_kind_pure(*a, allow_open_generic))
             .collect();
         Ok(pinterface_signature_from_strings(
             &format_guid_braced(piid),
@@ -211,116 +220,201 @@ impl MetadataTable {
     }
 
     pub(crate) fn iid_kind(&self, kind: TypeKind) -> Option<GUID> {
+        if let Some(iid) = self.try_iid_kind_pure(kind) {
+            return Some(iid);
+        }
+        // Permissive legacy fallback for open/malformed/zero-IID descriptors.
+        // Fallible at every nesting level (never panics) and never populates the
+        // validated IID caches so `try_iid_kind_pure` stays immune to cache
+        // poisoning after an unrelated `.iid()` call.
         match kind {
             TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
             TypeKind::RuntimeClass(idx) => {
-                if let Some(iid) = self.get_cached_runtime_class_iid(idx) {
-                    return Some(iid);
-                }
                 let (_, default_interface) = self.get_runtime_class(idx);
-                let iid = self.iid_kind(default_interface)?;
-                Some(self.set_cached_runtime_class_iid(idx, iid))
+                self.iid_kind(default_interface)
             }
             TypeKind::IAsyncAction => Some(IASYNC_ACTION),
             TypeKind::Parameterized(idx) => {
-                if let Some(iid) = self.get_cached_parameterized_iid(idx) {
-                    return Some(iid);
-                }
                 let (generic_def, args) = self.get_parameterized(idx);
                 let piid = match generic_def {
                     TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => piid,
-                    _ => panic!("Parameterized base must be Generic or Interface"),
+                    _ => return None,
                 };
-                let iid = self.compute_parameterized_iid(&piid, &args);
-                Some(self.set_cached_parameterized_iid(idx, iid))
+                self.compute_parameterized_iid_pure(&piid, &args, true).ok()
             }
             TypeKind::IAsyncOperation(idx) => {
-                if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
-                }
                 let inner = self.get_inner_type(idx);
-                let iid = self.compute_parameterized_iid(&IASYNC_OPERATION, &[inner]);
-                Some(self.set_cached_async_unary_iid(idx, iid))
+                self.compute_parameterized_iid_pure(&IASYNC_OPERATION, &[inner], true)
+                    .ok()
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
-                if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
-                }
                 let inner = self.get_inner_type(idx);
-                let iid = self.compute_parameterized_iid(&IASYNC_ACTION_WITH_PROGRESS, &[inner]);
-                Some(self.set_cached_async_unary_iid(idx, iid))
+                self.compute_parameterized_iid_pure(&IASYNC_ACTION_WITH_PROGRESS, &[inner], true)
+                    .ok()
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
-                if let Some(iid) = self.get_cached_async_pair_iid(idx) {
-                    return Some(iid);
-                }
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
-                let iid = self.compute_parameterized_iid(
+                self.compute_parameterized_iid_pure(
                     &IASYNC_OPERATION_WITH_PROGRESS,
                     &[result_type, progress_type],
-                );
-                Some(self.set_cached_async_pair_iid(idx, iid))
+                    true,
+                )
+                .ok()
             }
             _ => None,
         }
     }
 
+    /// Pure-Rust recursive check that `kind` is a valid, closed WinRT interface/delegate
+    /// descriptor with non-zero IIDs/PIIDs, matching generic arity, and closed valid
+    /// type arguments. Never constructs `windows_core::Error` or disturbs TLS `IErrorInfo`.
+    fn is_valid_closed_interface_kind(&self, kind: TypeKind, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match kind {
+            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => iid != GUID::zeroed(),
+            TypeKind::IAsyncAction => true,
+            TypeKind::RuntimeClass(idx) => {
+                let (_, default_interface) = self.get_runtime_class(idx);
+                self.is_valid_closed_interface_kind(default_interface, depth + 1)
+            }
+            TypeKind::Parameterized(idx) => {
+                let (generic_def, args) = self.get_parameterized(idx);
+                validated_parameterized_piid(generic_def, args.len()).is_some()
+                    && args
+                        .iter()
+                        .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
+            }
+            TypeKind::IAsyncOperation(idx) | TypeKind::IAsyncActionWithProgress(idx) => {
+                let inner = self.get_inner_type(idx);
+                self.is_valid_closed_winrt_type_kind(inner, depth + 1)
+            }
+            TypeKind::IAsyncOperationWithProgress(idx) => {
+                let (result_type, progress_type) = self.get_inner_type_pair(idx);
+                self.is_valid_closed_winrt_type_kind(result_type, depth + 1)
+                    && self.is_valid_closed_winrt_type_kind(progress_type, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Pure-Rust recursive check that `kind` is a valid, closed WinRT value or COM type
+    /// (excluding arrays, open generics, `OutValue`, `ArrayOfIUnknown`, empty structs,
+    /// structs with malformed fields, and zero/malformed COM IIDs).
+    /// Never constructs `windows_core::Error` or disturbs TLS `IErrorInfo`.
+    pub(crate) fn is_valid_closed_winrt_type_kind(&self, kind: TypeKind, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if kind.primitive_size().is_some() {
+            return true;
+        }
+        match kind {
+            TypeKind::HString | TypeKind::Object => true,
+            kind if kind.is_com_pointer() => self.is_valid_closed_interface_kind(kind, depth),
+            TypeKind::Struct(idx) => {
+                if self.try_array_element_size_kind(kind).is_none() {
+                    return false;
+                }
+                let (_, field_kinds) = self.get_struct_name_and_fields(idx);
+                !field_kinds.is_empty()
+                    && field_kinds
+                        .iter()
+                        .all(|field| self.is_valid_closed_winrt_type_kind(*field, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// Pure-Rust, non-panicking cached IID probe used during method preparation.
     ///
-    /// Returns `None` for non-interface or malformed/open parameterized types without
-    /// constructing `windows_core::Error` or modifying thread-local `IErrorInfo`.
+    /// Returns `None` for non-interface, zero-IID, or malformed/open parameterized types
+    /// without constructing `windows_core::Error` or modifying thread-local `IErrorInfo`.
+    /// Only validated, closed, non-zero IIDs are stored in the IID caches.
     pub(crate) fn try_iid_kind_pure(&self, kind: TypeKind) -> Option<GUID> {
+        self.try_iid_kind_pure_depth(kind, 0)
+    }
+
+    fn try_iid_kind_pure_depth(&self, kind: TypeKind, depth: usize) -> Option<GUID> {
+        if depth > 64 {
+            return None;
+        }
         match kind {
-            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
+            TypeKind::Interface(iid) | TypeKind::Delegate(iid) => {
+                (iid != GUID::zeroed()).then_some(iid)
+            }
             TypeKind::RuntimeClass(idx) => {
                 if let Some(iid) = self.get_cached_runtime_class_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (_, default_interface) = self.get_runtime_class(idx);
-                let iid = self.try_iid_kind_pure(default_interface)?;
+                let iid = self.try_iid_kind_pure_depth(default_interface, depth + 1)?;
                 Some(self.set_cached_runtime_class_iid(idx, iid))
             }
             TypeKind::IAsyncAction => Some(IASYNC_ACTION),
             TypeKind::Parameterized(idx) => {
                 if let Some(iid) = self.get_cached_parameterized_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (generic_def, args) = self.get_parameterized(idx);
-                let piid = match generic_def {
-                    TypeKind::Generic { piid, arity } if arity as usize == args.len() => piid,
-                    TypeKind::Interface(iid) => iid,
-                    _ => return None,
-                };
+                let piid = validated_parameterized_piid(generic_def, args.len())?;
+                if !args
+                    .iter()
+                    .all(|arg| self.is_valid_closed_winrt_type_kind(*arg, depth + 1))
+                {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&piid, &args, false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_parameterized_iid(idx, iid))
             }
             TypeKind::IAsyncOperation(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let inner = self.get_inner_type(idx);
+                if !self.is_valid_closed_winrt_type_kind(inner, depth + 1) {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&IASYNC_OPERATION, &[inner], false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_unary_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let inner = self.get_inner_type(idx);
+                if !self.is_valid_closed_winrt_type_kind(inner, depth + 1) {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(&IASYNC_ACTION_WITH_PROGRESS, &[inner], false)
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_unary_iid(idx, iid))
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
                 if let Some(iid) = self.get_cached_async_pair_iid(idx) {
-                    return Some(iid);
+                    return (iid != GUID::zeroed()).then_some(iid);
                 }
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
+                if !self.is_valid_closed_winrt_type_kind(result_type, depth + 1)
+                    || !self.is_valid_closed_winrt_type_kind(progress_type, depth + 1)
+                {
+                    return None;
+                }
                 let iid = self
                     .compute_parameterized_iid_pure(
                         &IASYNC_OPERATION_WITH_PROGRESS,
@@ -328,6 +422,9 @@ impl MetadataTable {
                         false,
                     )
                     .ok()?;
+                if iid == GUID::zeroed() {
+                    return None;
+                }
                 Some(self.set_cached_async_pair_iid(idx, iid))
             }
             _ => None,
@@ -406,6 +503,80 @@ impl MetadataTable {
             _ => None,
         }
     }
+}
+
+const IREFERENCE_ARRAY: GUID = GUID::from_u128(0x61c17707_2d65_11e0_9ae8_d48564015472);
+const EVENT_HANDLER: GUID = GUID::from_u128(0x9de1c535_6ae1_11e0_84e1_18a905bcc53f);
+const TYPED_EVENT_HANDLER: GUID = GUID::from_u128(0x9de1c534_6ae1_11e0_84e1_18a905bcc53f);
+const IOBSERVABLE_MAP: GUID = GUID::from_u128(0x65df2bf5_bf39_41b5_aebc_5a9d865e472b);
+const MAP_CHANGED_EVENT_HANDLER: GUID = GUID::from_u128(0x179517f3_94ee_41f8_bddc_768a895544f3);
+const IMAP_CHANGED_EVENT_ARGS: GUID = GUID::from_u128(0x9939f4df_050a_4c0f_aa60_77075f9c4777);
+
+/// Authoritative generic parameter count for built-in WinRT generic PIIDs
+/// (`Windows.Foundation` / `Windows.Foundation.Collections`), and `Some(0)` for
+/// built-in non-generic WinRT IIDs that cannot be parameterized.
+///
+/// Returns `None` for third-party / unknown PIIDs so they continue to validate
+/// against their own declared arity.
+fn known_generic_piid_arity(piid: GUID) -> Option<usize> {
+    match piid {
+        // Non-generic built-in WinRT interfaces (cannot be parameterized).
+        IASYNC_ACTION | ASYNC_ACTION_COMPLETED_HANDLER | IVECTOR_CHANGED_EVENT_ARGS => Some(0),
+        // 1-argument built-in WinRT generic interfaces and delegates.
+        IITERABLE
+        | IITERATOR
+        | IVECTOR
+        | IVECTOR_VIEW
+        | IOBSERVABLE_VECTOR
+        | VECTOR_CHANGED_EVENT_HANDLER
+        | IREFERENCE
+        | IREFERENCE_ARRAY
+        | EVENT_HANDLER
+        | IMAP_CHANGED_EVENT_ARGS
+        | IASYNC_OPERATION
+        | IASYNC_ACTION_WITH_PROGRESS
+        | ASYNC_OPERATION_COMPLETED_HANDLER
+        | ASYNC_ACTION_PROGRESS_HANDLER
+        | ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER => Some(1),
+        // 2-argument built-in WinRT generic interfaces and delegates.
+        IMAP
+        | IMAP_VIEW
+        | IOBSERVABLE_MAP
+        | IKEY_VALUE_PAIR
+        | MAP_CHANGED_EVENT_HANDLER
+        | TYPED_EVENT_HANDLER
+        | IASYNC_OPERATION_WITH_PROGRESS
+        | ASYNC_OPERATION_PROGRESS_HANDLER
+        | ASYNC_OPERATION_WITH_PROGRESS_COMPLETED_HANDLER => Some(2),
+        _ => None,
+    }
+}
+
+/// Validate the base generic definition and argument count of a `Parameterized`
+/// descriptor, returning its non-zero PIID when valid.
+///
+/// Enforces:
+/// - `arg_count > 0`
+/// - `piid != GUID::zeroed()`
+/// - for `TypeKind::Generic { piid, arity }`, `arity as usize == arg_count`
+/// - for any known built-in WinRT PIID (whether spelled as `Generic` or
+///   `Interface`), `arg_count` matches [`known_generic_piid_arity`].
+fn validated_parameterized_piid(generic_def: TypeKind, arg_count: usize) -> Option<GUID> {
+    if arg_count == 0 {
+        return None;
+    }
+    let piid = match generic_def {
+        TypeKind::Generic { piid, arity } if arity as usize == arg_count => piid,
+        TypeKind::Interface(piid) => piid,
+        _ => return None,
+    };
+    if piid == GUID::zeroed() {
+        return None;
+    }
+    if !known_generic_piid_arity(piid).is_none_or(|expected| expected == arg_count) {
+        return None;
+    }
+    Some(piid)
 }
 
 #[cfg(test)]
@@ -732,5 +903,174 @@ mod tests {
         let bad_param = table.parameterized(&table.generic(IVECTOR, 1), &[str_arr]);
         assert!(bad_param.try_signature_string().is_err());
         assert!(!bad_param.display_name().is_empty());
+    }
+
+    #[test]
+    fn known_builtin_generic_piids_enforce_authoritative_arity_and_allow_third_party_generics() {
+        let table = MetadataTable::new();
+
+        // Host-shaped wrong-arity descriptors (declared arity == supplied args.len(),
+        // as constructed by Python/JS `parameterized(piid, args)`) and interface-base
+        // spellings must be rejected both cold and after permissive `.iid()`.
+        let wrong_1arg_with_2 = [
+            IITERABLE,
+            IITERATOR,
+            IVECTOR,
+            IVECTOR_VIEW,
+            IOBSERVABLE_VECTOR,
+            VECTOR_CHANGED_EVENT_HANDLER,
+            IREFERENCE,
+            IREFERENCE_ARRAY,
+            EVENT_HANDLER,
+            IMAP_CHANGED_EVENT_ARGS,
+            IASYNC_OPERATION,
+            IASYNC_ACTION_WITH_PROGRESS,
+            ASYNC_OPERATION_COMPLETED_HANDLER,
+            ASYNC_ACTION_PROGRESS_HANDLER,
+            ASYNC_ACTION_WITH_PROGRESS_COMPLETED_HANDLER,
+        ];
+        for piid in wrong_1arg_with_2 {
+            assert_eq!(known_generic_piid_arity(piid), Some(1));
+            for base in [table.generic(piid, 2), table.interface(piid)] {
+                let bad = table.parameterized(&base, &[table.i32_type(), table.u32_type()]);
+                assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+                assert!(table.try_closed_signature_string_kind(bad.kind()).is_err());
+                // Warming legacy `.iid()` must not poison the validated cache.
+                assert!(bad.iid().is_some());
+                assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+            }
+            // Valid 1-arg instantiation succeeds.
+            let ok = table.parameterized(&table.generic(piid, 1), &[table.i32_type()]);
+            assert!(table.try_iid_kind_pure(ok.kind()).is_some());
+            assert!(table.is_valid_closed_winrt_type_kind(ok.kind(), 0));
+            assert!(table.try_closed_signature_string_kind(ok.kind()).is_ok());
+        }
+
+        let wrong_2arg_with_1_or_3 = [
+            IMAP,
+            IMAP_VIEW,
+            IOBSERVABLE_MAP,
+            IKEY_VALUE_PAIR,
+            MAP_CHANGED_EVENT_HANDLER,
+            TYPED_EVENT_HANDLER,
+            IASYNC_OPERATION_WITH_PROGRESS,
+            ASYNC_OPERATION_PROGRESS_HANDLER,
+            ASYNC_OPERATION_WITH_PROGRESS_COMPLETED_HANDLER,
+        ];
+        for piid in wrong_2arg_with_1_or_3 {
+            assert_eq!(known_generic_piid_arity(piid), Some(2));
+            for base in [table.generic(piid, 1), table.interface(piid)] {
+                let bad_1 = table.parameterized(&base, &[table.i32_type()]);
+                assert_eq!(table.try_iid_kind_pure(bad_1.kind()), None);
+                assert!(!table.is_valid_closed_winrt_type_kind(bad_1.kind(), 0));
+                assert!(bad_1.iid().is_some());
+                assert_eq!(table.try_iid_kind_pure(bad_1.kind()), None);
+            }
+            let bad_3 = table.parameterized(
+                &table.generic(piid, 3),
+                &[table.i32_type(), table.i32_type(), table.i32_type()],
+            );
+            assert_eq!(table.try_iid_kind_pure(bad_3.kind()), None);
+            assert!(bad_3.iid().is_some());
+            assert_eq!(table.try_iid_kind_pure(bad_3.kind()), None);
+
+            // Valid 2-arg instantiation succeeds.
+            let ok = table.parameterized(
+                &table.generic(piid, 2),
+                &[table.hstring(), table.i32_type()],
+            );
+            assert!(table.try_iid_kind_pure(ok.kind()).is_some());
+            assert!(table.is_valid_closed_winrt_type_kind(ok.kind(), 0));
+            assert!(table.try_closed_signature_string_kind(ok.kind()).is_ok());
+        }
+
+        // Built-in non-generic WinRT IIDs cannot be parameterized.
+        for non_generic in [
+            IASYNC_ACTION,
+            ASYNC_ACTION_COMPLETED_HANDLER,
+            IVECTOR_CHANGED_EVENT_ARGS,
+        ] {
+            assert_eq!(known_generic_piid_arity(non_generic), Some(0));
+            let bad = table.parameterized(&table.generic(non_generic, 1), &[table.i32_type()]);
+            assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(bad.kind(), 0));
+            assert!(bad.iid().is_some());
+            assert_eq!(table.try_iid_kind_pure(bad.kind()), None);
+        }
+
+        // Third-party custom generic PIIDs continue working with their own declared arities,
+        // while still rejecting mismatched declared vs supplied counts.
+        let custom_piid = GUID::from_u128(0xabcd_1234_5678_90ab_cdef_0123_4567_89ab);
+        assert_eq!(known_generic_piid_arity(custom_piid), None);
+        let custom_ok = table.parameterized(
+            &table.generic(custom_piid, 2),
+            &[table.i32_type(), table.u32_type()],
+        );
+        assert!(table.try_iid_kind_pure(custom_ok.kind()).is_some());
+        assert!(table.is_valid_closed_winrt_type_kind(custom_ok.kind(), 0));
+        assert!(
+            table
+                .try_closed_signature_string_kind(custom_ok.kind())
+                .is_ok()
+        );
+
+        let custom_mismatch =
+            table.parameterized(&table.generic(custom_piid, 2), &[table.i32_type()]);
+        assert_eq!(table.try_iid_kind_pure(custom_mismatch.kind()), None);
+        assert!(!table.is_valid_closed_winrt_type_kind(custom_mismatch.kind(), 0));
+
+        // Nested wrong-arity, array-leaf, and invalid-base descriptors must NEVER panic on
+        // public `.iid()`, while still failing strict `try_iid_kind_pure` / closed checks
+        // both before and after calling `.iid()`.
+        let u = table.i32_type();
+        let bad = table.parameterized(&table.generic(IVECTOR, 2), &[u.clone(), u.clone()]);
+        let wrap = |t: &crate::TypeHandle| {
+            table.parameterized(&table.generic(IVECTOR, 1), std::slice::from_ref(t))
+        };
+        let wrap1 = wrap(&bad);
+        let wrap2 = wrap(&wrap1);
+        let struct_with_bad = table.struct_type("Test.NestedBadInStruct", &[bad.clone()]);
+        let wrap_struct_bad = wrap(&struct_with_bad);
+        let async_wrap_bad = table.async_operation(&wrap1);
+        let async_prog_wrap_bad = table.async_action_with_progress(&wrap1);
+        let async_op_prog_wrap_bad = table.async_operation_with_progress(&u, &wrap1);
+        let rc_wrap_bad = table.runtime_class("Test.NestedBadRc".into(), &wrap2);
+        let bad_array_leaf = table.parameterized(&table.generic(IVECTOR, 1), &[table.array(&u)]);
+        let wrap_array_leaf = wrap(&bad_array_leaf);
+        let bad_base = table.parameterized(&u, std::slice::from_ref(&u));
+        let wrap_bad_base = wrap(&bad_base);
+
+        // Permissive nested wrong-arity descriptors compute an uncached fallback IID without panicking.
+        for nested_permissive in [
+            &wrap1,
+            &wrap2,
+            &wrap_struct_bad,
+            &async_wrap_bad,
+            &async_prog_wrap_bad,
+            &async_op_prog_wrap_bad,
+            &rc_wrap_bad,
+        ] {
+            assert_eq!(table.try_iid_kind_pure(nested_permissive.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(nested_permissive.kind(), 0));
+            assert!(
+                table
+                    .try_closed_signature_string_kind(nested_permissive.kind())
+                    .is_err()
+            );
+            assert!(nested_permissive.iid().is_some());
+            // Cache remains unpoisoned after `.iid()`.
+            assert_eq!(table.try_iid_kind_pure(nested_permissive.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(nested_permissive.kind(), 0));
+        }
+
+        // Unformattable / invalid-base descriptors return `None` from `.iid()` without panicking.
+        for unformattable in [&bad_array_leaf, &wrap_array_leaf, &bad_base, &wrap_bad_base] {
+            assert_eq!(table.try_iid_kind_pure(unformattable.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(unformattable.kind(), 0));
+            assert_eq!(unformattable.iid(), None);
+            assert_eq!(table.try_iid_kind_pure(unformattable.kind()), None);
+        }
     }
 }
