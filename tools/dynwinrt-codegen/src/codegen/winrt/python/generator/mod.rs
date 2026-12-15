@@ -80,6 +80,37 @@ fn emit_map_dispatch(out: &mut String, iid: &str, attribute: &str) {
     ));
 }
 
+fn emit_collection_types(
+    out: &mut String,
+    kind: super::collections::CollectionKind,
+    args: &[TypeMeta],
+) {
+    use super::collections::CollectionKind;
+    match (kind, args) {
+        (CollectionKind::Mapping | CollectionKind::MutableMapping, [key, value]) => {
+            out.push_str(&format!(
+                "    @staticmethod\n\
+                 \x20   def _dynwinrt_collection_types():\n\
+                 \x20       return ({}, {})\n",
+                py_dynwinrt_type(key),
+                py_dynwinrt_type(value),
+            ));
+        }
+        (
+            CollectionKind::Sequence | CollectionKind::MutableSequence | CollectionKind::Iterable,
+            [element],
+        ) => {
+            out.push_str(&format!(
+                "    @staticmethod\n\
+                 \x20   def _dynwinrt_collection_types():\n\
+                 \x20       return ({},)\n",
+                py_dynwinrt_type(element),
+            ));
+        }
+        _ => {}
+    }
+}
+
 /// Emit a `TYPE_CHECKING`-guarded PEP 562 module `__getattr__` so shared required
 /// interface classes (e.g. `uri_mod.IStringable`) and legacy private registration
 /// globals (e.g. `data_writer_mod._IDataWriter`) resolve lazily on demand without
@@ -147,6 +178,7 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::ObjectReturn),
         context.support_symbol_import(PythonSupportSymbol::ObjectInputValue),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
+        context.support_symbol_import(PythonSupportSymbol::CovariantMapping),
         context.support_symbol_import(PythonSupportSymbol::ProjectedBase),
         context.support_symbol_import(PythonSupportSymbol::RuntimeClassBase),
         context.support_symbol_import(PythonSupportSymbol::InterfaceBase),
@@ -192,6 +224,8 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::LegacyCall),
         context.support_symbol_import(PythonSupportSymbol::LegacyIntGuard),
         "_dynwinrt_map".into(),
+        "_dynwinrt_map_view".into(),
+        "_dynwinrt_new_map".into(),
         "_dynwinrt_new_vector".into(),
         "_dynwinrt_once_event".into(),
         "_dynwinrt_project_callback".into(),
@@ -206,6 +240,7 @@ fn filtered_runtime_imports(
         "_dynwinrt_track_projected".into(),
         "_dynwinrt_uuid".into(),
         "_dynwinrt_vector".into(),
+        "_dynwinrt_vector_view".into(),
         "_dynwinrt_wrap_delegates".into(),
         "_dynwinrt_wrap_values".into(),
         "_implementation_array".into(),
@@ -337,9 +372,10 @@ _dynwinrt_runtime_to_winrt_object = getattr(_dynwinrt_pkg, 'to_winrt_object', No
 _dynwinrt_unbox_object = getattr(_dynwinrt_pkg, 'unbox_object', None)
 from dynwinrt.dynwinrt import (
     _dynwinrt_array, _dynwinrt_bind_overload, _dynwinrt_datetime_to_ticks, _dynwinrt_guid,
-    _dynwinrt_map, _dynwinrt_new_vector, _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta,
-    _dynwinrt_timedelta_to_ticks, _dynwinrt_cache_projected, _dynwinrt_projected_from_native,
-    _dynwinrt_track_projected, _dynwinrt_uuid, _dynwinrt_vector,
+    _dynwinrt_map, _dynwinrt_map_view, _dynwinrt_new_map, _dynwinrt_new_vector,
+    _dynwinrt_ticks_to_datetime, _dynwinrt_ticks_to_timedelta, _dynwinrt_timedelta_to_ticks,
+    _dynwinrt_cache_projected, _dynwinrt_projected_from_native,
+    _dynwinrt_track_projected, _dynwinrt_uuid, _dynwinrt_vector, _dynwinrt_vector_view,
     _dynwinrt_wrap_delegate_callback, _active_projected_lifetime_scope,
 )
 _dynwinrt_projected_from_native_exact = getattr(

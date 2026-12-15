@@ -23,6 +23,7 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "composable-overrides",
         "runtime-class-name",
         "value-unbox",
+        "collection-views",
     }
 )
 

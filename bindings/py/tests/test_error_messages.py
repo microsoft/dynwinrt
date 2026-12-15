@@ -245,6 +245,16 @@ def test_released_values_nested_in_inputs_are_rejected_by_position():
             ):
                 DynWinRTValue.create_vector([live, released], objects)
 
+            vector_view = DynWinRTValue.create_vector_view(
+                [live, DynWinRTValue.null_value()], objects
+            )
+            vector_view.release()
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("element 1", "DynWinRTValue.create_vector_view()"),
+            ):
+                DynWinRTValue.create_vector_view([live, released], objects)
+
             strings = DynWinRTType.hstring()
             mapping = DynWinRTValue.create_map([key], [live], strings, objects)
             mapping.release()
@@ -256,6 +266,24 @@ def test_released_values_nested_in_inputs_are_rejected_by_position():
                 RuntimeError, match=released_input("value 1", "DynWinRTValue.create_map()")
             ):
                 DynWinRTValue.create_map(
+                    [key, DynWinRTValue.from_hstring("other")],
+                    [live, released],
+                    strings,
+                    objects,
+                )
+
+            map_view = DynWinRTValue.create_map_view([key], [live], strings, objects)
+            map_view.release()
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("key 0", "DynWinRTValue.create_map_view()"),
+            ):
+                DynWinRTValue.create_map_view([released], [live], objects, objects)
+            with pytest.raises(
+                RuntimeError,
+                match=released_input("value 1", "DynWinRTValue.create_map_view()"),
+            ):
+                DynWinRTValue.create_map_view(
                     [key, DynWinRTValue.from_hstring("other")],
                     [live, released],
                     strings,

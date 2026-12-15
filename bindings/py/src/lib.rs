@@ -1007,15 +1007,124 @@ def _dynwinrt_ticks_to_timedelta(value):
         return _timedelta(microseconds=ticks // 10)
     return WinRTTimeSpan(ticks)
 
-def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
-    raw = getattr(value, '_obj', value)
+_WINRT_E_NOINTERFACE = -2147467262
+
+def _dynwinrt_native_collection(value):
+    raw = getattr(value, '_collection_obj', None)
     if isinstance(raw, DynWinRTValue):
         return raw
-    if isinstance(raw, DynWinRTArray):
-        return raw.to_value()
-    if bytes_like and isinstance(raw, (bytes, bytearray, memoryview)):
-        return _dynwinrt_bytes_array_value(raw)
-    return DynWinRTArray.from_values([wrap(item) for item in raw], element_type).to_value()
+    raw = getattr(value, '_obj', None)
+    if isinstance(raw, DynWinRTValue):
+        return raw
+    return None
+
+def _dynwinrt_is_native_collection_wrapper(value):
+    return isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin))
+
+def _dynwinrt_nointerface_error():
+    return OSError(0, 'No such interface supported', None, _WINRT_E_NOINTERFACE)
+
+def _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, read_only_view):
+    copied = _dynwinrt_try_copy_native_vector(raw, element_type, read_only_view)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
+            copied = _dynwinrt_try_copy_native_vector_from_source(
+                raw, src_types[0], wrap, element_type, read_only_view
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type):
+    copied = _dynwinrt_try_copy_native_array(raw, element_type)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
+            copied = _dynwinrt_try_copy_native_array_from_source(
+                raw, src_types[0], wrap, element_type
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, as_array, read_only_view):
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if (
+            isinstance(src_types, tuple)
+            and len(src_types) == 2
+            and isinstance(src_types[0], DynWinRTType)
+            and isinstance(src_types[1], DynWinRTType)
+        ):
+            copied = _dynwinrt_try_copy_native_map_keys_from_source(
+                raw, src_types[0], src_types[1], wrap, element_type, as_array, read_only_view
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_map_or_fail(value, raw, wrap_key, wrap_value, key_type, value_type, read_only_view):
+    copied = _dynwinrt_try_copy_native_map(raw, key_type, value_type, read_only_view)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if (
+            isinstance(src_types, tuple)
+            and len(src_types) == 2
+            and isinstance(src_types[0], DynWinRTType)
+            and isinstance(src_types[1], DynWinRTType)
+        ):
+            copied = _dynwinrt_try_copy_native_map_from_source(
+                raw, src_types[0], src_types[1], wrap_key, wrap_value, key_type, value_type, read_only_view
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
+    if isinstance(value, DynWinRTArray):
+        return value.to_value()
+    if isinstance(value, DynWinRTValue):
+        return value
+    if bytes_like and isinstance(value, (bytes, bytearray, memoryview)):
+        return _dynwinrt_bytes_array_value(value)
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, True, False
+            )
+            if copied is not None:
+                return copied
+    elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type)
+            if copied is not None:
+                return copied
+    return DynWinRTArray.from_values([wrap(item) for item in value], element_type).to_value()
 
 def _dynwinrt_vector(value, wrap, element_type):
     raw = getattr(value, '_obj', value)
@@ -1023,7 +1132,53 @@ def _dynwinrt_vector(value, wrap, element_type):
         return raw
     return DynWinRTValue.create_vector([wrap(item) for item in raw], element_type)
 
+def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
+    raw = _dynwinrt_native_collection(value)
+    if raw is None and isinstance(value, DynWinRTValue):
+        raw = value
+    if raw is not None:
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE:
+                if isinstance(value, _Mapping):
+                    copied = _dynwinrt_copy_native_map_keys_or_fail(
+                        value, raw, wrap, element_type, False, True
+                    )
+                    if copied is not None:
+                        return copied
+                elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+                    copied = _dynwinrt_copy_native_vector_or_fail(
+                        value, raw, wrap, element_type, True
+                    )
+                    if copied is not None:
+                        return copied
+                else:
+                    raise
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    return DynWinRTValue.create_vector_view([wrap(item) for item in value], element_type)
+
 def _dynwinrt_new_vector(value, wrap, element_type):
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, False, False
+            )
+            if copied is not None:
+                return copied
+    elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, False)
+            if copied is not None:
+                return copied
     return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
 
 def _dynwinrt_map(value, wrap_key, wrap_value, key_type, value_type):
@@ -1032,6 +1187,55 @@ def _dynwinrt_map(value, wrap_key, wrap_value, key_type, value_type):
         return raw
     items = list(raw.items())
     return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_new_map(value, wrap_key, wrap_value, key_type, value_type):
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_or_fail(
+                value, raw, wrap_key, wrap_value, key_type, value_type, False
+            )
+            if copied is not None:
+                return copied
+    items = list(value.items())
+    return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_map_view(value, wrap_key, wrap_value, key_type, value_type, target_iid):
+    raw = _dynwinrt_native_collection(value)
+    if raw is None and isinstance(value, DynWinRTValue):
+        raw = value
+    if raw is not None:
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if (
+                getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE
+                and isinstance(value, _Mapping)
+            ):
+                copied = _dynwinrt_copy_native_map_or_fail(
+                    value, raw, wrap_key, wrap_value, key_type, value_type, True
+                )
+                if copied is not None:
+                    return copied
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    items = list(value.items())
+    return DynWinRTValue.create_map_view(
         [wrap_key(key) for key, _ in items],
         [wrap_value(item) for _, item in items],
         key_type,
@@ -1208,7 +1412,25 @@ class _WinRTIteratorMixin(_Iterator):
         self.move_next()
         return value
 
+_dynwinrt_missing_pair_value = object()
+
+def _dynwinrt_pair_has_value(pair):
+    return (
+        getattr(type(pair), 'value', _dynwinrt_missing_pair_value)
+        is not _dynwinrt_missing_pair_value
+        or 'value' in getattr(pair, '__dict__', ())
+    )
+
 class _WinRTItemsView(_ItemsView):
+    def __iter__(self):
+        iter_pairs = getattr(self._mapping, '_iter_pairs', None)
+        if callable(iter_pairs):
+            for pair in iter_pairs():
+                key = pair.key
+                yield (key, pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[key])
+            return
+        yield from super().__iter__()
+
     def __contains__(self, item):
         key, value = item
         try:
@@ -1218,6 +1440,14 @@ class _WinRTItemsView(_ItemsView):
         return _dynwinrt_collection_equal(candidate, value)
 
 class _WinRTValuesView(_ValuesView):
+    def __iter__(self):
+        iter_pairs = getattr(self._mapping, '_iter_pairs', None)
+        if callable(iter_pairs):
+            for pair in iter_pairs():
+                yield (pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[pair.key])
+            return
+        yield from super().__iter__()
+
     def __contains__(self, value):
         return any(_dynwinrt_collection_equal(item, value) for item in self)
 
@@ -1535,6 +1765,34 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         )?)?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_dynwinrt_bytes_array_value,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_vector,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_array,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_vector_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_array_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map_keys_from_source,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(

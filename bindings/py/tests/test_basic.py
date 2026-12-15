@@ -143,6 +143,121 @@ def test_create_map_duplicate_keys_keep_the_last_value():
         mapping.release()
 
 
+def test_create_map_view_round_trips_duplicate_keys_and_rejects_imap_qi():
+    key_type = DynWinRTType.hstring()
+    value_type = DynWinRTType.i32_type()
+    map_type = DynWinRTType.parameterized(
+        WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+        [key_type, value_type],
+    )
+    map_view_type = DynWinRTType.parameterized(
+        WinGUID.parse("e480ce40-a338-4ada-adcf-272272e48cb9"),
+        [key_type, value_type],
+    )
+    view_interface = (
+        DynWinRTType.register_interface("IMapView_String_Int32_Test", map_view_type.iid())
+        .add_method("Lookup", DynWinRTMethodSig().add_in(key_type).add_out(value_type))
+        .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+        .add_method("HasKey", DynWinRTMethodSig().add_in(key_type).add_out(DynWinRTType.bool_type()))
+    )
+    keys = [DynWinRTValue.from_hstring(key) for key in ["A", "B", "A"]]
+    values = [DynWinRTValue.from_i32(value) for value in [1, 2, 3]]
+    view = DynWinRTValue.create_map_view(keys, values, key_type, value_type)
+    try:
+        typed = view.cast(map_view_type.iid())
+        try:
+            assert view_interface.method(7).invoke(typed, []).to_u32() == 2
+            assert view_interface.method(8).invoke(
+                typed, [DynWinRTValue.from_hstring("A")]
+            ).to_bool() is True
+            assert view_interface.method(8).invoke(
+                typed, [DynWinRTValue.from_hstring("missing")]
+            ).to_bool() is False
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_hstring("A")]
+            ).to_int() == 3
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_hstring("B")]
+            ).to_int() == 2
+        finally:
+            typed.release()
+
+        with pytest.raises(OSError) as exc_info:
+            view.cast(map_type.iid())
+        assert exc_info.value.winerror == -2147467262
+
+        with pytest.raises(RuntimeError, match="create_map_view: keys and values must have the same length"):
+            DynWinRTValue.create_map_view(
+                [DynWinRTValue.from_hstring("only-key")],
+                [],
+                key_type,
+                value_type,
+            )
+    finally:
+        view.release()
+
+
+def test_create_vector_view_round_trips_and_rejects_ivector_qi():
+    elem_type = DynWinRTType.hstring()
+    vec_type = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+        [elem_type],
+    )
+    vec_view_type = DynWinRTType.parameterized(
+        WinGUID.parse("bbe1fa4c-b0e3-4583-baef-1f1b2e483e56"),
+        [elem_type],
+    )
+    view_interface = (
+        DynWinRTType.register_interface("IVectorView_String_Test", vec_view_type.iid())
+        .add_method("GetAt", DynWinRTMethodSig().add_in(DynWinRTType.u32_type()).add_out(elem_type))
+        .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+    )
+    view = DynWinRTValue.create_vector_view(
+        [DynWinRTValue.from_hstring("alpha"), DynWinRTValue.from_hstring("beta")],
+        elem_type,
+    )
+    try:
+        typed = view.cast(vec_view_type.iid())
+        try:
+            assert view_interface.method(7).invoke(typed, []).to_u32() == 2
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_u32(0)]
+            ).to_string() == "alpha"
+            assert view_interface.method(6).invoke(
+                typed, [DynWinRTValue.from_u32(1)]
+            ).to_string() == "beta"
+        finally:
+            typed.release()
+
+        with pytest.raises(OSError) as exc_info:
+            view.cast(vec_type.iid())
+        assert exc_info.value.winerror == -2147467262
+    finally:
+        view.release()
+
+
+def test_collection_factories_reject_invalid_types_without_panicking():
+    arr_i32 = DynWinRTType.array_type(DynWinRTType.i32_type())
+    nested_arr_vec = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+        [arr_i32],
+    )
+    for invalid in (arr_i32, nested_arr_vec):
+        # RuntimeError inherits from Exception; pyo3_runtime.PanicException does not.
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_vector([], invalid)
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_vector_view([], invalid)
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_map([], [], invalid, DynWinRTType.hstring())
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_map([], [], DynWinRTType.hstring(), invalid)
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_map_view([], [], invalid, DynWinRTType.hstring())
+        with pytest.raises(RuntimeError):
+            DynWinRTValue.create_map_view([], [], DynWinRTType.hstring(), invalid)
+
+
 def test_guid_parse():
     """WinGUID.parse should parse valid GUIDs."""
     guid = WinGUID.parse("9e365e57-48b2-4160-956f-c7385120bbfc")

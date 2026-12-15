@@ -322,6 +322,13 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
             "_obj",
         );
     }
+    if observable_collection.is_none()
+        && property_set_companion.is_none()
+        && let Some(kind) = super::super::collections::projected_interface_kind(iface)
+    {
+        let args = super::super::collections::projected_collection_args(iface);
+        emit_collection_types(&mut body, kind, &args);
+    }
     if let Some(contract) =
         collection_kind.and_then(|kind| non_null_json_collection(kind, &iface.generic_args))
     {
@@ -443,7 +450,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
                 body.push_str("        _temps: list[DynWinRTValue] = []\n        try:\n");
                 body.push_str(&format!(
-                    "            return {}(_dynwinrt_vector(items, lambda item: {}, {}))\n",
+                    "            return {}(_dynwinrt_new_vector(items, lambda item: {}, {}))\n",
                     iface.name, wrap, elem_type
                 ));
                 body.push_str(&format!(
@@ -451,7 +458,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 ));
             } else {
                 body.push_str(&format!(
-                    "        return {}(_dynwinrt_vector(items, lambda item: {}, {}))\n",
+                    "        return {}(_dynwinrt_new_vector(items, lambda item: {}, {}))\n",
                     iface.name, wrap, elem_type
                 ));
                 body.push('\n');
@@ -459,16 +466,11 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
         } else if piid == "3c2925fe-8519-45c1-aa79-197b6718c1c1" && iface.generic_args.len() == 2 {
             let key_type = py_dynwinrt_type(&iface.generic_args[0]);
             let val_type = py_dynwinrt_type(&iface.generic_args[1]);
-            let key_annotation =
-                crate::codegen::winrt::python::type_helpers::py_collection_input_type(
-                    &iface.generic_args[0],
-                    context,
-                );
-            let val_annotation =
-                crate::codegen::winrt::python::type_helpers::py_collection_input_type(
-                    &iface.generic_args[1],
-                    context,
-                );
+            let mapping_input = crate::codegen::winrt::python::type_helpers::py_mapping_input_type(
+                &iface.generic_args[0],
+                &iface.generic_args[1],
+                context,
+            );
             let wrap_key = py_wrap_collection_item(
                 "item",
                 &iface.generic_args[0],
@@ -485,14 +487,14 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 || type_needs_object_temps(&iface.generic_args[1]);
             body.push_str("    @staticmethod\n");
             body.push_str(&format!(
-                "    def create(items: Mapping[{}, {}]) -> '{}':\n",
-                key_annotation, val_annotation, iface.name
+                "    def create(items: {}) -> '{}':\n",
+                mapping_input, iface.name
             ));
             if needs_temps {
                 let release = context.support_symbol_reference(PythonSupportSymbol::ReleaseTemps);
                 body.push_str("        _temps: list[DynWinRTValue] = []\n        try:\n");
                 body.push_str(&format!(
-                    "            return {}(_dynwinrt_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
+                    "            return {}(_dynwinrt_new_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
                     iface.name, wrap_key, wrap_value, key_type, val_type
                 ));
                 body.push_str(&format!(
@@ -500,7 +502,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
                 ));
             } else {
                 body.push_str(&format!(
-                    "        return {}(_dynwinrt_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
+                    "        return {}(_dynwinrt_new_map(items, lambda item: {}, lambda item: {}, {}, {}))\n",
                     iface.name, wrap_key, wrap_value, key_type, val_type
                 ));
                 body.push('\n');
@@ -1248,6 +1250,7 @@ mod tests {
         let code = generate_interface(&context, &iface);
 
         assert!(code.contains("def create(items: Iterable[WidgetLike | None])"));
+        assert!(code.contains("_dynwinrt_new_vector("));
         assert!(code.contains(
             "_dynwinrt_collection_item(item, lambda item: getattr(item, '_obj', item), True, 'collection element')"
         ));
@@ -1352,17 +1355,19 @@ mod tests {
         let reference = generate_interface(&context, &iface(reference_key));
         let create = reference
             .lines()
-            .find(|line| line.contains("def create(items: Mapping["))
+            .find(|line| line.contains("def create(items: _DynWinRTMapping["))
             .expect("map factory");
         assert!(
             create.contains("None"),
             "reference-key map factory must accept None: {create}"
         );
+        assert!(reference.contains("_dynwinrt_new_map("));
         assert!(reference.contains("True, 'map key'"));
         assert!(reference.contains("True, 'map value'"));
 
         for key in [TypeMeta::String, TypeMeta::Guid] {
             let generated = generate_interface(&context, &iface(key));
+            assert!(generated.contains("def create(items: Mapping["));
             assert!(generated.contains("False, 'map key'"));
             assert!(!generated.contains("Mapping[str | None"));
             assert!(!generated.contains("Mapping[UUID | None"));

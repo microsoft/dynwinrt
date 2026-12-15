@@ -1151,7 +1151,7 @@ fn build_map_entries_from_values(
             "map key and value types from the same metadata table",
         ));
     }
-    if *iids != key_type.table().map_iids(key_type, value_type) {
+    if *iids != key_type.table().try_map_iids(key_type, value_type)? {
         return Err(crate::Error::InvalidCollectionValue(
             "collection IIDs matching the declared key and value types",
         ));

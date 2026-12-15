@@ -463,16 +463,13 @@ impl SingleThreadedVector {
                 Err(hr) => return hr,
             }
         };
-        let view = SingleThreadedVectorView::create(
+        let view = SingleThreadedVectorView::create_view_interface(
             snapshot,
             me.spec.clone(),
             me.iids.clone(),
             me.vtables.clone(),
         );
-        // WinRT ABI: get_view must return an IVectorView pointer (second vtable),
-        // not the identity/IIterable pointer (first vtable).
-        let identity = view.into_raw();
-        *result = (identity as *const *const c_void).add(1) as *mut c_void;
+        *result = view.into_raw();
         S_OK
     }
 
@@ -939,6 +936,20 @@ impl SingleThreadedVectorView {
         unsafe { IUnknown::from_raw(Box::into_raw(view) as *mut c_void) }
     }
 
+    fn create_view_interface(
+        items: ElementStorage,
+        spec: ElementSpec,
+        iids: VectorIids,
+        vtables: Option<Arc<VectorVtables>>,
+    ) -> IUnknown {
+        let identity = Self::create(items, spec, iids, vtables).into_raw();
+        // Safety: `SingleThreadedVectorView` is `#[repr(C)]` with `vtable_iterable` at
+        // offset 0 and `vtable_view` (`IVectorView<T>`) at offset 1; `release_view`
+        // recovers the base pointer before dropping `Box<SingleThreadedVectorView>`.
+        let view_ptr = unsafe { (identity as *const *const c_void).add(1) as *mut c_void };
+        unsafe { IUnknown::from_raw(view_ptr) }
+    }
+
     dual_vtable_com!(
         iterable,
         view,
@@ -1191,6 +1202,40 @@ impl SingleThreadedIterator {
 // Public API
 // ======================================================================
 
+struct BuiltVectorStorage {
+    storage: ElementStorage,
+    spec: ElementSpec,
+    vtables: Option<Arc<VectorVtables>>,
+}
+
+fn build_vector_storage_from_values(
+    items: &[crate::WinRTValue],
+    element_type: &crate::TypeHandle,
+    iids: &VectorIids,
+) -> crate::Result<BuiltVectorStorage> {
+    let plan = ElementPlan::new(element_type)?;
+    if *iids != element_type.table().try_vector_iids(element_type)? {
+        return Err(crate::Error::InvalidCollectionValue(
+            "collection IIDs matching the declared element type",
+        ));
+    }
+    let vtables = VectorVtables::for_spec(plan.spec())?;
+    let mut storage = ElementStorage::with_capacity(plan.spec().clone(), items.len())
+        .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    for item in items {
+        let validated = plan.validate_input(item)?;
+        storage
+            .push_validated(validated)
+            .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
+    }
+    crate::apartment::ensure_winrt_apartment()?;
+    Ok(BuiltVectorStorage {
+        storage,
+        spec: plan.spec().clone(),
+        vtables,
+    })
+}
+
 /// Create an IVector<T> COM object from WinRTValue items.
 ///
 /// Validates the complete IID set, exact element types, native argument ABI,
@@ -1207,23 +1252,8 @@ pub fn create_vector_from_values(
     element_type: &crate::TypeHandle,
     iids: VectorIids,
 ) -> crate::Result<IUnknown> {
-    let plan = ElementPlan::new(element_type)?;
-    if iids != element_type.table().vector_iids(element_type) {
-        return Err(crate::Error::InvalidCollectionValue(
-            "collection IIDs matching the declared element type",
-        ));
-    }
-    let vtables = VectorVtables::for_spec(plan.spec())?;
-    let mut storage = ElementStorage::with_capacity(plan.spec().clone(), items.len())
-        .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-    for item in items {
-        let validated = plan.validate_input(item)?;
-        storage
-            .push_validated(validated)
-            .map_err(|hr| crate::Error::WindowsError(windows_core::Error::from_hresult(hr)))?;
-    }
-    crate::apartment::ensure_winrt_apartment()?;
-    Ok(new_vector(storage, plan.spec().clone(), iids, vtables))
+    let built = build_vector_storage_from_values(items, element_type, &iids)?;
+    Ok(new_vector(built.storage, built.spec, iids, built.vtables))
 }
 
 /// Create an `IVector<T>` COM object from `WinRTValue` items and wrap it with
@@ -1237,8 +1267,45 @@ pub fn create_vector_value_from_values(
     let vector = create_vector_from_values(items, element_type, iids)?;
     // Safety: `SingleThreadedVector` is a Rust `#[repr(C)]` struct whose offset-0
     // vtable is `ITERABLE_VTBL` (inheriting `IInspectableVtbl`) and `create_vector_from_values`
-    // validated `iids == element_type.table().vector_iids(element_type)`.
+    // validated `iids == element_type.table().try_vector_iids(element_type)?`.
     Ok(unsafe { crate::WinRTValue::object_from_verified_abi(vector, iterable_iid, true) })
+}
+
+/// Directly construct an immutable, read-only `IVectorView<T>` snapshot
+/// (`SingleThreadedVectorView`) from validated items in one step, without
+/// allocating an intermediate mutable `SingleThreadedVector`.
+///
+/// The returned `IUnknown` points directly to the `IVectorView<T>` vtable
+/// (matching `SingleThreadedVector::get_view`), supports `QueryInterface` for
+/// `iids.vector_view`, `iids.iterable`, `IInspectable`, and `IUnknown`, and
+/// rejects `QueryInterface` for `iids.vector` and `iids.observable_vector`.
+pub fn create_vector_view_from_values(
+    items: &[crate::WinRTValue],
+    element_type: &crate::TypeHandle,
+    iids: VectorIids,
+) -> crate::Result<IUnknown> {
+    let built = build_vector_storage_from_values(items, element_type, &iids)?;
+    Ok(SingleThreadedVectorView::create_view_interface(
+        built.storage,
+        built.spec,
+        iids,
+        built.vtables,
+    ))
+}
+
+/// Directly construct an immutable `IVectorView<T>` COM object and wrap it with
+/// verified provenance (`known_iid = iids.vector_view`, `is_inspectable = true`).
+pub fn create_vector_view_value_from_values(
+    items: &[crate::WinRTValue],
+    element_type: &crate::TypeHandle,
+    iids: VectorIids,
+) -> crate::Result<crate::WinRTValue> {
+    let vector_view_iid = iids.vector_view;
+    let view = create_vector_view_from_values(items, element_type, iids)?;
+    // Safety: `create_vector_view_from_values` returns the offset-1 `VIEW_VTBL`
+    // (`IVectorView<T>`, inheriting `IInspectableVtbl`) pointer after validating
+    // `iids == element_type.table().try_vector_iids(element_type)?`.
+    Ok(unsafe { crate::WinRTValue::object_from_verified_abi(view, vector_view_iid, true) })
 }
 
 /// Create an IVector<T> COM object from a Vec of IUnknown items (reference types).
@@ -3826,5 +3893,84 @@ mod tests {
             [WinRTValue::U32(0), WinRTValue::Bool(false)]
         ));
         drop((holder_vec_guard, raw_holder_vec));
+    }
+
+    #[test]
+    fn test_create_vector_view_is_immutable_and_preserves_provenance_and_agility() {
+        use crate::WinRTValue;
+        use crate::com_helpers::E_NOINTERFACE;
+        use windows::core::imp::IAgileObject;
+        use windows_collections::IVectorView;
+
+        crate::test_apartment::initialize_mta();
+        let table = MetadataTable::new();
+
+        // 1. HSTRING vector view (including lone UTF-16 surrogates): agile, immutable, verified provenance.
+        let hstr_type = table.hstring();
+        let hstr_iids = table.try_vector_iids(&hstr_type).unwrap();
+        let lone = windows_core::HSTRING::from_wide(&[b'x' as u16, 0xD800, b'y' as u16]);
+        let repl = windows_core::HSTRING::from_wide(&[b'x' as u16, 0xFFFD, b'y' as u16]);
+        let view_val = create_vector_view_value_from_values(
+            &[
+                WinRTValue::HString(lone.clone()),
+                WinRTValue::HString(repl.clone()),
+            ],
+            &hstr_type,
+            hstr_iids.clone(),
+        )
+        .unwrap();
+        let WinRTValue::Object(obj) = &view_val else {
+            panic!("expected Object");
+        };
+        assert_eq!(obj.known_iid(), hstr_iids.vector_view);
+        assert!(obj.is_inspectable());
+        assert!(obj.cast::<IAgileObject>().is_ok());
+
+        let view: IVectorView<windows_core::HSTRING> = obj.as_unknown().cast().unwrap();
+        assert_eq!(view.Size().unwrap(), 2);
+        assert_eq!(&*view.GetAt(0).unwrap(), &*lone);
+        assert_eq!(&*view.GetAt(1).unwrap(), &*repl);
+        let mut idx = u32::MAX;
+        assert!(view.IndexOf(&lone, &mut idx).unwrap());
+        assert_eq!(idx, 0);
+        assert!(view.IndexOf(&repl, &mut idx).unwrap());
+        assert_eq!(idx, 1);
+
+        // Must reject QI for mutable IVector<T> and IObservableVector<T>.
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { obj.as_unknown().query(&hstr_iids.vector, &mut raw) },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+        assert_eq!(
+            unsafe {
+                obj.as_unknown()
+                    .query(&hstr_iids.observable_vector, &mut raw)
+            },
+            E_NOINTERFACE
+        );
+        assert!(raw.is_null());
+
+        // IIterable<T> QI still works.
+        unsafe { obj.as_unknown().query(&hstr_iids.iterable, &mut raw) }
+            .ok()
+            .unwrap();
+        let _iter_guard = unsafe { IUnknown::from_raw(raw) };
+
+        // 2. COM-bearing vector view stays non-agile and rejects IVector QI.
+        let obj_type = table.object();
+        let obj_iids = table.try_vector_iids(&obj_type).unwrap();
+        let obj_view_val =
+            create_vector_view_value_from_values(&[], &obj_type, obj_iids.clone()).unwrap();
+        let WinRTValue::Object(obj_view) = &obj_view_val else {
+            panic!("expected Object");
+        };
+        assert_eq!(obj_view.known_iid(), obj_iids.vector_view);
+        assert!(obj_view.cast::<IAgileObject>().is_err());
+        assert_eq!(
+            unsafe { obj_view.as_unknown().query(&obj_iids.vector, &mut raw) },
+            E_NOINTERFACE
+        );
     }
 }
