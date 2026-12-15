@@ -757,6 +757,12 @@ fn storage_file_closure_has_no_cjs_event_cycle_when_loading_derived_interface_fi
     let qbase_path = dir.join("windows/storage/search/IStorageQueryResultBase.js");
     let q2_src = fs::read_to_string(&q2_path).expect("read IStorageFileQueryResult2.js");
     let qbase_src = fs::read_to_string(&qbase_path).expect("read IStorageQueryResultBase.js");
+    assert_eq!(
+        qbase_src.matches("require('../../../lifetime.js')").count(),
+        1
+    );
+    assert!(qbase_src.contains("__rt.ev.") && !qbase_src.contains("__get_ev"));
+    assert!(!qbase_src.contains("__load_lifetime"));
     let foundation_dir = dir.join("windows/foundation");
     let delegate_path = fs::read_dir(&foundation_dir)
         .expect("read windows/foundation")

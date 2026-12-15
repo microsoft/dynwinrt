@@ -96,7 +96,7 @@ fn composable_factory_returns_public_instance() {
 
     assert!(
         js.contains(
-            "Widget._fromNative(Widget.f_IWidgetFactory(__factory => (__get_withOwnedInputs())((_own) => _mIWidgetFactory(6).invokeAll(__factory,"
+            "Widget._fromNative(Widget.f_IWidgetFactory(__factory => __rt.withOwnedInputs((_own) => _mIWidgetFactory(6).invokeAll(__factory,"
         ) && js.contains("])[1])))"),
         "composable factory must select the final public-instance output:\n{js}"
     );
@@ -108,13 +108,13 @@ fn composable_factory_returns_public_instance() {
     assert!(js.contains("lifetime.js"));
     assert!(js.contains("constructor(...args)"));
     assert!(js.contains("this._obj = Widget.createInstance(null)._obj;"));
-    assert!(js.contains("(__get_composeWinRtSubclass())("));
+    assert!(js.contains("__rt.composeWinRtSubclass("));
     assert!(js.contains("invokeComposed("));
     assert!(js.contains("measureOverride()"));
-    assert!(js.contains("(__get_withBaseCast())(this._obj, IID_IWidgetOverrides"));
+    assert!(js.contains("__rt.withBaseCast(this._obj, IID_IWidgetOverrides"));
     assert!(js.contains("bindSlot(6)"));
     assert!(js.contains("dispose()"));
-    assert!(js.contains("(__get_defineSymbolDispose())("));
+    assert!(js.contains("__rt.defineSymbolDispose("));
     assert!(!dts.contains("_fromNative"));
     assert!(dts.contains("constructor();"));
     assert!(dts.contains("protected measureOverride(): void;"));
@@ -210,7 +210,7 @@ fn composable_factory_returns_public_instance() {
     ));
     assert!(
         duplicate_js.contains("invokeComposed(")
-            && duplicate_js.contains("(__get_composeWinRtSubclass())("),
+            && duplicate_js.contains("__rt.composeWinRtSubclass("),
         "same-signature JS activation must retain composable subclass support:\n{duplicate_js}"
     );
     let duplicate_py = common::generate_class(
@@ -292,7 +292,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(
         protected_js.contains("invokeComposed(")
-            && protected_js.contains("(__get_composeWinRtSubclass())("),
+            && protected_js.contains("__rt.composeWinRtSubclass("),
         "protected JS composable class must support subclass composition:\n{protected_js}"
     );
     assert!(
@@ -407,7 +407,7 @@ fn class_without_default_interface_tracks_each_ownership_path_once() {
     );
     let js = render_js::render(&projected);
     assert_eq!(
-        js.matches("(__get_trackProjectedValue())(obj, 'Opaque')")
+        js.matches("__rt.trackProjectedValue(obj, 'Opaque')")
             .count(),
         2,
         "owned and borrowed raw values must each be tracked once:\n{js}"
@@ -647,7 +647,7 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
         "{js}"
     );
     assert!(
-        js.contains("_launchedValue?.release(); _launchedOwner?.release(); (__get_releaseProjected())(_provider);"),
+        js.contains("_launchedValue?.release(); _launchedOwner?.release(); __rt.releaseProjected(_provider);"),
         "{js}"
     );
     assert!(js.contains("static startScheduled(callback)"));

@@ -12,9 +12,8 @@
 // to CommonJS with lazy sibling loaders:
 //
 //   * `import { A, B } from '@microsoft/dynwinrt'` → eager `const { A, B } = require(...)`
-//   * `import { X, IID_Y } from './Sibling.js'`    → lazy Proxy per symbol; the sibling
-//                                                    module is only `require`d on first
-//                                                    access.
+//   * `import { X } from './lifetime.js'` → one eager package-local module binding
+//   * `import { X } from './Sibling.js'` → lazy getter for the real export
 //   * `export class`/`export const`/`export function` → strip `export`, emit `exports.X = X`
 //     trailer at the end of the file.
 //
@@ -31,6 +30,7 @@ pub(super) fn convert_to_cjs_with_lazy(
     // Split into (imports, body_lines). Imports at top only; the body starts
     // at the first non-import, non-blank, non-comment line.
     let mut runtime_imports: Vec<(Vec<String>, String)> = Vec::new();
+    let mut lifetime_symbols = Vec::new();
     // Preserve first-seen order of sibling modules so generated output is stable.
     let mut sibling_order: Vec<String> = Vec::new();
     let mut sibling_symbols: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -50,6 +50,8 @@ pub(super) fn convert_to_cjs_with_lazy(
                 // `--import-name ./runtime.js` overrides.
                 if runtime_sources.contains(&source) {
                     runtime_imports.push((symbols, source));
+                } else if source == "./lifetime.js" {
+                    lifetime_symbols.extend(symbols);
                 } else if !source.starts_with("./") && !source.starts_with("../") {
                     runtime_imports.push((symbols, source));
                 } else {
@@ -231,7 +233,7 @@ pub(super) fn convert_to_cjs_with_lazy(
             reserved_idents.insert(local.to_string());
         }
     }
-    for symbols in sibling_symbols.values() {
+    for symbols in sibling_symbols.values().chain([&lifetime_symbols]) {
         for spec in symbols {
             let (exported, local) = parse_import_specifier(spec);
             reserved_idents.insert(exported.to_string());
@@ -239,10 +241,17 @@ pub(super) fn convert_to_cjs_with_lazy(
         }
     }
 
-    // Track every lazy local symbol -> allocated CJS getter identifier so
-    // `resolve_ref_markers_with_getters` rewrites markers to the exact getter.
-    let mut lazy_getters: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    // The package-local lifetime module never imports types or the registry.
+    // The package writer relocates this specifier after namespace layout.
+    let mut references = std::collections::HashMap::new();
+    if !lifetime_symbols.is_empty() {
+        let ident = alloc_cjs_ident(&mut reserved_idents, "__rt".to_string());
+        out.push_str(&format!("const {ident} = require('./lifetime.js');\n"));
+        for spec in &lifetime_symbols {
+            let (exported, local) = parse_import_specifier(spec);
+            references.insert(local.to_string(), format!("{ident}.{exported}"));
+        }
+    }
     let mut single_lazy_modules: Vec<(&str, &str, &str)> = Vec::new();
     let mut multi_lazy_blocks: Vec<(&str, String, Vec<(&str, &str)>)> = Vec::new();
 
@@ -332,7 +341,7 @@ pub(super) fn convert_to_cjs_with_lazy(
             out.push_str(&format!(
                 "const {getter} = {lg_ident}(() => require('./{module}.js'), '{exported}');\n"
             ));
-            lazy_getters.insert(local.to_string(), getter);
+            references.insert(local.to_string(), format!("({getter}())"));
         }
     } else {
         for (module, exported, local) in single_lazy_modules {
@@ -342,7 +351,7 @@ pub(super) fn convert_to_cjs_with_lazy(
             out.push_str(&format!(
                 "let {cache_ident};\nconst {getter} = () => ({cache_ident} ??= require('./{module}.js')).{exported};\n"
             ));
-            lazy_getters.insert(local.to_string(), getter);
+            references.insert(local.to_string(), format!("({getter}())"));
         }
     }
     for (module, var_name, lazy) in multi_lazy_blocks {
@@ -359,17 +368,14 @@ pub(super) fn convert_to_cjs_with_lazy(
             out.push_str(&format!(
                 "const {getter} = () => {load_ident}().{exported};\n"
             ));
-            lazy_getters.insert(local.to_string(), getter);
+            references.insert(local.to_string(), format!("({getter}())"));
         }
     }
 
     // Blank line between imports and body for readability.
     out.push('\n');
 
-    // Resolve `__DWRT_REF__X__` markers embedded in the body by the projection
-    // layer. Each marker turns into `(<getter>())` when X is a lazy cross-file
-    // sibling, or into the bare `X` when X is same-file (self).
-    let rewritten_body = resolve_ref_markers_with_getters(&transformed_body, &lazy_getters);
+    let rewritten_body = resolve_ref_markers(&transformed_body, &references);
     out.push_str(&rewritten_body);
 
     // Trailer — exports.
@@ -465,7 +471,7 @@ pub(crate) fn convert_to_cjs_with_eager(
     out.push('\n');
     out.push_str(&resolve_ref_markers(
         &transformed_body,
-        &std::collections::HashSet::new(),
+        &std::collections::HashMap::new(),
     ));
     if !out.ends_with('\n') {
         out.push('\n');
@@ -621,27 +627,44 @@ export class Host {\n\
             cjs.contains("const __get_ev = () => (__m_ev ??= require('./ev.js')).ev;"),
             "{cjs}"
         );
-        assert!(
-            cjs.contains("const __get__dwrt_ev = () => __load_lifetime().ev;"),
-            "{cjs}"
-        );
-        assert!(
-            cjs.contains("const __get__dwrt_installInterfaceMixin = () => __load_lifetime().installInterfaceMixin;"),
-            "{cjs}"
-        );
-        assert!(cjs.contains("(__get__dwrt_ev()).sub(cb)"), "{cjs}");
+        assert_eq!(cjs.matches("require('./lifetime.js')").count(), 1);
+        assert!(cjs.contains("__rt.ev.sub(cb)"), "{cjs}");
+        assert!(!cjs.contains("_dwrt_"), "{cjs}");
         assert!(cjs.contains("new (__get_ev())(v)"), "{cjs}");
         assert!(
-            cjs.contains("(__get__dwrt_installInterfaceMixin())(this.prototype)"),
+            cjs.contains("__rt.installInterfaceMixin(this.prototype)"),
             "{cjs}"
         );
+    }
+
+    #[test]
+    fn lifetime_binding_reserves_imports_and_parameters_but_keeps_registry_lazy() {
+        let esm = "\
+import { Foo as __rt } from './Foo.js';\n\
+import { resolve } from './_runtime_classes.js';\n\
+import { releaseProjected } from './lifetime.js';\n\
+export function run(__rt1) { return __DWRT_REF__releaseProjected__(__DWRT_REF__resolve__(__rt1)); }\n";
+        let cjs = convert_to_cjs_with_lazy(esm, &HashSet::new());
+        assert!(
+            cjs.contains("const __rt2 = require('./lifetime.js');"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("__rt2.releaseProjected((__get_resolve())(__rt1))"),
+            "{cjs}"
+        );
+        assert!(
+            cjs.contains("__lg(() => require('./_runtime_classes.js')"),
+            "{cjs}"
+        );
+        assert!(!cjs.contains("__get_releaseProjected"), "{cjs}");
     }
 
     #[test]
     fn cjs_lazy_getters_and_loaders_avoid_colliding_class_names() {
         let esm = "\
 import { ev } from './ev.js';\n\
-import { ev as _dwrt_ev, bindMethodHandle } from './lifetime.js';\n\
+import { ev as _dwrt_ev, bindMethodHandle } from './Other.js';\n\
 export class __get__dwrt_ev {\n\
   onTick(cb) { return __DWRT_REF___dwrt_ev__.sub(cb); }\n\
   getEv(v) { return new __DWRT_REF__ev__(v); }\n\
@@ -654,7 +677,7 @@ export class __get__dwrt_ev {\n\
             "must not redeclare __get__dwrt_ev:\n{cjs}"
         );
         assert!(
-            cjs.contains("const __get__dwrt_ev1 = () => __load_lifetime().ev;"),
+            cjs.contains("const __get__dwrt_ev1 = () => __load_Other().ev;"),
             "{cjs}"
         );
         assert!(cjs.contains("(__get__dwrt_ev1()).sub(cb)"), "{cjs}");
@@ -828,11 +851,8 @@ fn extract_export_decl_name(line: &str) -> Option<String> {
 /// Resolve `__DWRT_REF__X__` markers embedded in generated code by the
 /// projection layer. Each marker is a unique token that maps deterministically
 /// to a target-specific output:
-///   * If `X` is in `lazy_symbols` (declared as a cross-file lazy sibling in
-///     this file's imports), the marker becomes `(__get_X())` — a call to
-///     the per-symbol getter emitted alongside the `__load_*` loader.
-///   * Otherwise `X` is treated as a same-file identifier and the marker is
-///     stripped, yielding the bare name.
+///   * A CJS import can map to a sibling getter call or a lifetime member.
+///   * Otherwise strip the marker, yielding the bare name.
 ///
 /// This is a straight string substitution — no JS tokenization is required
 /// because the `__DWRT_REF__…__` syntax cannot legitimately appear in string
@@ -846,21 +866,7 @@ fn extract_export_decl_name(line: &str) -> Option<String> {
 ///     import classification of the surrounding file.
 pub(super) fn resolve_ref_markers(
     body: &str,
-    lazy_symbols: &std::collections::HashSet<String>,
-) -> String {
-    if lazy_symbols.is_empty() {
-        return resolve_ref_markers_with_getters(body, &std::collections::HashMap::new());
-    }
-    let getters: std::collections::HashMap<String, String> = lazy_symbols
-        .iter()
-        .map(|s| (s.clone(), format!("__get_{s}")))
-        .collect();
-    resolve_ref_markers_with_getters(body, &getters)
-}
-
-fn resolve_ref_markers_with_getters(
-    body: &str,
-    lazy_getters: &std::collections::HashMap<String, String>,
+    references: &std::collections::HashMap<String, String>,
 ) -> String {
     // Fast path: no markers present.
     if !body.contains(crate::codegen::winrt::javascript::signature::REF_MARKER_PREFIX) {
@@ -904,13 +910,7 @@ fn resolve_ref_markers_with_getters(
             continue;
         }
 
-        if let Some(getter) = lazy_getters.get(name) {
-            out.push('(');
-            out.push_str(getter);
-            out.push_str("())");
-        } else {
-            out.push_str(name);
-        }
+        out.push_str(references.get(name).map_or(name, String::as_str));
 
         cursor = name_start + suffix_pos + suffix.len();
     }
