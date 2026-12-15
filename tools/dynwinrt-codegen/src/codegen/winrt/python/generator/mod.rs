@@ -267,9 +267,10 @@ fn runtime_imports(context: &PythonProjectionContext) -> Vec<String> {
 }
 
 const PACKAGE_BINDINGS: &[(&str, &str)] = &[
+    ("_dynwinrt_symbol", "symbol"),
+    ("_dynwinrt_wrap_values", "wrap_values"),
     ("_dynwinrt_runtime_classes", "classes"),
     ("_dynwinrt_make_lazy_getattr", "make_lazy_getattr"),
-    ("_dynwinrt_wrap_values", "wrap_values"),
     ("_dynwinrt_enum", "enum"),
     ("_dynwinrt_delegate_from_native", "delegate_from_native"),
     ("_dynwinrt_wrap_delegates", "wrap_delegates"),
@@ -279,7 +280,6 @@ const PACKAGE_BINDINGS: &[(&str, &str)] = &[
 ];
 
 const DYNAMIC_BINDINGS: &[(&str, &str)] = &[
-    ("_dynwinrt_symbol", "symbol"),
     (
         "_dynwinrt_make_shared_slot_getter",
         "make_shared_slot_getter",
@@ -349,6 +349,7 @@ _require({}, {}, ({required_caps}))
                 | "_DynWinRTObjectInput"
                 | "_SupportsKeysAndGetItem"
                 | "_DynWinRTMapping" => format!("{name} as {name}"),
+                _ if name.starts_with("DynWin") || name == "WinGUID" => format!("{name} as {name}"),
                 _ => name,
             });
         }
@@ -357,7 +358,7 @@ _require({}, {}, ({required_caps}))
         "dynwinrt._projection_v1",
         &shared,
     ));
-    out.push_str("\n_ctx = bind_package(__package__)\n");
+    out.push_str("\nassert __package__ is not None\n_ctx = bind_package(__package__)\n");
     for (local, member) in PACKAGE_BINDINGS {
         out.push_str(&format!("{local} = _ctx.{member}\n"));
     }
@@ -367,12 +368,11 @@ _require({}, {}, ({required_caps}))
         r#"
 if TYPE_CHECKING:
     from dynwinrt._projection_v1 import (
-        _GeneratedSlot, _ResolvedSymbol, _ProjectedBase, _RuntimeClassBase,
+        _SlotFactory, _SharedSlotFactory, _ProjectedBase, _RuntimeClassBase,
         _InterfaceBase, _UnsupportedInterfaceBase, _ImplementableInterfaceBase,
     )
-    _dynwinrt_make_slot_getter: Callable[..., _GeneratedSlot]
-    _dynwinrt_make_shared_slot_getter: Callable[..., _GeneratedSlot]
-    _dynwinrt_symbol: Callable[[str, str], _ResolvedSymbol]
+    _dynwinrt_make_slot_getter: _SlotFactory
+    _dynwinrt_make_shared_slot_getter: _SharedSlotFactory
 else:
     from dynwinrt._projection_v1 import _dynwinrt_make_slot_getter
 "#,
