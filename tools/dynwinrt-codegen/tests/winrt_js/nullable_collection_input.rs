@@ -98,7 +98,7 @@ fn collection_null_projection_uses_piid_and_arity_not_spelling() {
                 "{dts}"
             );
             assert!(
-                js.contains("value === null ? DynWinRtValue.nullValue()"),
+                js.contains("value === null ? _own(DynWinRtValue.nullValue())"),
                 "{js}"
             );
             assert!(
@@ -106,7 +106,7 @@ fn collection_null_projection_uses_piid_and_arity_not_spelling() {
                 "{js}"
             );
             assert!(
-                js.contains("value.cast(DynWinRtType.parameterized("),
+                js.contains("_own(value.cast(DynWinRtType.parameterized("),
                 "{js}"
             );
             assert_eq!(js.matches("_unwrap(value)").count(), 1, "{js}");
@@ -243,12 +243,20 @@ fn hint_shaped_factory_and_constructor_keep_three_required_nullable_slots() {
     );
     for name in ["includeRects", "includePoints", "excludePoints"] {
         assert!(
-            js.contains(&format!("{name} === null ? DynWinRtValue.nullValue()")),
+            js.contains(&format!(
+                "{name} === null ? _own(DynWinRtValue.nullValue())"
+            )),
             "{js}"
         );
         assert!(
             js.contains(&format!(
-                "Array.isArray({name}) ? DynWinRtValue.createVector("
+                "Array.isArray({name}) ? _own(((value) => {{ try {{ return value.cast("
+            )),
+            "{js}"
+        );
+        assert!(
+            js.contains(&format!(
+                "}} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map("
             )),
             "{js}"
         );

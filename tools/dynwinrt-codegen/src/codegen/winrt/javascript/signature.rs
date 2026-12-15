@@ -337,8 +337,22 @@ pub(crate) fn type_contains_object_input(typ: &TypeMeta) -> bool {
     }
 }
 
+pub(crate) fn type_contains_collection_input(typ: &TypeMeta) -> bool {
+    match typ {
+        TypeMeta::Array(inner) => type_contains_collection_input(inner),
+        TypeMeta::Parameterized { .. } => CollectionInput::from_type(typ).is_some(),
+        _ => false,
+    }
+}
+
 pub(crate) fn type_needs_owned_inputs(typ: &TypeMeta) -> bool {
-    type_contains_ibuffer_input(typ) || type_contains_object_input(typ)
+    type_contains_ibuffer_input(typ)
+        || type_contains_object_input(typ)
+        || type_contains_collection_input(typ)
+}
+
+pub(crate) fn type_needs_owned_identity_inputs(typ: &TypeMeta) -> bool {
+    type_contains_object_input(typ) || type_contains_collection_input(typ)
 }
 
 pub(crate) fn params_need_owned_inputs(in_params: &[&crate::meta::ParamMeta]) -> bool {
@@ -351,9 +365,11 @@ pub(crate) fn params_need_owned_inputs_for_method(
     in_params: &[&crate::meta::ParamMeta],
 ) -> bool {
     in_params.iter().enumerate().any(|(idx, p)| {
-        type_contains_object_input(&p.typ)
-            || (!is_identity_lookup_param(iface, method, idx)
-                && type_contains_ibuffer_input(&p.typ))
+        if is_identity_lookup_param(iface, method, idx) {
+            type_needs_owned_identity_inputs(&p.typ)
+        } else {
+            type_needs_owned_inputs(&p.typ)
+        }
     })
 }
 
@@ -770,24 +786,17 @@ fn wrap_arg_impl(
             match CollectionInput::from_type(typ) {
                 Some(CollectionInput::Vector(elem)) => {
                     let elem_type = ts_dynwinrt_type(context, elem);
-                    let item_own = own_fn.filter(|_| type_needs_owned_inputs(elem));
-                    let item_wrap = vector_item_wrap_expr_impl(context, "_i", elem, item_own, true);
+                    let item_wrap = vector_item_wrap_expr_impl(context, "_i", elem, own_fn, true);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
                     let reference =
                         nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
                     let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
-                    let vector_expr = if own_fn.is_some() {
-                        mark_owned(
-                            format!(
-                                "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}))"
-                            ),
-                            own_fn,
-                        )
-                    } else {
+                    let vector_expr = mark_owned(
                         format!(
-                            "DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}).cast({target_iid_expr})"
-                        )
-                    };
+                            "((value) => {{ try {{ return value.cast({target_iid_expr}); }} finally {{ value.release(); }} }})(DynWinRtValue.createVector({name}.map(_i => {item_wrap}), {elem_type}))"
+                        ),
+                        own_fn,
+                    );
                     format!(
                         "({name} === null ? {null_val} : Array.isArray({name}) ? {vector_expr} : {reference})"
                     )
@@ -795,11 +804,9 @@ fn wrap_arg_impl(
                 Some(CollectionInput::Map(key, value) | CollectionInput::MapView(key, value)) => {
                     let key_type = ts_dynwinrt_type(context, key);
                     let val_type = ts_dynwinrt_type(context, value);
-                    let k_own = own_fn.filter(|_| type_contains_object_input(key));
-                    let v_own = own_fn.filter(|_| type_needs_owned_inputs(value));
                     // Map keys compare by COM identity: never auto-wrap Uint8Array as IBuffer.
-                    let k_wrap = vector_item_wrap_expr_impl(context, "_k", key, k_own, false);
-                    let v_wrap = vector_item_wrap_expr_impl(context, "_v", value, v_own, true);
+                    let k_wrap = vector_item_wrap_expr_impl(context, "_k", key, own_fn, false);
+                    let v_wrap = vector_item_wrap_expr_impl(context, "_v", value, own_fn, true);
                     let target_iid_expr = format!("{}.iid()", ts_dynwinrt_type(context, typ));
                     let reference =
                         nullable_reference_cast_expr_impl(name, &target_iid_expr, own_fn);
@@ -931,9 +938,7 @@ fn wrap_arg_impl(
                     // than an IVector COM object. Required for `T[]` in-params
                     // where T is a runtime class or interface.
                     let elem_type = ts_dynwinrt_type(context, inner);
-                    let item_own = own_fn.filter(|_| type_needs_owned_inputs(inner));
-                    let item_wrap =
-                        vector_item_wrap_expr_impl(context, "_i", inner, item_own, true);
+                    let item_wrap = vector_item_wrap_expr_impl(context, "_i", inner, own_fn, true);
                     let pass_array = mark_owned(
                         format!(
                             "DynWinRtArray.fromObjectValues({name}.map(_i => {item_wrap}), {elem_type}).toValue()"
@@ -1608,5 +1613,61 @@ mod tests {
             ),
             "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packSortEntry(_i))"
         );
+    }
+
+    #[test]
+    fn vector_collection_input_always_releases_intermediate_handle_without_own_fn() {
+        let context = JavaScriptProjectionContext::default();
+        for (name, piid, elem) in [
+            (
+                "IVector`1",
+                "913337e9-11a1-4345-a3a2-4e7f956e222d",
+                TypeMeta::String,
+            ),
+            (
+                "IVectorView`1",
+                "bbe1fa4c-b0e3-4583-baef-1f1b2e483e56",
+                TypeMeta::U32,
+            ),
+            (
+                "IIterable`1",
+                "faa585ea-6214-4217-afda-7f46de5869b3",
+                TypeMeta::String,
+            ),
+        ] {
+            let typ = TypeMeta::Parameterized {
+                namespace: "Windows.Foundation.Collections".into(),
+                name: name.into(),
+                piid: piid.into(),
+                args: vec![elem],
+            };
+            let unowned = wrap_arg(&context, "items", &typ);
+            assert!(
+                unowned.contains("Array.isArray(items) ? ((value) => { try { return value.cast("),
+                "{name}: {unowned}"
+            );
+            assert!(
+                unowned.contains("} finally { value.release(); } })(DynWinRtValue.createVector("),
+                "{name}: {unowned}"
+            );
+            assert!(!unowned.contains("_own("), "{name}: {unowned}");
+
+            let owned = wrap_owned_arg(&context, "items", &typ, "_own");
+            assert!(
+                owned
+                    .contains("Array.isArray(items) ? _own(((value) => { try { return value.cast("),
+                "{name}: {owned}"
+            );
+            assert!(
+                owned.contains("} finally { value.release(); } })(DynWinRtValue.createVector("),
+                "{name}: {owned}"
+            );
+            assert!(type_needs_owned_inputs(&typ), "{name}");
+            assert!(type_needs_owned_identity_inputs(&typ), "{name}");
+            assert!(
+                type_needs_owned_inputs(&TypeMeta::Array(Box::new(typ))),
+                "{name}"
+            );
+        }
     }
 }

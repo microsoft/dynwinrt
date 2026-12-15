@@ -60,7 +60,7 @@ use super::signature::{
     interface_method_call, interface_mixin_export_name, is_identity_lookup_param, js_argument_kind,
     normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
     params_need_owned_inputs_for_method, ref_marker, shared_interface_registration,
-    ts_dynwinrt_type, type_contains_ibuffer_input, type_contains_object_input,
+    ts_dynwinrt_type, type_contains_ibuffer_input, type_needs_owned_identity_inputs,
     type_needs_owned_inputs, wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
 };
 

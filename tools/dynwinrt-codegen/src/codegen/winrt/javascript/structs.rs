@@ -9,7 +9,7 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
-use super::signature::{normalize_unsigned_flags, ref_marker, wrap_arg};
+use super::signature::{normalize_unsigned_flags, ref_marker, wrap_owned_arg};
 
 pub(crate) fn struct_pack_expr(context: &JavaScriptProjectionContext, name: &str) -> String {
     if context.has_standalone_struct(name) {
@@ -139,10 +139,9 @@ pub(crate) fn struct_field_setter(
     value_expr: &str,
 ) -> String {
     if ireference_inner_type(typ).is_some() {
+        let wrapped = wrap_owned_arg(context, value_expr, typ, "_own");
         return format!(
-            "s.setObject({}, {})",
-            index,
-            wrap_arg(context, value_expr, typ)
+            "{{ const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ s.setObject({index}, {wrapped}); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }}"
         );
     }
 

@@ -186,7 +186,7 @@ pub(super) fn project_collection_helpers(
                 let m_index_of = interface_method_call(&iface_var_ref, idx);
                 // IVector::IndexOf compares COM objects by IUnknown* identity,
                 // so never auto-wrap Uint8Array into a transient IBuffer here.
-                let needs_owned = type_contains_object_input(&iface.generic_args[0]);
+                let needs_owned = type_needs_owned_identity_inputs(&iface.generic_args[0]);
                 let sync_expr = if needs_owned {
                     let wrap_value =
                         wrap_owned_identity_arg(context, "value", &iface.generic_args[0], "_own");
@@ -431,7 +431,7 @@ pub(super) fn project_collection_helpers(
             // JS Map-like aliases
             let iface_var = format!("_{}", iface.name);
             // get(key) — alias for lookup
-            let key_needs_owned = type_contains_object_input(&iface.generic_args[0]);
+            let key_needs_owned = type_needs_owned_identity_inputs(&iface.generic_args[0]);
             if let (Some(lookup_idx), Some(has_idx)) = (
                 iface
                     .methods
