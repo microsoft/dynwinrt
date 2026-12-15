@@ -39,6 +39,9 @@ class IMapView_String_String(_WinRTMappingMixin, _UnsupportedInterfaceBase):
     _dynwinrt_interface_method = staticmethod(_m_IMapView_String_String)
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IMapView_String_String cannot be implemented: generic interface implementations are not supported"
     _dynwinrt_map_dispatch = (IID_IMapView_String_String, '_obj')
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.hstring(), DynWinRTType.hstring())
     def _iter_pairs(self):
         return iter(_dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IIterable_IKeyValuePair_String_String')(self._obj))
 

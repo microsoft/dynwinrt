@@ -25,6 +25,7 @@ pub const PYTHON_REQUIRED_RUNTIME_CAPABILITIES: &[&str] = &[
     "projected-lifetime-scope",
     "interface-implementations",
     "try-query-interface",
+    "collection-views",
 ];
 pub const PYTHON_COMPOSABLE_OVERRIDES_CAPABILITY: &str = "composable-overrides";
 

@@ -11,6 +11,7 @@ mod metadata_fail_closed_cli;
 mod python_as_interface;
 mod python_collection_helper_collision;
 mod python_collection_member_collision;
+mod python_collection_projection;
 mod python_constructor_boundary;
 mod python_constructor_diagnostics;
 mod python_consumer_typing;

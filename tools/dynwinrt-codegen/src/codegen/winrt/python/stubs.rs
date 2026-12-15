@@ -89,6 +89,7 @@ fn filtered_stub_header(
         context.support_symbol_import(PythonSupportSymbol::ObjectReturn),
         context.support_symbol_import(PythonSupportSymbol::ObjectInputValue),
         context.support_symbol_import(PythonSupportSymbol::MappingInput),
+        context.support_symbol_import(PythonSupportSymbol::CovariantMapping),
         format!(
             "deprecated as {}",
             context.support_symbol_reference(PythonSupportSymbol::Deprecated)
@@ -970,15 +971,16 @@ pub fn generate_interface_stub(context: &PythonProjectionContext, iface: &Interf
                 element, iface.name
             ));
         } else if piid == "3c2925fe-8519-45c1-aa79-197b6718c1c1" && iface.generic_args.len() == 2 {
-            let key =
-                super::type_helpers::py_collection_input_type(&iface.generic_args[0], context);
-            let value =
-                super::type_helpers::py_collection_input_type(&iface.generic_args[1], context);
+            let mapping_input = super::type_helpers::py_mapping_input_type(
+                &iface.generic_args[0],
+                &iface.generic_args[1],
+                context,
+            );
             out.push('\n');
             out.push_str("    @staticmethod\n");
             out.push_str(&format!(
-                "    def create(items: Mapping[{}, {}]) -> '{}': ...\n",
-                key, value, iface.name
+                "    def create(items: {}) -> '{}': ...\n",
+                mapping_input, iface.name
             ));
         }
     }

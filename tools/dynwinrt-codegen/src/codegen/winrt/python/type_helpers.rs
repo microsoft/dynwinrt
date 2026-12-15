@@ -468,7 +468,12 @@ fn spell_collection(
             } else {
                 element
             };
-            render_output(arg, Spelling::Element, argument_site, surface, context)
+            let spelling = if ireference_inner_type(arg).is_some() {
+                Spelling::Value
+            } else {
+                Spelling::Element
+            };
+            render_output(arg, spelling, argument_site, surface, context)
         })
         .collect::<Vec<_>>();
     Some(format!("{abc}[{}]", elements.join(", ")))
@@ -778,6 +783,21 @@ fn py_native_param_element_type(inner: &TypeMeta, context: &PythonProjectionCont
     }
 }
 
+pub(super) fn py_mapping_input_type(
+    key: &TypeMeta,
+    value: &TypeMeta,
+    context: &PythonProjectionContext,
+) -> String {
+    let key_input = py_collection_input_type(key, context);
+    let value_input = py_collection_input_type(value, context);
+    if may_project_none(key) {
+        let protocol = context.support_symbol_reference(PythonSupportSymbol::CovariantMapping);
+        format!("{protocol}[{key_input}, {value_input}]")
+    } else {
+        format!("Mapping[{key_input}, {value_input}]")
+    }
+}
+
 fn py_collection_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -> Option<String> {
     let TypeMeta::Parameterized { args, .. } = typ else {
         return None;
@@ -797,11 +817,7 @@ fn py_collection_param_type(typ: &TypeMeta, context: &PythonProjectionContext) -
                 _ => return None,
             }
         };
-        return Some(format!(
-            "Mapping[{}, {}]",
-            py_collection_input_type(key, context),
-            py_collection_input_type(value, context)
-        ));
+        return Some(py_mapping_input_type(key, value, context));
     }
     let element = args.first()?;
     match kind {

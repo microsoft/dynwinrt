@@ -189,12 +189,19 @@ else:
 
 pub(super) const MAPPING_INPUT_PROTOCOL: &str = "
 _MapKeyT = TypeVar('_MapKeyT')
+_MapKeyT_co = TypeVar('_MapKeyT_co', covariant=True)
 _MapValueT_co = TypeVar('_MapValueT_co', covariant=True)
 
 
 class _SupportsKeysAndGetItem(Protocol[_MapKeyT, _MapValueT_co]):
     def keys(self) -> Iterable[_MapKeyT]: ...
     def __getitem__(self, key: _MapKeyT, /) -> _MapValueT_co: ...
+
+
+class _DynWinRTMapping(Protocol[_MapKeyT_co, _MapValueT_co]):
+    def __len__(self) -> int: ...
+    def __iter__(self) -> Iterator[_MapKeyT_co]: ...
+    def items(self) -> Iterable[tuple[_MapKeyT_co, _MapValueT_co]]: ...
 ";
 
 /// Reorder methods so that property getters always come before their matching setters.

@@ -84,6 +84,9 @@ class WwwFormUrlDecoder(_WinRTSequenceMixin, _RuntimeClassBase):
     _dynwinrt_full_name = 'Windows.Foundation.WwwFormUrlDecoder'
     _dynwinrt_default_iid = IID_IWwwFormUrlDecoderRuntimeClass
     _dynwinrt_collection_iid = IID_IVectorView_IWwwFormUrlDecoderEntry
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')),)
     def __new__(cls, *args, **kwargs):
         if len(args) == 1 and not kwargs and isinstance(args[0], DynWinRTValue):
             return super().__new__(cls, args[0])
@@ -144,6 +147,9 @@ class IVectorView_IWwwFormUrlDecoderEntry(_WinRTSequenceMixin, _InterfaceBase):
     _dynwinrt_interface_type = True
     _dynwinrt_full_name = 'Windows.Foundation.Collections.IVectorView_IWwwFormUrlDecoderEntry'
     _dynwinrt_interface_iid = IID_IVectorView_IWwwFormUrlDecoderEntry
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')),)
 
     @_property
     def size(self) -> int:
@@ -165,6 +171,9 @@ class IIterable_IWwwFormUrlDecoderEntry(_WinRTIterableMixin, _InterfaceBase):
     _dynwinrt_interface_type = True
     _dynwinrt_full_name = 'Windows.Foundation.Collections.IIterable_IWwwFormUrlDecoderEntry'
     _dynwinrt_interface_iid = IID_IIterable_IWwwFormUrlDecoderEntry
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.interface(WinGUID.parse('125e7431-f678-4e8e-b670-20a9b06c512d')),)
 
     def first(self) -> Iterator[IWwwFormUrlDecoderEntry | None] | None:
         return (lambda value: None if value.is_null() else _dynwinrt_symbol('i_iterator_i_www_form_url_decoder_entry', 'IIterator_IWwwFormUrlDecoderEntry')(value))((_s_IIterable_IWwwFormUrlDecoderEntry[6] or _m_IIterable_IWwwFormUrlDecoderEntry(6)).get_obj(self._obj))

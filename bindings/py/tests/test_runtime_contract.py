@@ -22,6 +22,7 @@ def test_runtime_contract_exports_and_default_compatibility():
         "try-query-interface",
         "async-coroutine",
         "async-info",
+        "collection-views",
     ):
         assert capability in dynwinrt.RUNTIME_CAPABILITIES
 

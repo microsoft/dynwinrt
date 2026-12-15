@@ -411,18 +411,41 @@ impl MetadataTable {
 
     /// Compute all IIDs needed for an IVector<element_type>.
     pub fn vector_iids(self: &Arc<Self>, element_type: &TypeHandle) -> crate::vector::VectorIids {
+        self.try_vector_iids(element_type)
+            .expect("Type has no valid WinRT signature")
+    }
+
+    /// Fallible variant of [`Self::vector_iids`]. Returns
+    /// [`crate::Error::UnsupportedCollectionElement`] instead of panicking when
+    /// `element_type` lacks a closed WinRT parameterized signature.
+    pub fn try_vector_iids(
+        self: &Arc<Self>,
+        element_type: &TypeHandle,
+    ) -> crate::Result<crate::vector::VectorIids> {
         use type_kind::*;
         self.assert_owns_type(element_type, "vector element type");
         let elem = element_type.kind;
-        crate::vector::VectorIids {
-            iterable: self.compute_parameterized_iid(&IITERABLE, &[elem]),
-            vector: self.compute_parameterized_iid(&IVECTOR, &[elem]),
-            vector_view: self.compute_parameterized_iid(&IVECTOR_VIEW, &[elem]),
-            observable_vector: self.compute_parameterized_iid(&IOBSERVABLE_VECTOR, &[elem]),
+        let err = crate::Error::UnsupportedCollectionElement;
+        Ok(crate::vector::VectorIids {
+            iterable: self
+                .compute_parameterized_iid_pure(&IITERABLE, &[elem], false)
+                .map_err(err)?,
+            vector: self
+                .compute_parameterized_iid_pure(&IVECTOR, &[elem], false)
+                .map_err(err)?,
+            vector_view: self
+                .compute_parameterized_iid_pure(&IVECTOR_VIEW, &[elem], false)
+                .map_err(err)?,
+            observable_vector: self
+                .compute_parameterized_iid_pure(&IOBSERVABLE_VECTOR, &[elem], false)
+                .map_err(err)?,
             vector_changed_handler: self
-                .compute_parameterized_iid(&VECTOR_CHANGED_EVENT_HANDLER, &[elem]),
-            iterator: self.compute_parameterized_iid(&IITERATOR, &[elem]),
-        }
+                .compute_parameterized_iid_pure(&VECTOR_CHANGED_EVENT_HANDLER, &[elem], false)
+                .map_err(err)?,
+            iterator: self
+                .compute_parameterized_iid_pure(&IITERATOR, &[elem], false)
+                .map_err(err)?,
+        })
     }
 
     /// Compute all IIDs needed for an IMap<key_type, value_type>.
@@ -431,11 +454,34 @@ impl MetadataTable {
         key_type: &TypeHandle,
         value_type: &TypeHandle,
     ) -> crate::map::MapIids {
+        self.try_map_iids(key_type, value_type)
+            .expect("Type has no valid WinRT signature")
+    }
+
+    /// Fallible variant of [`Self::map_iids`]. Returns
+    /// [`crate::Error::UnsupportedCollectionElement`] instead of panicking when
+    /// `key_type` or `value_type` lacks a closed WinRT parameterized signature.
+    pub fn try_map_iids(
+        self: &Arc<Self>,
+        key_type: &TypeHandle,
+        value_type: &TypeHandle,
+    ) -> crate::Result<crate::map::MapIids> {
         use type_kind::*;
         self.assert_owns_type(key_type, "map key type");
         self.assert_owns_type(value_type, "map value type");
         let k = key_type.kind;
         let v = value_type.kind;
+        let err = crate::Error::UnsupportedCollectionElement;
+        // Validate closed signatures before inserting into the parameterized arena.
+        let kvp_iid = self
+            .compute_parameterized_iid_pure(&IKEY_VALUE_PAIR, &[k, v], false)
+            .map_err(err)?;
+        let map = self
+            .compute_parameterized_iid_pure(&IMAP, &[k, v], false)
+            .map_err(err)?;
+        let map_view = self
+            .compute_parameterized_iid_pure(&IMAP_VIEW, &[k, v], false)
+            .map_err(err)?;
         // Create a Parameterized TypeKind for IKeyValuePair<K,V> so that
         // signature_string_kind can resolve it for the outer IIterable/IIterator.
         let kvp_kind = self.push_parameterized(
@@ -445,18 +491,19 @@ impl MetadataTable {
             },
             vec![k, v],
         );
-        let kvp_iid = self.compute_parameterized_iid(&IKEY_VALUE_PAIR, &[k, v]);
-        // IIterable<IKeyValuePair<K,V>> and IIterator<IKeyValuePair<K,V>>
-        // need the signature of the KVP as a type arg — which is itself a parameterized type.
-        let iterable_iid = self.compute_parameterized_iid(&IITERABLE, &[kvp_kind]);
-        let iterator_iid = self.compute_parameterized_iid(&IITERATOR, &[kvp_kind]);
-        crate::map::MapIids {
-            iterable: iterable_iid,
-            map: self.compute_parameterized_iid(&IMAP, &[k, v]),
-            map_view: self.compute_parameterized_iid(&IMAP_VIEW, &[k, v]),
+        let iterable = self
+            .compute_parameterized_iid_pure(&IITERABLE, &[kvp_kind], false)
+            .map_err(err)?;
+        let iterator = self
+            .compute_parameterized_iid_pure(&IITERATOR, &[kvp_kind], false)
+            .map_err(err)?;
+        Ok(crate::map::MapIids {
+            iterable,
+            map,
+            map_view,
             kvp: kvp_iid,
-            iterator: iterator_iid,
-        }
+            iterator,
+        })
     }
 }
 
@@ -1176,6 +1223,54 @@ mod tests {
         // Drop both — if recursive drop is wrong, this will crash or leak
         drop(cloned);
         drop(outer_val);
+    }
+
+    #[test]
+    fn test_try_collection_iids_reject_invalid_types_without_panicking() {
+        let table = MetadataTable::new();
+        let arr_i32 = table.array(&table.i32_type());
+        let open_vec = table.generic(type_kind::IVECTOR, 1);
+        let nested_invalid_vec = table.parameterized(&open_vec, &[arr_i32.clone()]);
+        let out_i32 = table.make(TypeKind::OutValue(table.push_inner_type(TypeKind::I32)));
+
+        for invalid in [&arr_i32, &open_vec, &nested_invalid_vec, &out_i32] {
+            assert!(
+                matches!(
+                    table.try_vector_iids(invalid),
+                    Err(crate::Error::UnsupportedCollectionElement(_))
+                ),
+                "expected UnsupportedCollectionElement for vector element {:?}",
+                invalid.kind()
+            );
+            assert!(
+                matches!(
+                    table.try_map_iids(invalid, &table.hstring()),
+                    Err(crate::Error::UnsupportedCollectionElement(_))
+                ),
+                "expected UnsupportedCollectionElement for map key {:?}",
+                invalid.kind()
+            );
+            assert!(
+                matches!(
+                    table.try_map_iids(&table.hstring(), invalid),
+                    Err(crate::Error::UnsupportedCollectionElement(_))
+                ),
+                "expected UnsupportedCollectionElement for map value {:?}",
+                invalid.kind()
+            );
+        }
+
+        // Valid types still succeed and match vector_iids / map_iids.
+        assert_eq!(
+            table.try_vector_iids(&table.hstring()).unwrap(),
+            table.vector_iids(&table.hstring())
+        );
+        assert_eq!(
+            table
+                .try_map_iids(&table.hstring(), &table.i32_type())
+                .unwrap(),
+            table.map_iids(&table.hstring(), &table.i32_type())
+        );
     }
 
     #[test]
