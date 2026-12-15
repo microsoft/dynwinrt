@@ -2336,8 +2336,8 @@ fn explicitly_selected_delegate_callables_pass_strict_mypy_and_pyright() {
         })
         .iter()
         .map(|use_source| {
-            let mut stub_paths =
-                consumer_stub_paths(use_source.then_some(source_stubs.as_path()), &paths);
+            let source_runtime = use_source.then(|| common::python_source_runtime(&fixture.0));
+            let mut stub_paths = consumer_stub_paths(source_runtime.as_deref(), &paths);
             stub_paths.push(output.join("src"));
             assert!(stub_paths.contains(&extra_stubs));
             assert!(!stub_paths.contains(&incomplete_source));

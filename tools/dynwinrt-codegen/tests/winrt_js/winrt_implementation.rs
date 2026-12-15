@@ -265,7 +265,7 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     assert!(
         !js.contains("function __implementationCheck(")
             && js_lifetime.contains("FillArray result must match capacity")
-            && runtime.contains("FillArray result must match capacity")
+            && runtime.contains("_implementation_array,")
     );
     assert!(dts.contains("private constructor();"));
     assert!(dts.contains("static fromImplementation(owner: DynWinRtImplementation | DynWinRtImplementationHandle<unknown>): IContract;"));
@@ -283,13 +283,7 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
         py.contains("class IContract(_ImplementableInterfaceBase):"),
         "{py}"
     );
-    assert!(runtime.contains("value = owner.to_value()"));
-    assert!(runtime.contains("native = value.cast(cls._dynwinrt_interface_iid)"));
-    assert!(runtime.contains("cls._set_native(view, native, cache=False)"));
-    assert!(runtime.contains(
-        "except BaseException:\n                native.release()\n                raise"
-    ));
-    assert!(runtime.contains("finally:\n            value.release()"));
+    assert!(runtime.contains("_ImplementableInterfaceBase = _ctx._ImplementableInterfaceBase"));
 }
 
 #[test]
@@ -815,7 +809,7 @@ fn implementation_python_projection_validates_handlers_results_arrays_and_dispat
         assert!(source.contains("def __call__(self, /) -> str: ..."));
     }
     let test = r#"
-import sys, json, types, typing, datetime, uuid, weakref, ast, math, threading
+import sys, json, types, ast
 payload = json.load(sys.stdin)
 source = payload['code']
 # Projection-only doubles, not native ABI fixtures.
@@ -912,40 +906,36 @@ class Array:
     def to_value(self): return Value('array', self)
     def to_values(self): return self.values[:]
     def to_i32_list(self): return [value.value for value in self.values]
-runtime = types.ModuleType('generated._runtime')
-runtime.__getattr__ = lambda name: None
+native = types.ModuleType('dynwinrt.dynwinrt')
+native.__getattr__ = lambda name: None
 def from_native(cls, obj, setter, *, release_redundant=True):
     instance = object.__new__(cls)
     getattr(instance, setter)(obj)
     return instance
-for name, value in dict(
-    TYPE_CHECKING=False, Callable=typing.Callable, DynWinRTType=Type, DynWinRTMethodSig=Signature,
-    DynWinRTValue=Value, DynWinRTArray=Array, WinGUID=types.SimpleNamespace(parse=lambda value: value),
-    DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
-    DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor,
-    _property=property, _weakref_ref=weakref.ref, _threading_lock=threading.Lock, UUID=uuid.UUID,
-    _math_isfinite=math.isfinite,
-    datetime=datetime.datetime, timedelta=datetime.timedelta,
-    _dynwinrt_projected_from_native=from_native,
-    _dynwinrt_track_projected=lambda value, *args: value,
-    _dynwinrt_cache_projected=lambda value: None,
-    _dynwinrt_symbol=lambda module, name: namespace[name],
-    _dynwinrt_array=lambda values, wrap, element_type, bytes_allowed: Array([wrap(value) for value in values]).to_value(),
-).items(): setattr(runtime, name, value)
+native._dynwinrt_projected_from_native = from_native
+native._dynwinrt_track_projected = lambda value, *args: value
+native._dynwinrt_cache_projected = lambda value: None
+native._dynwinrt_array = lambda values, wrap, element_type, bytes_allowed: Array([wrap(value) for value in values]).to_value()
 binding = types.ModuleType('dynwinrt')
+enable_projection(binding)
+binding._require_runtime_contract = lambda *args: None
+binding.DynWinRTType = Type
+binding.DynWinRTMethodSig = Signature
+binding.DynWinRTArray = Array
+binding.WinGUID = types.SimpleNamespace(parse=lambda value: value)
+binding.DynWinRTStruct = binding.DynWinRtDelegate = binding.DynWinRTOverrideInterface = object
 for name, value in dict(DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
     DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor).items(): setattr(binding, name, value)
 binding.DynWinRTValue = Value
 binding.release_projected = release_projected
 exec(payload['handle'], binding.__dict__)
-runtime.DynWinRTImplementationDescriptor = binding.DynWinRTImplementationDescriptor
-runtime.DynWinRTImplementationHandle = binding.DynWinRTImplementationHandle
-_bind_start = payload['support'].index('_FULL_METHOD_HANDLE_TYPE = None')
-_bind_end = payload['support'].index('_IID_IActivationFactory =')
-exec(payload['support'][_bind_start:_bind_end], runtime.__dict__)
-exec('import inspect as _implementation_inspect' + payload['support'].split('import inspect as _implementation_inspect', 1)[1], runtime.__dict__)
+runtime = types.ModuleType('generated._runtime')
+runtime.__package__ = 'generated'
 package = types.ModuleType('generated'); package.__path__ = []
 sys.modules.update({'generated': package, 'generated._runtime': runtime, 'dynwinrt': binding})
+sys.modules['dynwinrt.dynwinrt'] = native
+exec(payload['support'], runtime.__dict__)
+runtime._dynwinrt_symbol = lambda module, name: namespace[name]
 namespace = {'__name__': 'generated.contract', '__package__': 'generated'}
 exec(compile(source, 'contract.py', 'exec'), namespace)
 for declaration in (source, payload['stub']):
@@ -1090,7 +1080,7 @@ print('Python projection assertions passed')
 "#;
     let output = run(
         "python",
-        &["-c", test],
+        &["-c", &common::with_projection_stub(test)],
         &serde_json::json!({
             "code": py,
             "stub": pyi,

@@ -1191,25 +1191,6 @@ mod tests {
         let code = generate_interface(&context, &iface);
         assert!(code.contains("class IWidget(_ImplementableInterfaceBase):"));
         assert!(code.contains("_dynwinrt_interface_iid = IID_IWidget"));
-        let runtime = generate_runtime_support_module();
-        assert!(runtime.contains("_dynwinrt_interface_type = True"));
-        assert!(runtime.contains("@classmethod\n    def from_value(cls, obj: DynWinRTValue):"));
-        assert!(runtime.contains("return cls._from_native(obj.cast(iid))"));
-        assert!(runtime.contains(
-            "_dynwinrt_projected_from_native(\n                cls, args[0], '_set_native', release_redundant=False"
-        ));
-        let initializer = runtime
-            .split("def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None, _extra_native=None):\n")
-            .nth(1)
-            .unwrap()
-            .split("    def __init__")
-            .next()
-            .unwrap();
-        let cast = initializer.find("native = obj.cast(iid)").unwrap();
-        let cache = initializer.find("_dynwinrt_cache_projected(self)").unwrap();
-        assert!(cast < cache, "{initializer}");
-        assert!(initializer.contains("self._obj = native"), "{initializer}");
-        assert!(!initializer.contains("self._obj = obj\n"), "{initializer}");
     }
 
     #[test]
@@ -1223,10 +1204,6 @@ mod tests {
         let code = generate_interface(&context, &iface);
         assert!(code.contains("_dynwinrt_interface_iid = None"));
         assert!(!code.contains("self._obj = obj\n"));
-        let runtime = generate_runtime_support_module();
-        assert!(
-            runtime.contains("raise TypeError('Cannot construct an interface without an IID')")
-        );
     }
 
     #[test]

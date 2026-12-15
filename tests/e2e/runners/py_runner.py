@@ -2484,25 +2484,26 @@ async def run_check(
                 def _try_query_interface(self, _iid):
                     raise controlled_error
 
-            original_value_type = runtime.DynWinRTValue
+            cast_module = sys.modules[runtime._dynwinrt_can_cast.__module__]
+            original_value_type = cast_module.DynWinRTValue
             qi_error = None
             mismatch_error = None
             try:
-                runtime.DynWinRTValue = FailingValue
+                cast_module.DynWinRTValue = FailingValue
                 runtime._dynwinrt_can_cast(FailingValue(), iid)
             except OSError as error:
                 qi_error = error
             finally:
-                runtime.DynWinRTValue = original_value_type
+                cast_module.DynWinRTValue = original_value_type
             class MissingValue:
                 pass
-            runtime.DynWinRTValue = MissingValue
             try:
+                cast_module.DynWinRTValue = MissingValue
                 runtime._dynwinrt_can_cast(MissingValue(), iid)
             except RuntimeError as error:
                 mismatch_error = str(error)
             finally:
-                runtime.DynWinRTValue = original_value_type
+                cast_module.DynWinRTValue = original_value_type
             if (
                 results != [False, False, False, False]
                 or legacy != (1, 2)

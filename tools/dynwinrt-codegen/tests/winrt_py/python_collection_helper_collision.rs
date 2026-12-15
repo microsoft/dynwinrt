@@ -429,13 +429,6 @@ def maps(mapping: Map, value: DynWinRTValue) -> None:
         map_class = modules.map_class,
     );
     fs::write(root.join("typing_probe.py"), &consumer).unwrap();
-    let binding_stubs = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("bindings")
-        .join("py")
-        .canonicalize()
-        .unwrap();
     fs::write(
         root.join("invalid_probe.py"),
         format!(
@@ -478,17 +471,10 @@ def invalid(vector: Vector, mapping: Map, value: DynWinRTValue) -> None:
             ])
             .current_dir(root)
             .env_remove("PYTHONPATH");
-        if *source_stubs {
-            command.env(
-                "MYPYPATH",
-                std::env::join_paths(std::iter::once(binding_stubs.clone()).chain(
-                    std::env::split_paths(&common::python_fixture_search_path(root)),
-                ))
-                .unwrap(),
-            );
-        } else {
-            command.env("MYPYPATH", common::python_fixture_mypy_path(root, false));
-        }
+        command.env(
+            "MYPYPATH",
+            common::python_fixture_mypy_path(root, *source_stubs),
+        );
         success(command.arg("typing_probe.py").output().unwrap());
         let output = command.arg("invalid_probe.py").output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);

@@ -8,7 +8,6 @@ from __future__ import annotations
 import inspect as _implementation_inspect
 import sys
 import warnings as _warnings
-from builtins import property as _property
 from contextvars import ContextVar
 from enum import Enum as _Enum, IntEnum
 from functools import lru_cache, wraps as _functools_wraps
@@ -18,53 +17,58 @@ from threading import Lock as _threading_lock
 from threading import Lock as _ImplementationLock
 from types import ModuleType
 from collections.abc import (
-    Callable,
+    Callable as Callable,
     Collection,
-    Iterable,
-    Iterator,
-    Mapping,
-    MutableMapping,
-    MutableSequence,
-    Sequence,
+    Iterable as Iterable,
+    Iterator as Iterator,
+    Mapping as Mapping,
+    MutableMapping as MutableMapping,
+    MutableSequence as MutableSequence,
+    Sequence as Sequence,
 )
-from datetime import datetime, timedelta
+from datetime import datetime as datetime, timedelta as timedelta
 from typing import (
-    TYPE_CHECKING,
+    Any,
+    TYPE_CHECKING as TYPE_CHECKING,
     Protocol,
-    Self,
+    Self as Self,
     SupportsIndex,
     SupportsInt,
     TypeGuard,
-    TypeVar,
+    TypeVar as TypeVar,
     cast,
-    overload,
+    overload as overload,
 )
-from uuid import UUID
-from weakref import ref as _weakref_ref
+from uuid import UUID as UUID
+from weakref import ref
 import dynwinrt as _dynwinrt_pkg
 from dynwinrt import (
-    DynWinRTType,
-    DynWinRTMethodSig,
+    DynWinRTType as DynWinRTType,
+    DynWinRTMethodSig as DynWinRTMethodSig,
     DynWinRTMethodHandle,
-    DynWinRTValue,
-    DynWinRTArray,
-    DynWinRTStruct,
-    DynWinRtDelegate,
+    DynWinRTValue as DynWinRTValue,
+    DynWinRTArray as DynWinRTArray,
+    DynWinRTStruct as DynWinRTStruct,
+    DynWinRtDelegate as DynWinRtDelegate,
     DynWinRTDelegateMethod,
-    DynWinRTOverrideInterface,
-    WinGUID,
-    DynWinRTInterfacePlan,
-    DynWinRTImplementationMethod,
+    DynWinRTOverrideInterface as DynWinRTOverrideInterface,
+    WinGUID as WinGUID,
+    DynWinRTInterfacePlan as DynWinRTInterfacePlan,
+    DynWinRTImplementationMethod as DynWinRTImplementationMethod,
     DynWinRTImplementation,
     DynWinRTImplementationDescriptor,
     DynWinRTImplementationHandle,
 )
 
+_property = property
+_weakref_ref = ref
+
 if TYPE_CHECKING:
     if sys.version_info >= (3, 13):
-        from warnings import deprecated as _dynwinrt_deprecated
+        from warnings import deprecated
     else:
-        from typing_extensions import deprecated as _dynwinrt_deprecated
+        from typing_extensions import deprecated
+    _dynwinrt_deprecated = deprecated
 elif sys.version_info >= (3, 13):
     from warnings import deprecated as _dynwinrt_deprecated
 else:
@@ -647,13 +651,14 @@ def _dynwinrt_struct_replace(
 
 
 def _dynwinrt_collection_item(
-    value: _T | None, wrap: Callable[[_T], DynWinRTValue], allow_none: bool, role: str
+    value: _T | None, wrap: Callable[[_T], object], allow_none: bool, role: str
 ) -> DynWinRTValue:
     if value is None:
         if allow_none:
             return DynWinRTValue.null_value()
         raise TypeError(f"{role} cannot be None")
-    return wrap(value)
+    # Generated wrappers unwrap projected inputs with getattr(item, "_obj", item).
+    return cast(DynWinRTValue, wrap(value))
 
 
 def _dynwinrt_create_delegate(
@@ -1363,7 +1368,7 @@ def _override_make_interface(
 class _Package:
     def __init__(self, package_name: str) -> None:
         @lru_cache(maxsize=None)
-        def symbol(module: str, name: str) -> object:
+        def symbol(module: str, name: str) -> Any:
             return getattr(import_module(f".{module}", package_name), name)
 
         table: _Table | None = None
@@ -1668,7 +1673,7 @@ class _Package:
         values: Iterable[DynWinRTValue],
         *,
         exact: bool = False,
-    ) -> list[object]:
+    ) -> list[Any]:
         wrapper = self.symbol(module, name)
         wrap = cast(
             Callable[[DynWinRTValue], object],
@@ -1792,3 +1797,53 @@ class _Package:
 def bind_package(package_name: str) -> _Package:
     """Return independent resolvers and wrapper bases for one generated package."""
     return _Package(package_name)
+
+
+if TYPE_CHECKING:
+    # Inline (--no-pyi) projections need nominal bases: a class obtained through
+    # a package context attribute is not a valid base type for static checkers.
+    class _ProjectedBase:
+        _obj: DynWinRTValue
+        _dynwinrt_default_iid: WinGUID | None
+        _dynwinrt_collection_iid: WinGUID | None
+
+        def __new__(cls, *args: object, **kwargs: object) -> Self: ...
+        def _set_native(self, obj: DynWinRTValue) -> None: ...
+        @classmethod
+        def _from_native(cls, obj: DynWinRTValue) -> Self: ...
+        @classmethod
+        def _from_native_exact(cls, obj: DynWinRTValue) -> Self: ...
+
+    class _RuntimeClassBase(_ProjectedBase):
+        def as_interface(self, interface_class: _Projector[_T]) -> _T: ...
+
+    class _InterfaceBase:
+        _obj: DynWinRTValue
+        _dynwinrt_interface_iid: WinGUID | None
+
+        def __init__(self, obj: DynWinRTValue) -> None: ...
+        @classmethod
+        def _from_native(cls, obj: DynWinRTValue) -> Self: ...
+        @classmethod
+        def from_value(cls, obj: DynWinRTValue) -> Self: ...
+        def as_interface(self, interface_class: _Projector[_T]) -> _T: ...
+
+    class _UnsupportedInterfaceBase(_InterfaceBase): ...
+
+    class _ImplementableInterfaceBase(_InterfaceBase):
+        @classmethod
+        def implementation(cls, handlers: object) -> DynWinRTImplementationDescriptor: ...
+        @classmethod
+        def implement(
+            cls, handlers: object, *additional: DynWinRTImplementationDescriptor,
+            interfaces: Sequence[tuple[type[object], object]] = (),
+        ) -> DynWinRTImplementationHandle[Self]: ...
+        @classmethod
+        def from_implementation(
+            cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]
+        ) -> Self: ...
+
+    # Generated method signatures depend on the slot and metadata at the call site.
+    _GeneratedSlots = _Slots | list[None]
+    _SlotFactory = Callable[[_GeneratedSlots, Callable[[], DynWinRTType]], Callable[[int], Any]]
+    _SharedSlotFactory = Callable[[_GeneratedSlots | None, str, str], Callable[[int], Any]]
