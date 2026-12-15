@@ -81,6 +81,62 @@ const scenarios = {
     assert.deepEqual([x.value, y.value], ['one', 'two']);
     releaseProjected(x, y, decoder);
   },
+  reverseArray() {
+    const received = [];
+    let retained, retainedView;
+    const handlers = {
+      takeArray(values) { received.push(values); },
+      takeBytes(values) { received.push(values); },
+      takeNumbers(vector) { retained = vector; },
+      takeVectorArray([view, empty]) {
+        assert.equal(empty, null);
+        retainedView = view;
+        throw new Error('handler failed after handoff');
+      },
+      getCollection: assert.fail, setCollection: assert.fail, setWriteOnlyCollection: assert.fail,
+    };
+    for (const name of ['Vector', 'View', 'Iterable', 'Observable', 'Map', 'Keys',
+      'MapView', 'Nested', 'NestedValues', 'NestedKeys', 'Strings', 'Positions']) {
+      handlers[`take${name}`] = assert.fail;
+    }
+    const owner = g.IProbe.implement(handlers);
+    try {
+      owner.value.takeArray([]);
+      owner.value.takeArray([null]);
+      owner.value.takeArray([7, null]);
+      owner.value.takeBytes([1, 2]);
+      assert.deepEqual(received, [[], [null], [7, null], [1, 2]]);
+      owner.value.takeNumbers([42]);
+      const view = retained.getView();
+      try {
+        assert.throws(() => owner.value.takeVectorArray([view, null]), /handler failed after handoff/);
+        const original = Value.prototype.arrayValues;
+        let raw, elements, acquired;
+        try {
+          Value.prototype.arrayValues = function () {
+            raw = this;
+            elements = original.call(this);
+            const cast = elements[0].cast;
+            elements[0].cast = function (iid) { return acquired = cast.call(this, iid); };
+            elements[1].cast = () => { throw new Error('second view failed'); };
+            return elements;
+          };
+          assert.throws(() => owner.value.takeVectorArray([view, view, view]), /second view failed/);
+        } finally {
+          Value.prototype.arrayValues = original;
+        }
+        for (const handle of [raw, acquired, ...elements]) released(handle);
+        assert.equal(view.getAt(0), 42);
+      } finally {
+        releaseProjected(view);
+      }
+    } finally {
+      owner.dispose();
+    }
+    assert.equal(retained.getAt(0), 42);
+    assert.equal(retainedView.getAt(0), 42);
+    releaseProjected(retained, retainedView);
+  },
   nullableArray() {
     const Vector = projection('IVector_WindowsFoundationIReference_UInt32_');
     const vector = Vector.create([7]);
@@ -240,7 +296,7 @@ const scenarios = {
 };
 
 const scenario = process.argv[2];
-for (const mode of scenario === 'uri' ? [1, 0, 1] : [1]) {
+for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
   const apt = enterRoApartment(mode);
   try {
     const scope = g.createProjectedLifetimeScope();

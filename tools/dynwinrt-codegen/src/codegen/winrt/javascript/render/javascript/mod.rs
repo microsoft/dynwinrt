@@ -229,6 +229,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
 ];
 
 const DELEGATE_LIFETIME_HELPER_SYMBOLS: &[&str] = &[
+    "withOwnedInputs",
     "castProjectedValueBorrowed",
     "castProjectedValueOwned",
     "trackProjectedValue",

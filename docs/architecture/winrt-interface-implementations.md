@@ -245,9 +245,10 @@ For delegate values containing managed references (scalar references, arrays,
 and structs), the JS-to-native boundary accepts borrowed element/field lists at
 signature-declared array and struct slots so JS allocates no intermediate owning
 native array or struct wrappers. Rust owns the materialized array or struct and
-drops partial conversions on error. In the other direction, generated delegate
-code splits its owned array or struct into independent handles and releases the
-original handle whenever projection acquires a distinct view or unboxes a value.
+drops partial conversions on error. In the other direction, generated interface
+handlers, overrides, and delegates split owned arrays and structs into independent
+handles and release the original handle whenever projection acquires a distinct
+view or unboxes a value.
 A projection failure rolls back every undelivered handle across all slots; once
 delivered, the callback or caller may retain them. This does not consume arrays
 or structs passed to the low-level API by user code or change legacy

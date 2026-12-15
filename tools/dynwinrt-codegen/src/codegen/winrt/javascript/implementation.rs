@@ -38,6 +38,14 @@ fn has_managed_struct(typ: &ImplementationType) -> bool {
     }
 }
 
+fn needs_boxing(typ: &ImplementationType) -> bool {
+    match &typ.abi {
+        ImplementationAbi::Array(element) => needs_boxing(element),
+        ImplementationAbi::Struct(fields) => fields.iter().any(needs_boxing),
+        _ => ireference_inner_type(&typ.metadata).is_some(),
+    }
+}
+
 fn project_values(
     values: &str,
     owned_slots: &[usize],
@@ -133,7 +141,6 @@ fn input_name(name: &str, index: usize, fill: bool) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadSite {
     CallbackArgument,
-    OwnedDelegateArgument,
     DelegateResult,
 }
 
@@ -399,39 +406,101 @@ impl Projector<'_> {
         }
     }
 
-    fn read(&self, typ: &ImplementationType, value: &str, site: ReadSite) -> String {
-        self.read_unowned(typ, value, site, false)
+    fn callback_arguments(&self, method: &ImplementationMethod, scoped: bool) -> String {
+        let notification = self.interface.is_delegate() && method.output_count == 0;
+        let mut owned = Vec::new();
+        let mut arrays = Vec::new();
+        let inputs = method
+            .parameters
+            .iter()
+            .filter_map(|parameter| {
+                let index = parameter.input_index?;
+                let value = format!("args[{index}]");
+                let typ = &parameter.typ;
+                if parameter.direction == ParamDirection::OutFill {
+                    return Some(format!("{value}.toNumber()"));
+                }
+                if managed_array(typ) {
+                    arrays.push(index);
+                } else if typ.carries_references() {
+                    owned.push(index);
+                }
+                // Legacy notifications expose raw delegates and async handles, and
+                // use the forward projection for value types (notably Buffer).
+                if notification {
+                    if let ImplementationAbi::Array(element) = &typ.abi {
+                        if self.is_delegate_type(&element.metadata) {
+                            return Some(self.map_owned_elements(
+                                &value,
+                                element,
+                                "v.isNull() ? null : v",
+                            ));
+                        }
+                        if element.metadata.is_async() {
+                            return Some(self.map_owned_elements(&value, element, "v"));
+                        }
+                    }
+                    if self.is_delegate_type(&typ.metadata) || typ.metadata.is_async() {
+                        return Some(format!("own({value}, v => v, true)"));
+                    }
+                    if !typ.carries_references() {
+                        return Some(convert_return(
+                            self.context,
+                            &value,
+                            Some(&typ.metadata),
+                            false,
+                            self.known,
+                            &NO_DEFERRED,
+                        ));
+                    }
+                }
+                Some(self.read_owned(typ, &value, ReadSite::CallbackArgument))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        if owned.is_empty() && arrays.is_empty() {
+            return inputs;
+        }
+        // Commit the handoff before entering user code, even if the handler throws.
+        let projected = project_values("args", &owned, &arrays, format!("[{inputs}]"));
+        if scoped {
+            format!("...{projected}")
+        } else {
+            format!(
+                "...{}(() => {projected})",
+                ref_marker("withoutProjectedLifetimeScope")
+            )
+        }
     }
 
     fn read_owned(&self, typ: &ImplementationType, value: &str, site: ReadSite) -> String {
-        if let ImplementationAbi::Array(element) = &typ.abi
-            && managed_array(typ)
-        {
-            let read = self.read_unowned(element, "v", site, true);
-            return self.map_owned_elements(value, element, &read);
+        if let ImplementationAbi::Array(element) = &typ.abi {
+            let read = self.read_borrowed(element, "v", site);
+            return if managed_array(typ) {
+                self.map_owned_elements(value, element, &read)
+            } else {
+                format!(
+                    "{}({value}, v => {read})",
+                    ref_marker("projectOwnedArrayValue")
+                )
+            };
         }
         if typ.carries_references() {
             let adopt = !matches!(typ.abi, ImplementationAbi::Struct(_))
                 && ireference_inner_type(&typ.metadata).is_none();
             return format!(
                 "own({value}, v => {}, {adopt})",
-                self.read_unowned(typ, "v", site, true)
+                self.read_borrowed(typ, "v", site)
             );
         }
-        self.read_unowned(typ, value, site, false)
+        self.read_borrowed(typ, value, site)
     }
 
-    fn read_unowned(
-        &self,
-        typ: &ImplementationType,
-        value: &str,
-        site: ReadSite,
-        tracked: bool,
-    ) -> String {
+    fn read_borrowed(&self, typ: &ImplementationType, value: &str, site: ReadSite) -> String {
         if let Some(index) = self.delegate_index(&typ.metadata) {
             let wrap = self.delegate_name(index);
             return match site {
-                ReadSite::CallbackArgument | ReadSite::OwnedDelegateArgument => {
+                ReadSite::CallbackArgument => {
                     format!("{wrap}({value})")
                 }
                 ReadSite::DelegateResult => format!(
@@ -447,34 +516,23 @@ impl Projector<'_> {
                 self.native(&inner)
             );
             return format!(
-                "((v) => {{ if (v.isNull()) return null; const iid = {}; const view = v.cast(iid); try {{ return {}; }} finally {{ view.release(); }} }})({value})",
+                "((v) => {{ if (v.isNull()) return null; const iid = {}; const view = v.cast(iid); try {{ return own({native}, v => {}, false); }} finally {{ view.release(); }} }})({value})",
                 self.iid(typ),
-                self.read_unowned(&inner, &native, site, tracked)
+                self.read_borrowed(&inner, "v", site)
             );
         }
         match &typ.abi {
-            ImplementationAbi::Array(element) => {
-                let read = self.read_unowned(element, "v", site, false);
-                format!("{value}.asArray().toValues().map(v => {read})")
-            }
+            ImplementationAbi::Array(_) => unreachable!("arrays require an owned reader"),
             ImplementationAbi::Struct(_) => {
-                self.read_struct_from(typ, &format!("{value}.asStruct()"), site, tracked)
+                self.read_struct_from(typ, &format!("{value}.asStruct()"), site)
             }
             ImplementationAbi::Reference if typ.metadata.is_async() => {
                 format!("((v) => v.isNull() ? null : v)({value})")
             }
-            _ if tracked => convert_return_borrowed(
+            _ => convert_return_borrowed(
                 self.context,
                 value,
                 Some(&typ.metadata),
-                self.known,
-                &NO_DEFERRED,
-            ),
-            _ => convert_return(
-                self.context,
-                value,
-                Some(&typ.metadata),
-                false,
                 self.known,
                 &NO_DEFERRED,
             ),
@@ -486,7 +544,6 @@ impl Projector<'_> {
         typ: &ImplementationType,
         struct_expr: &str,
         site: ReadSite,
-        tracked: bool,
     ) -> String {
         let (
             ImplementationAbi::Struct(fields),
@@ -504,23 +561,11 @@ impl Projector<'_> {
             .map(|(index, (field, field_typ))| {
                 let expr = match &field_typ.abi {
                     ImplementationAbi::Reference => {
-                        let getter = format!("s.getObject({index})");
-                        if tracked {
-                            let adopt = ireference_inner_type(&field_typ.metadata).is_none();
-                            format!(
-                                "own({getter}, v => {}, {adopt})",
-                                self.read_unowned(field_typ, "v", site, true)
-                            )
-                        } else {
-                            self.read_unowned(field_typ, &getter, site, false)
-                        }
+                        self.read_owned(field_typ, &format!("s.getObject({index})"), site)
                     }
-                    ImplementationAbi::Struct(_) => self.read_struct_from(
-                        field_typ,
-                        &format!("s.getStruct({index})"),
-                        site,
-                        tracked,
-                    ),
+                    ImplementationAbi::Struct(_) => {
+                        self.read_struct_from(field_typ, &format!("s.getStruct({index})"), site)
+                    }
                     _ => super::structs::struct_field_getter(
                         self.context,
                         &field_typ.metadata,
@@ -571,6 +616,20 @@ impl Projector<'_> {
         )
     }
 
+    fn write_reference(&self, inner: &TypeMeta, value: &str, label: &str, own: bool) -> String {
+        let inner = validate_type(inner, false).expect("validated IReference");
+        let boxed = format!(
+            "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {}); }} finally {{ _p.release?.(); }} }})({})",
+            self.native(&inner),
+            self.write(&inner, "v", label, None),
+        );
+        let boxed = if own { format!("_own({boxed})") } else { boxed };
+        format!(
+            "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? __impl.ref(DynWinRtValue, v, {}) : {boxed})({value})",
+            quote(label),
+        )
+    }
+
     fn write(
         &self,
         typ: &ImplementationType,
@@ -579,24 +638,7 @@ impl Projector<'_> {
         capacity: Option<&str>,
     ) -> String {
         if let Some(inner) = ireference_inner_type(&typ.metadata) {
-            let inner = validate_type(inner, false).expect("validated IReference");
-            let boxed = if self.hoisted {
-                format!(
-                    "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {}); }} finally {{ _p.release?.(); }} }})({})",
-                    self.native(&inner),
-                    self.write(&inner, "v", label, None),
-                )
-            } else {
-                format!(
-                    "DynWinRtValue.boxReference({}, {})",
-                    self.write(&inner, "v", label, None),
-                    self.native(&inner),
-                )
-            };
-            return format!(
-                "((v) => v === null ? DynWinRtValue.nullValue() : (v instanceof DynWinRtValue || v?._obj instanceof DynWinRtValue) ? __impl.ref(DynWinRtValue, v, {}) : {boxed})({value})",
-                quote(label),
-            );
+            return self.write_reference(inner, value, label, false);
         }
         match &typ.abi {
             // The native input/output plan (or typed struct setter) does QI and
@@ -759,7 +801,11 @@ impl Projector<'_> {
         value: &str,
         label: &str,
         capacity: Option<&str>,
+        input: bool,
     ) -> String {
+        if input && let Some(inner) = ireference_inner_type(&typ.metadata) {
+            return self.write_reference(inner, value, label, true);
+        }
         if let ImplementationAbi::Array(element) = &typ.abi
             && managed_array(typ)
         {
@@ -767,16 +813,22 @@ impl Projector<'_> {
                 "__impl.array({value}, {}, false, {}).map(v => {})",
                 quote(label),
                 capacity.unwrap_or("undefined"),
-                self.delegate_write(element, "v", label, None),
+                self.delegate_write(element, "v", label, None, input),
             );
         }
         if managed_struct(typ) {
-            return self.delegate_struct_fields(typ, value, label);
+            return self.delegate_struct_fields(typ, value, label, input);
         }
         self.write(typ, value, label, capacity)
     }
 
-    fn delegate_struct_fields(&self, typ: &ImplementationType, value: &str, label: &str) -> String {
+    fn delegate_struct_fields(
+        &self,
+        typ: &ImplementationType,
+        value: &str,
+        label: &str,
+        input: bool,
+    ) -> String {
         let (
             ImplementationAbi::Struct(fields),
             TypeMeta::Struct {
@@ -793,7 +845,7 @@ impl Projector<'_> {
                 let field_name = to_camel_case(&field.name);
                 let label = format!("{label}.{field_name}");
                 let access = format!("__impl.field(v, {}, {})", quote(&field_name), quote(&label));
-                self.delegate_write(field_typ, &access, &label, None)
+                self.delegate_write(field_typ, &access, &label, None, input)
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -894,12 +946,20 @@ impl Projector<'_> {
                     if p.direction == ParamDirection::OutFill {
                         self.delegate_fill_input(&p.typ, &arg)
                     } else {
-                        self.delegate_write(&p.typ, &arg, "delegate argument", None)
+                        self.delegate_write(&p.typ, &arg, "delegate argument", None, true)
                     }
                 })
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let mut invocation = invoke(&inputs);
+        if method
+            .parameters
+            .iter()
+            .any(|p| p.direction == ParamDirection::In && needs_boxing(&p.typ))
+        {
+            invocation = format!("{}(_own => {invocation})", ref_marker("withOwnedInputs"));
+        }
         let mut owned_slots = Vec::new();
         let mut array_slots = Vec::new();
         let outputs = method
@@ -941,7 +1001,7 @@ impl Projector<'_> {
         Ok(format!(
             "if (args.length !== {}) throw new TypeError('delegate argument count mismatch');{guards}\n        const result = {};\n        return {};",
             method.input_count,
-            invoke(&inputs),
+            invocation,
             project_values("result", &owned_slots, &array_slots, result)
         ))
     }
@@ -1146,97 +1206,7 @@ fn project_delegate_root(
         projector.result_type(method, false)?,
     ));
 
-    let mut owned_inputs = Vec::new();
-    let mut array_inputs = Vec::new();
-    let inputs = method
-        .parameters
-        .iter()
-        .filter_map(|parameter| {
-            parameter.input_index.map(|index| {
-                let value = format!("args[{index}]");
-                if parameter.direction == ParamDirection::OutFill {
-                    format!("{value}.toNumber()")
-                } else if method.output_count == 0 {
-                    if let ImplementationAbi::Array(element) = &parameter.typ.abi
-                        && managed_array(&parameter.typ)
-                    {
-                        array_inputs.push(index);
-                        let read = if projector.is_delegate_type(&element.metadata) {
-                            "v.isNull() ? null : v".into()
-                        } else if ireference_inner_type(&element.metadata).is_some()
-                            || matches!(element.abi, ImplementationAbi::Struct(_))
-                        {
-                            projector.read_unowned(
-                                element,
-                                "v",
-                                ReadSite::OwnedDelegateArgument,
-                                true,
-                            )
-                        } else {
-                            convert_return_borrowed(
-                                projector.context,
-                                "v",
-                                Some(&element.metadata),
-                                projector.known,
-                                &NO_DEFERRED,
-                            )
-                        };
-                        projector.map_owned_elements(&value, element, &read)
-                    } else if parameter.typ.carries_references() {
-                        owned_inputs.push(index);
-                        if ireference_inner_type(&parameter.typ.metadata).is_some()
-                            || managed_struct(&parameter.typ)
-                        {
-                            projector.read_owned(
-                                &parameter.typ,
-                                &value,
-                                ReadSite::OwnedDelegateArgument,
-                            )
-                        } else if projector.is_delegate_type(&parameter.typ.metadata)
-                            || parameter.typ.metadata.is_async()
-                        {
-                            format!("own({value}, v => v, true)")
-                        } else {
-                            format!(
-                                "own({value}, v => {}, true)",
-                                convert_return_borrowed(
-                                    projector.context,
-                                    "v",
-                                    Some(&parameter.typ.metadata),
-                                    projector.known,
-                                    &NO_DEFERRED,
-                                )
-                            )
-                        }
-                    } else {
-                        convert_return(
-                            projector.context,
-                            &value,
-                            Some(&parameter.typ.metadata),
-                            false,
-                            projector.known,
-                            &NO_DEFERRED,
-                        )
-                    }
-                } else {
-                    if managed_array(&parameter.typ) {
-                        array_inputs.push(index);
-                    } else if parameter.typ.carries_references() {
-                        owned_inputs.push(index);
-                    }
-                    projector.read_owned(&parameter.typ, &value, ReadSite::OwnedDelegateArgument)
-                }
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let callback_call = if !owned_inputs.is_empty() || !array_inputs.is_empty() {
-        let projected = project_values("args", &owned_inputs, &array_inputs, format!("[{inputs}]"));
-        let without_scope = super::signature::ref_marker("withoutProjectedLifetimeScope");
-        format!("callback(...{without_scope}(() => {projected}))")
-    } else {
-        format!("callback({inputs})")
-    };
+    let callback_call = format!("callback({})", projector.callback_arguments(method, false));
     let names = projector.output_names(method)?;
     let outputs = method
         .parameters
@@ -1259,7 +1229,13 @@ fn project_delegate_root(
                 format!("__impl.field(result, {}, {label})", quote(&names[index]))
             };
             let capacity = fill.map(|input| format!("args[{input}].toNumber()"));
-            projector.delegate_write(typ, &value, &projector.plan.name, capacity.as_deref())
+            projector.delegate_write(
+                typ,
+                &value,
+                &projector.plan.name,
+                capacity.as_deref(),
+                false,
+            )
         })
         .collect::<Vec<_>>();
     let create_body = if method.output_count == 0 {
@@ -1288,7 +1264,7 @@ fn project_delegate_root(
     if uses_array_handoff(method) {
         check.push_str("    __impl.reqArrays(DynWinRtValue);\n");
     }
-    if method.output_count > 0 && writes_struct_outputs(method) {
+    if writes_struct_inputs(method) || writes_struct_outputs(method) {
         check.push_str("    __impl.reqStructs(DynWinRtStruct);\n");
     }
     // isNull() also reports released handles. Validate apparent nulls before
@@ -1411,24 +1387,7 @@ fn project_validated(
             quote(&method.name),
             projector.signature(method)
         ));
-        let args = method
-            .parameters
-            .iter()
-            .filter_map(|parameter| {
-                parameter.input_index.map(|index| {
-                    if parameter.direction == ParamDirection::OutFill {
-                        format!("args[{index}].toNumber()")
-                    } else {
-                        projector.read(
-                            &parameter.typ,
-                            &format!("args[{index}]"),
-                            ReadSite::CallbackArgument,
-                        )
-                    }
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        let args = projector.callback_arguments(method, true);
         let label = format!("{}.{}", plan.name, handler);
         dispatch.push_str(&format!(
             "                case {slot}: {{\n                    __impl.argc(args, {});\n                    const result = __impl.sync(h{slot}({args}), {});\n", method.input_count, quote(&label)
@@ -1497,6 +1456,17 @@ fn project_validated(
                 .join(", ")
         )
     };
+    if plan.methods.iter().any(|method| {
+        method
+            .parameters
+            .iter()
+            .any(|p| p.direction == ParamDirection::In && managed_array(&p.typ))
+    }) {
+        bindings.push("        __impl.reqArrays(DynWinRtValue);".into());
+    }
+    if plan.methods.iter().any(writes_struct_inputs) {
+        bindings.push("        __impl.reqStructs(DynWinRtStruct);".into());
+    }
     if !plan.delegates.is_empty() {
         bindings.push("        if (typeof DynWinRtValue.prototype.invokeDelegate !== 'function') throw new TypeError('this interface requires WinRT delegate invocation support in the runtime');".into());
     }
@@ -1643,7 +1613,6 @@ pub(crate) fn project_overridable_interface(
     let base_getter = format!("__getBase_{}", iface.name);
     let base_cache = format!("__base_{}", iface.name);
     let with_base_cast = super::signature::ref_marker("withBaseCast");
-    let without_scope = super::signature::ref_marker("withoutProjectedLifetimeScope");
     let impl_ref = ref_marker("impl");
     let sync_fn = ref_marker("ovrSync");
 
@@ -1691,39 +1660,8 @@ pub(crate) fn project_overridable_interface(
         base_slots.push(format!("    {slot}: {sig_expr}.bindSlot({slot}),"));
 
         // --- Reverse dispatch (native -> JS override) ---
-        let mut owned_inputs = Vec::new();
-        let mut array_inputs = Vec::new();
-        let reverse_inputs = method
-            .parameters
-            .iter()
-            .filter_map(|parameter| {
-                parameter.input_index.map(|index| {
-                    let raw = format!("args[{index}]");
-                    if parameter.direction == ParamDirection::OutFill {
-                        format!("{raw}.toNumber()")
-                    } else {
-                        if managed_array(&parameter.typ) {
-                            array_inputs.push(index);
-                        } else if parameter.typ.carries_references() {
-                            owned_inputs.push(index);
-                        }
-                        projector.read_owned(&parameter.typ, &raw, ReadSite::CallbackArgument)
-                    }
-                })
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        let target_call = if !owned_inputs.is_empty() || !array_inputs.is_empty() {
-            let projected = project_values(
-                "args",
-                &owned_inputs,
-                &array_inputs,
-                format!("[{reverse_inputs}]"),
-            );
-            format!("target.{method_name}(...{without_scope}(() => {projected}))")
-        } else {
-            format!("target.{method_name}({reverse_inputs})")
-        };
+        let reverse_inputs = projector.callback_arguments(method, false);
+        let target_call = format!("target.{method_name}({reverse_inputs})");
 
         let mut reverse_outputs = Vec::new();
         for (index, (typ, fill)) in method
