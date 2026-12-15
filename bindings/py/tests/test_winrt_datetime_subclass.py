@@ -4,14 +4,36 @@
 """Subclass, fake-__class__, and fold-ambiguity hardening tests for WinRTDateTime."""
 
 from datetime import datetime, timedelta, timezone, tzinfo
+import struct
 
 import pytest
 
-from dynwinrt import WinRTDateTime, WinRTTimeSpan
+from dynwinrt import RoApartment, WinRTDateTime, WinRTTimeSpan, to_winrt_object, unbox_object
 from dynwinrt.dynwinrt import (
     _dynwinrt_datetime_to_ticks,
     _dynwinrt_is_fold_ambiguous,
 )
+
+
+def test_chained_datetime_arithmetic_preserves_ticks():
+    epoch = datetime(1601, 1, 1, tzinfo=timezone.utc)
+    aligned = WinRTDateTime(1) + WinRTTimeSpan(9)
+    plain = epoch + timedelta(microseconds=1)
+    assert isinstance(aligned, datetime)
+    assert aligned == plain and hash(aligned) == hash(plain)
+    assert (aligned + WinRTTimeSpan(1)).universal_time == 11
+    assert (WinRTTimeSpan(1) + (WinRTTimeSpan(9) + WinRTDateTime(1))).universal_time == 11
+    assert ((WinRTDateTime.from_datetime(epoch) + timedelta(0)) + WinRTTimeSpan(1)).universal_time == 1
+    assert ((WinRTDateTime(11) - WinRTTimeSpan(1)) - WinRTTimeSpan(1)).universal_time == 9
+    with RoApartment():
+        assert unbox_object(to_winrt_object(aligned)) == plain
+
+
+def test_data_writer_preserves_chained_datetime_ticks(storage_sdk):
+    with RoApartment(), storage_sdk.DataWriter() as writer:
+        writer.write_date_time(WinRTDateTime(10))
+        writer.write_date_time((WinRTDateTime(1) + WinRTTimeSpan(9)) + WinRTTimeSpan(1))
+        assert struct.unpack(">qq", writer.detach_buffer().to_bytes()) == (10, 11)
 
 
 class _OverriddenDateTime(datetime):

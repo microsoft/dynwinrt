@@ -1971,10 +1971,20 @@ impl AsyncOperation {
                     terminal_future,
                     result_box,
                 } => {
-                    return Ok((
-                        terminal_future.clone_ref(py).into_bound(py),
-                        result_box.clone_ref(py).into_bound(py),
-                    ));
+                    let terminal_future = terminal_future.clone_ref(py).into_bound(py);
+                    let result_box = result_box.clone_ref(py).into_bound(py);
+                    drop(state);
+                    if result_box.len()? == 0 {
+                        let running_loop =
+                            py.import("asyncio")?.call_method0("get_running_loop")?;
+                        let future_loop = terminal_future.call_method0("get_loop")?;
+                        if !running_loop.is(&future_loop) {
+                            return Err(PyRuntimeError::new_err(
+                                "Task got Future attached to a different loop",
+                            ));
+                        }
+                    }
+                    return Ok((terminal_future, result_box));
                 }
                 ExecutionState::Blocking => {
                     return Err(PyRuntimeError::new_err(
