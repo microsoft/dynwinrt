@@ -85,16 +85,18 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
     // Isolate native process teardown: an assertion before exit cannot catch a late crash.
     for mode in ["0", "1"] {
         for format in ["cjs", "esm"] {
-            let result = Command::new("node")
-                .current_dir(root)
-                .args(["test.cjs", "reverseOutputs", mode, format])
-                .output()
-                .expect("run callback output teardown child");
-            assert_eq!(
-                result.status.code(),
-                Some(0),
-                "reverseOutputs({mode}, {format}): {result:?}"
-            );
+            for scenario in ["reverseOutputs", "managedFields", "asyncField"] {
+                let result = Command::new("node")
+                    .current_dir(root)
+                    .args(["test.cjs", scenario, mode, format])
+                    .output()
+                    .expect("run callback output teardown child");
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{scenario}({mode}, {format}): {result:?}"
+                );
+            }
         }
         let result = Command::new("node")
             .current_dir(root)

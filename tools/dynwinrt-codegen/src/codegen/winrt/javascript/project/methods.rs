@@ -571,6 +571,13 @@ fn project_multi_output(
         .map(|(index, typ)| {
             if let TypeMeta::Array(inner) = typ {
                 let limit = (fill == Some(*index)).then_some("count");
+                if let Some(unpack) = super::super::structs::managed_unpacker(context, inner) {
+                    let limit = limit.map_or(String::new(), |n| format!(", {n}"));
+                    return format!(
+                        "(v, take, count, own) => {}(take(), v => {unpack}(v, own){limit})",
+                        ref_marker("projectOwnedArrayValue")
+                    );
+                }
                 let converted = project_array_output(
                     context,
                     "take()",
@@ -581,6 +588,9 @@ fn project_multi_output(
                     limit,
                 );
                 return format!("(v, take, count) => {converted}");
+            }
+            if let Some(unpack) = super::super::structs::managed_unpacker(context, typ) {
+                return format!("(v, take, count, own) => {unpack}(v, own)");
             }
             if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs)
             {

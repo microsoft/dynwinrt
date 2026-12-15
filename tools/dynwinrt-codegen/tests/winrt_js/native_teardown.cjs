@@ -70,13 +70,97 @@ function callerBox(type, number) {
   }
 }
 
+const handlers = overrides => new Proxy(overrides, {
+  getOwnPropertyDescriptor(target, key) {
+    return Object.getOwnPropertyDescriptor(target, key) ?? { configurable: true, value: assert.fail };
+  },
+});
+
 const scenarios = {
-  reverseOutputs() {
-    const handlers = overrides => new Proxy(overrides, {
-      getOwnPropertyDescriptor(target, key) {
-        return Object.getOwnPropertyDescriptor(target, key) ?? { configurable: true, value: assert.fail };
-      },
+  managedFields() {
+    const { DynWinRtInterfacePlan, DynWinRtImplementation, DynWinRtMethodSig: Sig, WinGuid } = runtime;
+    const guid = text => WinGuid.parse(text);
+    const ref = Type.parameterized(guid('61c17706-2d65-11e0-9ae8-d48564015472'), [Type.u32()]);
+    const plan = DynWinRtInterfacePlan.create('Tests.IThrowingCount', Type.interface(ref.iid()), [
+      { name: 'get_Value', vtableIndex: 6, signature: new Sig().addOut(Type.u32()) },
+    ], [guid('4bd682dd-7554-40e9-9a9b-82654ede7e62')]);
+    const property = g.IPropertyValue.implementation(handlers({}));
+    const counter = DynWinRtImplementation.create([plan, property.plan], (index, slot) => {
+      assert.equal(index, 0);
+      assert.equal(slot, 6);
+      throw Error('count failed');
     });
+    const raw = counter.toValue();
+    const broken = raw.cast(ref.iid());
+    raw.release();
+    const uri = g.Uri.createUri('https://example.com/');
+    const good = { peer: uri._obj, count: 7, label: 'ok' };
+    const bad = { ...good, count: broken };
+    const owner = g.IOutputs.implement(handlers({
+      readCell: () => bad,
+      readNested: () => ({ cell: good, count: broken }),
+      readCells: () => [good, bad],
+      readPair: () => ({ first: good, result: bad }),
+      readBatch: () => ({ items: [good], result: bad }),
+    }));
+    const reads = capture(Struct.prototype, 'getObject');
+    try {
+      for (const [method, peers] of [
+        ['readCell', 1], ['readNested', 1], ['readCells', 2], ['readPair', 2], ['readBatch', 2],
+      ]) {
+        assert.throws(() => owner.value[method]());
+        assert.match(counter.takeError(), /count failed/, method);
+        const fields = reads.splice(0).filter(call => call.args[0] === 0);
+        assert.equal(fields.length, peers, method);
+        for (const field of fields) released(field.result);
+      }
+      const packed = g.packCell(good);
+      const input = packed.toValue();
+      packed.release();
+      const first = g.unpackCell(input);
+      const second = g.unpackCell(input);
+      input.release();
+      first.peer.release();
+      assert.ok(sameWinrtObject(second.peer, uri));
+      second.peer.release();
+      assert.equal(second.count, 7);
+    } finally {
+      owner.dispose();
+      broken.release();
+      counter.dispose();
+      releaseProjected(uri);
+    }
+  },
+  asyncField() {
+    const { WinGuid, DynWinRtMethodSig: Sig } = runtime;
+    const file = Type.runtimeClass('Windows.Storage.StorageFile',
+      Type.interface(WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')));
+    const iid = WinGuid.parse('5984c710-daf2-43c8-8bb4-a4d3eacfd03f');
+    const getFile = Type.registerInterface('IStorageFileStatics', iid)
+      .addMethod('GetFileFromPathAsync', new Sig().addIn(Type.hstring()).addOut(Type.iAsyncOperation(file)))
+      .method(6);
+    const factory = Value.activationFactory('Windows.Storage.StorageFile');
+    const statics = factory.cast(iid);
+    const path = Value.hstring(process.execPath);
+    const job = getFile.invoke(statics, [path]);
+    const owner = g.IOutputs.implement(handlers({ readTicket: () => ({ job, stamp: 17 }) }));
+    const reads = capture(Value.prototype, 'asStruct');
+    try {
+      const ticket = owner.value.readTicket();
+      assert.equal(ticket.stamp, 17);
+      assert.equal(reads.length, 1);
+      released(reads[0].receiver);
+      assert.ok(!ticket.job.isNull());
+      ticket.job.release();
+    } finally {
+      owner.dispose();
+      job.release();
+      path.release();
+      statics.release();
+      factory.release();
+    }
+  },
+  reverseOutputs() {
     const box = callerBox('u32', 9);
     const uri = g.Uri.createUri('https://example.com/');
     let occurrences = 7;
@@ -84,7 +168,11 @@ const scenarios = {
     const property = g.IPropertyValue.implement(handlers({ getInspectableArray: () => [uri] }));
     const batch = () => [box, 7, null];
     const holder = () => ({ number: 7 });
-    const outputs = { batch, holder, fill: batch, receive: batch, pair: () => ({ number: 7, result: uri }) };
+    const outputs = {
+      batch, holder, fill: batch, receive: batch, pair: () => ({ number: 7, result: uri }),
+      readCell: assert.fail, readNested: assert.fail, readCells: assert.fail,
+      readTicket: assert.fail, readPair: assert.fail, readBatch: assert.fail,
+    };
     const owner = g.IOutputs.implement(outputs);
     try {
       assert.equal(recurrence.value.occurrences, 7);

@@ -334,7 +334,7 @@ fn type_contains_ireference_input(typ: &TypeMeta) -> bool {
 }
 
 // Packing an aggregate copies even borrowed interface fields into owning storage.
-fn contains_com_storage(typ: &TypeMeta) -> bool {
+pub(super) fn contains_com_storage(typ: &TypeMeta) -> bool {
     match typ {
         TypeMeta::Array(inner) => contains_com_storage(inner),
         TypeMeta::Struct { fields, .. } => fields.iter().any(|f| contains_com_storage(&f.typ)),
@@ -343,7 +343,7 @@ fn contains_com_storage(typ: &TypeMeta) -> bool {
         | TypeMeta::Object
         | TypeMeta::RuntimeClass { .. }
         | TypeMeta::Parameterized { .. } => true,
-        _ => false,
+        _ => typ.is_async(),
     }
 }
 
@@ -1264,14 +1264,18 @@ pub(crate) fn convert_array_return(
         TypeMeta::String => "toStringVec",
         TypeMeta::Struct { name, .. } if name == "HResult" => "toI32Vec",
         _ => {
-            let value = if context.delegate_name(inner).is_some() {
-                "v.isNull() ? null : v".into()
+            let reader = if let Some(unpack) = super::structs::managed_unpacker(context, inner) {
+                format!("(v, i, own) => {unpack}(v, own)")
+            } else if context.delegate_name(inner).is_some() {
+                "v => v.isNull() ? null : v".into()
             } else {
-                convert_return_borrowed(context, "v", Some(inner), known_types, deferred)
+                let value =
+                    convert_return_borrowed(context, "v", Some(inner), known_types, deferred);
+                format!("v => {value}")
             };
             let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
             return format!(
-                "{}({raw}, v => {value}{limit})",
+                "{}({raw}, {reader}{limit})",
                 ref_marker("projectOwnedArrayValue")
             );
         }

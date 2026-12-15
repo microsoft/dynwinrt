@@ -9,7 +9,9 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
-use super::signature::{normalize_unsigned_flags, ref_marker, wrap_owned_arg};
+use super::signature::{
+    contains_com_storage, normalize_unsigned_flags, ref_marker, wrap_owned_arg,
+};
 
 pub(crate) fn struct_pack_expr(context: &JavaScriptProjectionContext, name: &str) -> String {
     if context.has_standalone_struct(name) {
@@ -24,6 +26,19 @@ pub(crate) fn struct_unpack_expr(context: &JavaScriptProjectionContext, name: &s
         ref_marker(&format!("unpack{name}"))
     } else {
         format!("_unpack{name}")
+    }
+}
+
+pub(super) fn managed_unpacker(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+) -> Option<String> {
+    if let TypeMeta::Struct { name, .. } = typ
+        && contains_com_storage(typ)
+    {
+        Some(struct_unpack_expr(context, name))
+    } else {
+        None
     }
 }
 
@@ -123,11 +138,16 @@ pub(crate) fn struct_field_getter(
         TypeMeta::Struct { name, .. } if name == "HResult" => format!("s.getI32({})", index),
         TypeMeta::Struct { name, .. } => {
             let unpack = struct_unpack_expr(context, name);
+            let parent = if contains_com_storage(typ) {
+                ", _own"
+            } else {
+                ""
+            };
             format!(
-                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return {unpack}(_nv); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
+                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return {unpack}(_nv{parent}); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
             )
         }
-        _ => format!("s.getObject({})", index), // IReference<T> etc.
+        _ => format!("_own(s.getObject({index}))"),
     }
 }
 

@@ -893,6 +893,43 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
             | TypeAttributes::SequentialLayout,
     );
     file.Field("Number", &optional, FieldAttributes::Public);
+    let cell = Type::named("Tests.Callbacks", "Cell");
+    let cells = Type::Array(Box::new(cell.clone()));
+    let nested = Type::named("Tests.Callbacks", "NestedCell");
+    let ticket = Type::named("Tests.Callbacks", "Ticket");
+    let job = closed(
+        "Windows.Foundation",
+        "IAsyncOperation`1",
+        Type::named("Windows.Storage", "StorageFile"),
+    );
+    for (name, fields) in [
+        (
+            "Cell",
+            vec![
+                ("Peer", Type::Object),
+                ("Count", optional.clone()),
+                ("Label", Type::String),
+            ],
+        ),
+        (
+            "NestedCell",
+            vec![("Cell", cell.clone()), ("Count", optional.clone())],
+        ),
+        ("Ticket", vec![("Job", job), ("Stamp", Type::U32)]),
+    ] {
+        file.TypeDef(
+            "Tests.Callbacks",
+            name,
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public
+                | TypeAttributes::Sealed
+                | TypeAttributes::WindowsRuntime
+                | TypeAttributes::SequentialLayout,
+        );
+        for (field, typ) in fields {
+            file.Field(field, &typ, FieldAttributes::Public);
+        }
+    }
     let boxed_args = vec![
         ("value", boxed.clone(), ParamAttributes::In),
         ("values", Type::Array(Box::new(boxed)), ParamAttributes::In),
@@ -1228,6 +1265,16 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
             "Receive",
             Type::Void,
             vec![("items", Type::ArrayRef(Box::new(optional)))],
+        ),
+        ("ReadCell", cell.clone(), vec![]),
+        ("ReadNested", nested, vec![]),
+        ("ReadCells", cells, vec![]),
+        ("ReadTicket", ticket, vec![]),
+        ("ReadPair", cell.clone(), vec![("first", cell.clone())]),
+        (
+            "ReadBatch",
+            cell.clone(),
+            vec![("items", Type::ArrayRef(Box::new(cell)))],
         ),
     ] {
         file.MethodDef(

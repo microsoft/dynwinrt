@@ -778,6 +778,12 @@ arrays contain `T | null`, never an `IReference_*` wrapper.
 The same projection applies when `IReference<T>` appears inside a WinRT struct;
 packing boxes the field automatically and unpacking returns the native value.
 
+Generated `unpack*` helpers borrow their input. Returned object fields own
+independent handles. If a later field, array element, or output slot fails to
+convert, the projection releases the handles acquired for the unpublished
+result in reverse order. Generated method calls also release their temporary
+struct carriers, including those containing async operations.
+
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
 both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts
 a Node.js `Buffer` or `Uint8Array` (including subarrays and cross-realm
