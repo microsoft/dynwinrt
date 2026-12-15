@@ -1087,7 +1087,7 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         build_file_body(file, false, &helper_aliases)
     };
     let body_markers = collect_ref_markers(&raw_body);
-    let resolved_body = resolve_ref_markers(&raw_body, &std::collections::HashSet::new());
+    let resolved_body = resolve_ref_markers(&raw_body, &std::collections::HashMap::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     let mut out = String::new();
@@ -1183,7 +1183,7 @@ fn render_esm(file: &ProjectedFile) -> String {
     let helper_aliases = HelperAliasMap::for_file(file);
     let body = build_file_body(file, true, &helper_aliases);
     let body_markers = collect_ref_markers(&body);
-    let resolved_body = resolve_ref_markers(&body, &std::collections::HashSet::new());
+    let resolved_body = resolve_ref_markers(&body, &std::collections::HashMap::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
@@ -1270,7 +1270,7 @@ fn render_esm(file: &ProjectedFile) -> String {
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
     let body = build_delegate_body(file);
     let body_markers = collect_ref_markers(&body);
-    let resolved_body = resolve_ref_markers(&body, &std::collections::HashSet::new());
+    let resolved_body = resolve_ref_markers(&body, &std::collections::HashMap::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     // Import — deduplicate, skip dts_only, and prune unreferenced sibling imports

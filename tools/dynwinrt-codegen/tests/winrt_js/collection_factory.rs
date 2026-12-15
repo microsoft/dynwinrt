@@ -104,16 +104,12 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     {
         let (js, _) = project_factory(VECTOR, vec![TypeMeta::Object]);
         assert!(
-            js.contains(
-                "_items.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, i, _own))"
-            ),
+            js.contains("_items.push(__rt.boxOwnedObject(toWinrtObject, DynWinRtValue, i, _own))"),
             "{js}"
         );
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, TypeMeta::Object]);
         assert!(
-            js.contains(
-                "_values.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, v, _own))"
-            ),
+            js.contains("_values.push(__rt.boxOwnedObject(toWinrtObject, DynWinRtValue, v, _own))"),
             "{js}"
         );
     }
