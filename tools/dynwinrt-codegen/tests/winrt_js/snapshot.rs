@@ -625,8 +625,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         dw_code
     );
     assert!(
-        dw_code.contains("__get_awaitAbortableAsync"),
-        "Expected `__get_awaitAbortableAsync` helper call in DataWriter.js"
+        dw_code.contains("__rt.awaitAbortableAsync"),
+        "Expected `__rt.awaitAbortableAsync` helper call in DataWriter.js"
     );
     let lifetime_js = dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS;
     assert!(
@@ -708,8 +708,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         "Expected `getStringAsync(uri, signal)` in HttpClient.js"
     );
     assert!(
-        hc_code.contains("__get_createProgressAsync"),
-        "Expected `__get_createProgressAsync` helper call in HttpClient.js"
+        hc_code.contains("__rt.createProgressAsync"),
+        "Expected `__rt.createProgressAsync` helper call in HttpClient.js"
     );
     assert!(
         lifetime_js.contains("cancel(options) {"),
@@ -909,7 +909,7 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let uri_code = render_js::render(&uri_projected);
     assert!(
-        uri_code.contains("toString() { const _v = IStringable.from(this._obj); try { return _v.toString(); } finally { (__get_releaseProjected())(_v); } }"),
+        uri_code.contains("toString() { const _v = IStringable.from(this._obj); try { return _v.toString(); } finally { __rt.releaseProjected(_v); } }"),
         "Expected auto-generated toString() with deterministic release in Uri.js:\n{uri_code}"
     );
     assert!(

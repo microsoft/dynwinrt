@@ -1834,7 +1834,7 @@ for (const prop of ['ownId', 'alpha', 'beta', 'gamma', 'delta']) {
 }
 
 #[test]
-fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
+fn consumer_class_named_cjs_lifetime_binding_avoids_duplicate_declaration() {
     let tmp = support::TempDir::new("bundle-dedup-getter-collision");
     let winmd = tmp.path().join("GetterCollision.winmd");
 
@@ -1905,9 +1905,7 @@ fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
     );
     file.Param("code", 1, ParamAttributes::In);
 
-    // Consumer class named `__get__dwrt_ev` that imports sibling `ev` AND uses an event
-    // (causing `lifetime.js`'s `ev` to alias to `_dwrt_ev`, whose default CJS getter
-    // `__get__dwrt_ev` would collide with `class __get__dwrt_ev` without reservation!)
+    // Both the module binding and the lifetime helper `ev` need aliases.
     let ic = file.TypeDef(
         ns,
         "IGetterConsumer",
@@ -1949,7 +1947,7 @@ fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
     file.Param("token", 1, ParamAttributes::In);
     let c_cls = file.TypeDef(
         ns,
-        "__get__dwrt_ev",
+        "__rt",
         writer::TypeDefOrRef::TypeRef(obj_ref),
         TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
     );
@@ -1972,16 +1970,16 @@ fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
         String::from_utf8_lossy(&run.stderr)
     );
 
-    let js_path = out.join("contoso/getter-collision/__get__dwrt_ev.js");
+    let js_path = out.join("contoso/getter-collision/__rt.js");
     let src = fs::read_to_string(&js_path).unwrap();
     assert!(!src.contains("__DWRT_REF__"), "{src}");
     assert!(
-        !src.contains("const __get__dwrt_ev ="),
-        "must not redeclare __get__dwrt_ev:\n{src}"
+        src.contains("const __rt1 = require('../../lifetime.js');"),
+        "{src}"
     );
     assert!(
-        src.contains("const __get__dwrt_ev1 ="),
-        "expected non-colliding CJS getter __get__dwrt_ev1:\n{src}"
+        src.contains("__rt1.ev.") && src.contains("(__get_ev())"),
+        "{src}"
     );
 
     let check = Command::new("node")
@@ -2000,9 +1998,9 @@ fn consumer_class_named_cjs_getter_avoids_duplicate_declaration() {
         .args([
             "-e",
             "const assert = require('node:assert/strict'); \
-             const { __get__dwrt_ev } = require('./contoso/getter-collision/__get__dwrt_ev.js'); \
-             assert.equal(typeof __get__dwrt_ev, 'function'); \
-             assert.equal(typeof __get__dwrt_ev.prototype.onChanged, 'function');",
+             const { __rt } = require('./contoso/getter-collision/__rt.js'); \
+             assert.equal(typeof __rt, 'function'); \
+             assert.equal(typeof __rt.prototype.onChanged, 'function');",
         ])
         .current_dir(&out)
         .output()

@@ -274,7 +274,9 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
             "def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]) -> IContract: ..."
         )
     );
-    assert!(js.contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"));
+    assert!(js.contains(
+        "__rt.impl.fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"
+    ));
     assert!(js_lifetime.contains("const value = owner.toValue();"));
     assert!(js_lifetime.contains("return iface.from(value);\n} finally {\nvalue.release();"));
     assert!(
@@ -373,7 +375,7 @@ fn implementation_invalid_contracts_keep_outbound_generation_and_reject_factorie
         assert!(js.contains("class IContract") && py.contains("class IContract"));
         assert!(dts.contains("handlers: never") && !pyi.contains("def implement("));
         assert!(
-            !js.contains("(__get_impl()).implement(")
+            !js.contains("__rt.impl.implement(")
                 && !py.contains("DynWinRTImplementationHandle._create")
         );
     }
@@ -397,7 +399,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         assert_eq!(iface.methods[0].vtable_index, 6);
         let [js, dts, py, pyi] = generated(iface);
         assert!(
-            js.contains("(__get_impl()).implement(")
+            js.contains("__rt.impl.implement(")
                 && py.contains("_ImplementableInterfaceBase")
                 && py.contains("_dynwinrt_impl_spec ="),
             "{js}\n{py}"
@@ -441,7 +443,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     }));
     let [js, _, py, _] = generated(&reader);
     assert!(
-        js.contains("addOutFill") && js.contains("(__get_impl()).implement("),
+        js.contains("addOutFill") && js.contains("__rt.impl.implement("),
         "{js}"
     );
     assert!(
@@ -453,9 +455,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         .find(|iface| iface.name == "IPropertyValue")
         .unwrap();
     let [js, _, py, _] = generated(properties);
-    assert!(
-        js.contains("DynWinRtArray.fromObjectValues") && js.contains("(__get_impl()).implement(")
-    );
+    assert!(js.contains("DynWinRtArray.fromObjectValues") && js.contains("__rt.impl.implement("));
     assert!(
         py.contains("DynWinRTArray.from_object_values")
             && py.contains("_ImplementableInterfaceBase")
@@ -472,7 +472,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
                 .any(|param| param.direction == ParamDirection::Out)
     }));
     let [js, dts, py, pyi] = generated(&transform);
-    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
+    assert!(js.contains("__rt.impl.implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
     let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams").unwrap();
     let random_access = streams
@@ -495,7 +495,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
             .any(|method| method.name == "ReadAsync" || method.name == "WriteAsync")
     );
     let [js, dts, py, pyi] = generated(random_access);
-    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
+    assert!(js.contains("__rt.impl.implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("Required QI views") && pyi.contains("Required QI views"));
     for iid in [
         "905a0fe2-bc53-11df-8c49-001e4fc686da",
@@ -1181,11 +1181,9 @@ fn implementation_cli_emits_background_instance_public_views() {
     }
     std::fs::remove_dir_all(&scratch).unwrap();
     assert!(artifacts[0].0.contains("static fromImplementation(owner)"));
-    assert!(
-        artifacts[0]
-            .0
-            .contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);")
-    );
+    assert!(artifacts[0].0.contains(
+        "__rt.impl.fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"
+    ));
     assert!(
         javascript::lifetime::LIFETIME_MODULE_JS
             .contains("return iface.from(value);\n} finally {\nvalue.release();")

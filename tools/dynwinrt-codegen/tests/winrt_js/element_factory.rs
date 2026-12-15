@@ -258,6 +258,9 @@ fn element_factory_projects_js_callback_constructor() {
     let pyi = common::generate_interface_stub(&interface, &known_types, &HashSet::new());
 
     assert!(js.contains("DynWinRtElementFactory.create"));
+    assert!(js.contains("const __rt = require('./lifetime.js');"));
+    assert!(!js.contains("__load_lifetime"));
+    assert!(esm_js.contains("from './lifetime.js';") && !esm_js.contains("const __rt ="));
     assert!(js.contains("const elements = new Map()"));
     assert!(
         js.contains("DynWinRtElementFactory.create((__get_IID_UIElement()),"),
