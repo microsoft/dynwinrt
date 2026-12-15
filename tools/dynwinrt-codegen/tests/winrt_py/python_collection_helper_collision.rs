@@ -98,11 +98,11 @@ fn default_attribute(file: &mut writer::File, implementation: writer::InterfaceI
     );
 }
 
-fn collection_class(file: &mut writer::File, namespace: &str, interface: Type) {
+fn collection_class(file: &mut writer::File, namespace: &str, name: &str, interface: Type) {
     let object = file.TypeRef("System", "Object");
     let class = file.TypeDef(
         namespace,
-        COLLIDING,
+        name,
         writer::TypeDefOrRef::TypeRef(object),
         TypeAttributes::Public | TypeAttributes::Sealed | TypeAttributes::WindowsRuntime,
     );
@@ -115,11 +115,13 @@ fn collision_metadata(path: &Path) {
     collection_class(
         &mut file,
         "Audit.Vector",
+        COLLIDING,
         closed(COLLECTIONS, "IVector`1", vec![Type::Object]),
     );
     collection_class(
         &mut file,
         "Audit.Map",
+        COLLIDING,
         closed(COLLECTIONS, "IMap`2", vec![Type::Object, Type::Object]),
     );
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -576,6 +578,98 @@ fn assert_incremental_parity(
             "incremental helper surface drift: {}",
             file.to_string_lossy()
         );
+    }
+}
+
+#[test]
+fn string_result_helper_yields_to_map_and_vector_class_names() {
+    let Some(windows_winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let custom = fixture.0.join("Strings.winmd");
+    let mut file = writer::File::new("StringHelperCollision");
+    for (namespace, interface, args) in [
+        ("Audit.Vector", "IVector`1", vec![Type::String]),
+        ("Audit.Map", "IMap`2", vec![Type::String, Type::String]),
+    ] {
+        collection_class(
+            &mut file,
+            namespace,
+            "_dynwinrt_string",
+            closed(COLLECTIONS, interface, args),
+        );
+    }
+    fs::write(&custom, file.into_stream()).unwrap();
+    let available = runtime_available();
+    for mode in ["typed", "no_pyi"] {
+        let root = fixture.0.join(mode);
+        let package = root.join("pyviews");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+        command
+            .args(["generate", "--winmd"])
+            .arg(&custom)
+            .arg("--ref")
+            .arg(&windows_winmd)
+            .arg("--output")
+            .arg(&package)
+            .args([
+                "--lang",
+                "py",
+                "--class-name",
+                "Audit.Vector._dynwinrt_string,Audit.Map._dynwinrt_string",
+            ]);
+        if mode == "no_pyi" {
+            command.arg("--no-pyi");
+        }
+        success(command.output().unwrap());
+        let mut imports = String::new();
+        for (namespace, alias) in [("Audit.Vector", "Vector"), ("Audit.Map", "Map")] {
+            let class = meta::parse_class(
+                &metadata_set(&custom, &windows_winmd),
+                namespace,
+                "_dynwinrt_string",
+            )
+            .unwrap()
+            .unwrap();
+            let module = projection_context(std::slice::from_ref(&class), true)
+                .implementation_module(&class_identity(&class));
+            let source = fs::read_to_string(
+                common::python_fixture_package(&package).join(format!("{module}.py")),
+            )
+            .unwrap();
+            assert!(
+                source.contains("_dynwinrt_string as _dynwinrt_string_2"),
+                "{source}"
+            );
+            imports.push_str(&format!(
+                "from pyviews.{module} import _dynwinrt_string as {alias}\n"
+            ));
+        }
+        if available {
+            success(
+                Command::new(python())
+                    .args([
+                        "-B",
+                        "-c",
+                        &format!(
+                            r#"{imports}
+import dynwinrt as dw
+with dw.RoApartment(1), dw.projected_lifetime_scope():
+    t = dw.DynWinRTType.hstring()
+    box = dw.DynWinRTValue.from_hstring
+    vector = Vector._from_native(dw.DynWinRTValue.create_vector([box('hello')], t))
+    mapping = Map._from_native(dw.DynWinRTValue.create_map([box('key')], [box('hello')], t, t))
+    assert vector.get_at(0) == mapping.lookup('key') == 'hello'
+"#
+                        ),
+                    ])
+                    .current_dir(&root)
+                    .env("PYTHONPATH", common::python_fixture_search_path(&root))
+                    .output()
+                    .unwrap(),
+            );
+        }
     }
 }
 

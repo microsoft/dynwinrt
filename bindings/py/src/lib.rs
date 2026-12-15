@@ -93,7 +93,9 @@ from collections.abc import (
     Iterable as _Iterable,
     Iterator as _Iterator,
     ItemsView as _ItemsView,
+    KeysView as _KeysView,
     Mapping as _Mapping,
+    MappingView as _MappingView,
     MutableMapping as _MutableMapping,
     MutableSequence as _MutableSequence,
     Sequence as _Sequence,
@@ -104,7 +106,8 @@ from contextvars import ContextVar as _ContextVar, copy_context as _copy_context
 from enum import IntEnum as _IntEnum
 from operator import index as _index
 from threading import current_thread as _thread_current_thread
-from types import TracebackType as _TracebackType
+from sys import modules as _sys_modules
+from types import MappingProxyType as _MappingProxyType, TracebackType as _TracebackType
 from typing import Any as _Any, Awaitable as _Awaitable, Callable as _Callable
 from typing import Protocol as _Protocol, TypeVar as _TypeVar
 from uuid import UUID as _UUID
@@ -1521,6 +1524,51 @@ class _WinRTMappingMixin(_Mapping):
     def values(self):
         return _WinRTValuesView(self)
 
+def _dynwinrt_update_may_alias(target, source):
+    if not isinstance(source, _WinRTMappingMixin):
+        return False
+    # GetView can have a distinct IUnknown but still expire on writes to its
+    # backing map. IMapView has no API to query that map's identity.
+    if not isinstance(source, _MutableMapping):
+        return True
+    return _dynwinrt_native_collection(source).identity_raw() == _dynwinrt_native_collection(target).identity_raw()
+
+def _dynwinrt_unmodified_pairs(other, source, keys):
+    if other is source:
+        return True
+    if type(other) in (_ItemsView, _WinRTItemsView):
+        return other._mapping is source
+    if type(other) is _MappingProxyType and type(keys) is _KeysView:
+        items = other.items()
+        return type(items) in (_ItemsView, _WinRTItemsView) and items._mapping is source
+    return False
+
+def _dynwinrt_update_source(target, other, *, preflight=False, raw_objects=False):
+    values = _sys_modules.get('dynwinrt.values')
+    view_type = getattr(values, 'ObjectValueView', ())
+    keys = None
+    source = other
+    if isinstance(other, _MappingView):
+        source = getattr(other, '_mapping', None)
+    elif isinstance(other, _Mapping) and not isinstance(other, (_WinRTMappingMixin, view_type, dict)):
+        keys = other.keys()
+        source = getattr(keys, '_mapping', other)
+    if isinstance(source, view_type):
+        # A backing map proves possible aliasing, not which pairs a caller
+        # selected or whether it transformed their values.
+        if (raw_objects and type(source) in (view_type, values.MutableObjectValueView)
+                and _dynwinrt_unmodified_pairs(other, source, keys)):
+            other = source.raw.items()
+        source = source.raw
+    if not preflight and not _dynwinrt_update_may_alias(target, source):
+        return other
+    # A write invalidates live WinRT iterators, even when replacing an existing value.
+    if isinstance(other, _Mapping):
+        return [(key, other[key]) for key in other]
+    if hasattr(other, 'keys'):
+        return [(key, other[key]) for key in other.keys()]
+    return list(other)
+
 class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def __setitem__(self, key, value):
         self.insert(key, value)
@@ -1540,12 +1588,10 @@ class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def update(self, other=(), /, **kwargs):
         contract = getattr(type(self), '_dynwinrt_non_null_collection_contract', None)
         native = getattr(self, '_collection_obj', self._obj)
-        if contract is None or not native._matches_runtime_class(*contract):
-            return super().update(other, **kwargs)
-        if hasattr(other, 'keys'):
-            entries = [(key, other[key]) for key in other.keys()]
-        else:
-            entries = list(other)
+        preflight = contract is not None and native._matches_runtime_class(*contract)
+        entries = _dynwinrt_update_source(self, other, preflight=preflight)
+        if not preflight:
+            return super().update(entries, **kwargs)
         entries.extend(kwargs.items())
         for key, _ in entries:
             if key is None:
