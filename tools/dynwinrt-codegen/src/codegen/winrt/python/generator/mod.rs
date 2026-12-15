@@ -239,7 +239,7 @@ fn filtered_runtime_imports(
         context.support_symbol_import(PythonSupportSymbol::AsInterface),
         "_dynwinrt_cache_projected".into(),
         "_dynwinrt_projected_from_native".into(),
-        "_dynwinrt_string".into(),
+        context.support_symbol_import(PythonSupportSymbol::StringResult),
         "_dynwinrt_symbol".into(),
         "_dynwinrt_track_projected".into(),
         "_dynwinrt_uuid".into(),

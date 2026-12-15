@@ -35,6 +35,7 @@ pub(crate) enum PythonSupportSymbol {
     CanBoxObject,
     ReleaseTemps,
     CollectionItem,
+    StringResult,
     BoxObject,
     PropertyType,
     CanCast,
@@ -81,6 +82,7 @@ impl PythonSupportSymbol {
             Self::CanBoxObject => "_dynwinrt_can_box_object",
             Self::ReleaseTemps => "_dynwinrt_release_temps",
             Self::CollectionItem => "_dynwinrt_collection_item",
+            Self::StringResult => "_dynwinrt_string",
             Self::BoxObject => "_dynwinrt_to_winrt_object",
             Self::PropertyType => "_dynwinrt_property_type",
             Self::CanCast => "_dynwinrt_can_cast",
@@ -1215,6 +1217,7 @@ impl PythonProjectionContext {
             PythonSupportSymbol::CanBoxObject,
             PythonSupportSymbol::ReleaseTemps,
             PythonSupportSymbol::CollectionItem,
+            PythonSupportSymbol::StringResult,
             PythonSupportSymbol::BoxObject,
             PythonSupportSymbol::PropertyType,
             PythonSupportSymbol::CanCast,
@@ -2006,6 +2009,7 @@ mod tests {
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
             PythonSupportSymbol::CollectionItem,
+            PythonSupportSymbol::StringResult,
             PythonSupportSymbol::BoxObject,
             PythonSupportSymbol::PropertyType,
             PythonSupportSymbol::CanCast,
@@ -2081,6 +2085,7 @@ mod tests {
     #[test]
     fn collection_item_helper_yields_to_visible_roles_without_renaming_metadata() {
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::CollectionItem);
+        assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::StringResult);
     }
 
     #[test]

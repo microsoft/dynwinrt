@@ -882,6 +882,10 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 - Writes store `to_winrt_object(value)` and raise its errors unchanged: a
   plain `int` boxes as `Int32` only, and an empty or mixed list needs a typed
   array or an explicit `property_type`.
+- `view.update(other_view)` and `view.update(other_view.items())` copy the
+  original native boxes, including through a `MappingProxyType` over the view.
+  This preserves box identity and strings that cannot round-trip through
+  Python unboxing. Keyword arguments still use normal write conversion.
 - `view.raw` is the generated map, which keeps returning native
   `DynWinRTValue` objects. Use it to keep a box's COM identity: with
   `preserve_type=True`, a value that is read and written back keeps its

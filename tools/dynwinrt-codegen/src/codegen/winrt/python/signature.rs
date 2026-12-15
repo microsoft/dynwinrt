@@ -1410,7 +1410,10 @@ pub(crate) fn py_convert_return(
         );
     }
     match return_type {
-        Some(TypeMeta::String) => format!("_dynwinrt_string({expr})"),
+        Some(TypeMeta::String) => format!(
+            "{}({expr})",
+            context.support_symbol_reference(PythonSupportSymbol::StringResult)
+        ),
         Some(TypeMeta::Guid) => format!("_dynwinrt_uuid({}.to_guid())", expr),
         Some(TypeMeta::I8 | TypeMeta::U8 | TypeMeta::I16 | TypeMeta::U16 | TypeMeta::I32) => {
             format!("{}.to_number()", expr)

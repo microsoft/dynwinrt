@@ -992,7 +992,8 @@ class MutableObjectValueView(ObjectValueView[_K], MutableMapping[_K, WinRTObject
     def update(self: MutableObjectValueView[str], /, **kwargs: object) -> None: ...
     def update(self, other: Any = (), /, **kwargs: object) -> None:
         mapping_update: Callable[..., None] = MutableMapping.update
-        mapping_update(self, _native._dynwinrt_update_source(self.raw, other), **kwargs)
+        entries = _native._dynwinrt_update_source(self.raw, other, raw_objects=True)
+        mapping_update(self, entries, **kwargs)
 
     # Typeshed's self-typed overload infers "-> None" for a value type that includes None.
     def setdefault(  # type: ignore[override]

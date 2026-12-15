@@ -21,6 +21,7 @@ import http.server
 import sys
 import threading
 import time
+from types import MappingProxyType
 import weakref
 
 import pytest
@@ -116,7 +117,9 @@ def test_projected_string_map_reads_and_updates_preserve_utf16(storage_sdk):
             assert mapping != dict.fromkeys(expected, replacement)
 
         observable = storage_sdk.IObservableMap_String_String.from_value(source._obj)
-        for other in (source, source.items(), alias, alias.items(), observable):
+        for other in (
+            source, source.items(), alias, alias.items(), observable, MappingProxyType(source)
+        ):
             source.update(other)
             assert alias.lookup("a").encode("utf-16-le", "surrogatepass") == b"a\0\0\xd8b\0"
             assert source == expected
@@ -172,6 +175,55 @@ def test_object_maps_snapshot_live_update_sources(storage_sdk, name):
         for source in (mapping, view, view.items(), object_value_view(alias), alias.items()):
             view.update(source)
             assert view == expected
+
+
+@pytest.mark.parametrize("name", ["PropertySet", "ValueSet"])
+def test_object_view_updates_copy_original_boxes(storage_sdk, name):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        mapping = getattr(storage_sdk, name)()
+        strings = ["a\ud800b", "a\ufffdb"]
+        factory = storage_sdk.PropertyValue
+        read = storage_sdk.IPropertyValue.from_value
+        array = factory.create_string_array(strings)
+        boxes = {
+            "a": factory.create_string(strings[0]),
+            "b": factory.create_string(strings[1]),
+            "array": array,
+            "nested": factory.create_inspectable_array([array]),
+        }
+        mapping.update(boxes)
+        view = object_value_view(mapping, preserve_type=True)
+        alias = storage_sdk.IMap_String_Object.from_value(mapping._obj)
+        for source in (
+            view, view.items(), MappingProxyType(view), object_value_view(alias),
+            mapping, mapping.items(), MappingProxyType(mapping),
+        ):
+            view.update(source)
+            for key, box in boxes.items():
+                assert mapping[key].identity_raw() == box.identity_raw()
+        view.update(object_value_view(alias.get_view()))
+        dest = object_value_view(getattr(storage_sdk, name)())
+        dest.update(view.items(), extra="converted")
+        assert dest["extra"] == "converted"
+        for raw in (mapping, dest.raw):
+            assert [read(raw[key]).get_string() for key in ("a", "b")] == strings
+            assert read(raw["array"]).get_string_array() == strings
+            nested = read(raw["nested"]).get_inspectable_array()
+            assert read(nested[0]).get_string_array() == strings
+
+
+def test_object_view_keys_and_values_still_supply_iterable_pairs(storage_sdk):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        source = object_value_view(storage_sdk.PropertySet())
+        source.update(ab="cd")
+        dest = object_value_view(storage_sdk.ValueSet())
+        dest.update(source.keys())
+        dest.update(source.values())
+        assert dest == {"a": "b", "c": "d"}
 
 
 def test_map_update_streams_unrelated_iterables(storage_sdk):
@@ -526,8 +578,8 @@ class TestPropertyValue:
 
         # IPropertyValue getter methods (vtable[6..])
         pv_methods = [
-            ("Type", [], [i32]),                  # [6] PropertyType enum
-            ("IsNumericScalar", [], [bool_t]),     # [7]
+            ("get_Type", [], [i32]),              # [6] PropertyType enum
+            ("get_IsNumericScalar", [], [bool_t]), # [7]
             ("GetUInt8", [], [DynWinRTType.u8_type()]),  # [8]
             ("GetInt16", [], [DynWinRTType.i16_type()]), # [9]
             ("GetUInt16", [], [DynWinRTType.u16_type()]),# [10]
@@ -662,10 +714,10 @@ class TestPropertyValue:
         statics_h, pv_iid, pv_h, factory = self._setup()
         
         pv_int = statics_h["CreateInt32"].invoke(factory, [DynWinRTValue.from_i32(1)])
-        assert pv_h["IsNumericScalar"].get_bool(pv_int.cast(pv_iid)) is False
+        assert pv_h["get_IsNumericScalar"].get_bool(pv_int.cast(pv_iid)) is False
         
         pv_str = statics_h["CreateString"].invoke(factory, [DynWinRTValue.from_hstring("x")])
-        assert pv_h["IsNumericScalar"].get_bool(pv_str.cast(pv_iid)) is False
+        assert pv_h["get_IsNumericScalar"].get_bool(pv_str.cast(pv_iid)) is False
 
 
 # ======================================================================
