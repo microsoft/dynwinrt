@@ -420,6 +420,12 @@ references. Forwarding the original native `args` array to a generated
 `descriptor.dispatch(slot, args)` transfers the original inputs in unchanged
 slots to the projection. Replaced inputs and values in caller-created arrays
 are borrowed, even on failure.
+Return the original `descriptor.dispatch` result array to the native bridge:
+it releases generated boxes and array/struct carriers after copying the outputs,
+including on conversion failure. A direct JS caller instead receives live results
+and must release newly created values. Handles supplied by the handler remain
+caller-owned in both cases.
+
 A callback that rejects an input without retaining it should release
 that `DynWinRtValue`, including on a throwing path. Waiting for garbage collection
 can keep a delegate's event-loop resource alive. Conversely, a value deliberately
@@ -775,6 +781,13 @@ way, including native PassArray arguments. Reads, iteration and returned
 arrays contain `T | null`, never an `IReference_*` wrapper.
 The same projection applies when `IReference<T>` appears inside a WinRT struct;
 packing boxes the field automatically and unpacking returns the native value.
+
+Generated `unpack*` helpers borrow their input. Returned object fields own
+independent handles. If a later field, array element, or output slot fails to
+convert, the projection releases the handles acquired for the unpublished
+result in reverse order, including fields inside `IReference<T>` values.
+Generated method calls also release their temporary
+struct carriers, including those containing async operations.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
 both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts

@@ -3330,15 +3330,25 @@ assert.equal(owner.isClosed, true);
 assert.equal(fixture.innerDrops, 1);
 
 // 3. Self-release inside generated override callback does not UAF!
+let overrideResult;
 class SelfReleasing extends ComposablePanel {{
     measureOverride(availableSize) {{
         releaseProjected(this);
+        // Observe only the reverse result, not the forward trigger's input.
+        const proto = runtime.DynWinRtStruct.prototype;
+        const toValue = proto.toValue;
+        proto.toValue = function () {{
+            proto.toValue = toValue;
+            overrideResult = toValue.call(this);
+            return overrideResult;
+        }};
         return {{ width: availableSize.width + 1, height: availableSize.height + 2 }};
     }}
 }}
 const sr = new SelfReleasing();
 const srOut = sr.triggerMeasure({{ width: 5, height: 6 }});
 assert.deepEqual(srOut, {{ width: 6, height: 8 }});
+assert.throws(() => runtime.sameWinrtObject(overrideResult, null), /released/i);
 assert.equal(fixture.innerDrops, 2);
 
 // 4. Async override method rejected eagerly at construction!

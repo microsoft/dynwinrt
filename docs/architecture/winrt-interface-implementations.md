@@ -256,6 +256,13 @@ notification element types.
 
 ## Value and output ownership
 
+Generated Node implementations, overrides, and result delegates record fresh
+output boxes and carriers at construction, never by comparing them with handler
+values. The shared native output reader runs the result array's non-enumerable
+cleanup hook after capture, even if a later slot fails. JS rolls back incomplete
+results before publication. Direct descriptor calls return live values; nested
+temporaries copied into native containers are released after that copy.
+
 Incoming native interface pointers and HSTRINGs are borrowed. The reverse
 marshaller retains or duplicates them before invoking user code, including
 references in structs and arrays. The callback may retain these managed

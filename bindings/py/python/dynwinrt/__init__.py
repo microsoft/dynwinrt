@@ -5,7 +5,6 @@ import typing as _typing
 
 from . import dynwinrt as dynwinrt
 from .dynwinrt import *
-from . import values as values
 from ._contract import (
     RUNTIME_ABI_VERSION as RUNTIME_ABI_VERSION,
     RUNTIME_CAPABILITIES as RUNTIME_CAPABILITIES,
@@ -17,10 +16,15 @@ from ._winappsdk import (
 )
 
 if _typing.TYPE_CHECKING:
+    from . import values as values
     from ._events import AsyncEventScope as AsyncEventScope
 else:
 
     def __getattr__(name: str) -> object:
+        if name == "values":
+            from importlib import import_module
+
+            return import_module(".values", __name__)
         if name == "AsyncEventScope":
             from ._events import AsyncEventScope
 
@@ -40,4 +44,4 @@ __all__ = [
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | {"values"})

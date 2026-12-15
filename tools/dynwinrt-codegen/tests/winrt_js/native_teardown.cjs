@@ -21,10 +21,11 @@ require.cache[require.resolve('@microsoft/dynwinrt')].exports = {
 };
 
 // Keep native handles reachable until after the call so GC cannot mask missed releases.
-function capture(target, method) {
+function capture(target, method, before) {
   const original = target[method];
   const calls = [];
   function record(...args) {
+    before?.(calls);
     const result = original.apply(this, args);
     calls.push({ args, result, receiver: this });
     return result;
@@ -38,8 +39,7 @@ const arrays = capture(ArrayHandle, 'fromObjectValues');
 const arrayValues = capture(ArrayHandle.prototype, 'toValue');
 const structs = capture(Struct, 'create');
 const structValues = capture(Struct.prototype, 'toValue');
-const g = require('./generated/index.js');
-const { releaseProjected } = g;
+let g, releaseProjected;
 
 function released(value) {
   // Unlike isNull(), this distinguishes a released handle from a live WinRT null.
@@ -71,7 +71,241 @@ function callerBox(type, number) {
   }
 }
 
+const handlers = overrides => new Proxy(overrides, {
+  getOwnPropertyDescriptor(target, key) {
+    return Object.getOwnPropertyDescriptor(target, key) ?? { configurable: true, value: assert.fail };
+  },
+});
+
 const scenarios = {
+  managedFields() {
+    const { DynWinRtInterfacePlan, DynWinRtImplementation, DynWinRtMethodSig: Sig, WinGuid } = runtime;
+    const guid = text => WinGuid.parse(text);
+    const ref = Type.parameterized(guid('61c17706-2d65-11e0-9ae8-d48564015472'), [Type.u32()]);
+    const plan = DynWinRtInterfacePlan.create('Tests.IThrowingCount', Type.interface(ref.iid()), [
+      { name: 'get_Value', vtableIndex: 6, signature: new Sig().addOut(Type.u32()) },
+    ], [guid('4bd682dd-7554-40e9-9a9b-82654ede7e62')]);
+    const property = g.IPropertyValue.implementation(handlers({}));
+    const counter = DynWinRtImplementation.create([plan, property.plan], (index, slot) => {
+      assert.equal(index, 0);
+      assert.equal(slot, 6);
+      throw Error('count failed');
+    });
+    const raw = counter.toValue();
+    const broken = raw.cast(ref.iid());
+    raw.release();
+    const uri = g.Uri.createUri('https://example.com/');
+    const good = { peer: uri._obj, count: 7, label: 'ok' };
+    const bad = { ...good, count: broken };
+    const leaf = { peer: uri._obj };
+    const failing = g.IReference_UInt32.from(broken);
+    let check = failing;
+    const envelope = () => ({ value: leaf, check });
+    const owner = g.IOutputs.implement(handlers({
+      readCell: () => bad,
+      readNested: () => ({ cell: good, count: broken }),
+      readCells: () => [good, bad],
+      readPair: () => ({ first: good, result: bad }),
+      readBatch: () => ({ items: [good], result: bad }),
+      readEnvelope: envelope,
+      readOptionalPair: () => ({ first: leaf, result: check }),
+      readOptionalBatch: () => ({ items: [leaf, null, leaf], result: check }),
+      readLeaf: () => leaf,
+      readLeaves: () => [leaf, null, leaf],
+    }));
+    let failSecondLeaf = false;
+    const reads = capture(Struct.prototype, 'getObject', calls => {
+      if (failSecondLeaf && calls.length === 1) throw Error('second leaf failed');
+    });
+    try {
+      for (const [method, peers] of [
+        ['readCell', 1], ['readNested', 1], ['readCells', 2], ['readPair', 2], ['readBatch', 2],
+        ['readEnvelope', 2], ['readOptionalPair', 1], ['readOptionalBatch', 2],
+      ]) {
+        assert.throws(() => owner.value[method]());
+        assert.match(counter.takeError(), /count failed/, method);
+        const fields = reads.splice(0).filter(call => call.args[0] === 0);
+        assert.equal(fields.length, peers, method);
+        for (const field of fields) released(field.result);
+      }
+      const container = g.packEnvelope(envelope());
+      const source = container.toValue();
+      container.release();
+      try {
+        for (let i = 0; i < 2; ++i) {
+          assert.throws(() => g.unpackEnvelope(source));
+          assert.match(counter.takeError(), /count failed/);
+          const fields = reads.splice(0).filter(call => call.args[0] === 0);
+          assert.equal(fields.length, 2);
+          for (const field of fields) released(field.result);
+        }
+      } finally {
+        source.release();
+      }
+      check = 7;
+      failSecondLeaf = true;
+      assert.throws(() => owner.value.readLeaves(), /second leaf failed/);
+      failSecondLeaf = false;
+      released(reads.pop().result);
+      const standalone = owner.value.readLeaf();
+      const success = g.packEnvelope(envelope());
+      const borrowed = success.toValue();
+      success.release();
+      const unpacked = g.unpackEnvelope(borrowed);
+      borrowed.release();
+      assert.equal(unpacked.check, 7);
+      const result = owner.value.readEnvelope();
+      const [single, pairCheck] = owner.value.readOptionalPair();
+      const [batch, batchCheck] = owner.value.readOptionalBatch();
+      const leaves = owner.value.readLeaves();
+      assert.deepEqual([result.check, pairCheck, batchCheck], [7, 7, 7]);
+      assert.equal(batch[1], null);
+      assert.equal(leaves[1], null);
+      for (const item of [standalone, unpacked.value, result.value, single, batch[0], batch[2], leaves[0], leaves[2]]) {
+        assert.ok(sameWinrtObject(item.peer, uri));
+        item.peer.release();
+      }
+      const packed = g.packCell(good);
+      const input = packed.toValue();
+      packed.release();
+      const first = g.unpackCell(input);
+      const second = g.unpackCell(input);
+      input.release();
+      first.peer.release();
+      assert.ok(sameWinrtObject(second.peer, uri));
+      second.peer.release();
+      assert.equal(second.count, 7);
+    } finally {
+      owner.dispose();
+      releaseProjected(failing);
+      broken.release();
+      counter.dispose();
+      releaseProjected(uri);
+    }
+  },
+  asyncField() {
+    const { WinGuid, DynWinRtMethodSig: Sig } = runtime;
+    const file = Type.runtimeClass('Windows.Storage.StorageFile',
+      Type.interface(WinGuid.parse('fa3f6186-4214-428c-a64c-14c9ac7315ea')));
+    const iid = WinGuid.parse('5984c710-daf2-43c8-8bb4-a4d3eacfd03f');
+    const getFile = Type.registerInterface('IStorageFileStatics', iid)
+      .addMethod('GetFileFromPathAsync', new Sig().addIn(Type.hstring()).addOut(Type.iAsyncOperation(file)))
+      .method(6);
+    const factory = Value.activationFactory('Windows.Storage.StorageFile');
+    const statics = factory.cast(iid);
+    const path = Value.hstring(process.execPath);
+    const job = getFile.invoke(statics, [path]);
+    const owner = g.IOutputs.implement(handlers({ readTicket: () => ({ job, stamp: 17 }) }));
+    const reads = capture(Value.prototype, 'asStruct');
+    try {
+      const ticket = owner.value.readTicket();
+      assert.equal(ticket.stamp, 17);
+      assert.equal(reads.length, 1);
+      released(reads[0].receiver);
+      assert.ok(!ticket.job.isNull());
+      ticket.job.release();
+    } finally {
+      owner.dispose();
+      job.release();
+      path.release();
+      statics.release();
+      factory.release();
+    }
+  },
+  reverseOutputs() {
+    const box = callerBox('u32', 9);
+    const uri = g.Uri.createUri('https://example.com/');
+    let occurrences = 7;
+    const recurrence = g.IAppointmentRecurrence.implement(handlers({ getOccurrences: () => occurrences }));
+    const property = g.IPropertyValue.implement(handlers({ getInspectableArray: () => [uri] }));
+    const batch = () => [box, 7, null];
+    const holder = () => ({ number: 7 });
+    const outputs = {
+      batch, holder, fill: batch, receive: batch, pair: () => ({ number: 7, result: uri }),
+      readCell: assert.fail, readNested: assert.fail, readCells: assert.fail,
+      readTicket: assert.fail, readPair: assert.fail, readBatch: assert.fail,
+      readEnvelope: assert.fail, readOptionalPair: assert.fail, readOptionalBatch: assert.fail,
+      readLeaf: assert.fail, readLeaves: assert.fail,
+    };
+    const owner = g.IOutputs.implement(outputs);
+    try {
+      assert.equal(recurrence.value.occurrences, 7);
+      // Native ESM imports bypass the CommonJS static factory spies.
+      if (process.argv[4] === 'cjs') assert.equal(boxes.length, 1);
+      checkTemps();
+      occurrences = null;
+      assert.equal(recurrence.value.occurrences, null);
+      occurrences = box;
+      assert.equal(recurrence.value.occurrences, 9);
+      const entries = property.value.getInspectableArray();
+      assert.ok(sameWinrtObject(entries[0], uri));
+      releaseProjected(...entries);
+      assert.deepEqual(owner.value.batch(), [9, 7, null]);
+      assert.deepEqual(owner.value.holder(), { number: 7 });
+      assert.deepEqual(owner.value.receive(), [9, 7, null]);
+      assert.deepEqual(owner.value.fill([null, null, null]), [9, 7, null]);
+      assert.ok(arrayValues.length >= 4);
+      checkTemps();
+      for (const { result } of arrayValues.splice(0)) released(result);
+
+      const descriptor = g.IOutputs.implementation(outputs);
+      const [direct] = descriptor.dispatch(6, []);
+      assert.ok(direct.isArray());
+      direct.release();
+      const [fresh, borrowed] = descriptor.dispatch(8, []);
+      assert.ok(!fresh.isNull());
+      assert.equal(borrowed, uri._obj);
+      fresh.release();
+      checkTemps();
+      const invalid = g.IOutputs.implementation({
+        ...outputs, pair: () => ({ number: 7 }), batch: () => [box, 7, 'invalid'],
+      });
+      assert.throws(() => invalid.dispatch(8, []), /missing data field/);
+      assert.throws(() => invalid.dispatch(6, []), /invalid implementation result/);
+      checkTemps();
+
+      // Fail in Rust after cloning the first slot, including with a pending JS exception.
+      let first;
+      const native = runtime.DynWinRtImplementation.create([descriptor.plan], (_, slot, args) => {
+        const values = descriptor.dispatch(slot, args);
+        first = values[0];
+        Object.defineProperty(values, 1, {
+          get() {
+            assert.ok(!first.isNull(), 'first output must stay live throughout capture');
+            throw Error('second output failed');
+          },
+        });
+        return values;
+      });
+      try {
+        const probe = g.IOutputs.fromImplementation(native);
+        try { assert.throws(() => probe.pair()); } finally { releaseProjected(probe); }
+        assert.match(native.takeError(), /second output failed/);
+        released(first);
+        checkTemps();
+      } finally { native.dispose(); }
+
+      for (const [name, callback, expected] of [
+        ['OptionalFactory', () => 7, 7],
+        ['OptionalBatch', batch, [9, 7, null]],
+        ['HolderFactory', holder, { number: 7 }],
+      ]) {
+        const raw = g[name + 'Create'](callback);
+        const invoke = g[name + 'FromValue'](raw);
+        try { assert.deepEqual(invoke(), expected); }
+        finally { releaseProjected(invoke); raw.release(); }
+        checkTemps();
+      }
+    } finally {
+      owner.dispose();
+      property.dispose();
+      recurrence.dispose();
+      assert.equal(uri.host, 'example.com');
+      assert.ok(!box.isNull());
+      releaseProjected(uri);
+      box.release();
+    }
+  },
   decoderArray() {
     const decoder = new g.WwwFormUrlDecoder('a=one&b=two');
     const x = decoder.getAt(0), y = decoder.getAt(1);
@@ -331,18 +565,23 @@ const scenarios = {
   },
 };
 
-const scenario = process.argv[2];
-for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
-  const apt = enterRoApartment(mode);
-  try {
-    const scope = g.createProjectedLifetimeScope();
+async function main() {
+  g = process.argv[4] === 'esm' ? await import('./generated-esm/index.js') : require('./generated/index.js');
+  releaseProjected = g.releaseProjected;
+  const scenario = process.argv[2];
+  for (const mode of scenario === 'uri' ? [1, 0, 1] : [Number(process.argv[3] ?? 1)]) {
+    const apt = enterRoApartment(mode);
     try {
-      scope.run(scenarios[scenario]);
-      checkTemps();
+      const scope = g.createProjectedLifetimeScope();
+      try {
+        scope.run(scenarios[scenario]);
+        checkTemps();
+      } finally {
+        scope.dispose();
+      }
     } finally {
-      scope.dispose();
+      apt.dispose();
     }
-  } finally {
-    apt.dispose();
   }
 }
+main().catch(error => { console.error(error); process.exitCode = 1; });

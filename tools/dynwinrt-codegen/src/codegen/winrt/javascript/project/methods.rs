@@ -182,6 +182,34 @@ pub(super) fn convert_projected_return(
     }
 }
 
+fn convert_progress(
+    context: &JavaScriptProjectionContext,
+    typ: Option<&TypeMeta>,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Option<String> {
+    // createProgressAsync already releases rawProgress after unpacking.
+    let value = match typ {
+        Some(TypeMeta::Struct { .. }) => super::super::signature::convert_return_borrowed(
+            context,
+            "_p",
+            typ,
+            known_types,
+            &NO_DEFERRED,
+        ),
+        _ => convert_projected_return(
+            context,
+            "_p",
+            typ,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
+    };
+    (value != "_p").then_some(value)
+}
+
 fn is_com_object_type(typ: &TypeMeta) -> bool {
     matches!(
         typ,
@@ -543,6 +571,13 @@ fn project_multi_output(
         .map(|(index, typ)| {
             if let TypeMeta::Array(inner) = typ {
                 let limit = (fill == Some(*index)).then_some("count");
+                if let Some(read) = super::super::structs::managed_read(context, inner) {
+                    let limit = limit.map_or(String::new(), |n| format!(", {n}"));
+                    return format!(
+                        "(v, take, count, own) => {}(take(), v => {read}{limit})",
+                        ref_marker("projectOwnedArrayValue")
+                    );
+                }
                 let converted = project_array_output(
                     context,
                     "take()",
@@ -553,6 +588,9 @@ fn project_multi_output(
                     limit,
                 );
                 return format!("(v, take, count) => {converted}");
+            }
+            if let Some(read) = super::super::structs::managed_read(context, typ) {
+                return format!("(v, take, count, own) => {read}");
             }
             if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs)
             {
@@ -1016,18 +1054,13 @@ pub(super) fn project_static_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        // Build conversion expression for progress value
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,
@@ -1428,17 +1461,13 @@ pub(super) fn project_instance_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_type_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,
@@ -1635,30 +1664,49 @@ fn project_property_getter(
     );
     let m_call = interface_method_call(iface_var, method.vtable_index);
     let invoke_expr = format!("{m_call}.invoke({obj_expr}, [])");
-    let (converted, consumed_cast) = fast_getter_expression(
-        context,
-        iface_var,
-        method.vtable_index,
-        obj_expr,
-        cast_iid.as_deref(),
-        return_type_meta,
-        known_types,
-        delegate_type_names,
-        delegate_sigs,
-    )
-    .unwrap_or_else(|| {
+    let managed_reference = iface.is_some_and(|i| {
+        i.generic_piid
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case("61c17706-2d65-11e0-9ae8-d48564015472"))
+    }) && method.name == "get_Value"
+        && return_type_meta.is_some_and(super::super::structs::is_managed_struct);
+    let (converted, consumed_cast) = if managed_reference {
+        let Some(TypeMeta::Struct { name, .. }) = return_type_meta else {
+            unreachable!()
+        };
+        let unpack = super::super::structs::struct_unpack_expr(context, name);
         (
-            convert_projected_return(
-                context,
-                &invoke_expr,
-                return_type_meta,
-                known_types,
-                delegate_type_names,
-                delegate_sigs,
+            format!(
+                "((v) => {{ try {{ return {unpack}(v, parent); }} finally {{ v.release(); }} }})({invoke_expr})"
             ),
             false,
         )
-    });
+    } else {
+        fast_getter_expression(
+            context,
+            iface_var,
+            method.vtable_index,
+            obj_expr,
+            cast_iid.as_deref(),
+            return_type_meta,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+        )
+        .unwrap_or_else(|| {
+            (
+                convert_projected_return(
+                    context,
+                    &invoke_expr,
+                    return_type_meta,
+                    known_types,
+                    delegate_type_names,
+                    delegate_sigs,
+                ),
+                false,
+            )
+        })
+    };
 
     let setter = find_setter_for_property(
         context,
@@ -1684,6 +1732,7 @@ fn project_property_getter(
         is_static,
         doc,
         getter_expr: target.scoped(converted),
+        getter_reader: managed_reference.then_some("_readValue"),
         setter_cast_iid: setter_line.as_ref().and_then(|_| cast_iid.clone()),
         setter_line: setter_line.map(|line| target.scoped_setter(line)),
         getter_cast_iid: if consumed_cast { None } else { cast_iid },
@@ -1767,6 +1816,7 @@ fn project_property_setter(
         is_static,
         doc,
         getter_expr: String::new(),
+        getter_reader: None,
         setter_line: Some(target.scoped_setter(line)),
         getter_cast_iid: None,
         setter_cast_iid: target.cast_iid(),

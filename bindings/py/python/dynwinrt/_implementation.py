@@ -3,7 +3,6 @@
 
 # Loaded into the native module's globals to preserve public type identity.
 
-import inspect as _implementation_inspect
 import threading as _implementation_threading
 from typing import Generic as _ImplementationGeneric, TypeVar as _ImplementationTypeVar
 
@@ -11,6 +10,8 @@ _ImplementationValue = _ImplementationTypeVar("_ImplementationValue", covariant=
 
 
 def _dynwinrt_require_sync_callable(callback, label):
+    import inspect as _implementation_inspect
+
     if not callable(callback):
         raise TypeError(f"{label} callback must be callable")
     call = getattr(callback, "__call__", None)
@@ -34,6 +35,8 @@ def _dynwinrt_require_sync_delegate_callable(callback):
 
 
 def _dynwinrt_validate_callback_outputs(result, label):
+    import inspect as _implementation_inspect
+
     if (
         _implementation_inspect.isawaitable(result)
         or _implementation_inspect.isasyncgen(result)
