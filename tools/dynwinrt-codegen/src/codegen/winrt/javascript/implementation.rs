@@ -406,7 +406,7 @@ impl Projector<'_> {
         }
     }
 
-    fn callback_arguments(&self, method: &ImplementationMethod, scoped: bool) -> String {
+    fn callback_arguments(&self, method: &ImplementationMethod, descriptor: bool) -> String {
         let notification = self.interface.is_delegate() && method.output_count == 0;
         let mut owned = Vec::new();
         let mut arrays = Vec::new();
@@ -419,6 +419,11 @@ impl Projector<'_> {
                 let typ = &parameter.typ;
                 if parameter.direction == ParamDirection::OutFill {
                     return Some(format!("{value}.toNumber()"));
+                }
+                if descriptor && let ImplementationAbi::Array(element) = &typ.abi {
+                    arrays.push(index);
+                    let read = self.read_borrowed(element, "v", ReadSite::CallbackArgument);
+                    return Some(self.map_owned_elements(&value, element, &read));
                 }
                 if managed_array(typ) {
                     arrays.push(index);
@@ -462,10 +467,12 @@ impl Projector<'_> {
             return inputs;
         }
         // Commit the handoff before entering user code, even if the handler throws.
-        let projected = project_values("args", &owned, &arrays, format!("[{inputs}]"));
-        if scoped {
-            format!("...{projected}")
+        if descriptor {
+            format!(
+                "...__impl.project(DynWinRtValue, args, {owned:?}, {arrays:?}, (args, own) => [{inputs}], true)"
+            )
         } else {
+            let projected = project_values("args", &owned, &arrays, format!("[{inputs}]"));
             format!(
                 "...{}(() => {projected})",
                 ref_marker("withoutProjectedLifetimeScope")
@@ -1457,10 +1464,9 @@ fn project_validated(
         )
     };
     if plan.methods.iter().any(|method| {
-        method
-            .parameters
-            .iter()
-            .any(|p| p.direction == ParamDirection::In && managed_array(&p.typ))
+        method.parameters.iter().any(|p| {
+            p.direction == ParamDirection::In && matches!(p.typ.abi, ImplementationAbi::Array(_))
+        })
     }) {
         bindings.push("        __impl.reqArrays(DynWinRtValue);".into());
     }

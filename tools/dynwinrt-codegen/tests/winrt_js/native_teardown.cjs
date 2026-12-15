@@ -99,6 +99,42 @@ const scenarios = {
       'MapView', 'Nested', 'NestedValues', 'NestedKeys', 'Strings', 'Positions']) {
       handlers[`take${name}`] = assert.fail;
     }
+    const bytes = ArrayHandle.fromU8Values([3, 9]);
+    const input = bytes.toValue();
+    bytes.release();
+    try {
+      const descriptor = g.IProbe.implementation(handlers);
+      const throwing = g.IProbe.implementation({
+        ...handlers, takeBytes() { throw new Error('borrowed handler failed'); },
+      });
+      descriptor.dispatch(20, [input]);
+      assert.throws(() => throwing.dispatch(20, [input]), /borrowed handler failed/);
+      descriptor.dispatch(20, [input]);
+      assert.equal(input.isArray(), true);
+      assert.deepEqual(received.splice(0), [[3, 9], [3, 9]]);
+
+      const native = runtime.DynWinRtImplementation.create([descriptor.plan], (_, slot, args) => {
+        const delivered = args[0];
+        descriptor.dispatch(slot, [...args]);
+        assert.equal(delivered.isArray(), true);
+        args[0] = input;
+        descriptor.dispatch(slot, args);
+        assert.equal(input.isArray(), true);
+        args[0] = delivered;
+        const outputs = descriptor.dispatch(slot, args);
+        released(delivered);
+        return outputs;
+      });
+      try {
+        const probe = g.IProbe.fromImplementation(native);
+        try { probe.takeBytes([5]); } finally { releaseProjected(probe); }
+        assert.deepEqual(received.splice(0), [[5], [3, 9], [5]]);
+      } finally {
+        native.dispose();
+      }
+    } finally {
+      input.release();
+    }
     const owner = g.IProbe.implement(handlers);
     try {
       owner.value.takeArray([]);

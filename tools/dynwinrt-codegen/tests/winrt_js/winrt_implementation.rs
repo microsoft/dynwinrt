@@ -521,6 +521,7 @@ class Value {
     }
     toString() { return this.value; } toNumber() { return this.value; } toBool() { return this.value; }
     asArray() { return this.value; } isNull() { return this.value === null; }
+    arrayValues() { return this.asArray().toValues().map(v => new Value(v.kind, v.value)); }
     cast(iid) {
         if (this.kind !== 'object') throw new TypeError('not an object');
         if (this.value?.owner?.failQueryInterface) throw new TypeError('QueryInterface failure');
@@ -554,7 +555,7 @@ Value.boxReference = value => new Value('object', { boxed: new Value(value.kind,
 const Type = new Proxy({}, { get(_, key) { return (...args) => ({
     key, args, iid() { return args[0]; }, addMethod() { return this; },
     method(slot) { return { invoke(obj, args) {
-        if (obj.value.boxed) { assert.equal(slot, 6); return obj.value.boxed; }
+        if (obj.value.boxed) { assert.equal(slot, 6); return new Value(obj.value.boxed.kind, obj.value.boxed.value); }
         return obj.value.owner.callback(0, slot, args)[0] ?? Value.nullValue();
     } }; },
 }); } });
@@ -614,10 +615,9 @@ Value.prototype.invokeDelegate = invokeDelegate;
 const descriptor = IContract.implementation(handlers);
 assert.equal(descriptor.dispatch(6, [])[0].value, 'start');
 descriptor.dispatch(7, [Value.hstring('changed')]); assert.equal(title, 'changed');
-const makeValues = () => ArrayValue.fromObjectValues([Value.i32(4), Value.i32(5)]).toValue();
-const values = makeValues();
+const values = ArrayValue.fromObjectValues([Value.i32(4), Value.i32(5)]).toValue();
 const results = descriptor.dispatch(8, [values, Value.u32(3)]);
-assert.equal(values.releases, 1);
+assert.equal(values.releases, 0);
 assert.deepEqual(seen, [[4, 5], 3]);
 assert.deepEqual(results.map(v => v.kind), ['hstring', 'array', 'boolValue']);
 assert.deepEqual(results[1].asArray().toValues().map(v => v.value), [5, 5, 5]);
@@ -625,10 +625,9 @@ assert.equal(descriptor.dispatch(9, [new Value('object', {})])[0].value, 'delega
 assert.equal(descriptor.dispatch(9, [new Value('object', null)])[0].value, 'null');
 assert.equal(descriptor.dispatch(10, [])[0].isNull(), true);
 const box = Value.boxReference(Value.i32(8));
-const payloadValue = box.value.boxed;
 assert.equal(descriptor.dispatch(11, [box])[0].value.boxed.value, 8);
-assert.equal(box.releases, 1);
-assert.equal(payloadValue.releases, 1);
+assert.equal(descriptor.dispatch(11, [box])[0].value.boxed.value, 8);
+assert.equal(box.releases, 0);
 assert.equal(descriptor.dispatch(11, [Value.nullValue()])[0].isNull(), true);
 assert.equal(descriptor.dispatch(13, [new Value('object', {})])[0].value, true);
 const semanticHresult = descriptor.dispatch(14, [Value.hresult(-2147467259)])[0];
@@ -640,9 +639,13 @@ assert.throws(() => IContract.implementation({ ...handlers, roundTripHresults: (
 assert.throws(() => descriptor.dispatch(3, []), /unknown implementation vtable slot/);
 assert.throws(() => descriptor.dispatch(8, []), /argument count/);
 assert.throws(() => IContract.implementation({ ...handlers, getTitle: () => ({ then() {} }) }).dispatch(6, []), /thenable/);
-assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [], result: true }) }).dispatch(8, [makeValues(), Value.u32(3)]), /match capacity/);
-assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [2147483648], result: true }) }).dispatch(8, [makeValues(), Value.u32(1)]), /invalid implementation result/);
-assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ buffer: [1], result: true }) }).dispatch(8, [makeValues(), Value.u32(1)]), /missing data field/);
+assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [], result: true }) }).dispatch(8, [values, Value.u32(3)]), /match capacity/);
+assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [2147483648], result: true }) }).dispatch(8, [values, Value.u32(1)]), /invalid implementation result/);
+assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ buffer: [1], result: true }) }).dispatch(8, [values, Value.u32(1)]), /missing data field/);
+const throwing = IContract.implementation({ ...handlers, transform() { throw new Error('handler failed'); } });
+assert.throws(() => throwing.dispatch(8, [values, Value.u32(3)]), /handler failed/);
+assert.equal(descriptor.dispatch(8, [values, Value.u32(3)])[0].value, 'ok');
+assert.equal(values.releases, 0);
 const handle = IContract.implement(handlers);
 const owner = Implementation.last;
 assert.equal(owner.callback(0, 6, [])[0].value, 'changed');
