@@ -6,7 +6,68 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from importlib import import_module
 from typing import Final
+
+
+def _supports_projection_v1(native: object) -> bool:
+    # Check the extension itself, without importing the projection or probing
+    # package metadata. Optional fast paths have fallbacks in the support module.
+    required = (
+        "DynWinRTType",
+        "DynWinRTMethodSig",
+        "DynWinRTMethodHandle",
+        "DynWinRTValue",
+        "DynWinRTArray",
+        "DynWinRTStruct",
+        "DynWinRtDelegate",
+        "DynWinRTDelegateMethod",
+        "DynWinRTOverrideInterface",
+        "WinGUID",
+        "DynWinRTInterfacePlan",
+        "DynWinRTImplementationMethod",
+        "DynWinRTImplementation",
+        "DynWinRTImplementationDescriptor",
+        "DynWinRTImplementationHandle",
+        "to_winrt_object",
+        "unbox_object",
+        "_dynwinrt_array",
+        "_dynwinrt_bind_overload",
+        "_dynwinrt_datetime_to_ticks",
+        "_dynwinrt_guid",
+        "_dynwinrt_map",
+        "_dynwinrt_map_view",
+        "_dynwinrt_new_map",
+        "_dynwinrt_new_vector",
+        "_dynwinrt_ticks_to_datetime",
+        "_dynwinrt_ticks_to_timedelta",
+        "_dynwinrt_timedelta_to_ticks",
+        "_dynwinrt_cache_projected",
+        "_dynwinrt_projected_from_native",
+        "_dynwinrt_track_projected",
+        "_dynwinrt_uuid",
+        "_dynwinrt_vector",
+        "_dynwinrt_vector_view",
+        "_dynwinrt_wrap_delegate_callback",
+    )
+    if not all(callable(getattr(native, name, None)) for name in required):
+        return False
+    return all(
+        callable(getattr(getattr(native, owner, None), name, None))
+        for owner, name in (
+            ("_active_projected_lifetime_scope", "set"),
+            ("_active_projected_lifetime_scope", "reset"),
+            ("DynWinRTValue", "_try_query_interface"),
+            ("DynWinRTValue", "_to_string_exact"),
+            ("DynWinRTValue", "invoke_delegate"),
+            ("DynWinRtDelegate", "create_with_signature"),
+            ("DynWinRTDelegateMethod", "create"),
+            ("DynWinRTInterfacePlan", "create"),
+            ("DynWinRTImplementationHandle", "_create"),
+            ("DynWinRTOverrideInterface", "from_plan"),
+        )
+    )
+
 
 RUNTIME_ABI_VERSION: Final[int] = 1
 RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
@@ -25,6 +86,11 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "value-unbox",
         "collection-views",
     }
+    | (
+        {"projection-support-v1"}
+        if _supports_projection_v1(import_module(".dynwinrt", __package__))
+        else set()
+    )
 )
 
 

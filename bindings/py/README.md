@@ -21,6 +21,11 @@ packages call `dynwinrt._require_runtime_contract(...)` against the runtime's
 exported `RUNTIME_ABI_VERSION` and `RUNTIME_CAPABILITIES` so incompatible
 runtime or capability mismatches fail fast. The runtime wheel includes
 `__init__.pyi` and `py.typed` for static type checking.
+The optional ABI 1 capability `projection-support-v1` identifies wheels with
+the private `dynwinrt._projection_v1` helpers and matching native support.
+Generated packages can check the capability before importing the helpers and
+call `bind_package(__package__)` once in their `_runtime` module. Existing
+packages with embedded helpers do not require this capability.
 Generated Python packages still record the exact `generator_version` producer
 stamp in `.dynwinrt-generator.json`.
 Upgrades, downgrades, and legacy unstamped output require manually cleaning
