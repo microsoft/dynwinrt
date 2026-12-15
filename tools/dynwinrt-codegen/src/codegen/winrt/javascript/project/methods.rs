@@ -635,7 +635,9 @@ pub(super) fn project_factory_method(
 
     let is_async = method.return_type.as_ref().is_some_and(|rt| rt.is_async());
     let iface_var = format!("_{}", iface.name);
-    let factory_call = format!("{}.f_{}()", class.name, iface.name);
+    let accessor = format!("{}.f_{}", class.name, iface.name);
+    let target = InvokeTarget::StaticFactory(&accessor);
+    let factory_call = target.obj_expr();
 
     let mut invoke_expr = if out_count > 1 {
         let m_call = interface_method_call(&iface_var, method.vtable_index);
@@ -654,7 +656,7 @@ pub(super) fn project_factory_method(
             context,
             &iface_var,
             method,
-            &factory_call,
+            factory_call,
             None,
             &in_params,
             &args_expr,
@@ -663,7 +665,7 @@ pub(super) fn project_factory_method(
         )
         .0
     };
-    invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
+    invoke_expr = target.scoped(rewrite_delegate_args_in_expr(&invoke_expr, &params));
 
     let return_type;
     let async_kind;
@@ -830,8 +832,9 @@ pub(super) fn project_static_method(
     };
 
     let iface_var = format!("_{}", iface.name);
-    let statics_call = format!("{cls}.s_{iface}()", cls = class.name, iface = iface.name);
-    let target = InvokeTarget::Borrowed(&statics_call);
+    let accessor = format!("{}.s_{}", class.name, iface.name);
+    let target = InvokeTarget::StaticFactory(&accessor);
+    let statics_call = target.obj_expr();
     let mut doc = build_method_doc(method, &in_params);
 
     // Static event add
@@ -954,7 +957,7 @@ pub(super) fn project_static_method(
             context,
             &iface_var,
             method,
-            &statics_call,
+            statics_call,
             None,
             &in_params,
             &args_expr,
@@ -963,7 +966,7 @@ pub(super) fn project_static_method(
         );
         (expr, fused)
     };
-    invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
+    invoke_expr = target.scoped(rewrite_delegate_args_in_expr(&invoke_expr, &params));
 
     let async_kind;
     let sync_return_expr;
@@ -1740,9 +1743,9 @@ fn project_property_getter(
         readonly: setter_line.is_none(),
         is_static,
         doc,
-        getter_expr: converted,
+        getter_expr: target.scoped(converted),
         setter_cast_iid: setter_line.as_ref().and_then(|_| cast_iid.clone()),
-        setter_line,
+        setter_line: setter_line.map(|line| target.scoped_setter(line)),
         getter_cast_iid: if consumed_cast { None } else { cast_iid },
     })
 }
@@ -1824,7 +1827,7 @@ fn project_property_setter(
         is_static,
         doc,
         getter_expr: String::new(),
-        setter_line: Some(line),
+        setter_line: Some(target.scoped_setter(line)),
         getter_cast_iid: None,
         setter_cast_iid: target.cast_iid(),
     }))
@@ -1866,7 +1869,7 @@ fn project_event_remove(
         add_obj_expr: String::new(),
         remove_vtable_index: Some(method.vtable_index),
         remove_iface_var: iface_var.into(),
-        remove_obj_expr: target.obj_expr().into(),
+        remove_obj_expr: target.event_target().into(),
         cast_iid: target.cast_iid(),
     }))
 }
@@ -1884,7 +1887,7 @@ fn project_event_add(
     doc: Option<DocInfo>,
     is_static: bool,
 ) -> ProjectedMember {
-    let obj_expr = target.obj_expr();
+    let obj_expr = target.event_target();
     let in_params = get_in_params(method);
     let event_name = to_camel_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
     let cap = capitalize(&event_name);

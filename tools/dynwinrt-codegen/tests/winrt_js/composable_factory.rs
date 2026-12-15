@@ -96,8 +96,8 @@ fn composable_factory_returns_public_instance() {
 
     assert!(
         js.contains(
-            "Widget._fromNative((__get_withOwnedInputs())((_own) => _mIWidgetFactory(6).invokeAll("
-        ) && js.contains("])[1]))"),
+            "Widget._fromNative(Widget.f_IWidgetFactory(__factory => (__get_withOwnedInputs())((_own) => _mIWidgetFactory(6).invokeAll(__factory,"
+        ) && js.contains("])[1])))"),
         "composable factory must select the final public-instance output:\n{js}"
     );
     assert!(js.contains("static _fromNative(obj)"));
@@ -3241,7 +3241,10 @@ runtime.roInitialize(1);
 const {{ getCompositionOwner, releaseProjected }} = require('./lifetime.js');
 
 const fixture = new runtime.TestComposablePanelFixture(true, true);
-ComposablePanel.f_IPanelFactory = () => fixture.factory();
+ComposablePanel.f_IPanelFactory = fn => {{
+  const factory = fixture.factory();
+  try {{ return fn(factory); }} finally {{ factory.release(); }}
+}};
 
 // 1. Direct ProtectedComposition construction must fail closed!
 assert.throws(
@@ -3591,7 +3594,10 @@ const { EdgePanel } = require('./EdgePanel.js');
 const { getCompositionOwner } = require('./lifetime.js');
 
 const fixture = new runtime.TestComposablePanelFixture(true, false);
-EdgePanel.f_IPanelFactory = () => fixture.factory();
+EdgePanel.f_IPanelFactory = fn => {
+  const factory = fixture.factory();
+  try { return fn(factory); } finally { factory.release(); }
+};
 
 // 1. Direct invocation of protected constructor on mixed class fails closed.
 assert.throws(() => new EdgePanel(), /cannot be constructed directly with this protected constructor/);

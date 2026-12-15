@@ -7,6 +7,7 @@ const __load_lifetime = () => (__m_lifetime ??= require('../../../lifetime.js'))
 const __get_castProjectedValueBorrowed = () => __load_lifetime().castProjectedValueBorrowed;
 const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValueOwned;
 const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
+const __get_withOwnedInputs = () => __load_lifetime().withOwnedInputs;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -55,7 +56,7 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     }
 
     getMany(items) {
-        return (() => { const _r = _m(9).invokeAll(this._obj, [(Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
+        return (() => { const _r = (__get_withOwnedInputs())((_own) => _m(9).invokeAll(this._obj, [(Array.isArray(items) ? _own(((_a) => { try { return _a.toValue(); } finally { _a.release?.(); } })(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
     }
 
     /** JS iterator protocol: returns the current element and advances. */

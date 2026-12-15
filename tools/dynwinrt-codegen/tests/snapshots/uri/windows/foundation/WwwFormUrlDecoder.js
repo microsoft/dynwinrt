@@ -10,6 +10,8 @@ const __get_castProjectedValueOwned = () => __load_lifetime().castProjectedValue
 const __get_trackProjectedValue = () => __load_lifetime().trackProjectedValue;
 const __get_withTemporaryCast = () => __load_lifetime().withTemporaryCast;
 const __get_bindMethodHandle = () => __load_lifetime().bindMethodHandle;
+const __get_withOwnedInputs = () => __load_lifetime().withOwnedInputs;
+const __get_withActivationFactory = () => __load_lifetime().withActivationFactory;
 
 const _unwrap = (x) => x?._obj ?? x;
 
@@ -49,8 +51,7 @@ const _mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb = (
 
 class WwwFormUrlDecoder {
     _obj;
-    static _f_IWwwFormUrlDecoderRuntimeClassFactory;
-    static f_IWwwFormUrlDecoderRuntimeClassFactory() { return WwwFormUrlDecoder._f_IWwwFormUrlDecoderRuntimeClassFactory ??= DynWinRtValue.activationFactory('Windows.Foundation.WwwFormUrlDecoder').cast(IID_IWwwFormUrlDecoderRuntimeClassFactory); }
+    static f_IWwwFormUrlDecoderRuntimeClassFactory(fn) { return (__get_withActivationFactory())(DynWinRtValue, 'Windows.Foundation.WwwFormUrlDecoder', IID_IWwwFormUrlDecoderRuntimeClassFactory, fn); }
 
     constructor(...args) {
         if (args.length === 1) {
@@ -63,7 +64,7 @@ class WwwFormUrlDecoder {
     static _fromNativeExact(obj) { const _v = (__get_trackProjectedValue())(obj, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
     static _fromNativeBorrowed(obj) { const _v = (__get_castProjectedValueBorrowed())(obj, IID_IWwwFormUrlDecoderRuntimeClass, 'WwwFormUrlDecoder'), _o = Object.create(WwwFormUrlDecoder.prototype); _o._obj = _v; return _o; }
     static createWwwFormUrlDecoder(query) {
-        return WwwFormUrlDecoder._fromNativeExact(_mIWwwFormUrlDecoderRuntimeClassFactory(6).invokeHstring(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(), query));
+        return WwwFormUrlDecoder._fromNativeExact(WwwFormUrlDecoder.f_IWwwFormUrlDecoderRuntimeClassFactory(__factory => _mIWwwFormUrlDecoderRuntimeClassFactory(6).invokeHstring(__factory, query)));
     }
     /**
      * Cast a raw WinRT object or projected wrapper to this runtime class (borrows the input).
@@ -82,7 +83,7 @@ class WwwFormUrlDecoder {
         return _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(7).getU32OnIid(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635);
     }
     getMany(startIndex, items) {
-        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(__target, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })());
+        return (__get_withTemporaryCast())(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => (() => { const _r = (__get_withOwnedInputs())((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(__target, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(((_a) => { try { return _a.toValue(); } finally { _a.release?.(); } })(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })());
     }
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */
     get length() { return this.size; }
@@ -139,7 +140,7 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     }
 
     getMany(startIndex, items) {
-        return (() => { const _r = _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(this._obj, [DynWinRtValue.u32(startIndex), (Array.isArray(items) ? DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))).toValue() : _unwrap(items))]); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
+        return (() => { const _r = (__get_withOwnedInputs())((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(this._obj, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(((_a) => { try { return _a.toValue(); } finally { _a.release?.(); } })(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])); return _r[0].asArray().toValues().map(v => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v)).slice(0, _r[1].toNumber()); })();
     }
 
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */

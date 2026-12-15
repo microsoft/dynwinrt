@@ -271,6 +271,7 @@ pub fn init_winappsdk(
   if let Some(initialized) = guard.as_ref() {
     let check = ensure_winappsdk_request(&initialized.request, &request);
     drop(guard);
+    crate::value::clear_activation_factory_cache_for_current_thread();
     let _ = context.shutdown();
     return check;
   }
@@ -287,6 +288,7 @@ pub fn init_winappsdk(
 /// disposes scoped `DynWinRtWinAppSdkContext` leases created via `enterWinappsdk()`.
 #[napi]
 pub fn shutdown_winappsdk(env: Env) -> napi::Result<()> {
+  crate::value::clear_activation_factory_cache_for_current_thread();
   shutdown_global_winappsdk(&WINAPP_SDK).map_err(|e| crate::winrt_error::throw_windows(env, e))
 }
 
@@ -341,6 +343,7 @@ impl DynWinRtWinAppSdkContext {
       guard.take()
     };
     if let Some(context) = existing {
+      crate::value::clear_activation_factory_cache_for_current_thread();
       context
         .shutdown()
         .map_err(|e| crate::winrt_error::throw_windows(env, e))?;
@@ -560,6 +563,7 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
         "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread still holds an unreleased COM reference; await waitTerminal() and retry"
       )));
     }
+    crate::value::clear_activation_factory_cache_for_current_thread();
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
   unsafe { RoUninitialize() };

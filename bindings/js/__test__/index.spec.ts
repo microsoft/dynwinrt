@@ -2297,6 +2297,13 @@ test('copy between WinRT IBuffer and Buffer or Uint8Array', (t) => {
 
 test('round-trip WinRT value arrays', (t) => {
   const array = DynWinRtArray.fromI32Values([1, 2, 3])
+  const copy = array.toValue()
+  const temporary = copy.asArray()
+  temporary.release()
+  temporary.release()
+  t.is(temporary.len(), 0)
+  t.deepEqual(copy.asArray().toI32Vec(), [1, 2, 3])
+  copy.release()
   t.is(array.len(), 3)
   t.deepEqual(array.toI32Vec(), [1, 2, 3])
   t.deepEqual(
@@ -3166,6 +3173,33 @@ test('synchronous WinRT failures attach signed 32-bit .hresult and preserve .cod
   t.is(invokeErr.hresult, 0x80070057 | 0) // E_INVALIDARG
   t.is(invokeErr.code, 'GenericFailure')
   t.regex(invokeErr.message, /0x80070057/i)
+})
+
+test('cached factories survive independent releases and tear down on apartment and Worker exit', (t) => {
+  const typecheck = (iid: WinGuid) => {
+    // @ts-expect-error release takes no arguments.
+    DynWinRtArray.fromI32Values([]).release(1)
+    const name = 'Windows.Foundation.Uri'
+    const factory: DynWinRtValue = DynWinRtValue._cachedActivationFactory(name, iid)
+    DynWinRtValue._cachedActivationFactory(name).release()
+    DynWinRtValue._cachedActivationFactory(name, null).release()
+    // @ts-expect-error The class name must be a string.
+    DynWinRtValue._cachedActivationFactory(42)
+    // @ts-expect-error A GUID string must first be parsed into a WinGuid.
+    DynWinRtValue._cachedActivationFactory(name, iid.toString())
+    return factory
+  }
+  void typecheck
+
+  for (const mode of ['managed', 'worker']) {
+    const child = spawnSync(
+      process.execPath,
+      [fileURLToPath(new URL('./activation-factory-child.mjs', import.meta.url)), mode],
+      { encoding: 'utf8', timeout: 15_000, windowsHide: true },
+    )
+    t.is(child.status, 0, `${mode}: ${child.error ?? ''}\n${child.stdout}\n${child.stderr}`)
+    t.regex(child.stdout, /activation-factory-ok/)
+  }
 })
 
 test('roInitialize reports RPC_E_CHANGED_MODE and enterRoApartment provides disposable apartment leases', async (t) => {

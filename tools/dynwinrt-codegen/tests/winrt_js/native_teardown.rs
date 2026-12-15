@@ -1,0 +1,83 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use crate::support;
+use std::{fs, path::PathBuf, process::Command};
+
+#[test]
+fn generated_inputs_and_factories_release_before_apartment_teardown() {
+    let runtime = std::env::var_os("DYNWINRT_JS_PACKAGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| support::repo_root().join("bindings/js"));
+    if !runtime.join("dist/winrt.js").is_file() {
+        assert!(
+            std::env::var_os("DYNWINRT_JS_PACKAGE").is_none()
+                && !matches!(
+                    std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref(),
+                    Ok("1" | "true" | "TRUE")
+                ),
+            "Missing built JS runtime: {}",
+            runtime.display()
+        );
+        eprintln!("Skipping native teardown test: build bindings/js first");
+        return;
+    }
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let work = support::TempDir(
+        manifest
+            .join("target")
+            .join(format!("native-teardown-{}", std::process::id())),
+    );
+    let root = work.path();
+    fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
+    let fixture = manifest.join("tests/fixtures/nullable_collection_inputs.winmd");
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args([
+            "generate",
+            "--class-name",
+            concat!(
+                "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
+                "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
+                "Windows.ApplicationModel.Appointments.Appointment"
+            ),
+            "--winmd",
+        ])
+        .arg(format!("{};{}", fixture.display(), sdk.display()))
+        .arg("--output")
+        .arg(root.join("generated"))
+        .output()
+        .expect("generate native teardown fixture");
+    assert!(output.status.success(), "codegen failed: {output:?}");
+
+    let link = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+        ])
+        .arg(runtime)
+        .arg(root.join("node_modules/@microsoft/dynwinrt"))
+        .output()
+        .expect("link built JS runtime");
+    assert!(link.status.success(), "runtime link failed: {link:?}");
+    fs::write(root.join("test.cjs"), include_str!("native_teardown.cjs")).unwrap();
+    // Isolate native process teardown: an assertion before exit cannot catch a late crash.
+    for scenario in [
+        "stringMap",
+        "uri",
+        "maps",
+        "vector",
+        "progress",
+        "geopath",
+        "appointment",
+    ] {
+        let result = Command::new("node")
+            .current_dir(root)
+            .args(["test.cjs", scenario])
+            .output()
+            .expect("run native teardown child");
+        assert_eq!(result.status.code(), Some(0), "{scenario}: {result:?}");
+    }
+}

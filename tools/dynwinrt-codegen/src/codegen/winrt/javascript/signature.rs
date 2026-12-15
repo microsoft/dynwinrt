@@ -317,42 +317,46 @@ pub(crate) fn is_identity_lookup_param(
     false
 }
 
-pub(crate) fn type_contains_object_input(typ: &TypeMeta) -> bool {
+fn type_contains_ireference_input(typ: &TypeMeta) -> bool {
+    if ireference_inner_type(typ).is_some() {
+        return true;
+    }
     match typ {
-        TypeMeta::Object => true,
-        TypeMeta::Array(inner) => type_contains_object_input(inner),
-        TypeMeta::Parameterized { .. } => match CollectionInput::from_type(typ) {
-            Some(CollectionInput::Vector(elem)) => type_contains_object_input(elem),
-            Some(CollectionInput::Map(k, v) | CollectionInput::MapView(k, v)) => {
-                type_contains_object_input(k) || type_contains_object_input(v)
-            }
-            Some(CollectionInput::IterableMap(k, v, pair)) => {
-                type_contains_object_input(k)
-                    || type_contains_object_input(v)
-                    || type_contains_object_input(pair)
-            }
-            None => false,
-        },
+        TypeMeta::Array(inner) => type_contains_ireference_input(inner),
+        TypeMeta::Struct { fields, .. } => fields
+            .iter()
+            .any(|f| type_contains_ireference_input(&f.typ)),
+        TypeMeta::Parameterized { args, .. } if CollectionInput::from_type(typ).is_some() => {
+            args.iter().any(type_contains_ireference_input)
+        }
         _ => false,
     }
 }
 
-pub(crate) fn type_contains_collection_input(typ: &TypeMeta) -> bool {
+// Packing an aggregate copies even borrowed interface fields into owning storage.
+fn contains_com_storage(typ: &TypeMeta) -> bool {
     match typ {
-        TypeMeta::Array(inner) => type_contains_collection_input(inner),
-        TypeMeta::Parameterized { .. } => CollectionInput::from_type(typ).is_some(),
+        TypeMeta::Array(inner) => contains_com_storage(inner),
+        TypeMeta::Struct { fields, .. } => fields.iter().any(|f| contains_com_storage(&f.typ)),
+        TypeMeta::Interface { .. }
+        | TypeMeta::Delegate { .. }
+        | TypeMeta::Object
+        | TypeMeta::RuntimeClass { .. }
+        | TypeMeta::Parameterized { .. } => true,
         _ => false,
     }
 }
 
 pub(crate) fn type_needs_owned_inputs(typ: &TypeMeta) -> bool {
-    type_contains_ibuffer_input(typ)
-        || type_contains_object_input(typ)
-        || type_contains_collection_input(typ)
+    type_contains_ibuffer_input(typ) || type_needs_owned_identity_inputs(typ)
 }
 
 pub(crate) fn type_needs_owned_identity_inputs(typ: &TypeMeta) -> bool {
-    type_contains_object_input(typ) || type_contains_collection_input(typ)
+    match typ {
+        TypeMeta::Object | TypeMeta::RuntimeClass { .. } => true,
+        TypeMeta::Array(_) | TypeMeta::Struct { .. } => contains_com_storage(typ),
+        _ => type_contains_ireference_input(typ) || CollectionInput::from_type(typ).is_some(),
+    }
 }
 
 pub(crate) fn params_need_owned_inputs(in_params: &[&crate::meta::ParamMeta]) -> bool {
@@ -710,6 +714,11 @@ fn pack_struct_to_value(
     )
 }
 
+pub(super) fn temporary_array_value(array: &str) -> String {
+    // Older addons do not expose early release for DynWinRtArray.
+    format!("((_a) => {{ try {{ return _a.toValue(); }} finally {{ _a.release?.(); }} }})({array})")
+}
+
 fn wrap_arg_impl(
     context: &JavaScriptProjectionContext,
     name: &str,
@@ -905,9 +914,11 @@ fn wrap_arg_impl(
                 _ => None,
             } {
                 let is_typed = ref_marker("isTypedArray");
+                let typed = temporary_array_value(&format!("DynWinRtArray.{from_typed}({name})"));
+                let plain = temporary_array_value(&format!("DynWinRtArray.{from_values}({name})"));
                 return mark_owned(
                     format!(
-                        "({is_typed}({name}, '{typed_array}') ? DynWinRtArray.{from_typed}({name}).toValue() : Array.isArray({name}) ? DynWinRtArray.{from_values}({name}).toValue() : {name}.toValue())"
+                        "({is_typed}({name}, '{typed_array}') ? {typed} : Array.isArray({name}) ? {plain} : {name}.toValue())"
                     ),
                     own_fn,
                 );
@@ -940,16 +951,17 @@ fn wrap_arg_impl(
                     let elem_type = ts_dynwinrt_type(context, inner);
                     let item_wrap = vector_item_wrap_expr_impl(context, "_i", inner, own_fn, true);
                     let pass_array = mark_owned(
-                        format!(
-                            "DynWinRtArray.fromObjectValues({name}.map(_i => {item_wrap}), {elem_type}).toValue()"
-                        ),
+                        temporary_array_value(&format!(
+                            "DynWinRtArray.fromObjectValues({name}.map(_i => {item_wrap}), {elem_type})"
+                        )),
                         own_fn,
                     );
                     return format!("(Array.isArray({name}) ? {pass_array} : _unwrap({name}))");
                 }
             };
+            let plain = temporary_array_value(&from_array_expr);
             mark_owned(
-                format!("(Array.isArray({name}) ? {from_array_expr}.toValue() : {name}.toValue())"),
+                format!("(Array.isArray({name}) ? {plain} : {name}.toValue())"),
                 own_fn,
             )
         }

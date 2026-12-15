@@ -1,0 +1,228 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+'use strict';
+const assert = require('node:assert/strict');
+const runtime = require('@microsoft/dynwinrt');
+const { DynWinRtType: Type, enterRoApartment, sameWinrtObject } = runtime;
+
+// N-API static methods are non-configurable. Shadow them only for this child,
+// preserving the native prototype for instanceof and all N-API instance calls.
+function instrument(native) {
+  function Spy() {}
+  Spy.prototype = native.prototype;
+  return Object.setPrototypeOf(Spy, native);
+}
+const Value = instrument(runtime.DynWinRtValue);
+const Struct = instrument(runtime.DynWinRtStruct);
+const ArrayHandle = instrument(runtime.DynWinRtArray);
+require.cache[require.resolve('@microsoft/dynwinrt')].exports = {
+  ...runtime, DynWinRtValue: Value, DynWinRtStruct: Struct, DynWinRtArray: ArrayHandle,
+};
+
+// Keep native handles reachable until after the call so GC cannot mask missed releases.
+function capture(target, method) {
+  const original = target[method];
+  const calls = [];
+  function record(...args) {
+    const result = original.apply(this, args);
+    calls.push({ args, result, receiver: this });
+    return result;
+  }
+  Object.defineProperty(target, method, { value: record });
+  return calls;
+}
+const factories = capture(Value, '_cachedActivationFactory');
+const boxes = capture(Value, 'boxReference');
+const arrays = capture(ArrayHandle, 'fromObjectValues');
+const arrayValues = capture(ArrayHandle.prototype, 'toValue');
+const structs = capture(Struct, 'create');
+const structValues = capture(Struct.prototype, 'toValue');
+const g = require('./generated/index.js');
+const { releaseProjected } = g;
+
+function released(value) {
+  // Unlike isNull(), this distinguishes a released handle from a live WinRT null.
+  assert.throws(() => sameWinrtObject(value, null), /released/i);
+}
+
+function checkTemps() {
+  for (const { result } of factories.splice(0)) released(result);
+  for (const { args, result } of boxes.splice(0)) {
+    released(args[0]);
+    released(result);
+  }
+  for (const { result } of structs.splice(0)) assert.ok(result.isReleased());
+  for (const { result } of structValues.splice(0)) released(result);
+}
+
+function projection(prefix) {
+  const names = Object.keys(g).filter(name => name.startsWith(prefix));
+  assert.equal(names.length, 1, `${prefix}: ${names}`);
+  return g[names[0]];
+}
+
+function callerBox(type, number) {
+  const payload = Value[type](number);
+  try {
+    return runtime.DynWinRtValue.boxReference(payload, Type[type]());
+  } finally {
+    payload.release();
+  }
+}
+
+const scenarios = {
+  stringMap() {
+    const map = new g.StringMap();
+    map.insert('key', 'value');
+    assert.equal(map.lookup('key'), 'value');
+    assert.ok(factories.length > 0);
+    releaseProjected(map);
+  },
+  uri() {
+    const uri = g.Uri.createUri('https://example.com/path');
+    assert.equal(uri.host, 'example.com');
+    assert.equal(factories.length, 1);
+    checkTemps();
+    assert.equal(g.Uri.escapeComponent('a b'), 'a%20b');
+    assert.equal(factories.length, 1);
+    releaseProjected(uri);
+  },
+  vector() {
+    const Vector = projection('IVector_WindowsFoundationIReference_UInt32_');
+    const raw = callerBox('u32', 23);
+    const wrapped = g.IReference_UInt32.from(raw);
+    try {
+      const vector = Vector.create([7]);
+      assert.equal(vector.indexOf(7), 0);
+      vector.append(8);
+      vector.setAt(0, 9);
+      assert.equal(vector.getAt(0), 9);
+      assert.equal(vector.getAt(1), 8);
+      assert.equal(boxes.length, 4);
+      checkTemps();
+
+      vector.replaceAll([7, raw, wrapped, null]);
+      assert.equal(vector.getAt(0), 7);
+      assert.equal(vector.getAt(2), 23);
+      assert.equal(arrays.length, 1);
+      const { args: [items], result: array } = arrays[0];
+      released(items[0]);
+      released(items[3]);
+      assert.equal(arrayValues.length, 1);
+      assert.equal(arrayValues[0].receiver, array);
+      released(arrayValues[0].result);
+      assert.equal(array.len(), 0);
+      checkTemps();
+      assert.throws(() => vector.replaceAll([42, raw, wrapped, 'bad']));
+      assert.equal(boxes.length, 1);
+      checkTemps();
+      assert.equal(sameWinrtObject(raw, wrapped), true);
+      assert.equal(wrapped.value, 23);
+      releaseProjected(vector);
+    } finally {
+      releaseProjected(wrapped);
+      raw.release();
+    }
+  },
+  maps() {
+    const Keys = projection('IMap_WindowsFoundationIReference_UInt32_');
+    const Values = projection('IMap_String_WindowsFoundationIReference_UInt32_');
+    const raw = callerBox('u32', 23);
+    const wrapped = g.IReference_UInt32.from(raw);
+    try {
+      const keys = Keys.create([17], [1]);
+      keys.set(17, 2);
+      assert.ok(keys.has(17));
+      assert.equal(keys.get(17), 2);
+      assert.ok(keys.delete(17));
+      assert.equal(keys.get(17), undefined);
+      assert.ok(boxes.length >= 6);
+      checkTemps();
+      releaseProjected(keys);
+
+      const values = Values.create(['a', 'b'], [raw, wrapped]);
+      values.set('c', 8);
+      assert.equal(values.get('a'), 23);
+      assert.equal(values.get('c'), 8);
+      assert.ok(boxes.length > 0);
+      releaseProjected(values);
+      assert.equal(sameWinrtObject(raw, wrapped), true);
+      assert.equal(wrapped.value, 23);
+    } finally {
+      releaseProjected(wrapped);
+      raw.release();
+    }
+  },
+  progress() {
+    const raw = callerBox('u64', 23n);
+    const wrapped = g.IReference_UInt64.from(raw);
+    try {
+      for (const [send, receive] of [[10n, 20n], [raw, wrapped]]) {
+        const packed = g.packHttpProgress({
+          stage: 0, bytesSent: 1n, totalBytesToSend: send,
+          bytesReceived: 2n, totalBytesToReceive: receive, retries: 0,
+        });
+        try {
+          assert.equal(boxes.length, send === raw ? 0 : 2);
+          for (const { result } of boxes) released(result);
+          const value = packed.toValue();
+          try {
+            const progress = g.unpackHttpProgress(value);
+            assert.equal(progress.totalBytesToSend, send === raw ? 23n : 10n);
+            assert.equal(progress.totalBytesToReceive, send === raw ? 23n : 20n);
+          } finally {
+            value.release();
+          }
+        } finally {
+          packed.release();
+        }
+        checkTemps();
+      }
+      assert.equal(sameWinrtObject(raw, wrapped), true);
+      assert.equal(wrapped.value, 23n);
+    } finally {
+      releaseProjected(wrapped);
+      raw.release();
+    }
+  },
+  geopath() {
+    const positions = [
+      { latitude: 10, longitude: 20, altitude: 30 },
+      { latitude: 11, longitude: 21, altitude: 40 },
+    ];
+    const path = g.Geopath.create(positions);
+    assert.equal(structs.length, 2);
+    assert.equal(structValues.length, 2);
+    checkTemps();
+    const view = path.positions;
+    assert.deepEqual(view.getAt(1), positions[1]);
+    releaseProjected(view);
+    releaseProjected(path);
+  },
+  appointment() {
+    const appt = new g.Appointment();
+    appt.reminder = { duration: 600000000n };
+    assert.equal(boxes.length, 1);
+    assert.equal(structValues.length, 1);
+    checkTemps();
+    assert.equal(appt.reminder.duration, 600000000n);
+    releaseProjected(appt);
+  },
+};
+
+const scenario = process.argv[2];
+for (const mode of scenario === 'uri' ? [1, 0, 1] : [1]) {
+  const apt = enterRoApartment(mode);
+  try {
+    const scope = g.createProjectedLifetimeScope();
+    try {
+      scope.run(scenarios[scenario]);
+      checkTemps();
+    } finally {
+      scope.dispose();
+    }
+  } finally {
+    apt.dispose();
+  }
+}

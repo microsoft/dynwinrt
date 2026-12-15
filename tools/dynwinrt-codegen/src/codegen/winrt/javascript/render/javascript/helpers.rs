@@ -1132,15 +1132,15 @@ fn emit_dispatch_call(
             out.push_str(&format!("{indent}return this.{internal_name}({args});\n"));
         }
         DispatchTarget::RequiredInterface(iface_name) => {
-            let obj_expr = if candidate.method.is_static {
-                format!("{class_name}.s_{iface_name}()")
-            } else {
-                "this._obj".to_string()
-            };
             let iface_ref = ref_marker(iface_name);
+            let view = if candidate.method.is_static {
+                format!("{class_name}.s_{iface_name}(__factory => {iface_ref}.from(__factory))")
+            } else {
+                format!("{iface_ref}.from(this._obj)")
+            };
             let release = ref_marker("releaseProjected");
             out.push_str(&format!(
-                "{indent}const _view = {iface_ref}.from({obj_expr}); try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
+                "{indent}const _view = {view}; try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
             ));
         }
     }

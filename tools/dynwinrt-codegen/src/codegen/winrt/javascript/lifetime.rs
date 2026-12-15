@@ -329,6 +329,19 @@ function bindMethodHandle(method, DynWinRtValue) {\n\
     invokeObjToBool: typeof method.invokeObjToBool === 'function' ? (obj, a) => method.invokeObjToBool(obj, a) : (obj, a) => { const r = invokeObj(obj, a); try { return r.toBool(); } finally { _releaseFallbackTemp(r); } },\n\
   };\n\
 }\n\
+function withActivationFactory(Value, name, iid, invoke) {\n\
+  let factory;\n\
+  if (typeof Value._cachedActivationFactory === 'function') {\n\
+    factory = Value._cachedActivationFactory(name, iid);\n\
+  } else {\n\
+    const base = Value.activationFactory(name);\n\
+    if (iid == null) factory = base;\n\
+    else {\n\
+      try { factory = base.cast(iid); } finally { base.release(); }\n\
+    }\n\
+  }\n\
+  try { return invoke(factory); } finally { factory.release(); }\n\
+}\n\
 function withOwnedInputs(fn) {\n\
   const owned = [];\n\
   const own = (value) => { owned.push(value); return value; };\n\
@@ -1817,7 +1830,8 @@ function ovrOwnedArray(value, label, bytes, capacity, elementType, writeElem, Ar
       if (v !== null && el !== v && el !== v?._obj) temps.push(el);\n\
       items.push(el);\n\
     }\n\
-    return ArrayCtor.fromObjectValues(items, elementType).toValue();\n\
+    const array = ArrayCtor.fromObjectValues(items, elementType);\n\
+    try { return array.toValue(); } finally { array.release?.(); }\n\
   } finally {\n\
     for (let i = temps.length - 1; i >= 0; i--) {\n\
       try { temps[i].release?.(); } catch {}\n\
@@ -1845,6 +1859,7 @@ exports.withTemporaryCast = withTemporaryCast;\n\
 exports.installInterfaceMixin = installInterfaceMixin;\n\
 exports.bindMethodHandle = bindMethodHandle;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
+exports.withActivationFactory = withActivationFactory;\n\
 exports.boxOwnedObject = boxOwnedObject;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
 exports.createProgressAsync = createProgressAsync;\n\
@@ -1939,6 +1954,7 @@ export {\n\
   installInterfaceMixin,\n\
   bindMethodHandle,\n\
   withOwnedInputs,\n\
+  withActivationFactory,\n\
   boxOwnedObject,\n\
   awaitAbortableAsync,\n\
   createProgressAsync,\n\

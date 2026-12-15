@@ -199,6 +199,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "installInterfaceMixin",
     "bindMethodHandle",
     "withOwnedInputs",
+    "withActivationFactory",
     "boxOwnedObject",
     "awaitAbortableAsync",
     "createProgressAsync",
@@ -1372,10 +1373,6 @@ fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &He
     out.push_str(&format!("export class {} {{\n", class.name));
     out.push_str("    _obj;\n");
 
-    // Static cache fields + accessors
-    for field in &class.static_cache_fields {
-        out.push_str(&format!("    {}\n", field));
-    }
     for accessor in &class.static_accessors {
         out.push_str(&format!("    {}\n", accessor));
     }
@@ -1807,16 +1804,24 @@ fn render_member_js(
             let can_cast_shorthand = !event.is_static
                 && event.cast_iid.is_some()
                 && (event.remove_vtable_index.is_none() || add_accessor == remove_accessor);
-            let remove_expr = |idx: usize, tok: &str| {
-                let m_remove = interface_method_call(&event.remove_iface_var, idx);
+            let event_call = |method: String, receiver: &str, arg: &str| {
                 if let Some(ref iid) = event.cast_iid {
                     let with_cast = ref_marker("withTemporaryCast");
                     format!(
-                        "{with_cast}(this._obj, {iid}, __target => {m_remove}.invoke(__target, [{tok}]))"
+                        "{with_cast}(this._obj, {iid}, __target => {method}.invoke(__target, [{arg}]))"
                     )
+                } else if event.is_static {
+                    format!("{receiver}(__factory => {method}.invoke(__factory, [{arg}]))")
                 } else {
-                    format!("{m_remove}.invoke({}, [{tok}])", event.remove_obj_expr)
+                    format!("{method}.invoke({receiver}, [{arg}])")
                 }
+            };
+            let remove_expr = |idx: usize, tok: &str| {
+                event_call(
+                    interface_method_call(&event.remove_iface_var, idx),
+                    &event.remove_obj_expr,
+                    tok,
+                )
             };
             // Subscribe (onX)
             if !event.subscribe_name.is_empty() {
@@ -1832,6 +1837,18 @@ fn render_member_js(
                     static_kw, event.subscribe_name
                 ));
                 if let Some(ref create) = event.delegate_create {
+                    let subscription_callbacks = || {
+                        let add = event_call(
+                            interface_method_call(&event.add_iface_var, event.add_vtable_index),
+                            &event.add_obj_expr,
+                            "h",
+                        );
+                        let remove = event.remove_vtable_index.map_or_else(
+                            || format!("{receiver}.off{event_name}(t)"),
+                            |idx| remove_expr(idx, "t"),
+                        );
+                        format!("h => {add}, t => {remove}")
+                    };
                     if let Some(legacy) = &event.legacy_callback {
                         let name = &legacy.delegate_name;
                         let label = if class_name.is_empty() {
@@ -1856,23 +1873,9 @@ fn render_member_js(
                                 event.add_vtable_index, legacy.callback
                             ));
                         } else {
-                            let m_add =
-                                interface_method_call(&event.add_iface_var, event.add_vtable_index);
-                            let add_fn = if let Some(ref iid) = event.cast_iid {
-                                let with_cast = ref_marker("withTemporaryCast");
-                                format!(
-                                    "h => {with_cast}(this._obj, {iid}, __target => {m_add}.invoke(__target, [h]))"
-                                )
-                            } else {
-                                format!("h => {m_add}.invoke({}, [h])", event.add_obj_expr)
-                            };
-                            let rem_fn = if let Some(idx) = event.remove_vtable_index {
-                                format!("t => {}", remove_expr(idx, "t"))
-                            } else {
-                                format!("t => {receiver}.off{event_name}(t)")
-                            };
+                            let callbacks = subscription_callbacks();
                             out.push_str(&format!(
-                                "        return {ev_ref}.subLegacy({add_fn}, {rem_fn}, {receiver}, '{event_name}', DynWinRtValue, DynWinRtDelegate, callback, {label}, () => {iid_ref}, () => {param_types_ref}, {}, cb => {create}(cb){guard_arg});\n",
+                                "        return {ev_ref}.subLegacy({callbacks}, {receiver}, '{event_name}', DynWinRtValue, DynWinRtDelegate, callback, {label}, () => {iid_ref}, () => {param_types_ref}, {}, cb => {create}(cb){guard_arg});\n",
                                 legacy.callback
                             ));
                         }
@@ -1886,23 +1889,9 @@ fn render_member_js(
                             event.add_vtable_index
                         ));
                     } else {
-                        let m_add =
-                            interface_method_call(&event.add_iface_var, event.add_vtable_index);
-                        let add_fn = if let Some(ref iid) = event.cast_iid {
-                            let with_cast = ref_marker("withTemporaryCast");
-                            format!(
-                                "h => {with_cast}(this._obj, {iid}, __target => {m_add}.invoke(__target, [h]))"
-                            )
-                        } else {
-                            format!("h => {m_add}.invoke({}, [h])", event.add_obj_expr)
-                        };
-                        let rem_fn = if let Some(idx) = event.remove_vtable_index {
-                            format!("t => {}", remove_expr(idx, "t"))
-                        } else {
-                            format!("t => {receiver}.off{event_name}(t)")
-                        };
+                        let callbacks = subscription_callbacks();
                         out.push_str(&format!(
-                            "        return {ev_ref}.sub({add_fn}, {rem_fn}, {receiver}, '{event_name}', {create}(callback));\n"
+                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback));\n"
                         ));
                     }
                 } else {

@@ -495,7 +495,7 @@ const runtime = {{
   DynWinRtMethodSig: function() {{ return sig; }},
   DynWinRtValue: {{
     i32: v => v, i64: v => v, hstring: v => v,
-    activationFactory: () => ({{ cast: () => ({{}}) }}),
+    activationFactory: () => ({{ cast: () => ({{ release() {{}} }}), release() {{}} }}),
   }},
 }};
 const delegateMod = {{
@@ -891,7 +891,6 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
                 has_parameterized_cast: false,
                 is_closable: false,
             }],
-            static_cache_fields: vec![],
             static_accessors: vec![],
             is_closable: false,
             composable: None,
@@ -945,7 +944,7 @@ const runtime = {{
   }},
   DynWinRtValue: {{
     hstring: v => v, u64: v => v, nullValue: () => null,
-    activationFactory: () => ({{ cast: () => ({{}}) }}),
+    activationFactory: () => ({{ cast: () => ({{ release() {{}} }}), release() {{}} }}),
   }},
 }};
 let viewReleases = 0;
@@ -4532,7 +4531,7 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         args: vec![TypeMeta::String],
     };
 
-    let consumer_iface = InterfaceMeta {
+    let mut consumer_iface = InterfaceMeta {
         namespace: "Tests".into(),
         name: "IVectorInputReleaseProbe".into(),
         iid: "a1b2c3d4-1111-2222-3333-444455556666".into(),
@@ -4686,6 +4685,13 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         ],
     };
 
+    consumer_iface.methods.push(MethodMeta {
+        name: "TakeProgress".into(),
+        raw_name: "TakeProgress".into(),
+        vtable_index: 13,
+        params: vec![param("progress", progress_struct.clone())],
+        ..Default::default()
+    });
     let consumer_js = render_js::render(&project::project_interface(
         &Default::default(),
         &consumer_iface,
@@ -4771,7 +4777,7 @@ class DynWinRtValue {{
     return new DynWinRtValue('rawVec:' + items.length, 'vector');
   }}
   static activationFactory() {{
-    return {{ cast: () => new DynWinRtValue('factory', 'none') }};
+    return {{ cast: () => new DynWinRtValue('factory', 'none'), release() {{}} }};
   }}
 }}
 
@@ -4969,6 +4975,21 @@ try {{
 }} finally {{
   throwOnInvoke = false;
 }}
+
+for (const fail of [false, true]) {{
+  resetCounters();
+  createdStructs.length = 0;
+  throwOnInvoke = fail;
+  const take = () => probe.takeProgress({{ totalBytesToSend: 100n, totalBytesToReceive: null, anchor: null }});
+  if (fail) assert.throws(take, /invoke-boom/);
+  else take();
+  assert.equal(nativeInvocations, 1);
+  assert.equal(createdStructs.length, 1);
+  assert.equal(createdStructs[0].released, 1);
+  assert.ok(createdValues.some(v => v.tag.startsWith('structVal:')));
+  assertAllReleased('packed progress input');
+}}
+throwOnInvoke = false;
 
 // --- 2. struct_field_setter for IReference<T> releases newly allocated temporaries only ---
 createdValues.length = 0;
