@@ -214,11 +214,11 @@ fn snapshot_uri_class() {
     assert!(uri_js.contains("_mIUriRuntimeClass(19).getI32(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClass(11).getString(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)"));
-    assert!(uri_js.contains("Uri._fromNativeExact(_mIUriRuntimeClassFactory(6).invokeHstring(Uri.f_IUriRuntimeClassFactory(), uri))"));
+    assert!(uri_js.contains("Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(6).invokeHstring(__factory, uri)))"));
     assert!(uri_js.contains(
-        "_mIUriEscapeStatics(7).invokeHstringToString(Uri.s_IUriEscapeStatics(), toEscape)"
+        "Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(7).invokeHstringToString(__factory, toEscape))"
     ));
-    assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? DynWinRtValue.nullValue() : pUri instanceof Uri ? pUri._obj :"));
+    assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj :"));
     assert!(uri_js.contains("(__get_WwwFormUrlDecoder())._fromNativeExact(v)"));
 
     // Compare against snapshots

@@ -119,7 +119,7 @@ fn projection_properties_feature_detect_fast_accessors() {
 }
 
 #[test]
-fn projection_caches_activation_factories_and_activate_method() {
+fn projection_scopes_activation_factories_and_caches_only_the_method() {
     let class = ClassMeta {
         name: "Widget".into(),
         namespace: "Contoso".into(),
@@ -164,27 +164,23 @@ fn projection_caches_activation_factories_and_activate_method() {
         "{js}"
     );
     assert!(
-        js.contains("static __defaultActivationFactory;")
-            && js.contains(
-                "Widget.__defaultActivationFactory ??= DynWinRtValue.activationFactory('Contoso.Widget')"
-            ),
+        !js.contains("static __defaultActivationFactory;")
+            && !js.contains("static _f_")
+            && !js.contains("static _s_")
+            && js.contains("(DynWinRtValue, 'Contoso.Widget', null, fn)"),
+        "{js}"
+    );
+    assert!(
+        js.contains("(DynWinRtValue, 'Contoso.Widget', IID_IWidgetFactory, fn)"),
+        "{js}"
+    );
+    assert!(
+        js.contains("(DynWinRtValue, 'Contoso.Widget', IID_IWidgetStatics, fn)"),
         "{js}"
     );
     assert!(
         js.contains(
-            "Widget._f_IWidgetFactory ??= DynWinRtValue.activationFactory('Contoso.Widget').cast(IID_IWidgetFactory)"
-        ),
-        "{js}"
-    );
-    assert!(
-        js.contains(
-            "Widget._s_IWidgetStatics ??= DynWinRtValue.activationFactory('Contoso.Widget').cast(IID_IWidgetStatics)"
-        ),
-        "{js}"
-    );
-    assert!(
-        js.contains(
-            "Widget._fromNative(__get_ActivateInstance().invoke(Widget._defaultActivationFactory(), []))"
+            "Widget._fromNative(Widget._defaultActivationFactory(__factory => __get_ActivateInstance().invoke(__factory, [])))"
         ),
         "{js}"
     );
@@ -563,10 +559,10 @@ fn sealed_vs_unsealed_exact_iid_and_slot_handle_caching() {
     ));
     assert!(sealed_js.contains("static _fromNativeExact(obj)"));
     assert!(
-        sealed_js.contains("SealedItem._fromNativeExact(_mISealedItemFactory(6).invokeHstring(")
+        sealed_js.contains("SealedItem._fromNativeExact(SealedItem.f_ISealedItemFactory(__factory => _mISealedItemFactory(6).invokeHstring(")
     );
     // ActivateInstance returns IInspectable*, so createDefault() MUST keep _fromNative (full QI).
-    assert!(sealed_js.contains("SealedItem._fromNative(__get_ActivateInstance().invoke("));
+    assert!(sealed_js.contains("SealedItem._fromNative(SealedItem._defaultActivationFactory(__factory => __get_ActivateInstance().invoke("));
     // static from() borrows an untrusted input, so it MUST keep _fromNativeBorrowed.
     assert!(sealed_js.contains("SealedItem._fromNativeBorrowed("));
 
@@ -595,10 +591,11 @@ new Function('exports', {})(lifetime);
 let regCalls = 0;
 let methodCalls = 0;
 let castCalls = 0;
+const released = [];
 const makeVal = (tag) => ({{
   tag,
   cast(iid) {{ castCalls += 1; return makeVal(tag + ':cast:' + iid); }},
-  release() {{}},
+  release() {{ released.push(tag); }},
 }});
 class FakeMethodHandle {{
   constructor(slot) {{ this.slot = slot; }}
@@ -664,7 +661,12 @@ assert.equal(regCalls, 0, 'interfaces must remain lazily unregistered at module 
 
 const item = mod.SealedItem.createFromText('hello');
 assert.equal(item._obj.tag, 'exact:hello');
-assert.equal(castCalls, 1, 'only the cached activation factory cast should run, zero cast on _fromNativeExact');
+assert.equal(castCalls, 1, 'only the fallback factory cast should run, zero cast on _fromNativeExact');
+assert.equal(released.length, 2);
+assert.equal(released[0], 'fac');
+assert.match(released[1], /^fac:cast:/);
+assert.throws(() => mod.SealedItem.f_ISealedItemFactory(() => {{ throw new Error('failed'); }}), /failed/);
+assert.deepEqual(released.slice(2), released.slice(0, 2));
 for (let i = 0; i < 5; i++) assert.equal(item.port, 8080);
 assert.equal(regCalls, 2, 'factory and default interfaces register once each');
 assert.equal(methodCalls, 2, 'method(slot) must be cached after first call per slot');

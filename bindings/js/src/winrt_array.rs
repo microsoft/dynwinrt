@@ -356,6 +356,16 @@ impl Drop for DynWinRTArray {
 
 #[napi]
 impl DynWinRTArray {
+  /// Release the backing storage, leaving an empty array of the same element type.
+  /// Values previously returned by toValue() retain their own copy.
+  #[napi]
+  pub fn release(&mut self) -> napi::Result<()> {
+    self.ensure_existing_com_apartment()?;
+    self.0 = dynwinrt::ArrayData::empty(self.0.element_type.clone());
+    self.1 = None;
+    Ok(())
+  }
+
   #[napi]
   pub fn len(&self) -> u32 {
     self.0.len() as u32

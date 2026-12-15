@@ -3,6 +3,7 @@
 
 //! WinRT collection convenience projections.
 
+use super::super::signature::temporary_array_value;
 use super::*;
 use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 
@@ -245,21 +246,24 @@ pub(super) fn project_collection_helpers(
                     let fill_index =
                         fill_array_output_index(get_many).expect("GetMany FillArray output");
                     let count_index = method_abi_output_count(get_many) - 1;
+                    let fill_value = temporary_array_value(&fill_expr);
                     let invoke = format!(
                         "{}.invokeAll({object_expr}, \
-                         [DynWinRtValue.u32(startIndex), _a.toValue()])",
+                         [DynWinRtValue.u32(startIndex), {fill_value}])",
                         interface_method_call(&iface_var, get_many.vtable_index)
                     );
                     let arr_convert = convert_array_return(
                         context,
-                        &format!("_r[{fill_index}].asArray()"),
+                        "take()",
                         elem,
                         known_types,
                         &NO_DEFERRED,
+                        Some("count"),
                     );
+                    debug_assert_eq!(fill_index, 0);
                     let return_expr = format!(
-                        "(() => {{ const _a = {fill_expr}; const _r = {invoke}; \
-                         return {arr_convert}.slice(0, _r[{count_index}].toNumber()); }})()"
+                        "{}({invoke}, [(v, take, count) => {arr_convert}], {count_index})",
+                        ref_marker("projectOwnedOutputs")
                     );
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "getMany".into(),
@@ -314,9 +318,10 @@ pub(super) fn project_collection_helpers(
                     .map(|m| m.vtable_index)
                 {
                     if let Some(items_expr) = ts_array_from_items(context, "items", elem) {
+                        let items_value = temporary_array_value(&items_expr);
                         let invoke = format!(
                             "{}.invoke({object_expr}, \
-                             [{items_expr}.toValue()])",
+                             [{items_value}])",
                             interface_method_call(&iface_var, replace_all_idx)
                         );
                         members.push(ProjectedMember::Method(ProjectedMethod {

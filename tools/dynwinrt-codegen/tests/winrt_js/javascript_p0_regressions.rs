@@ -64,6 +64,46 @@ fn run_node(source: &str) {
     );
 }
 
+#[test]
+fn array_outputs_release_containers_unused_elements_and_partial_results() {
+    run_node(
+        r#"
+const assert = require('node:assert/strict');
+const { projectOwnedArrayValue, projectOwnedOutputs, consumeOwnedArrayValue } = __realLifetime;
+const handle = () => ({ releases: 0, release() { this.releases++; } });
+const elements = [handle(), handle(), handle()];
+const raw = { ...handle(), arrayValues: () => elements.slice() };
+const count = { ...handle(), toNumber: () => 1 };
+const [item] = projectOwnedOutputs([raw, count], [
+  (_, take, n) => projectOwnedArrayValue(take(), v => ({ _obj: v }), n),
+], 1);
+assert.equal(item._obj, elements[0]);
+assert.deepEqual([raw, count, ...elements].map(v => v.releases), [1, 1, 0, 1, 1]);
+__realLifetime.releaseProjected(item);
+
+const sources = [handle(), handle(), handle(), handle()];
+const cast = handle();
+const outer = { ...handle(), arrayValues: () => sources.slice() };
+const sibling = handle();
+assert.throws(() => projectOwnedOutputs([outer, sibling], [
+  (_, take) => projectOwnedArrayValue(take(), (v, i) => {
+    if (i === 0) return v;
+    if (i === 1) return { _obj: cast };
+    throw Error('bad item');
+  }),
+  v => v,
+]), /bad item/);
+for (const v of [outer, sibling, cast, ...sources]) assert.equal(v.releases, 1);
+
+const view = handle();
+const typed = { ...handle(), asArray: () => view };
+assert.throws(() => consumeOwnedArrayValue(typed, () => { throw Error('bad vector'); }), /bad vector/);
+assert.equal(view.releases, 1);
+assert.equal(typed.releases, 1);
+"#,
+    );
+}
+
 fn param(name: &str, typ: TypeMeta) -> ParamMeta {
     ParamMeta {
         name: name.into(),
@@ -495,7 +535,7 @@ const runtime = {{
   DynWinRtMethodSig: function() {{ return sig; }},
   DynWinRtValue: {{
     i32: v => v, i64: v => v, hstring: v => v,
-    activationFactory: () => ({{ cast: () => ({{}}) }}),
+    activationFactory: () => ({{ cast: () => ({{ release() {{}} }}), release() {{}} }}),
   }},
 }};
 const delegateMod = {{
@@ -891,7 +931,6 @@ fn b11_overload_dispatch_handles_classes_structs_uint8array_bigint_and_cross_int
                 has_parameterized_cast: false,
                 is_closable: false,
             }],
-            static_cache_fields: vec![],
             static_accessors: vec![],
             is_closable: false,
             composable: None,
@@ -945,7 +984,7 @@ const runtime = {{
   }},
   DynWinRtValue: {{
     hstring: v => v, u64: v => v, nullValue: () => null,
-    activationFactory: () => ({{ cast: () => ({{}}) }}),
+    activationFactory: () => ({{ cast: () => ({{ release() {{}} }}), release() {{}} }}),
   }},
 }};
 let viewReleases = 0;
@@ -4165,6 +4204,7 @@ class MockVal {{
 }}
 let storedContent = new MockVal('null');
 let storedItems = [];
+let releasedArrays = 0, releasedViews = 0;
 const sig = {{ addIn() {{ return this; }}, addOut() {{ return this; }} }};
 const mockToWinrtObject = Object.assign(
   function toWinrtObject(v) {{
@@ -4194,7 +4234,10 @@ const runtime = {{
         method(slot) {{
           if (slot === 6) return {{ getObj() {{ return storedContent; }}, invoke() {{ return storedContent; }} }};
           if (slot === 7) return {{ invoke(_o, [v]) {{ storedContent = v; }} }};
-          if (slot === 8) return {{ invoke() {{ return {{ asArray: () => ({{ toValues: () => storedItems }}) }}; }} }};
+          if (slot === 8) return {{ invoke() {{ return {{
+            asArray: () => ({{ toValues: () => storedItems.slice(), release() {{ releasedViews++; }} }}),
+            release() {{ releasedArrays++; }},
+          }}; }} }};
           if (slot === 9) return {{ invoke(_o, [v]) {{ storedItems = v.items; }} }};
           throw new Error('unexpected slot ' + slot);
         }},
@@ -4209,6 +4252,7 @@ const runtime = {{
 }};
 const runtimeClasses = {{
   projectOwnedObject: (v) => (v == null || v.isNull() ? null : v),
+  projectBorrowedObject: (v) => (v == null || v.isNull() ? null : v),
 }};
 const mod = {{}};
 new Function('exports', 'require', {})(mod, (id) =>
@@ -4236,6 +4280,10 @@ assert.equal(host.items[0], projected._obj);
 assert.equal(host.items[1], raw);
 assert.equal(host.items[2].tag, 'boxed:item-str');
 assert.equal(host.items[3], null);
+assert.equal(releasedArrays, 4);
+assert.equal(releasedViews, 4);
+assert.equal(projected._obj.released, 0);
+assert.equal(raw.released, 0);
 assert.equal(boxedReleased, 2);
 "#,
         serde_json::to_string(&host_js).unwrap(),
@@ -4532,7 +4580,7 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         args: vec![TypeMeta::String],
     };
 
-    let consumer_iface = InterfaceMeta {
+    let mut consumer_iface = InterfaceMeta {
         namespace: "Tests".into(),
         name: "IVectorInputReleaseProbe".into(),
         iid: "a1b2c3d4-1111-2222-3333-444455556666".into(),
@@ -4686,6 +4734,13 @@ fn vector_input_and_struct_ireference_release_temporary_handles() {
         ],
     };
 
+    consumer_iface.methods.push(MethodMeta {
+        name: "TakeProgress".into(),
+        raw_name: "TakeProgress".into(),
+        vtable_index: 13,
+        params: vec![param("progress", progress_struct.clone())],
+        ..Default::default()
+    });
     let consumer_js = render_js::render(&project::project_interface(
         &Default::default(),
         &consumer_iface,
@@ -4771,7 +4826,7 @@ class DynWinRtValue {{
     return new DynWinRtValue('rawVec:' + items.length, 'vector');
   }}
   static activationFactory() {{
-    return {{ cast: () => new DynWinRtValue('factory', 'none') }};
+    return {{ cast: () => new DynWinRtValue('factory', 'none'), release() {{}} }};
   }}
 }}
 
@@ -4969,6 +5024,21 @@ try {{
 }} finally {{
   throwOnInvoke = false;
 }}
+
+for (const fail of [false, true]) {{
+  resetCounters();
+  createdStructs.length = 0;
+  throwOnInvoke = fail;
+  const take = () => probe.takeProgress({{ totalBytesToSend: 100n, totalBytesToReceive: null, anchor: null }});
+  if (fail) assert.throws(take, /invoke-boom/);
+  else take();
+  assert.equal(nativeInvocations, 1);
+  assert.equal(createdStructs.length, 1);
+  assert.equal(createdStructs[0].released, 1);
+  assert.ok(createdValues.some(v => v.tag.startsWith('structVal:')));
+  assertAllReleased('packed progress input');
+}}
+throwOnInvoke = false;
 
 // --- 2. struct_field_setter for IReference<T> releases newly allocated temporaries only ---
 createdValues.length = 0;

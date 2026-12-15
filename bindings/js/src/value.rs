@@ -12,6 +12,8 @@ use napi::{
 use napi_derive::napi;
 use windows::core::{IUnknown, Interface, HSTRING};
 
+pub(crate) use crate::activation_factory::clear as clear_activation_factory_cache_for_current_thread;
+
 #[path = "com_value.rs"]
 pub(crate) mod com_value;
 
@@ -633,6 +635,19 @@ impl DynWinRTValue {
     Self::activation_factory_native(&name).map_err(|e| {
       crate::winrt_error::throw_dynwinrt_context(env, e, &format!("ActivationFactory '{name}'"))
     })
+  }
+
+  /// Internal generated-code helper. Each result owns an independently releasable reference.
+  #[napi(
+    js_name = "_cachedActivationFactory",
+    ts_args_type = "className: string, targetIid?: WinGuid | null"
+  )]
+  pub fn cached_activation_factory(
+    env: Env,
+    class_name: String,
+    target_iid: Option<&WinGUID>,
+  ) -> napi::Result<DynWinRTValue> {
+    crate::activation_factory::get(env, class_name, target_iid.map(|iid| iid.0)).map(Self::new)
   }
 
   /// Create an owned WinRT IBuffer by copying a Node.js Buffer or Uint8Array.
