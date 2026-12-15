@@ -46,6 +46,66 @@ function own(t: ExecutionContext, value: InstanceType<typeof DynWinRtValue>) {
   return value
 }
 
+test('released arguments never reach WinRT slots, including nullable object inputs', (t) => {
+  const iid = WinGuid.parse('0de95d84-d02b-46a4-a461-131a3e490af6')
+  const type = DynWinRtType.object()
+  const slots = [1, 2, 3].map((count) => {
+    let signature = new DynWinRtMethodSig()
+    for (let i = 0; i < count; i++) signature = signature.addIn(type)
+    return { name: `Take${count}`, vtableIndex: 5 + count, signature }
+  })
+  let calls = 0
+  const impl = DynWinRtImplementation.create(
+    [DynWinRtInterfacePlan.create('IReleasedInputs', DynWinRtType.interface(iid), slots)],
+    () => {
+      calls++
+      return []
+    },
+    'Tests.ReleasedInputs',
+  )
+  t.teardown(() => impl.dispose())
+  const view = own(t, own(t, impl.toValue()).cast(iid))
+  const nil = own(t, DynWinRtValue.nullValue())
+  const expired = DynWinRtValue.nullValue()
+  expired.release()
+  expired.release()
+  t.true(expired.isNull())
+  t.is(toWinrtObject(nil), nil)
+  t.throws(() => DynWinRtValue.boxReference(expired, DynWinRtType.u32()), { message: /released/ })
+  for (const { signature, vtableIndex } of slots) {
+    const method = signature.bindSlot(vtableIndex)
+    const args = Array<DynWinRtValue>(vtableIndex - 5).fill(nil)
+    own(t, method.invoke(view, args))
+    args[args.length - 1] = expired
+    t.throws(() => method.invoke(view, args), { message: /released/ })
+  }
+  t.is(calls, 3)
+})
+
+test('released values cannot be boxed or stored as null in owning conversions', (t) => {
+  const type = DynWinRtType.object()
+  const holder = DynWinRtStruct.create(DynWinRtType.structType('Tests.ReleasedHolder', [type]))
+  const original = own(t, toWinrtObject('keep'))
+  holder.setObject(0, original)
+  const expired = toWinrtObject('expired')
+  expired.release()
+  for (const convert of [
+    () => toWinrtObject(expired),
+    () => toWinrtObject({ _obj: expired }),
+    () => toWinrtObject([expired], PropertyType.InspectableArray),
+    () => DynWinRtValue.createVector([expired], type),
+    () => DynWinRtValue.createMap([expired], [original], type, type),
+    () => DynWinRtValue.createMap([original], [expired], type, type),
+    () => DynWinRtArray.fromObjectValues([expired], type),
+    () => holder.setObject(0, expired),
+  ]) {
+    t.throws(convert, { message: /released/ })
+  }
+  t.true(sameWinrtObject(own(t, holder.getObject(0)), original))
+  holder.setObject(0, own(t, DynWinRtValue.nullValue()))
+  t.true(own(t, holder.getObject(0)).isNull())
+})
+
 test('unsigned enums retain SDK IIDs and high-bit values across native storage', (t) => {
   const flags = DynWinRtType.enumType(
     'Windows.Gaming.Input.GamepadButtons',
@@ -1449,6 +1509,7 @@ test('DynWinRtMethodHandle fast getters, setters, typed invokes, get*OnIid, and 
     pendingReleaseArg = objArg
     call(objArg)
     pendingReleaseArg = null
+    t.throws(() => call(objArg), { message: /released/ })
   }
 
   // Two-output signatures work across invoke(), invokeHstring(), and invokeI32() with single native call.

@@ -886,6 +886,16 @@ fn full_signature_fixture() -> Vec<u8> {
     ];
     for (name, id, return_type, parameters) in [
         (
+            "Visit",
+            0x5d516909,
+            Type::I32,
+            vec![(
+                "peer",
+                Type::named("Tests.Callbacks", "sameWinrtObject"),
+                ParamAttributes::In,
+            )],
+        ),
+        (
             "ValueHandler",
             0x5d5168f1,
             Type::I32,
@@ -1168,6 +1178,31 @@ fn full_signature_fixture() -> Vec<u8> {
             file.Param(name, (index + 1) as u16, direction);
         }
     }
+    let peer = file.TypeDef(
+        "Tests.Callbacks",
+        "sameWinrtObject",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let mut values = vec![Value::U32(0x5d51690a), Value::U16(2), Value::U16(3)];
+    values.extend((4..12).map(Value::U8));
+    guid(&mut file, peer, values);
+    file.MethodDef(
+        "Read",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        MethodAttributes::Public
+            | MethodAttributes::Virtual
+            | MethodAttributes::Abstract
+            | MethodAttributes::NewSlot,
+        MethodImplAttributes::default(),
+    );
     let host = file.TypeDef(
         "Tests.Callbacks",
         "IHost",
@@ -1235,6 +1270,74 @@ fn full_signature_fixture() -> Vec<u8> {
         }
     }
     file.into_stream()
+}
+
+#[test]
+fn delegate_runtime_import_preserves_same_named_callback_type_in_cjs_and_esm() {
+    let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("bindings").join("js"));
+    if !runtime.join("dist/winrt.js").is_file() {
+        eprintln!("Skipping native JS delegate checks: matching production binding is not built");
+        return;
+    }
+    let fixture = Fixture::new();
+    let metadata = fixture.0.join("Signatures.winmd");
+    fs::write(&metadata, full_signature_fixture()).unwrap();
+    let node = std::env::var_os("DYNWINRT_TEST_NODE").unwrap_or_else(|| "node".into());
+    for format in ["cjs", "esm"] {
+        let output = fixture.0.join(format);
+        let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&metadata)
+            .args([
+                "--class-name",
+                "Tests.Callbacks.Visit,Tests.Callbacks.sameWinrtObject",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", diagnostics(&result));
+        let script = r#"
+import assert from 'node:assert/strict';
+import { mkdirSync, symlinkSync } from 'node:fs';
+import { createRequire } from 'node:module';
+mkdirSync('node_modules/@microsoft', { recursive: true });
+symlinkSync(process.argv[2], 'node_modules/@microsoft/dynwinrt', 'junction');
+const require = createRequire(import.meta.url);
+const g = process.argv[1] === 'esm' ? await import('./index.js') : require('./index.js');
+const owner = g.sameWinrtObject.implement({ read: () => 42 });
+let callbacks = 0;
+const raw = g.VisitCreate(peer => {
+    callbacks++;
+    assert.ok(peer instanceof g.sameWinrtObject);
+    try { return peer.read(); } finally { g.releaseProjected(peer); }
+});
+const visit = g.VisitFromValue(raw);
+try {
+    assert.equal(visit(owner.value), 42);
+    assert.equal(callbacks, 1);
+    raw.release();
+    assert.throws(() => g.VisitCreate(raw), /released/);
+    assert.throws(() => g.VisitFromValue(raw), /released/);
+} finally {
+    g.releaseProjected(visit);
+    raw.release();
+    owner.dispose();
+    owner.release();
+}
+console.log(JSON.stringify({ callbacks }));
+"#;
+        bounded_native(
+            Command::new(&node)
+                .current_dir(&output)
+                .args(["--input-type=module", "-e", script, format])
+                .arg(&runtime),
+        );
+    }
 }
 
 #[test]

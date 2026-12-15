@@ -586,7 +586,7 @@ test('metadata-described delegate callers use slot 3 and reject invalid targets 
   t.throws(() => method.invoke(value, []), { message: /count/i })
   t.throws(() => method.invoke(value, [DynWinRtValue.hstring('wrong')]))
   t.throws(() => method.invoke(value, [DynWinRtType.i32() as unknown as DynWinRtValue]))
-  t.throws(() => method.invoke(DynWinRtValue.nullValue(), [DynWinRtValue.i32(1)]))
+  t.throws(() => method.invoke(DynWinRtValue.nullValue(), [DynWinRtValue.i32(1)]), { message: /live managed Object/ })
   t.throws(() => DynWinRtDelegateMethod.create(WinGuid.parse('00000000-0000-0000-c000-000000000046'), signature), {
     message: /infrastructure/,
   })
@@ -596,7 +596,7 @@ test('metadata-described delegate callers use slot 3 and reject invalid targets 
   t.deepEqual(received, [41])
   t.deepEqual(method.invoke(value, [DynWinRtValue.i32(42)]), [])
   value.release()
-  t.throws(() => method.invoke(value, [DynWinRtValue.i32(43)]), { message: /live managed Object/ })
+  t.throws(() => method.invoke(value, [DynWinRtValue.i32(43)]), { message: /released/ })
 })
 
 test('delegate owner release is idempotent and preserves independently retained native values', (t) => {
@@ -647,7 +647,7 @@ for (const api of ['prepared', 'value'] as const) {
     t.deepEqual(invoke(value, [DynWinRtValue.i32(1)]), [])
     t.deepEqual(received, [1, 2])
     t.true(value.isNull())
-    t.throws(() => invoke(value, [DynWinRtValue.i32(3)]), { message: /live managed Object/ })
+    t.throws(() => invoke(value, [DynWinRtValue.i32(3)]), { message: /released/ })
   })
 }
 

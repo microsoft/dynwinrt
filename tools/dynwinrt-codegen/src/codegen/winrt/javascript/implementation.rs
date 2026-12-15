@@ -1113,6 +1113,9 @@ pub(crate) fn delegate_callback_type(
     projector.callback_type()
 }
 
+// `$` is legal in JS but excluded from projected metadata identifiers.
+pub(super) const DELEGATE_IDENTITY_BINDING: &str = "$sameWinrtObject";
+
 fn project_delegate_root(
     projector: &Projector<'_>,
     mut support: String,
@@ -1288,15 +1291,18 @@ fn project_delegate_root(
     if method.output_count > 0 && writes_struct_outputs(method) {
         check.push_str("    __impl.reqStructs(DynWinRtStruct);\n");
     }
+    // isNull() also reports released handles. Validate apparent nulls before
+    // replacing the carrier; non-null inputs are validated by cast() instead.
+    let same_object = DELEGATE_IDENTITY_BINDING;
     let mut factory_body = format!(
-        "\nexport function {create}(callback) {{\n    if (callback instanceof DynWinRtDelegate) {{\n        const value = callback.toValue();\n        try {{ return value.cast(IID_{name}); }} finally {{ value.release(); }}\n    }}\n    const raw = callback instanceof DynWinRtValue ? callback : callback?._obj;\n    if (raw instanceof DynWinRtValue) return raw.isNull() ? DynWinRtValue.nullValue() : raw.cast(IID_{name});\n{check}    const owner = {create_body};\n    try {{ return owner.toValue(); }} finally {{ owner.release(); }}\n}}\n"
+        "\nexport function {create}(callback) {{\n    if (callback instanceof DynWinRtDelegate) {{\n        const value = callback.toValue();\n        try {{ return value.cast(IID_{name}); }} finally {{ value.release(); }}\n    }}\n    const raw = callback instanceof DynWinRtValue ? callback : callback?._obj;\n    if (raw instanceof DynWinRtValue) return raw.isNull() && {same_object}(raw, null) ? DynWinRtValue.nullValue() : raw.cast(IID_{name});\n{check}    const owner = {create_body};\n    try {{ return owner.toValue(); }} finally {{ owner.release(); }}\n}}\n"
     );
     let body = projector.delegate_call_body(method, |inputs| {
         format!("method.invoke(native, [{inputs}])")
     })?;
     let cast_borrowed = super::signature::ref_marker("castProjectedValueBorrowed");
     factory_body.push_str(&format!(
-        "\nlet __delegateMethod;\nexport function {wrap}(value) {{\n    if (value.isNull()) return null;\n    const __impl = {impl_ref};\n    const method = (__delegateMethod ??= DynWinRtDelegateMethod.create(IID_{name}, {signature}));\n    const native = {cast_borrowed}(value, IID_{name}, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value: native }});\n    return callback;\n}}\n",
+        "\nlet __delegateMethod;\nexport function {wrap}(value) {{\n    if (value.isNull() && {same_object}(value, null)) return null;\n    const __impl = {impl_ref};\n    const method = (__delegateMethod ??= DynWinRtDelegateMethod.create(IID_{name}, {signature}));\n    const native = {cast_borrowed}(value, IID_{name}, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value: native }});\n    return callback;\n}}\n",
     ));
     let callback_type = projector.callback_type()?;
     let factory_declarations = format!(

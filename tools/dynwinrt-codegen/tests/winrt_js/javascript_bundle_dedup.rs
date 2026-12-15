@@ -396,6 +396,7 @@ export function DynWinRtMethodSig() {
 export const DynWinRtArray = {};
 export const DynWinRtDelegate = {};
 export const DynWinRtDelegateMethod = {};
+export const sameWinrtObject = (a, b) => (a?.isNull() ? null : a) === (b?.isNull() ? null : b);
 export const DynWinRtInterfacePlan = { create: (...args) => ({ args }) };
 export const DynWinRtImplementation = {};
 export const DynWinRtImplementationHandle = {};
@@ -472,6 +473,7 @@ module.exports = {
   DynWinRtArray: {},
   DynWinRtDelegate: {},
   DynWinRtDelegateMethod: {},
+  sameWinrtObject: (a, b) => (a?.isNull() ? null : a) === (b?.isNull() ? null : b),
   DynWinRtInterfacePlan: { create: (...args) => ({ args }) },
   DynWinRtImplementation: {},
   DynWinRtImplementationHandle: {},
