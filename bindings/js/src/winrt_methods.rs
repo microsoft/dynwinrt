@@ -1338,6 +1338,10 @@ mod tests {
         assert!(value.is_released());
         assert!(value.is_null());
         assert!(value.borrow_object_raw("not an Object").is_err());
+        assert!(value.checked_winrt_value().is_err());
+        assert!(value.borrow_checked_winrt_value().is_err());
+        assert!(value.clone_checked_winrt_value().is_err());
+        assert!(value.checked_as_object().is_err());
         assert!(value.ensure_not_actively_borrowed().is_err());
         // Physical COM reference is STILL alive and performed 0 AddRefs.
         assert_eq!(released_flag.load(Ordering::SeqCst), 0);

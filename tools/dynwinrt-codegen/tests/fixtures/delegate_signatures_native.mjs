@@ -271,6 +271,9 @@ try {
     copy.release();
     assert.equal(generated.ValueHandlerFromValue(nullValue), null);
     nullValue.release();
+    assert.throws(() => generated.ValueHandlerCreate(nullValue), /released/);
+    assert.throws(() => generated.ValueHandlerFromValue(nullValue), /released/);
+    assert.throws(() => generated.ValueHandlerCreate(asyncView), /released/);
 
     const invalid = generated.ArrayHandlerCreate(() => ({ filled: [], received: [], result: true }));
     const invokeInvalid = generated.ArrayHandlerFromValue(invalid);

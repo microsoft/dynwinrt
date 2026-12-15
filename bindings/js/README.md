@@ -825,7 +825,10 @@ deterministic LIFO release; `releaseProjected(...values)` accepts one or more
 (skipping `null`/`undefined` cleanly), releases each handle, and removes
 released wrappers from any active scope. Projects that never create a scope do
 not retain projected values. Direct runtime users can also release an individual
-`DynWinRtValue` with `value.release()`.
+`DynWinRtValue` with `value.release()`. Repeated releases are harmless. A
+released handle still reports `isNull()` for inspection, but passing it as a
+WinRT input throws. To pass a nullable value, use `null` where supported or
+a live `DynWinRtValue.nullValue()`.
 
 For component trees or long-lived object graphs, `scope.createChildScope()`
 creates a detached child scope owned by `scope` that can be disposed in any

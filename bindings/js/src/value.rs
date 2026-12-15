@@ -129,7 +129,7 @@ impl ReceiverBorrowGuard<'_> {
 /// Pins a `DynWinRTValue`'s validated `WinRTValue` immutably across a native COM
 /// call without COM `AddRef`/`Release` and without holding a `RefCell` borrow.
 pub(crate) struct BorrowedWinRTValue<'a> {
-  _guard: Option<ActiveBorrowGuard<'a>>,
+  _guard: ActiveBorrowGuard<'a>,
   value: &'a dynwinrt::WinRTValue,
 }
 
@@ -165,10 +165,12 @@ impl DynWinRTValue {
   pub(crate) fn checked_winrt_value(
     &self,
   ) -> napi::Result<std::cell::Ref<'_, dynwinrt::WinRTValue>> {
-    let state = self.state.borrow();
     if self.released.get() {
-      return Ok(std::cell::Ref::map(state, |_| com_value::null_winrt()));
+      return Err(napi::Error::from_reason(
+        "Cannot use a released DynWinRtValue",
+      ));
     }
+    let state = self.state.borrow();
     state.ensure_existing_com_apartment()?;
     if state.has_com_payload() {
       return Err(napi::Error::from_reason(
@@ -182,50 +184,20 @@ impl DynWinRTValue {
   /// across COM `AddRef`/`QueryInterface` inside `WinRTValue::clone()`.
   #[inline]
   pub(crate) fn clone_checked_winrt_value(&self) -> napi::Result<dynwinrt::WinRTValue> {
-    if self.released.get() {
-      return Ok(dynwinrt::WinRTValue::Null);
-    }
-    let _guard = self.acquire_borrow_guard()?;
-    {
-      let state = self.state.borrow();
-      state.ensure_existing_com_apartment()?;
-      if state.has_com_payload() {
-        return Err(napi::Error::from_reason(
-          "Expected a WinRT value, not a Classic COM payload",
-        ));
-      }
-    }
-    // Safety: `_guard` holds `active_borrows > 0`, during which no code path
-    // calls `state.borrow_mut()` or mutates/drops `state.winrt`.
-    let cloned = unsafe { (&*self.state.as_ptr()).winrt.clone() };
-    Ok(cloned)
+    Ok(self.borrow_checked_winrt_value()?.clone())
   }
 
   /// Borrow the validated WinRT carrier across a native COM call without COM
   /// `AddRef`/`Release` and without holding a `RefCell` borrow across COM calls.
   #[inline]
   pub(crate) fn borrow_checked_winrt_value(&self) -> napi::Result<BorrowedWinRTValue<'_>> {
-    if self.released.get() {
-      return Ok(BorrowedWinRTValue {
-        _guard: None,
-        value: com_value::null_winrt(),
-      });
-    }
     let guard = self.acquire_borrow_guard()?;
-    {
-      let state = self.state.borrow();
-      state.ensure_existing_com_apartment()?;
-      if state.has_com_payload() {
-        return Err(napi::Error::from_reason(
-          "Expected a WinRT value, not a Classic COM payload",
-        ));
-      }
-    }
+    drop(self.checked_winrt_value()?);
     // Safety: `guard` holds `active_borrows > 0`, during which no code path
     // calls `state.borrow_mut()` or mutates/drops `state.winrt`.
     let value = unsafe { &(&*self.state.as_ptr()).winrt };
     Ok(BorrowedWinRTValue {
-      _guard: Some(guard),
+      _guard: guard,
       value,
     })
   }
@@ -234,22 +206,7 @@ impl DynWinRTValue {
   /// without holding a `RefCell` borrow across the COM call.
   #[inline]
   pub(crate) fn checked_as_object(&self) -> napi::Result<Option<IUnknown>> {
-    if self.released.get() {
-      return Ok(None);
-    }
-    let _guard = self.acquire_borrow_guard()?;
-    {
-      let state = self.state.borrow();
-      state.ensure_existing_com_apartment()?;
-      if state.has_com_payload() {
-        return Err(napi::Error::from_reason(
-          "Expected a WinRT value, not a Classic COM payload",
-        ));
-      }
-    }
-    // Safety: `_guard` pins `state` immutably with zero `borrow_mut()`.
-    let object = unsafe { (&*self.state.as_ptr()).winrt.as_object() };
-    Ok(object)
+    Ok(self.borrow_checked_winrt_value()?.as_object())
   }
 
   /// Extract a cloned `IUnknown` from a `WinRTValue::Object` only, without
@@ -1242,6 +1199,9 @@ impl DynWinRTValue {
   /// objects (`E_NOINTERFACE`), unimplemented (`E_NOTIMPL`), empty names, or errors.
   #[napi]
   pub fn get_runtime_class_name(&self) -> napi::Result<Option<String>> {
+    if self.is_released() {
+      return Ok(None);
+    }
     let Some(object) = self.checked_as_object()? else {
       return Ok(None);
     };
