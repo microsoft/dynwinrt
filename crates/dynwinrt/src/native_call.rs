@@ -7754,6 +7754,12 @@ mod tests {
             &table.generic(crate::metadata_table::IASYNC_ACTION, 1),
             &[table.i32_type()],
         );
+        let nested_wrap1 =
+            table.parameterized(&generic_ivector, std::slice::from_ref(&host_ivector_2arg));
+        let nested_wrap2 =
+            table.parameterized(&generic_ivector, std::slice::from_ref(&nested_wrap1));
+        let async_nested_bad = table.async_operation(&nested_wrap1);
+        let invalid_base_param = table.parameterized(&table.i32_type(), &[table.i32_type()]);
         let open_async_op = table.async_operation(&generic_ivector);
         let open_async_action_prog = table.async_action_with_progress(&generic_ivector);
         let open_async_op_prog =
@@ -8008,28 +8014,32 @@ mod tests {
             );
         };
 
-        for (elem, warm_target) in [
-            (&open_generic_param, &open_generic_param),
-            (&wrong_arity_param, &wrong_arity_param),
-            (&zero_arity_param, &zero_arity_param),
-            (&host_ivector_2arg, &host_ivector_2arg),
-            (&iface_ivector_2arg, &iface_ivector_2arg),
-            (&host_imap_1arg, &host_imap_1arg),
-            (&struct_with_imap_1arg, &host_imap_1arg),
-            (&host_iref_2arg, &host_iref_2arg),
-            (&host_async_action_1arg, &host_async_action_1arg),
-            (&open_async_op, &open_async_op),
-            (&open_async_action_prog, &open_async_action_prog),
-            (&open_async_op_prog, &open_async_op_prog),
-            (&open_rc, &open_rc),
-            (&struct_with_open_param, &open_generic_param),
+        for (elem, warm_target, expect_legacy_iid) in [
+            (&open_generic_param, &open_generic_param, true),
+            (&wrong_arity_param, &wrong_arity_param, true),
+            (&zero_arity_param, &zero_arity_param, true),
+            (&host_ivector_2arg, &host_ivector_2arg, true),
+            (&iface_ivector_2arg, &iface_ivector_2arg, true),
+            (&host_imap_1arg, &host_imap_1arg, true),
+            (&struct_with_imap_1arg, &host_imap_1arg, true),
+            (&host_iref_2arg, &host_iref_2arg, true),
+            (&host_async_action_1arg, &host_async_action_1arg, true),
+            (&nested_wrap1, &nested_wrap1, true),
+            (&nested_wrap2, &nested_wrap2, true),
+            (&async_nested_bad, &async_nested_bad, true),
+            (&invalid_base_param, &invalid_base_param, false),
+            (&open_async_op, &open_async_op, true),
+            (&open_async_action_prog, &open_async_action_prog, true),
+            (&open_async_op_prog, &open_async_op_prog, true),
+            (&open_rc, &open_rc, true),
+            (&struct_with_open_param, &open_generic_param, true),
         ] {
             let bundle_before = build_bundle(elem);
             assert_eq!(table.try_iid_kind_pure(elem.kind()), None);
             assert_bundle_rejects(elem, &bundle_before);
 
-            // Warm legacy permissive `.iid()` (must NOT poison the validated IID caches).
-            assert!(warm_target.iid().is_some());
+            // Warm legacy permissive `.iid()` (must NEVER panic and must NOT poison caches).
+            assert_eq!(warm_target.iid().is_some(), expect_legacy_iid);
             assert_eq!(table.try_iid_kind_pure(elem.kind()), None);
 
             // Re-run the EXACT SAME built/prepared signatures after `.iid()` warming.

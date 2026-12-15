@@ -909,7 +909,8 @@ fn struct_layout(typ: &TypeHandle, depth: usize) -> Result<StructLayout> {
     if typ.kind().is_com_pointer() {
         if typ.kind() != TypeKind::Object
             && typ
-                .iid()
+                .table()
+                .try_iid_kind_pure(typ.kind())
                 .is_none_or(|iid| iid == windows_core::GUID::zeroed())
         {
             return Err(unsupported());
@@ -994,7 +995,10 @@ fn ireference_inner_type(typ: &TypeHandle) -> Option<(GUID, TypeHandle)> {
     if piid != crate::metadata_table::IREFERENCE {
         return None;
     }
-    let iid = typ.iid().filter(|iid| *iid != GUID::zeroed())?;
+    let iid = typ
+        .table()
+        .try_iid_kind_pure(typ.kind())
+        .filter(|iid| *iid != GUID::zeroed())?;
     let inner = typ.table().make(args[0]);
     Some((iid, inner))
 }
@@ -1078,7 +1082,8 @@ fn collect_struct_ops(
             let expected_iid = if kind == TypeKind::Object {
                 windows_core::IInspectable::IID
             } else {
-                typ.iid()
+                typ.table()
+                    .try_iid_kind_pure(kind)
                     .filter(|iid| *iid != GUID::zeroed())
                     .ok_or_else(unsupported)?
             };
@@ -1154,6 +1159,18 @@ impl ElementPlan {
             return Err(unsupported());
         }
         let closed_signature = typ.table().try_closed_signature_string_kind(typ.kind())?;
+        if !typ
+            .table()
+            .is_valid_closed_winrt_type_kind(typ.kind(), depth)
+        {
+            return Err(Error::WindowsError(windows_core::Error::new(
+                windows_core::HRESULT(0x80070057u32 as i32),
+                format!(
+                    "Invalid WinRT collection element type {}",
+                    typ.display_name()
+                ),
+            )));
+        }
 
         let (
             layout,
@@ -1245,7 +1262,8 @@ impl ElementPlan {
             kind if kind.is_com_pointer() => {
                 if kind != TypeKind::Object
                     && typ
-                        .iid()
+                        .table()
+                        .try_iid_kind_pure(kind)
                         .is_none_or(|iid| iid == windows_core::GUID::zeroed())
                 {
                     return Err(unsupported());
@@ -5433,5 +5451,76 @@ mod tests {
         ));
         assert_eq!(drops_primary.load(Ordering::SeqCst), 1, "r_primary leaked");
         assert_eq!(drops_fail.load(Ordering::SeqCst), 1, "r_always_fail leaked");
+    }
+
+    #[test]
+    fn collections_reject_wrong_arity_and_nested_wrong_arity_generics_without_panicking() {
+        use crate::map::{create_map_value_from_values, create_map_view_value_from_values};
+        use crate::metadata_table::{IMAP, IREFERENCE, IVECTOR};
+        use crate::vector::create_vector_value_from_values;
+
+        const E_INVALIDARG: HRESULT = HRESULT(0x80070057u32 as i32);
+
+        let table = MetadataTable::new();
+        let u = table.i32_type();
+        let bad_ivector = table.parameterized(&table.generic(IVECTOR, 2), &[u.clone(), u.clone()]);
+        let wrap = |t: &TypeHandle| {
+            table.parameterized(&table.generic(IVECTOR, 1), std::slice::from_ref(t))
+        };
+        let wrap1 = wrap(&bad_ivector);
+        let wrap2 = wrap(&wrap1);
+        let bad_imap = table.parameterized(&table.generic(IMAP, 1), std::slice::from_ref(&u));
+        let bad_iref = table.parameterized(&table.generic(IREFERENCE, 2), &[u.clone(), u.clone()]);
+        let struct_with_bad = table.struct_type("Test.CollectionBadStruct", &[bad_imap.clone()]);
+        let zero_in_param = table.parameterized(
+            &table.generic(IVECTOR, 1),
+            &[table.interface(GUID::zeroed())],
+        );
+
+        let assert_e_invalidarg = |res: Result<WinRTValue>, label: &str| {
+            let err = res.expect_err(label);
+            let Error::WindowsError(win_err) = err else {
+                panic!("{label}: expected WindowsError(E_INVALIDARG), got {err:?}");
+            };
+            assert_eq!(win_err.code(), E_INVALIDARG, "{label}");
+        };
+
+        for bad in [
+            &bad_ivector,
+            &wrap1,
+            &wrap2,
+            &bad_imap,
+            &bad_iref,
+            &struct_with_bad,
+            &zero_in_param,
+        ] {
+            // Exercise legacy `map_iids` and `vector_iids` (used by pre-#358 host bindings):
+            // neither IID helper nor checked collection constructors may panic!
+            let map_iids_k = table.map_iids(bad, &u);
+            assert_e_invalidarg(
+                create_map_value_from_values(&[], bad, &u, map_iids_k.clone()),
+                "create_map_value_from_values(bad key)",
+            );
+            assert_e_invalidarg(
+                create_map_view_value_from_values(&[], bad, &u, map_iids_k),
+                "create_map_view_value_from_values(bad key)",
+            );
+
+            let map_iids_v = table.map_iids(&u, bad);
+            assert_e_invalidarg(
+                create_map_value_from_values(&[], &u, bad, map_iids_v.clone()),
+                "create_map_value_from_values(bad value)",
+            );
+            assert_e_invalidarg(
+                create_map_view_value_from_values(&[], &u, bad, map_iids_v),
+                "create_map_view_value_from_values(bad value)",
+            );
+
+            let vec_iids = table.vector_iids(bad);
+            assert_e_invalidarg(
+                create_vector_value_from_values(&[], bad, vec_iids),
+                "create_vector_value_from_values(bad elem)",
+            );
+        }
     }
 }

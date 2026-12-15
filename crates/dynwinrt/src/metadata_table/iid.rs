@@ -142,7 +142,7 @@ impl MetadataTable {
                 Ok(format!(
                     "rc({};{})",
                     name,
-                    self.signature_string_kind_pure(default_interface, false)?
+                    self.signature_string_kind_pure(default_interface, allow_open_generic)?
                 ))
             }
             TypeKind::Parameterized(idx) => {
@@ -158,7 +158,7 @@ impl MetadataTable {
                 };
                 let arg_sigs: Result<Vec<String>, TypeKind> = args
                     .iter()
-                    .map(|a| self.signature_string_kind_pure(*a, false))
+                    .map(|a| self.signature_string_kind_pure(*a, allow_open_generic))
                     .collect();
                 Ok(pinterface_signature_from_strings(
                     &format_guid_braced(&piid),
@@ -169,20 +169,24 @@ impl MetadataTable {
             TypeKind::IAsyncActionWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_ACTION_WITH_PROGRESS,
                 &self.async_type_args(kind),
+                allow_open_generic,
             ),
-            TypeKind::IAsyncOperation(_) => {
-                self.pinterface_signature_pure(&IASYNC_OPERATION, &self.async_type_args(kind))
-            }
+            TypeKind::IAsyncOperation(_) => self.pinterface_signature_pure(
+                &IASYNC_OPERATION,
+                &self.async_type_args(kind),
+                allow_open_generic,
+            ),
             TypeKind::IAsyncOperationWithProgress(_) => self.pinterface_signature_pure(
                 &IASYNC_OPERATION_WITH_PROGRESS,
                 &self.async_type_args(kind),
+                allow_open_generic,
             ),
             TypeKind::Object => Ok("cinterface(IInspectable)".to_string()),
             TypeKind::HResult => Ok("i4".to_string()),
             TypeKind::Enum(idx) => {
                 let name = self.get_enum_name(idx);
-                let underlying =
-                    self.signature_string_kind_pure(self.underlying_kind(kind), false)?;
+                let underlying = self
+                    .signature_string_kind_pure(self.underlying_kind(kind), allow_open_generic)?;
                 Ok(format!("enum({};{})", name, underlying))
             }
             TypeKind::Struct(idx) => {
@@ -191,7 +195,7 @@ impl MetadataTable {
                 let (name, field_kinds) = self.get_struct_name_and_fields(idx);
                 let field_sigs: Result<Vec<String>, TypeKind> = field_kinds
                     .iter()
-                    .map(|k| self.signature_string_kind_pure(*k, false))
+                    .map(|k| self.signature_string_kind_pure(*k, allow_open_generic))
                     .collect();
                 Ok(format!("struct({};{})", name, field_sigs?.join(";")))
             }
@@ -203,10 +207,11 @@ impl MetadataTable {
         &self,
         piid: &GUID,
         type_args: &[TypeKind],
+        allow_open_generic: bool,
     ) -> Result<String, TypeKind> {
         let arg_sigs: Result<Vec<String>, TypeKind> = type_args
             .iter()
-            .map(|a| self.signature_string_kind_pure(*a, false))
+            .map(|a| self.signature_string_kind_pure(*a, allow_open_generic))
             .collect();
         Ok(pinterface_signature_from_strings(
             &format_guid_braced(piid),
@@ -219,8 +224,9 @@ impl MetadataTable {
             return Some(iid);
         }
         // Permissive legacy fallback for open/malformed/zero-IID descriptors.
-        // Never populates the validated IID caches so `try_iid_kind_pure` stays
-        // immune to cache poisoning after an unrelated `.iid()` call.
+        // Fallible at every nesting level (never panics) and never populates the
+        // validated IID caches so `try_iid_kind_pure` stays immune to cache
+        // poisoning after an unrelated `.iid()` call.
         match kind {
             TypeKind::Interface(iid) | TypeKind::Delegate(iid) => Some(iid),
             TypeKind::RuntimeClass(idx) => {
@@ -232,24 +238,28 @@ impl MetadataTable {
                 let (generic_def, args) = self.get_parameterized(idx);
                 let piid = match generic_def {
                     TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => piid,
-                    _ => panic!("Parameterized base must be Generic or Interface"),
+                    _ => return None,
                 };
-                Some(self.compute_parameterized_iid(&piid, &args))
+                self.compute_parameterized_iid_pure(&piid, &args, true).ok()
             }
             TypeKind::IAsyncOperation(idx) => {
                 let inner = self.get_inner_type(idx);
-                Some(self.compute_parameterized_iid(&IASYNC_OPERATION, &[inner]))
+                self.compute_parameterized_iid_pure(&IASYNC_OPERATION, &[inner], true)
+                    .ok()
             }
             TypeKind::IAsyncActionWithProgress(idx) => {
                 let inner = self.get_inner_type(idx);
-                Some(self.compute_parameterized_iid(&IASYNC_ACTION_WITH_PROGRESS, &[inner]))
+                self.compute_parameterized_iid_pure(&IASYNC_ACTION_WITH_PROGRESS, &[inner], true)
+                    .ok()
             }
             TypeKind::IAsyncOperationWithProgress(idx) => {
                 let (result_type, progress_type) = self.get_inner_type_pair(idx);
-                Some(self.compute_parameterized_iid(
+                self.compute_parameterized_iid_pure(
                     &IASYNC_OPERATION_WITH_PROGRESS,
                     &[result_type, progress_type],
-                ))
+                    true,
+                )
+                .ok()
             }
             _ => None,
         }
@@ -1010,5 +1020,57 @@ mod tests {
             table.parameterized(&table.generic(custom_piid, 2), &[table.i32_type()]);
         assert_eq!(table.try_iid_kind_pure(custom_mismatch.kind()), None);
         assert!(!table.is_valid_closed_winrt_type_kind(custom_mismatch.kind(), 0));
+
+        // Nested wrong-arity, array-leaf, and invalid-base descriptors must NEVER panic on
+        // public `.iid()`, while still failing strict `try_iid_kind_pure` / closed checks
+        // both before and after calling `.iid()`.
+        let u = table.i32_type();
+        let bad = table.parameterized(&table.generic(IVECTOR, 2), &[u.clone(), u.clone()]);
+        let wrap = |t: &crate::TypeHandle| {
+            table.parameterized(&table.generic(IVECTOR, 1), std::slice::from_ref(t))
+        };
+        let wrap1 = wrap(&bad);
+        let wrap2 = wrap(&wrap1);
+        let struct_with_bad = table.struct_type("Test.NestedBadInStruct", &[bad.clone()]);
+        let wrap_struct_bad = wrap(&struct_with_bad);
+        let async_wrap_bad = table.async_operation(&wrap1);
+        let async_prog_wrap_bad = table.async_action_with_progress(&wrap1);
+        let async_op_prog_wrap_bad = table.async_operation_with_progress(&u, &wrap1);
+        let rc_wrap_bad = table.runtime_class("Test.NestedBadRc".into(), &wrap2);
+        let bad_array_leaf = table.parameterized(&table.generic(IVECTOR, 1), &[table.array(&u)]);
+        let wrap_array_leaf = wrap(&bad_array_leaf);
+        let bad_base = table.parameterized(&u, std::slice::from_ref(&u));
+        let wrap_bad_base = wrap(&bad_base);
+
+        // Permissive nested wrong-arity descriptors compute an uncached fallback IID without panicking.
+        for nested_permissive in [
+            &wrap1,
+            &wrap2,
+            &wrap_struct_bad,
+            &async_wrap_bad,
+            &async_prog_wrap_bad,
+            &async_op_prog_wrap_bad,
+            &rc_wrap_bad,
+        ] {
+            assert_eq!(table.try_iid_kind_pure(nested_permissive.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(nested_permissive.kind(), 0));
+            assert!(
+                table
+                    .try_closed_signature_string_kind(nested_permissive.kind())
+                    .is_err()
+            );
+            assert!(nested_permissive.iid().is_some());
+            // Cache remains unpoisoned after `.iid()`.
+            assert_eq!(table.try_iid_kind_pure(nested_permissive.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(nested_permissive.kind(), 0));
+        }
+
+        // Unformattable / invalid-base descriptors return `None` from `.iid()` without panicking.
+        for unformattable in [&bad_array_leaf, &wrap_array_leaf, &bad_base, &wrap_bad_base] {
+            assert_eq!(table.try_iid_kind_pure(unformattable.kind()), None);
+            assert!(!table.is_valid_closed_winrt_type_kind(unformattable.kind(), 0));
+            assert_eq!(unformattable.iid(), None);
+            assert_eq!(table.try_iid_kind_pure(unformattable.kind()), None);
+        }
     }
 }
