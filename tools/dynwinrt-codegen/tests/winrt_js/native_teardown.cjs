@@ -78,6 +78,56 @@ const handlers = overrides => new Proxy(overrides, {
 });
 
 const scenarios = {
+  siblingShadowing() {
+    const { DynWinRtInterfacePlan, DynWinRtImplementation, DynWinRtMethodSig, WinGuid } = runtime;
+    const iface = id => Type.interface(WinGuid.parse(`2e14cba${id}-0002-0003-0405-060708090a0b`));
+    const sig = () => new DynWinRtMethodSig();
+    const plan = (name, id, methods) => DynWinRtInterfacePlan.create(`Tests.Callbacks.${name}`, iface(id),
+      methods.map(([name, signature], i) => ({ name, signature, vtableIndex: i + 6 })));
+    const childPlan = plan('IChild', 4, [['get_Code', sig().addOut(Type.i32())]]);
+    for (const [Class, id] of [[g.Only, 5], [g.Both, 6]]) {
+      const methods = [['get_Impl', sig().addOut(Type.runtimeClass('Tests.Callbacks.impl', iface(4)))]];
+      if (id === 6) {
+        const ref = Type.parameterized(WinGuid.parse('61c17706-2d65-11e0-9ae8-d48564015472'), [Type.u32()]);
+        methods.push(['ReadOptional', sig().addIn(Type.u32()).addOut(ref)]);
+        methods.push(['ReadChild', sig().addIn(ref).addOut(Type.runtimeClass('Tests.Callbacks.impl', iface(4)))]);
+      }
+      const child = DynWinRtImplementation.create([childPlan], () => [Value.i32(42)]);
+      const raw = child.toValue();
+      const outputs = [raw];
+      const host = DynWinRtImplementation.create([plan(`I${Class.name}`, id, methods)], (_, slot, args) => {
+        if (slot === 6) return [raw];
+        if (slot === 8) {
+          args[0].release();
+          return [raw];
+        }
+        const box = callerBox('u32', args[0].toNumber() + 6);
+        outputs.push(box);
+        return [box];
+      });
+      const view = Class._fromNative(host.toValue());
+      try {
+        const result = view.impl;
+        assert.ok(result instanceof g.impl);
+        assert.equal(result.code, 42);
+        releaseProjected(result);
+        if (id === 6) {
+          assert.equal(view.readOptional(7), 13);
+          // Both the helper (input boxing) and sibling (result) occur in this method.
+          const nested = view.readChild(7);
+          assert.equal(nested.code, 42);
+          releaseProjected(nested);
+        }
+      } finally {
+        releaseProjected(view);
+        host.release();
+        outputs.forEach(output => output.release());
+        child.release();
+      }
+      assert.ok(child.isClosed);
+      assert.ok(host.isClosed);
+    }
+  },
   helperShadowing() {
     const owner = g.IRead.implement({
       readOptional: n => n + 6,

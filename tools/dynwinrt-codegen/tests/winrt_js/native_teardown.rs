@@ -46,6 +46,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
         "Windows.Networking.XboxLive.XboxLiveDeviceAddress,Tests.Callbacks.IRead,",
+        "Tests.Callbacks.Only,Tests.Callbacks.Both,",
         "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
     );
     let inputs = format!(
@@ -87,7 +88,11 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
             fs::write(
                 root.join(directory).join("consumer.ts"),
                 r#"
-import { IRead } from './index.js';
+import { IRead, Only, Both } from './index.js';
+declare const only: Only;
+declare const both: Both;
+const code: number = only.impl.code;
+const combined: number | null = both.readOptional(both.impl.code);
 declare const reader: IRead;
 const result: number | null = reader.readOptional(7);
 const size: number = reader.measure(new Uint8Array([1, 2]));
@@ -107,6 +112,7 @@ reader.measure(1);
         for format in ["cjs", "esm"] {
             for scenario in [
                 "helperShadowing",
+                "siblingShadowing",
                 "forwardOrder",
                 "reverseOutputs",
                 "managedFields",

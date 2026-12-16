@@ -700,12 +700,12 @@ fn pack_struct_to_value(
     value_expr: &str,
 ) -> String {
     let pack = super::structs::struct_pack_expr(context, struct_name);
-    format!("{}.pack({pack}({value_expr}))", ref_marker("impl"))
+    format!("{}.pack({pack}({value_expr}))", lifetime_marker("impl"))
 }
 
 pub(super) fn temporary_array_value(array: &str) -> String {
     // Older addons do not expose early release for DynWinRtArray.
-    format!("{}.tempValue({array})", ref_marker("impl"))
+    format!("{}.tempValue({array})", lifetime_marker("impl"))
 }
 
 fn wrap_arg_impl(
@@ -721,7 +721,7 @@ fn wrap_arg_impl(
         let owner = own_fn.map_or(String::new(), |f| format!(", {f}"));
         return format!(
             "{}.wrapRef(DynWinRtValue, {name}, value => {wrapped}, () => {value_type}{owner})",
-            ref_marker("impl")
+            lifetime_marker("impl")
         );
     }
 
@@ -753,13 +753,13 @@ fn wrap_arg_impl(
         typ if allow_ibuffer_auto_wrap && crate::codegen::winrt::is_ibuffer_type(typ) => {
             let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
             let from_buf = mark_owned(format!("DynWinRtValue.fromBuffer({name})"), own_fn);
-            let is_typed = ref_marker("isTypedArray");
+            let is_typed = lifetime_marker("isTypedArray");
             format!(
                 "({name} == null ? {null_val} : {is_typed}({name}, 'Uint8Array') ? {from_buf} : _unwrap({name}))"
             )
         }
         TypeMeta::Object => {
-            let box_obj = ref_marker("boxOwnedObject");
+            let box_obj = lifetime_marker("boxOwnedObject");
             let own = own_fn.unwrap_or("_v => _v");
             format!("{box_obj}(toWinrtObject, DynWinRtValue, {name}, {own})")
         }
@@ -817,14 +817,14 @@ fn wrap_arg_impl(
                         let source = ref_marker(
                             &context.projected_parameterized_name(&namespace, &name, &piid, &args),
                         );
-                        let release = ref_marker("releaseProjected");
+                        let release = lifetime_marker("releaseProjected");
                         // GetView owns a separate snapshot; QI cannot manufacture that identity.
                         // When `own_fn` is present (e.g. collection `.create()`), `_owned` releases
                         // the snapshot deterministically in `finally`, so keep it out of any active
                         // `ProjectedLifetimeScope`. For ordinary method calls (`own_fn == None`),
                         // leave it tracked so `scope.dispose()` releases the temporary snapshot.
                         let get_view_expr = if own_fn.is_some() {
-                            let without_scope = ref_marker("withoutProjectedLifetimeScope");
+                            let without_scope = lifetime_marker("withoutProjectedLifetimeScope");
                             format!("{without_scope}(() => map.getView()._obj)")
                         } else {
                             "map.getView()._obj".to_string()
@@ -897,7 +897,7 @@ fn wrap_arg_impl(
                 TypeMeta::U64 => Some(("BigUint64Array", "fromBigUint64Array", "fromU64Values")),
                 _ => None,
             } {
-                let is_typed = ref_marker("isTypedArray");
+                let is_typed = lifetime_marker("isTypedArray");
                 let typed = temporary_array_value(&format!("DynWinRtArray.{from_typed}({name})"));
                 let plain = temporary_array_value(&format!("DynWinRtArray.{from_values}({name})"));
                 return mark_owned(
@@ -999,7 +999,7 @@ fn nullable_reference_cast_expr_impl(name: &str, iid: &str, own_fn: Option<&str>
     let owner = own_fn.map_or(String::new(), |f| format!(", {f}"));
     format!(
         "{}.cast(DynWinRtValue, _unwrap({name}), () => {iid}{owner})",
-        ref_marker("impl")
+        lifetime_marker("impl")
     )
 }
 
@@ -1086,7 +1086,7 @@ fn vector_item_wrap_expr_impl(
         ),
         TypeMeta::RuntimeClass { .. } => runtime_class_wrap_expr_impl(context, var, elem, own_fn),
         TypeMeta::Object => {
-            let box_obj = ref_marker("boxOwnedObject");
+            let box_obj = lifetime_marker("boxOwnedObject");
             let own = own_fn.unwrap_or("_v => _v");
             format!("{box_obj}(toWinrtObject, DynWinRtValue, {var}, {own})")
         }
@@ -1154,6 +1154,12 @@ pub const REF_MARKER_SUFFIX: &str = "__";
 /// dispatch by target without doing JS tokenization.
 pub fn ref_marker(name: &str) -> String {
     format!("{}{}{}", REF_MARKER_PREFIX, name, REF_MARKER_SUFFIX)
+}
+
+/// `$` cannot occur in projected metadata names. Keep helper identity distinct
+/// until the renderer chooses an ESM binding or a CJS lifetime member.
+pub(crate) fn lifetime_marker(name: &str) -> String {
+    ref_marker(&format!("${name}"))
 }
 
 /// Resolve a type name for embedding in generated JS. Always wraps the name in
@@ -1228,7 +1234,7 @@ pub(super) fn unwrap_nullable_reference_return(
     let read = parent.map_or(String::new(), |p| format!(", ref => ref._readValue({p})"));
     format!(
         "{}.unbox({expr}, v => {wrapper}.{ctor}(v){read})",
-        ref_marker("impl")
+        lifetime_marker("impl")
     )
 }
 
@@ -1267,14 +1273,14 @@ pub(crate) fn convert_array_return(
             let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
             return format!(
                 "{}({raw}, {reader}{limit})",
-                ref_marker("projectOwnedArrayValue")
+                lifetime_marker("projectOwnedArrayValue")
             );
         }
     };
     let slice = limit.map_or_else(String::new, |n| format!(".slice(0, {n})"));
     format!(
         "{}({raw}, a => a.{reader}(){slice})",
-        ref_marker("consumeOwnedArrayValue")
+        lifetime_marker("consumeOwnedArrayValue")
     )
 }
 
@@ -1497,7 +1503,7 @@ pub(crate) fn generate_interface_registration(
     let cache_name = format!("_c_{stem}");
     let slots_name = format!("_s_{stem}");
     let method_name = interface_method_accessor(var_name);
-    let bind_method = ref_marker("bindMethodHandle");
+    let bind_method = lifetime_marker("bindMethodHandle");
     let mut registration = String::new();
     registration.push_str("DynWinRtType.registerInterface(\n");
     registration.push_str(&format!(
@@ -1567,7 +1573,7 @@ mod tests {
                     fields: vec![],
                 }
             ),
-            "__DWRT_REF__impl__.pack(_packSortEntry(_i))"
+            "__DWRT_REF__$impl__.pack(_packSortEntry(_i))"
         );
     }
 

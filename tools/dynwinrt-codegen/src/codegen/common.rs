@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(wrap_arg("f", &TypeMeta::F64), "DynWinRtValue.f64(f)");
         assert_eq!(
             wrap_arg("o", &TypeMeta::Object),
-            "__DWRT_REF__boxOwnedObject__(toWinrtObject, DynWinRtValue, o, _v => _v)"
+            "__DWRT_REF__$boxOwnedObject__(toWinrtObject, DynWinRtValue, o, _v => _v)"
         );
     }
 
@@ -324,7 +324,7 @@ mod tests {
                 iid: "dc102dcc-3be2-5414-8599-94b6e76ef39b".into(),
             })),
         };
-        let expected_cast = "__DWRT_REF__impl__.cast(DynWinRtValue, _unwrap(value), () => IID_ARG_Microsoft_UI_Xaml_Media_Geometry)";
+        let expected_cast = "__DWRT_REF__$impl__.cast(DynWinRtValue, _unwrap(value), () => IID_ARG_Microsoft_UI_Xaml_Media_Geometry)";
 
         assert_eq!(
             wrap_arg("value", &geometry),

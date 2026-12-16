@@ -58,10 +58,11 @@ use super::signature::{
     collect_runtime_class_iid_consts, convert_array_return, convert_return, enum_type_export_name,
     format_enum_type_expr, generate_interface_registration, interface_method_accessor,
     interface_method_call, interface_mixin_export_name, is_identity_lookup_param, js_argument_kind,
-    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
-    params_need_owned_inputs_for_method, ref_marker, shared_interface_registration,
-    ts_dynwinrt_type, type_contains_ibuffer_input, type_needs_owned_identity_inputs,
-    type_needs_owned_inputs, wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
+    lifetime_marker, normalize_unsigned_flags, normalize_unsigned_flags_array,
+    params_need_owned_inputs, params_need_owned_inputs_for_method, ref_marker,
+    shared_interface_registration, ts_dynwinrt_type, type_contains_ibuffer_input,
+    type_needs_owned_identity_inputs, type_needs_owned_inputs, wrap_arg, wrap_identity_arg,
+    wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -989,12 +990,12 @@ pub fn project_class(
     let (projected_ctor, has_composable_ctor) =
         project_constructor(context, class, known_types, &delegate_names, delegate_sigs);
     members.push(ProjectedMember::Constructor(projected_ctor));
-    let tracker = ref_marker("trackProjectedValue");
+    let tracker = lifetime_marker("trackProjectedValue");
     let owned_obj = if let Some(ref iface) = class.default_interface {
         if iface.iid.is_empty() {
             format!("{}(obj, '{}')", tracker, class.name)
         } else {
-            let caster = ref_marker("castProjectedValueOwned");
+            let caster = lifetime_marker("castProjectedValueOwned");
             format!("{}(obj, IID_{}, '{}')", caster, iface.name, class.name)
         }
     } else {
@@ -1004,7 +1005,7 @@ pub fn project_class(
         if iface.iid.is_empty() {
             format!("{}(obj, '{}')", tracker, class.name)
         } else {
-            let caster = ref_marker("castProjectedValueBorrowed");
+            let caster = lifetime_marker("castProjectedValueBorrowed");
             format!("{}(obj, IID_{}, '{}')", caster, iface.name, class.name)
         }
     } else {
@@ -1179,7 +1180,7 @@ pub fn project_class(
             overload_of: None,
             target_cast_iid: None,
         }));
-        let release = ref_marker("releaseProjected");
+        let release = lifetime_marker("releaseProjected");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -1399,7 +1400,7 @@ pub fn project_class(
         members.push(ProjectedMember::AsCast);
     }
 
-    let with_factory = ref_marker("withActivationFactory");
+    let with_factory = lifetime_marker("withActivationFactory");
     let mut static_accessors = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
     if class.has_default_constructor {
@@ -3094,7 +3095,7 @@ pub fn project_interface_with_required(
     }
 
     if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
-        let caster = ref_marker("castProjectedValueOwned");
+        let caster = lifetime_marker("castProjectedValueOwned");
         members.extend(project_ibuffer_members(
             &iface.name,
             &format!(
