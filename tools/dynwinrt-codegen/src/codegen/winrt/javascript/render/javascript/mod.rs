@@ -1094,7 +1094,22 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         build_file_body(file, false, &helper_aliases)
     };
     let body_markers = collect_ref_markers(&raw_body);
-    let resolved_body = resolve_ref_markers(&raw_body, &std::collections::HashMap::new());
+    let lifetime_candidates = if is_delegate {
+        DELEGATE_LIFETIME_HELPER_SYMBOLS
+    } else {
+        LIFETIME_HELPER_SYMBOLS
+    };
+    // File-level aliases can still be shadowed by method parameters. Before
+    // resolving markers, bare identifiers are distinct from helper uses.
+    let bare = collect_js_code_identifiers(&raw_body);
+    let mut aliases = std::collections::HashMap::new();
+    for symbol in lifetime_candidates {
+        let local = helper_aliases.local_name(symbol);
+        if body_markers.contains(local) && bare.contains(local) {
+            aliases.insert(local.to_string(), format!("${local}"));
+        }
+    }
+    let resolved_body = resolve_ref_markers(&raw_body, &aliases);
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     let mut out = String::new();
@@ -1132,14 +1147,11 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         }
     }
 
-    let lifetime_candidates = if is_delegate {
-        DELEGATE_LIFETIME_HELPER_SYMBOLS
-    } else {
-        LIFETIME_HELPER_SYMBOLS
-    };
     for symbol in lifetime_candidates {
         let local = helper_aliases.local_name(symbol);
-        if body_markers.contains(local)
+        if let Some(alias) = aliases.get(local) {
+            push_import("./lifetime.js", &format!("{symbol} as {alias}"));
+        } else if body_markers.contains(local)
             || (is_delegate
                 && *symbol == "castProjectedValueBorrowed"
                 && used_idents.contains(local))

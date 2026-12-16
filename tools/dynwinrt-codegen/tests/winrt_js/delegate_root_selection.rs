@@ -1342,6 +1342,31 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
     for (interface, id, methods) in [
         ("IOrder", 0x2e14cba1, order_methods),
         (
+            "IRead",
+            0x2e14cba3,
+            vec![
+                (
+                    "ReadOptional",
+                    optional.clone(),
+                    vec![("impl", Type::U32, ParamAttributes::In)],
+                ),
+                (
+                    "Measure",
+                    Type::U32,
+                    vec![("Impl", Type::Array(Box::new(Type::U8)), ParamAttributes::In)],
+                ),
+                (
+                    "Count",
+                    Type::U32,
+                    vec![(
+                        "withOwnedInputs",
+                        Type::Array(Box::new(Type::U8)),
+                        ParamAttributes::In,
+                    )],
+                ),
+            ],
+        ),
+        (
             "ILeading",
             0x2e14cba2,
             vec![("Flagged", Type::Void, flagged)],

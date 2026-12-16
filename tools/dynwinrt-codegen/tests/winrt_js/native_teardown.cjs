@@ -78,6 +78,21 @@ const handlers = overrides => new Proxy(overrides, {
 });
 
 const scenarios = {
+  helperShadowing() {
+    const owner = g.IRead.implement({
+      readOptional: n => n + 6,
+      measure: bytes => bytes.length,
+      count: bytes => bytes.length,
+    });
+    try {
+      assert.equal(owner.value.readOptional(7), 13);
+      assert.equal(owner.value.measure(new Uint8Array([1, 2])), 2);
+      assert.equal(owner.value.measure([1, 2, 3]), 3);
+      assert.equal(owner.value.count([1]), 1);
+    } finally {
+      owner.dispose();
+    }
+  },
   managedFields() {
     const { DynWinRtInterfacePlan, DynWinRtImplementation, DynWinRtMethodSig: Sig, WinGuid } = runtime;
     const guid = text => WinGuid.parse(text);
