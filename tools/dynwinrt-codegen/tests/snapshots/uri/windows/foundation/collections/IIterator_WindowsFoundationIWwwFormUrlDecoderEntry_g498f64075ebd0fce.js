@@ -55,12 +55,7 @@ class IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce {
     }
 
     /** JS iterator protocol: returns the current element and advances. */
-    next() {
-        if (!this.hasCurrent) return { value: undefined, done: true };
-        const value = this.current;
-        this.moveNext();
-        return { value, done: false };
-    }
+    next() { return __rt.impl.step(this); }
 
     [Symbol.iterator]() { return this; }
 }

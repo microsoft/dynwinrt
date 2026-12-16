@@ -443,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_return_with_unknown_class_preserves_non_null_raw_values() {
+    fn convert_return_with_unknown_class_tracks_non_null_raw_values() {
         let rt = TypeMeta::RuntimeClass {
             namespace: "Windows.Foundation".into(),
             name: "Uri".into(),
@@ -456,7 +456,7 @@ mod tests {
 
         assert_eq!(
             convert_return("r", Some(&rt), false, &HashSet::new(), &HashSet::new()),
-            "((v) => v.isNull() ? null : v)(r)"
+            "((v) => v.isNull() ? null : __DWRT_REF__$trackProjectedValue__(v, 'Object'))(r)"
         );
     }
 

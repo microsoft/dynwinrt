@@ -82,6 +82,10 @@ impl WinRtErrorPayload {
         Self::from_hresult(hresult, message)
       }
       dynwinrt::Error::Canceled => Self::canceled(dynwinrt::Error::Canceled.message()),
+      dynwinrt::Error::MemoryBufferInUse { .. } => Self {
+        code: Some("ERR_WINRT_MEMORY_BUFFER_IN_USE"),
+        ..Self::generic(error.message())
+      },
       other => Self::generic(other.message()),
     }
   }

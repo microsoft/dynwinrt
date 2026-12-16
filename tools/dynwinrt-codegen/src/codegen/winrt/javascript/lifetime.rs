@@ -158,10 +158,23 @@ function rejectThenableResult(value, label) {\n\
     }\n\
   }\n\
 }\n\
-function defineSymbolDispose(ctor, disposeFn) {\n\
+function defineSymbolDispose(ctor, disposeFn, isClose = false) {\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
     Object.defineProperty(ctor.prototype, Symbol.dispose, {\n\
-      value: disposeFn || function () { this.close(); },\n\
+      value: (!isClose && disposeFn) || function () {\n\
+        if (this._obj?.isNull()) return;\n\
+        try {\n\
+          if (disposeFn) disposeFn.call(this);\n\
+          else this.close();\n\
+        } catch (error) {\n\
+          // Older native builds report the same lease guard as GenericFailure.\n\
+          if (error?.code === 'ERR_WINRT_MEMORY_BUFFER_IN_USE' ||\n\
+              (error?.code === 'GenericFailure' && error.message?.startsWith('Cannot close a WinRT IMemoryBuffer or IMemoryBufferReference while '))) throw error;\n\
+          try { releaseProjected(this); } catch {}\n\
+          throw error;\n\
+        }\n\
+        if (this._obj) releaseProjected(this);\n\
+      },\n\
       writable: true,\n\
       enumerable: false,\n\
       configurable: true,\n\
@@ -202,11 +215,11 @@ function castProjectedValueOwned(value, iid, typeName) {\n\
   let projected;\n\
   try { projected = value.cast(iid); }\n\
   catch (error) {\n\
-    try { value.release(); } catch {}\n\
+    try { value.release(); untrackProjectedValue(value); } catch {}\n\
     throw error;\n\
   }\n\
   if (projected !== value) {\n\
-    try { value.release(); }\n\
+    try { value.release(); untrackProjectedValue(value); }\n\
     catch (error) {\n\
       try { projected.release(); } catch {}\n\
       throw error;\n\
@@ -824,7 +837,14 @@ function makeLegacyEventHandler(DynWinRtValue, DynWinRtDelegate, callback, label
   if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n\
     assertSyncCallback(callback, label);\n\
     if (guard) guard();\n\
-    const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), wrappedCb);\n\
+    const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), (...args) => {\n\
+      if (activeScopeCount) {\n\
+        for (const arg of args) {\n\
+          if (arg instanceof DynWinRtValue) trackProjectedValue(arg, label);\n\
+        }\n\
+      }\n\
+      return wrappedCb(...args);\n\
+    });\n\
     try { return owner.toValue(); } finally { owner.release(); }\n\
   }\n\
   return createFallback(callback);\n\
@@ -901,18 +921,85 @@ function projectOwnedDelegate(value, fromValue) {\n\
   }\n\
   return projected;\n\
 }\n\
-function releaseOutput(item) {\n\
-  if (Array.isArray(item)) { for (const element of item) releaseOutput(element); }\n\
+// Key field acquisitions by their result so reentrant calls during Current stay independent.\n\
+let pendingStep;\n\
+function releaseOutput(item, fields) {\n\
+  const owned = fields?.get(item);\n\
+  if (owned) releaseOutput(owned);\n\
+  else if (Array.isArray(item)) { for (const element of item) releaseOutput(element, fields); }\n\
   else if (item?._obj || typeof item?.release === 'function') {\n\
     try { releaseProjected(item); } catch {}\n\
   }\n\
+}\n\
+function trackOwnedOutputs(items) {\n\
+  if (!activeScopeCount) return;\n\
+  for (const item of items) {\n\
+    if (Array.isArray(item)) trackOwnedOutputs(item);\n\
+    else if (typeof item?.release === 'function' && !item._obj) trackProjectedValue(item, 'Object');\n\
+  }\n\
+}\n\
+function unboxed(source, result, Value, scope = getActiveScope()) {\n\
+  if (!scope || result === source) return result;\n\
+  if (Array.isArray(result)) {\n\
+    for (const child of result) unboxed(source, child, Value, scope);\n\
+  } else if (result instanceof Value) {\n\
+    scope._track(result, 'Object');\n\
+  } else if (result && Object.hasOwn(result, 'propertyType')) {\n\
+    unboxed(source, result.value, Value, scope);\n\
+  }\n\
+  return result;\n\
+}\n\
+function consumeMapValue(source, result, Value) {\n\
+  try {\n\
+    const owners = trackedScopes.get(source);\n\
+    if (owners) for (const scope of owners) unboxed(source, result, Value, scope);\n\
+  } finally { releaseProjected(source); }\n\
+}\n\
+function step(it) {\n\
+  if (!it.hasCurrent) return { value: undefined, done: true };\n\
+  const previous = pendingStep;\n\
+  const pending = {};\n\
+  let value;\n\
+  pendingStep = pending;\n\
+  try { value = it.current; } finally { pendingStep = previous; }\n\
+  try { it.moveNext(); } catch (error) {\n\
+    releaseOutput(value, pending.fields);\n\
+    throw error;\n\
+  }\n\
+  return { value, done: false };\n\
+}\n\
+function iter(it) {\n\
+  function finish() {\n\
+    const current = it;\n\
+    it = null;\n\
+    if (current) releaseProjected(current);\n\
+  }\n\
+  return {\n\
+    [Symbol.iterator]() { return this; },\n\
+    next() {\n\
+      try {\n\
+        if (it) {\n\
+          const step = it.next();\n\
+          if (!step.done) return step;\n\
+        }\n\
+      } catch (error) { finish(); throw error; }\n\
+      return this.return();\n\
+    },\n\
+    return(value) { finish(); return { value, done: true }; },\n\
+    throw(error) { finish(); throw error; },\n\
+  };\n\
 }\n\
 // A generated unpacker registers only native field acquisitions. Nested\n\
 // unpackers share the enclosing result's rollback boundary until publication.\n\
 function projectStructFields(read, parent) {\n\
   if (typeof parent === 'function') return read(parent);\n\
   const fields = [];\n\
-  try { return read(value => { fields.push(value); return value; }); }\n\
+  try {\n\
+    const result = read(value => { fields.push(value); return value; });\n\
+    trackOwnedOutputs(fields);\n\
+    if (pendingStep) (pendingStep.fields ??= new Map()).set(result, fields);\n\
+    return result;\n\
+  }\n\
   catch (error) {\n\
     while (fields.length) releaseOutput(fields.pop());\n\
     throw error;\n\
@@ -929,9 +1016,11 @@ function projectOwnedValues(values, read, limit = values.length) {\n\
       const before = rollback.length;\n\
       const item = read(value, i, own);\n\
       if (rollback.length === before) own(item);\n\
+      else if (pendingStep) (pendingStep.fields ??= new Map()).set(item, rollback.slice(before));\n\
       results.push(item);\n\
       if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
+    trackOwnedOutputs(rollback);\n\
     return results;\n\
   } catch (error) {\n\
     while (rollback.length) releaseOutput(rollback.pop());\n\
@@ -1680,7 +1769,11 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
       for (const element of elements) owners.add(element);\n\
       values[slot] = elements;\n\
     }\n\
-    return project(values, own);\n\
+    const result = project(values, own);\n\
+    if (!descriptor && activeScopeCount) {\n\
+      for (const owner of owners) trackProjectedValue(owner, 'Object');\n\
+    }\n\
+    return result;\n\
   } catch (error) {\n\
     for (const value of owners) { try { value.release(); } catch {} }\n\
     throw error;\n\
@@ -2001,6 +2094,7 @@ exports.impl = Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
+  unboxed, consumeMapValue, step, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -2035,6 +2129,7 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
+  unboxed, consumeMapValue, step, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\

@@ -366,25 +366,30 @@ function validateObjectMap(mapping, requireMutable, label) {
   return writable
 }
 
-function readUnboxedValue(rawVal, preserveType) {
+// A non-enumerable generated map method routes cleanup to its own lifetime module.
+const CONSUME_MAP_VALUE = Symbol.for('dynwinrt.consumeMapValue')
+function consumeMapValue(map, rawVal, result) {
+  if (!(rawVal instanceof DynWinRtValue)) return
+  if (typeof map[CONSUME_MAP_VALUE] === 'function') map[CONSUME_MAP_VALUE](rawVal, result)
+  else rawVal.release()
+}
+
+function readUnboxedValue(map, rawVal, preserveType) {
   if (rawVal === undefined || rawVal === null) return rawVal
+  let unboxed
   try {
-    const unboxed = unboxObject(rawVal, { preserveType })
-    if (unboxed !== rawVal && rawVal instanceof DynWinRtValue) {
-      rawVal.release()
-    }
-    return unboxed
+    unboxed = unboxObject(rawVal, { preserveType })
   } catch (error) {
     if (error && typeof error === 'object' && Object.hasOwn(error, UNSUPPORTED_PROPERTY_TYPE)) {
       return rawVal
     }
-    if (rawVal instanceof DynWinRtValue) {
-      try {
-        rawVal.release()
-      } catch {}
-    }
+    try {
+      consumeMapValue(map, rawVal)
+    } catch {}
     throw error
   }
+  if (unboxed !== rawVal) consumeMapValue(map, rawVal, unboxed)
+  return unboxed
 }
 
 class ObjectValueView {
@@ -426,12 +431,12 @@ class ObjectValueView {
 
   get(key) {
     const rawVal = this.#map.get(key)
-    return readUnboxedValue(rawVal, this.#preserveType)
+    return readUnboxedValue(this.#map, rawVal, this.#preserveType)
   }
 
   lookup(key) {
     const rawVal = this.#map.lookup(key)
-    return readUnboxedValue(rawVal, this.#preserveType)
+    return readUnboxedValue(this.#map, rawVal, this.#preserveType)
   }
 
   keys() {
@@ -441,18 +446,18 @@ class ObjectValueView {
   *values() {
     if (typeof this.#map.values === 'function') {
       for (const rawVal of this.#map.values()) {
-        yield readUnboxedValue(rawVal, this.#preserveType)
+        yield readUnboxedValue(this.#map, rawVal, this.#preserveType)
       }
       return
     }
     for (const [, rawVal] of this.#map.entries()) {
-      yield readUnboxedValue(rawVal, this.#preserveType)
+      yield readUnboxedValue(this.#map, rawVal, this.#preserveType)
     }
   }
 
   *entries() {
     for (const [key, rawVal] of this.#map.entries()) {
-      yield [key, readUnboxedValue(rawVal, this.#preserveType)]
+      yield [key, readUnboxedValue(this.#map, rawVal, this.#preserveType)]
     }
   }
 
