@@ -1,0 +1,152 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+'use strict';
+const assert = require('node:assert/strict');
+const rt = require('@microsoft/dynwinrt');
+const [, , directory, mode, scenario] = process.argv;
+
+function released(value) {
+  assert.ok(value.isNull(), `${scenario}: still live`);
+  assert.throws(() => rt.sameWinrtObject(value, null), /released/i);
+}
+
+const cases = {
+  async object(g) {
+    const borrowed = g.PropertyValue.createString('borrowed');
+    const registry = directory.includes('raw') ? null : await import(`./${directory}/_runtime_classes.js`);
+    let box, item, element;
+    g.withProjectedLifetimeScope(() => {
+      if (registry) assert.equal(registry.projectBorrowedObject(borrowed), borrowed);
+      box = g.PropertyValue.createString('ok');
+      const map = new g.PropertySet();
+      map.set('k', 'ok');
+      item = map.get('k');
+      const array = g.PropertyValue.createInspectableArray([box]);
+      [element] = g.IPropertyValue.from(array).getInspectableArray();
+      for (const value of [box, item, element]) {
+        assert.equal(value.unbox(), 'ok');
+        assert.equal(value.unbox(), 'ok');
+      }
+    });
+    assert.equal(borrowed.unbox(), 'borrowed');
+    g.releaseProjected(borrowed);
+    released(box);
+    released(item);
+    released(element);
+  },
+  close(g) {
+    const writer = new g.DataWriter();
+    writer.writeByte(1);
+    // Exercise using on Node versions that support the syntax.
+    if (Number(process.versions.node.split('.')[0]) >= 24) {
+      Function('writer', 'using resource = writer;')(writer);
+    } else {
+      writer[Symbol.dispose]();
+    }
+    released(writer._obj);
+    writer[Symbol.dispose]();
+    const reader = g.DataReader.fromBuffer(Uint8Array.of(1));
+    reader.close();
+    assert.ok(!reader._obj.isNull());
+    g.releaseProjected(reader);
+    reader[Symbol.dispose]();
+    g.withProjectedLifetimeScope(() => {
+      const scoped = g.DataReader.fromBuffer(Uint8Array.of(1));
+      scoped[Symbol.dispose]();
+      released(scoped._obj);
+    });
+    const failure = new Error('close failed');
+    const broken = new g.DataWriter();
+    broken.close = () => { throw failure; };
+    assert.throws(() => broken[Symbol.dispose](), error => error === failure);
+    released(broken._obj);
+    const buffer = new g.MemoryBuffer(4);
+    const ref = buffer.createReference();
+    ref.withByteView(view => {
+      for (const resource of [ref, buffer]) {
+        assert.throws(() => resource[Symbol.dispose](), /active|in use|memory buffer/i);
+        assert.ok(!resource._obj.isNull());
+      }
+      view[0] = 42;
+      assert.equal(view[0], 42);
+    });
+    for (const resource of [ref, buffer]) {
+      resource[Symbol.dispose]();
+      released(resource._obj);
+    }
+  },
+  iterator(g) {
+    const calendar = new g.Calendar();
+    const languages = calendar.languages;
+    const iterable = g.IIterable_String.from(languages);
+    const first = iterable.first.bind(iterable);
+    let it;
+    iterable.first = () => (it = first());
+    try {
+      assert.ok([...iterable].length);
+      released(it._obj);
+      g.withProjectedLifetimeScope(() => {
+        for (const language of iterable) { assert.ok(language); break; }
+        released(it._obj);
+      });
+      const manual = iterable.first();
+      assert.ok([...manual].length);
+      assert.ok(!manual._obj.isNull());
+      g.releaseProjected(manual);
+    } finally {
+      g.releaseProjected(iterable, languages, calendar);
+    }
+  },
+  event(g) {
+    // TypedEventHandler wraps the same native sender and projects a null Object.
+    const buffer = new g.MemoryBuffer(4);
+    const ref = buffer.createReference();
+    let closedSender;
+    g.withProjectedLifetimeScope(() => {
+      const off = ref.onClosed((sender, args) => {
+        assert.equal(args, null);
+        closedSender = sender._obj;
+      });
+      try { ref.close(); } finally { off(); }
+    });
+    released(closedSender);
+    g.releaseProjected(ref);
+    buffer[Symbol.dispose]();
+    for (const MapType of [g.StringMap, g.PropertySet, g.ValueSet]) {
+      const map = new MapType();
+      function fire(method, manual = false) {
+        let captured;
+        const off = map[method]((sender, args) => {
+          captured = [sender, args];
+          if (manual) g.releaseProjected(sender, args);
+        });
+        try { map.set('k', 'v'); } finally { off(); }
+        assert.ok(captured);
+        return captured.map(value => value._obj ?? value);
+      }
+      try {
+        const retained = fire('onMapChanged');
+        for (const arg of retained) assert.ok(!arg.isNull());
+        g.releaseProjected(...retained);
+        for (const method of ['onMapChanged', 'onceMapChanged']) {
+          let args;
+          g.withProjectedLifetimeScope(() => {
+            args = fire(method);
+            for (const arg of args) assert.ok(!arg.isNull());
+            fire(method, true).forEach(released);
+          });
+          args.forEach(released);
+        }
+      } finally { g.releaseProjected(map); }
+    }
+  },
+};
+
+async function main() {
+  const path = `./${directory}/index.js`;
+  const g = directory.startsWith('esm') ? await import(path) : require(path);
+  const apt = rt.enterRoApartment(Number(mode));
+  try { await cases[scenario](g); } finally { apt.dispose(); }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

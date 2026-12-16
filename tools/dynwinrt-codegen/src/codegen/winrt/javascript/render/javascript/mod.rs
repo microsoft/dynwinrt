@@ -1648,7 +1648,7 @@ fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &Proje
             let with_cast = lifetime_marker("withTemporaryCast");
             let m_close = interface_method_call(&direct.reg_var, direct.vtable_index);
             out.push_str(&format!(
-                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}); }}\n",
+                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}, true); }}\n",
                 direct.iid_const
             ));
         } else {
@@ -1829,6 +1829,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     static_kw, event.subscribe_name
                 ));
                 if let Some(ref create) = event.delegate_create {
+                    let event_context = lifetime_marker("impl");
                     let subscription_callbacks = || {
                         let add = event_call(
                             interface_method_call(&event.add_iface_var, event.add_vtable_index),
@@ -1877,13 +1878,13 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                             .remove_vtable_index
                             .map_or_else(|| "null".to_string(), |i| i.to_string());
                         out.push_str(&format!(
-                            "        return {ev_ref}.subCast(this, {iid}, {add_accessor}, {}, {rem_slot}, '{event_name}', {create}(callback));\n",
+                            "        return {ev_ref}.subCast(this, {iid}, {add_accessor}, {}, {rem_slot}, '{event_name}', {create}(callback, {event_context}));\n",
                             event.add_vtable_index
                         ));
                     } else {
                         let callbacks = subscription_callbacks();
                         out.push_str(&format!(
-                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback));\n"
+                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback, {event_context}));\n"
                         ));
                     }
                 } else {
@@ -1960,8 +1961,14 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 }
                 SymbolKind::Iterator { body_lines, .. } => {
                     if body_lines.is_empty() {
-                        // IIterable: delegate to first() which returns the IIterator
-                        out.push_str("    [Symbol.iterator]() { return this.first(); }\n");
+                        let release = lifetime_marker("releaseProjected");
+                        out.push_str("    *[Symbol.iterator]() {\n");
+                        out.push_str("        const it = this.first();\n");
+                        out.push_str("        if (!it) return;\n");
+                        out.push_str("        try {\n");
+                        out.push_str("            while (it.hasCurrent) { yield it.current; it.moveNext(); }\n");
+                        out.push_str(&format!("        }} finally {{ {release}(it); }}\n"));
+                        out.push_str("    }\n");
                     } else if body_lines.len() == 1 && body_lines[0].starts_with("return ") {
                         // Simple return (e.g. IIterator: return this)
                         out.push_str(&format!(

@@ -175,7 +175,7 @@ pub(super) fn convert_projected_return(
                     lifetime_marker("projectOwnedDelegate"),
                 )
             } else {
-                format!("((v) => v.isNull() ? null : v)({expr})")
+                super::super::signature::unwrap_nullable_return(expr, true)
             }
         }
         _ => convert_return(context, expr, typ, false, known_types, &NO_DEFERRED),

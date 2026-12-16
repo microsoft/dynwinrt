@@ -158,10 +158,23 @@ function rejectThenableResult(value, label) {\n\
     }\n\
   }\n\
 }\n\
-function defineSymbolDispose(ctor, disposeFn) {\n\
+function defineSymbolDispose(ctor, disposeFn, isClose = false) {\n\
   if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {\n\
     Object.defineProperty(ctor.prototype, Symbol.dispose, {\n\
-      value: disposeFn || function () { this.close(); },\n\
+      value: (!isClose && disposeFn) || function () {\n\
+        if (this._obj?.isNull()) return;\n\
+        try {\n\
+          if (disposeFn) disposeFn.call(this);\n\
+          else this.close();\n\
+        } catch (error) {\n\
+          // Older native builds report the same lease guard as GenericFailure.\n\
+          if (error?.code === 'ERR_WINRT_MEMORY_BUFFER_IN_USE' ||\n\
+              (error?.code === 'GenericFailure' && error.message?.startsWith('Cannot close a WinRT IMemoryBuffer or IMemoryBufferReference while '))) throw error;\n\
+          try { releaseProjected(this); } catch {}\n\
+          throw error;\n\
+        }\n\
+        if (this._obj) releaseProjected(this);\n\
+      },\n\
       writable: true,\n\
       enumerable: false,\n\
       configurable: true,\n\
@@ -824,7 +837,14 @@ function makeLegacyEventHandler(DynWinRtValue, DynWinRtDelegate, callback, label
   if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {\n\
     assertSyncCallback(callback, label);\n\
     if (guard) guard();\n\
-    const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), wrappedCb);\n\
+    const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), (...args) => {\n\
+      if (activeScopeCount) {\n\
+        for (const arg of args) {\n\
+          if (arg instanceof DynWinRtValue) trackProjectedValue(arg, label);\n\
+        }\n\
+      }\n\
+      return wrappedCb(...args);\n\
+    });\n\
     try { return owner.toValue(); } finally { owner.release(); }\n\
   }\n\
   return createFallback(callback);\n\
@@ -930,7 +950,10 @@ function projectOwnedValues(values, read, limit = values.length) {\n\
       const item = read(value, i, own);\n\
       if (rollback.length === before) own(item);\n\
       results.push(item);\n\
-      if (item === value || item?._obj === value) values[i] = undefined;\n\
+      if (item === value || item?._obj === value) {\n\
+        if (item === value && typeof value?.release === 'function') trackProjectedValue(value, 'Object');\n\
+        values[i] = undefined;\n\
+      }\n\
     }\n\
     return results;\n\
   } catch (error) {\n\
@@ -1680,7 +1703,11 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
       for (const element of elements) owners.add(element);\n\
       values[slot] = elements;\n\
     }\n\
-    return project(values, own);\n\
+    const result = project(values, own);\n\
+    if (!descriptor && activeScopeCount) {\n\
+      for (const owner of owners) trackProjectedValue(owner, 'Object');\n\
+    }\n\
+    return result;\n\
   } catch (error) {\n\
     for (const value of owners) { try { value.release(); } catch {} }\n\
     throw error;\n\

@@ -342,13 +342,30 @@ function createWinrtSupport(runtime, version, capabilities) {
       }
     }
   }
-  function defineSymbolDispose(ctor, disposeFn) {
+  function defineSymbolDispose(ctor, disposeFn, isClose = false) {
     if (typeof Symbol !== 'undefined' && typeof Symbol.dispose === 'symbol') {
       Object.defineProperty(ctor.prototype, Symbol.dispose, {
         value:
-          disposeFn ||
+          (!isClose && disposeFn) ||
           function () {
-            this.close()
+            if (this._obj?.isNull()) return
+            try {
+              if (disposeFn) disposeFn.call(this)
+              else this.close()
+            } catch (error) {
+              // Older native builds report the same lease guard as GenericFailure.
+              if (
+                error?.code === 'ERR_WINRT_MEMORY_BUFFER_IN_USE' ||
+                (error?.code === 'GenericFailure' &&
+                  error.message?.startsWith('Cannot close a WinRT IMemoryBuffer or IMemoryBufferReference while '))
+              )
+                throw error
+              try {
+                releaseProjected(this)
+              } catch {}
+              throw error
+            }
+            if (this._obj) releaseProjected(this)
           },
         writable: true,
         enumerable: false,
@@ -1445,7 +1462,14 @@ function createWinrtSupport(runtime, version, capabilities) {
     if (typeof callback === 'function' && !(callback._obj instanceof DynWinRtValue)) {
       assertSyncCallback(callback, label)
       if (guard) guard()
-      const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), wrappedCb)
+      const owner = DynWinRtDelegate.create(getIid(), getParamTypes(), (...args) => {
+        if (activeScopeCount) {
+          for (const arg of args) {
+            if (arg instanceof DynWinRtValue) trackProjectedValue(arg, label)
+          }
+        }
+        return wrappedCb(...args)
+      })
       try {
         return owner.toValue()
       } finally {
@@ -1661,7 +1685,10 @@ function createWinrtSupport(runtime, version, capabilities) {
         const item = read(value, i, own)
         if (rollback.length === before) own(item)
         results.push(item)
-        if (item === value || item?._obj === value) values[i] = undefined
+        if (item === value || item?._obj === value) {
+          if (item === value && typeof value?.release === 'function') trackProjectedValue(value, 'Object')
+          values[i] = undefined
+        }
       }
       return results
     } catch (error) {
@@ -2525,7 +2552,11 @@ function createWinrtSupport(runtime, version, capabilities) {
         for (const element of elements) owners.add(element)
         values[slot] = elements
       }
-      return project(values, own)
+      const result = project(values, own)
+      if (!descriptor && activeScopeCount) {
+        for (const owner of owners) trackProjectedValue(owner, 'Object')
+      }
+      return result
     } catch (error) {
       for (const value of owners) {
         try {

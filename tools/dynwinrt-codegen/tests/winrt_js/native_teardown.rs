@@ -4,8 +4,7 @@
 use crate::support;
 use std::{fs, path::PathBuf, process::Command};
 
-#[test]
-fn generated_inputs_and_factories_release_before_apartment_teardown() {
+fn built_runtime() -> Option<PathBuf> {
     let runtime = std::env::var_os("DYNWINRT_JS_PACKAGE")
         .map(PathBuf::from)
         .unwrap_or_else(|| support::repo_root().join("bindings/js"));
@@ -20,8 +19,100 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
             runtime.display()
         );
         eprintln!("Skipping native teardown test: build bindings/js first");
-        return;
+        return None;
     }
+    Some(runtime)
+}
+
+fn link_runtime(runtime: &std::path::Path, destination: &std::path::Path) {
+    let link = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+        ])
+        .arg(runtime)
+        .arg(destination)
+        .output()
+        .expect("link built JS runtime");
+    assert!(link.status.success(), "runtime link failed: {link:?}");
+}
+
+#[test]
+fn projected_handles_release_before_apartment_teardown() {
+    let Some(runtime) = built_runtime() else {
+        return;
+    };
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let work = support::TempDir(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("projection-lifetime-{}", std::process::id())),
+    );
+    let root = work.path();
+    fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
+    link_runtime(&runtime, &root.join("node_modules/@microsoft/dynwinrt"));
+    link_runtime(&runtime, &root.join("node_modules/custom-runtime"));
+    fs::write(
+        root.join("test.cjs"),
+        include_str!("projection_lifetime.cjs"),
+    )
+    .unwrap();
+    let roots = concat!(
+        "Windows.Foundation.PropertyValue,Windows.Foundation.IPropertyValue,Windows.Foundation.Collections.PropertySet,",
+        "Windows.Foundation.Collections.ValueSet,Windows.Foundation.Collections.StringMap,",
+        "Windows.Storage.Streams.DataWriter,Windows.Storage.Streams.DataReader,",
+        "Windows.Foundation.MemoryBuffer,Windows.Globalization.Calendar"
+    );
+    for format in ["cjs", "esm"] {
+        for kind in ["packaged", "embedded", "raw"] {
+            let directory = format!("{format}-{kind}");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"));
+            cmd.args([
+                "generate",
+                "--module-format",
+                format,
+                "--class-name",
+                roots,
+                "--winmd",
+            ])
+            .arg(&sdk)
+            .arg("--output")
+            .arg(root.join(&directory));
+            if kind == "embedded" {
+                cmd.args(["--import-name", "custom-runtime"]);
+            } else if kind == "raw" {
+                cmd.arg("--raw-object-returns");
+            }
+            let output = cmd.output().expect("generate projection lifetime fixture");
+            assert!(output.status.success(), "codegen failed: {output:?}");
+            for mode in ["0", "1"] {
+                for scenario in ["object", "close", "iterator", "event"] {
+                    if kind == "raw" && scenario != "object" {
+                        continue;
+                    }
+                    let result = Command::new("node")
+                        .current_dir(root)
+                        .args(["test.cjs", &directory, mode, scenario])
+                        .output()
+                        .unwrap();
+                    assert_eq!(
+                        result.status.code(),
+                        Some(0),
+                        "{scenario}({mode}, {directory}): {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_inputs_and_factories_release_before_apartment_teardown() {
+    let Some(runtime) = built_runtime() else {
+        return;
+    };
     let Some(sdk) = support::resolve_windows_winmd() else {
         return;
     };
@@ -73,16 +164,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         assert!(output.status.success(), "codegen failed: {output:?}");
     }
 
-    let link = Command::new("node")
-        .args([
-            "-e",
-            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
-        ])
-        .arg(&runtime)
-        .arg(root.join("node_modules/@microsoft/dynwinrt"))
-        .output()
-        .expect("link built JS runtime");
-    assert!(link.status.success(), "runtime link failed: {link:?}");
+    link_runtime(&runtime, &root.join("node_modules/@microsoft/dynwinrt"));
     if let Some(tsc) = support::resolve_tsc() {
         for directory in ["generated", "generated-esm"] {
             fs::write(

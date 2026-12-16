@@ -485,7 +485,7 @@ identity. Unknown or unsupported delegate contracts fail closed to raw
 `createProjectedLifetimeScope()` and can also be released with
 `releaseProjected(view)`. Nested delegate views returned by a call (including
 array elements) belong to the scope active at invocation. Receiving a delegate
-or managed object as a callback argument does not give that scope ownership.
+or managed object in a standalone delegate callback does not give that scope ownership.
 Reverse interface handlers continue to receive callable views. Delegate property
 setters accept `null`, and generated methods, setters, events, `NameCreate`,
 and constructors accept a callback, a projected `NameCallable`, an existing
@@ -602,6 +602,12 @@ provided. The full-signature factory's cleanup TSFN does not keep Node alive.
 
 Existing `on*` and `once*` subscriptions keep their notification arguments:
 for example, `StringMap.onMapChanged` passes two raw `DynWinRtValue` handles.
+For callbacks passed directly to `on*` or `once*`, the projection scope active
+in the callback owns the native arguments. Node restores the subscription's
+`AsyncLocalStorage` context, even for synchronous notifications. Register the
+callback inside the scope that should own its arguments. Without a live scope
+in that context, captured arguments stay live until you release them.
+`releaseProjected(sender, args)` also removes those handles from an active scope.
 To receive projected map/event objects instead, pass a delegate made by
 `MapChangedEventHandler_String_StringCreate(callback)` to `onMapChanged`.
 
@@ -885,6 +891,10 @@ not retain projected values. Direct runtime users can also release an individual
 released handle still reports `isNull()` for inspection, but passing it as a
 WinRT input throws. To pass a nullable value, use `null` where supported or
 a live `DynWinRtValue.nullValue()`.
+
+Scopes also own raw `Object` results, including `--raw-object-returns`.
+`unbox()` borrows its receiver. Iterating an `IIterable` releases its implicit
+iterator on completion or early exit; an explicit `first()` remains caller-owned.
 
 For component trees or long-lived object graphs, `scope.createChildScope()`
 creates a detached child scope owned by `scope` that can be disposed in any
@@ -1198,9 +1208,12 @@ to drain asynchronously). Calling `onProgress()` after an operation has already
 reached a terminal state or been cancelled is a no-op.
 
 Generated `IClosable` and every projected WinRT class implementing `IClosable`
-expose `[Symbol.dispose]()` calling `this.close()` (guarded at runtime when
+expose `[Symbol.dispose]()` to close and release the native handle (guarded at runtime when
 `Symbol.dispose` is available, compatible with both `ES2022` and
 `ESNext.Disposable` TypeScript targets) for `using resource = ...`.
+Explicit `close()` only closes. Disposal skips already released handles and
+rethrows close errors after cleanup, except that an active `withByteView`
+lease leaves the handle live so disposal can be retried after the view exits.
 
 Synchronous WinRT void delegates (`DynWinRtDelegate.create`, generated event
 handlers, and `onProgress`) reject `async`/generator callbacks at registration
