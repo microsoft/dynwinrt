@@ -215,11 +215,11 @@ function castProjectedValueOwned(value, iid, typeName) {\n\
   let projected;\n\
   try { projected = value.cast(iid); }\n\
   catch (error) {\n\
-    try { value.release(); } catch {}\n\
+    try { value.release(); untrackProjectedValue(value); } catch {}\n\
     throw error;\n\
   }\n\
   if (projected !== value) {\n\
-    try { value.release(); }\n\
+    try { value.release(); untrackProjectedValue(value); }\n\
     catch (error) {\n\
       try { projected.release(); } catch {}\n\
       throw error;\n\

@@ -13,6 +13,26 @@ function released(value) {
 
 const cases = {
   async object(g) {
+    const { castProjectedValueOwned } = await import(`./${directory}/lifetime.js`);
+    for (const valid of [true, false]) {
+      const iid = rt.WinGuid.parse(valid
+        ? '4bd682dd-7554-40e9-9a9b-82654ede7e62' // IPropertyValue
+        : '30d5a829-7fa4-4026-83bb-d75bae4ea99e'); // IClosable
+      const drained = [];
+      let replacement;
+      g.withProjectedLifetimeScope(scope => {
+        const source = g.PropertyValue.createString('cast');
+        const cast = () => castProjectedValueOwned(source, iid, 'IPropertyValue');
+        if (valid) replacement = cast();
+        else assert.throws(cast);
+        released(source);
+        // Scope has no public trackedCount. Observe exactly which entries remain for disposal.
+        const untrack = scope._untrack;
+        scope._untrack = value => { drained.push(value); untrack(value); };
+      });
+      assert.equal(drained.length, valid ? 1 : 0);
+      if (valid) assert.equal(drained[0], replacement);
+    }
     const borrowed = g.PropertyValue.createString('borrowed');
     const registry = directory.includes('raw') ? null : await import(`./${directory}/_runtime_classes.js`);
     let box, item, element;

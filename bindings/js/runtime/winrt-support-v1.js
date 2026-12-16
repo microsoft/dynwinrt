@@ -416,12 +416,14 @@ function createWinrtSupport(runtime, version, capabilities) {
     } catch (error) {
       try {
         value.release()
+        untrackProjectedValue(value)
       } catch {}
       throw error
     }
     if (projected !== value) {
       try {
         value.release()
+        untrackProjectedValue(value)
       } catch (error) {
         try {
           projected.release()
