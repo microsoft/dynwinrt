@@ -270,6 +270,13 @@ test('capability checks name each missing dependency and leave unrelated feature
   cjs.requireWinrtSupport(without('sameWinrtObject'), 1, ['composition'])
 })
 
+test('temporary arrays still convert on addons without early release', () => {
+  const legacy = without('DynWinRtArray.prototype.release')
+  const { impl } = cjs.createWinrtSupport(legacy, 1, ['arrays'])
+  const array = Object.create(legacy.DynWinRtArray.prototype, { toValue: { value: () => 42 } })
+  assert.equal(impl.tempValue(array), 42)
+})
+
 test('nested packages and concurrent async runs own only their own projections', async () => {
   const a = create()
   const b = create()

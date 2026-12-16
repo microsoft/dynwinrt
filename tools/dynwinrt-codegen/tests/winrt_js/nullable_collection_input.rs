@@ -102,11 +102,7 @@ fn collection_null_projection_uses_piid_and_arity_not_spelling() {
                 "{js}"
             );
             assert!(
-                js.contains("value instanceof DynWinRtValue && value.isNull()"),
-                "{js}"
-            );
-            assert!(
-                js.contains("_own(value.cast(DynWinRtType.parameterized("),
+                js.contains("__rt.impl.cast(DynWinRtValue, _unwrap(value), () => DynWinRtType.parameterized("),
                 "{js}"
             );
             assert_eq!(js.matches("_unwrap(value)").count(), 1, "{js}");

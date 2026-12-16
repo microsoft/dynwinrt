@@ -353,6 +353,34 @@ function withOwnedInputs(fn) {\n\
   }\n\
 }\n\
 const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership');\n\
+function pack(carrier) {\n\
+  try { return carrier.toValue(); } finally { carrier.release(); }\n\
+}\n\
+function tempValue(carrier) {\n\
+  try { return carrier.toValue(); } finally { carrier.release?.(); }\n\
+}\n\
+function box(Value, payload, type) {\n\
+  try { return Value.boxReference(payload, type()); } finally { payload.release?.(); }\n\
+}\n\
+function wrapRef(Value, value, makePayload, type, own) {\n\
+  if (value != null) {\n\
+    if (value instanceof Value) return value;\n\
+    const raw = value._obj;\n\
+    if (raw != null) return raw;\n\
+  }\n\
+  const result = value == null ? Value.nullValue() : box(Value, makePayload(value), type);\n\
+  return own ? own(result) : result;\n\
+}\n\
+function cast(Value, value, iid, own) {\n\
+  if (value instanceof Value && value.isNull()) return value;\n\
+  const view = value.cast(iid());\n\
+  return own ? own(view) : view;\n\
+}\n\
+function unbox(value, project, read) {\n\
+  if (value.isNull()) return null;\n\
+  const ref = project(value);\n\
+  try { return read ? read(ref) : ref.value; } finally { releaseProjected(ref); }\n\
+}\n\
 function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
   if (value === null) return own(DynWinRtValue.nullValue());\n\
   const withOwnership = toWinrtObject?.[BOX_WITH_OWNERSHIP];\n\
@@ -1959,6 +1987,7 @@ exports.composeWinRtSubclass = composeWinRtSubclass;\n\
 exports.ovrOwnedArray = ovrOwnedArray;\n\
 exports.ovrSync = ovrSync;\n\
 exports.impl = Object.freeze({\n\
+  pack, tempValue, box, wrapRef, cast, unbox,\n\
   check: implementationCheck,\n\
   field: implementationField,\n\
   array: implementationArray,\n\
@@ -1992,6 +2021,7 @@ const ev = /*#__PURE__*/ Object.freeze({\n\
   offCast: removeEventTokenCast,\n\
 });\n\
 const impl = /*#__PURE__*/ Object.freeze({\n\
+  pack, tempValue, box, wrapRef, cast, unbox,\n\
   check: implementationCheck,\n\
   field: implementationField,\n\
   array: implementationArray,\n\

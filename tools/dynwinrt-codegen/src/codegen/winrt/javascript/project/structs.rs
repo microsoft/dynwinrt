@@ -110,7 +110,7 @@ pub(super) fn project_struct_helpers(
                     field_exprs.join(", ")
                 );
                 if super::super::signature::contains_com_storage(s) {
-                    let helpers = super::super::signature::ref_marker("impl");
+                    let helpers = super::super::signature::lifetime_marker("impl");
                     ("v, parent = undefined", vec![format!(
                         "return {helpers}.fields(_own => {{ {read} }}, parent);"
                     )])

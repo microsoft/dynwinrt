@@ -2314,6 +2314,59 @@ for (const original of [cjs, esm]) {{
 }}
 "#
     );
+    let script = script
+        + r#"
+for (const {impl, withOwnedInputs} of [support, cjs, esm]) {
+  const log = [];
+  class Value {
+    constructor(name) { this.name = name; }
+    release() { log.push(this.name); }
+    isNull() { return this.name === 'released' || this.name === 'null'; }
+    cast(iid) { return new Value(iid); }
+    static nullValue() { return new Value('null'); }
+    static boxReference(payload, type) {
+      assert.equal(payload.name, 'payload');
+      if (type === 'fail') throw Error('boxing failed');
+      return new Value('boxed');
+    }
+  }
+  const never = () => assert.fail('unexpected eager evaluation');
+  const raw = new Value('caller');
+  const released = new Value('released');
+  const carrier = {toValue: () => new Value('payload'), release: () => log.push('carrier')};
+  withOwnedInputs(own => {
+    for (const value of [raw, released, Value.nullValue()]) {
+      assert.equal(impl.wrapRef(Value, value, never, never, own), value);
+      assert.equal(impl.wrapRef(Value, {_obj: value}, never, never, own), value);
+      if (value.isNull()) assert.equal(impl.cast(Value, value, never, own), value);
+    }
+    assert.equal(impl.wrapRef(Value, null, never, never, own).isNull(), true);
+    assert.equal(impl.cast(Value, raw, () => 'view', own).name, 'view');
+    impl.wrapRef(Value, 1, () => impl.pack(carrier), () => 'ok', own);
+    assert.deepEqual(log.splice(0), ['carrier', 'payload']);
+  });
+  assert.deepEqual(log.splice(0), ['boxed', 'view', 'null']);
+  for (const type of [() => 'fail', () => { throw Error('type failed'); }]) {
+    assert.throws(() => impl.wrapRef(Value, 1, () => impl.pack(carrier), type, never), /failed/);
+    assert.deepEqual(log.splice(0), ['carrier', 'payload']);
+  }
+  for (const convert of [impl.pack, impl.tempValue]) {
+    assert.throws(() => convert({...carrier, toValue() { throw Error('conversion'); }}), /conversion/);
+    assert.deepEqual(log.splice(0), ['carrier']);
+  }
+  assert.equal(impl.tempValue({toValue: () => raw}), raw);
+  assert.equal(impl.unbox(Value.nullValue(), never), null);
+  assert.equal(impl.unbox(raw, () => ({_obj: new Value('ref'), value: 42})), 42);
+  assert.deepEqual(log.splice(0), ['ref']);
+  assert.throws(() => impl.fields(own => {
+    const project = () => ({_obj: new Value('wrapper'), _readValue: parent => parent(new Value('leaf'))});
+    impl.unbox(raw, project, ref => ref._readValue(own));
+    assert.deepEqual(log, ['wrapper']);
+    throw Error('later field');
+  }), /later field/);
+  assert.deepEqual(log, ['wrapper', 'leaf']);
+}
+"#;
     fs::write(output.join("check.mjs"), script).unwrap();
     assert!(
         Command::new("node")

@@ -18,8 +18,8 @@ use crate::types::TypeMeta;
 use super::JavaScriptProjectionContext;
 use super::naming::{capitalize, to_camel_case};
 use super::signature::{
-    convert_return, convert_return_borrowed, is_unsigned_flags, normalize_unsigned_flags,
-    ref_marker, ts_dynwinrt_type,
+    convert_return, convert_return_borrowed, is_unsigned_flags, lifetime_marker,
+    normalize_unsigned_flags, ts_dynwinrt_type,
 };
 
 fn managed_array(typ: &ImplementationType) -> bool {
@@ -495,7 +495,7 @@ impl Projector<'_> {
             let projected = project_values("args", &owned, &arrays, format!("[{inputs}]"));
             format!(
                 "...{}(() => {projected})",
-                ref_marker("withoutProjectedLifetimeScope")
+                lifetime_marker("withoutProjectedLifetimeScope")
             )
         }
     }
@@ -508,7 +508,7 @@ impl Projector<'_> {
             } else {
                 format!(
                     "{}({value}, v => {read})",
-                    ref_marker("projectOwnedArrayValue")
+                    lifetime_marker("projectOwnedArrayValue")
                 )
             };
         }
@@ -532,7 +532,7 @@ impl Projector<'_> {
                 }
                 ReadSite::DelegateResult => format!(
                     "{wrap}({value}, {})",
-                    super::signature::ref_marker("trackProjectedValue")
+                    super::signature::lifetime_marker("trackProjectedValue")
                 ),
             };
         }
@@ -646,9 +646,9 @@ impl Projector<'_> {
     fn write_reference(&self, inner: &TypeMeta, value: &str, label: &str, own: bool) -> String {
         let inner = validate_type(inner, false).expect("validated IReference");
         let boxed = format!(
-            "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {}); }} finally {{ _p.release?.(); }} }})({})",
-            self.native(&inner),
+            "__impl.box(DynWinRtValue, {}, () => {})",
             self.write(&inner, "v", label, None),
+            self.native(&inner),
         );
         let boxed = if own { format!("_own({boxed})") } else { boxed };
         format!(
@@ -713,13 +713,13 @@ impl Projector<'_> {
                 // fromObjectValues captures the elements independently. Direct
                 // dispatch callers only receive the outer toValue() carrier.
                 if needs_boxing(element) || matches!(element.abi, ImplementationAbi::Struct(_)) {
-                    format!("{}(_own => {array})", ref_marker("withOwnedInputs"))
+                    format!("{}(_own => {array})", lifetime_marker("withOwnedInputs"))
                 } else {
                     array
                 }
             }
             ImplementationAbi::Struct(_) => format!(
-                "((s) => {{ try {{ return s.toValue(); }} finally {{ s.release?.(); }} }})({})",
+                "__impl.tempValue({})",
                 self.write_struct_handle(typ, value, label)
             ),
             ImplementationAbi::HResult => format!(
@@ -786,7 +786,7 @@ impl Projector<'_> {
                         if let Some(inner) = ireference_inner_type(&field_typ.metadata) {
                             format!(
                                 "{}(_own => s.setObject({index}, {}))",
-                                ref_marker("withOwnedInputs"),
+                                lifetime_marker("withOwnedInputs"),
                                 self.write_reference(inner, &access, &label, true)
                             )
                         } else {
@@ -920,7 +920,7 @@ impl Projector<'_> {
         match &typ.abi {
             ImplementationAbi::Reference => "DynWinRtValue.nullValue()".into(),
             ImplementationAbi::Struct(_) => format!(
-                "((s) => {{ try {{ return s.toValue(); }} finally {{ s.release?.(); }} }})(DynWinRtStruct.create({}))",
+                "__impl.tempValue(DynWinRtStruct.create({}))",
                 self.native(typ)
             ),
             ImplementationAbi::Array(_) => unreachable!("nested arrays were rejected"),
@@ -1006,7 +1006,10 @@ impl Projector<'_> {
             .iter()
             .any(|p| p.direction == ParamDirection::In && needs_boxing(&p.typ))
         {
-            invocation = format!("{}(_own => {invocation})", ref_marker("withOwnedInputs"));
+            invocation = format!(
+                "{}(_own => {invocation})",
+                lifetime_marker("withOwnedInputs")
+            );
         }
         let mut owned_slots = Vec::new();
         let mut array_slots = Vec::new();
@@ -1295,7 +1298,7 @@ fn project_delegate_root(
             callback_outputs(method, &outputs),
         )
     };
-    let impl_ref = ref_marker("impl");
+    let impl_ref = lifetime_marker("impl");
     let mut check =
         format!("    const __impl = {impl_ref};\n    __impl.callable(callback, {label});\n");
     let runtime = delegate_runtime(
@@ -1323,7 +1326,7 @@ fn project_delegate_root(
     let body = projector.delegate_call_body(method, |inputs| {
         format!("method.invoke(native, [{inputs}])")
     })?;
-    let cast_borrowed = super::signature::ref_marker("castProjectedValueBorrowed");
+    let cast_borrowed = super::signature::lifetime_marker("castProjectedValueBorrowed");
     factory_body.push_str(&format!(
         "\nlet __delegateMethod;\nexport function {wrap}(value) {{\n    if (value.isNull() && {same_object}(value, null)) return null;\n    const __impl = {impl_ref};\n    const method = (__delegateMethod ??= DynWinRtDelegateMethod.create(IID_{name}, {signature}));\n    const native = {cast_borrowed}(value, IID_{name}, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value: native }});\n    return callback;\n}}\n",
     ));
@@ -1395,7 +1398,7 @@ fn project_validated(
         support.push_str(&format!(
             "\nfunction {name}(value, trackResult) {{\n    if (value.isNull()) return null;\n    const __impl = {impl_ref};\n    trackResult?.(value, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value }});\n    return callback;\n}}\n",
             name = projector.delegate_name(index),
-            impl_ref = ref_marker("impl"),
+            impl_ref = lifetime_marker("impl"),
             label = quote(&projector.delegate_name(index))
         ));
     }
@@ -1540,7 +1543,7 @@ fn project_validated(
         compact.push_str(rest);
         dispatch = compact;
     }
-    let impl_ref = ref_marker("impl");
+    let impl_ref = lifetime_marker("impl");
     let mut factory_body = format!(
         "    static implementation(handlers) {{\n        const __impl = {impl_ref}, __n = {};\n{}\n        const plan = __getImplementationPlan();\n        return __impl.descriptor(plan, (vtableIndex, args) => {{\n            switch (vtableIndex) {{\n{dispatch}                default: throw new RangeError('unknown implementation vtable slot');\n            }}\n        }});\n    }}\n\n    static implement(handlers, ...additional) {{\n        return {impl_ref}.implement(DynWinRtImplementationHandle, this, handlers, additional);\n    }}\n",
         quote(&plan.name),
@@ -1649,16 +1652,16 @@ pub(crate) fn project_overridable_interface(
         support.push_str(&format!(
             "function {name}(value, trackResult) {{\n    if (value.isNull()) return null;\n    const __impl = {impl_ref};\n    trackResult?.(value, {label});\n    const callback = (...args) => {{\n        {body}\n    }};\n    Object.defineProperty(callback, '_obj', {{ value }});\n    return callback;\n}}\n",
             name = projector.delegate_name(index),
-            impl_ref = ref_marker("impl"),
+            impl_ref = lifetime_marker("impl"),
             label = quote(&projector.delegate_name(index)),
         ));
     }
 
     let base_getter = format!("__getBase_{}", iface.name);
     let base_cache = format!("__base_{}", iface.name);
-    let with_base_cast = super::signature::ref_marker("withBaseCast");
-    let impl_ref = ref_marker("impl");
-    let sync_fn = ref_marker("ovrSync");
+    let with_base_cast = super::signature::lifetime_marker("withBaseCast");
+    let impl_ref = lifetime_marker("impl");
+    let sync_fn = lifetime_marker("ovrSync");
 
     let mut seen_names = HashSet::new();
     let mut method_specs = Vec::with_capacity(plan.methods.len());

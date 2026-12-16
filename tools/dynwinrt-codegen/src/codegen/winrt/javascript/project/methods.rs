@@ -8,7 +8,7 @@ use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 use crate::codegen::winrt::javascript::nullability::{
     OutputPosition, OutputSite, apply_nullability, output_admits_null,
 };
-use crate::codegen::winrt::javascript::signature::ref_marker;
+use crate::codegen::winrt::javascript::signature::{lifetime_marker, ref_marker};
 
 fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
     let mut result_index = 0;
@@ -155,12 +155,12 @@ pub(super) fn convert_projected_return(
                     ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
                 format!(
                     "{}({expr}, {from_value})",
-                    ref_marker("projectOwnedDelegateArray"),
+                    lifetime_marker("projectOwnedDelegateArray"),
                 )
             } else {
                 format!(
                     "{}({expr}, v => v.isNull() ? null : v)",
-                    ref_marker("projectOwnedArrayValue")
+                    lifetime_marker("projectOwnedArrayValue")
                 )
             }
         }
@@ -172,7 +172,7 @@ pub(super) fn convert_projected_return(
                     ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
                 format!(
                     "{}({expr}, {from_value})",
-                    ref_marker("projectOwnedDelegate"),
+                    lifetime_marker("projectOwnedDelegate"),
                 )
             } else {
                 format!("((v) => v.isNull() ? null : v)({expr})")
@@ -368,7 +368,7 @@ fn build_single_output_invoke(
                                 )
                             };
                         let wrapped = if needs_owned_inputs {
-                            format!("{}((_own) => {call})", ref_marker("withOwnedInputs"))
+                            format!("{}((_own) => {call})", lifetime_marker("withOwnedInputs"))
                         } else {
                             call
                         };
@@ -394,7 +394,10 @@ fn build_single_output_invoke(
     }
     let raw_invoke = format!("{m_call}.invoke({obj_expr}, [{args_expr}])");
     let invoke_expr = if needs_owned_inputs {
-        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+        format!(
+            "{}((_own) => {raw_invoke})",
+            lifetime_marker("withOwnedInputs")
+        )
     } else {
         raw_invoke
     };
@@ -420,7 +423,7 @@ fn setter_line(
         );
     }
     if typ.is_some_and(type_needs_owned_inputs) {
-        let with_owned = ref_marker("withOwnedInputs");
+        let with_owned = lifetime_marker("withOwnedInputs");
         let owned_typ = typ.expect("owned input typ");
         let wrapped = wrap_owned_arg(context, "value", owned_typ, "_own");
         if is_com_object_type(owned_typ) {
@@ -575,7 +578,7 @@ fn project_multi_output(
                     let limit = limit.map_or(String::new(), |n| format!(", {n}"));
                     return format!(
                         "(v, take, count, own) => {}(take(), v => {read}{limit})",
-                        ref_marker("projectOwnedArrayValue")
+                        lifetime_marker("projectOwnedArrayValue")
                     );
                 }
                 let converted = project_array_output(
@@ -619,7 +622,7 @@ fn project_multi_output(
         return_type,
         format!(
             "{}({invoke_expr}, [{readers}]{count})",
-            ref_marker("projectOwnedOutputs")
+            lifetime_marker("projectOwnedOutputs")
         ),
     )
 }
@@ -639,14 +642,14 @@ fn project_array_output(
         let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
         return format!(
             "{}({raw}, {from_value}{limit})",
-            ref_marker("projectOwnedDelegateArray")
+            lifetime_marker("projectOwnedDelegateArray")
         );
     }
     if is_projected_delegate_type(context, Some(elem), delegate_names) {
         let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
         return format!(
             "{}({raw}, v => v.isNull() ? null : v{limit})",
-            ref_marker("projectOwnedArrayValue")
+            lifetime_marker("projectOwnedArrayValue")
         );
     }
     convert_array_return(context, raw, elem, known_types, &NO_DEFERRED, limit)
@@ -704,7 +707,10 @@ pub(super) fn project_factory_method(
             result_index = out_count - 1,
         );
         if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         }
@@ -1004,7 +1010,10 @@ pub(super) fn project_static_method(
         let m_call = interface_method_call(&iface_var, method.vtable_index);
         let raw_invoke = format!("{m_call}.invokeAll({statics_call}, [{args_expr}])");
         let expr = if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         };
@@ -1412,7 +1421,10 @@ pub(super) fn project_instance_method(
         let m_call = interface_method_call(iface_var, method.vtable_index);
         let raw_invoke = format!("{m_call}.invokeAll({obj_expr}, [{args_expr}])");
         let expr = if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         };

@@ -116,10 +116,12 @@ test('released TimeSpan reference cannot clear an Appointment reminder', (t) => 
   const before = appointment.reminder
   assert.notEqual(before, null)
   generated.releaseProjected(ref)
-  assert.throws(() => {
-    appointment.reminder = ref
-  }, /released/)
-  assert.deepEqual(appointment.reminder, before)
+  for (const input of [ref, ref._obj]) {
+    assert.throws(() => {
+      appointment.reminder = input
+    }, /released/)
+    assert.deepEqual(appointment.reminder, before)
+  }
   appointment.reminder = null
   assert.equal(appointment.reminder, null)
 })

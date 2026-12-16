@@ -1341,6 +1341,54 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
     ];
     for (interface, id, methods) in [
         ("IOrder", 0x2e14cba1, order_methods),
+        ("IChild", 0x2e14cba4, vec![("get_Code", Type::I32, vec![])]),
+        (
+            "IOnly",
+            0x2e14cba5,
+            vec![("get_Impl", Type::named("Tests.Callbacks", "impl"), vec![])],
+        ),
+        (
+            "IBoth",
+            0x2e14cba6,
+            vec![
+                ("get_Impl", Type::named("Tests.Callbacks", "impl"), vec![]),
+                (
+                    "ReadOptional",
+                    optional.clone(),
+                    vec![("impl", Type::U32, ParamAttributes::In)],
+                ),
+                (
+                    "ReadChild",
+                    Type::named("Tests.Callbacks", "impl"),
+                    vec![("input", optional.clone(), ParamAttributes::In)],
+                ),
+            ],
+        ),
+        (
+            "IRead",
+            0x2e14cba3,
+            vec![
+                (
+                    "ReadOptional",
+                    optional.clone(),
+                    vec![("impl", Type::U32, ParamAttributes::In)],
+                ),
+                (
+                    "Measure",
+                    Type::U32,
+                    vec![("Impl", Type::Array(Box::new(Type::U8)), ParamAttributes::In)],
+                ),
+                (
+                    "Count",
+                    Type::U32,
+                    vec![(
+                        "withOwnedInputs",
+                        Type::Array(Box::new(Type::U8)),
+                        ParamAttributes::In,
+                    )],
+                ),
+            ],
+        ),
         (
             "ILeading",
             0x2e14cba2,
@@ -1377,6 +1425,20 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
                 file.Param(name, (index + 1) as u16, direction);
             }
         }
+    }
+    let object = file.TypeRef("System", "Object");
+    for (name, interface) in [("impl", "IChild"), ("Only", "IOnly"), ("Both", "IBoth")] {
+        let class = file.TypeDef(
+            "Tests.Callbacks",
+            name,
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::WindowsRuntime | TypeAttributes::Sealed,
+        );
+        let default = file.InterfaceImpl(class, &Type::named("Tests.Callbacks", interface));
+        super::javascript_wave6_ergonomics::add_default_attr(
+            &mut file,
+            writer::HasAttribute::InterfaceImpl(default),
+        );
     }
     let outputs = file.TypeDef(
         "Tests.Callbacks",

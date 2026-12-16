@@ -139,7 +139,7 @@ class Uri {
         return _mIUriRuntimeClass(20).getBool(this._obj);
     }
     equals(pUri) {
-        return __rt.withOwnedInputs((_own) => _mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj : ((value) => value instanceof DynWinRtValue && value.isNull() ? value : _own(value.cast(IID_ARG_Windows_Foundation_Uri)))(_unwrap(pUri)))));
+        return __rt.withOwnedInputs((_own) => _mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj : __rt.impl.cast(DynWinRtValue, _unwrap(pUri), () => IID_ARG_Windows_Foundation_Uri, _own))));
     }
     combineUri(relativeUri) {
         return ((v) => v.isNull() ? null : Uri._fromNativeExact(v))(_mIUriRuntimeClass(22).invokeHstring(this._obj, relativeUri));

@@ -180,14 +180,13 @@ fn ireference_values_are_projected_as_native_nullable_values() {
     assert!(pyi.contains("def day(self) -> int | None: ..."));
     assert!(pyi.contains("def day(self, value: int | None | IReference_UInt32) -> None: ..."));
     assert!(
-        js.contains("if (v.isNull()) return null;")
+        js.contains("__rt.impl.unbox(")
             && js.contains("IReference_UInt32")
-            && js.contains("return _ref.value;")
-            && js.contains("__rt.releaseProjected(_ref)"),
+            && js.contains("._fromOwned(v)"),
         "JavaScript IReference getter must unbox nullable values and release the temporary wrapper:\n{js}"
     );
     assert!(js.contains(
-        "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u32()); } finally { _p.release(); } })(DynWinRtValue.u32(value))"
+        "__rt.impl.wrapRef(DynWinRtValue, value, value => DynWinRtValue.u32(value), () => DynWinRtType.u32(), _own)"
     ));
     assert!(dts.contains("get day(): number | null;"));
     assert!(dts.contains("set day(value: number | null | IReference_UInt32);"));

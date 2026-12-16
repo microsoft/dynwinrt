@@ -96,7 +96,7 @@ fn add_guid(file: &mut writer::File, target: writer::HasAttribute, id: u32) {
     );
 }
 
-fn add_default_attr(file: &mut writer::File, target: writer::HasAttribute) {
+pub(super) fn add_default_attr(file: &mut writer::File, target: writer::HasAttribute) {
     let attr = file.TypeRef("Windows.Foundation.Metadata", "DefaultAttribute");
     let ctor = file.MemberRef(
         ".ctor",
@@ -1002,6 +1002,7 @@ const runtime = {{
   }},
 }};
 const lifetime = {{
+  impl: {{ tempValue: array => array.toValue() }},
   withActivationFactory(Value, name, iid, fn) {{ return fn(Value.activationFactory(name).cast(iid)); }},
   bindMethodHandle(m) {{ return {{ invoke: (o, a) => m.invoke(o, a), invokeObj: (o, a) => m.invoke(o, [a]) }}; }},
   withOwnedInputs(fn) {{ return fn(() => {{}}); }},

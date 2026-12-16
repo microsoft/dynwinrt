@@ -45,7 +45,8 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
-        "Windows.Networking.XboxLive.XboxLiveDeviceAddress,",
+        "Windows.Networking.XboxLive.XboxLiveDeviceAddress,Tests.Callbacks.IRead,",
+        "Tests.Callbacks.Only,Tests.Callbacks.Both,",
         "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
     );
     let inputs = format!(
@@ -77,16 +78,41 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
             "-e",
             "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
         ])
-        .arg(runtime)
+        .arg(&runtime)
         .arg(root.join("node_modules/@microsoft/dynwinrt"))
         .output()
         .expect("link built JS runtime");
     assert!(link.status.success(), "runtime link failed: {link:?}");
+    if let Some(tsc) = support::resolve_tsc() {
+        for directory in ["generated", "generated-esm"] {
+            fs::write(
+                root.join(directory).join("consumer.ts"),
+                r#"
+import { IRead, Only, Both } from './index.js';
+declare const only: Only;
+declare const both: Both;
+const code: number = only.impl.code;
+const combined: number | null = both.readOptional(both.impl.code);
+declare const reader: IRead;
+const result: number | null = reader.readOptional(7);
+const size: number = reader.measure(new Uint8Array([1, 2]));
+// @ts-expect-error A byte array is required.
+reader.measure(1);
+"#,
+            )
+            .unwrap();
+        }
+        let mut options = support::StrictTscOptions::default();
+        support::configure_node_types(&mut options, root, &runtime);
+        support::run_strict_tsc_with_options(&tsc, root, &options);
+    }
     fs::write(root.join("test.cjs"), include_str!("native_teardown.cjs")).unwrap();
     // Isolate native process teardown: an assertion before exit cannot catch a late crash.
     for mode in ["0", "1"] {
         for format in ["cjs", "esm"] {
             for scenario in [
+                "helperShadowing",
+                "siblingShadowing",
                 "forwardOrder",
                 "reverseOutputs",
                 "managedFields",
