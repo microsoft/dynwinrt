@@ -644,6 +644,7 @@ pub enum ParamKind {
 #[derive(Debug, Clone)]
 pub struct Parameter {
     pub(crate) typ: ParameterType,
+    pub(crate) fill_count_output: Option<usize>,
     pub(crate) expected_iid: Option<GUID>,
     pub(crate) output_cleanup: OutputCleanup,
     pub(crate) canonical_format_input: Option<usize>,
@@ -689,6 +690,7 @@ impl Parameter {
 
 #[derive(Debug, Clone)]
 pub(crate) struct AbiMethodSignature {
+    uncounted_fill: bool,
     out_count: usize,
     input_count: usize,
     parameters: Vec<Parameter>,
@@ -732,6 +734,7 @@ impl AbiMethodSignature {
 
     pub(crate) fn new(table: &Arc<MetadataTable>) -> Self {
         AbiMethodSignature {
+            uncounted_fill: false,
             out_count: 0,
             input_count: 0,
             parameters: Vec::new(),
@@ -747,6 +750,7 @@ impl AbiMethodSignature {
         let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
             kind: ParamKind::In,
+            fill_count_output: None,
             typ,
             expected_iid,
             output_cleanup: OutputCleanup::None,
@@ -770,6 +774,7 @@ impl AbiMethodSignature {
     ) -> Self {
         self.parameters.push(Parameter {
             kind: ParamKind::Out,
+            fill_count_output: None,
             typ,
             expected_iid: None,
             output_cleanup,
@@ -790,6 +795,7 @@ impl AbiMethodSignature {
         self.input_count += 1;
         self.parameters.push(Parameter {
             kind: ParamKind::OptionalOut,
+            fill_count_output: None,
             typ,
             expected_iid: None,
             output_cleanup,
@@ -821,6 +827,7 @@ impl AbiMethodSignature {
         let expected_iid = typ.as_winrt().and_then(try_expected_object_iid);
         self.parameters.push(Parameter {
             kind: ParamKind::InOut,
+            fill_count_output: None,
             typ,
             expected_iid,
             output_cleanup,
@@ -837,6 +844,7 @@ impl AbiMethodSignature {
         self.input_count += 1;
         self.parameters.push(Parameter {
             kind: ParamKind::OutFillArray,
+            fill_count_output: None,
             typ,
             expected_iid: None,
             output_cleanup: OutputCleanup::None,
@@ -846,6 +854,26 @@ impl AbiMethodSignature {
         });
         self.out_count += 1;
         self
+    }
+
+    pub(crate) fn without_fill_count(mut self) -> Self {
+        self.uncounted_fill = true;
+        self
+    }
+
+    fn plan_fill_count(&mut self) {
+        // Legacy GetMany signatures encode the count as a trailing UInt32 out.
+        // Only the projection knows whether that slot is actually ordinary data.
+        if !self.uncounted_fill
+            && let Some(last) = self.parameters.last()
+            && last.kind == ParamKind::Out
+            && last.typ.is_u32()
+        {
+            let index = last.value_index;
+            for fill in self.parameters.iter_mut().filter(|p| p.is_fill_array()) {
+                fill.fill_count_output = Some(index);
+            }
+        }
     }
 
     fn compute_call_strategy(&self) -> CallStrategy {
@@ -1130,7 +1158,8 @@ impl AbiMethodSignature {
         }
     }
 
-    pub(crate) fn build(self, index: usize) -> Method {
+    pub(crate) fn build(mut self, index: usize) -> Method {
+        self.plan_fill_count();
         let strategy = self.compute_call_strategy();
         Method::from_parts(
             MethodInfo {
@@ -1148,7 +1177,8 @@ impl AbiMethodSignature {
     ///
     /// Retains zero `Arc<MetadataTable>` references so storing it inside `MetadataTable`
     /// never creates reference cycles.
-    pub(crate) fn build_prepared(self, index: usize) -> Arc<PreparedMethod> {
+    pub(crate) fn build_prepared(mut self, index: usize) -> Arc<PreparedMethod> {
+        self.plan_fill_count();
         debug_assert!(matches!(self.return_kind, MethodReturn::HResult));
         let strategy = self.compute_call_strategy();
         let parameters = self
@@ -1163,6 +1193,7 @@ impl AbiMethodSignature {
                 let typ = parameter.typ.as_winrt().expect("WinRT signature parameter");
                 let array_element = typ.is_array().then(|| typ.array_element_type());
                 PreparedParameter {
+                    fill_count_output: parameter.fill_count_output,
                     typ: typ.kind(),
                     underlying_kind: typ.underlying_kind(),
                     expected_iid: parameter.expected_iid,
@@ -1278,6 +1309,7 @@ unsafe impl Sync for PreparedCall {}
 /// Immutable, table-free WinRT parameter descriptor stored inside `PreparedMethod`.
 #[derive(Debug)]
 pub(crate) struct PreparedParameter {
+    fill_count_output: Option<usize>,
     pub(crate) typ: TypeKind,
     pub(crate) underlying_kind: TypeKind,
     pub(crate) expected_iid: Option<GUID>,
@@ -1307,6 +1339,7 @@ impl PreparedParameter {
 
     fn bind(&self, table: &Arc<MetadataTable>) -> Parameter {
         Parameter {
+            fill_count_output: self.fill_count_output,
             typ: ParameterType::winrt(table.make(self.typ)),
             expected_iid: self.expected_iid,
             output_cleanup: self.output_cleanup,

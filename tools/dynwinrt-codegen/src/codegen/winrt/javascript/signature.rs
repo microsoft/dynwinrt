@@ -25,26 +25,14 @@ pub(crate) fn build_method_sig(
 ) -> String {
     let mut parts = Vec::new();
 
-    // In params
+    // Registration describes ABI slots, not the filtered list of caller arguments.
     for param in &method.params {
-        if param.direction == ParamDirection::In {
-            parts.push(format!(".addIn({})", ts_dynwinrt_type(context, &param.typ)));
-        }
-    }
-
-    // Out params (explicit [out] parameters in method signature)
-    for param in &method.params {
-        if param.direction == ParamDirection::Out {
-            parts.push(format!(
-                ".addOut({})",
-                ts_dynwinrt_type(context, &param.typ)
-            ));
-        } else if param.direction == ParamDirection::OutFill {
-            parts.push(format!(
-                ".addOutFill({})",
-                ts_dynwinrt_type(context, &param.typ)
-            ));
-        }
+        let add = match param.direction {
+            ParamDirection::In => "addIn",
+            ParamDirection::Out => "addOut",
+            ParamDirection::OutFill => "addOutFill",
+        };
+        parts.push(format!(".{add}({})", ts_dynwinrt_type(context, &param.typ)));
     }
 
     // Return type (WinRT return value = [out, retval])
@@ -55,6 +43,9 @@ pub(crate) fn build_method_sig(
         ));
     }
 
+    if crate::codegen::winrt::shared::imports::needs_uncounted_fill(method) {
+        parts.push(".withoutFillCount()".into());
+    }
     if parts.is_empty() {
         "new DynWinRtMethodSig()".to_string()
     } else {

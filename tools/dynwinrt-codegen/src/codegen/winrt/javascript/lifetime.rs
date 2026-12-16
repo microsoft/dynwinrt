@@ -2108,6 +2108,7 @@ impl SupportCapabilities {
             }
             let capability = match ident {
                 "arrayType" | "addOutFill" | "asArray" => "arrays",
+                "withoutFillCount" => "uncounted-fill",
                 "structType" | "asStruct" => "structs",
                 "create" if before.ends_with("DynWinRtStruct.") => "structs",
                 "implement" if after.starts_with("(DynWinRtImplementationHandle,") => {

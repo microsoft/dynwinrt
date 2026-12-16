@@ -1380,13 +1380,27 @@ pub(crate) unsafe fn free_cotaskmem_buffer(
     if ptr.is_null() {
         return;
     }
-    if len > 0 && !is_strictly_blittable(element_type) {
+    unsafe {
+        release_cotaskmem_elements(element_type, ptr, 0..len);
+        windows::Win32::System::Com::CoTaskMemFree(Some(ptr));
+    }
+}
+
+/// # Safety
+/// `range` must be initialized or zeroed, owned by the caller, and excluded
+/// from any subsequent element cleanup. The allocation itself stays live.
+pub(crate) unsafe fn release_cotaskmem_elements(
+    element_type: &TypeHandle,
+    ptr: *mut c_void,
+    range: std::ops::Range<usize>,
+) {
+    if !range.is_empty() && !is_strictly_blittable(element_type) {
         let base = ptr as *const u8;
         let elem_size = element_type.element_size();
         let kind = element_type.kind();
         match kind {
             TypeKind::HString => {
-                for i in 0..len {
+                for i in range {
                     unsafe {
                         let raw = *(base.add(i * elem_size) as *const *mut c_void);
                         if !raw.is_null() {
@@ -1396,7 +1410,7 @@ pub(crate) unsafe fn free_cotaskmem_buffer(
                 }
             }
             kind if kind.is_com_pointer() => {
-                for i in 0..len {
+                for i in range {
                     unsafe {
                         let raw = *(base.add(i * elem_size) as *const *mut c_void);
                         if !raw.is_null() {
@@ -1406,7 +1420,7 @@ pub(crate) unsafe fn free_cotaskmem_buffer(
                 }
             }
             TypeKind::Struct(_) => {
-                for i in 0..len {
+                for i in range {
                     unsafe {
                         let elem_ptr = base.add(i * elem_size);
                         release_struct_fields(element_type, elem_ptr);
@@ -1415,9 +1429,6 @@ pub(crate) unsafe fn free_cotaskmem_buffer(
             }
             _ => {}
         }
-    }
-    unsafe {
-        windows::Win32::System::Com::CoTaskMemFree(Some(ptr));
     }
 }
 

@@ -95,6 +95,7 @@ pub(crate) struct ImplementationParameter {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ImplementationMethod {
+    pub uncounted_fill: bool,
     pub name: String,
     pub vtable_index: usize,
     pub parameters: Vec<ImplementationParameter>,
@@ -438,6 +439,7 @@ fn validate_method(
         )));
     }
     Ok(ImplementationMethod {
+        uncounted_fill: super::imports::needs_uncounted_fill(method),
         name: method.name.clone(),
         vtable_index: method.vtable_index,
         parameters,

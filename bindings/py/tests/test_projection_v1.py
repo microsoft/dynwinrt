@@ -85,12 +85,15 @@ def test_projection_capability_accepts_fallbacks():
 import dynwinrt
 from importlib import reload
 native = dynwinrt.dynwinrt
+dynwinrt._require_runtime_contract(1, 2, ("uncounted-fill",))
+del native.DynWinRTMethodSig.without_fill_count
 del native._dynwinrt_projected_from_native_exact
 del native.DynWinRTValue._cached_activation_factory
 del native.DynWinRTMethodHandle.get_obj
 del native.DynWinRTMethodHandle.invoke_hstring
 reload(dynwinrt._contract)
 reload(dynwinrt)
+assert "uncounted-fill" not in dynwinrt.RUNTIME_CAPABILITIES
 dynwinrt._require_runtime_contract(1, 2, ("projection-support-v1",))
 from dynwinrt import _projection_v1
 assert _projection_v1._dynwinrt_exact_wrap is _projection_v1._dynwinrt_exact_wrap_fallback

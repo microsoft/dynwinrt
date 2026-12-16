@@ -276,6 +276,20 @@ WinRT array directions have distinct plans:
 | Output/receive array | `UINT32* length, T** data` | Owned array result; allocation uses CoTaskMem |
 | Fill array | `UINT32 capacity, T* data` | Capacity input and exactly that many result elements |
 
+Forward calls keep WinMD declaration order, with the return slot last. A
+`UInt32` return on a fill method limits the visible array to the smaller of
+the count and capacity. The caller releases any initialized strings, objects,
+or managed struct fields beyond that prefix before returning the array.
+For compatibility, low-level signatures treat a trailing `UInt32` output as
+the count by default. When it is ordinary data, use `withoutFillCount()`
+(JavaScript) or `without_fill_count()` (Python/Rust) on the signature.
+Generated bindings mark ordinary UInt32 outputs even when they precede a
+fill, so older runtimes that scan backwards for a count reject the signature
+instead of truncating the buffer. The SDK's
+[`IXboxLiveDeviceAddress.GetSnapshotAsBytes`](https://learn.microsoft.com/uwp/api/windows.networking.xboxlive.xboxlivedeviceaddress.getsnapshotasbytes)
+uses an explicit `bytesWritten` count rather than a return slot. Its projected
+tuple contains both the trimmed bytes and the count.
+
 Before dispatch, every supplied output location is initialized, including
 output lengths, pointers, structs, and fill buffers. Null required storage
 returns `E_POINTER`; zero-length arrays may have null data pointers. Byte-size
