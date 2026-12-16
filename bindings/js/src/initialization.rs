@@ -65,6 +65,7 @@ thread_local! {
   static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
   static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
   static LEAVING: Cell<bool> = const { Cell::new(false) };
+  static SYNC_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(crate) fn winui_dispatcher_loop_active() -> bool {
@@ -505,6 +506,21 @@ pub(crate) fn managed_apartment_active() -> bool {
   MANAGED_APARTMENT_DEPTH.get() != 0
 }
 
+pub(crate) struct SyncCallbackGuard;
+
+impl SyncCallbackGuard {
+  pub(crate) fn enter() -> Self {
+    SYNC_CALLBACK_DEPTH.set(SYNC_CALLBACK_DEPTH.get() + 1);
+    Self
+  }
+}
+
+impl Drop for SyncCallbackGuard {
+  fn drop(&mut self) {
+    SYNC_CALLBACK_DEPTH.set(SYNC_CALLBACK_DEPTH.get() - 1);
+  }
+}
+
 struct LeaveGuard;
 impl Drop for LeaveGuard {
   fn drop(&mut self) {
@@ -570,6 +586,11 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
     ));
   }
   if depth == 1 {
+    if SYNC_CALLBACK_DEPTH.get() != 0 {
+      return Err(napi::Error::from_reason(format!(
+        "{operation} cannot leave the WinRT apartment during a synchronous native callback"
+      )));
+    }
     crate::apartment_owners::drain(operation)?;
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));

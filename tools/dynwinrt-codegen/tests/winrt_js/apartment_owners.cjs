@@ -89,7 +89,7 @@ async function main() {
       });
       m.set('k', 'v');
       off();
-      assert.match(failure?.message, /borrow/i);
+      assert.match(failure?.message, /synchronous native callback/i);
       assert.equal(apt.disposed, false);
       retained.push(outer._obj, other._obj, buf, m._obj);
       break;

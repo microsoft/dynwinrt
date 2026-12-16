@@ -94,15 +94,16 @@ apartment model throws an error with `error.hresult === (0x80010106 | 0)`
 and `[Symbol.dispose]()` for `using`; disposal is explicit rather than GC-driven).
 
 Leaving the **last** explicit WinRT lease on a thread (`dispose()` or
-`roUninitialize()`) disconnects remaining WinRT implementations and composition
-overrides, then releases outstanding WinRT handles created in that apartment
+`roUninitialize()`) disconnects remaining WinRT implementations, composition
+overrides and element factory callbacks, then releases WinRT handles created in that apartment
 before calling `RoUninitialize()`. This includes unscoped handles and callback
 arguments. Nested leases share this lifetime. Handles do not become usable
 again when you re-enter. The registry is weak: it does not prevent earlier GC
 or replace explicit event unsubscription, `close()`, or lifetime scopes.
 Implicit MTA calls and separate Classic COM leases are unaffected.
 
-Final teardown throws and leaves the lease active during a native borrow,
+Final teardown throws and leaves the lease active during a synchronous
+WinRT callback, a native borrow,
 an active `withByteView` lease, or a cancelled async operation that still
 holds native resources. Retry after the callback or byte view finishes, or
 after `waitTerminal()` for a cancelled operation.

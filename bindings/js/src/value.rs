@@ -165,7 +165,7 @@ impl std::ops::Deref for BorrowedWinRTValue<'_> {
 
 pub(crate) enum ObjectOrAsyncReceiver<'a> {
   Object(ReceiverBorrowGuard<'a>),
-  Async(windows_future::IAsyncInfo),
+  Async(ReceiverBorrowGuard<'a>),
 }
 
 impl DynWinRTValue {
@@ -389,9 +389,7 @@ impl DynWinRTValue {
     Ok(ReceiverBorrowGuard { _guard: guard, raw })
   }
 
-  /// Borrow a `WinRTValue::Object` (zero-`AddRef` guard) or clone `IAsyncInfo`
-  /// for `WinRTValue::Async`, always dropping the `RefCell` borrow before any
-  /// COM `AddRef`, `QueryInterface`, or vtable call.
+  /// Pin the object or its IAsyncInfo without holding a RefCell borrow across COM calls.
   #[inline]
   pub(crate) fn borrow_object_or_async(
     &self,
@@ -401,11 +399,7 @@ impl DynWinRTValue {
       return Err(napi::Error::from_reason(error));
     }
     let guard = self.acquire_borrow_guard()?;
-    enum Kind {
-      Object(*mut std::ffi::c_void),
-      Async,
-    }
-    let kind = {
+    let (raw, is_async) = {
       let state = self.state.borrow();
       state.ensure_existing_com_apartment()?;
       if state.has_com_payload() {
@@ -419,28 +413,18 @@ impl DynWinRTValue {
           if raw.is_null() {
             return Err(napi::Error::from_reason(error));
           }
-          Kind::Object(raw)
+          (raw, false)
         }
-        dynwinrt::WinRTValue::Async(_) => Kind::Async,
+        dynwinrt::WinRTValue::Async(a) => (a.info.as_raw(), true),
         _ => return Err(napi::Error::from_reason(error)),
       }
     };
-    match kind {
-      Kind::Object(raw) => Ok(ObjectOrAsyncReceiver::Object(ReceiverBorrowGuard {
-        _guard: guard,
-        raw,
-      })),
-      Kind::Async => {
-        // Safety: `guard` pins `state` immutably with `Ref` already dropped, so
-        // `IAsyncInfo::AddRef` runs with zero active `RefCell` borrow.
-        let info = match unsafe { &(&*self.state.as_ptr()).winrt } {
-          dynwinrt::WinRTValue::Async(a) => a.info.clone(),
-          _ => unreachable!("validated Async variant"),
-        };
-        drop(guard);
-        Ok(ObjectOrAsyncReceiver::Async(info))
-      }
-    }
+    let receiver = ReceiverBorrowGuard { _guard: guard, raw };
+    Ok(if is_async {
+      ObjectOrAsyncReceiver::Async(receiver)
+    } else {
+      ObjectOrAsyncReceiver::Object(receiver)
+    })
   }
 
   fn checked_int_value(&self) -> napi::Result<i64> {

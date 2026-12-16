@@ -300,6 +300,7 @@ fn invoke_override_callback(
   }
 
   let env = direct.env;
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let mut scope = CallbackHandleScope::open(env).map_err(|error| {
     windows::core::Error::new(
       E_FAIL,

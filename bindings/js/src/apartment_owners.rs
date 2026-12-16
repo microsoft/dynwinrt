@@ -5,6 +5,7 @@ use std::{
   cell::RefCell,
   ops::Deref,
   rc::{Rc, Weak},
+  sync::Arc,
 };
 
 pub(crate) trait ApartmentOwner {
@@ -60,9 +61,44 @@ impl<T> Deref for Storage<T> {
   }
 }
 
+// Native callback holders can outlive the JS wrapper on another thread.
+// Keep their Arc slots in the same registration order as JS-local owners.
+enum Owner<L, S> {
+  Local(L),
+  Shared(S),
+}
+
+type WeakOwner = Owner<Weak<dyn ApartmentOwner>, std::sync::Weak<dyn ApartmentOwner + Send + Sync>>;
+type LiveOwner = Owner<Rc<dyn ApartmentOwner>, Arc<dyn ApartmentOwner + Send + Sync>>;
+
+impl WeakOwner {
+  fn alive(&self) -> bool {
+    match self {
+      Self::Local(owner) => owner.strong_count() != 0,
+      Self::Shared(owner) => owner.strong_count() != 0,
+    }
+  }
+  fn upgrade(&self) -> Option<LiveOwner> {
+    match self {
+      Self::Local(owner) => owner.upgrade().map(Owner::Local),
+      Self::Shared(owner) => owner.upgrade().map(Owner::Shared),
+    }
+  }
+}
+
+impl Deref for LiveOwner {
+  type Target = dyn ApartmentOwner;
+  fn deref(&self) -> &Self::Target {
+    match self {
+      Self::Local(owner) => owner.as_ref(),
+      Self::Shared(owner) => owner.as_ref(),
+    }
+  }
+}
+
 #[derive(Default)]
 struct Registry {
-  entries: Vec<Weak<dyn ApartmentOwner>>,
+  entries: Vec<WeakOwner>,
   next_compaction: usize,
 }
 
@@ -78,25 +114,37 @@ pub(crate) fn register<T: ApartmentOwner + 'static>(owner: &Rc<T>) {
 }
 
 fn insert<T: ApartmentOwner + 'static>(owner: &Rc<T>) {
+  push(Owner::Local(
+    Rc::downgrade(owner) as Weak<dyn ApartmentOwner>
+  ));
+}
+
+pub(crate) fn register_shared<T: ApartmentOwner + Send + Sync + 'static>(owner: &Arc<T>) {
+  if crate::initialization::managed_apartment_active() {
+    push(Owner::Shared(
+      Arc::downgrade(owner) as std::sync::Weak<dyn ApartmentOwner + Send + Sync>
+    ));
+  }
+}
+
+fn push(entry: WeakOwner) {
   OWNERS.with_borrow_mut(|registry| {
     if registry.entries.len() >= registry.next_compaction {
-      registry.entries.retain(|entry| entry.strong_count() != 0);
+      registry.entries.retain(WeakOwner::alive);
       registry.next_compaction = (registry.entries.len() * 2).max(256);
     }
 
-    registry
-      .entries
-      .push(Rc::downgrade(owner) as Weak<dyn ApartmentOwner>);
+    registry.entries.push(entry);
   });
 }
 
-fn snapshot() -> Vec<Rc<dyn ApartmentOwner>> {
+fn snapshot() -> Vec<LiveOwner> {
   OWNERS.with_borrow(|registry| {
     registry
       .entries
       .iter()
       .rev()
-      .filter_map(Weak::upgrade)
+      .filter_map(WeakOwner::upgrade)
       .collect()
   })
 }
@@ -123,7 +171,7 @@ pub(crate) fn drain(operation: &str) -> napi::Result<()> {
     // The snapshot keeps its entire prefix alive even if reentrant
     // registrations compact dead slots. Leave newer entries for the next pass.
     OWNERS.with_borrow_mut(|registry| {
-      registry.entries.retain(|weak| weak.strong_count() != 0);
+      registry.entries.retain(WeakOwner::alive);
       registry.entries.drain(..owners.len());
       if registry.entries.is_empty() {
         *registry = Registry::default();

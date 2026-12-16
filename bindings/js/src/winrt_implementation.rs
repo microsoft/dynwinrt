@@ -644,6 +644,7 @@ pub(crate) fn invoke_signature_callback(
     )));
   }
   let env = direct.env;
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let mut scope = CallbackHandleScope::open(env)?;
   let result = (|| {
     let mut function = ptr::null_mut();
