@@ -49,25 +49,6 @@ fn runtime_class_generation_uses_projected_identity_cache() {
         py.contains("_dynwinrt_default_iid = IID_IWidget"),
         "missing default IID attribute:\n{py}"
     );
-    let runtime = dynwinrt_codegen::codegen::python::generate_runtime_support_module();
-    assert!(
-        runtime.contains("return _dynwinrt_projected_from_native(cls, args[0], '_set_native')"),
-        "missing cached native-wrap path:\n{runtime}"
-    );
-    assert!(
-        runtime.contains("self._dynwinrt_native_ready = True"),
-        "missing native initialization flag:\n{runtime}"
-    );
-    assert!(
-        runtime.contains("_dynwinrt_cache_projected(self)"),
-        "missing projected cache registration:\n{runtime}"
-    );
-    assert!(
-        runtime.contains(
-            "def _from_native(cls, obj: DynWinRTValue):\n        return _dynwinrt_projected_from_native(cls, obj, '_set_native')"
-        ),
-        "missing cached _from_native helper:\n{runtime}"
-    );
 }
 
 #[test]
@@ -158,27 +139,6 @@ fn interface_generation_uses_projected_identity_cache() {
     assert!(
         py.contains("_dynwinrt_interface_iid = IID_IWidget"),
         "missing interface IID:\n{py}"
-    );
-    let runtime = dynwinrt_codegen::codegen::python::generate_runtime_support_module();
-    assert!(
-        runtime.contains(
-            "def _set_native(self, obj: DynWinRTValue, *, cache=True, _iid=None, _extra_native=None):"
-        ),
-        "missing native initializer:\n{runtime}"
-    );
-    assert!(
-        runtime.contains("_dynwinrt_cache_projected(self)"),
-        "interfaces should register cache entries for initialized wrappers:\n{runtime}"
-    );
-    assert!(
-        runtime.contains("return cls._from_native(obj.cast(iid))"),
-        "from_value should reuse the cached wrapper path:\n{runtime}"
-    );
-    assert!(
-        runtime.contains("native = obj.cast(iid)")
-            && runtime.contains("self._obj = native")
-            && runtime.contains("release_redundant=False"),
-        "direct interface projection must validate IID without consuming its source:\n{runtime}"
     );
     let pyi = common::generate_interface_stub(
         &iface,

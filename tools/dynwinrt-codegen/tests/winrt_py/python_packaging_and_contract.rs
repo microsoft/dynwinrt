@@ -559,7 +559,8 @@ sys.modules.pop("contract_pkg", None)
 missing_cap = types.ModuleType("dynwinrt")
 def _missing_require(min_abi, max_abi_exclusive, caps=()):
     assert min_abi == 1 and max_abi_exclusive == 2
-    assert "winrt-core" in caps and "try-query-interface" in caps and "collection-views" in caps
+    assert set(caps) == {"winrt-core", "projected-lifetime-scope", "interface-implementations",
+                         "try-query-interface", "collection-views", "projection-support-v1"}
     assert "interface-implementations" in caps, caps
     raise RuntimeError("Incompatible dynwinrt runtime: missing required capabilities interface-implementations")
 missing_cap._require_runtime_contract = _missing_require
@@ -1303,6 +1304,7 @@ class _StubBufferBase:
     pass
 
 stub_dynwinrt = types.ModuleType("dynwinrt")
+enable_projection(stub_dynwinrt)
 stub_dynwinrt._require_runtime_contract = lambda min_abi, max_abi, caps=(): None
 stub_dynwinrt.WinGUID = types.SimpleNamespace(parse=lambda value: value)
 stub_dynwinrt.DynWinRTType = _StubType
@@ -1316,7 +1318,6 @@ stub_dynwinrt.DynWinRTInterfacePlan = type("DynWinRTInterfacePlan", (), {})
 stub_dynwinrt.DynWinRTImplementationMethod = type("DynWinRTImplementationMethod", (), {})
 stub_dynwinrt.DynWinRTImplementation = type("DynWinRTImplementation", (), {})
 stub_dynwinrt.DynWinRTImplementationDescriptor = type("DynWinRTImplementationDescriptor", (), {})
-stub_dynwinrt.DynWinRTImplementationHandle = type("DynWinRTImplementationHandle", (), {})
 stub_dynwinrt.WinRTCoroutine = type("WinRTCoroutine", (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
 stub_dynwinrt.WinRTCoroutineWithProgress = type("WinRTCoroutineWithProgress", (), {"__class_getitem__": classmethod(lambda cls, item: cls)})
 
@@ -1363,7 +1364,7 @@ sys.path.insert(0, sys.argv[1])
 from default_pkg.windows.storage.streams import Buffer, IBuffer
 from default_pkg.windows.foundation import Uri, IStringable
 from default_pkg.windows.foundation.collections import IObservableMap_String_String
-from default_pkg import _runtime
+from dynwinrt import _projection_v1 as _runtime
 
 # Handwritten docstrings preserved at runtime.
 assert "bytes, bytearray, or memoryview" in (inspect.getdoc(Buffer.from_bytes) or "")
@@ -1473,7 +1474,7 @@ finally:
 print("ergonomics-and-observable-ok")
 "#;
     let check = Command::new(&python)
-        .args(["-I", "-c", probe])
+        .args(["-I", "-c", &common::with_projection_stub(probe)])
         .arg(default_pkg.join("src"))
         .output()
         .unwrap();

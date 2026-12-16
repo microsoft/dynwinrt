@@ -23,6 +23,24 @@ pub fn python_binding_stubs_dir() -> PathBuf {
         .join("py")
 }
 
+/// Let fake native bindings load the real wheel-side projection without installing a wheel.
+pub fn with_projection_stub(script: &str) -> String {
+    let path = python_binding_stubs_dir().join("python").join("dynwinrt");
+    format!(
+        r#"def enable_projection(binding):
+    binding.__path__ = [r"{}"]
+    binding.DynWinRTMethodHandle = object
+    binding.DynWinRTDelegateMethod = object
+    class Handle:
+        _create = NotImplemented
+    binding.DynWinRTImplementationHandle = Handle
+    binding.to_winrt_object = binding.unbox_object = NotImplemented
+
+{script}"#,
+        path.display()
+    )
+}
+
 pub fn require_mypy() -> bool {
     std::env::var("DYNWINRT_REQUIRE_MYPY").as_deref() == Ok("1")
 }
@@ -198,13 +216,34 @@ pub fn python_fixture_search_path(root: &std::path::Path) -> std::ffi::OsString 
     std::env::join_paths(paths).unwrap()
 }
 
+// Mirror build.rs without requiring a native build or modifying the source tree.
+pub fn python_source_runtime(root: &Path) -> PathBuf {
+    let bindings = python_binding_stubs_dir();
+    let staged = root.join(".source-runtime");
+    let package = staged.join("dynwinrt");
+    if !package.join("__init__.pyi").is_file() {
+        std::fs::create_dir_all(&package).unwrap();
+        for entry in std::fs::read_dir(bindings.join("python").join("dynwinrt")).unwrap() {
+            let source = entry.unwrap().path();
+            if source
+                .extension()
+                .is_some_and(|ext| ext == "py" || ext == "typed")
+            {
+                std::fs::copy(&source, package.join(source.file_name().unwrap())).unwrap();
+            }
+        }
+        std::fs::copy(bindings.join("dynwinrt.pyi"), package.join("__init__.pyi")).unwrap();
+    }
+    staged
+}
+
 pub fn python_fixture_mypy_path(
     root: &std::path::Path,
     source_runtime: bool,
 ) -> std::ffi::OsString {
     let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
     if source_runtime {
-        paths.push(python_binding_stubs_dir());
+        paths.push(python_source_runtime(root));
     }
     std::env::join_paths(paths).unwrap()
 }
@@ -217,7 +256,7 @@ pub fn python_fixture_pyright_config(root: &std::path::Path) {
 pub fn python_fixture_pyright_config_with_runtime(root: &std::path::Path, source_runtime: bool) {
     let mut paths = std::env::split_paths(&python_fixture_search_path(root)).collect::<Vec<_>>();
     if source_runtime {
-        paths.push(python_binding_stubs_dir());
+        paths.push(python_source_runtime(root));
     }
     std::fs::write(
         root.join("pyrightconfig.json"),

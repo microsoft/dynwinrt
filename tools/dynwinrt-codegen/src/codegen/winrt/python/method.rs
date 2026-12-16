@@ -2098,15 +2098,6 @@ print(Runner().run(DynWinRtDelegate()))
                 "return _dynwinrt_once_event(self.subscribe_changed, callback, 'changed')"
             )
         );
-        let runtime = super::super::generator::generate_runtime_support_module();
-        assert!(runtime.contains("if not _active[0]:"));
-        assert!(runtime.contains(
-            "except Exception:\n            with _lock:\n                _active[0] = True"
-        ));
-        assert!(runtime.contains("f'once_{event_name} requires a Python callable; '"));
-        assert!(runtime.contains("if not _state[0]:"));
-        assert!(runtime.contains("_state[0] = False"));
-        assert!(runtime.contains("if _fired:\n        _unsubscribe()"));
     }
 
     #[test]

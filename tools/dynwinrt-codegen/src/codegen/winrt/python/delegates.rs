@@ -497,15 +497,4 @@ mod tests {
             "_dynwinrt_delegate(callback, None, None)"
         );
     }
-
-    #[test]
-    fn once_rejects_native_delegates_before_subscribing() {
-        let runtime = super::super::generator::generate_runtime_support_module();
-        assert!(
-            runtime.contains(
-                "if not callable(callback) or isinstance(getattr(callback, '_obj', callback), DynWinRTValue):"
-            ),
-            "{runtime}"
-        );
-    }
 }

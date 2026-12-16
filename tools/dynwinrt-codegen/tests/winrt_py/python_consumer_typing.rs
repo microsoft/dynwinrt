@@ -2394,7 +2394,7 @@ def untyped(
             std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
                 .collect::<Vec<_>>();
         if std::env::var("DYNWINRT_TEST_INSTALLED_RUNTIME").as_deref() != Ok("1") {
-            extra_paths.push(common::python_binding_stubs_dir());
+            extra_paths.push(common::python_source_runtime(&fixture.0));
         }
         let stubs_config = fixture.0.join("pyrightconfig.stubs.json");
         fs::write(
@@ -3336,6 +3336,95 @@ with RoApartment(1), projected_lifetime_scope():
 }
 
 #[test]
+fn no_pyi_uri_consumer_preserves_dynamic_calls_and_reexports() {
+    let Some(winmd) = common::resolve_windows_winmd() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(winmd)
+        .args([
+            "--class-name",
+            "Windows.Foundation.Uri",
+            "--lang",
+            "py",
+            "--no-pyi",
+            "--output",
+        ])
+        .arg(fixture.0.join("uri_sdk"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", diagnostics(&output));
+    fs::write(
+        fixture.0.join("consumer.py"),
+        r#"from typing import assert_type
+from uri_sdk import Uri
+
+uri = Uri("https://example.org/")
+assert_type(uri.host, str)
+assert_type(uri.combine_uri("relative"), Uri | None)
+"#,
+    )
+    .unwrap();
+
+    // The inline baseline lacks a native mixin stub and annotations for empty specs.
+    if let Some(python) = common::resolve_mypy() {
+        let output = Command::new(python)
+            .args([
+                "-m",
+                "mypy",
+                "--no-site-packages",
+                "--no-incremental",
+                "consumer.py",
+            ])
+            .current_dir(&fixture.0)
+            .env(
+                "MYPYPATH",
+                common::python_fixture_mypy_path(&fixture.0, true),
+            )
+            .output()
+            .unwrap();
+        let text = diagnostics(&output);
+        assert!(
+            matches!(output.status.code(), Some(0 | 1))
+                && text
+                    .lines()
+                    .filter(|line| line.contains(": error:"))
+                    .all(|line| (line.contains("\"dynwinrt.dynwinrt\"")
+                        && line.contains("[import-not-found]"))
+                        || (line.contains("\"_dynwinrt_impl_spec\"")
+                            && line.contains("[var-annotated]"))),
+            "{text}"
+        );
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        common::python_fixture_pyright_config_with_runtime(&fixture.0, true);
+        let output = Command::new(pyright)
+            .args(["--outputjson", "consumer.py", "uri_sdk/src"])
+            .current_dir(&fixture.0)
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(
+            matches!(output.status.code(), Some(0 | 1))
+                && report["generalDiagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|d| d["severity"] != "error"
+                        || (d["rule"] == "reportMissingImports"
+                            && d["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("\"dynwinrt.dynwinrt\""))),
+            "{}",
+            diagnostics(&output)
+        );
+    }
+}
+
+#[test]
 fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
     let Some(winmd) = common::resolve_windows_winmd() else {
         return;
@@ -3382,11 +3471,6 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
         );
     }
 
-    let runtime_src = fs::read_to_string(pkg.join("_runtime.py")).unwrap();
-    assert!(runtime_src.contains("_dynwinrt_default_iid: 'WinGUID | None' = None"));
-    assert!(runtime_src.contains("_dynwinrt_collection_iid: 'WinGUID | None' = None"));
-    assert!(runtime_src.contains("_dynwinrt_interface_iid: 'WinGUID | None' = None"));
-
     if let Some(py) = common::resolve_mypy() {
         for py_version in [None, Some("3.12")] {
             let cache = fixture
@@ -3430,7 +3514,7 @@ fn no_pyi_generated_classes_emit_like_aliases_and_typecheck_cleanly() {
     if let Some(pyright) = common::resolve_pyright() {
         let mut paths = std::env::split_paths(&common::python_fixture_search_path(&fixture.0))
             .collect::<Vec<_>>();
-        paths.push(common::python_binding_stubs_dir());
+        paths.push(common::python_source_runtime(&fixture.0));
         fs::write(
             fixture.0.join("pyrightconfig.json"),
             serde_json::json!({

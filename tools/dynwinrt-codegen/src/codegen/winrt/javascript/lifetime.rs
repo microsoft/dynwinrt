@@ -2009,7 +2009,13 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
 });\n\
-export {\n\
+export {\n"
+    };
+}
+
+macro_rules! support_exports {
+    () => {
+        "\
   assertSyncCallback,\n\
   defineSymbolDispose,\n\
   trackProjectedValue,\n\
@@ -2052,8 +2058,7 @@ export {\n\
   composeWinRtSubclass,\n\
   ovrOwnedArray,\n\
   ovrSync,\n\
-  impl,\n\
-};\n"
+  impl,\n"
     };
 }
 
@@ -2075,12 +2080,103 @@ pub const LIFETIME_MODULE_ESM_JS: &str = concat!(
     lifetime_esm_bind_als!(),
     lifetime_part3!(),
     lifetime_esm_exports!(),
+    // The export list is shared with the package-local shims.
+    support_exports!(),
+    "};\n",
 );
 
 pub fn lifetime_module_js(format: JavaScriptModuleFormat) -> &'static str {
     match format {
         JavaScriptModuleFormat::Cjs => LIFETIME_MODULE_JS,
         JavaScriptModuleFormat::Esm => LIFETIME_MODULE_ESM_JS,
+    }
+}
+
+#[derive(Default)]
+pub struct SupportCapabilities(std::collections::BTreeSet<&'static str>);
+
+impl SupportCapabilities {
+    // Inspect emitted call sites, not runtime imports (which include unused types)
+    // or the original metadata (which may contain unsupported signatures). Retained
+    // modules from incremental generation use the same calling conventions.
+    pub fn include_module(&mut self, js: &str) {
+        super::render::javascript::visit_js_code_identifiers(js, |start, ident| {
+            let before = &js[..start];
+            let after = &js[start + ident.len()..];
+            if !before.ends_with('.') || !after.starts_with('(') {
+                return;
+            }
+            let capability = match ident {
+                "arrayType" | "addOutFill" | "asArray" => "arrays",
+                "structType" | "asStruct" => "structs",
+                "create" if before.ends_with("DynWinRtStruct.") => "structs",
+                "implement" if after.starts_with("(DynWinRtImplementationHandle,") => {
+                    "implementations"
+                }
+                _ if before.ends_with("DynWinRtArray.") => "arrays",
+                "reqArrays" if after.starts_with("(DynWinRtValue)") => "delegate-arrays",
+                "reqStructs" if after.starts_with("(DynWinRtStruct)") => "delegate-structs",
+                "delegate" if after.starts_with("(WinGuid.parse(") => "delegates",
+                "create" | "createWithSignature" if before.ends_with("DynWinRtDelegate.") => {
+                    "delegates"
+                }
+                "create" if before.ends_with("DynWinRtDelegateMethod.") => "delegates",
+                "invokeDelegate" => "delegates",
+                "iAsyncAction" | "iAsyncOperation" => "async",
+                "iAsyncActionWithProgress" | "iAsyncOperationWithProgress" => "progress",
+                "invokeScheduled" => "scheduled",
+                "invokeComposed" => "composition",
+                _ => return,
+            };
+            self.0.insert(capability);
+        });
+        // array-release and full-methods are optional: generated arrays guard
+        // release?.() and bindMethodHandle supplies the scalar fast-path fallback.
+    }
+
+    pub fn shim(&self, format: JavaScriptModuleFormat) -> String {
+        use std::fmt::Write;
+        // The v1 managed handoff checks already include the forward contracts.
+        let mut required = self.0.clone();
+        if required.contains("delegate-arrays") {
+            required.remove("arrays");
+        }
+        if required.contains("delegate-structs") {
+            required.remove("structs");
+        }
+        let capabilities = serde_json::to_string(&required).unwrap();
+        let mut js = match format {
+            JavaScriptModuleFormat::Cjs => String::from(
+                "'use strict';\n\
+                     const runtime = require('@microsoft/dynwinrt');\n\
+                     const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');\n",
+            ),
+            JavaScriptModuleFormat::Esm => String::from(
+                "import * as runtime from '@microsoft/dynwinrt';\n\
+                     import { createWinrtSupport } from '@microsoft/dynwinrt/winrt-support/v1';\n",
+            ),
+        };
+        writeln!(
+            js,
+            "const support = createWinrtSupport(runtime, 1, {capabilities});"
+        )
+        .unwrap();
+        match format {
+            JavaScriptModuleFormat::Cjs => {
+                // Static assignments preserve Node's named imports from CommonJS.
+                for name in support_exports!().split_terminator(",\n") {
+                    writeln!(js, "exports.{name} = support.{name};").unwrap();
+                }
+            }
+            JavaScriptModuleFormat::Esm => {
+                js.push_str(concat!(
+                    "export const {\n",
+                    support_exports!(),
+                    "} = support;\n"
+                ));
+            }
+        }
+        js
     }
 }
 
@@ -2232,6 +2328,21 @@ export declare function disposeComposition(value: WinRtObject): void;\n";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_ignore_documentation_and_distinguish_progress_from_async() {
+        let mut requirements = SupportCapabilities::default();
+        requirements.include_module(
+            r#"/** Example: m.invokeComposed() */
+            const label = "DynWinRtDelegate.create()";
+            _T2.iAsyncOperationWithProgress(t, u);"#,
+        );
+        assert!(
+            requirements
+                .shim(JavaScriptModuleFormat::Esm)
+                .contains(r#"["progress"]"#)
+        );
+    }
 
     #[test]
     fn esm_lifetime_uses_native_node_imports_and_matches_cjs_exports() {

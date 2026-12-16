@@ -813,6 +813,7 @@ fn storage_file_closure_has_no_cjs_event_cycle_when_loading_derived_interface_fi
         r#"{"name":"@microsoft/dynwinrt","main":"index.js"}"#,
     )
     .unwrap();
+    crate::mock_winrt_support(&mock_pkg, false);
     fs::write(
         mock_pkg.join("index.js"),
         r#"

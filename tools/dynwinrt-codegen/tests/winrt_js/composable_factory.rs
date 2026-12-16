@@ -110,6 +110,14 @@ fn composable_factory_returns_public_instance() {
     assert!(js.contains("this._obj = Widget.createInstance(null)._obj;"));
     assert!(js.contains("__rt.composeWinRtSubclass("));
     assert!(js.contains("invokeComposed("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#"["composition"]"#)
+    );
     assert!(js.contains("measureOverride()"));
     assert!(js.contains("__rt.withBaseCast(this._obj, IID_IWidgetOverrides"));
     assert!(js.contains("bindSlot(6)"));
@@ -652,6 +660,14 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
     );
     assert!(js.contains("static startScheduled(callback)"));
     assert!(js.contains(".invokeScheduled("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#""scheduled""#)
+    );
     assert!(!js.contains("registerWinuiDispatcherQueue"));
     assert!(!js.contains("setWinuiDispatcherLoopActive"));
     assert!(js.contains("let _resourcesInitialized = false"));
@@ -1797,7 +1813,7 @@ fn composable_overrides_capability_is_conditional_and_preserved_incrementally() 
     let python_exe = common::resolve_python();
     let probe = format!(
         r#"import sys, types
-BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface", "collection-views"}})
+BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface", "collection-views", "projection-support-v1"}})
 seen_caps = []
 def _req(min_abi, max_abi, caps=()):
     seen_caps.append(tuple(caps))
@@ -2169,6 +2185,7 @@ class FakeOwner:
         owner_disconnects.append(True)
 
 stub_mod = types.ModuleType("dynwinrt")
+enable_projection(stub_mod)
 stub_mod._require_runtime_contract = lambda *a, **kw: None
 stub_mod.register_xaml_runtime_class = lambda *a, **kw: None
 stub_mod.DynWinRTType = FakeType
@@ -2183,7 +2200,6 @@ stub_mod.DynWinRTInterfacePlan = object
 stub_mod.DynWinRTImplementationMethod = object
 stub_mod.DynWinRTImplementation = object
 stub_mod.DynWinRTImplementationDescriptor = object
-stub_mod.DynWinRTImplementationHandle = object
 stub_inner = types.ModuleType("dynwinrt.dynwinrt")
 for name in [
     "_dynwinrt_array", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
@@ -2256,7 +2272,7 @@ print("INTERLEAVED_SUPER_AND_CLEANUP_OK")
         root = scratch.display(),
     );
     let run = Command::new(&python_exe)
-        .args(["-c", &probe])
+        .args(["-c", &common::with_projection_stub(&probe)])
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&scratch);
