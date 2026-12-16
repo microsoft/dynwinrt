@@ -493,10 +493,13 @@ impl Projector<'_> {
             )
         } else {
             let projected = project_values("args", &owned, &arrays, format!("[{inputs}]"));
-            format!(
-                "...{}(() => {projected})",
-                lifetime_marker("withoutProjectedLifetimeScope")
-            )
+            let without = lifetime_marker("withoutProjectedLifetimeScope");
+            if self.interface.is_delegate() {
+                // Only generated on*/once* subscriptions opt into ambient ownership.
+                format!("...(__event === __impl ? fn => fn() : {without})(() => {projected})")
+            } else {
+                format!("...{without}(() => {projected})")
+            }
         }
     }
 
@@ -1321,7 +1324,7 @@ fn project_delegate_root(
     // replacing the carrier; non-null inputs are validated by cast() instead.
     let same_object = DELEGATE_IDENTITY_BINDING;
     let mut factory_body = format!(
-        "\nexport function {create}(callback) {{\n    if (callback instanceof DynWinRtDelegate) {{\n        const value = callback.toValue();\n        try {{ return value.cast(IID_{name}); }} finally {{ value.release(); }}\n    }}\n    const raw = callback instanceof DynWinRtValue ? callback : callback?._obj;\n    if (raw instanceof DynWinRtValue) return raw.isNull() && {same_object}(raw, null) ? DynWinRtValue.nullValue() : raw.cast(IID_{name});\n{check}    const owner = {create_body};\n    try {{ return owner.toValue(); }} finally {{ owner.release(); }}\n}}\n"
+        "\nexport function {create}(callback, __event = undefined) {{\n    if (callback instanceof DynWinRtDelegate) {{\n        const value = callback.toValue();\n        try {{ return value.cast(IID_{name}); }} finally {{ value.release(); }}\n    }}\n    const raw = callback instanceof DynWinRtValue ? callback : callback?._obj;\n    if (raw instanceof DynWinRtValue) return raw.isNull() && {same_object}(raw, null) ? DynWinRtValue.nullValue() : raw.cast(IID_{name});\n{check}    const owner = {create_body};\n    try {{ return owner.toValue(); }} finally {{ owner.release(); }}\n}}\n"
     );
     let body = projector.delegate_call_body(method, |inputs| {
         format!("method.invoke(native, [{inputs}])")

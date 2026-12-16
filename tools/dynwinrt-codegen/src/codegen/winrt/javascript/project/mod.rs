@@ -3082,7 +3082,10 @@ pub fn project_interface_with_required(
             async_kind: AsyncKind::None,
             is_static: false,
             invoke_expr: String::new(),
-            sync_return_expr: Some("this._obj.unbox(options)".into()),
+            sync_return_expr: Some(format!(
+                "{}.unboxed(this._obj, this._obj.unbox(options), DynWinRtValue)",
+                lifetime_marker("impl")
+            )),
             async_convert_v: None,
             progress_convert: None,
             is_void: false,

@@ -54,7 +54,7 @@ function __projectObject(value, releaseSource) {\n\
             }\n\
         }\n\
     }\n\
-    return value;\n\
+    return releaseSource ? trackProjectedValue(value, 'Object') : value;\n\
 }\n\
 function __projectClass(value, declaredFullName, DeclaredCtor, releaseSource) {\n\
     if (value == null || value.isNull()) return null;\n\
@@ -198,7 +198,9 @@ pub fn render_runtime_classes_module_with_options(
         (JavaScriptModuleFormat::Cjs, JavaScriptRuntimeClassesMode::Eager) => {
             let entries = collect_projectable_entries(context, records);
             out.push_str("'use strict';\n");
-            out.push_str("const { releaseProjected } = require('./lifetime.js');\n");
+            out.push_str(
+                "const { releaseProjected, trackProjectedValue } = require('./lifetime.js');\n",
+            );
             out.push_str("const __classes = Object.create(null);\n");
             out.push_str("const __register = (fullName, load, ancestors) => {\n");
             out.push_str("    __classes[fullName] = { load, ancestors: ancestors || null };\n");
@@ -228,7 +230,9 @@ exports.projectBorrowedClass = projectBorrowedClass;\n",
         }
         (JavaScriptModuleFormat::Cjs, JavaScriptRuntimeClassesMode::OnDemand) => {
             out.push_str("'use strict';\n");
-            out.push_str("const { releaseProjected } = require('./lifetime.js');\n");
+            out.push_str(
+                "const { releaseProjected, trackProjectedValue } = require('./lifetime.js');\n",
+            );
             out.push_str("const __classes = Object.create(null);\n");
             out.push_str(REGISTER_HELPERS_JS);
             out.push_str(RUNTIME_CLASSES_CORE_JS);
@@ -242,7 +246,9 @@ exports.projectBorrowedClass = projectBorrowedClass;\n",
             );
         }
         (JavaScriptModuleFormat::Esm, JavaScriptRuntimeClassesMode::OnDemand) => {
-            out.push_str("import { releaseProjected } from './lifetime.js';\n");
+            out.push_str(
+                "import { releaseProjected, trackProjectedValue } from './lifetime.js';\n",
+            );
             out.push_str("const __classes = Object.create(null);\n");
             out.push_str(REGISTER_HELPERS_JS);
             out.push_str(RUNTIME_CLASSES_CORE_JS);
@@ -259,7 +265,9 @@ exports.projectBorrowedClass = projectBorrowedClass;\n",
         }
         (JavaScriptModuleFormat::Esm, JavaScriptRuntimeClassesMode::Eager) => {
             let entries = collect_projectable_entries(context, records);
-            out.push_str("import { releaseProjected } from './lifetime.js';\n");
+            out.push_str(
+                "import { releaseProjected, trackProjectedValue } from './lifetime.js';\n",
+            );
             for (idx, (_, canonical_module, export_name, _)) in entries.iter().enumerate() {
                 let path_lit = serde_json::to_string(&format!("./{canonical_module}.js"))
                     .expect("module path string");

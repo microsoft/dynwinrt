@@ -1648,7 +1648,7 @@ fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &Proje
             let with_cast = lifetime_marker("withTemporaryCast");
             let m_close = interface_method_call(&direct.reg_var, direct.vtable_index);
             out.push_str(&format!(
-                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}); }}\n",
+                "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}, true); }}\n",
                 direct.iid_const
             ));
         } else {
@@ -1829,6 +1829,7 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     static_kw, event.subscribe_name
                 ));
                 if let Some(ref create) = event.delegate_create {
+                    let event_context = lifetime_marker("impl");
                     let subscription_callbacks = || {
                         let add = event_call(
                             interface_method_call(&event.add_iface_var, event.add_vtable_index),
@@ -1877,13 +1878,13 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                             .remove_vtable_index
                             .map_or_else(|| "null".to_string(), |i| i.to_string());
                         out.push_str(&format!(
-                            "        return {ev_ref}.subCast(this, {iid}, {add_accessor}, {}, {rem_slot}, '{event_name}', {create}(callback));\n",
+                            "        return {ev_ref}.subCast(this, {iid}, {add_accessor}, {}, {rem_slot}, '{event_name}', {create}(callback, {event_context}));\n",
                             event.add_vtable_index
                         ));
                     } else {
                         let callbacks = subscription_callbacks();
                         out.push_str(&format!(
-                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback));\n"
+                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback, {event_context}));\n"
                         ));
                     }
                 } else {
@@ -1960,8 +1961,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 }
                 SymbolKind::Iterator { body_lines, .. } => {
                     if body_lines.is_empty() {
-                        // IIterable: delegate to first() which returns the IIterator
-                        out.push_str("    [Symbol.iterator]() { return this.first(); }\n");
+                        out.push_str(&format!(
+                            "    [Symbol.iterator]() {{ return {}.iter(this.first()); }}\n",
+                            lifetime_marker("impl")
+                        ));
                     } else if body_lines.len() == 1 && body_lines[0].starts_with("return ") {
                         // Simple return (e.g. IIterator: return this)
                         out.push_str(&format!(
@@ -2010,17 +2013,19 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
-                    out.push_str("    next() {\n");
-                    out.push_str(
-                        "        if (!this.hasCurrent) return { value: undefined, done: true };\n",
-                    );
-                    out.push_str("        const value = this.current;\n");
-                    out.push_str("        this.moveNext();\n");
-                    out.push_str("        return { value, done: false };\n");
-                    out.push_str("    }\n");
+                    out.push_str(&format!(
+                        "    next() {{ return {}.step(this); }}\n",
+                        lifetime_marker("impl")
+                    ));
                 }
-                SymbolKind::MapIterator { .. } => {
+                SymbolKind::MapIterator { object_values, .. } => {
                     out.push_str("    [Symbol.iterator]() { return this.entries(); }\n");
+                    if *object_values {
+                        out.push_str(&format!(
+                            "    [Symbol.for('dynwinrt.consumeMapValue')](source, result) {{ {}.consumeMapValue(source, result, DynWinRtValue); }}\n",
+                            lifetime_marker("impl")
+                        ));
+                    }
                 }
                 SymbolKind::MapEntries {
                     iter_helper,

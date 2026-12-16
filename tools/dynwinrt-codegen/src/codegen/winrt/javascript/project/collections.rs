@@ -757,6 +757,7 @@ pub(super) fn project_collection_helpers(
                 kind: SymbolKind::MapIterator {
                     key_type: key_read_ts,
                     value_type: val_ts,
+                    object_values: matches!(iface.generic_args[1], TypeMeta::Object),
                 },
                 doc: None,
             }));

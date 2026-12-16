@@ -4021,11 +4021,14 @@ if (typeof Symbol.dispose === 'symbol') {{
     cast(iid) {{
       castIids.push(iid);
       qiAllocated++;
+      let released = false;
       return {{
         cast(innerIid) {{ return makeHandle().cast(innerIid); }},
-        release() {{ qiReleased++; }},
+        isNull() {{ return released; }},
+        release() {{ assert.ok(!released); released = true; qiReleased++; }},
       }};
     }},
+    isNull() {{ return false; }},
     release() {{}},
   }});
   const ic = closableMod.IClosable.from(makeHandle());
@@ -4062,13 +4065,16 @@ if (typeof Symbol.dispose === 'symbol') {{
   assert.equal(closeInvocations, 4, '[Symbol.dispose]() must dispatch canonical IClosable::Close');
   assert.equal(castIids[castIids.length - 1], '30d5a829-7fa4-4026-83bb-d75bae4ea99e');
   assert.equal(qiAllocated - allocBeforeCustom, 1);
-  assert.equal(qiReleased - relBeforeCustom, 1, 'temporary IClosable QI handle must be released');
+  assert.equal(qiReleased - relBeforeCustom, 2, 'release the temporary QI and receiver');
+  custom[Symbol.dispose]();
+  assert.equal(closeInvocations, 4);
 
+  const broken = customCloseMod.ICustomCloseStream.from(makeHandle());
   throwOnClosableClose = true;
   try {{
-    assert.throws(() => custom[Symbol.dispose](), /closable-boom/);
-    assert.equal(qiAllocated - allocBeforeCustom, 2);
-    assert.equal(qiReleased - relBeforeCustom, 2, 'temporary IClosable QI handle must be released on throw');
+    assert.throws(() => broken[Symbol.dispose](), /closable-boom/);
+    assert.equal(qiAllocated - allocBeforeCustom, 3);
+    assert.equal(qiReleased - relBeforeCustom, 4, 'release both handles even when close throws');
   }} finally {{
     throwOnClosableClose = false;
   }}

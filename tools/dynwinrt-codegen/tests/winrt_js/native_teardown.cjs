@@ -379,6 +379,7 @@ const scenarios = {
       readTicket: assert.fail, readPair: assert.fail, readBatch: assert.fail,
       readEnvelope: assert.fail, readOptionalPair: assert.fail, readOptionalBatch: assert.fail,
       readLeaf: assert.fail, readLeaves: assert.fail,
+      readMixed: assert.fail, readOptionalCell: assert.fail,
     };
     const owner = g.IOutputs.implement(outputs);
     try {
