@@ -16,7 +16,7 @@ const {
   DynWinRtType: Type,
   TestComposablePanelFixture,
 } = runtime
-runtime.roInitialize(1)
+runtime.roInitialize(Number(process.argv[3] ?? 1))
 
 const mode = process.argv[2]
 const sizeType = Type.structType('Windows.Foundation.Size', [Type.f32(), Type.f32()])
@@ -121,6 +121,17 @@ if (mode === 'worker-teardown') {
   assert.equal(fixture.innerDrops, 1)
   assert.equal(await collect(refs.wrapper), true, 'dispose breaks cross-runtime JS<->DynamicOuter cycle')
   assert.equal(await collect(refs.owner), true)
+  assert.equal(stats().liveControls, 0)
+} else if (mode === 'apartment-drain') {
+  const fixture = new TestComposablePanelFixture(true, false)
+  const { value, owner } = factoryType.method(6).invokeComposed(
+    fixture.factory(), [], 0, 0, 1, false, [{ plan: overridesPlan, overriddenSlots: [8] }], () => [],
+  )
+  assert.equal(owner.isClosed, false)
+  runtime.roUninitialize()
+  assert.equal(owner.isClosed, true)
+  assert.equal(value.isNull(), true)
+  assert.equal(fixture.innerDrops, 1)
   assert.equal(stats().liveControls, 0)
 } else if (mode === 'natural-exit') {
   // Undisposed DynamicOuter with weak cleanup TSFN must NOT hang Node's event loop on natural exit.

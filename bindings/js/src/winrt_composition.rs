@@ -54,6 +54,17 @@ struct CompositionState {
   controller: ComposedOuterController,
 }
 
+impl crate::apartment_owners::ApartmentOwner for CompositionState {
+  fn disconnect(&self) -> napi::Result<()> {
+    self
+      .controller
+      .disconnect()
+      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    forget_composition(self.env_key, self.id);
+    Ok(())
+  }
+}
+
 fn env_is_closing(env: Env) -> bool {
   let key = env.raw() as usize;
   ENVIRONMENTS.with(|entries| {
@@ -289,6 +300,7 @@ fn invoke_override_callback(
   }
 
   let env = direct.env;
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let mut scope = CallbackHandleScope::open(env).map_err(|error| {
     windows::core::Error::new(
       E_FAIL,
@@ -359,6 +371,7 @@ pub(crate) fn invoke_composed<'env>(
   overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
   callback: Option<Function<'_, (), Unknown<'_>>>,
 ) -> napi::Result<DynWinRtCompositionResult<'env>> {
+  let _guard = factory.acquire_borrow_guard()?;
   let factory_obj = factory.checked_as_object()?.ok_or_else(|| {
     napi::Error::from_reason("invokeComposed() requires a non-null Object factory")
   })?;
@@ -497,6 +510,7 @@ pub(crate) fn invoke_composed<'env>(
     id,
     controller,
   });
+  crate::apartment_owners::register(&state);
   let owner = DynWinRtCompositionOwner {
     state: state.clone(),
   };

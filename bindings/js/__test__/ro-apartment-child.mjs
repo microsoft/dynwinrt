@@ -64,6 +64,62 @@ assert.equal(sta.disposed, false)
 sta.dispose()
 assert.equal(sta.disposed, true)
 
+{
+  const apt = runtime.enterRoApartment(1)
+  const iid = runtime.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3')
+  const signature = new runtime.DynWinRtMethodSig().addOut(runtime.DynWinRtType.hstring())
+  const type = runtime.DynWinRtType.registerInterface('Windows.Foundation.IStringable', iid).addMethod('ToString', signature)
+  const plan = runtime.DynWinRtInterfacePlan.create('Windows.Foundation.IStringable', type, [
+    { name: 'ToString', vtableIndex: 6, signature },
+  ])
+  let failure
+  const owner = runtime.DynWinRtImplementation.create([plan], () => {
+    runtime.enterRoApartment(1).dispose()
+    try {
+      apt.dispose()
+    } catch (error) {
+      failure = error
+    }
+    return [runtime.DynWinRtValue.hstring('still active')]
+  })
+  const value = owner.toValue()
+  assert.equal(type.method(6).getStringOnIid(value, iid), 'still active')
+  assert.match(failure?.message, /synchronous native callback/)
+  assert.equal(apt.disposed, false)
+  assert.equal(owner.isClosed, false)
+  apt.dispose()
+  assert.equal(owner.isClosed, true)
+  assert.equal(value.isNull(), true)
+}
+
+if (typeof native.tsfnTestRetainElementFactory === 'function') {
+  const apt = runtime.enterRoApartment(1)
+  const iid = runtime.WinGuid.parse('00000000-0000-0000-c000-000000000046')
+  const arg = () => runtime.DynWinRtValue.activationFactory('Windows.Foundation.Uri')
+  let failure
+  const factory = runtime.DynWinRtElementFactory.create(iid, value => value, () => {
+    try {
+      apt.dispose()
+    } catch (error) {
+      failure = error
+    }
+  })
+  native.tsfnTestRetainElementFactory(factory)
+  try {
+    assert.equal(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg()), 0)
+    assert.match(failure?.message, /synchronous native callback/)
+    assert.equal(apt.disposed, false)
+    apt.dispose()
+    const next = runtime.enterRoApartment(1)
+    const closed = 0x80000013 | 0
+    assert.equal(native.tsfnTestInvokeRetainedElementFactoryRecycle(arg()), closed)
+    assert.equal(native.tsfnTestInvokeRetainedElementFactoryGet(arg()), closed)
+    next.dispose()
+  } finally {
+    native.tsfnTestReleaseRetainedElementFactory(false)
+  }
+}
+
 // Teardown guard: leaving the final managed apartment fails closed while a cancelled
 // async operation on this thread is still winding down, and succeeds once settled.
 if (typeof native.TestSlowCancelResource === 'function') {
@@ -91,6 +147,22 @@ if (typeof native.TestSlowCancelResource === 'function') {
   resource.close()
   assert.equal(resource.closedWhileActive, false)
   op.release()
+}
+
+if (typeof native.winrtImplementationTestInvokeAsyncHandlerForeign === 'function') {
+  const apt = runtime.enterRoApartment(1)
+  const iid = runtime.WinGuid.parse('a4ed5c81-76c9-40bd-8be6-b1d90fb20ae7')
+  const status = await new Promise((resolve) => {
+    const delegate = runtime.DynWinRtDelegate.create(
+      iid,
+      [runtime.DynWinRtType.object(), runtime.DynWinRtType.i32()],
+      (_sender, value) => resolve(value),
+    )
+    native.winrtImplementationTestInvokeAsyncHandlerForeign(delegate.toValue(), iid, 1)
+  })
+  assert.equal(status.toNumber(), 1)
+  apt.dispose()
+  assert.equal(status.isNull(), true)
 }
 
 console.log('ro-apartment-ok')

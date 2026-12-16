@@ -18,7 +18,8 @@ use dynwinrt::{
 };
 use napi::{
   bindgen_prelude::{
-    ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue, TypeTag, Unknown,
+    Array, ClassInstance, FromNapiValue, Function, JavaScriptClassExt, ToNapiValue, TypeTag,
+    Unknown,
   },
   sys, Env, JsValue,
 };
@@ -48,6 +49,26 @@ struct ImplementationState {
   env_key: usize,
   id: u64,
   native: RefCell<WinRtImplementation>,
+}
+
+impl crate::apartment_owners::ApartmentOwner for ImplementationState {
+  fn check(&self) -> napi::Result<()> {
+    self
+      .native
+      .try_borrow_mut()
+      .map(drop)
+      .map_err(|_| napi::Error::from_reason("Active WinRT implementation borrow"))
+  }
+
+  fn disconnect(&self) -> napi::Result<()> {
+    self
+      .native
+      .borrow_mut()
+      .dispose()
+      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    forget_implementation(self.env_key, self.id);
+    Ok(())
+  }
 }
 
 fn environment(env: Env) -> napi::Result<Rc<Environment>> {
@@ -129,9 +150,14 @@ impl DynWinRtInterfacePlan {
     env: Env,
     name: String,
     #[napi(ts_arg_type = "DynWinRtType")] interface_type: Unknown<'_>,
-    methods: Vec<DynWinRtImplementationMethod<'_>>,
-    #[napi(ts_arg_type = "WinGuid[]")] required_iids: Option<Vec<Unknown<'_>>>,
+    #[napi(ts_arg_type = "Array<DynWinRtImplementationMethod>")] methods: Array<'_>,
+    #[napi(ts_arg_type = "WinGuid[]")] required_iids: Option<Array<'_>>,
   ) -> napi::Result<Self> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let methods = crate::winrt_array::read_items::<DynWinRtImplementationMethod>(methods)?;
+    let required_iids = required_iids
+      .map(crate::winrt_array::read_items::<Unknown>)
+      .transpose()?;
     require_instance::<DynWinRTType>(&interface_type, "DynWinRtType")?;
     let interface_type = unsafe {
       crate::native_class_ref::with_ref::<DynWinRTType, _>(
@@ -203,13 +229,15 @@ impl DynWinRtImplementation {
   #[napi(strict)]
   pub fn create<'env>(
     env: &'env Env,
-    #[napi(ts_arg_type = "DynWinRtInterfacePlan[]")] interfaces: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "DynWinRtInterfacePlan[]")] interfaces: Array<'_>,
     #[napi(
       ts_arg_type = "(interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]"
     )]
     callback: Function<'_, (), Unknown<'_>>,
     runtime_class_name: Option<String>,
   ) -> napi::Result<ClassInstance<'env, DynWinRtImplementation>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let interfaces = crate::winrt_array::read_items::<Unknown>(interfaces)?;
     let definitions = interfaces
       .into_iter()
       .map(|interface| {
@@ -267,6 +295,7 @@ impl DynWinRtImplementation {
       id,
       native: RefCell::new(native),
     });
+    crate::apartment_owners::register(&state);
     environment
       .implementations
       .borrow_mut()
@@ -623,6 +652,7 @@ pub(crate) fn invoke_signature_callback(
     )));
   }
   let env = direct.env;
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let mut scope = CallbackHandleScope::open(env)?;
   let result = (|| {
     let mut function = ptr::null_mut();

@@ -1,14 +1,46 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::apartment_owners::{ApartmentOwner, Storage};
 use crate::{com_input, js_numbers::*, js_storage, DynWinRTType, DynWinRTValue, TABLE};
 use napi::{
   bindgen_prelude::{Array, BigInt, Either, FromNapiValue, Unknown},
   sys, Env, JsValue,
 };
 use napi_derive::napi;
-use std::{mem, ptr};
+use std::{
+  cell::{Ref, RefCell},
+  mem, ptr,
+};
 use windows::core::HSTRING;
+
+// napi-rs caches all argument lengths before entering the native call. Earlier
+// getters can resize a later array, so snapshot its length when its turn starts.
+fn current_array(array: Array<'_>) -> napi::Result<Array<'_>> {
+  Array::from_unknown(array.to_unknown())
+}
+
+pub(crate) fn read_values<'env>(array: Array<'env>) -> napi::Result<Vec<&'env DynWinRTValue>> {
+  let array = current_array(array)?;
+  (0..array.len())
+    .map(|i| {
+      array
+        .get_ref::<DynWinRTValue>(i)?
+        .ok_or_else(|| napi::Error::from_reason("Missing WinRT value"))
+    })
+    .collect()
+}
+
+pub(crate) fn read_items<T: FromNapiValue>(array: Array<'_>) -> napi::Result<Vec<T>> {
+  let array = current_array(array)?;
+  (0..array.len())
+    .map(|i| {
+      array
+        .get::<T>(i)?
+        .ok_or_else(|| napi::Error::from_reason("Missing WinRT array element"))
+    })
+    .collect()
+}
 
 pub(crate) fn delegate_slots<'a>(
   types: impl Iterator<Item = &'a dynwinrt::TypeHandle>,
@@ -310,27 +342,66 @@ where
 }
 
 native_class! {
-  pub struct DynWinRTArray(
-    pub(crate) dynwinrt::ArrayData,
-    pub(crate) Option<com_input::InputBindings>,
-  );
+  pub struct DynWinRTArray(Storage<ArrayOwner>);
+}
+
+struct ArrayOwner {
+  data: RefCell<Option<dynwinrt::ArrayData>>,
+  inputs: RefCell<Option<com_input::InputBindings>>,
+}
+
+impl ApartmentOwner for ArrayOwner {
+  fn check(&self) -> napi::Result<()> {
+    self
+      .data
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Active WinRT array borrow"))?;
+    if let Some(inputs) = self.inputs.borrow().as_ref() {
+      inputs.ensure_owner()?;
+    }
+    Ok(())
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    let data = self.data.take();
+    let inputs = self.inputs.take();
+    drop((data, inputs));
+    Ok(())
+  }
 }
 
 impl DynWinRTArray {
   pub(crate) fn new(data: dynwinrt::ArrayData) -> Self {
-    Self(data, None)
+    Self::with_inputs(data, None)
   }
 
-  fn element_value(&self, index: usize) -> DynWinRTValue {
-    let value = DynWinRTValue::new(self.0.get(index));
-    if let Some(inputs) = &self.1 {
+  pub(crate) fn with_inputs(
+    data: dynwinrt::ArrayData,
+    inputs: Option<com_input::InputBindings>,
+  ) -> Self {
+    let element = data.element_type.clone();
+    let owner = ArrayOwner {
+      data: RefCell::new(Some(data)),
+      inputs: RefCell::new(inputs),
+    };
+    Self(Storage::container(owner, &element))
+  }
+
+  fn data(&self) -> napi::Result<Ref<'_, dynwinrt::ArrayData>> {
+    Ref::filter_map(self.0.data.borrow(), Option::as_ref)
+      .map_err(|_| napi::Error::from_reason("DynWinRtArray has been released"))
+  }
+
+  fn element_value(&self, index: usize) -> napi::Result<DynWinRTValue> {
+    let value = DynWinRTValue::new(self.data()?.get(index));
+    if let Some(inputs) = self.0.inputs.borrow().as_ref() {
       value.set_input_bindings(Some(inputs.element_bookkeeping(index)));
     }
-    value
+    Ok(value)
   }
 
   fn ensure_existing_com_apartment(&self) -> napi::Result<()> {
-    if let Some(inputs) = &self.1 {
+    if let Some(inputs) = self.0.inputs.borrow().as_ref() {
       if inputs.is_apartment_bound() {
         inputs.ensure_owner()?;
       }
@@ -338,18 +409,15 @@ impl DynWinRTArray {
     Ok(())
   }
 }
-unsafe impl Send for DynWinRTArray {}
-unsafe impl Sync for DynWinRTArray {}
-
-impl Drop for DynWinRTArray {
+impl Drop for ArrayOwner {
   fn drop(&mut self) {
     if self
-      .1
+      .inputs
+      .get_mut()
       .as_ref()
       .is_some_and(|inputs| inputs.is_apartment_bound() && !inputs.is_owner())
     {
-      let empty = dynwinrt::ArrayData::empty(self.0.element_type.clone());
-      mem::forget(mem::replace(&mut self.0, empty));
+      mem::forget(self.data.take());
     }
   }
 }
@@ -361,14 +429,23 @@ impl DynWinRTArray {
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
     self.ensure_existing_com_apartment()?;
-    self.0 = dynwinrt::ArrayData::empty(self.0.element_type.clone());
-    self.1 = None;
+    let old = self.0.data.borrow_mut().as_mut().map(|data| {
+      let empty = dynwinrt::ArrayData::empty(data.element_type.clone());
+      mem::replace(data, empty)
+    });
+    let inputs = self.0.inputs.take();
+    drop((old, inputs));
     Ok(())
   }
 
   #[napi]
   pub fn len(&self) -> u32 {
-    self.0.len() as u32
+    self
+      .0
+      .data
+      .borrow()
+      .as_ref()
+      .map_or(0, |data| data.len() as u32)
   }
 
   /// Per-element access (works for all element types).
@@ -376,20 +453,20 @@ impl DynWinRTArray {
   pub fn get(&self, index: f64) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
     let index = js_u32(index, "get")? as usize;
-    if index >= self.0.len() {
+    if index >= self.data()?.len() {
       return Err(napi::Error::from_reason(format!(
         "Array index {index} is out of bounds for length {}",
-        self.0.len(),
+        self.len(),
       )));
     }
-    Ok(self.element_value(index))
+    self.element_value(index)
   }
 
   /// Convert all elements to DynWinRTValue array.
   #[napi]
   pub fn to_values(&self) -> napi::Result<Vec<DynWinRTValue>> {
     self.ensure_existing_com_apartment()?;
-    array_values(&self.0, self.1.as_ref())
+    array_values(&*self.data()?, self.0.inputs.borrow().as_ref())
   }
 
   // -- Typed batch conversions --
@@ -397,7 +474,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_i8_vec(&self) -> napi::Result<Vec<i32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toI8Vec",
       |kind| kind == dynwinrt::TypeKind::I8,
       |value: i8| i32::from(value),
@@ -411,7 +488,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_u8_vec(&self) -> napi::Result<Vec<u8>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toU8Vec",
       |kind| matches!(kind, dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool),
       |value: u8| value,
@@ -428,16 +505,17 @@ impl DynWinRTArray {
   /// large byte arrays).
   #[napi]
   pub fn to_buffer(&self) -> napi::Result<napi::bindgen_prelude::Buffer> {
-    let actual = self.0.element_type.kind();
+    let data = self.data()?;
+    let actual = data.element_type.kind();
     if !matches!(
-      self.0.element_type.underlying_kind(),
+      data.element_type.underlying_kind(),
       dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool
     ) {
       return Err(napi::Error::from_reason(format!(
         "toBuffer cannot read an array with element type {actual:?}",
       )));
     }
-    if let Some(slice) = unsafe { self.0.try_as_typed_slice::<u8>() } {
+    if let Some(slice) = unsafe { data.try_as_typed_slice::<u8>() } {
       return Ok(napi::bindgen_prelude::Buffer::from(slice));
     }
     self.to_u8_vec().map(Into::into)
@@ -449,7 +527,7 @@ impl DynWinRTArray {
   pub fn to_int8_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::int8_array,
       "toInt8Array",
       |kind| kind == dynwinrt::TypeKind::I8,
@@ -464,7 +542,7 @@ impl DynWinRTArray {
   pub fn to_uint8_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::uint8_array,
       "toUint8Array",
       |kind| matches!(kind, dynwinrt::TypeKind::U8 | dynwinrt::TypeKind::Bool),
@@ -480,7 +558,7 @@ impl DynWinRTArray {
   pub fn to_int16_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::int16_array,
       "toInt16Array",
       |kind| kind == dynwinrt::TypeKind::I16,
@@ -495,7 +573,7 @@ impl DynWinRTArray {
   pub fn to_uint16_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::uint16_array,
       "toUint16Array",
       |kind| matches!(kind, dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16),
@@ -510,7 +588,7 @@ impl DynWinRTArray {
   pub fn to_int32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::int32_array,
       "toInt32Array",
       |kind| matches!(kind, dynwinrt::TypeKind::I32 | dynwinrt::TypeKind::HResult),
@@ -526,7 +604,7 @@ impl DynWinRTArray {
   pub fn to_uint32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::uint32_array,
       "toUint32Array",
       |kind| kind == dynwinrt::TypeKind::U32,
@@ -546,7 +624,7 @@ impl DynWinRTArray {
   pub fn to_float32_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::float32_array,
       "toFloat32Array",
       |kind| kind == dynwinrt::TypeKind::F32,
@@ -561,7 +639,7 @@ impl DynWinRTArray {
   pub fn to_float64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::float64_array,
       "toFloat64Array",
       |kind| kind == dynwinrt::TypeKind::F64,
@@ -576,7 +654,7 @@ impl DynWinRTArray {
   pub fn to_big_int64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::bigint64_array,
       "toBigInt64Array",
       |kind| kind == dynwinrt::TypeKind::I64,
@@ -591,7 +669,7 @@ impl DynWinRTArray {
   pub fn to_big_uint64_array<'env>(&self, env: Env) -> napi::Result<Unknown<'env>> {
     export_typed_array(
       env,
-      &self.0,
+      &*self.data()?,
       sys::TypedarrayType::biguint64_array,
       "toBigUint64Array",
       |kind| kind == dynwinrt::TypeKind::U64,
@@ -605,7 +683,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_i16_vec(&self) -> napi::Result<Vec<i32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toI16Vec",
       |kind| kind == dynwinrt::TypeKind::I16,
       |value: i16| i32::from(value),
@@ -619,7 +697,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_u16_vec(&self) -> napi::Result<Vec<u32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toU16Vec",
       |kind| matches!(kind, dynwinrt::TypeKind::U16 | dynwinrt::TypeKind::Char16),
       |value: u16| u32::from(value),
@@ -633,7 +711,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_i32_vec(&self) -> napi::Result<Vec<i32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toI32Vec",
       |kind| matches!(kind, dynwinrt::TypeKind::I32 | dynwinrt::TypeKind::HResult),
       |value: i32| value,
@@ -648,7 +726,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_u32_vec(&self) -> napi::Result<Vec<u32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toU32Vec",
       |kind| kind == dynwinrt::TypeKind::U32,
       |value: u32| value,
@@ -667,7 +745,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_f32_vec(&self) -> napi::Result<Vec<f32>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toF32Vec",
       |kind| kind == dynwinrt::TypeKind::F32,
       |value: f32| value,
@@ -681,7 +759,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_f64_vec(&self) -> napi::Result<Vec<f64>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toF64Vec",
       |kind| kind == dynwinrt::TypeKind::F64,
       |value: f64| value,
@@ -695,7 +773,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_i64_vec(&self) -> napi::Result<Vec<BigInt>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toI64Vec",
       |kind| kind == dynwinrt::TypeKind::I64,
       |value: i64| BigInt::from(value),
@@ -709,7 +787,7 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_u64_vec(&self) -> napi::Result<Vec<BigInt>> {
     collect_typed_array(
-      &self.0,
+      &*self.data()?,
       "toU64Vec",
       |kind| kind == dynwinrt::TypeKind::U64,
       |value: u64| BigInt::from(value),
@@ -723,19 +801,26 @@ impl DynWinRTArray {
   // -- Batch string conversion --
 
   #[napi(ts_return_type = "Array<string>")]
-  pub fn to_string_vec(&self) -> Vec<crate::utf16::JsHString> {
-    (0..self.0.len())
-      .map(|i| match self.0.get(i) {
-        dynwinrt::WinRTValue::HString(s) => crate::utf16::JsHString(s),
-        other => crate::utf16::JsHString(HSTRING::from(format!("{:?}", other))),
-      })
-      .collect()
+  pub fn to_string_vec(&self) -> napi::Result<Vec<crate::utf16::JsHString>> {
+    let data = self.data()?;
+    Ok(
+      (0..data.len())
+        .map(|i| match data.get(i) {
+          dynwinrt::WinRTValue::HString(s) => crate::utf16::JsHString(s),
+          other => crate::utf16::JsHString(HSTRING::from(format!("{:?}", other))),
+        })
+        .collect(),
+    )
   }
 
   // -- Construction from JS typed arrays --
 
   #[napi]
-  pub fn from_i8_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_i8_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_i8(v, "fromI8Values"))
@@ -746,7 +831,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_u8_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_u8_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_u8(v, "fromU8Values"))
@@ -897,7 +986,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_i16_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_i16_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_i16(v, "fromI16Values"))
@@ -908,7 +1001,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_u16_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_u16_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_u16(v, "fromU16Values"))
@@ -919,7 +1016,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_i32_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_i32_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_i32(v, "fromI32Values"))
@@ -931,7 +1032,11 @@ impl DynWinRTArray {
 
   /// Build an array whose native element type is HRESULT, not I32.
   #[napi]
-  pub fn from_hresult_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_hresult_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|value| js_i32(value, "fromHresultValues"))
@@ -942,7 +1047,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_u32_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_u32_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|value| js_u32(value, "fromU32Values"))
@@ -953,7 +1062,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_f32_values(values: Vec<f64>) -> napi::Result<DynWinRTArray> {
+  pub fn from_f32_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
     let raw = values
       .into_iter()
       .map(|v| js_f32(v, "fromF32Values"))
@@ -964,14 +1077,22 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_f64_values(values: Vec<f64>) -> DynWinRTArray {
-    DynWinRTArray::new(
+  pub fn from_f64_values(
+    #[napi(ts_arg_type = "Array<number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<f64>(values)?;
+    Ok(DynWinRTArray::new(
       dynwinrt::ArrayData::from_f64_slice(TABLE.f64_type(), &values).expect("matching f64 type"),
-    )
+    ))
   }
 
   #[napi]
-  pub fn from_i64_values(values: Vec<Either<BigInt, f64>>) -> napi::Result<DynWinRTArray> {
+  pub fn from_i64_values(
+    #[napi(ts_arg_type = "Array<bigint | number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<Either<BigInt, f64>>(values)?;
     let raw = values
       .into_iter()
       .enumerate()
@@ -983,7 +1104,11 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_u64_values(values: Vec<Either<BigInt, f64>>) -> napi::Result<DynWinRTArray> {
+  pub fn from_u64_values(
+    #[napi(ts_arg_type = "Array<bigint | number>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<Either<BigInt, f64>>(values)?;
     let raw = values
       .into_iter()
       .enumerate()
@@ -996,16 +1121,18 @@ impl DynWinRTArray {
 
   #[napi]
   pub fn from_string_values(
-    #[napi(ts_arg_type = "Array<string>")] values: Vec<crate::utf16::JsHString>,
-  ) -> DynWinRTArray {
+    #[napi(ts_arg_type = "Array<string>")] values: Array<'_>,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let values = read_items::<crate::utf16::JsHString>(values)?;
     let wvals: Vec<dynwinrt::WinRTValue> = values
       .into_iter()
       .map(|s| dynwinrt::WinRTValue::HString(s.0))
       .collect();
-    DynWinRTArray::new(dynwinrt::ArrayData::from_values(
+    Ok(DynWinRTArray::new(dynwinrt::ArrayData::from_values(
       TABLE.make(dynwinrt::TypeKind::HString),
       &wvals,
-    ))
+    )))
   }
 
   /// Build a DynWinRtArray of WinRT object/interface elements.
@@ -1014,8 +1141,16 @@ impl DynWinRTArray {
   /// interface — for example, `ModelCatalog(ModelCatalogSource[] sources)`.
   /// Items are passed as DynWinRTValue handles (typically Object-wrapped),
   /// and the element type drives ABI size and IID computation.
-  #[napi]
-  pub fn from_object_values(
+  #[napi(js_name = "fromObjectValues")]
+  pub fn from_object_values_js(
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] values: Array<'_>,
+    element_type: &DynWinRTType,
+  ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    Self::from_object_values(read_values(values)?, element_type)
+  }
+
+  pub(crate) fn from_object_values(
     values: Vec<&DynWinRTValue>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTArray> {
@@ -1024,7 +1159,7 @@ impl DynWinRTArray {
       .map(|v| v.clone_checked_winrt_value())
       .collect::<napi::Result<Vec<_>>>()?;
     let inputs = com_input::InputBindings::inherit(&values);
-    Ok(DynWinRTArray(
+    Ok(DynWinRTArray::with_inputs(
       dynwinrt::ArrayData::from_values(element_type.0.clone(), &wvals),
       Some(inputs),
     ))
@@ -1034,8 +1169,8 @@ impl DynWinRTArray {
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
     self.ensure_existing_com_apartment()?;
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Array(self.0.clone()));
-    if let Some(inputs) = &self.1 {
+    let value = DynWinRTValue::new(dynwinrt::WinRTValue::Array(self.data()?.clone()));
+    if let Some(inputs) = self.0.inputs.borrow().as_ref() {
       value.set_input_bindings(Some(inputs.copy_bookkeeping()));
     }
     Ok(value)

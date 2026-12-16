@@ -447,7 +447,7 @@ test('composition retention, cycle disposal, worker teardown, and natural exit s
     return
   }
   const child = fileURLToPath(new URL('./winrt-composition-child.mjs', import.meta.url))
-  for (const mode of ['worker-teardown', 'cycle-dispose', 'retention', 'natural-exit']) {
+  for (const mode of ['worker-teardown', 'cycle-dispose', 'retention', 'natural-exit', 'apartment-drain']) {
     const result = spawnSync(process.execPath, ['--expose-gc', child, mode], {
       encoding: 'utf8',
       env: { ...process.env, DYNWINRT_TEST_RUNTIME: runtimePath },

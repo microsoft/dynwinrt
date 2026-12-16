@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use crate::{DynWinRTMethodHandle, DynWinRTMethodSig};
-use napi::Env;
+use napi::{bindgen_prelude::Array, Env};
 use napi_derive::napi;
 use std::sync::Arc;
 
@@ -143,9 +143,14 @@ impl DynWinRTType {
   /// Create a named struct type with WinRT full name (for correct IID signature).
   /// Deduplicates by name — calling with the same name twice returns the existing handle.
   #[napi]
-  pub fn struct_type(name: String, fields: Vec<&DynWinRTType>) -> Self {
+  pub fn struct_type(
+    name: String,
+    #[napi(ts_arg_type = "Array<DynWinRtType>")] fields: Array<'_>,
+  ) -> napi::Result<Self> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let fields = crate::winrt_array::read_items::<&DynWinRTType>(fields)?;
     let handles: Vec<dynwinrt::TypeHandle> = fields.iter().map(|f| f.0.clone()).collect();
-    DynWinRTType(TABLE.struct_type(&name, &handles))
+    Ok(DynWinRTType(TABLE.struct_type(&name, &handles)))
   }
 
   /// Create a named enum type. The backing type defaults to i32; flags use u32.
@@ -154,10 +159,17 @@ impl DynWinRTType {
   pub fn enum_type(
     env: Env,
     name: String,
-    member_names: Option<Vec<String>>,
-    member_values: Option<Vec<f64>>,
+    #[napi(ts_arg_type = "Array<string> | undefined | null")] member_names: Option<Array<'_>>,
+    #[napi(ts_arg_type = "Array<number> | undefined | null")] member_values: Option<Array<'_>>,
     underlying_type: Option<&DynWinRTType>,
   ) -> napi::Result<Self> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let member_names = member_names
+      .map(crate::winrt_array::read_items::<String>)
+      .transpose()?;
+    let member_values = member_values
+      .map(crate::winrt_array::read_items::<f64>)
+      .transpose()?;
     let underlying = underlying_type.map_or(dynwinrt::TypeKind::I32, |typ| typ.0.kind());
     if !matches!(
       underlying,
@@ -203,10 +215,15 @@ impl DynWinRTType {
 
   /// Declare a parameterized type (generic instantiation, e.g. IReference<UInt64>).
   #[napi]
-  pub fn parameterized(generic_iid: &WinGUID, args: Vec<&DynWinRTType>) -> Self {
+  pub fn parameterized(
+    generic_iid: &WinGUID,
+    #[napi(ts_arg_type = "Array<DynWinRtType>")] args: Array<'_>,
+  ) -> napi::Result<Self> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_items::<&DynWinRTType>(args)?;
     let handles: Vec<dynwinrt::TypeHandle> = args.iter().map(|a| a.0.clone()).collect();
     let generic = TABLE.generic(generic_iid.0, handles.len() as u32);
-    DynWinRTType(TABLE.parameterized(&generic, &handles))
+    Ok(DynWinRTType(TABLE.parameterized(&generic, &handles)))
   }
 
   /// Declare an array-of-element type for method signatures.

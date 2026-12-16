@@ -584,6 +584,7 @@ pub fn unbox_object<'env>(
   value: Unknown<'env>,
   options: Option<Unknown<'env>>,
 ) -> napi::Result<Unknown<'env>> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   let preserve_type = parse_unbox_options(options)?;
   if value.get_type()? == ValueType::Null {
     return Ok(value);
@@ -1721,6 +1722,7 @@ fn to_winrt_object_with_ownership_impl<'env>(
   value: Unknown<'env>,
   property_type: Option<Unknown<'env>>,
 ) -> napi::Result<(Unknown<'env>, bool)> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   let explicit_target = match property_type {
     None => None,
     Some(pt) if pt.get_type()? == ValueType::Undefined => None,
