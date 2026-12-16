@@ -193,7 +193,7 @@ pub(super) fn project_collection_helpers(
                         wrap_owned_identity_arg(context, "value", &iface.generic_args[0], "_own");
                     format!(
                         "{}((_own) => {{ const _r = {m_index_of}.invokeAll({object_expr}, [{wrap_value}]); return _r[1].toBool() ? _r[0].toNumber() : -1; }})",
-                        ref_marker("withOwnedInputs")
+                        lifetime_marker("withOwnedInputs")
                     )
                 } else {
                     let wrap_value = wrap_identity_arg(context, "value", &iface.generic_args[0]);
@@ -263,7 +263,7 @@ pub(super) fn project_collection_helpers(
                     debug_assert_eq!(fill_index, 0);
                     let return_expr = format!(
                         "{}({invoke}, [(v, take, count) => {arr_convert}], {count_index})",
-                        ref_marker("projectOwnedOutputs")
+                        lifetime_marker("projectOwnedOutputs")
                     );
                     members.push(ProjectedMember::Method(ProjectedMethod {
                         name: "getMany".into(),
@@ -466,7 +466,7 @@ pub(super) fn project_collection_helpers(
                         wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
                     format!(
                         "{}((_own) => {{ const _key = {key_wrap}; if (!{m_has}.invoke({object_expr}, [_key]).toBool()) return undefined; return {return_convert}; }})",
-                        ref_marker("withOwnedInputs")
+                        lifetime_marker("withOwnedInputs")
                     )
                 } else {
                     let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
@@ -517,7 +517,7 @@ pub(super) fn project_collection_helpers(
                         wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
                     let expr = format!(
                         "{}((_own) => {m_has}.invoke({object_expr}, [{key_wrap}]).toBool())",
-                        ref_marker("withOwnedInputs")
+                        lifetime_marker("withOwnedInputs")
                     );
                     (String::new(), expr)
                 } else {
@@ -575,7 +575,7 @@ pub(super) fn project_collection_helpers(
                             wrap_owned_arg(context, "value", &iface.generic_args[1], "_own");
                         format!(
                             "({}((_own) => {m_insert}.invoke({object_expr}, [{key_wrap}, {val_wrap}])), this)",
-                            ref_marker("withOwnedInputs")
+                            lifetime_marker("withOwnedInputs")
                         )
                     } else {
                         let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
@@ -645,7 +645,7 @@ pub(super) fn project_collection_helpers(
                             wrap_owned_identity_arg(context, "key", &iface.generic_args[0], "_own");
                         format!(
                             "{}((_own) => {{ const _key = {key_wrap}; if (!{m_has}.invoke({object_expr}, [_key]).toBool()) return false; {m_remove}.invoke({object_expr}, [_key]); return true; }})",
-                            ref_marker("withOwnedInputs")
+                            lifetime_marker("withOwnedInputs")
                         )
                     } else {
                         let key_wrap = wrap_identity_arg(context, "key", &iface.generic_args[0]);
@@ -691,7 +691,7 @@ pub(super) fn project_collection_helpers(
                 let key_abi = ts_dynwinrt_type(context, &iface.generic_args[0]);
                 let val_abi = ts_dynwinrt_type(context, &iface.generic_args[1]);
                 let cache_var = format!("_{}_iterCache", iface.name);
-                let meta_fn = ref_marker("createWinRtMapIterMeta");
+                let meta_fn = lifetime_marker("createWinRtMapIterMeta");
                 registrations.push(ProjectedRegistration {
                     accessor_name: iter_helper.clone(),
                     shared_from_module: None,
@@ -878,7 +878,7 @@ pub(super) fn project_collection_create(
             overload_of: None,
             target_cast_iid: None,
         }));
-        let release = ref_marker("releaseProjected");
+        let release = lifetime_marker("releaseProjected");
         let (create_return_type, create_body) = if has_flattened_vector {
             (
                 iface.name.clone(),

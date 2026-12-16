@@ -75,7 +75,7 @@ class WwwFormUrlDecoder {
         return _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(7).getU32OnIid(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635);
     }
     getMany(startIndex, items) {
-        return __rt.withTemporaryCast(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => __rt.projectOwnedOutputs(__rt.withOwnedInputs((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(__target, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(((_a) => { try { return _a.toValue(); } finally { _a.release?.(); } })(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])), [(v, take, count) => __rt.projectOwnedArrayValue(take(), v => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(v), count)], 1));
+        return __rt.withTemporaryCast(this._obj, IID_IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635, __target => __rt.projectOwnedOutputs(__rt.withOwnedInputs((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(__target, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(__rt.impl.tempValue(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])), [(v, take, count) => __rt.projectOwnedArrayValue(take(), v => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(v), count)], 1));
     }
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */
     get length() { return this.size; }
@@ -132,7 +132,7 @@ class IVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635 {
     }
 
     getMany(startIndex, items) {
-        return __rt.projectOwnedOutputs(__rt.withOwnedInputs((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(this._obj, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(((_a) => { try { return _a.toValue(); } finally { _a.release?.(); } })(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])), [(v, take, count) => __rt.projectOwnedArrayValue(take(), v => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(v), count)], 1);
+        return __rt.projectOwnedOutputs(__rt.withOwnedInputs((_own) => _mIVectorView_WindowsFoundationIWwwFormUrlDecoderEntry_g58829236a97a8635(9).invokeAll(this._obj, [_own(DynWinRtValue.u32(startIndex)), (Array.isArray(items) ? _own(__rt.impl.tempValue(DynWinRtArray.fromObjectValues(items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i))), DynWinRtType.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'))))) : _unwrap(items))])), [(v, take, count) => __rt.projectOwnedArrayValue(take(), v => ((v) => v.isNull() ? null : new (__get_IWwwFormUrlDecoderEntry())(v))(v), count)], 1);
     }
 
     /** Alias for {@link size}; matches Array.length / TypedArray.length. */
