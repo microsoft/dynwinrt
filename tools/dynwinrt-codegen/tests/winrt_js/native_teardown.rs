@@ -45,6 +45,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
         "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
+        "Windows.Networking.XboxLive.XboxLiveDeviceAddress,",
         "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
     );
     let inputs = format!(

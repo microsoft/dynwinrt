@@ -283,7 +283,12 @@ or managed struct fields beyond that prefix before returning the array.
 For compatibility, low-level signatures treat a trailing `UInt32` output as
 the count by default. When it is ordinary data, use `withoutFillCount()`
 (JavaScript) or `without_fill_count()` (Python/Rust) on the signature.
-Generated bindings make that distinction from metadata.
+Generated bindings mark ordinary UInt32 outputs even when they precede a
+fill, so older runtimes that scan backwards for a count reject the signature
+instead of truncating the buffer. The SDK's
+[`IXboxLiveDeviceAddress.GetSnapshotAsBytes`](https://learn.microsoft.com/uwp/api/windows.networking.xboxlive.xboxlivedeviceaddress.getsnapshotasbytes)
+uses an explicit `bytesWritten` count rather than a return slot. Its projected
+tuple contains both the trimmed bytes and the count.
 
 Before dispatch, every supplied output location is initialized, including
 output lengths, pointers, structs, and fill buffers. Null required storage
