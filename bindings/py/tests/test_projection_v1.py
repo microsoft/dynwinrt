@@ -4,7 +4,7 @@
 import ast
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from importlib import import_module
+from importlib import import_module, invalidate_caches
 from pathlib import Path
 import shutil
 import subprocess
@@ -110,6 +110,7 @@ def _package(root, name, table=None):
     )
     if table is not None:
         (path / "_runtime_classes.py").write_text(table)
+    invalidate_caches()
     return path
 
 
@@ -218,6 +219,7 @@ def test_generated_runtime_and_live_shim(storage_sdk, tmp_path, monkeypatch):
     shutil.copytree(
         runtime.parent, tmp_path / "bound_sdk", ignore=shutil.ignore_patterns("__pycache__")
     )
+    invalidate_caches()
     monkeypatch.syspath_prepend(str(tmp_path))
     sdk = import_module("bound_sdk")
     projected = import_module("bound_sdk._runtime")
