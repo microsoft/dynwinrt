@@ -30,6 +30,26 @@ use crate::js_storage::{self, CallStorage, RetainedTypedBuffer, RetainedUint8Arr
 #[path = "com_input_tests.rs"]
 mod input_tests;
 
+// These tests deliberately move unwrapped, exclusively owned fixtures to
+// exercise rejection on a foreign thread. Production JS carriers (which may
+// now share Rc storage with the apartment drain) must remain !Send.
+#[cfg(test)]
+struct TestTransfer<T>(T);
+
+#[cfg(test)]
+impl<T> TestTransfer<T> {
+  fn take(self) -> T {
+    self.0
+  }
+}
+
+#[cfg(test)]
+unsafe impl Send for TestTransfer<DynWinRTValue> {}
+#[cfg(all(test, feature = "test-hooks"))]
+unsafe impl Send for TestTransfer<crate::DynWinRTArray> {}
+#[cfg(all(test, feature = "test-hooks"))]
+unsafe impl Send for TestTransfer<crate::DynWinRTStruct> {}
+
 static NEXT_COM_SINK_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -517,7 +537,7 @@ fn create_com_object_core(
   }
   .map_err(|error| com_error_in(env, error))?;
 
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
+  let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(object));
   if let Err(error) = value.bind_current_com_apartment_in(env) {
     control.disconnect();
     return Err(error);
@@ -588,7 +608,7 @@ impl DynComSink {
       .as_ref()
       .ok_or_else(|| napi::Error::from_reason("COM sink handle has been released or disposed"))?
       .clone();
-    let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
+    let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(object));
     value.bind_current_com_apartment_in(env)?;
     value.set_com_sink_control(Some(self.control.clone()));
     Ok(value)
@@ -642,7 +662,7 @@ fn bind_com_result(
   result: dynwinrt::Result<dynwinrt::WinRTValue>,
 ) -> napi::Result<DynWinRTValue> {
   let value = result
-    .map(DynWinRTValue::new)
+    .map(DynWinRTValue::classic)
     .map_err(|error| com_error_opt(env, error))?;
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
@@ -702,7 +722,7 @@ fn get_error_info_impl(env: Option<Env>) -> napi::Result<Option<DynWinRTValue>> 
   dynwinrt::com::get_error_info()
     .map_err(|error| com_error_opt(env, error))?
     .map(|value| {
-      let value = DynWinRTValue::new(value);
+      let value = DynWinRTValue::classic(value);
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -723,7 +743,7 @@ pub(super) fn try_cast_impl(
   let cloned = value.clone_winrt();
   match cloned.cast(&iid.0) {
     Ok(value) => {
-      let value = DynWinRTValue::new(value);
+      let value = DynWinRTValue::classic(value);
       match env {
         Some(env) => value.bind_current_com_apartment_in(env)?,
         None => value.bind_current_com_apartment()?,
@@ -751,7 +771,7 @@ fn apartment_bound_com_object_opt(
   env: Option<Env>,
   value: IUnknown,
 ) -> napi::Result<DynWinRTValue> {
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(value));
+  let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,
@@ -1275,7 +1295,7 @@ fn adopt_com_pointer(
   match iid {
     Some(iid) => adopted
       .cast(&iid.0)
-      .map(DynWinRTValue::new)
+      .map(DynWinRTValue::classic)
       .map_err(|error| com_error_in(env, error))
       .and_then(|value| {
         value.bind_current_com_apartment_in(env)?;
@@ -1285,7 +1305,7 @@ fn adopt_com_pointer(
         Ok(value)
       }),
     None => {
-      let value = DynWinRTValue::new(adopted);
+      let value = DynWinRTValue::classic(adopted);
       value.bind_current_com_apartment_in(env)?;
       if binding.is_some() {
         value.set_com_binding(binding);
@@ -1302,7 +1322,7 @@ fn project_winrt_async(
 ) -> napi::Result<DynWinRTValue> {
   let cloned = value.clone_winrt();
   dynwinrt::com::project_winrt_async(&cloned, async_type.type_handle())
-    .map(DynWinRTValue::new)
+    .map(DynWinRTValue::classic)
     .map_err(|error| com_error_in(env, error))
 }
 
@@ -1341,11 +1361,11 @@ fn adopt_owned_com_pointer_bits(
   iid: &WinGUID,
 ) -> napi::Result<DynWinRTValue> {
   if ptr.is_null() {
-    return Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Null));
+    return Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::Null));
   }
   unsafe { dynwinrt::com::adopt_com_pointer(ptr) }
     .cast(&iid.0)
-    .map(DynWinRTValue::new)
+    .map(DynWinRTValue::classic)
     .map_err(|error| com_error_opt(env, error))
     .and_then(|value| {
       match env {
@@ -1371,13 +1391,13 @@ fn borrow_com_pointer_bits(
   iid: &WinGUID,
 ) -> napi::Result<DynWinRTValue> {
   if ptr.is_null() {
-    return Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Null));
+    return Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::Null));
   }
   let borrowed = unsafe { windows::core::IUnknown::from_raw_borrowed(&ptr) }
     .ok_or_else(|| napi::Error::from_reason("borrowComPointer(): pointer must be non-null"))?;
   dynwinrt::WinRTValue::object(borrowed.clone())
     .cast(&iid.0)
-    .map(DynWinRTValue::new)
+    .map(DynWinRTValue::classic)
     .map_err(|error| com_error_opt(env, error))
     .and_then(|value| {
       match env {
@@ -1395,7 +1415,7 @@ fn adopt_co_task_mem_pointer(value: &DynWinRTValue) -> napi::Result<DynWinRTValu
     "CoTaskMem allocation",
   )?;
   if ptr.is_null() {
-    return Ok(DynWinRTValue::new(dynwinrt::WinRTValue::Null));
+    return Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::Null));
   }
   Ok(DynWinRTValue::with_pointer_owner(
     dynwinrt::WinRTValue::RawPtr(ptr),
@@ -2343,7 +2363,7 @@ impl DynComMethodHandle {
     Ok(
       results
         .pop()
-        .unwrap_or_else(|| DynWinRTValue::new(dynwinrt::WinRTValue::I32(0))),
+        .unwrap_or_else(|| DynWinRTValue::classic(dynwinrt::WinRTValue::I32(0))),
     )
   }
 
@@ -7168,7 +7188,7 @@ impl DynCom {
 
   #[napi]
   pub fn hstring(value: String) -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::HString(windows::core::HSTRING::from(
+    DynWinRTValue::classic(dynwinrt::WinRTValue::HString(windows::core::HSTRING::from(
       value,
     )))
   }
@@ -7402,37 +7422,43 @@ impl DynCom {
 
   #[napi]
   pub fn bool_value(value: bool) -> DynWinRTValue {
-    DynWinRTValue::bool_value(value)
+    DynWinRTValue::classic(dynwinrt::WinRTValue::Bool(value))
   }
 
   #[napi]
   pub fn i8_value(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::i8_value(value)
+    crate::js_numbers::js_i8(value, "i8Value")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::I8(v)))
   }
 
   #[napi]
   pub fn u8_value(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::u8_value(value)
+    crate::js_numbers::js_u8(value, "u8Value")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::U8(v)))
   }
 
   #[napi]
   pub fn i16(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::i16(value)
+    crate::js_numbers::js_i16(value, "i16")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::I16(v)))
   }
 
   #[napi]
   pub fn u16(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::u16(value)
+    crate::js_numbers::js_u16(value, "u16")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::U16(v)))
   }
 
   #[napi]
   pub fn i32(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::i32(value)
+    crate::js_numbers::js_i32(value, "i32")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::I32(v)))
   }
 
   #[napi]
   pub fn u32(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::u32(value)
+    crate::js_numbers::js_u32(value, "u32")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::U32(v)))
   }
 
   #[napi]
@@ -7443,7 +7469,7 @@ impl DynCom {
         "DynCom.i64(): value must fit in a signed 64-bit integer",
       ));
     }
-    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I64(value)))
+    Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::I64(value)))
   }
 
   #[napi]
@@ -7454,7 +7480,7 @@ impl DynCom {
         "DynCom.u64(): value must fit in an unsigned 64-bit integer",
       ));
     }
-    Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U64(value)))
+    Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::U64(value)))
   }
 
   #[napi]
@@ -7467,14 +7493,14 @@ impl DynCom {
     }
     #[cfg(target_pointer_width = "64")]
     {
-      Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I64(value)))
+      Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::I64(value)))
     }
     #[cfg(target_pointer_width = "32")]
     {
       let value = i32::try_from(value).map_err(|_| {
         napi::Error::from_reason("DynCom.isize(): value must fit in a pointer-sized signed integer")
       })?;
-      Ok(DynWinRTValue::new(dynwinrt::WinRTValue::I32(value)))
+      Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::I32(value)))
     }
   }
 
@@ -7488,7 +7514,7 @@ impl DynCom {
     }
     #[cfg(target_pointer_width = "64")]
     {
-      Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U64(value)))
+      Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::U64(value)))
     }
     #[cfg(target_pointer_width = "32")]
     {
@@ -7497,29 +7523,30 @@ impl DynCom {
           "DynCom.usize(): value must fit in a pointer-sized unsigned integer",
         )
       })?;
-      Ok(DynWinRTValue::new(dynwinrt::WinRTValue::U32(value)))
+      Ok(DynWinRTValue::classic(dynwinrt::WinRTValue::U32(value)))
     }
   }
 
   #[napi]
   pub fn f32(value: f64) -> napi::Result<DynWinRTValue> {
-    DynWinRTValue::f32(value)
+    crate::js_numbers::js_f32(value, "f32")
+      .map(|v| DynWinRTValue::classic(dynwinrt::WinRTValue::F32(v)))
   }
 
   #[napi]
   pub fn f64(value: f64) -> DynWinRTValue {
-    DynWinRTValue::f64(value)
+    DynWinRTValue::classic(dynwinrt::WinRTValue::F64(value))
   }
 
   #[napi]
   pub fn char16(value: f64) -> napi::Result<DynWinRTValue> {
     crate::js_numbers::js_u16(value, "DynCom.char16()")
-      .map(|value| DynWinRTValue::new(dynwinrt::WinRTValue::U16(value)))
+      .map(|value| DynWinRTValue::classic(dynwinrt::WinRTValue::U16(value)))
   }
 
   #[napi]
   pub fn guid(value: &WinGUID) -> DynWinRTValue {
-    DynWinRTValue::guid(value)
+    DynWinRTValue::classic(dynwinrt::WinRTValue::Guid(value.0))
   }
 
   #[napi]
@@ -7685,7 +7712,7 @@ impl DynCom {
 
   #[napi]
   pub fn null_native_struct_pointer() -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::Null)
+    DynWinRTValue::classic(dynwinrt::WinRTValue::Null)
   }
 
   #[napi]
@@ -7695,7 +7722,7 @@ impl DynCom {
 
   #[napi]
   pub fn null_com_value() -> DynWinRTValue {
-    DynWinRTValue::new(dynwinrt::WinRTValue::Null)
+    DynWinRTValue::classic(dynwinrt::WinRTValue::Null)
   }
 
   #[napi]
@@ -9676,7 +9703,9 @@ mod tests {
       .expect("creating apartment must be accepted");
 
     let cross_thread_iid = iid;
+    let value = TestTransfer(value);
     let (value, error, cast_error) = std::thread::spawn(move || {
+      let value = value.take();
       let error = value
         .ensure_com_apartment()
         .expect_err("cross-thread COM use must fail");
@@ -9684,7 +9713,7 @@ mod tests {
         Ok(_) => panic!("QueryInterface must validate the source apartment first"),
         Err(error) => error,
       };
-      (value, error, cast_error)
+      (TestTransfer(value), error, cast_error)
     })
     .join()
     .unwrap();
@@ -9692,6 +9721,7 @@ mod tests {
     assert!(error.reason.contains("different apartment thread"));
     assert!(cast_error.reason.contains("different apartment thread"));
     value
+      .take()
       .ensure_com_apartment()
       .expect("ownership returned to the creating apartment");
   }

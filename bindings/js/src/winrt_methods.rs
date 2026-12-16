@@ -9,7 +9,7 @@ use crate::{
   DynWinRtOverrideInterfaceSpec, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{BigInt, Either, Function, PromiseRaw, Unknown},
+  bindgen_prelude::{Array, BigInt, Either, Function, PromiseRaw, Unknown},
   Env,
 };
 use napi_derive::napi;
@@ -80,7 +80,11 @@ unsafe impl Sync for DynWinRTMethodHandle {}
 
 enum BorrowedRawReceiver<'a> {
   Borrowed(ReceiverBorrowGuard<'a>),
-  Owned(IUnknown),
+  // Drop the QI reference before unpinning the receiver, even on error.
+  Queried {
+    object: IUnknown,
+    _guard: ReceiverBorrowGuard<'a>,
+  },
 }
 
 impl BorrowedRawReceiver<'_> {
@@ -88,7 +92,7 @@ impl BorrowedRawReceiver<'_> {
   fn as_raw(&self) -> *mut std::ffi::c_void {
     match self {
       Self::Borrowed(guard) => guard.as_raw(),
-      Self::Owned(object) => object.as_raw(),
+      Self::Queried { object, .. } => object.as_raw(),
     }
   }
 }
@@ -101,26 +105,14 @@ fn borrow_object_receiver_raw<'a>(
 ) -> napi::Result<Result<BorrowedRawReceiver<'a>, windows::core::Error>> {
   match obj.borrow_object_or_async(error)? {
     ObjectOrAsyncReceiver::Object(guard) => Ok(Ok(BorrowedRawReceiver::Borrowed(guard))),
-    ObjectOrAsyncReceiver::Async(info) => {
+    ObjectOrAsyncReceiver::Async(guard) => {
       let target_iid = method.interface_iid();
       if target_iid == GUID::zeroed() {
         return Err(napi::Error::from_reason(
           "Cannot invoke an unbound MethodHandle directly on an Async value; cast() to the target interface or use a get*OnIid() fast path",
         ));
       }
-      let mut queried = std::ptr::null_mut();
-      let hr = unsafe { info.query(&target_iid, &mut queried) };
-      if let Err(err) = hr.ok() {
-        return Ok(Err(err));
-      }
-      if queried.is_null() {
-        return Err(napi::Error::from_reason(
-          "QueryInterface returned a null pointer",
-        ));
-      }
-      Ok(Ok(BorrowedRawReceiver::Owned(unsafe {
-        IUnknown::from_raw(queried)
-      })))
+      query_pinned_receiver(guard, &target_iid, error)
     }
   }
 }
@@ -142,28 +134,34 @@ fn borrow_object_receiver<'a>(
 }
 
 #[inline]
-fn query_receiver_on_iid_raw(
+fn query_receiver_on_iid_raw<'a>(
   method: &dynwinrt::MethodHandle,
-  obj: &DynWinRTValue,
+  obj: &'a DynWinRTValue,
   iid: &WinGUID,
   error: &str,
-) -> napi::Result<Result<IUnknown, windows::core::Error>> {
+) -> napi::Result<Result<BorrowedRawReceiver<'a>, windows::core::Error>> {
   let registered_iid = method.interface_iid();
   if registered_iid != GUID::zeroed() && registered_iid != iid.0 {
     return Err(napi::Error::from_reason(
       "get_*_on_iid: iid does not match the method handle's registered interface IID",
     ));
   }
-  let mut queried = std::ptr::null_mut();
-  let hr = match obj.borrow_object_or_async(error)? {
-    ObjectOrAsyncReceiver::Object(guard) => {
-      let raw = guard.as_raw();
-      let object = unsafe { IUnknown::from_raw_borrowed(&raw) }
-        .ok_or_else(|| napi::Error::from_reason(error))?;
-      unsafe { object.query(&iid.0, &mut queried) }
-    }
-    ObjectOrAsyncReceiver::Async(info) => unsafe { info.query(&iid.0, &mut queried) },
+  let guard = match obj.borrow_object_or_async(error)? {
+    ObjectOrAsyncReceiver::Object(guard) | ObjectOrAsyncReceiver::Async(guard) => guard,
   };
+  query_pinned_receiver(guard, &iid.0, error)
+}
+
+fn query_pinned_receiver<'a>(
+  guard: ReceiverBorrowGuard<'a>,
+  iid: &GUID,
+  error: &str,
+) -> napi::Result<Result<BorrowedRawReceiver<'a>, windows::core::Error>> {
+  let raw = guard.as_raw();
+  let object =
+    unsafe { IUnknown::from_raw_borrowed(&raw) }.ok_or_else(|| napi::Error::from_reason(error))?;
+  let mut queried = std::ptr::null_mut();
+  let hr = unsafe { object.query(iid, &mut queried) };
   if let Err(err) = hr.ok() {
     return Ok(Err(err));
   }
@@ -172,17 +170,20 @@ fn query_receiver_on_iid_raw(
       "QueryInterface returned a null pointer",
     ));
   }
-  Ok(Ok(unsafe { IUnknown::from_raw(queried) }))
+  Ok(Ok(BorrowedRawReceiver::Queried {
+    object: unsafe { IUnknown::from_raw(queried) },
+    _guard: guard,
+  }))
 }
 
 #[inline]
-fn query_receiver_on_iid(
+fn query_receiver_on_iid<'a>(
   env: Env,
   method: &dynwinrt::MethodHandle,
-  obj: &DynWinRTValue,
+  obj: &'a DynWinRTValue,
   iid: &WinGUID,
   error: &str,
-) -> napi::Result<IUnknown> {
+) -> napi::Result<BorrowedRawReceiver<'a>> {
   query_receiver_on_iid_raw(method, obj, iid, error)?.map_err(|e| {
     crate::winrt_error::throw_dynwinrt_context(
       env,
@@ -283,8 +284,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -327,8 +330,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<PromiseRaw<'env, ()>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let target = obj.clone_checked_winrt_value()?;
     let leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
@@ -342,8 +347,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -368,17 +375,23 @@ impl DynWinRTMethodHandle {
     &self,
     env: &'env Env,
     factory: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
     outer_index: f64,
     inner_output_index: f64,
     instance_output_index: f64,
     agile: Option<bool>,
-    overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
+    #[napi(ts_arg_type = "Array<DynWinRtOverrideInterfaceSpec> | undefined | null")]
+    overrides: Option<Array<'_>>,
     #[napi(
       ts_arg_type = "((interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]) | null"
     )]
     callback: Option<Function<'_, (), Unknown<'_>>>,
   ) -> napi::Result<DynWinRtCompositionResult<'env>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
+    let overrides = overrides
+      .map(crate::winrt_array::read_items::<DynWinRtOverrideInterfaceSpec>)
+      .transpose()?;
     winrt_composition::invoke_composed(
       env,
       &self.0,
@@ -1027,6 +1040,7 @@ mod tests {
     // 2. Registered-IID mismatch fails closed BEFORE calling QueryInterface.
     let mismatch = query_receiver_on_iid_raw(&handle, &value, &WinGUID(OTHER_IID), "not an Object");
     assert!(mismatch.is_err());
+    drop(mismatch);
     assert_eq!(counter.qi_calls.load(Ordering::Relaxed), 0);
 
     // 3. Matching IID performs exactly 1 QI/AddRef and releases deterministically on drop.
@@ -1036,8 +1050,10 @@ mod tests {
           .expect("valid iid")
           .expect("QI succeeded");
       assert_eq!(counter.refs.load(Ordering::Relaxed), 2);
+      assert_eq!(value.active_borrows.get(), 1);
       assert_eq!(handle.call_getter_i32(queried.as_raw()).unwrap(), 42);
     }
+    assert_eq!(value.active_borrows.get(), 0);
     assert_eq!(counter.qi_calls.load(Ordering::Relaxed), 1);
     assert_eq!(counter.add_ref_calls.load(Ordering::Relaxed), 1);
     assert_eq!(counter.release_calls.load(Ordering::Relaxed), 1);
@@ -1051,7 +1067,8 @@ mod tests {
     );
     let err = query_receiver_on_iid_raw(&unbound, &value, &WinGUID(OTHER_IID), "not an Object")
       .expect("valid call")
-      .expect_err("OTHER_IID is unsupported");
+      .err()
+      .expect("OTHER_IID is unsupported");
     assert_eq!(err.code(), HRESULT(0x80004002u32 as i32));
     assert_eq!(counter.refs.load(Ordering::Relaxed), 1);
 

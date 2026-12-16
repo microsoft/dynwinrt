@@ -137,6 +137,7 @@ struct ScheduledWinuiStart {
   args: Vec<dynwinrt::WinRTValue>,
   _leases: NativeInvocationLeases,
   promise: StartPromise,
+  _delivery: Option<std::sync::Arc<crate::apartment_owners::PendingDelivery>>,
 }
 
 struct ScheduledWinuiStartHandle {
@@ -705,7 +706,17 @@ unsafe extern "C" fn run_scheduled_start(handle: *mut UvAsyncHandle) {
         result = Err(cleanup_error);
       }
     }
-    settle_start_promise(invocation.env, invocation.promise, result);
+    let ScheduledWinuiStart {
+      env,
+      promise,
+      method,
+      object,
+      args,
+      _leases,
+      _delivery,
+    } = invocation;
+    drop((method, object, args, _leases, _delivery));
+    settle_start_promise(env, promise, result);
   })
   .is_none()
   {
@@ -830,6 +841,7 @@ pub fn schedule<'env>(
     args,
     _leases: leases,
     promise: promise_state,
+    _delivery: crate::apartment_owners::PendingDelivery::start("invokeScheduled"),
   };
   if let Err(error) = schedule_on_node_loop(env, invocation) {
     let _ = async_promise::unregister_winui_dispatcher_queue(env);

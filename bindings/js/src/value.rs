@@ -6,7 +6,7 @@ use crate::{
   DynWinRTArray, DynWinRTStruct, DynWinRTType, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{BigInt, Either, FromNapiValue, PromiseRaw, Unknown},
+  bindgen_prelude::{Array, BigInt, Either, FromNapiValue, PromiseRaw, Unknown},
   sys, Env, JsValue, ValueType,
 };
 use napi_derive::napi;
@@ -74,23 +74,44 @@ pub(crate) struct DynWinRTValueState {
 }
 
 native_class! {
-  pub struct DynWinRTValue {
-    pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
-    // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
-    // marks logical release without ever calling `state.borrow_mut()`.
-    pub(crate) released: std::cell::Cell<bool>,
-    pub(crate) active_borrows: std::cell::Cell<u32>,
-    pub(crate) deferred_release: std::cell::Cell<bool>,
+  pub struct DynWinRTValue(pub(crate) crate::apartment_owners::Storage<ValueOwner>);
+}
+
+pub struct ValueOwner {
+  pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
+  // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
+  // marks logical release without ever calling `state.borrow_mut()`.
+  pub(crate) released: std::cell::Cell<bool>,
+  pub(crate) active_borrows: std::cell::Cell<u32>,
+  pub(crate) deferred_release: std::cell::Cell<bool>,
+}
+
+impl std::ops::Deref for DynWinRTValue {
+  type Target = ValueOwner;
+  fn deref(&self) -> &ValueOwner {
+    &self.0
   }
 }
-// Unbound WinRT values may be constructed on native callback threads (for
-// example ManagedTsfn) and moved to the owning JS Env thread before wrapping.
-// Once wrapped as a JS object, all N-API calls run on that single JS Env
-// thread; interior mutability avoids aliasing `&mut DynWinRTValue` across
-// synchronous JS reentrancy while owner checks protect apartment-local Rc
-// state and foreign destruction leaks only bound state and its native owners.
-unsafe impl Send for DynWinRTValue {}
-unsafe impl Sync for DynWinRTValue {}
+
+impl crate::apartment_owners::ApartmentOwner for ValueOwner {
+  fn check(&self) -> napi::Result<()> {
+    if self.active_borrows.get() != 0 || self.state.try_borrow_mut().is_err() {
+      return Err(napi::Error::from_reason(
+        "Cannot leave the WinRT apartment during an active native borrow",
+      ));
+    }
+    self.state.borrow().ensure_existing_com_apartment()
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    self.release_value()?;
+    // Explicit release keeps waitTerminal() available. At final apartment
+    // teardown the completion state must not survive in the V8 wrapper.
+    let state = self.state.borrow_mut().async_state.take();
+    drop(state);
+    Ok(())
+  }
+}
 
 /// Pins `DynWinRTValue`'s `state` against physical mutation or drop while
 /// `active_borrows > 0`, without holding a `RefCell` borrow across COM calls
@@ -144,7 +165,7 @@ impl std::ops::Deref for BorrowedWinRTValue<'_> {
 
 pub(crate) enum ObjectOrAsyncReceiver<'a> {
   Object(ReceiverBorrowGuard<'a>),
-  Async(windows_future::IAsyncInfo),
+  Async(ReceiverBorrowGuard<'a>),
 }
 
 impl DynWinRTValue {
@@ -368,9 +389,7 @@ impl DynWinRTValue {
     Ok(ReceiverBorrowGuard { _guard: guard, raw })
   }
 
-  /// Borrow a `WinRTValue::Object` (zero-`AddRef` guard) or clone `IAsyncInfo`
-  /// for `WinRTValue::Async`, always dropping the `RefCell` borrow before any
-  /// COM `AddRef`, `QueryInterface`, or vtable call.
+  /// Pin the object or its IAsyncInfo without holding a RefCell borrow across COM calls.
   #[inline]
   pub(crate) fn borrow_object_or_async(
     &self,
@@ -380,11 +399,7 @@ impl DynWinRTValue {
       return Err(napi::Error::from_reason(error));
     }
     let guard = self.acquire_borrow_guard()?;
-    enum Kind {
-      Object(*mut std::ffi::c_void),
-      Async,
-    }
-    let kind = {
+    let (raw, is_async) = {
       let state = self.state.borrow();
       state.ensure_existing_com_apartment()?;
       if state.has_com_payload() {
@@ -398,28 +413,18 @@ impl DynWinRTValue {
           if raw.is_null() {
             return Err(napi::Error::from_reason(error));
           }
-          Kind::Object(raw)
+          (raw, false)
         }
-        dynwinrt::WinRTValue::Async(_) => Kind::Async,
+        dynwinrt::WinRTValue::Async(a) => (a.info.as_raw(), true),
         _ => return Err(napi::Error::from_reason(error)),
       }
     };
-    match kind {
-      Kind::Object(raw) => Ok(ObjectOrAsyncReceiver::Object(ReceiverBorrowGuard {
-        _guard: guard,
-        raw,
-      })),
-      Kind::Async => {
-        // Safety: `guard` pins `state` immutably with `Ref` already dropped, so
-        // `IAsyncInfo::AddRef` runs with zero active `RefCell` borrow.
-        let info = match unsafe { &(&*self.state.as_ptr()).winrt } {
-          dynwinrt::WinRTValue::Async(a) => a.info.clone(),
-          _ => unreachable!("validated Async variant"),
-        };
-        drop(guard);
-        Ok(ObjectOrAsyncReceiver::Async(info))
-      }
-    }
+    let receiver = ReceiverBorrowGuard { _guard: guard, raw };
+    Ok(if is_async {
+      ObjectOrAsyncReceiver::Async(receiver)
+    } else {
+      ObjectOrAsyncReceiver::Object(receiver)
+    })
   }
 
   fn checked_int_value(&self) -> napi::Result<i64> {
@@ -501,6 +506,19 @@ impl DynWinRTValue {
     Ok(dynwinrt::copy_from_ibuffer(&checked))
   }
 
+  fn wrap_cast(&self, value: dynwinrt::WinRTValue) -> Self {
+    let result = if matches!(self.0, crate::apartment_owners::Storage::Inline(_))
+      && self.com_binding().is_some()
+    {
+      Self::classic(value)
+    } else {
+      Self::new(value)
+    };
+    result.copy_com_bookkeeping_from(self);
+    result.set_memory_buffer_parent(self.memory_buffer_parent());
+    result
+  }
+
   pub(crate) fn cast_native(
     &self,
     iid: &WinGUID,
@@ -522,12 +540,7 @@ impl DynWinRTValue {
       }
       other => other.cast(&iid.0),
     };
-    Ok(casted.map(|result| {
-      let result = DynWinRTValue::new(result);
-      result.copy_com_bookkeeping_from(self);
-      result.set_memory_buffer_parent(self.memory_buffer_parent());
-      result
-    }))
+    Ok(casted.map(|result| self.wrap_cast(result)))
   }
 
   pub(crate) fn cast_base_native(
@@ -540,10 +553,7 @@ impl DynWinRTValue {
     Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
       // Aggregated inner base pointers must remain unverified (`GUID::zeroed()`,
       // `is_inspectable: false`) so passing them to parameters delegates QI to outer.
-      let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(base));
-      result.copy_com_bookkeeping_from(self);
-      result.set_memory_buffer_parent(self.memory_buffer_parent());
-      result
+      self.wrap_cast(dynwinrt::WinRTValue::object(base))
     }))
   }
 
@@ -634,6 +644,7 @@ impl DynWinRTValue {
     metadata_provider: &DynWinRTValue,
     launched_callback: Option<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     Self::create_xaml_application_native(metadata_provider, launched_callback)?.map_err(|e| {
       crate::winrt_error::throw_dynwinrt_context(env, e, "createXamlApplication failed")
     })
@@ -732,6 +743,7 @@ impl DynWinRTValue {
     value: &DynWinRTValue,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     Self::box_reference_native(value, value_type)?
       .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
@@ -774,9 +786,11 @@ impl DynWinRTValue {
   #[napi]
   pub fn create_vector(
     env: Env,
-    items: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] items: Array<'_>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let items = crate::winrt_array::read_values(items)?;
     let iids = TABLE
       .try_vector_iids(&element_type.0)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
@@ -800,11 +814,14 @@ impl DynWinRTValue {
   #[napi]
   pub fn create_map(
     env: Env,
-    keys: Vec<&DynWinRTValue>,
-    values: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] keys: Array<'_>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] values: Array<'_>,
     key_type: &DynWinRTType,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let keys = crate::winrt_array::read_values(keys)?;
+    let values = crate::winrt_array::read_values(values)?;
     if keys.len() != values.len() {
       return Err(napi::Error::from_reason(
         "createMap: keys and values must have the same length",
@@ -836,6 +853,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_promise<'env>(&self, env: Env) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info("toPromise: not an async value")?;
     async_promise::to_promise(
       env,
@@ -881,6 +899,7 @@ impl DynWinRTValue {
   /// Throws if this value is not an async operation.
   #[napi]
   pub fn cancel(&self, env: Env, options: Option<DynWinRtCancelOptions>) -> napi::Result<()> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let force = options.and_then(|opts| opts.force).unwrap_or(false);
     let async_info = self.checked_async_info("cancel: not an async value")?;
     let value = dynwinrt::WinRTValue::Async(async_info);
@@ -922,6 +941,7 @@ impl DynWinRTValue {
     env: Env,
     timeout_ms: Option<f64>,
   ) -> napi::Result<PromiseRaw<'env, bool>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info_opt()?;
     let shared = self
       .async_state_clone()
@@ -938,6 +958,7 @@ impl DynWinRTValue {
   ) -> napi::Result<()> {
     use napi::bindgen_prelude::ToNapiValue;
 
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info("onProgress: not an async value")?;
 
     let progress_type = async_info
@@ -977,8 +998,9 @@ impl DynWinRTValue {
       1024,
       true,
       "WinRT progress",
-      |value: DynWinRTValue, env| {
-        unsafe { DynWinRTValue::to_napi_value(env, value) }.map(|value| vec![value])
+      |value: dynwinrt::WinRTValue, env| {
+        unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }
+          .map(|value| vec![value])
       },
       None,
     )?;
@@ -1007,7 +1029,7 @@ impl DynWinRTValue {
           let Some(tsfn) = tsfn else {
             return windows::core::HRESULT(0);
           };
-          let status = tsfn.call(DynWinRTValue::new(val));
+          let status = tsfn.call(val);
           if status == napi::Status::Ok {
             windows::core::HRESULT(0)
           } else {
@@ -1108,8 +1130,11 @@ impl DynWinRTValue {
     env: Env,
     #[napi(ts_arg_type = "WinGuid")] iid: Unknown<'_>,
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
-    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_items(args)?;
+    let _guard = self.acquire_borrow_guard()?;
     let target = self.clone_checked_winrt_value()?;
     winrt_delegate_method::invoke_delegate_value(env, target, iid, signature, args)
   }
@@ -1257,7 +1282,7 @@ impl DynWinRTValue {
   #[napi]
   pub fn as_array(&self) -> napi::Result<DynWinRTArray> {
     let data = self.checked_array_data()?;
-    Ok(DynWinRTArray(data, self.copy_input_bindings()))
+    Ok(DynWinRTArray::with_inputs(data, self.copy_input_bindings()))
   }
 
   #[napi]
@@ -1372,6 +1397,7 @@ fn extract_same_object_operand(
   ts_args_type = "a: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined, b: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined"
 )]
 pub fn same_winrt_object(env: Env, a: Unknown, b: Unknown) -> napi::Result<bool> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   let val_a = extract_same_object_operand(env, &a, "a")?;
   let val_b = extract_same_object_operand(env, &b, "b")?;
   val_a.same_object(&val_b).map_err(|error| match error {

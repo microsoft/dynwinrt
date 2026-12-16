@@ -229,8 +229,8 @@ pub fn tsfn_test_registered_handle_count(env: Env) -> u32 {
 #[napi]
 pub fn tsfn_test_retain_delegate(delegate: &DynWinRtDelegate) -> napi::Result<()> {
   let object = delegate
-    .0
-    .as_object()
+    .to_value()?
+    .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("TSFN test delegate is not a COM object"))?
     .clone();
   let raw = object.into_raw() as usize;
@@ -720,7 +720,7 @@ fn clone_retained_element_factory() -> napi::Result<SendableIUnknown> {
 
 #[napi]
 pub fn tsfn_test_retain_element_factory(factory: &DynWinRtElementFactory) -> napi::Result<()> {
-  let value = factory.to_value();
+  let value = factory.to_value()?;
   let object = value
     .checked_as_object()?
     .ok_or_else(|| napi::Error::from_reason("Element factory value is not a COM object"))?;

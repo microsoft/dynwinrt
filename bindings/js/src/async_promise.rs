@@ -224,7 +224,7 @@ pub(crate) struct SharedJsAsyncState {
   force_canceled: AtomicBool,
   progress_active: Arc<AtomicBool>,
   progress_in_flight: Arc<InFlightCounter>,
-  progress_target: Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>>,
+  progress_target: Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<dynwinrt::WinRTValue>>>>,
   progress_registered: AtomicBool,
   waiters: Arc<Mutex<WaiterTable>>,
   owner_dispatcher: Arc<Mutex<Option<Weak<EnvAsyncDispatcher>>>>,
@@ -306,7 +306,7 @@ impl SharedJsAsyncState {
 
   pub(crate) fn progress_target(
     &self,
-  ) -> &Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>> {
+  ) -> &Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<dynwinrt::WinRTValue>>>> {
     &self.progress_target
   }
 
@@ -792,44 +792,35 @@ impl AsyncPromiseState {
       .unwrap_or_else(|error| error.into_inner())
       .take();
 
-    match completion {
-      Some(Completion::Bool(value)) => match unsafe { bool::to_napi_value(env, value) } {
-        Ok(val) => self.invoke_resolver(env, true, val),
-        Err(error) => self.reject_with_payload(
-          env,
-          WinRtErrorPayload::generic_async(format!("Async bool conversion failed: {error}")),
-        ),
-      },
-      Some(Completion::Ready) => {
-        let result = dispatcher
-          .take_operation(self.id)
-          .ok_or_else(|| WinRtErrorPayload::generic_async("Async operation was unavailable"))
-          .and_then(|operation| collect_async_result(self, &operation))
-          .and_then(|value| {
-            unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }.map_err(
-              |error| {
-                WinRtErrorPayload::generic_async(format!("Async result conversion failed: {error}"))
-              },
-            )
-          });
-        match result {
-          Ok(val) => self.invoke_resolver(env, true, val),
-          Err(payload) => self.reject_with_payload(env, payload),
-        }
+    let result = match completion {
+      Some(Completion::Bool(value)) => {
+        unsafe { bool::to_napi_value(env, value) }.map_err(|error| {
+          WinRtErrorPayload::generic_async(format!("Async bool conversion failed: {error}"))
+        })
       }
-      Some(Completion::Failed(error)) => {
-        self.reject_with_payload(env, error);
-      }
-      None => {
-        self.reject_with_payload(
-          env,
-          WinRtErrorPayload::generic_async("Async completion result was unavailable"),
-        );
-      }
+      Some(Completion::Ready) => dispatcher
+        .take_operation(self.id)
+        .ok_or_else(|| WinRtErrorPayload::generic_async("Async operation was unavailable"))
+        .and_then(|operation| collect_async_result(self, &operation))
+        .and_then(|value| {
+          unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }.map_err(|error| {
+            WinRtErrorPayload::generic_async(format!("Async result conversion failed: {error}"))
+          })
+        }),
+      Some(Completion::Failed(error)) => Err(error),
+      None => Err(WinRtErrorPayload::generic_async(
+        "Async completion result was unavailable",
+      )),
+    };
+
+    // napi_make_callback can run Promise continuations before it returns.
+    dispatcher.finish_promise(self.id, env);
+    match result {
+      Ok(val) => self.invoke_resolver(env, true, val),
+      Err(payload) => self.reject_with_payload(env, payload),
     }
 
     self.cleanup_resources(env);
-    dispatcher.finish_promise(self.id, env);
   }
 
   fn invoke_resolver(
@@ -943,6 +934,7 @@ struct RegisteredPromise {
   // Direct weak link to WaiterTable (independent of JS wrapper survival) so
   // both timed and untimed waiters are removed on settle or env shutdown.
   waiter_cleanup: Option<(Weak<Mutex<WaiterTable>>, u64)>,
+  _delivery: Option<Arc<crate::apartment_owners::PendingDelivery>>,
 }
 
 impl Drop for RegisteredPromise {
@@ -1386,6 +1378,7 @@ impl EnvAsyncDispatcher {
           state,
           operation,
           waiter_cleanup: None,
+          _delivery: crate::apartment_owners::PendingDelivery::start("WinRT async delivery"),
         },
       );
       should_ref

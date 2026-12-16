@@ -21,6 +21,7 @@ pub use com_raw::{
   DynComRawStructLayout, DynComRawUnionLayout,
 };
 mod activation_factory;
+mod apartment_owners;
 mod async_promise;
 #[cfg(feature = "test-hooks")]
 mod async_test_hooks;

@@ -9,7 +9,29 @@ use napi_derive::napi;
 use std::sync::Arc;
 
 native_class! {
-  pub struct DynWinRtDelegate(pub(crate) dynwinrt::WinRTValue);
+  pub struct DynWinRtDelegate(crate::apartment_owners::Storage<std::cell::RefCell<dynwinrt::WinRTValue>>);
+}
+
+impl crate::apartment_owners::ApartmentOwner for std::cell::RefCell<dynwinrt::WinRTValue> {
+  fn check(&self) -> napi::Result<()> {
+    self
+      .try_borrow_mut()
+      .map(drop)
+      .map_err(|_| napi::Error::from_reason("Active WinRT delegate borrow"))
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    drop(self.replace(dynwinrt::WinRTValue::Null));
+    Ok(())
+  }
+}
+
+impl DynWinRtDelegate {
+  fn new(value: dynwinrt::WinRTValue) -> Self {
+    Self(crate::apartment_owners::Storage::new(
+      std::cell::RefCell::new(value),
+    ))
+  }
 }
 
 #[napi]
@@ -89,7 +111,7 @@ impl DynWinRtDelegate {
       dynwinrt::delegate::DelegateThreadingPolicy::OwnerThread,
       native_callback,
     )
-    .map(Self)
+    .map(Self::new)
     .map_err(|error| {
       crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.createWithSignature")
     })
@@ -104,13 +126,15 @@ impl DynWinRtDelegate {
   pub fn create(
     env: Env,
     iid: &WinGUID,
-    param_types: Vec<&DynWinRTType>,
+    #[napi(ts_arg_type = "Array<DynWinRtType>")] param_types: napi::bindgen_prelude::Array<'_>,
     #[napi(ts_arg_type = "(...args: DynWinRTValue[]) => void")]
     callback: napi::bindgen_prelude::Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<DynWinRtDelegate> {
     use napi::bindgen_prelude::ToNapiValue;
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let param_types = crate::winrt_array::read_items::<&DynWinRTType>(param_types)?;
     // Track the thread we were registered on. WinRT delegate callbacks that
     // fire on this same thread are dispatched synchronously (see closure below),
     // which is required when the JS thread is running a WinUI/DispatcherQueue
@@ -129,9 +153,10 @@ impl DynWinRtDelegate {
       1024,
       false,
       "WinRT delegate",
-      |values: Vec<DynWinRTValue>, env| {
+      |values: Vec<dynwinrt::WinRTValue>, env| {
         values
           .into_iter()
+          .map(DynWinRTValue::new)
           .map(|value| unsafe { DynWinRTValue::to_napi_value(env, value) })
           .collect()
       },
@@ -156,9 +181,6 @@ impl DynWinRtDelegate {
         const E_UNEXPECTED: windows::core::HRESULT = windows::core::HRESULT(0x8000FFFFu32 as i32);
 
         let current_tid = unsafe { GetCurrentThreadId() };
-        let js_args: Vec<DynWinRTValue> =
-          args.iter().map(|a| DynWinRTValue::new(a.clone())).collect();
-
         if current_tid == register_tid {
           // Same-thread synchronous direct invocation. Bypass the TSFN because
           // libuv may be blocked (e.g. DispatcherQueue.runEventLoop), so
@@ -174,8 +196,10 @@ impl DynWinRtDelegate {
                 &direct,
                 "WinRT delegate",
                 |env| {
-                  js_args
-                    .into_iter()
+                  args
+                    .iter()
+                    .cloned()
+                    .map(DynWinRTValue::new)
                     .map(|value| unsafe { DynWinRTValue::to_napi_value(env, value) })
                     .collect()
                 },
@@ -212,7 +236,7 @@ impl DynWinRtDelegate {
         // Cross-thread fallback: schedule via the TSFN. This requires libuv to
         // be pumping on the JS thread, which is fine for classic Node.js work
         // but not for a JS thread stuck inside a foreign message pump.
-        let status = tsfn.call(js_args);
+        let status = tsfn.call(args.to_vec());
         if status == napi::Status::Ok {
           windows::core::HRESULT(0)
         } else {
@@ -230,7 +254,7 @@ impl DynWinRtDelegate {
         .map_err(|error| {
           crate::winrt_error::throw_dynwinrt_context(env, error, "DynWinRtDelegate.create")
         })?;
-    Ok(DynWinRtDelegate(value))
+    Ok(Self::new(value))
   }
 
   /// Drop this owner's native reference without disconnecting native holders.
@@ -238,17 +262,18 @@ impl DynWinRtDelegate {
   /// toValue() result after the native event source has retained the delegate.
   #[napi]
   pub fn release(&mut self) {
-    self.0 = dynwinrt::WinRTValue::Null;
+    drop(self.0.replace(dynwinrt::WinRTValue::Null));
   }
 
   /// Get an independently owned value for passing the delegate to WinRT.
   #[napi]
   pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
-    if matches!(self.0, dynwinrt::WinRTValue::Null) {
+    let value = self.0.borrow();
+    if matches!(*value, dynwinrt::WinRTValue::Null) {
       return Err(napi::Error::from_reason(
         "WinRT delegate owner has been released",
       ));
     }
-    Ok(DynWinRTValue::new(self.0.clone()))
+    Ok(DynWinRTValue::new(value.clone()))
   }
 }
