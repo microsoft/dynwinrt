@@ -114,7 +114,9 @@ const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-str
 before creating an isolated scope and composition domain. Request only the
 native capabilities the package needs. The base check covers registration,
 scalar conversion, activation and dispatch. `arrays` and `structs` cover
-forward registration and conversion. `implementations` checks interface plans
+forward registration and conversion. `uncounted-fill` checks `withoutFillCount()`
+when a trailing UInt32 output is data rather than a fill count.
+`implementations` checks interface plans
 and controllers without requiring subclass composition. `delegates` checks callable
 wrappers and identity; request `delegate-arrays` and `delegate-structs`
 separately for managed handoff. `composition` checks override plans and

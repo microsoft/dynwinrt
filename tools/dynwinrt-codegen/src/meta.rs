@@ -76,6 +76,8 @@ pub struct MethodMeta {
     /// independently of general result nullability. `IMapView.Split` uses this
     /// for its two optional map-view halves.
     pub contract_nullable_outputs: Vec<usize>,
+    /// The final explicit output counts the fill buffer but stays in the result tuple.
+    pub explicit_fill_count: bool,
 }
 
 impl MethodMeta {
@@ -2914,7 +2916,20 @@ fn parse_interface_methods(
         let collection_inputs = collection_input_roles(namespace, def.name(), &raw_name);
         let contract_nullable_outputs =
             collection_nullable_output_indices(namespace, def.name(), &raw_name);
+        // The SDK declares bytesWritten as an ordinary out rather than a retval.
+        // https://learn.microsoft.com/uwp/api/windows.networking.xboxlive.xboxlivedeviceaddress.getsnapshotasbytes
+        let explicit_fill_count = iid.eq_ignore_ascii_case("f5bbd279-3c86-4b57-a31a-b9462408fd01")
+            && vtable_index == 10
+            && raw_name == "GetSnapshotAsBytes"
+            && sig.flags == windows_metadata::MethodCallAttributes::HASTHIS
+            && return_type.is_none()
+            && matches!(sig.types.as_slice(), [windows_metadata::Type::Array(element), windows_metadata::Type::U32] if **element == windows_metadata::Type::U8)
+            && param_defs.len() == 2
+            && param_defs
+                .iter()
+                .all(|p| p.flags() == windows_metadata::ParamAttributes::Out);
         let mut method_meta = MethodMeta {
+            explicit_fill_count,
             name: method_name.clone(),
             vtable_index,
             params,
@@ -6701,6 +6716,64 @@ mod iface_tests {
             .copy_from_slice(&0x0000u16.to_le_bytes());
         let class_err = crate::win32_metadata::validate_winmd_bytes(&bad_class).unwrap_err();
         assert!(class_err.contains("InterfaceImpl.Class"), "{class_err}");
+    }
+
+    #[test]
+    fn sdk_void_fills_with_u32_outputs_have_a_reviewed_count_contract() {
+        use windows_metadata::{ParamAttributes, Type};
+        let session = super::MetadataSession::try_open(&crate::test_metadata::windows_winmd())
+            .unwrap()
+            .unwrap();
+        let mut matches = Vec::new();
+        for def in session.index().all() {
+            if !def
+                .flags()
+                .contains(windows_metadata::TypeAttributes::Interface)
+            {
+                continue;
+            }
+            let generics: Vec<_> = def
+                .generic_params()
+                .enumerate()
+                .map(|(i, _)| Type::Generic(i as u16))
+                .collect();
+            for method in def.methods() {
+                let sig = method.signature(&generics);
+                if sig.return_type != Type::Void {
+                    continue;
+                }
+                let outputs: Vec<_> = method
+                    .params()
+                    .filter(|p| p.sequence() > 0)
+                    .zip(&sig.types)
+                    .filter(|(p, _)| p.flags().contains(ParamAttributes::Out))
+                    .map(|(_, t)| t)
+                    .collect();
+                if outputs.iter().any(|t| matches!(t, Type::Array(_)))
+                    && outputs.contains(&&Type::U32)
+                {
+                    let iface = super::parse_interface(session.ctx(), def.namespace(), def.name())
+                        .unwrap()
+                        .unwrap();
+                    let parsed = iface
+                        .methods
+                        .iter()
+                        .find(|m| m.raw_name == method.name())
+                        .unwrap();
+                    matches.push((
+                        format!("{}.{}.{}", def.namespace(), def.name(), method.name()),
+                        parsed.explicit_fill_count,
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            matches,
+            [(
+                "Windows.Networking.XboxLive.IXboxLiveDeviceAddress.GetSnapshotAsBytes".to_string(),
+                true
+            )]
+        );
     }
 
     #[test]

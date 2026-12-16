@@ -1582,7 +1582,6 @@ where
     let mut out_slots = OutStorage::with_len(out_count);
     let mut out_args = OutArgStorage::with_len(out_count);
 
-    let mut has_fill_array = false;
     let mut has_excep_info_out = false;
     let mut extra_ffi_slots = 0usize;
 
@@ -1615,7 +1614,6 @@ where
                 continue;
             }
             slots[p.value_index] = if p.is_fill_array() {
-                has_fill_array = true;
                 extra_ffi_slots += 1;
                 if !p.typ.is_array() {
                     return Err(windows_core::Error::new(
@@ -2424,22 +2422,6 @@ where
         return Err(error);
     }
 
-    // Counted FillArray methods (for example GetMany) carry the actual count
-    // as their UInt32 retval. Other FillArray methods write the full capacity.
-    let fill_array_actual_count = if !has_fill_array {
-        None
-    } else {
-        parameters
-            .iter()
-            .rev()
-            .find(|param| param.is_out() && !param.is_fill_array())
-            .filter(|param| param.typ.is_u32())
-            .and_then(|param| match slots[param.value_index] {
-                OutSlot::Scalar(AbiValue::U32(value)) => Some(value),
-                _ => None,
-            })
-    };
-
     // Phase 4: Extract results
     let mut single_result: Option<NativeCallValue> = None;
     let mut result_values: Vec<NativeCallValue> = if output_mode == OutputMode::Single {
@@ -2477,9 +2459,22 @@ where
                     push_result(NativeCallValue::WinRt(WinRTValue::Null));
                 }
                 OutSlot::FillArray(mut slot) => {
-                    let length = fill_array_actual_count
-                        .map(|count| count.min(slot.capacity))
-                        .unwrap_or(slot.capacity) as usize;
+                    let length = match p.fill_count_output {
+                        Some(index) => match slots[index] {
+                            OutSlot::Scalar(AbiValue::U32(count)) => count.min(slot.capacity),
+                            _ => unreachable!("planned FillArray count must be a trailing UInt32"),
+                        },
+                        None => slot.capacity,
+                    } as usize;
+                    // The entire allocation was zeroed before dispatch. A callee
+                    // may initialize managed entries beyond the visible prefix.
+                    unsafe {
+                        crate::array::release_cotaskmem_elements(
+                            &slot.element_type,
+                            slot.buffer_ptr.cast(),
+                            length..slot.capacity as usize,
+                        );
+                    }
                     let ptr = slot.buffer_ptr as *mut c_void;
                     slot.buffer_ptr = std::ptr::null_mut();
                     push_result(NativeCallValue::WinRt(WinRTValue::Array(

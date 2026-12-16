@@ -337,15 +337,30 @@ pub(crate) fn get_in_params(method: &MethodMeta) -> Vec<&crate::meta::ParamMeta>
         .collect()
 }
 
-/// WinRT FillArray methods encode the number of filled items as a UInt32
-/// retval. The FillArray ABI already carries that value in its actual-count
-/// pointer, so it must not be registered as a second out parameter.
+/// A UInt32 retval on a FillArray method is the final ABI output. Use it
+/// to trim the projected array instead of exposing a separate result.
 pub(crate) fn fill_array_uses_retval_count(method: &MethodMeta) -> bool {
     method
         .params
         .iter()
         .any(|param| param.direction == ParamDirection::OutFill)
         && matches!(method.return_type, Some(TypeMeta::U32))
+}
+
+/// Disambiguate ordinary UInt32 outputs from the legacy GetMany convention.
+pub(crate) fn needs_uncounted_fill(method: &MethodMeta) -> bool {
+    // Older runtimes searched backwards across fills and inputs, so even a
+    // leading UInt32 output needs the capability gate on regenerated clients.
+    method.return_type.is_none()
+        && !method.explicit_fill_count
+        && method
+            .params
+            .iter()
+            .any(|p| p.direction == ParamDirection::OutFill)
+        && method
+            .params
+            .iter()
+            .any(|p| p.direction == ParamDirection::Out && matches!(p.typ, TypeMeta::U32))
 }
 
 pub(crate) fn method_abi_output_count(method: &MethodMeta) -> usize {

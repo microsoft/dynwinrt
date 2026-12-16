@@ -1165,7 +1165,7 @@ pub(crate) fn generate_class_with_plan<'a>(
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &body));
     if input_contract == CollectionInputContract::ResourceDictionary {
         out.push_str(&format!(
             "from dynwinrt import to_winrt_object as {}\n\

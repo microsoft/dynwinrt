@@ -46,6 +46,12 @@ impl DynWinRTMethodSig {
     DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
   }
 
+  /// Keep the full FillArray when a trailing UInt32 output is not a count.
+  #[napi]
+  pub fn without_fill_count(&self) -> DynWinRTMethodSig {
+    DynWinRTMethodSig(self.0.clone().without_fill_count())
+  }
+
   /// Bind a private MethodHandle directly to vtable `vtableIndex` from this
   /// signature without modifying the global IID interface registry.
   #[napi]

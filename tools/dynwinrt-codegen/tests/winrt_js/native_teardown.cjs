@@ -212,6 +212,94 @@ const scenarios = {
       factory.release();
     }
   },
+  forwardOrder() {
+    let inputs;
+    let written;
+    const bytes = Buffer.from('4142430000000000', 'hex');
+    const { WinGuid, DynWinRtMethodSig, DynWinRtInterfacePlan, DynWinRtImplementation } = runtime;
+    const address = Type.interface(WinGuid.parse('f5bbd279-3c86-4b57-a31a-b9462408fd01'));
+    const device = Type.runtimeClass('Windows.Networking.XboxLive.XboxLiveDeviceAddress', address);
+    const token = Type.structType('Windows.Foundation.EventRegistrationToken', [Type.i64()]);
+    const event = Type.parameterized(WinGuid.parse('9de1c534-6ae1-11e0-84e1-18a905bcc53f'), [device, Type.object()]);
+    const access = Type.enumType('Windows.Networking.XboxLive.XboxLiveNetworkAccessKind', ['Open', 'Moderate', 'Strict'], [0, 1, 2]);
+    const sig = () => new DynWinRtMethodSig();
+    const methods = [
+      ['add_SnapshotChanged', sig().addIn(event).addOut(token)],
+      ['remove_SnapshotChanged', sig().addIn(token)],
+      ['GetSnapshotAsBase64', sig().addOut(Type.hstring())],
+      ['GetSnapshotAsBuffer', sig().addOut(Type.interface(WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')))],
+      ['GetSnapshotAsBytes', sig().addOutFill(Type.arrayType(Type.u8())).addOut(Type.u32())],
+      ['Compare', sig().addIn(device).addOut(Type.i32())],
+      ['get_IsValid', sig().addOut(Type.boolType())],
+      ['get_IsLocal', sig().addOut(Type.boolType())],
+      ['get_NetworkAccessKind', sig().addOut(access)],
+    ].map(([name, signature], i) => ({ name, signature, vtableIndex: i + 6 }));
+    const plan = DynWinRtInterfacePlan.create('Windows.Networking.XboxLive.IXboxLiveDeviceAddress', address, methods);
+    const host = DynWinRtImplementation.create([plan], (_, slot, args) => {
+      assert.equal(slot, 10);
+      assert.equal(args[0].toNumber(), 8);
+      return [ArrayHandle.fromUint8Array(bytes).toValue(), Value.u32(written)];
+    });
+    const sdk = g.XboxLiveDeviceAddress._fromNative(host.toValue());
+    function stamped(capacity, seq) {
+      assert.equal(capacity, 3);
+      return { stamp: seq, items: [7, 8, 9] };
+    }
+    const owner = g.IOrder.implement({
+      flagged: stamped,
+      trailing: stamped,
+      getSnapshotAsBytes(capacity) {
+        assert.equal(capacity, 8);
+        return { buffer: bytes, bytesWritten: written };
+      },
+      actual(capacity, seq) {
+        assert.equal(capacity, 3);
+        return { items: inputs, result: seq };
+      },
+      mixed(seq, values) {
+        assert.deepEqual([seq, values], [-17, [3, 5]]);
+        return { label: 'first', items: [5, 3], result: true };
+      },
+      fill(capacity, seq) {
+        assert.deepEqual([capacity, seq], [3, 41]);
+        return { stamp: 79, items: [41, 42, 99], result: 2 };
+      },
+    });
+    const view = owner.value;
+    const raw = view._obj;
+    try {
+      for (written of [3, 0]) {
+        assert.deepEqual(sdk.getSnapshotAsBytes(Buffer.alloc(8)), [bytes.subarray(0, written), written]);
+        assert.deepEqual(view.getSnapshotAsBytes(Buffer.alloc(8)), [bytes, written]);
+      }
+      assert.deepEqual(view.mixed(-17, [3, 5]), ['first', [5, 3], true]);
+      assert.deepEqual(view.fill([0, 0, 0], 41), [79, [41, 42]]);
+      for (const count of [0, 1]) {
+        assert.deepEqual(view.flagged([0, 0, 0], count), [count, [7, 8, 9]]);
+        assert.deepEqual(view.trailing([0, 0, 0], count), [[7, 8, 9], count]);
+        const children = Array.from({ length: 3 }, () => g.IStringable.implement({ toString: () => 'item' }));
+        inputs = children.map(child => child.toValue());
+        try {
+          const visible = view.actual([null, null, null], count);
+          assert.equal(visible.length, count);
+          visible.forEach((item, i) => {
+            assert.ok(sameWinrtObject(item, inputs[i]));
+            item.release();
+          });
+        } finally {
+          inputs.forEach(value => value.release());
+          children.forEach(child => child.release());
+        }
+        assert.deepEqual(children.map(child => child.isClosed), [true, true, true]);
+      }
+    } finally {
+      releaseProjected(sdk);
+      host.release();
+      owner.dispose();
+    }
+    assert.ok(host.isClosed);
+    released(raw);
+  },
   reverseOutputs() {
     const box = callerBox('u32', 9);
     const uri = g.Uri.createUri('https://example.com/');

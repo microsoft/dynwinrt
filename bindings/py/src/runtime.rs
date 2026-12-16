@@ -2441,6 +2441,11 @@ impl DynWinRTMethodSig {
         DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
     }
 
+    /// Keep the full FillArray when a trailing UInt32 output is not a count.
+    fn without_fill_count(&self) -> DynWinRTMethodSig {
+        DynWinRTMethodSig(self.0.clone().without_fill_count())
+    }
+
     /// Bind a private `DynWinRTMethodHandle` directly to vtable `vtable_index`
     /// without consulting or mutating the global IID registration table.
     fn _bind_slot(&self, vtable_index: usize) -> PyResult<DynWinRTMethodHandle> {

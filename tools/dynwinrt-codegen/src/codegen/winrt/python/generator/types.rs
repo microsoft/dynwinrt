@@ -953,7 +953,7 @@ pub fn generate_interface(context: &PythonProjectionContext, iface: &InterfaceMe
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &body));
     out.push_str(&format_filtered_from_import(
         "typing",
         &["Protocol".into(), "TypedDict".into()],
@@ -1111,7 +1111,7 @@ fn generate_delegate(context: &PythonProjectionContext, iface: &InterfaceMeta) -
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &body));
     out.push_str(&format_filtered_from_import(
         "typing",
         &["Protocol".into(), "TypedDict".into()],

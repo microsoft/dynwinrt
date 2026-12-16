@@ -556,6 +556,132 @@ fn pass_receive_and_fill_arrays_preserve_element_ownership() {
 }
 
 #[test]
+fn uncounted_fill_keeps_leading_and_trailing_u32_data() {
+    let table = MetadataTable::new();
+    let array = table.array(&table.i32_type());
+    for trailing in [false, true] {
+        let mut sig = MethodSignature::new(&table);
+        if !trailing {
+            sig = sig.add_out(table.u32_type());
+        }
+        sig = sig.add_out_fill(array.clone()).add_in(table.i32_type());
+        if trailing {
+            sig = sig.add_out(table.u32_type());
+        }
+        let sig = sig.without_fill_count();
+        let element = table.i32_type();
+        let owner = create(
+            vec![definition(
+                &table,
+                "Test.IStamp",
+                IID_FIXTURE,
+                vec![sig.clone()],
+            )],
+            move |_, _, inputs| {
+                let [WinRTValue::U32(3), WinRTValue::I32(seq)] = inputs else {
+                    panic!("expected capacity followed by sequence");
+                };
+                let items = WinRTValue::Array(
+                    ArrayData::from_i32_slice(element.clone(), &[7, 8, 9]).unwrap(),
+                );
+                let stamp = WinRTValue::U32(*seq as u32);
+                Ok(if trailing {
+                    vec![items, stamp]
+                } else {
+                    vec![stamp, items]
+                })
+            },
+        );
+        let view = query(&owner, &IID_FIXTURE);
+        let method = sig.build(6);
+        for stamp in [0, 1] {
+            let buffer = ArrayData::from_i32_slice(table.i32_type(), &[0; 3]).unwrap();
+            let result = method
+                .call_dynamic(
+                    view.as_raw(),
+                    &[WinRTValue::Array(buffer), WinRTValue::I32(stamp)],
+                )
+                .unwrap();
+            assert!(matches!(result[trailing as usize], WinRTValue::U32(v) if v == stamp as u32));
+            assert_eq!(result[(!trailing) as usize].as_array().unwrap().len(), 3);
+        }
+    }
+}
+
+#[test]
+fn counted_fill_releases_hidden_managed_elements_before_returning() {
+    let table = MetadataTable::new();
+    let record = table.struct_type("Test.Managed", &[table.hstring(), table.object()]);
+    for element in [table.object(), table.hstring(), record] {
+        for count in [0, 1, 3, 4] {
+            let mut children = Vec::new();
+            let mut values = Vec::new();
+            for label in ["a", "b", "c"] {
+                if element.kind() == TypeKind::HString {
+                    values.push(WinRTValue::HString(label.into()));
+                    continue;
+                }
+                let child = create(vec![stringable_definition(&table)], move |_, _, _| {
+                    Ok(vec![WinRTValue::HString(label.into())])
+                });
+                let object = child.to_value().unwrap();
+                if matches!(element.kind(), TypeKind::Struct(_)) {
+                    let mut value = element.default_value();
+                    value.set_field_hstring(0, label.into()).unwrap();
+                    value
+                        .set_field_object(1, Some(&object.as_object().unwrap()))
+                        .unwrap();
+                    values.push(WinRTValue::Struct(value));
+                } else {
+                    values.push(object);
+                }
+                children.push(child);
+            }
+            let sig = MethodSignature::new(&table)
+                .add_out_fill(table.array(&element))
+                .add_out(table.u32_type());
+            let buffer = WinRTValue::Array(ArrayData::from_values(element.clone(), &values));
+            drop(values);
+            let pending = Mutex::new(Some(buffer.clone()));
+            let owner = create(
+                vec![definition(
+                    &table,
+                    "Test.IActual",
+                    IID_FIXTURE,
+                    vec![sig.clone()],
+                )],
+                move |_, _, _| {
+                    Ok(vec![
+                        pending.lock().unwrap().take().unwrap(),
+                        WinRTValue::U32(count),
+                    ])
+                },
+            );
+            let view = query(&owner, &IID_FIXTURE);
+            let result = sig
+                .build(6)
+                .call_dynamic(view.as_raw(), std::slice::from_ref(&buffer))
+                .unwrap();
+            let visible = count.min(3) as usize;
+            let items = result[0].as_array().unwrap();
+            assert_eq!(items.len(), visible);
+            assert!(matches!(result[1], WinRTValue::U32(n) if n == count));
+            assert_eq!(buffer.as_array().unwrap().len(), 3);
+            drop(buffer);
+            for (i, child) in children.iter_mut().enumerate() {
+                child.release();
+                assert_eq!(child.is_closed(), i >= visible);
+            }
+            if element.kind() == TypeKind::HString && visible > 0 {
+                assert!(matches!(items.get(0), WinRTValue::HString(s) if s == "a"));
+            }
+            drop(result);
+            assert!(children.iter().all(|child| child.is_closed()));
+        }
+    }
+}
+
+#[test]
 fn invalid_outputs_never_publish_partial_arrays() {
     let table = MetadataTable::new();
     let signature = MethodSignature::new(&table)
