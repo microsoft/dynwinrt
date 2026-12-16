@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(wrap_arg("f", &TypeMeta::F64), "DynWinRtValue.f64(f)");
         assert_eq!(
             wrap_arg("o", &TypeMeta::Object),
-            "__DWRT_REF__boxOwnedObject__(toWinrtObject, DynWinRtValue, o, _v => _v)"
+            "__DWRT_REF__$boxOwnedObject__(toWinrtObject, DynWinRtValue, o, _v => _v)"
         );
     }
 
@@ -324,7 +324,7 @@ mod tests {
                 iid: "dc102dcc-3be2-5414-8599-94b6e76ef39b".into(),
             })),
         };
-        let expected_cast = "((value) => value instanceof DynWinRtValue && value.isNull() ? value : value.cast(IID_ARG_Microsoft_UI_Xaml_Media_Geometry))(_unwrap(value))";
+        let expected_cast = "__DWRT_REF__$impl__.cast(DynWinRtValue, _unwrap(value), () => IID_ARG_Microsoft_UI_Xaml_Media_Geometry)";
 
         assert_eq!(
             wrap_arg("value", &geometry),
@@ -371,7 +371,7 @@ mod tests {
 
         assert!(
             wrap_arg("value", &reference(TypeMeta::String)).contains(
-                "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.hstring()); } finally { _p.release(); } })(DynWinRtValue.hstring(value))"
+                ".wrapRef(DynWinRtValue, value, value => DynWinRtValue.hstring(value), () => DynWinRtType.hstring())"
             )
         );
         assert!(
@@ -383,9 +383,7 @@ mod tests {
                     fields: vec![],
                 })
             )
-            .contains(
-                "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packPoint(value))"
-            )
+            .contains(".pack(_packPoint(value))")
         );
         assert!(
             wrap_arg(
@@ -463,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn get_in_params_filters_correctly() {
+    fn forward_signatures_preserve_abi_order_while_filtering_caller_inputs() {
         let m = MethodMeta {
             name: "Test".into(),
             vtable_index: 6,
@@ -483,8 +481,13 @@ mod tests {
                     typ: TypeMeta::Array(Box::new(TypeMeta::U8)),
                     direction: ParamDirection::OutFill,
                 },
+                ParamMeta {
+                    name: "d".into(),
+                    typ: TypeMeta::String,
+                    direction: ParamDirection::In,
+                },
             ],
-            return_type: None,
+            return_type: Some(TypeMeta::U32),
             is_property_getter: false,
             is_property_setter: false,
             is_event_add: false,
@@ -492,9 +495,38 @@ mod tests {
             ..Default::default()
         };
         let in_params = get_in_params(&m);
-        assert_eq!(in_params.len(), 2); // In + OutFill
-        assert_eq!(in_params[0].name, "a");
-        assert_eq!(in_params[1].name, "c");
+        assert_eq!(
+            in_params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "c", "d"]
+        );
+        assert_eq!(
+            build_method_sig(&m),
+            concat!(
+                "new DynWinRtMethodSig().addIn(DynWinRtType.i32()).addOut(DynWinRtType.i32())",
+                ".addOutFill(DynWinRtType.arrayType(DynWinRtType.u8()))",
+                ".addIn(DynWinRtType.hstring()).addOut(DynWinRtType.u32())"
+            )
+        );
+        assert_eq!(
+            py_build_method_sig(&m),
+            concat!(
+                "DynWinRTMethodSig().add_in(DynWinRTType.i32_type()).add_out(DynWinRTType.i32_type())",
+                ".add_out_fill(DynWinRTType.array_type(DynWinRTType.u8_type()))",
+                ".add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type())"
+            )
+        );
+
+        let mut uncounted = m;
+        uncounted.return_type = None;
+        uncounted.params[1].typ = TypeMeta::U32;
+        assert!(build_method_sig(&uncounted).ends_with(".withoutFillCount()"));
+        assert!(py_build_method_sig(&uncounted).ends_with(".without_fill_count()"));
+        uncounted.params[1..].rotate_left(1);
+        assert!(build_method_sig(&uncounted).ends_with(".withoutFillCount()"));
+        assert!(py_build_method_sig(&uncounted).ends_with(".without_fill_count()"));
     }
 
     #[test]
@@ -674,7 +706,7 @@ mod tests {
         let context = PythonProjectionContext::default();
         assert_eq!(
             py_convert_return("r", Some(&TypeMeta::String), false, &context),
-            "r.to_string()"
+            "_dynwinrt_string(r)"
         );
         assert_eq!(
             py_convert_return("r", Some(&TypeMeta::I32), false, &context),

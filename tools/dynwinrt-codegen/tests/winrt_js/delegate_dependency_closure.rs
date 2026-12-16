@@ -155,10 +155,10 @@ fn generated_interfaces_lazily_import_input_and_output_delegate_helpers() {
     }
 
     assert!(
-        js.contains("__get_projectOwnedDelegateArray")
+        js.contains("__rt.projectOwnedDelegateArray")
             && js.contains("__get_AsyncHandlerFromValue")
             && js.contains("__get_DataProviderHandlerFromValue")
-            && js.contains("__get_projectOwnedDelegate")
+            && js.contains("__rt.projectOwnedDelegate")
             && !js.contains(".asArray().toValues(), (__get_AsyncHandlerFromValue())")
             && !js.contains("new AsyncHandler")
             && !js.contains("__get_AsyncHandler()"),
@@ -261,7 +261,7 @@ fn generated_classes_lazily_import_output_delegate_helpers() {
         js.contains("require('./InputHandler.js')")
             && js.contains("require('./OutputHandler.js')")
             && js.contains("__get_OutputHandlerFromValue")
-            && js.contains("__get_projectOwnedDelegate"),
+            && js.contains("__rt.projectOwnedDelegate"),
         "{js}",
     );
     assert!(
@@ -542,7 +542,7 @@ fn generic_collections_of_delegates_project_callable_elements_and_values() {
     let vec_js = render_js::render(&vec_projected);
     let vec_dts = render_dts::render(&vec_projected);
     assert!(
-        vec_js.contains("__get_projectOwnedDelegate")
+        vec_js.contains("__rt.projectOwnedDelegate")
             && vec_js.contains("__get_AsyncHandlerFromValue"),
         "{vec_js}"
     );
@@ -566,7 +566,7 @@ fn generic_collections_of_delegates_project_callable_elements_and_values() {
     let map_js = render_js::render(&map_projected);
     let map_dts = render_dts::render(&map_projected);
     assert!(
-        map_js.contains("__get_projectOwnedDelegate")
+        map_js.contains("__rt.projectOwnedDelegate")
             && map_js.contains("__get_AsyncHandlerFromValue"),
         "{map_js}"
     );
@@ -1100,9 +1100,9 @@ fn parameterized_delegate_collection_inputs_handle_null_safely() {
     let consumer_js = render_js::render(&consumer_projected);
     let consumer_dts = render_dts::render(&consumer_projected);
     assert!(
-        consumer_js
-            .contains("items.map(_i => (_i == null ? DynWinRtValue.nullValue() : _unwrap(_i)))")
-            && !consumer_js.contains(&format!("require('./{notice_name}.js')"))
+        consumer_js.contains(
+            "items.map(_i => (_i == null ? _own(DynWinRtValue.nullValue()) : _unwrap(_i)))"
+        ) && !consumer_js.contains(&format!("require('./{notice_name}.js')"))
             && !consumer_js.contains("require('./ValueHandler.js')")
             && !consumer_js.contains(&format!("require('./{broken_name}.js')"))
             && !consumer_js.contains("require('./MissingHandler.js')"),

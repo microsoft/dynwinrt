@@ -3,7 +3,8 @@ from __future__ import annotations
 from ._runtime import (
     Iterator, Mapping, TYPE_CHECKING, WinGUID, DynWinRTType, DynWinRTMethodSig, DynWinRTValue,
     _UnsupportedInterfaceBase, _dynwinrt_make_slot_getter, _dynwinrt_make_lazy_getattr,
-    _dynwinrt_lazy_reg, _dynwinrt_collection_item, _property, _dynwinrt_symbol,
+    _dynwinrt_lazy_reg, _dynwinrt_collection_item, _property, _dynwinrt_string,
+    _dynwinrt_symbol,
 )
 from dynwinrt.dynwinrt import _WinRTMappingMixin
 
@@ -39,6 +40,9 @@ class IMapView_String_String(_WinRTMappingMixin, _UnsupportedInterfaceBase):
     _dynwinrt_interface_method = staticmethod(_m_IMapView_String_String)
     _dynwinrt_impl_error = "Windows.Foundation.Collections.IMapView_String_String cannot be implemented: generic interface implementations are not supported"
     _dynwinrt_map_dispatch = (IID_IMapView_String_String, '_obj')
+    @staticmethod
+    def _dynwinrt_collection_types():
+        return (DynWinRTType.hstring(), DynWinRTType.hstring())
     def _iter_pairs(self):
         return iter(_dynwinrt_symbol('i_iterable_i_key_value_pair_string_string', 'IIterable_IKeyValuePair_String_String')(self._obj))
 
@@ -48,7 +52,7 @@ class IMapView_String_String(_WinRTMappingMixin, _UnsupportedInterfaceBase):
         return (_s_IMapView_String_String[7] or _m_IMapView_String_String(7)).get_u32(self._obj)
 
     def lookup(self, key: str) -> str:
-        return (_s_IMapView_String_String[6] or _m_IMapView_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_string()
+        return _dynwinrt_string((_s_IMapView_String_String[6] or _m_IMapView_String_String(6)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]))
 
     def has_key(self, key: str) -> bool:
         return (_s_IMapView_String_String[8] or _m_IMapView_String_String(8)).invoke(self._obj, [_dynwinrt_collection_item(key, lambda item: DynWinRTValue.from_hstring(item), False, 'map key')]).to_bool()

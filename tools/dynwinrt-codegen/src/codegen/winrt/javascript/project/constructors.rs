@@ -10,7 +10,7 @@ use crate::meta::{ConstructorKind, ConstructorMeta, InterfaceMeta, MethodMeta, P
 use crate::types::TypeMeta;
 
 use super::*;
-use crate::codegen::winrt::javascript::signature::ref_marker;
+use crate::codegen::winrt::javascript::signature::{lifetime_marker, ref_marker};
 
 struct ConstructorCandidate {
     params: Vec<ProjectedParam>,
@@ -247,7 +247,7 @@ fn factory_candidate(
         let m_call = interface_method_call(&format!("_{}", factory.name), method.vtable_index);
         if public_params.is_empty() {
             format!(
-                "(overrides, dispatch) => {m_call}.invokeComposed({cls}.f_{factory_name}(), [], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch)",
+                "(overrides, dispatch) => {cls}.f_{factory_name}(__factory => {m_call}.invokeComposed(__factory, [], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch))",
                 factory_name = factory.name,
                 cls = class.name,
             )
@@ -268,7 +268,8 @@ fn factory_candidate(
                 .collect::<Vec<_>>()
                 .join(", ");
             format!(
-                "(overrides, dispatch) => {{ const _owned = []; const _own = v => (_owned.push(v), v); try {{ return {m_call}.invokeComposed({cls}.f_{factory_name}(), [{wrapped_args}], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch); }} finally {{ for (const _v of _owned) _v.release(); }} }}",
+                "(overrides, dispatch) => {cls}.f_{factory_name}(__factory => {with_owned}(_own => {m_call}.invokeComposed(__factory, [{wrapped_args}], {outer_idx}, {inner_output_index}, {instance_output_index}, {agile_expr}, overrides, dispatch)))",
+                with_owned = lifetime_marker("withOwnedInputs"),
                 factory_name = factory.name,
                 cls = class.name,
             )
@@ -458,19 +459,19 @@ fn constructor_dispatch(
     {
         format!(
             "v => {}(v, IID_{}, '{}')",
-            ref_marker("castProjectedValueOwned"),
+            lifetime_marker("castProjectedValueOwned"),
             di.name,
             class.name
         )
     } else {
         format!(
             "v => {}(v, '{}')",
-            ref_marker("trackProjectedValue"),
+            lifetime_marker("trackProjectedValue"),
             class.name
         )
     };
-    let compose_helper = ref_marker("composeWinRtSubclass");
-    let assert_no_overrides = ref_marker("assertNoNativeOverrides");
+    let compose_helper = lifetime_marker("composeWinRtSubclass");
+    let assert_no_overrides = lifetime_marker("assertNoNativeOverrides");
 
     let mut body = Vec::new();
     if has_composable && !has_public {
@@ -630,7 +631,7 @@ fn js_type_condition(index: usize, typ: &TypeMeta, has_boxable_peer: bool) -> Op
                 format!("Array.isArray({arg})")
             };
             if let Some(typed_array) = super::super::method::scalar_typed_array_name(inner) {
-                let is_typed = ref_marker("isTypedArray");
+                let is_typed = lifetime_marker("isTypedArray");
                 Some(format!(
                     "({is_typed}({arg}, '{typed_array}') || {arr_cond} || {arg} instanceof DynWinRtArray)"
                 ))
@@ -640,7 +641,7 @@ fn js_type_condition(index: usize, typ: &TypeMeta, has_boxable_peer: bool) -> Op
         }
         TypeMeta::Delegate { .. } => Some(format!("typeof {} === 'function'", arg)),
         typ if crate::codegen::winrt::is_ibuffer_type(typ) => {
-            let is_typed = ref_marker("isTypedArray");
+            let is_typed = lifetime_marker("isTypedArray");
             Some(format!(
                 "({is_typed}({arg}, 'Uint8Array') || _canCast({arg}, WinGuid.parse('{}')))",
                 crate::codegen::winrt::IBUFFER_IID
@@ -782,13 +783,13 @@ mod tests {
         let i32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::I32)), false)
             .expect("i32 array predicate");
         assert!(
-            i32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Int32Array')"),
+            i32_arr.contains("__DWRT_REF__$isTypedArray__(args[0], 'Int32Array')"),
             "{i32_arr}"
         );
         let f32_arr = js_type_condition(0, &TypeMeta::Array(Box::new(TypeMeta::F32)), false)
             .expect("f32 array predicate");
         assert!(
-            f32_arr.contains("__DWRT_REF__isTypedArray__(args[0], 'Float32Array')"),
+            f32_arr.contains("__DWRT_REF__$isTypedArray__(args[0], 'Float32Array')"),
             "{f32_arr}"
         );
         assert_ne!(i32_arr, f32_arr);

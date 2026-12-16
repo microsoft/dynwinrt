@@ -163,23 +163,8 @@ fn js_implementation_helpers_are_deduplicated_and_within_size_budget() {
     );
 
     let lifetime_js = fs::read_to_string(out.join("lifetime.js")).unwrap();
-    for helper in [
-        "function implementationCheck(",
-        "function implementationField(",
-        "function implementationArray(",
-        "function implementationReference(",
-        "function implementationSync(",
-        "function implementationHandler(",
-        "function implementationCallable(",
-        "function createImplementationDescriptor(",
-        "function implementInterface(",
-        "function fromImplementationOwner(",
-    ] {
-        assert!(
-            lifetime_js.contains(helper),
-            "missing {helper} in lifetime.js"
-        );
-    }
+    assert!(lifetime_js.contains("exports.impl = support.impl;"));
+    assert!(lifetime_js.len() < 4096);
 
     let mut supported_bytes = 0usize;
     let mut unsupported_bytes = 0usize;
@@ -192,13 +177,12 @@ fn js_implementation_helpers_are_deduplicated_and_within_size_budget() {
             !js.contains("function __implementation"),
             "{name}.js must not emit inline implementation helpers:\n{js}"
         );
-        // Single shared `impl` getter instead of per-helper boilerplate.
         assert!(
-            js.contains("const __get_impl = () => __load_lifetime().impl;"),
+            js.contains("const __rt = require('../../lifetime.js');"),
             "{name}.js:\n{js}"
         );
         assert!(js.contains("__impl.handler("), "{name}.js:\n{js}");
-        assert!(js.contains("(__get_impl()).implement("), "{name}.js:\n{js}");
+        assert!(js.contains("__rt.impl.implement("), "{name}.js:\n{js}");
     }
 
     for i in 0..10 {
@@ -293,6 +277,7 @@ try {
   Module._load = origLoad;
 }
 "#;
+    crate::mock_winrt_support(&out.join("node_modules/@microsoft/dynwinrt"), false);
     let node_out = Command::new("node")
         .args(["-e", node_check])
         .arg(&out)

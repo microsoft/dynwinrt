@@ -9,7 +9,9 @@ use crate::codegen::winrt::shared::imports::ireference_inner_type;
 use crate::types::TypeMeta;
 
 use super::JavaScriptProjectionContext;
-use super::signature::{normalize_unsigned_flags, ref_marker, wrap_arg};
+use super::signature::{
+    contains_com_storage, normalize_unsigned_flags, ref_marker, wrap_owned_arg,
+};
 
 pub(crate) fn struct_pack_expr(context: &JavaScriptProjectionContext, name: &str) -> String {
     if context.has_standalone_struct(name) {
@@ -24,6 +26,37 @@ pub(crate) fn struct_unpack_expr(context: &JavaScriptProjectionContext, name: &s
         ref_marker(&format!("unpack{name}"))
     } else {
         format!("_unpack{name}")
+    }
+}
+
+pub(super) fn is_managed_struct(typ: &TypeMeta) -> bool {
+    matches!(typ, TypeMeta::Struct { .. }) && contains_com_storage(typ)
+}
+
+pub(super) fn managed_read(
+    context: &JavaScriptProjectionContext,
+    typ: &TypeMeta,
+) -> Option<String> {
+    match typ {
+        TypeMeta::Struct { name, .. } if contains_com_storage(typ) => {
+            Some(format!("{}(v, own)", struct_unpack_expr(context, name)))
+        }
+        TypeMeta::Parameterized {
+            namespace,
+            name,
+            piid,
+            args,
+        } if ireference_inner_type(typ).is_some_and(is_managed_struct) => {
+            let wrapper =
+                ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
+            Some(super::signature::unwrap_nullable_reference_return(
+                "v",
+                &wrapper,
+                false,
+                Some("own"),
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -87,7 +120,7 @@ pub(crate) fn struct_field_getter(
     typ: &TypeMeta,
     index: usize,
 ) -> String {
-    if ireference_inner_type(typ).is_some() {
+    if let Some(inner) = ireference_inner_type(typ) {
         let TypeMeta::Parameterized {
             namespace,
             name,
@@ -99,9 +132,11 @@ pub(crate) fn struct_field_getter(
         };
         let wrapper =
             ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
-        let release = ref_marker("releaseProjected");
-        return format!(
-            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return _ref.value; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
+        return super::signature::unwrap_nullable_reference_return(
+            &format!("s.getObject({index})"),
+            &wrapper,
+            true,
+            is_managed_struct(inner).then_some("_own"),
         );
     }
 
@@ -123,11 +158,16 @@ pub(crate) fn struct_field_getter(
         TypeMeta::Struct { name, .. } if name == "HResult" => format!("s.getI32({})", index),
         TypeMeta::Struct { name, .. } => {
             let unpack = struct_unpack_expr(context, name);
+            let parent = if contains_com_storage(typ) {
+                ", _own"
+            } else {
+                ""
+            };
             format!(
-                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return {unpack}(_nv); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
+                "(() => {{ const _ns = s.getStruct({index}); try {{ const _nv = _ns.toValue(); try {{ return {unpack}(_nv{parent}); }} finally {{ _nv.release(); }} }} finally {{ _ns.release(); }} }})()"
             )
         }
-        _ => format!("s.getObject({})", index), // IReference<T> etc.
+        _ => format!("_own(s.getObject({index}))"),
     }
 }
 
@@ -139,10 +179,9 @@ pub(crate) fn struct_field_setter(
     value_expr: &str,
 ) -> String {
     if ireference_inner_type(typ).is_some() {
+        let wrapped = wrap_owned_arg(context, value_expr, typ, "_own");
         return format!(
-            "s.setObject({}, {})",
-            index,
-            wrap_arg(context, value_expr, typ)
+            "{{ const _owned = []; const _own = (w) => (_owned.push(w), w); try {{ s.setObject({index}, {wrapped}); }} finally {{ for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }} }}"
         );
     }
 

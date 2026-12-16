@@ -210,7 +210,7 @@ fn newly_dispatched_methods_end_with_their_guard_free_legacy_tier() {
             "load_async",
             "items",
             "_load_async_12",
-            "_dynwinrt_vector(items",
+            "_dynwinrt_vector_view(items",
         ),
     ] {
         let body = member_body(wrapper, name);
@@ -616,7 +616,9 @@ fn real_classes_project_overloads_under_documented_clr_names() {
         "the canonical implementation should be defined once:\n{runtime}"
     );
     assert!(
-        runtime.contains("return (_s_INumberFormatter2[6] or _m_INumberFormatter2(6))"),
+        runtime.contains(
+            "return _dynwinrt_string((_s_INumberFormatter2[6] or _m_INumberFormatter2(6))"
+        ),
         "{runtime}"
     );
 }

@@ -214,12 +214,23 @@ fn snapshot_uri_class() {
     assert!(uri_js.contains("_mIUriRuntimeClass(19).getI32(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClass(11).getString(this._obj)"));
     assert!(uri_js.contains("_mIUriRuntimeClassWithAbsoluteCanonicalUri(6).getStringOnIid(this._obj, IID_IUriRuntimeClassWithAbsoluteCanonicalUri)"));
-    assert!(uri_js.contains("Uri._fromNativeExact(_mIUriRuntimeClassFactory(6).invokeHstring(Uri.f_IUriRuntimeClassFactory(), uri))"));
+    assert!(uri_js.contains("Uri._fromNativeExact(Uri.f_IUriRuntimeClassFactory(__factory => _mIUriRuntimeClassFactory(6).invokeHstring(__factory, uri)))"));
     assert!(uri_js.contains(
-        "_mIUriEscapeStatics(7).invokeHstringToString(Uri.s_IUriEscapeStatics(), toEscape)"
+        "Uri.s_IUriEscapeStatics(__factory => _mIUriEscapeStatics(7).invokeHstringToString(__factory, toEscape))"
     ));
-    assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? DynWinRtValue.nullValue() : pUri instanceof Uri ? pUri._obj :"));
+    assert!(uri_js.contains("_mIUriRuntimeClass(21).invokeObjToBool(this._obj, (pUri == null ? _own(DynWinRtValue.nullValue()) : pUri instanceof Uri ? pUri._obj :"));
     assert!(uri_js.contains("(__get_WwwFormUrlDecoder())._fromNativeExact(v)"));
+
+    let mut capabilities = javascript::lifetime::SupportCapabilities::default();
+    for (name, js) in &generated {
+        if name.ends_with(".js") {
+            capabilities.include_module(js);
+        }
+    }
+    generated.insert(
+        "lifetime.js".into(),
+        capabilities.shim(javascript::JavaScriptModuleFormat::Cjs),
+    );
 
     // Compare against snapshots
     let snapshot_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/snapshots/uri");
@@ -625,8 +636,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         dw_code
     );
     assert!(
-        dw_code.contains("__get_awaitAbortableAsync"),
-        "Expected `__get_awaitAbortableAsync` helper call in DataWriter.js"
+        dw_code.contains("__rt.awaitAbortableAsync"),
+        "Expected `__rt.awaitAbortableAsync` helper call in DataWriter.js"
     );
     let lifetime_js = dynwinrt_codegen::codegen::winrt::javascript::lifetime::LIFETIME_MODULE_JS;
     assert!(
@@ -708,8 +719,8 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
         "Expected `getStringAsync(uri, signal)` in HttpClient.js"
     );
     assert!(
-        hc_code.contains("__get_createProgressAsync"),
-        "Expected `__get_createProgressAsync` helper call in HttpClient.js"
+        hc_code.contains("__rt.createProgressAsync"),
+        "Expected `__rt.createProgressAsync` helper call in HttpClient.js"
     );
     assert!(
         lifetime_js.contains("cancel(options) {"),
@@ -909,7 +920,7 @@ fn ts_async_methods_emit_abort_signal_scaffolding() {
     );
     let uri_code = render_js::render(&uri_projected);
     assert!(
-        uri_code.contains("toString() { const _v = IStringable.from(this._obj); try { return _v.toString(); } finally { (__get_releaseProjected())(_v); } }"),
+        uri_code.contains("toString() { const _v = IStringable.from(this._obj); try { return _v.toString(); } finally { __rt.releaseProjected(_v); } }"),
         "Expected auto-generated toString() with deterministic release in Uri.js:\n{uri_code}"
     );
     assert!(

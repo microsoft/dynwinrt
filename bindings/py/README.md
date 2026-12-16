@@ -21,6 +21,11 @@ packages call `dynwinrt._require_runtime_contract(...)` against the runtime's
 exported `RUNTIME_ABI_VERSION` and `RUNTIME_CAPABILITIES` so incompatible
 runtime or capability mismatches fail fast. The runtime wheel includes
 `__init__.pyi` and `py.typed` for static type checking.
+The ABI 1 capability `projection-support-v1` identifies wheels with
+the private `dynwinrt._projection_v1` helpers and matching native support.
+Newly generated WinRT packages require this capability before importing the helpers and
+call `bind_package(__package__)` once in their `_runtime` module. Existing
+packages with embedded helpers do not require this capability.
 Generated Python packages still record the exact `generator_version` producer
 stamp in `.dynwinrt-generator.json`.
 Upgrades, downgrades, and legacy unstamped output require manually cleaning
@@ -153,6 +158,10 @@ runtime wrappers remain private.
 Regenerated bindings no longer block inside async methods. Existing code that
 expects an immediate result must use `await operation` or `operation.wait()`.
 
+Until a result is cached, await the operation on the loop that first awaited
+it. Awaiting from another loop raises `RuntimeError` without cancelling the
+original operation.
+
 `asyncio` task cancellation (including `task.cancel()`, `asyncio.wait_for()`,
 and `asyncio.timeout()`) immediately disables Python progress delivery, calls
 `IAsyncInfo.Cancel()` synchronously on the event-loop thread, and awaits the
@@ -201,11 +210,33 @@ and iterators work with `iter()` and `next()`. Mutable vectors support indexing,
 slicing, assignment, insertion, and deletion; mutable maps support standard
 mapping assignment and deletion.
 
+Maps with string keys or values and vectors of strings preserve unpaired UTF-16
+surrogates, including in pair properties and `get_many()` results. A lone
+surrogate and the replacement character `U+FFFD` remain distinct in copies
+and comparisons. Regenerate wrappers that call `.to_string()` for projected
+string results and upgrade the Python runtime together.
+The low-level `DynWinRTValue.to_string()` still replaces unpaired surrogates.
+String iterators returned by `first()` preserve these elements too. Vector
+slice edits prepare and convert the complete replacement before one
+`ReplaceAll` call, so a Python conversion error leaves the vector unchanged.
+
 Bulk writes use the same checked inputs as item assignment: `update()` accepts
 mappings or iterables of key/value pairs, plus keyword entries for string-keyed
-maps; `extend()` and `+=` accept iterables of valid vector inputs. They do not
+maps. `update()` snapshots a map or live mapping view backed by the destination's
+native object before writing, including through `object_value_view()`. Native
+`IMapView` sources are also snapshotted because they can be invalidated by
+writes even with a different COM identity. Other iterables stream unless the
+destination requires non-null preflight.
+`extend()` and `+=` accept iterables of valid vector inputs. They do not
 change the types returned by reads. `extend()` returns `None`, and `+=` returns
 the same wrapper.
+
+Regenerated `IIterable<T>` inputs reuse a compatible native interface or
+copy elements (keys for mappings) into a read-only view. Passing a WinRT
+iterator such as `vector.first()` consumes only its remaining items, preserving
+native strings without decoding them through Python. Mutable `IVector<T>`
+inputs retain the native identity of wrapped vectors and reject read-only
+views rather than mutating a temporary copy.
 
 If metadata already exposes a native member with a helper's Python name, that
 native method, property or compatibility alias keeps its existing meaning.
@@ -745,7 +776,9 @@ remain intact. Boxed values map to Python values:
   raise `OverflowError` if the result exceeds signed 64-bit ticks; because
   CPython's `datetime` accepts `timedelta` subclasses directly, use
   `WinRTDateTime.from_datetime(dt) ± ts` (or `.universal_time`/`.duration`
-  ticks) for exact 100ns arithmetic with a plain `datetime`. Unrelated
+  ticks) for exact 100ns arithmetic with a plain `datetime`. Adding or
+  subtracting a span keeps the `WinRTDateTime` subclass even at whole
+  microseconds, so subsequent operations retain 100ns precision. Unrelated
   third-party sibling subclasses of `datetime`/`timedelta` placed on the
   left-hand side of a comparison use CPython's inherited microsecond comparison
   without delegating to `WinRTDateTime`/`WinRTTimeSpan`;
@@ -839,6 +872,9 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
   `ObjectValueView`, a `Mapping`. Releasing the underlying generated wrapper
   makes native reads and writes through the view raise the usual released-object
   error; a live WinRT null entry still reads as `None`.
+- Iterating `view.items()` or `view.values()` converts each value directly
+  from its map entry without looking up the key again. Membership in
+  `view.items()` looks up the exact key supplied by the caller.
 - Reads return `None` for WinRT null, a runtime object that is not a box as
   its `DynWinRTValue`, and `unbox_object(value, preserve_type=preserve_type)`
   for a box. Where `unbox_object` raises for a box without a Python form, the
@@ -851,6 +887,11 @@ sender. The returned view keeps `.raw is sender`; null entries still read as
 - Writes store `to_winrt_object(value)` and raise its errors unchanged: a
   plain `int` boxes as `Int32` only, and an empty or mixed list needs a typed
   array or an explicit `property_type`.
+- `view.update(other_view)` and `view.update(other_view.items())` copy the
+  original native boxes, including through a `MappingProxyType` over the view.
+  This preserves box identity and strings that cannot round-trip through
+  Python unboxing. Custom item views and transforming mappings supply their
+  own entries. Keyword arguments still use normal write conversion.
 - `view.raw` is the generated map, which keeps returning native
   `DynWinRTValue` objects. Use it to keep a box's COM identity: with
   `preserve_type=True`, a value that is read and written back keeps its

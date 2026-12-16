@@ -913,20 +913,20 @@ pub(crate) fn py_dynwinrt_type(typ: &TypeMeta) -> String {
 pub(crate) fn py_build_method_sig(method: &MethodMeta) -> String {
     let mut parts = Vec::new();
 
+    // Registration describes ABI slots, not the filtered list of caller arguments.
     for param in &method.params {
-        if param.direction == ParamDirection::In {
-            parts.push(format!(".add_in({})", py_dynwinrt_type(&param.typ)));
-        }
-    }
-    for param in &method.params {
-        if param.direction == ParamDirection::Out {
-            parts.push(format!(".add_out({})", py_dynwinrt_type(&param.typ)));
-        } else if param.direction == ParamDirection::OutFill {
-            parts.push(format!(".add_out_fill({})", py_dynwinrt_type(&param.typ)));
-        }
+        let add = match param.direction {
+            ParamDirection::In => "add_in",
+            ParamDirection::Out => "add_out",
+            ParamDirection::OutFill => "add_out_fill",
+        };
+        parts.push(format!(".{add}({})", py_dynwinrt_type(&param.typ)));
     }
     if let Some(ref return_type) = method.return_type {
         parts.push(format!(".add_out({})", py_dynwinrt_type(return_type)));
+    }
+    if crate::codegen::winrt::shared::imports::needs_uncounted_fill(method) {
+        parts.push(".without_fill_count()".into());
     }
 
     if parts.is_empty() {
@@ -1187,6 +1187,17 @@ fn py_wrap_collection(
                 _ => return None,
             }
         };
+        if kind == CollectionKind::Mapping {
+            return Some(format!(
+                "_dynwinrt_map_view({}, lambda item: {}, lambda item: {}, {}, {}, {}.iid())",
+                name,
+                py_wrap_collection_item("item", key, CollectionInputRole::Key, context),
+                py_wrap_collection_item("item", value, CollectionInputRole::Value, context),
+                py_dynwinrt_type(key),
+                py_dynwinrt_type(value),
+                py_dynwinrt_type(typ),
+            ));
+        }
         return Some(format!(
             "_dynwinrt_map({}, lambda item: {}, lambda item: {}, {}, {})",
             name,
@@ -1196,10 +1207,17 @@ fn py_wrap_collection(
             py_dynwinrt_type(value)
         ));
     }
-    if matches!(
-        kind,
-        CollectionKind::Iterable | CollectionKind::Sequence | CollectionKind::MutableSequence
-    ) {
+    if matches!(kind, CollectionKind::Sequence | CollectionKind::Iterable) {
+        let element = args.first()?;
+        return Some(format!(
+            "_dynwinrt_vector_view({}, lambda item: {}, {}, {}.iid())",
+            name,
+            py_wrap_collection_item("item", element, CollectionInputRole::Element, context),
+            py_dynwinrt_type(element),
+            py_dynwinrt_type(typ),
+        ));
+    }
+    if kind == CollectionKind::MutableSequence {
         let element = args.first()?;
         return Some(format!(
             "_dynwinrt_vector({}, lambda item: {}, {})",
@@ -1267,8 +1285,11 @@ pub(crate) fn py_type_guard(
             )
         ),
         TypeMeta::Enum { .. } => py_exact_int_guard(name),
+        TypeMeta::Array(inner) if matches!(inner.as_ref(), TypeMeta::U8) => format!(
+            "isinstance({name}, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance({name}, str) and (not isinstance({name}, memoryview) or ({name}.ndim == 1 and {name}.itemsize == 1 and {name}.format.lstrip('@=<>!') == 'B'))"
+        ),
         TypeMeta::Array(_) => format!(
-            "isinstance({name}, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance({name}, str)"
+            "isinstance({name}, (DynWinRTArray, Sequence)) and not isinstance({name}, (str, bytes, bytearray)) and not (isinstance({name}, memoryview) and {name}.ndim == 1 and {name}.itemsize == 1 and {name}.format.lstrip('@=<>!') == 'B')"
         ),
         typ if foundation_type(typ) == Some(FoundationType::DateTime) => {
             format!("isinstance({name}, datetime)")
@@ -1389,7 +1410,10 @@ pub(crate) fn py_convert_return(
         );
     }
     match return_type {
-        Some(TypeMeta::String) => format!("{}.to_string()", expr),
+        Some(TypeMeta::String) => format!(
+            "{}({expr})",
+            context.support_symbol_reference(PythonSupportSymbol::StringResult)
+        ),
         Some(TypeMeta::Guid) => format!("_dynwinrt_uuid({}.to_guid())", expr),
         Some(TypeMeta::I8 | TypeMeta::U8 | TypeMeta::I16 | TypeMeta::U16 | TypeMeta::I32) => {
             format!("{}.to_number()", expr)
@@ -1878,6 +1902,88 @@ mod tests {
     }
 
     #[test]
+    fn py_wrap_collection_separates_views_from_mutable_collections() {
+        let context = PythonProjectionContext::default();
+        let map_view = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMapView`2".into(),
+            piid: crate::codegen::winrt::python::collections::IMAP_VIEW_PIID.into(),
+            args: vec![TypeMeta::String, TypeMeta::I32],
+        };
+        let map = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IMap`2".into(),
+            piid: crate::codegen::winrt::python::collections::IMAP_PIID.into(),
+            args: vec![TypeMeta::String, TypeMeta::I32],
+        };
+        let vector_view = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVectorView`1".into(),
+            piid: crate::codegen::winrt::python::collections::IVECTOR_VIEW_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+        let vector = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IVector`1".into(),
+            piid: crate::codegen::winrt::python::collections::IVECTOR_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+
+        let wrapped_map_view = py_wrap_arg("items", &map_view, &context);
+        assert!(
+            wrapped_map_view.starts_with("_dynwinrt_map_view(items, "),
+            "{wrapped_map_view}"
+        );
+        assert!(
+            wrapped_map_view.ends_with(
+                "DynWinRTType.parameterized(WinGUID.parse('e480ce40-a338-4ada-adcf-272272e48cb9'), [DynWinRTType.hstring(), DynWinRTType.i32_type()]).iid())"
+            ),
+            "{wrapped_map_view}"
+        );
+
+        let wrapped_map = py_wrap_arg("items", &map, &context);
+        assert!(
+            wrapped_map.starts_with("_dynwinrt_map(items, "),
+            "{wrapped_map}"
+        );
+        assert!(!wrapped_map.contains("_dynwinrt_map_view"), "{wrapped_map}");
+
+        let wrapped_vec_view = py_wrap_arg("items", &vector_view, &context);
+        assert!(
+            wrapped_vec_view.starts_with("_dynwinrt_vector_view(items, "),
+            "{wrapped_vec_view}"
+        );
+        assert!(
+            wrapped_vec_view.ends_with(
+                "DynWinRTType.parameterized(WinGUID.parse('bbe1fa4c-b0e3-4583-baef-1f1b2e483e56'), [DynWinRTType.hstring()]).iid())"
+            ),
+            "{wrapped_vec_view}"
+        );
+
+        let iterable = TypeMeta::Parameterized {
+            namespace: "Windows.Foundation.Collections".into(),
+            name: "IIterable`1".into(),
+            piid: crate::codegen::winrt::python::collections::IITERABLE_PIID.into(),
+            args: vec![TypeMeta::String],
+        };
+        let wrapped_iterable = py_wrap_arg("items", &iterable, &context);
+        assert!(wrapped_iterable.starts_with("_dynwinrt_vector_view(items, "));
+        assert!(wrapped_iterable.ends_with(
+            "DynWinRTType.parameterized(WinGUID.parse('faa585ea-6214-4217-afda-7f46de5869b3'), [DynWinRTType.hstring()]).iid())"
+        ));
+
+        let wrapped_vec = py_wrap_arg("items", &vector, &context);
+        assert!(
+            wrapped_vec.starts_with("_dynwinrt_vector(items, "),
+            "{wrapped_vec}"
+        );
+        assert!(
+            !wrapped_vec.contains("_dynwinrt_vector_view"),
+            "{wrapped_vec}"
+        );
+    }
+
+    #[test]
     fn known_interface_inputs_get_a_query_interface_dispatch_guard() {
         let stream = TypeMeta::Interface {
             namespace: "Windows.Storage.Streams".into(),
@@ -1976,5 +2082,34 @@ mod tests {
             ),
             "isinstance(value, int) and not isinstance(value, bool) and not isinstance(value, __import__('enum').Enum)"
         );
+    }
+
+    #[test]
+    fn python_array_overload_guards_distinguish_u8_buffers_from_other_arrays() {
+        let context = PythonProjectionContext::default();
+        assert_eq!(
+            py_type_guard("value", &TypeMeta::Array(Box::new(TypeMeta::U8)), &context),
+            "isinstance(value, (DynWinRTArray, bytes, bytearray, Sequence)) and not isinstance(value, str) and (not isinstance(value, memoryview) or (value.ndim == 1 and value.itemsize == 1 and value.format.lstrip('@=<>!') == 'B'))"
+        );
+        for inner in [
+            TypeMeta::String,
+            TypeMeta::I32,
+            TypeMeta::U16,
+            TypeMeta::Enum {
+                namespace: "Contoso".into(),
+                name: "ByteEnum".into(),
+                underlying: Box::new(TypeMeta::U8),
+                members: Vec::new(),
+                is_flags: false,
+                doc: None,
+                deprecated: None,
+            },
+        ] {
+            assert_eq!(
+                py_type_guard("value", &TypeMeta::Array(Box::new(inner.clone())), &context),
+                "isinstance(value, (DynWinRTArray, Sequence)) and not isinstance(value, (str, bytes, bytearray)) and not (isinstance(value, memoryview) and value.ndim == 1 and value.itemsize == 1 and value.format.lstrip('@=<>!') == 'B')",
+                "unexpected guard for Array({inner:?})"
+            );
+        }
     }
 }

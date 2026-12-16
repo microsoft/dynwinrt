@@ -22,6 +22,7 @@ pub(crate) enum PythonSupportSymbol {
     ObjectReturn,
     ObjectInputValue,
     MappingInput,
+    CovariantMapping,
     MappingKey,
     MappingDefault,
     AsInterface,
@@ -34,6 +35,7 @@ pub(crate) enum PythonSupportSymbol {
     CanBoxObject,
     ReleaseTemps,
     CollectionItem,
+    StringResult,
     BoxObject,
     PropertyType,
     CanCast,
@@ -67,6 +69,7 @@ impl PythonSupportSymbol {
             Self::ObjectReturn => "_DynWinRTObjectReturn",
             Self::ObjectInputValue => "_DynWinRTObjectInput",
             Self::MappingInput => "_SupportsKeysAndGetItem",
+            Self::CovariantMapping => "_DynWinRTMapping",
             Self::MappingKey => "_MapUpdateKeyT",
             Self::MappingDefault => "_MapDefaultT",
             Self::AsInterface => "_dynwinrt_as_interface",
@@ -79,6 +82,7 @@ impl PythonSupportSymbol {
             Self::CanBoxObject => "_dynwinrt_can_box_object",
             Self::ReleaseTemps => "_dynwinrt_release_temps",
             Self::CollectionItem => "_dynwinrt_collection_item",
+            Self::StringResult => "_dynwinrt_string",
             Self::BoxObject => "_dynwinrt_to_winrt_object",
             Self::PropertyType => "_dynwinrt_property_type",
             Self::CanCast => "_dynwinrt_can_cast",
@@ -1200,6 +1204,7 @@ impl PythonProjectionContext {
             PythonSupportSymbol::ObjectReturn,
             PythonSupportSymbol::ObjectInputValue,
             PythonSupportSymbol::MappingInput,
+            PythonSupportSymbol::CovariantMapping,
             PythonSupportSymbol::MappingKey,
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
@@ -1212,6 +1217,7 @@ impl PythonProjectionContext {
             PythonSupportSymbol::CanBoxObject,
             PythonSupportSymbol::ReleaseTemps,
             PythonSupportSymbol::CollectionItem,
+            PythonSupportSymbol::StringResult,
             PythonSupportSymbol::BoxObject,
             PythonSupportSymbol::PropertyType,
             PythonSupportSymbol::CanCast,
@@ -1998,10 +2004,12 @@ mod tests {
         let others = [
             PythonSupportSymbol::ObjectInput,
             PythonSupportSymbol::MappingInput,
+            PythonSupportSymbol::CovariantMapping,
             PythonSupportSymbol::MappingKey,
             PythonSupportSymbol::MappingDefault,
             PythonSupportSymbol::AsInterface,
             PythonSupportSymbol::CollectionItem,
+            PythonSupportSymbol::StringResult,
             PythonSupportSymbol::BoxObject,
             PythonSupportSymbol::PropertyType,
             PythonSupportSymbol::CanCast,
@@ -2065,6 +2073,7 @@ mod tests {
     #[test]
     fn mapping_input_helper_yields_to_visible_roles_without_renaming_metadata() {
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::MappingInput);
+        assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::CovariantMapping);
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::MappingKey);
     }
 
@@ -2076,6 +2085,7 @@ mod tests {
     #[test]
     fn collection_item_helper_yields_to_visible_roles_without_renaming_metadata() {
         assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::CollectionItem);
+        assert_support_helper_yields_to_visible_roles(PythonSupportSymbol::StringResult);
     }
 
     #[test]

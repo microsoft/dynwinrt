@@ -286,6 +286,10 @@ fn stock_delegate_roots_match_automatic_dependencies_in_both_languages() {
             );
 
             generate_ok(&winmd, &automatic, Some(delegate), language, no_pyi);
+            if language == "js" {
+                let shim = fs::read_to_string(automatic.join("lifetime.js")).unwrap();
+                assert!(shim.contains(r#""delegates""#), "{shim}");
+            }
             assert_delegate(&automatic, delegate, language, no_pyi);
             assert_same_modules(
                 &incremental,
@@ -789,17 +793,17 @@ fn js_runtime_package(output: &Path, runtime: &Path) {
         .join("node_modules")
         .join("@microsoft")
         .join("dynwinrt");
-    fs::create_dir_all(&package).unwrap();
-    fs::write(
-        package.join("package.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "name": "@microsoft/dynwinrt",
-            "main": runtime.join("dist").join("winrt.js"),
-            "types": runtime.join("dist").join("winrt.d.ts")
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    fs::create_dir_all(package.parent().unwrap()).unwrap();
+    let link = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+        ])
+        .arg(runtime)
+        .arg(package)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "runtime link failed: {link:?}");
 }
 
 fn bounded_native(command: &mut Command) -> Output {
@@ -825,7 +829,7 @@ fn bounded_native(command: &mut Command) -> Output {
     output
 }
 
-fn full_signature_fixture() -> Vec<u8> {
+pub(super) fn full_signature_fixture() -> Vec<u8> {
     let mut file = writer::File::new("DelegateSignatures");
     let value_type = file.TypeRef("System", "ValueType");
     file.TypeDef(
@@ -880,11 +884,85 @@ fn full_signature_fixture() -> Vec<u8> {
     let notices = Type::Array(Box::new(notice(Type::String)));
     let hosts = Type::Array(Box::new(Type::named("Tests.Callbacks", "IHost")));
     let boxed = closed("Windows.Foundation", "IReference`1", Type::I32);
+    let optional = closed("Windows.Foundation", "IReference`1", Type::U32);
+    let optionals = Type::Array(Box::new(optional.clone()));
+    let holder = Type::named("Tests.Callbacks", "OptionalHolder");
+    file.TypeDef(
+        "Tests.Callbacks",
+        "OptionalHolder",
+        writer::TypeDefOrRef::TypeRef(value_type),
+        TypeAttributes::Public
+            | TypeAttributes::Sealed
+            | TypeAttributes::WindowsRuntime
+            | TypeAttributes::SequentialLayout,
+    );
+    file.Field("Number", &optional, FieldAttributes::Public);
+    let cell = Type::named("Tests.Callbacks", "Cell");
+    let cells = Type::Array(Box::new(cell.clone()));
+    let nested = Type::named("Tests.Callbacks", "NestedCell");
+    let ticket = Type::named("Tests.Callbacks", "Ticket");
+    let leaf = closed(
+        "Windows.Foundation",
+        "IReference`1",
+        Type::named("Tests.Callbacks", "Leaf"),
+    );
+    let envelope = Type::named("Tests.Callbacks", "Envelope");
+    let job = closed(
+        "Windows.Foundation",
+        "IAsyncOperation`1",
+        Type::named("Windows.Storage", "StorageFile"),
+    );
+    for (name, fields) in [
+        (
+            "Cell",
+            vec![
+                ("Peer", Type::Object),
+                ("Count", optional.clone()),
+                ("Label", Type::String),
+            ],
+        ),
+        (
+            "NestedCell",
+            vec![("Cell", cell.clone()), ("Count", optional.clone())],
+        ),
+        ("Ticket", vec![("Job", job), ("Stamp", Type::U32)]),
+        ("Leaf", vec![("Peer", Type::Object)]),
+        (
+            "Envelope",
+            vec![("Value", leaf.clone()), ("Check", optional.clone())],
+        ),
+    ] {
+        file.TypeDef(
+            "Tests.Callbacks",
+            name,
+            writer::TypeDefOrRef::TypeRef(value_type),
+            TypeAttributes::Public
+                | TypeAttributes::Sealed
+                | TypeAttributes::WindowsRuntime
+                | TypeAttributes::SequentialLayout,
+        );
+        for (field, typ) in fields {
+            file.Field(field, &typ, FieldAttributes::Public);
+        }
+    }
     let boxed_args = vec![
         ("value", boxed.clone(), ParamAttributes::In),
         ("values", Type::Array(Box::new(boxed)), ParamAttributes::In),
     ];
     for (name, id, return_type, parameters) in [
+        ("OptionalFactory", 0x5d516910, optional.clone(), vec![]),
+        ("OptionalBatch", 0x5d516911, optionals.clone(), vec![]),
+        ("HolderFactory", 0x5d516912, holder.clone(), vec![]),
+        (
+            "Visit",
+            0x5d516909,
+            Type::I32,
+            vec![(
+                "peer",
+                Type::named("Tests.Callbacks", "sameWinrtObject"),
+                ParamAttributes::In,
+            )],
+        ),
         (
             "ValueHandler",
             0x5d5168f1,
@@ -971,6 +1049,19 @@ fn full_signature_fixture() -> Vec<u8> {
             vec![("values", hosts, ParamAttributes::In)],
         ),
         ("BoxedNotice", 0x5d5168ff, Type::Void, boxed_args.clone()),
+        (
+            "ObjectNotice",
+            0x5d51690b,
+            Type::Void,
+            vec![
+                ("item", Type::Object, ParamAttributes::In),
+                (
+                    "items",
+                    Type::Array(Box::new(Type::Object)),
+                    ParamAttributes::In,
+                ),
+            ],
+        ),
         ("BoxedCheck", 0x5d516900, Type::Bool, boxed_args),
         (
             "ReadBatch",
@@ -1168,6 +1259,275 @@ fn full_signature_fixture() -> Vec<u8> {
             file.Param(name, (index + 1) as u16, direction);
         }
     }
+    let flagged = vec![
+        ("stamp", Type::U32, ParamAttributes::Out),
+        (
+            "items",
+            Type::Array(Box::new(Type::I32)),
+            ParamAttributes::Out,
+        ),
+        ("seq", Type::I32, ParamAttributes::In),
+    ];
+    let order_methods = vec![
+        (
+            "Mixed",
+            Type::Bool,
+            vec![
+                ("label", Type::String, ParamAttributes::Out),
+                ("seq", Type::I32, ParamAttributes::In),
+                (
+                    "items",
+                    Type::ArrayRef(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                (
+                    "values",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::In,
+                ),
+            ],
+        ),
+        (
+            "Fill",
+            Type::U32,
+            vec![
+                ("stamp", Type::I32, ParamAttributes::Out),
+                (
+                    "items",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+            ],
+        ),
+        ("Flagged", Type::Void, flagged.clone()),
+        (
+            "Trailing",
+            Type::Void,
+            vec![
+                (
+                    "items",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+                ("stamp", Type::U32, ParamAttributes::Out),
+            ],
+        ),
+        (
+            "GetSnapshotAsBytes",
+            Type::Void,
+            vec![
+                (
+                    "buffer",
+                    Type::Array(Box::new(Type::U8)),
+                    ParamAttributes::Out,
+                ),
+                ("bytesWritten", Type::U32, ParamAttributes::Out),
+            ],
+        ),
+        (
+            "Actual",
+            Type::U32,
+            vec![
+                (
+                    "items",
+                    Type::Array(Box::new(Type::Object)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+            ],
+        ),
+    ];
+    for (interface, id, methods) in [
+        ("IOrder", 0x2e14cba1, order_methods),
+        ("IChild", 0x2e14cba4, vec![("get_Code", Type::I32, vec![])]),
+        (
+            "IOnly",
+            0x2e14cba5,
+            vec![("get_Impl", Type::named("Tests.Callbacks", "impl"), vec![])],
+        ),
+        (
+            "IBoth",
+            0x2e14cba6,
+            vec![
+                ("get_Impl", Type::named("Tests.Callbacks", "impl"), vec![]),
+                (
+                    "ReadOptional",
+                    optional.clone(),
+                    vec![("impl", Type::U32, ParamAttributes::In)],
+                ),
+                (
+                    "ReadChild",
+                    Type::named("Tests.Callbacks", "impl"),
+                    vec![("input", optional.clone(), ParamAttributes::In)],
+                ),
+            ],
+        ),
+        (
+            "IRead",
+            0x2e14cba3,
+            vec![
+                (
+                    "ReadOptional",
+                    optional.clone(),
+                    vec![("impl", Type::U32, ParamAttributes::In)],
+                ),
+                (
+                    "Measure",
+                    Type::U32,
+                    vec![("Impl", Type::Array(Box::new(Type::U8)), ParamAttributes::In)],
+                ),
+                (
+                    "Count",
+                    Type::U32,
+                    vec![(
+                        "withOwnedInputs",
+                        Type::Array(Box::new(Type::U8)),
+                        ParamAttributes::In,
+                    )],
+                ),
+            ],
+        ),
+        (
+            "ILeading",
+            0x2e14cba2,
+            vec![("Flagged", Type::Void, flagged)],
+        ),
+    ] {
+        let definition = file.TypeDef(
+            "Tests.Callbacks",
+            interface,
+            writer::TypeDefOrRef::default(),
+            TypeAttributes::Public
+                | TypeAttributes::Interface
+                | TypeAttributes::Abstract
+                | TypeAttributes::WindowsRuntime,
+        );
+        let mut values = vec![Value::U32(id), Value::U16(2), Value::U16(3)];
+        values.extend((4..12).map(Value::U8));
+        guid(&mut file, definition, values);
+        for (name, return_type, params) in methods {
+            file.MethodDef(
+                name,
+                &Signature {
+                    flags: MethodCallAttributes::HASTHIS,
+                    return_type,
+                    types: params.iter().map(|(_, typ, _)| typ.clone()).collect(),
+                },
+                MethodAttributes::Public
+                    | MethodAttributes::Virtual
+                    | MethodAttributes::Abstract
+                    | MethodAttributes::NewSlot,
+                MethodImplAttributes::default(),
+            );
+            for (index, (name, _, direction)) in params.into_iter().enumerate() {
+                file.Param(name, (index + 1) as u16, direction);
+            }
+        }
+    }
+    let object = file.TypeRef("System", "Object");
+    for (name, interface) in [("impl", "IChild"), ("Only", "IOnly"), ("Both", "IBoth")] {
+        let class = file.TypeDef(
+            "Tests.Callbacks",
+            name,
+            writer::TypeDefOrRef::TypeRef(object),
+            TypeAttributes::Public | TypeAttributes::WindowsRuntime | TypeAttributes::Sealed,
+        );
+        let default = file.InterfaceImpl(class, &Type::named("Tests.Callbacks", interface));
+        super::javascript_wave6_ergonomics::add_default_attr(
+            &mut file,
+            writer::HasAttribute::InterfaceImpl(default),
+        );
+    }
+    let outputs = file.TypeDef(
+        "Tests.Callbacks",
+        "IOutputs",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let mut values = vec![Value::U32(0x5d516913), Value::U16(2), Value::U16(3)];
+    values.extend((4..12).map(Value::U8));
+    guid(&mut file, outputs, values);
+    for (name, return_type, params) in [
+        ("Batch", optionals.clone(), vec![]),
+        ("Holder", holder, vec![]),
+        ("Pair", Type::Object, vec![("number", optional.clone())]),
+        ("Fill", Type::Void, vec![("items", optionals)]),
+        (
+            "Receive",
+            Type::Void,
+            vec![("items", Type::ArrayRef(Box::new(optional.clone())))],
+        ),
+        ("ReadCell", cell.clone(), vec![]),
+        ("ReadNested", nested, vec![]),
+        ("ReadCells", cells, vec![]),
+        ("ReadTicket", ticket, vec![]),
+        ("ReadEnvelope", envelope, vec![]),
+        (
+            "ReadOptionalPair",
+            optional.clone(),
+            vec![("first", leaf.clone())],
+        ),
+        (
+            "ReadOptionalBatch",
+            optional,
+            vec![("items", Type::ArrayRef(Box::new(leaf.clone())))],
+        ),
+        ("ReadLeaf", leaf.clone(), vec![]),
+        ("ReadLeaves", Type::Array(Box::new(leaf)), vec![]),
+        ("ReadPair", cell.clone(), vec![("first", cell.clone())]),
+        (
+            "ReadBatch",
+            cell.clone(),
+            vec![("items", Type::ArrayRef(Box::new(cell)))],
+        ),
+    ] {
+        file.MethodDef(
+            name,
+            &Signature {
+                flags: MethodCallAttributes::HASTHIS,
+                return_type,
+                types: params.iter().map(|(_, typ)| typ.clone()).collect(),
+            },
+            MethodAttributes::Public
+                | MethodAttributes::Virtual
+                | MethodAttributes::Abstract
+                | MethodAttributes::NewSlot,
+            MethodImplAttributes::default(),
+        );
+        for (index, (name, _)) in params.into_iter().enumerate() {
+            file.Param(name, (index + 1) as u16, ParamAttributes::Out);
+        }
+    }
+    let peer = file.TypeDef(
+        "Tests.Callbacks",
+        "sameWinrtObject",
+        writer::TypeDefOrRef::default(),
+        TypeAttributes::Public
+            | TypeAttributes::Interface
+            | TypeAttributes::Abstract
+            | TypeAttributes::WindowsRuntime,
+    );
+    let mut values = vec![Value::U32(0x5d51690a), Value::U16(2), Value::U16(3)];
+    values.extend((4..12).map(Value::U8));
+    guid(&mut file, peer, values);
+    file.MethodDef(
+        "Read",
+        &Signature {
+            flags: MethodCallAttributes::HASTHIS,
+            return_type: Type::I32,
+            types: vec![],
+        },
+        MethodAttributes::Public
+            | MethodAttributes::Virtual
+            | MethodAttributes::Abstract
+            | MethodAttributes::NewSlot,
+        MethodImplAttributes::default(),
+    );
     let host = file.TypeDef(
         "Tests.Callbacks",
         "IHost",
@@ -1238,6 +1598,326 @@ fn full_signature_fixture() -> Vec<u8> {
 }
 
 #[test]
+fn delegate_runtime_import_preserves_same_named_callback_type_in_cjs_and_esm() {
+    let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("bindings").join("js"));
+    if !runtime.join("dist/winrt.js").is_file() {
+        assert!(
+            std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref() != Ok("1"),
+            "DYNWINRT_REQUIRE_JS_RUNTIME=1 requires a built JS runtime at {}",
+            runtime.display()
+        );
+        eprintln!("Skipping native JS delegate checks: matching production binding is not built");
+        return;
+    }
+    let fixture = Fixture::new();
+    let metadata = fixture.0.join("Signatures.winmd");
+    fs::write(&metadata, full_signature_fixture()).unwrap();
+    let node = std::env::var_os("DYNWINRT_TEST_NODE").unwrap_or_else(|| "node".into());
+    for format in ["cjs", "esm"] {
+        let output = fixture.0.join(format);
+        let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(&metadata)
+            .args([
+                "--class-name",
+                "Tests.Callbacks.Visit,Tests.Callbacks.sameWinrtObject",
+                "--module-format",
+                format,
+                "--output",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", diagnostics(&result));
+        let script = r#"
+import assert from 'node:assert/strict';
+import { mkdirSync, symlinkSync } from 'node:fs';
+import { createRequire } from 'node:module';
+mkdirSync('node_modules/@microsoft', { recursive: true });
+symlinkSync(process.argv[2], 'node_modules/@microsoft/dynwinrt', 'junction');
+const require = createRequire(import.meta.url);
+const g = process.argv[1] === 'esm' ? await import('./index.js') : require('./index.js');
+const owner = g.sameWinrtObject.implement({ read: () => 42 });
+let callbacks = 0;
+const raw = g.VisitCreate(peer => {
+    callbacks++;
+    assert.ok(peer instanceof g.sameWinrtObject);
+    try { return peer.read(); } finally { g.releaseProjected(peer); }
+});
+const visit = g.VisitFromValue(raw);
+try {
+    assert.equal(visit(owner.value), 42);
+    assert.equal(callbacks, 1);
+    raw.release();
+    assert.throws(() => g.VisitCreate(raw), /released/);
+    assert.throws(() => g.VisitFromValue(raw), /released/);
+} finally {
+    g.releaseProjected(visit);
+    raw.release();
+    owner.dispose();
+    owner.release();
+}
+console.log(JSON.stringify({ callbacks }));
+"#;
+        bounded_native(
+            Command::new(&node)
+                .current_dir(&output)
+                .args(["--input-type=module", "-e", script, format])
+                .arg(&runtime),
+        );
+    }
+}
+
+#[test]
+fn leading_only_fill_rejects_stale_native_bindings() {
+    let Some(sdk) = windows_winmd() else { return };
+    let fixture = Fixture::new();
+    let metadata = fixture.0.join("Leading.winmd");
+    fs::write(&metadata, full_signature_fixture()).unwrap();
+    let runtime = std::env::var_os("DYNWINRT_TEST_JS_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo().join("bindings/js"));
+    for language in ["js", "py"] {
+        let output = fixture.0.join(language);
+        let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args(["generate", "--winmd"])
+            .arg(format!("{};{}", metadata.display(), sdk.display()))
+            .args([
+                "--class-name",
+                "Tests.Callbacks.ILeading",
+                "--lang",
+                language,
+                "--output",
+            ])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", diagnostics(&result));
+        if language == "js" {
+            assert!(
+                fs::read_to_string(output.join("lifetime.js"))
+                    .unwrap()
+                    .contains("\"uncounted-fill\"")
+            );
+            if !runtime.join("dist/winrt.js").is_file() {
+                assert_ne!(
+                    std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref(),
+                    Ok("1")
+                );
+                continue;
+            }
+            js_runtime_package(&fixture.0, &runtime);
+            let child = Command::new("node").current_dir(&fixture.0).args(["-e", r#"
+const assert = require('node:assert/strict');
+const runtime = require('@microsoft/dynwinrt');
+class Stale extends runtime.DynWinRtMethodSig {}
+Object.defineProperty(Stale.prototype, 'withoutFillCount', { value: undefined });
+require.cache[require.resolve('@microsoft/dynwinrt')].exports = { ...runtime, DynWinRtMethodSig: Stale };
+assert.throws(() => require('./js/index.js').ILeading, /lacks DynWinRtMethodSig.prototype.withoutFillCount/);
+"#]).output().unwrap();
+            assert!(child.status.success(), "{}", diagnostics(&child));
+        } else if has_python_delegate_runtime() {
+            let child = Command::new(python())
+                .env("PYTHONPATH", output.join("src"))
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import dynwinrt
+from importlib import reload
+del dynwinrt.DynWinRTMethodSig.without_fill_count
+reload(dynwinrt._contract)
+reload(dynwinrt)
+try:
+    from py.tests.callbacks import ILeading
+except RuntimeError as error:
+    assert "uncounted-fill" in str(error), error
+else:
+    raise AssertionError("leading stamp accepted a stale wheel")
+"#,
+                ])
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", diagnostics(&child));
+        }
+    }
+}
+
+#[test]
+fn python_forward_order_round_trips_through_generated_implementation() {
+    let Some(sdk) = windows_winmd() else { return };
+    let fixture = Fixture::new();
+    let metadata = fixture.0.join("Order.winmd");
+    fs::write(&metadata, full_signature_fixture()).unwrap();
+    let output = fixture.0.join("generated");
+    let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(format!("{};{}", metadata.display(), sdk.display()))
+        .args([
+            "--class-name",
+            "Tests.Callbacks.IOrder,Windows.Foundation.IStringable,Windows.Networking.XboxLive.XboxLiveDeviceAddress",
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", diagnostics(&result));
+    let consumer = fixture.0.join("consumer.py");
+    fs::write(
+        &consumer,
+        r#"# pyright: strict, reportUnnecessaryTypeIgnoreComment=true
+from typing import assert_type
+from dynwinrt import DynWinRTMethodSig
+from generated.tests.callbacks import IOrder
+
+def consume(view: IOrder) -> None:
+    assert_type(DynWinRTMethodSig().without_fill_count(), DynWinRTMethodSig)
+    DynWinRTMethodSig().without_fill_count(1)  # type: ignore[call-arg]
+    assert_type(view.mixed(-17, [3, 5]), tuple[str, list[int], bool])
+    assert_type(view.fill([0, 0, 0], 41), tuple[int, list[int]])
+    assert_type(view.flagged([0, 0, 0], 1), tuple[int, list[int]])
+    assert_type(view.trailing([0, 0, 0], 1), tuple[list[int], int])
+    view.fill(41, [0, 0, 0])  # type: ignore[arg-type]
+"#,
+    )
+    .unwrap();
+    if common::resolve_mypy().is_some() {
+        let paths = std::env::split_paths(&common::python_fixture_mypy_path(&fixture.0, true))
+            .collect::<Vec<_>>();
+        let checked = mypy_consumer(&fixture, &paths);
+        assert!(checked.status.success(), "{}", diagnostics(&checked));
+    }
+    if let Some(pyright) = common::resolve_pyright() {
+        common::python_fixture_pyright_config_with_runtime(&fixture.0, true);
+        let checked = Command::new(pyright)
+            .current_dir(&fixture.0)
+            .arg(&consumer)
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{}", diagnostics(&checked));
+    }
+    if has_python_delegate_runtime() {
+        for mode in ["0", "1"] {
+            let child = Command::new(python())
+                .env("PYTHONPATH", output.join("src"))
+                .args([
+                    "-B",
+                    "-c",
+                    r#"
+import sys
+from dynwinrt import (RoApartment, projected_lifetime_scope, release_projected,
+    DynWinRTType as T, DynWinRTMethodSig as Sig, DynWinRTValue as V, DynWinRTArray, WinGUID,
+    DynWinRTImplementation, DynWinRTInterfacePlan, DynWinRTImplementationMethod)
+from generated.tests.callbacks import IOrder
+from generated.windows.foundation import IStringable
+from generated.windows.networking.xbox_live import XboxLiveDeviceAddress
+
+snapshot = b'ABC' + bytes(5)
+
+def snapshot_host():
+    address = T.interface(WinGUID.parse('f5bbd279-3c86-4b57-a31a-b9462408fd01'))
+    device = T.runtime_class('Windows.Networking.XboxLive.XboxLiveDeviceAddress', address)
+    token = T.struct_type('Windows.Foundation.EventRegistrationToken', [T.i64_type()])
+    event = T.parameterized(WinGUID.parse('9de1c534-6ae1-11e0-84e1-18a905bcc53f'), [device, T.object()])
+    access = T.enum_type('Windows.Networking.XboxLive.XboxLiveNetworkAccessKind', ['Open', 'Moderate', 'Strict'], [0, 1, 2])
+    methods = [
+        ('add_SnapshotChanged', Sig().add_in(event).add_out(token)),
+        ('remove_SnapshotChanged', Sig().add_in(token)),
+        ('GetSnapshotAsBase64', Sig().add_out(T.hstring())),
+        ('GetSnapshotAsBuffer', Sig().add_out(T.interface(WinGUID.parse('905a0fe0-bc53-11df-8c49-001e4fc686da')))),
+        ('GetSnapshotAsBytes', Sig().add_out_fill(T.array_type(T.u8_type())).add_out(T.u32_type())),
+        ('Compare', Sig().add_in(device).add_out(T.i32_type())),
+        ('get_IsValid', Sig().add_out(T.bool_type())),
+        ('get_IsLocal', Sig().add_out(T.bool_type())),
+        ('get_NetworkAccessKind', Sig().add_out(access)),
+    ]
+    plan = DynWinRTInterfacePlan.create('Windows.Networking.XboxLive.IXboxLiveDeviceAddress', address,
+        [DynWinRTImplementationMethod(name, slot, sig) for slot, (name, sig) in enumerate(methods, 6)])
+    def dispatch(index, slot, args):
+        assert slot == 10 and args[0].to_u32() == 8
+        return [DynWinRTArray.from_bytes(snapshot).to_value(), V.from_u32(written)]
+    return DynWinRTImplementation.create([plan], dispatch)
+
+class Text:
+    def to_string(self):
+        return "item"
+
+class Handlers:
+    def mixed(self, seq, values):
+        assert (seq, values) == (-17, [3, 5])
+        return {"label": "first", "items": [5, 3], "result": True}
+
+    def fill(self, items_capacity, seq):
+        assert (items_capacity, seq) == (3, 41)
+        return {"stamp": 79, "items": [41, 42, 99], "result": 2}
+
+    def flagged(self, items_capacity, seq):
+        assert items_capacity == 3
+        return {"stamp": seq, "items": [7, 8, 9]}
+
+    trailing = flagged
+
+    def get_snapshot_as_bytes(self, buffer_capacity):
+        assert buffer_capacity == 8
+        return {"buffer": snapshot, "bytes_written": written}
+
+    def actual(self, items_capacity, seq):
+        assert items_capacity == 3
+        return {"items": inputs, "result": seq}
+
+with RoApartment(int(sys.argv[1])), projected_lifetime_scope():
+    with IOrder.implement(Handlers()) as owner:
+        view = owner.value
+        raw = view._obj
+        host = snapshot_host()
+        sdk = XboxLiveDeviceAddress._from_native(host.to_value())
+        try:
+            for written in (3, 0):
+                assert sdk.get_snapshot_as_bytes(bytes(8)) == (snapshot[:written], written)
+                assert view.get_snapshot_as_bytes(bytes(8)) == (snapshot, written)
+        finally:
+            release_projected(sdk)
+            host.release()
+        assert host.is_closed
+        assert view.mixed(-17, [3, 5]) == ("first", [5, 3], True)
+        assert view.fill([0, 0, 0], 41) == (79, [41, 42])
+        for count in (0, 1):
+            assert view.flagged([0] * 3, count) == (count, [7, 8, 9])
+            assert view.trailing([0] * 3, count) == ([7, 8, 9], count)
+            children = [IStringable.implement(Text()) for _ in range(3)]
+            inputs = [child.to_value() for child in children]
+            try:
+                visible = view.actual([None] * 3, count)
+                assert len(visible) == count
+                for i, item in enumerate(visible):
+                    assert item.identity_raw() == inputs[i].identity_raw()
+                    item.release()
+            finally:
+                for value in inputs:
+                    value.release()
+                for child in children:
+                    child.release()
+            assert [child.is_closed for child in children] == [True] * 3
+    assert owner.is_closed and raw.is_released()
+"#,
+                    mode,
+                ])
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{}", diagnostics(&child));
+        }
+    } else {
+        eprintln!(
+            "Skipping native forward order checks: set DYNWINRT_TEST_PYTHON to the matching wheel"
+        );
+    }
+}
+
+#[test]
 fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
     let fixture = Fixture::new();
     let metadata = fixture.0.join("Signatures.winmd");
@@ -1259,12 +1939,21 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
             &output,
             "Tests.Callbacks",
             Some(
-                "IHost,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices,VoidDelegateHolder",
+                "IHost,IOrder,ValueHandler,ArrayHandler,VoidBytes,VoidNested,ReadBatch,ThenOutput,Units,EchoHosts,ExchangeNotices,VoidDelegateHolder",
             ),
             language,
             false,
         );
         assert!(result.status.success(), "{}", diagnostics(&result));
+        if language == "js" {
+            let shim = fs::read_to_string(output.join("lifetime.js")).unwrap();
+            assert!(
+                shim.contains(
+                    r#"["delegate-arrays","delegate-structs","delegates","implementations","uncounted-fill"]"#
+                ),
+                "{shim}"
+            );
+        }
         if language == "py" {
             let has_runtime = has_python_delegate_runtime();
             if has_runtime {
@@ -1392,9 +2081,19 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
             }
             let consumer = output.parent().unwrap().join("consumer.ts");
             fs::write(&consumer, r#"
-import { DynWinRtValue } from '@microsoft/dynwinrt';
+import { DynWinRtMethodSig, DynWinRtValue } from '@microsoft/dynwinrt';
 import { IHost, IHostHandlers, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCallable, VoidBytesCreate, VoidBytesFromValue, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
+const uncounted: DynWinRtMethodSig = new DynWinRtMethodSig().withoutFillCount();
+// @ts-expect-error The count policy is not an output index.
+uncounted.withoutFillCount(1);
 declare const host: IHost;
+declare const order: import('./generated/index.js').IOrder;
+const mixed: [string, number[], boolean] = order.mixed(-17, [3, 5]);
+const filled: [number, number[]] = order.fill([0, 0, 0], 41);
+const flagged: [number, number[]] = order.flagged([0, 0, 0], 1);
+const trailing: [number[], number] = order.trailing([0, 0, 0], 1);
+// @ts-expect-error The capacity buffer precedes the scalar input.
+order.fill(41, [0, 0, 0]);
 declare const rawHost: DynWinRtValue;
 const native = ValueHandlerCreate((a, b, c) => ({ text: 'sum', result: a + b + c }));
 const callback = ValueHandlerFromValue(native)!;
@@ -1507,11 +2206,11 @@ fn nested_delegate_result_and_struct_exports_work_after_incremental_generation()
         (&phased, "PairHandler"),
         (
             &phased,
-            "ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
+            "ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,ObjectNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
         ),
         (
             &fresh,
-            "PairHandler,ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
+            "PairHandler,ViewConsumer,ViewItems,HolderItems,EchoHolder,ObjectViewFactory,TwoViews,EchoDeferral,VoidBytes,BoxedNotice,ObjectNotice,Windows.Foundation.Deferral,Windows.Storage.Streams.Buffer",
         ),
     ] {
         let run = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
@@ -1564,10 +2263,11 @@ void first;
     if !has_built_runtime {
         return;
     }
-    bounded_native(Command::new("node").arg("-e").arg(r#"
+    for mode in ["0", "1"] {
+        bounded_native(Command::new("node").arg("-e").arg(r#"
 const assert = require('node:assert/strict');
 const r = require(process.argv[1]), g = require(process.argv[2]);
-r.roInitialize(1);
+const apt = r.enterRoApartment(Number(process.argv[3]));
 assert.equal(typeof g.packPair, 'function');
 assert.equal(typeof g.unpackPair, 'function');
 const seen = [];
@@ -1578,8 +2278,27 @@ try {
     assert.equal(same.asRaw(), notice.asRaw());
     callNotice(7, [8, null]); callNotice(null, []);
     assert.deepEqual(seen, [[7, [8, null]], [null, []]]);
+    const payload = r.DynWinRtValue.i32(9);
+    const box = r.DynWinRtValue.boxReference(payload, r.DynWinRtType.i32());
+    payload.release();
+    try {
+        assert.throws(() => callNotice(1, [2, box, 'invalid']), /invalid implementation result/);
+        callNotice(box, [box]);
+        assert.deepEqual(seen.at(-1), [9, [9]]);
+        assert.ok(!box.isNull());
+    } finally { box.release(); }
 } finally { same.release(); g.releaseProjected(callNotice); notice.release(); }
 const vector = r.DynWinRtValue.createVector([r.DynWinRtValue.hstring('nested')], r.DynWinRtType.hstring());
+let retained;
+const objectsNotice = g.ObjectNoticeCreate((item, items) => { retained = [item, ...items]; });
+const callObjects = g.ObjectNoticeFromValue(objectsNotice);
+try { callObjects(vector, [vector, null]); }
+finally { g.releaseProjected(callObjects); objectsNotice.release(); }
+assert.equal(retained[2], null);
+for (const raw of retained.slice(0, 2)) {
+    assert.ok(raw instanceof r.DynWinRtValue && r.sameWinrtObject(raw, vector));
+    g.releaseProjected(raw);
+}
 const inner = g.ViewFactoryCreate(() => vector);
 const wrongInterface = g.ViewFactoryCreate(() => inner);
 const invokeWrong = g.ViewFactoryFromValue(wrongInterface);
@@ -1588,7 +2307,7 @@ finally { g.releaseProjected(invokeWrong); wrongInterface.release(); }
 const outer = g.ViewConsumerCreate(getView => {
     const view = getView();
     try { assert.equal(view.getAt(0), 'nested'); return view.size; }
-    finally { g.releaseProjected(view); }
+    finally { g.releaseProjected(view, getView); }
 });
 const invoke = g.ViewConsumerFromValue(outer);
 try { assert.equal(invoke(inner), 1); }
@@ -1720,8 +2439,10 @@ outerScope.dispose();
 assert.ok(returnedDef._obj.isNull());
 assert.ok(!capturedDef._obj.isNull());
 g.releaseProjected(capturedDef);
+apt.dispose();
 console.log(JSON.stringify({callbacks: 2}));
-"#).arg(&runtime).arg(&phased));
+"#).arg(&runtime).arg(&phased).arg(mode));
+    }
 }
 
 #[test]
@@ -2066,8 +2787,8 @@ fn explicitly_selected_delegate_callables_pass_strict_mypy_and_pyright() {
         })
         .iter()
         .map(|use_source| {
-            let mut stub_paths =
-                consumer_stub_paths(use_source.then_some(source_stubs.as_path()), &paths);
+            let source_runtime = use_source.then(|| common::python_source_runtime(&fixture.0));
+            let mut stub_paths = consumer_stub_paths(source_runtime.as_deref(), &paths);
             stub_paths.push(output.join("src"));
             assert!(stub_paths.contains(&extra_stubs));
             assert!(!stub_paths.contains(&incomplete_source));

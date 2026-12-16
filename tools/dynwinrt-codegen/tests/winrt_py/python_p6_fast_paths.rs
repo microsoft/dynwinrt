@@ -74,7 +74,9 @@ fn stage_runtime_stubs(fixture: &Fixture) -> PathBuf {
 
 fn run_python(python: &Path, script: &str, pythonpath: Option<&Path>) {
     let mut cmd = Command::new(python);
-    cmd.arg("-B").arg("-c").arg(script);
+    cmd.arg("-B")
+        .arg("-c")
+        .arg(common::with_projection_stub(script));
     if let Some(path) = pythonpath {
         cmd.env("PYTHONPATH", path);
     }
@@ -104,6 +106,7 @@ if "dynwinrt" not in sys.modules:
         def add_in(self, *a, **kw): return self
         def add_out(self, *a, **kw): return self
     _stub = types.ModuleType("dynwinrt")
+    enable_projection(_stub)
     _stub._require_runtime_contract = lambda *a, **kw: None
     _stub.DynWinRTType = _FakeType
     _stub.DynWinRTMethodSig = _FakeMethodSig
@@ -117,13 +120,13 @@ if "dynwinrt" not in sys.modules:
     _stub.DynWinRTImplementationMethod = object
     _stub.DynWinRTImplementation = object
     _stub.DynWinRTImplementationDescriptor = object
-    _stub.DynWinRTImplementationHandle = object
     _inner = types.ModuleType("dynwinrt.dynwinrt")
     for _n in [
         "_dynwinrt_array", "_dynwinrt_bind_overload", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
-        "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
-        "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
-        "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+        "_dynwinrt_map", "_dynwinrt_map_view", "_dynwinrt_new_map", "_dynwinrt_new_vector",
+        "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
+        "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+        "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_vector_view",
         "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
     ]:
         setattr(_inner, _n, lambda *a, **kw: None)
@@ -378,6 +381,7 @@ class PreP5Method:
 
 # Build a fake pre-P5 dynwinrt module (no _cached_activation_factory, no _dynwinrt_projected_from_native_exact)
 stub = types.ModuleType("dynwinrt")
+enable_projection(stub)
 stub._require_runtime_contract = lambda *a, **kw: None
 stub.DynWinRTType = object
 stub.DynWinRTMethodSig = object
@@ -391,14 +395,14 @@ stub.DynWinRTInterfacePlan = object
 stub.DynWinRTImplementationMethod = object
 stub.DynWinRTImplementation = object
 stub.DynWinRTImplementationDescriptor = object
-stub.DynWinRTImplementationHandle = object
 
 inner = types.ModuleType("dynwinrt.dynwinrt")
 for n in [
     "_dynwinrt_array", "_dynwinrt_bind_overload", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
-    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
-    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
-    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_map", "_dynwinrt_map_view", "_dynwinrt_new_map", "_dynwinrt_new_vector",
+    "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
+    "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_vector_view",
     "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
 ]:
     setattr(inner, n, lambda *a, **kw: None)
@@ -457,7 +461,8 @@ assert "base_factory:Windows.Foundation.Uri" in releases
 # 6. Full P5 handle is returned directly with zero wrapper overhead.
 class FullP5Handle:
     pass
-for attr in rt._REQUIRED_METHOD_HANDLE_ATTRS:
+from dynwinrt._projection_v1 import _REQUIRED_METHOD_HANDLE_ATTRS
+for attr in _REQUIRED_METHOD_HANDLE_ATTRS:
     setattr(FullP5Handle, attr, lambda self, *a, **kw: None)
 native = FullP5Handle()
 bound = rt._dynwinrt_bind_method(native)
@@ -1004,6 +1009,7 @@ class FakeSig:
     def add_in(self, t): return self
 
 stub = types.ModuleType("dynwinrt")
+enable_projection(stub)
 stub._require_runtime_contract = lambda *a, **kw: None
 stub.DynWinRTType = FakeType
 stub.DynWinRTMethodSig = FakeSig
@@ -1017,14 +1023,14 @@ stub.DynWinRTInterfacePlan = object
 stub.DynWinRTImplementationMethod = object
 stub.DynWinRTImplementation = object
 stub.DynWinRTImplementationDescriptor = object
-stub.DynWinRTImplementationHandle = object
 
 inner = types.ModuleType("dynwinrt.dynwinrt")
 for n in [
     "_dynwinrt_array", "_dynwinrt_bind_overload", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
-    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
-    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
-    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_map", "_dynwinrt_map_view", "_dynwinrt_new_map", "_dynwinrt_new_vector",
+    "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
+    "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_vector_view",
     "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
 ]:
     setattr(inner, n, lambda *a, **kw: None)

@@ -58,10 +58,11 @@ use super::signature::{
     collect_runtime_class_iid_consts, convert_array_return, convert_return, enum_type_export_name,
     format_enum_type_expr, generate_interface_registration, interface_method_accessor,
     interface_method_call, interface_mixin_export_name, is_identity_lookup_param, js_argument_kind,
-    normalize_unsigned_flags, normalize_unsigned_flags_array, params_need_owned_inputs,
-    params_need_owned_inputs_for_method, ref_marker, shared_interface_registration,
-    ts_dynwinrt_type, type_contains_ibuffer_input, type_contains_object_input,
-    type_needs_owned_inputs, wrap_arg, wrap_identity_arg, wrap_owned_arg, wrap_owned_identity_arg,
+    lifetime_marker, normalize_unsigned_flags, normalize_unsigned_flags_array,
+    params_need_owned_inputs, params_need_owned_inputs_for_method, ref_marker,
+    shared_interface_registration, ts_dynwinrt_type, type_contains_ibuffer_input,
+    type_needs_owned_identity_inputs, type_needs_owned_inputs, wrap_arg, wrap_identity_arg,
+    wrap_owned_arg, wrap_owned_identity_arg,
 };
 
 fn visit_projected_generics(
@@ -280,24 +281,49 @@ use super::structs::{struct_field_getter, struct_field_setter, ts_struct_field_t
 
 #[derive(Clone, Copy)]
 pub(super) enum InvokeTarget<'a> {
-    /// Borrowed or cached target expression that must not be released.
+    /// Borrowed target expression that must not be released.
     Borrowed(&'a str),
+    StaticFactory(&'a str),
     /// Temporary `this._obj.cast(IID_...)` target released in `finally`.
-    TemporaryCast { iid_const: &'a str },
+    TemporaryCast {
+        iid_const: &'a str,
+    },
 }
 
 impl<'a> InvokeTarget<'a> {
     pub(super) fn obj_expr(self) -> &'a str {
         match self {
             Self::Borrowed(expr) => expr,
+            Self::StaticFactory(_) => "__factory",
             Self::TemporaryCast { .. } => "__target",
         }
     }
 
     pub(super) fn cast_iid(self) -> Option<String> {
         match self {
-            Self::Borrowed(_) => None,
+            Self::Borrowed(_) | Self::StaticFactory(_) => None,
             Self::TemporaryCast { iid_const } => Some(iid_const.to_string()),
+        }
+    }
+
+    fn scoped(self, expr: String) -> String {
+        match self {
+            Self::StaticFactory(accessor) => format!("{accessor}(__factory => {expr})"),
+            _ => expr,
+        }
+    }
+
+    fn scoped_setter(self, line: String) -> String {
+        match self {
+            Self::StaticFactory(_) => format!("{};", self.scoped(format!("{{ {line} }}"))),
+            _ => line,
+        }
+    }
+
+    fn event_target(self) -> &'a str {
+        match self {
+            Self::StaticFactory(accessor) => accessor,
+            _ => self.obj_expr(),
         }
     }
 }
@@ -964,12 +990,12 @@ pub fn project_class(
     let (projected_ctor, has_composable_ctor) =
         project_constructor(context, class, known_types, &delegate_names, delegate_sigs);
     members.push(ProjectedMember::Constructor(projected_ctor));
-    let tracker = ref_marker("trackProjectedValue");
+    let tracker = lifetime_marker("trackProjectedValue");
     let owned_obj = if let Some(ref iface) = class.default_interface {
         if iface.iid.is_empty() {
             format!("{}(obj, '{}')", tracker, class.name)
         } else {
-            let caster = ref_marker("castProjectedValueOwned");
+            let caster = lifetime_marker("castProjectedValueOwned");
             format!("{}(obj, IID_{}, '{}')", caster, iface.name, class.name)
         }
     } else {
@@ -979,7 +1005,7 @@ pub fn project_class(
         if iface.iid.is_empty() {
             format!("{}(obj, '{}')", tracker, class.name)
         } else {
-            let caster = ref_marker("castProjectedValueBorrowed");
+            let caster = lifetime_marker("castProjectedValueBorrowed");
             format!("{}(obj, IID_{}, '{}')", caster, iface.name, class.name)
         }
     } else {
@@ -1017,6 +1043,10 @@ pub fn project_class(
     // Default constructor (static create/createDefault)
     if class.has_default_constructor {
         let ctor_name = default_activation_method_name(class);
+        let activate = format!(
+            "{}._defaultActivationFactory(__factory => __get_ActivateInstance().invoke(__factory, []))",
+            class.name
+        );
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: ctor_name.into(),
             doc: Some(DocInfo {
@@ -1030,14 +1060,8 @@ pub fn project_class(
             return_type: class.name.clone(),
             async_kind: AsyncKind::None,
             is_static: true,
-            invoke_expr: format!(
-                "__get_ActivateInstance().invoke({}._defaultActivationFactory(), [])",
-                class.name,
-            ),
-            sync_return_expr: Some(format!(
-                "{}._fromNative(__get_ActivateInstance().invoke({}._defaultActivationFactory(), []))",
-                class.name, class.name,
-            )),
+            sync_return_expr: Some(format!("{}._fromNative({activate})", class.name)),
+            invoke_expr: activate,
             async_convert_v: None,
             is_void: false,
             array_return_expr: None,
@@ -1156,7 +1180,7 @@ pub fn project_class(
             overload_of: None,
             target_cast_iid: None,
         }));
-        let release = ref_marker("releaseProjected");
+        let release = lifetime_marker("releaseProjected");
         members.push(ProjectedMember::Method(ProjectedMethod {
             name: "create".into(),
             doc: Some(DocInfo {
@@ -1376,35 +1400,26 @@ pub fn project_class(
         members.push(ProjectedMember::AsCast);
     }
 
-    // Static cache fields + accessors
-    let mut static_cache_fields = Vec::new();
+    let with_factory = lifetime_marker("withActivationFactory");
     let mut static_accessors = Vec::new();
     let mut declared: HashSet<String> = HashSet::new();
     if class.has_default_constructor {
-        static_cache_fields.push("static __defaultActivationFactory;".into());
         static_accessors.push(format!(
-            "static _defaultActivationFactory() {{ return {class}.__defaultActivationFactory ??= DynWinRtValue.activationFactory('{full}'); }}",
-            class = class.name,
+            "static _defaultActivationFactory(fn) {{ return {with_factory}(DynWinRtValue, '{full}', null, fn); }}",
             full = class.full_name,
         ));
     }
-    for iface in &class.factory_interfaces {
-        let key = format!("f_{}", iface.name);
+    for (prefix, iface) in class
+        .factory_interfaces
+        .iter()
+        .map(|i| ("f", i))
+        .chain(class.static_interfaces.iter().map(|i| ("s", i)))
+    {
+        let key = format!("{prefix}_{}", iface.name);
         if !iface.iid.is_empty() && declared.insert(key.clone()) {
-            static_cache_fields.push(format!("static _{};", key));
             static_accessors.push(format!(
-                "static {k}() {{ return {cls}._{k} ??= DynWinRtValue.activationFactory('{full}').cast(IID_{iface}); }}",
-                k = key, cls = class.name, iface = iface.name, full = class.full_name
-            ));
-        }
-    }
-    for iface in &class.static_interfaces {
-        let key = format!("s_{}", iface.name);
-        if !iface.iid.is_empty() && declared.insert(key.clone()) {
-            static_cache_fields.push(format!("static _{};", key));
-            static_accessors.push(format!(
-                "static {k}() {{ return {cls}._{k} ??= DynWinRtValue.activationFactory('{full}').cast(IID_{iface}); }}",
-                k = key, cls = class.name, iface = iface.name, full = class.full_name
+                "static {key}(fn) {{ return {with_factory}(DynWinRtValue, '{full}', IID_{iface}, fn); }}",
+                iface = iface.name, full = class.full_name
             ));
         }
     }
@@ -1971,7 +1986,6 @@ pub fn project_class(
             doc,
             members,
             required_ifaces,
-            static_cache_fields,
             static_accessors,
             is_closable,
             composable,
@@ -2179,9 +2193,6 @@ fn finalize_projected_file_shared_imports(file: &mut ProjectedFile) {
         }
     }
     for class in &file.classes {
-        for field in &class.static_cache_fields {
-            scan_text(field, &mut referenced_accessors, &mut referenced_enums);
-        }
         for accessor in &class.static_accessors {
             scan_text(accessor, &mut referenced_accessors, &mut referenced_enums);
         }
@@ -3084,7 +3095,7 @@ pub fn project_interface_with_required(
     }
 
     if crate::codegen::winrt::is_ibuffer_interface(&iface.namespace, &iface.name, &iface.iid) {
-        let caster = ref_marker("castProjectedValueOwned");
+        let caster = lifetime_marker("castProjectedValueOwned");
         members.extend(project_ibuffer_members(
             &iface.name,
             &format!(
@@ -3561,6 +3572,7 @@ fn project_delegate_with_names(
     if !used_structs.is_empty() {
         runtime_symbols.push("DynWinRtStruct".into());
     }
+    let identity = super::implementation::DELEGATE_IDENTITY_BINDING;
     let mut imports = vec![
         ProjectedImport {
             symbols: runtime_symbols,
@@ -3575,6 +3587,7 @@ fn project_delegate_with_names(
                 "DynWinRtMethodSig".into(),
                 "DynWinRtArray".into(),
                 "DynWinRtDelegateMethod".into(),
+                format!("sameWinrtObject as {identity}"),
             ],
             from: context.runtime_import_name().into(),
             runtime_only: true,

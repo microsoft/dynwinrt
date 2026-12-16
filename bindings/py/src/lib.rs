@@ -93,7 +93,9 @@ from collections.abc import (
     Iterable as _Iterable,
     Iterator as _Iterator,
     ItemsView as _ItemsView,
+    KeysView as _KeysView,
     Mapping as _Mapping,
+    MappingView as _MappingView,
     MutableMapping as _MutableMapping,
     MutableSequence as _MutableSequence,
     Sequence as _Sequence,
@@ -104,7 +106,8 @@ from contextvars import ContextVar as _ContextVar, copy_context as _copy_context
 from enum import IntEnum as _IntEnum
 from operator import index as _index
 from threading import current_thread as _thread_current_thread
-from types import TracebackType as _TracebackType
+from sys import modules as _sys_modules
+from types import MappingProxyType as _MappingProxyType, TracebackType as _TracebackType
 from typing import Any as _Any, Awaitable as _Awaitable, Callable as _Callable
 from typing import Protocol as _Protocol, TypeVar as _TypeVar
 from uuid import UUID as _UUID
@@ -448,34 +451,93 @@ def _dynwinrt_check_i64(value, label):
 def _dynwinrt_ticks_to_microseconds(value):
     return value // 10 if value >= 0 else -((-value) // 10)
 
+_timedelta_days = _timedelta.days.__get__
+_timedelta_seconds = _timedelta.seconds.__get__
+_timedelta_microseconds = _timedelta.microseconds.__get__
+
 def _dynwinrt_raw_timedelta_ticks(value):
-    return ((value.days * 86400 + value.seconds) * 1_000_000 + value.microseconds) * 10
+    return (
+        (_timedelta_days(value) * 86400 + _timedelta_seconds(value)) * 1_000_000
+        + _timedelta_microseconds(value)
+    ) * 10
 
 def _dynwinrt_span_ticks(value):
-    if isinstance(value, WinRTTimeSpan):
+    value_type = type(value)
+    if issubclass(value_type, WinRTTimeSpan):
         return value._duration
-    if isinstance(value, _timedelta):
+    if issubclass(value_type, _timedelta):
         return _dynwinrt_raw_timedelta_ticks(value)
     return None
+
+def _dynwinrt_divide_and_round(a, b):
+    q, r = divmod(a, b)
+    r *= 2
+    greater_than_half = r > b if b > 0 else r < b
+    if greater_than_half or (r == b and q % 2 == 1):
+        q += 1
+    return q
 
 def _dynwinrt_datetime_diff_result(ticks):
     if _WINRT_I64_MIN <= ticks <= _WINRT_I64_MAX:
         return _dynwinrt_ticks_to_timedelta(ticks)
     return _timedelta(microseconds=_dynwinrt_ticks_to_microseconds(ticks))
 
+_datetime_year = _datetime.year.__get__
+_datetime_month = _datetime.month.__get__
+_datetime_day = _datetime.day.__get__
+_datetime_hour = _datetime.hour.__get__
+_datetime_minute = _datetime.minute.__get__
+_datetime_second = _datetime.second.__get__
+_datetime_microsecond = _datetime.microsecond.__get__
+_datetime_tzinfo = _datetime.tzinfo.__get__
+_datetime_fold = _datetime.fold.__get__
+_datetime_utcoffset = _datetime.utcoffset
+_datetime_replace = _datetime.replace
+
+def _dynwinrt_base_datetime_aware(value):
+    if type(value) is _datetime:
+        return value
+    return _datetime(
+        _datetime_year(value),
+        _datetime_month(value),
+        _datetime_day(value),
+        _datetime_hour(value),
+        _datetime_minute(value),
+        _datetime_second(value),
+        _datetime_microsecond(value),
+        _datetime_tzinfo(value),
+        fold=_datetime_fold(value),
+    )
+
+def _dynwinrt_raw_datetime_ticks(plain, offset):
+    if not issubclass(type(offset), _timedelta):
+        raise TypeError('utcoffset() must return a datetime.timedelta or None')
+    return _dynwinrt_raw_timedelta_ticks(
+        _datetime_replace(plain, tzinfo=None) - _WINRT_EPOCH_NAIVE
+    ) - _dynwinrt_raw_timedelta_ticks(offset)
+
 def _dynwinrt_is_fold_ambiguous(value):
-    if type(value.tzinfo) is _timezone:
+    tz = _datetime_tzinfo(value)
+    if tz is None or type(tz) is _timezone:
         return False
-    return value.replace(fold=0).utcoffset() != value.replace(fold=1).utcoffset()
+    plain = _dynwinrt_base_datetime_aware(value)
+    off0 = _datetime_utcoffset(_datetime_replace(plain, fold=0))
+    off1 = _datetime_utcoffset(_datetime_replace(plain, fold=1))
+    if off0 is None or off1 is None:
+        return off0 is not off1
+    if not issubclass(type(off0), _timedelta) or not issubclass(type(off1), _timedelta):
+        raise TypeError('utcoffset() must return a datetime.timedelta or None')
+    return _dynwinrt_raw_timedelta_ticks(off0) != _dynwinrt_raw_timedelta_ticks(off1)
 
 class WinRTTimeSpan(_timedelta):
     '''A ``datetime.timedelta`` subclass preserving exact signed 64-bit WinRT 100ns ticks.
 
-    Addition, subtraction, and unary operations (``+``, ``-``, ``abs``) on ``WinRTTimeSpan``
-    stay tick-exact and raise ``OverflowError`` if the result exceeds signed 64-bit ticks.
-    Because CPython's ``datetime`` handles ``timedelta`` subclasses directly, use
-    ``WinRTDateTime.from_datetime(dt) +/- ts`` (or ``.duration`` ticks) when exact 100ns
-    arithmetic with a plain ``datetime`` is needed. Unrelated third-party sibling
+    Arithmetic (``+``, ``-``, ``*``, ``/``, ``//``, ``%``, ``divmod``), unary operations
+    (``+``, ``-``, ``abs``), comparisons, and ``total_seconds()`` on ``WinRTTimeSpan``
+    stay tick-exact and raise ``OverflowError`` if a ``TimeSpan`` result exceeds signed
+    64-bit ticks. Because CPython's ``datetime`` handles ``timedelta`` subclasses directly,
+    use ``WinRTDateTime.from_datetime(dt) +/- ts`` (or ``.duration`` ticks) when exact
+    100ns arithmetic with a plain ``datetime`` is needed. Unrelated third-party sibling
     subclasses of ``timedelta`` placed on the left-hand side of a comparison use
     CPython's inherited microsecond comparison without delegating to ``WinRTTimeSpan``.
     '''
@@ -498,6 +560,9 @@ class WinRTTimeSpan(_timedelta):
     @property
     def duration(self):
         return self._duration
+
+    def total_seconds(self):
+        return self._duration / 10_000_000
 
     def __add__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
@@ -522,6 +587,80 @@ class WinRTTimeSpan(_timedelta):
         if other_ticks is None:
             return NotImplemented
         return _dynwinrt_ticks_to_timedelta(other_ticks - self._duration)
+
+    def __mul__(self, other):
+        other_type = type(other)
+        if issubclass(other_type, int):
+            return _dynwinrt_ticks_to_timedelta(self._duration * int.__index__(other))
+        if issubclass(other_type, float):
+            a, b = float.as_integer_ratio(other)
+            return _dynwinrt_ticks_to_timedelta(_dynwinrt_divide_and_round(self._duration * a, b))
+        return NotImplemented
+
+    def __rmul__(self, other):
+        return self.__mul__(other)
+
+    def __truediv__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is not None:
+            return self._duration / other_ticks
+        other_type = type(other)
+        if issubclass(other_type, int):
+            return _dynwinrt_ticks_to_timedelta(
+                _dynwinrt_divide_and_round(self._duration, int.__index__(other))
+            )
+        if issubclass(other_type, float):
+            a, b = float.as_integer_ratio(other)
+            return _dynwinrt_ticks_to_timedelta(
+                _dynwinrt_divide_and_round(self._duration * b, a)
+            )
+        return NotImplemented
+
+    def __rtruediv__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return other_ticks / self._duration
+
+    def __floordiv__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is not None:
+            return self._duration // other_ticks
+        if issubclass(type(other), int):
+            return _dynwinrt_ticks_to_timedelta(self._duration // int.__index__(other))
+        return NotImplemented
+
+    def __rfloordiv__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return other_ticks // self._duration
+
+    def __mod__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_ticks_to_timedelta(self._duration % other_ticks)
+
+    def __rmod__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        return _dynwinrt_ticks_to_timedelta(other_ticks % self._duration)
+
+    def __divmod__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        q, r = divmod(self._duration, other_ticks)
+        return (q, _dynwinrt_ticks_to_timedelta(r))
+
+    def __rdivmod__(self, other):
+        other_ticks = _dynwinrt_span_ticks(other)
+        if other_ticks is None:
+            return NotImplemented
+        q, r = divmod(other_ticks, self._duration)
+        return (q, _dynwinrt_ticks_to_timedelta(r))
 
     def __neg__(self):
         return _dynwinrt_ticks_to_timedelta(-self._duration)
@@ -644,23 +783,40 @@ class WinRTDateTime(_datetime):
         return self._out_of_range
 
     def _compare_pair(self, other):
-        if not isinstance(other, _datetime):
+        other_type = type(other)
+        if not issubclass(other_type, _datetime):
             return None
-        if isinstance(other, WinRTDateTime):
+        if issubclass(other_type, WinRTDateTime):
             return (self._universal_time, other._universal_time)
-        if other.utcoffset() is None:
+        plain = _dynwinrt_base_datetime_aware(other)
+        offset = _datetime_utcoffset(plain)
+        if offset is None:
             return 'naive'
-        return (self._universal_time, _dynwinrt_datetime_to_ticks(other))
+        return (self._universal_time, _dynwinrt_raw_datetime_ticks(plain, offset))
 
     def __eq__(self, other):
-        pair = self._compare_pair(other)
-        if pair is None:
+        other_type = type(other)
+        if not issubclass(other_type, _datetime):
             return NotImplemented
-        if pair == 'naive':
+        if issubclass(other_type, WinRTDateTime):
+            return self._universal_time == other._universal_time
+        plain = _dynwinrt_base_datetime_aware(other)
+        offset = _datetime_utcoffset(plain)
+        if offset is None:
             return False
-        if not isinstance(other, WinRTDateTime) and _dynwinrt_is_fold_ambiguous(other):
+        if self._universal_time != _dynwinrt_raw_datetime_ticks(plain, offset):
             return False
-        return pair[0] == pair[1]
+        if _dynwinrt_is_fold_ambiguous(plain):
+            return False
+        if other_type is not _datetime and type(_datetime_tzinfo(plain)) is not _timezone:
+            ref = WinRTDateTime._plain_equivalent_datetime(self)
+            if ref is None:
+                return False
+            try:
+                return _datetime.__eq__(ref, other) is True
+            except Exception:
+                return False
+        return True
 
     def __ne__(self, other):
         result = self.__eq__(other)
@@ -698,17 +854,37 @@ class WinRTDateTime(_datetime):
             raise TypeError(\"can't compare offset-naive and offset-aware datetimes\")
         return pair[0] >= pair[1]
 
+    def _plain_equivalent_datetime(self):
+        ticks = self._universal_time
+        if ticks % 10 != 0:
+            return None
+        if self._out_of_range:
+            if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
+                offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
+                return _datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset))
+            if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
+                offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
+                return _datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset))
+            return None
+        return _datetime(
+            _datetime_year(self),
+            _datetime_month(self),
+            _datetime_day(self),
+            _datetime_hour(self),
+            _datetime_minute(self),
+            _datetime_second(self),
+            _datetime_microsecond(self),
+            _timezone.utc,
+        )
+
     def __hash__(self):
         ticks = self._universal_time
         if ticks % 10 != 0:
             return hash(('WinRTDateTime', ticks))
         if self._out_of_range:
-            if _WINRT_MIN_DATETIME_TICKS - _WINRT_MAX_TZ_OFFSET_TICKS <= ticks < _WINRT_MIN_DATETIME_TICKS:
-                offset = _timedelta(microseconds=(_WINRT_MIN_DATETIME_TICKS - ticks) // 10)
-                return hash(_datetime(1, 1, 1, 0, 0, 0, 0, tzinfo=_timezone(offset)))
-            if _WINRT_MAX_DATETIME_WHOLE_TICKS < ticks <= _WINRT_MAX_DATETIME_WHOLE_TICKS + _WINRT_MAX_TZ_OFFSET_TICKS:
-                offset = -_timedelta(microseconds=(ticks - _WINRT_MAX_DATETIME_WHOLE_TICKS) // 10)
-                return hash(_datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=_timezone(offset)))
+            ref = WinRTDateTime._plain_equivalent_datetime(self)
+            if ref is not None:
+                return _datetime.__hash__(ref)
             return hash(('WinRTDateTime', ticks))
         return _datetime.__hash__(self)
 
@@ -718,13 +894,13 @@ class WinRTDateTime(_datetime):
                 f'WinRT DateTime value ({self._universal_time} ticks) is outside the range of datetime.datetime'
             )
         return _datetime(
-            self.year,
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-            self.microsecond,
+            _datetime_year(self),
+            _datetime_month(self),
+            _datetime_day(self),
+            _datetime_hour(self),
+            _datetime_minute(self),
+            _datetime_second(self),
+            _datetime_microsecond(self),
             _timezone.utc,
         )
 
@@ -741,7 +917,7 @@ class WinRTDateTime(_datetime):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is None:
             return NotImplemented
-        return _dynwinrt_ticks_to_datetime(self._universal_time + other_ticks)
+        return WinRTDateTime(self._universal_time + other_ticks)
 
     def __radd__(self, other):
         return self.__add__(other)
@@ -749,18 +925,32 @@ class WinRTDateTime(_datetime):
     def __sub__(self, other):
         other_ticks = _dynwinrt_span_ticks(other)
         if other_ticks is not None:
-            return _dynwinrt_ticks_to_datetime(self._universal_time - other_ticks)
-        if isinstance(other, _datetime):
-            if other.utcoffset() is None:
+            return WinRTDateTime(self._universal_time - other_ticks)
+        other_type = type(other)
+        if issubclass(other_type, WinRTDateTime):
+            return _dynwinrt_datetime_diff_result(self._universal_time - other._universal_time)
+        if issubclass(other_type, _datetime):
+            plain = _dynwinrt_base_datetime_aware(other)
+            offset = _datetime_utcoffset(plain)
+            if offset is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            return _dynwinrt_datetime_diff_result(self._universal_time - _dynwinrt_datetime_to_ticks(other))
+            return _dynwinrt_datetime_diff_result(
+                self._universal_time - _dynwinrt_raw_datetime_ticks(plain, offset)
+            )
         return NotImplemented
 
     def __rsub__(self, other):
-        if isinstance(other, _datetime):
-            if other.utcoffset() is None:
+        other_type = type(other)
+        if issubclass(other_type, WinRTDateTime):
+            return _dynwinrt_datetime_diff_result(other._universal_time - self._universal_time)
+        if issubclass(other_type, _datetime):
+            plain = _dynwinrt_base_datetime_aware(other)
+            offset = _datetime_utcoffset(plain)
+            if offset is None:
                 raise TypeError(\"can't subtract offset-naive and offset-aware datetimes\")
-            return _dynwinrt_datetime_diff_result(_dynwinrt_datetime_to_ticks(other) - self._universal_time)
+            return _dynwinrt_datetime_diff_result(
+                _dynwinrt_raw_datetime_ticks(plain, offset) - self._universal_time
+            )
         return NotImplemented
 
     def __repr__(self):
@@ -781,16 +971,16 @@ WinRTDateTime.MIN = WinRTDateTime(_WINRT_I64_MIN)
 WinRTDateTime.MAX = WinRTDateTime(_WINRT_I64_MAX)
 
 def _dynwinrt_datetime_to_ticks(value):
-    if isinstance(value, WinRTDateTime):
+    value_type = type(value)
+    if issubclass(value_type, WinRTDateTime):
         return value._universal_time
-    if not isinstance(value, _datetime):
+    if not issubclass(value_type, _datetime):
         raise TypeError('requires datetime.datetime object')
-    offset = value.utcoffset()
+    plain = _dynwinrt_base_datetime_aware(value)
+    offset = _datetime_utcoffset(plain)
     if offset is None:
         raise ValueError('requires a timezone-aware datetime.datetime object')
-    ticks = _dynwinrt_raw_timedelta_ticks(
-        value.replace(tzinfo=None) - _WINRT_EPOCH_NAIVE
-    ) - _dynwinrt_raw_timedelta_ticks(offset)
+    ticks = _dynwinrt_raw_datetime_ticks(plain, offset)
     if ticks < _WINRT_I64_MIN or ticks > _WINRT_I64_MAX:
         raise OverflowError(f'{value!r} is out of range for WinRT DateTime')
     return ticks
@@ -804,9 +994,10 @@ def _dynwinrt_ticks_to_datetime(value):
     return _WINRT_EPOCH + _timedelta(microseconds=ticks // 10)
 
 def _dynwinrt_timedelta_to_ticks(value):
-    if isinstance(value, WinRTTimeSpan):
+    value_type = type(value)
+    if issubclass(value_type, WinRTTimeSpan):
         return value._duration
-    if not isinstance(value, _timedelta):
+    if not issubclass(value_type, _timedelta):
         raise TypeError('requires datetime.timedelta object')
     ticks = _dynwinrt_raw_timedelta_ticks(value)
     if ticks < _WINRT_I64_MIN or ticks > _WINRT_I64_MAX:
@@ -819,23 +1010,189 @@ def _dynwinrt_ticks_to_timedelta(value):
         return _timedelta(microseconds=ticks // 10)
     return WinRTTimeSpan(ticks)
 
-def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
-    raw = getattr(value, '_obj', value)
+_WINRT_E_NOINTERFACE = -2147467262
+
+def _dynwinrt_native_collection(value):
+    raw = getattr(value, '_collection_obj', None)
     if isinstance(raw, DynWinRTValue):
         return raw
-    if isinstance(raw, DynWinRTArray):
-        return raw.to_value()
-    if bytes_like and isinstance(raw, (bytes, bytearray, memoryview)):
-        return _dynwinrt_bytes_array_value(raw)
-    return DynWinRTArray.from_values([wrap(item) for item in raw], element_type).to_value()
+    raw = getattr(value, '_obj', None)
+    if isinstance(raw, DynWinRTValue):
+        return raw
+    return None
+
+def _dynwinrt_is_native_collection_wrapper(value):
+    return isinstance(value, (_WinRTMappingMixin, _WinRTSequenceMixin, _WinRTIterableMixin, _WinRTIteratorMixin))
+
+def _dynwinrt_nointerface_error():
+    return OSError(0, 'No such interface supported', None, _WINRT_E_NOINTERFACE)
+
+def _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, read_only_view):
+    from_iterator = isinstance(value, _WinRTIteratorMixin)
+    copy = _dynwinrt_try_copy_native_iterator if from_iterator else _dynwinrt_try_copy_native_vector
+    copied = copy(raw, element_type, read_only_view)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
+            copied = _dynwinrt_try_copy_native_vector_from_source(
+                raw, src_types[0], wrap, element_type, read_only_view, from_iterator=from_iterator
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type):
+    from_iterator = isinstance(value, _WinRTIteratorMixin)
+    copied = _dynwinrt_try_copy_native_array(raw, element_type, from_iterator=from_iterator)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if isinstance(src_types, tuple) and len(src_types) == 1 and isinstance(src_types[0], DynWinRTType):
+            copied = _dynwinrt_try_copy_native_array_from_source(
+                raw, src_types[0], wrap, element_type, from_iterator=from_iterator
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_map_keys_or_fail(value, raw, wrap, element_type, as_array, read_only_view):
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if (
+            isinstance(src_types, tuple)
+            and len(src_types) == 2
+            and isinstance(src_types[0], DynWinRTType)
+            and isinstance(src_types[1], DynWinRTType)
+        ):
+            copied = _dynwinrt_try_copy_native_map_keys_from_source(
+                raw, src_types[0], src_types[1], wrap, element_type, as_array, read_only_view
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_copy_native_map_or_fail(value, raw, wrap_key, wrap_value, key_type, value_type, read_only_view):
+    copied = _dynwinrt_try_copy_native_map(raw, key_type, value_type, read_only_view)
+    if copied is not None:
+        return copied
+    get_types = getattr(type(value), '_dynwinrt_collection_types', None)
+    if callable(get_types):
+        src_types = get_types()
+        if (
+            isinstance(src_types, tuple)
+            and len(src_types) == 2
+            and isinstance(src_types[0], DynWinRTType)
+            and isinstance(src_types[1], DynWinRTType)
+        ):
+            copied = _dynwinrt_try_copy_native_map_from_source(
+                raw, src_types[0], src_types[1], wrap_key, wrap_value, key_type, value_type, read_only_view
+            )
+            if copied is not None:
+                return copied
+        raise _dynwinrt_nointerface_error()
+    if _dynwinrt_is_native_collection_wrapper(value):
+        raise _dynwinrt_nointerface_error()
+    return None
+
+def _dynwinrt_array(value, wrap, element_type, bytes_like=False):
+    if isinstance(value, DynWinRTArray):
+        return value.to_value()
+    if isinstance(value, DynWinRTValue):
+        return value
+    if bytes_like and isinstance(value, (bytes, bytearray, memoryview)):
+        return _dynwinrt_bytes_array_value(value)
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, True, False
+            )
+            if copied is not None:
+                return copied
+    elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_array_or_fail(value, raw, wrap, element_type)
+            if copied is not None:
+                return copied
+    return DynWinRTArray.from_values([wrap(item) for item in value], element_type).to_value()
 
 def _dynwinrt_vector(value, wrap, element_type):
-    raw = getattr(value, '_obj', value)
+    if isinstance(value, DynWinRTValue):
+        return value
+    raw = getattr(value, '_obj', None)
     if isinstance(raw, DynWinRTValue):
+        # Older projections also use this mutable path for IIterable inputs.
+        if isinstance(value, _WinRTIteratorMixin) and not (raw.is_null() and not raw.is_released()):
+            copied = _dynwinrt_try_copy_native_iterator(raw, element_type, False)
+            if copied is None:
+                raise _dynwinrt_nointerface_error()
+            return copied
         return raw
-    return DynWinRTValue.create_vector([wrap(item) for item in raw], element_type)
+    return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
+
+def _dynwinrt_vector_view(value, wrap, element_type, target_iid):
+    raw = _dynwinrt_native_collection(value)
+    if raw is None and isinstance(value, DynWinRTValue):
+        raw = value
+    if raw is not None:
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE:
+                if isinstance(value, _Mapping):
+                    copied = _dynwinrt_copy_native_map_keys_or_fail(
+                        value, raw, wrap, element_type, False, True
+                    )
+                    if copied is not None:
+                        return copied
+                elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+                    copied = _dynwinrt_copy_native_vector_or_fail(
+                        value, raw, wrap, element_type, True
+                    )
+                    if copied is not None:
+                        return copied
+                else:
+                    raise
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    return DynWinRTValue.create_vector_view([wrap(item) for item in value], element_type)
 
 def _dynwinrt_new_vector(value, wrap, element_type):
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_keys_or_fail(
+                value, raw, wrap, element_type, False, False
+            )
+            if copied is not None:
+                return copied
+    elif isinstance(value, _Iterable) and not isinstance(value, (str, bytes, bytearray)):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_vector_or_fail(value, raw, wrap, element_type, False)
+            if copied is not None:
+                return copied
     return DynWinRTValue.create_vector([wrap(item) for item in value], element_type)
 
 def _dynwinrt_map(value, wrap_key, wrap_value, key_type, value_type):
@@ -844,6 +1201,55 @@ def _dynwinrt_map(value, wrap_key, wrap_value, key_type, value_type):
         return raw
     items = list(raw.items())
     return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_new_map(value, wrap_key, wrap_value, key_type, value_type):
+    if isinstance(value, _Mapping):
+        raw = _dynwinrt_native_collection(value)
+        if raw is not None:
+            copied = _dynwinrt_copy_native_map_or_fail(
+                value, raw, wrap_key, wrap_value, key_type, value_type, False
+            )
+            if copied is not None:
+                return copied
+    items = list(value.items())
+    return DynWinRTValue.create_map(
+        [wrap_key(key) for key, _ in items],
+        [wrap_value(item) for _, item in items],
+        key_type,
+        value_type,
+    )
+
+def _dynwinrt_map_view(value, wrap_key, wrap_value, key_type, value_type, target_iid):
+    raw = _dynwinrt_native_collection(value)
+    if raw is None and isinstance(value, DynWinRTValue):
+        raw = value
+    if raw is not None:
+        if raw.is_null() and not raw.is_released():
+            return raw
+        try:
+            cast_val = raw.cast(target_iid)
+        except OSError as exc:
+            if (
+                getattr(exc, 'winerror', None) == _WINRT_E_NOINTERFACE
+                and isinstance(value, _Mapping)
+            ):
+                copied = _dynwinrt_copy_native_map_or_fail(
+                    value, raw, wrap_key, wrap_value, key_type, value_type, True
+                )
+                if copied is not None:
+                    return copied
+            else:
+                raise
+        else:
+            cast_val.release()
+            return raw
+    items = list(value.items())
+    return DynWinRTValue.create_map_view(
         [wrap_key(key) for key, _ in items],
         [wrap_value(item) for _, item in items],
         key_type,
@@ -942,44 +1348,49 @@ def _dynwinrt_mapping_equal(left, right):
             return False
     return not right_values
 
+def _dynwinrt_sequence_getter(sequence):
+    cls = type(sequence)
+    iid = getattr(cls, '_dynwinrt_collection_iid', None) or getattr(cls, '_dynwinrt_interface_iid', None)
+    if isinstance(iid, WinGUID):
+        reader = _StringCollectionReader.for_vector(iid)
+        if reader is not None:
+            raw = _dynwinrt_native_collection(sequence)
+            if raw is not None:
+                return lambda i: reader(raw, i)
+    return sequence.get_at
+
 class _WinRTSequenceMixin(_Sequence):
     def __len__(self):
         return self.size
 
     def __getitem__(self, index):
         if isinstance(index, slice):
-            return [self.get_at(i) for i in range(*index.indices(len(self)))]
-        return self.get_at(_dynwinrt_normalize_index(index, len(self)))
+            get = _dynwinrt_sequence_getter(self)
+            return [get(i) for i in range(*index.indices(len(self)))]
+        return _dynwinrt_sequence_getter(self)(_dynwinrt_normalize_index(index, len(self)))
 
     def __contains__(self, value):
-        return any(_dynwinrt_collection_equal(item, value) for item in self)
+        get = _dynwinrt_sequence_getter(self)
+        return any(_dynwinrt_collection_equal(get(i), value) for i in range(len(self)))
 
     def index(self, value, start=0, stop=None):
-        start = _index(start)
-        if start < 0:
-            start = max(0, len(self) + start)
-        if stop is not None:
-            stop = _index(stop)
-            if stop < 0:
-                stop += len(self)
-        while stop is None or start < stop:
-            try:
-                item = self[start]
-            except IndexError:
-                break
-            if _dynwinrt_collection_equal(item, value):
-                return start
-            start += 1
+        start, stop, _ = slice(_index(start), stop).indices(len(self))
+        get = _dynwinrt_sequence_getter(self)
+        for i in range(start, stop):
+            if _dynwinrt_collection_equal(get(i), value):
+                return i
         raise ValueError
 
     def count(self, value):
-        return sum(1 for item in self if _dynwinrt_collection_equal(item, value))
+        get = _dynwinrt_sequence_getter(self)
+        return sum(1 for i in range(len(self)) if _dynwinrt_collection_equal(get(i), value))
 
 class _WinRTMutableSequenceMixin(_WinRTSequenceMixin, _MutableSequence):
     def __setitem__(self, index, value):
         if isinstance(index, slice):
             items = list(self)
             items[index] = value
+            _dynwinrt_preflight_non_null_collection(self, items)
             self.replace_all(items)
             return
         self.set_at(_dynwinrt_normalize_index(index, len(self)), value)
@@ -1016,11 +1427,59 @@ class _WinRTIteratorMixin(_Iterator):
     def __next__(self):
         if not self.has_current:
             raise StopIteration
-        value = self.current
+        iid = getattr(type(self), '_dynwinrt_interface_iid', None)
+        reader = _StringCollectionReader.for_iterator(iid) if isinstance(iid, WinGUID) else None
+        raw = getattr(self, '_obj', None) if reader is not None else None
+        value = reader(raw) if isinstance(raw, DynWinRTValue) else self.current
         self.move_next()
         return value
 
+_dynwinrt_missing_pair_value = object()
+
+def _dynwinrt_map_key_reader(mapping):
+    cls = type(mapping)
+    dispatch = getattr(cls, '_dynwinrt_map_dispatch', None)
+    iid = dispatch[0] if dispatch else getattr(cls, '_dynwinrt_interface_iid', None)
+    types = getattr(cls, '_dynwinrt_collection_types', None)
+    if not isinstance(iid, WinGUID):
+        return lambda pair: pair.key
+    reader = _StringCollectionReader.for_map(iid, types()[1]) if types else None
+    pair_type = None
+
+    def key(pair):
+        nonlocal reader, pair_type
+        if not types and type(pair) is not pair_type:
+            # preview.25 has eager pair registrations but no collection descriptors.
+            pair_type = type(pair)
+            pair_iid = getattr(pair_type, '_dynwinrt_interface_iid', None)
+            method = getattr(pair_type, '_dynwinrt_interface_method', None)
+            if method is None:
+                registration = getattr(pair_type, '_dynwinrt_interface_reg', None)
+                method = getattr(registration, 'method', None)
+            reader = (_StringCollectionReader.for_pair_method(pair_iid, method(6))
+                      if isinstance(pair_iid, WinGUID) and callable(method) else None)
+        raw = getattr(pair, '_obj', None) if reader is not None else None
+        return reader(raw) if isinstance(raw, DynWinRTValue) else pair.key
+    return key
+
+def _dynwinrt_pair_has_value(pair):
+    return (
+        getattr(type(pair), 'value', _dynwinrt_missing_pair_value)
+        is not _dynwinrt_missing_pair_value
+        or 'value' in getattr(pair, '__dict__', ())
+    )
+
 class _WinRTItemsView(_ItemsView):
+    def __iter__(self):
+        iter_pairs = getattr(self._mapping, '_iter_pairs', None)
+        if callable(iter_pairs):
+            read_key = _dynwinrt_map_key_reader(self._mapping)
+            for pair in iter_pairs():
+                key = read_key(pair)
+                yield (key, pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[key])
+            return
+        yield from super().__iter__()
+
     def __contains__(self, item):
         key, value = item
         try:
@@ -1030,6 +1489,15 @@ class _WinRTItemsView(_ItemsView):
         return _dynwinrt_collection_equal(candidate, value)
 
 class _WinRTValuesView(_ValuesView):
+    def __iter__(self):
+        iter_pairs = getattr(self._mapping, '_iter_pairs', None)
+        if callable(iter_pairs):
+            read_key = _dynwinrt_map_key_reader(self._mapping)
+            for pair in iter_pairs():
+                yield (pair.value if _dynwinrt_pair_has_value(pair) else self._mapping[read_key(pair)])
+            return
+        yield from super().__iter__()
+
     def __contains__(self, value):
         return any(_dynwinrt_collection_equal(item, value) for item in self)
 
@@ -1038,8 +1506,9 @@ class _WinRTMappingMixin(_Mapping):
         return self.size
 
     def __iter__(self):
+        read_key = _dynwinrt_map_key_reader(self)
         for pair in self._iter_pairs():
-            yield pair.key
+            yield read_key(pair)
 
     def __getitem__(self, key):
         if not self.has_key(key):
@@ -1054,6 +1523,51 @@ class _WinRTMappingMixin(_Mapping):
 
     def values(self):
         return _WinRTValuesView(self)
+
+def _dynwinrt_update_may_alias(target, source):
+    if not isinstance(source, _WinRTMappingMixin):
+        return False
+    # GetView can have a distinct IUnknown but still expire on writes to its
+    # backing map. IMapView has no API to query that map's identity.
+    if not isinstance(source, _MutableMapping):
+        return True
+    return _dynwinrt_native_collection(source).identity_raw() == _dynwinrt_native_collection(target).identity_raw()
+
+def _dynwinrt_unmodified_pairs(other, source, keys):
+    if other is source:
+        return True
+    if type(other) in (_ItemsView, _WinRTItemsView):
+        return other._mapping is source
+    if type(other) is _MappingProxyType and type(keys) is _KeysView:
+        items = other.items()
+        return type(items) in (_ItemsView, _WinRTItemsView) and items._mapping is source
+    return False
+
+def _dynwinrt_update_source(target, other, *, preflight=False, raw_objects=False):
+    values = _sys_modules.get('dynwinrt.values')
+    view_type = getattr(values, 'ObjectValueView', ())
+    keys = None
+    source = other
+    if isinstance(other, _MappingView):
+        source = getattr(other, '_mapping', None)
+    elif isinstance(other, _Mapping) and not isinstance(other, (_WinRTMappingMixin, view_type, dict)):
+        keys = other.keys()
+        source = getattr(keys, '_mapping', other)
+    if isinstance(source, view_type):
+        # A backing map proves possible aliasing, not which pairs a caller
+        # selected or whether it transformed their values.
+        if (raw_objects and type(source) in (view_type, values.MutableObjectValueView)
+                and _dynwinrt_unmodified_pairs(other, source, keys)):
+            other = source.raw.items()
+        source = source.raw
+    if not preflight and not _dynwinrt_update_may_alias(target, source):
+        return other
+    # A write invalidates live WinRT iterators, even when replacing an existing value.
+    if isinstance(other, _Mapping):
+        return [(key, other[key]) for key in other]
+    if hasattr(other, 'keys'):
+        return [(key, other[key]) for key in other.keys()]
+    return list(other)
 
 class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def __setitem__(self, key, value):
@@ -1074,12 +1588,10 @@ class _WinRTMutableMappingMixin(_WinRTMappingMixin, _MutableMapping):
     def update(self, other=(), /, **kwargs):
         contract = getattr(type(self), '_dynwinrt_non_null_collection_contract', None)
         native = getattr(self, '_collection_obj', self._obj)
-        if contract is None or not native._matches_runtime_class(*contract):
-            return super().update(other, **kwargs)
-        if hasattr(other, 'keys'):
-            entries = [(key, other[key]) for key in other.keys()]
-        else:
-            entries = list(other)
+        preflight = contract is not None and native._matches_runtime_class(*contract)
+        entries = _dynwinrt_update_source(self, other, preflight=preflight)
+        if not preflight:
+            return super().update(entries, **kwargs)
         entries.extend(kwargs.items())
         for key, _ in entries:
             if key is None:
@@ -1141,6 +1653,9 @@ async def _dynwinrt_await_operation(driver, terminal_future, result_box, convert
     try:
         if result_box:
             return _dynwinrt_replay_result(result_box)
+        # The coroutine may first run on a different loop than its creator.
+        if terminal_future.get_loop() is not _asyncio.get_running_loop():
+            raise RuntimeError('Task got Future attached to a different loop')
         try:
             status = await _asyncio.shield(terminal_future)
         except _asyncio.CancelledError:
@@ -1178,6 +1693,26 @@ async def _dynwinrt_await_operation(driver, terminal_future, result_box, convert
         result_box = None
         converter = None
 
+async def _dynwinrt_cancel_unstarted_operation(driver, terminal_future, result_box, exc):
+    _asyncio = _get_asyncio()
+    try:
+        driver._begin_cancel()
+        try:
+            if not terminal_future.done():
+                await _asyncio.shield(terminal_future)
+        finally:
+            if not result_box:
+                result_box[:] = ['cancelled', None]
+            if terminal_future.done():
+                driver._finish_terminal_cleanup()
+        raise exc
+    finally:
+        driver._detach()
+        driver = None
+        terminal_future = None
+        result_box = None
+        exc = None
+
 async def _dynwinrt_empty_coroutine():
     return None
 
@@ -1191,6 +1726,21 @@ def _dynwinrt_validate_throw(typ, value, traceback):
         )
     if traceback is not None and not isinstance(traceback, _TracebackType):
         raise TypeError('throw() third argument must be a traceback object')
+
+def _dynwinrt_materialize_throw(typ, value=None, traceback=None):
+    if isinstance(typ, BaseException):
+        exc = typ
+    elif value is None:
+        exc = typ()
+    elif isinstance(value, typ):
+        exc = value
+    elif isinstance(value, tuple):
+        exc = typ(*value)
+    else:
+        exc = typ(value)
+    if traceback is not None:
+        exc = exc.with_traceback(traceback)
+    return exc
 
 def _dynwinrt_link_cancellation(task, future, native=None):
     def cancel_inner(completed):
@@ -1217,6 +1767,7 @@ def _dynwinrt_dispatch_progress(dispatch_state, value):
         m.add_class::<super::runtime::RoApartment>()?;
         m.add_class::<super::runtime::WinGUID>()?;
         m.add_class::<super::runtime::DynWinRTType>()?;
+        m.add_class::<super::runtime::StringCollectionReader>()?;
         m.add_class::<super::runtime::DynWinRTMethodSig>()?;
         m.add_class::<super::runtime::DynWinRTMethodHandle>()?;
         m.add_class::<super::runtime::DynWinRTOverrideInterface>()?;
@@ -1312,6 +1863,38 @@ _Coroutine.register(_DynWinRTAsyncWithProgress)
         )?)?;
         m.add_function(wrap_pyfunction!(
             super::runtime::_dynwinrt_bytes_array_value,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_iterator,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_vector,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_array,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_vector_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_array_from_source,
+            m
+        )?)?;
+        m.add_function(wrap_pyfunction!(
+            super::runtime::_dynwinrt_try_copy_native_map_keys_from_source,
             m
         )?)?;
         m.add_function(wrap_pyfunction!(

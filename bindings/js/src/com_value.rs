@@ -14,11 +14,6 @@ use windows::core::{IUnknown, Interface, GUID};
 
 static NULL_WINRT: dynwinrt::WinRTValue = dynwinrt::WinRTValue::Null;
 
-#[inline]
-pub(crate) fn null_winrt() -> &'static dynwinrt::WinRTValue {
-  &NULL_WINRT
-}
-
 struct ClearedValueState {
   _winrt: dynwinrt::WinRTValue,
   _storage: Option<CallStorage>,

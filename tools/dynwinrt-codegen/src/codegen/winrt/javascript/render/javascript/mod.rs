@@ -14,7 +14,7 @@ use crate::codegen::winrt::javascript::JavaScriptModuleFormat;
 use crate::codegen::winrt::javascript::ir::*;
 use crate::codegen::winrt::javascript::signature::{
     REF_MARKER_PREFIX, REF_MARKER_SUFFIX, enum_type_export_name, interface_method_call,
-    interface_mixin_export_name, ref_marker,
+    interface_mixin_export_name, lifetime_marker, ref_marker,
 };
 
 use commonjs::{convert_to_cjs_with_lazy, resolve_ref_markers};
@@ -66,6 +66,13 @@ fn is_left_ident_boundary(text: &str, i: usize) -> bool {
 /// Fully UTF-8 safe for non-ASCII comments, strings, and Unicode identifiers.
 fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
     let mut idents = std::collections::HashSet::new();
+    visit_js_code_identifiers(code, |_, ident| {
+        idents.insert(ident);
+    });
+    idents
+}
+
+pub(crate) fn visit_js_code_identifiers<'a>(code: &'a str, mut visit: impl FnMut(usize, &'a str)) {
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -123,7 +130,7 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
                     break;
                 }
             }
-            idents.insert(&code[start..i]);
+            visit(start, &code[start..i]);
             continue;
         }
         if b >= 0x80 {
@@ -147,7 +154,7 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
                             break;
                         }
                     }
-                    idents.insert(&code[start..i]);
+                    visit(start, &code[start..i]);
                     continue;
                 }
                 i += ch.len_utf8();
@@ -156,7 +163,6 @@ fn collect_js_code_identifiers(code: &str) -> std::collections::HashSet<&str> {
         }
         i += 1;
     }
-    idents
 }
 
 /// Render a projected file using the default CommonJS format with lazy sibling requires.
@@ -199,6 +205,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "installInterfaceMixin",
     "bindMethodHandle",
     "withOwnedInputs",
+    "withActivationFactory",
     "boxOwnedObject",
     "awaitAbortableAsync",
     "createProgressAsync",
@@ -210,6 +217,9 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "iterateWinRtMap",
     "projectOwnedDelegate",
     "projectOwnedDelegateArray",
+    "projectOwnedArrayValue",
+    "consumeOwnedArrayValue",
+    "projectOwnedOutputs",
     "isTypedArray",
     "impl",
     "getCompositionOwner",
@@ -225,6 +235,7 @@ const LIFETIME_HELPER_SYMBOLS: &[&str] = &[
 ];
 
 const DELEGATE_LIFETIME_HELPER_SYMBOLS: &[&str] = &[
+    "withOwnedInputs",
     "castProjectedValueBorrowed",
     "castProjectedValueOwned",
     "trackProjectedValue",
@@ -232,6 +243,9 @@ const DELEGATE_LIFETIME_HELPER_SYMBOLS: &[&str] = &[
     "releaseProjected",
     "projectOwnedDelegate",
     "projectOwnedDelegateArray",
+    "projectOwnedArrayValue",
+    "consumeOwnedArrayValue",
+    "projectOwnedOutputs",
     "isTypedArray",
     "impl",
 ];
@@ -244,21 +258,7 @@ const RUNTIME_CLASS_HELPER_SYMBOLS: &[&str] = &[
     "projectBorrowedClass",
 ];
 
-/// Internal runtime helper symbols emitted exclusively by `render/javascript/mod.rs`.
-/// Whenever a module declares or imports a WinRT symbol with one of these names
-/// (e.g. a custom class named `installInterfaceMixin` or `ev`), the helper is
-/// imported under a collision-free single-underscore alias (`_dwrt_<name>`) so
-/// neither ESM nor CJS produces duplicate declarations or shadowed bindings.
-const ALIASED_HELPER_SYMBOLS: &[&str] = &[
-    "installInterfaceMixin",
-    "ev",
-    "registerRuntimeClass",
-    "defineSymbolDispose",
-    "disposeComposedInstance",
-    "disposeClosableComposedInstance",
-    "iterateWinRtMap",
-];
-
+/// Avoid file-level collisions with WinMD declarations and sibling imports.
 struct HelperAliasMap {
     aliases: std::collections::HashMap<&'static str, String>,
 }
@@ -281,7 +281,7 @@ impl HelperAliasMap {
         for imp in &file.imports {
             if !imp.dts_only {
                 for sym in &imp.symbols {
-                    bindings.insert(sym.clone());
+                    bindings.insert(commonjs::parse_import_specifier(sym).1.to_owned());
                 }
             }
         }
@@ -308,7 +308,10 @@ impl HelperAliasMap {
         }
 
         let mut aliases = std::collections::HashMap::new();
-        for &sym in ALIASED_HELPER_SYMBOLS {
+        for &sym in LIFETIME_HELPER_SYMBOLS
+            .iter()
+            .chain(["registerRuntimeClass"].iter())
+        {
             if bindings.contains(sym) {
                 // Single leading underscore so the alias contains no `__`
                 // and remains compatible with `REF_MARKER_SUFFIX` (`"__"`).
@@ -328,10 +331,6 @@ impl HelperAliasMap {
 
     fn local_name<'a>(&'a self, raw: &'static str) -> &'a str {
         self.aliases.get(raw).map(String::as_str).unwrap_or(raw)
-    }
-
-    fn marker(&self, raw: &'static str) -> String {
-        ref_marker(self.local_name(raw))
     }
 
     fn import_spec(&self, raw: &'static str) -> String {
@@ -842,7 +841,7 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool, helper_aliases: &HelperAl
         // Required interface inline wrappers
         for ri in &class.required_ifaces {
             members_and_types.push('\n');
-            render_required_iface_js(&mut members_and_types, ri, helper_aliases);
+            render_required_iface_js(&mut members_and_types, ri);
         }
     }
 
@@ -850,7 +849,7 @@ fn build_file_body(file: &ProjectedFile, is_cjs: bool, helper_aliases: &HelperAl
     let mut iface_bodies: Vec<String> = Vec::with_capacity(file.ifaces.len());
     for iface in &file.ifaces {
         let mut iface_buf = String::new();
-        render_iface_class_js(&mut iface_buf, iface, file, helper_aliases);
+        render_iface_class_js(&mut iface_buf, iface, file);
         iface_bodies.push(iface_buf);
     }
 
@@ -1080,14 +1079,36 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         build_file_body(file, false, &helper_aliases)
     };
     let body_markers = collect_ref_markers(&raw_body);
-    let resolved_body = resolve_ref_markers(&raw_body, &std::collections::HashSet::new());
+    let lifetime_candidates = if is_delegate {
+        DELEGATE_LIFETIME_HELPER_SYMBOLS
+    } else {
+        LIFETIME_HELPER_SYMBOLS
+    };
+    // Keep the reserved helper name if a parameter or metadata reference
+    // would shadow the shorter import. Never remap a metadata marker.
+    let bare = collect_js_code_identifiers(&raw_body);
+    let mut aliases = std::collections::HashMap::new();
+    for symbol in lifetime_candidates {
+        let key = format!("${symbol}");
+        if !body_markers.contains(key.as_str()) {
+            continue;
+        }
+        let local = helper_aliases.local_name(symbol);
+        let binding = if bare.contains(local) || body_markers.contains(local) {
+            key.clone()
+        } else {
+            local.to_owned()
+        };
+        aliases.insert(key, binding);
+    }
+    let resolved_body = resolve_ref_markers(&raw_body, &aliases);
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     let mut out = String::new();
     out.push_str("// Generated by dynwinrt-codegen — do not edit\n");
 
     let needs_to_winrt_object = !is_delegate
-        && (body_markers.contains("boxOwnedObject") || used_idents.contains("toWinrtObject"));
+        && (body_markers.contains("$boxOwnedObject") || used_idents.contains("toWinrtObject"));
 
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut grouped: Vec<(String, Vec<String>)> = Vec::new();
@@ -1108,7 +1129,8 @@ fn render_native_esm(file: &ProjectedFile) -> String {
             continue;
         }
         for sym in &imp.symbols {
-            if used_idents.contains(sym.as_str()) {
+            let (_, local) = commonjs::parse_import_specifier(sym);
+            if used_idents.contains(local) {
                 push_import(&imp.from, sym);
             }
         }
@@ -1117,19 +1139,13 @@ fn render_native_esm(file: &ProjectedFile) -> String {
         }
     }
 
-    let lifetime_candidates = if is_delegate {
-        DELEGATE_LIFETIME_HELPER_SYMBOLS
-    } else {
-        LIFETIME_HELPER_SYMBOLS
-    };
     for symbol in lifetime_candidates {
-        let local = helper_aliases.local_name(symbol);
-        if body_markers.contains(local)
-            || (is_delegate
-                && *symbol == "castProjectedValueBorrowed"
-                && used_idents.contains(local))
-        {
-            push_import("./lifetime.js", &helper_aliases.import_spec(symbol));
+        if let Some(local) = aliases.get(&format!("${symbol}")) {
+            if local == symbol {
+                push_import("./lifetime.js", symbol);
+            } else {
+                push_import("./lifetime.js", &format!("{symbol} as {local}"));
+            }
         }
     }
     for symbol in RUNTIME_CLASS_HELPER_SYMBOLS {
@@ -1176,14 +1192,14 @@ fn render_esm(file: &ProjectedFile) -> String {
     let helper_aliases = HelperAliasMap::for_file(file);
     let body = build_file_body(file, true, &helper_aliases);
     let body_markers = collect_ref_markers(&body);
-    let resolved_body = resolve_ref_markers(&body, &std::collections::HashSet::new());
+    let resolved_body = resolve_ref_markers(&body, &std::collections::HashMap::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     // Imports (all, including runtime_only, but skip dts_only) — deduplicate symbols
     // and prune unreferenced sibling imports (enums, type-only classes, unused IIDs,
     // unused pack*/unpack*/_m*/_enumType_*/_castProto_* helpers).
     let needs_to_winrt_object =
-        body_markers.contains("boxOwnedObject") || used_idents.contains("toWinrtObject");
+        body_markers.contains("$boxOwnedObject") || used_idents.contains("toWinrtObject");
     let mut seen_symbols: std::collections::HashSet<String> = std::collections::HashSet::new();
     for imp in &file.imports {
         if imp.dts_only {
@@ -1219,16 +1235,7 @@ fn render_esm(file: &ProjectedFile) -> String {
     }
     out.push('\n');
 
-    let mut lifetime: Vec<String> = Vec::new();
-    for symbol in LIFETIME_HELPER_SYMBOLS {
-        let local = helper_aliases.local_name(symbol);
-        if body_markers.contains(local) {
-            let spec = helper_aliases.import_spec(symbol);
-            if !lifetime.contains(&spec) {
-                lifetime.push(spec);
-            }
-        }
-    }
+    let lifetime = cjs_lifetime_imports(&body_markers, LIFETIME_HELPER_SYMBOLS);
     if !lifetime.is_empty() {
         out.push_str(&format!(
             "import {{ {} }} from './lifetime.js';\n",
@@ -1260,10 +1267,25 @@ fn render_esm(file: &ProjectedFile) -> String {
     inject_js_helpers(out, file.needs_unwrap_helper, &file.flags_helper)
 }
 
+fn cjs_lifetime_imports(
+    markers: &std::collections::HashSet<&str>,
+    symbols: &[&str],
+) -> Vec<String> {
+    symbols
+        .iter()
+        .filter_map(|symbol| {
+            let key = format!("${symbol}");
+            markers
+                .contains(key.as_str())
+                .then(|| format!("{symbol} as {key}"))
+        })
+        .collect()
+}
+
 fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
     let body = build_delegate_body(file);
     let body_markers = collect_ref_markers(&body);
-    let resolved_body = resolve_ref_markers(&body, &std::collections::HashSet::new());
+    let resolved_body = resolve_ref_markers(&body, &std::collections::HashMap::new());
     let used_idents = collect_js_code_identifiers(&resolved_body);
 
     // Import — deduplicate, skip dts_only, and prune unreferenced sibling imports
@@ -1276,13 +1298,14 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
             .symbols
             .iter()
             .filter(|s| {
+                let (_, local) = commonjs::parse_import_specifier(s);
                 if !imp.is_runtime_package
-                    && !body_markers.contains(s.as_str())
-                    && !used_idents.contains(s.as_str())
+                    && !body_markers.contains(local)
+                    && !used_idents.contains(local)
                 {
                     return false;
                 }
-                seen_symbols.insert(s.to_string())
+                seen_symbols.insert(local.to_string())
             })
             .map(|s| s.as_str())
             .collect();
@@ -1294,15 +1317,7 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
             ));
         }
     }
-    let mut lifetime = Vec::new();
-    if file.delegates.iter().any(|d| d.projection.supported) {
-        lifetime.push("castProjectedValueBorrowed");
-    }
-    for symbol in DELEGATE_LIFETIME_HELPER_SYMBOLS {
-        if body_markers.contains(symbol) && !lifetime.contains(symbol) {
-            lifetime.push(*symbol);
-        }
-    }
+    let lifetime = cjs_lifetime_imports(&body_markers, DELEGATE_LIFETIME_HELPER_SYMBOLS);
     if !lifetime.is_empty() {
         out.push_str(&format!(
             "import {{ {} }} from './lifetime.js';\n",
@@ -1327,7 +1342,10 @@ fn render_delegate_js(out: &mut String, file: &ProjectedFile) {
 
 fn render_struct_js(out: &mut String, s: &ProjectedStruct) {
     // unpack function
-    out.push_str(&format!("export function unpack{}(v) {{\n", s.name));
+    out.push_str(&format!(
+        "export function unpack{}({}) {{\n",
+        s.name, s.unpack_params
+    ));
     for line in &s.unpack_body {
         out.push_str(&format!("    {}\n", line));
     }
@@ -1372,10 +1390,6 @@ fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &He
     out.push_str(&format!("export class {} {{\n", class.name));
     out.push_str("    _obj;\n");
 
-    // Static cache fields + accessors
-    for field in &class.static_cache_fields {
-        out.push_str(&format!("    {}\n", field));
-    }
     for accessor in &class.static_accessors {
         out.push_str(&format!("    {}\n", accessor));
     }
@@ -1454,10 +1468,9 @@ fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &He
         &class.name,
         &overloaded_methods,
         false,
-        helper_aliases,
     );
     if !class.shared_mixins.is_empty() {
-        let install = helper_aliases.marker("installInterfaceMixin");
+        let install = lifetime_marker("installInterfaceMixin");
         let sources: Vec<String> = class
             .shared_mixins
             .iter()
@@ -1473,31 +1486,31 @@ fn render_class_js(out: &mut String, class: &ProjectedClass, helper_aliases: &He
             out.push_str(&method.js_body);
         }
         if composable.emit_dispose_method {
-            let dispose_composed = helper_aliases.marker("disposeComposedInstance");
+            let dispose_composed = lifetime_marker("disposeComposedInstance");
             out.push_str(&format!(
                 "    dispose() {{\n        {dispose_composed}(this);\n    }}\n"
             ));
         }
     }
     if class.is_closable && class.composable.is_some() {
-        let define_dispose = helper_aliases.marker("defineSymbolDispose");
-        let dispose_closable = helper_aliases.marker("disposeClosableComposedInstance");
+        let define_dispose = lifetime_marker("defineSymbolDispose");
+        let dispose_closable = lifetime_marker("disposeClosableComposedInstance");
         out.push_str(&format!(
             "    static {{ {define_dispose}(this, function () {{ {dispose_closable}(this); }}); }}\n"
         ));
     } else if class.is_closable {
-        let define_dispose = helper_aliases.marker("defineSymbolDispose");
+        let define_dispose = lifetime_marker("defineSymbolDispose");
         out.push_str(&format!("    static {{ {define_dispose}(this); }}\n"));
     } else if class.composable.is_some() {
-        let define_dispose = helper_aliases.marker("defineSymbolDispose");
-        let dispose_composed = helper_aliases.marker("disposeComposedInstance");
+        let define_dispose = lifetime_marker("defineSymbolDispose");
+        let dispose_composed = lifetime_marker("disposeComposedInstance");
         out.push_str(&format!(
             "    static {{ {define_dispose}(this, function () {{ {dispose_composed}(this); }}); }}\n"
         ));
     }
     if let Some(ref reg) = class.runtime_class_registration {
         let full_lit = serde_json::to_string(&reg.full_name).expect("fullName string");
-        let register = helper_aliases.marker("registerRuntimeClass");
+        let register = ref_marker(helper_aliases.local_name("registerRuntimeClass"));
         if reg.ancestor_classes.is_empty() {
             out.push_str(&format!("    static {{ {register}({full_lit}, this); }}\n"));
         } else {
@@ -1517,7 +1530,6 @@ fn render_members_with_overloads_js(
     class_name: &str,
     overloaded_methods: &std::collections::HashMap<(bool, String), Vec<(&ProjectedMethod, &str)>>,
     blank_line_between: bool,
-    helper_aliases: &HelperAliasMap,
 ) {
     let mut emitted_names: std::collections::HashSet<(bool, String)> =
         std::collections::HashSet::new();
@@ -1572,22 +1584,17 @@ fn render_members_with_overloads_js(
                 render_overload_dispatcher_js(out, method, overloads, class_name);
                 continue;
             }
-            render_member_js(out, member, class_name, helper_aliases);
+            render_member_js(out, member, class_name);
             continue;
         }
         if blank_line_between {
             out.push('\n');
         }
-        render_member_js(out, member, class_name, helper_aliases);
+        render_member_js(out, member, class_name);
     }
 }
 
-fn render_iface_class_js(
-    out: &mut String,
-    iface: &ProjectedIface,
-    _file: &ProjectedFile,
-    helper_aliases: &HelperAliasMap,
-) {
+fn render_iface_class_js(out: &mut String, iface: &ProjectedIface, _file: &ProjectedFile) {
     if let Some(ref doc) = iface.doc {
         out.push_str(&render_jsdoc(doc, ""));
     }
@@ -1598,8 +1605,8 @@ fn render_iface_class_js(
     // `new IFoo(source._obj)` contract) while still tracking the view in ProjectedLifetimeScope.
     // Owned native returns and `.create()` factories use `static _fromOwned(obj)`.
     if iface.has_parameterized_cast {
-        let caster_borrowed = ref_marker("castProjectedValueBorrowed");
-        let caster_owned = ref_marker("castProjectedValueOwned");
+        let caster_borrowed = lifetime_marker("castProjectedValueBorrowed");
+        let caster_owned = lifetime_marker("castProjectedValueOwned");
         out.push_str("    constructor(obj) {\n");
         out.push_str(&format!(
             "        this._obj = {caster_borrowed}(obj, IID_{0}, '{0}');\n",
@@ -1611,7 +1618,7 @@ fn render_iface_class_js(
             iface.name
         ));
     } else {
-        let tracker = ref_marker("trackProjectedValue");
+        let tracker = lifetime_marker("trackProjectedValue");
         out.push_str("    constructor(obj) {\n");
         out.push_str(&format!(
             "        this._obj = {tracker}(obj, '{}');\n",
@@ -1622,7 +1629,7 @@ fn render_iface_class_js(
 
     // static from() — borrow caller's handle via castProjectedValueBorrowed (single cast, scope-tracked)
     if iface.has_static_from {
-        let caster = ref_marker("castProjectedValueBorrowed");
+        let caster = lifetime_marker("castProjectedValueBorrowed");
         out.push('\n');
         out.push_str(&format!(
             "    static from(obj) {{\n        const _src = obj && (typeof obj === 'object' || typeof obj === 'function') && '_obj' in obj ? obj._obj : obj;\n        const _v = {caster}(_src, IID_{0}, '{0}'), _o = Object.create({0}.prototype); _o._obj = _v; return _o;\n    }}\n\n    static _fromNativeBorrowed(obj) {{ return {0}.from(obj); }}\n",
@@ -1634,18 +1641,11 @@ fn render_iface_class_js(
 
     // Members (including same-name overload dispatch on standalone interfaces)
     let no_extras = std::collections::HashMap::new();
-    render_members_with_overloads_js(
-        out,
-        &iface.members,
-        &iface.name,
-        &no_extras,
-        true,
-        helper_aliases,
-    );
+    render_members_with_overloads_js(out, &iface.members, &iface.name, &no_extras, true);
     if iface.is_closable {
-        let define_dispose = helper_aliases.marker("defineSymbolDispose");
+        let define_dispose = lifetime_marker("defineSymbolDispose");
         if let Some(ref direct) = iface.direct_closable_dispose {
-            let with_cast = ref_marker("withTemporaryCast");
+            let with_cast = lifetime_marker("withTemporaryCast");
             let m_close = interface_method_call(&direct.reg_var, direct.vtable_index);
             out.push_str(&format!(
                 "\n    static {{ {define_dispose}(this, function () {{ {with_cast}(this._obj, {}, __target => {m_close}.invoke(__target, [])); }}); }}\n",
@@ -1675,25 +1675,14 @@ fn render_iface_class_js(
             "\nvar {cache_name};\nexport function {export_name}() {{\n    return ({cache_name} ??= class {{\n"
         ));
         let no_extras = std::collections::HashMap::new();
-        render_members_with_overloads_js(
-            out,
-            &iface.shared_mixin_members,
-            "",
-            &no_extras,
-            false,
-            helper_aliases,
-        );
+        render_members_with_overloads_js(out, &iface.shared_mixin_members, "", &no_extras, false);
         out.push_str("    }.prototype);\n}\n");
     }
 }
 
-fn render_required_iface_js(
-    out: &mut String,
-    ri: &ProjectedRequiredIface,
-    helper_aliases: &HelperAliasMap,
-) {
-    let tracker = ref_marker("trackProjectedValue");
-    let caster = ref_marker("castProjectedValueBorrowed");
+fn render_required_iface_js(out: &mut String, ri: &ProjectedRequiredIface) {
+    let tracker = lifetime_marker("trackProjectedValue");
+    let caster = lifetime_marker("castProjectedValueBorrowed");
     out.push_str(&format!("export class {} {{\n", ri.name));
     out.push_str("    _obj;\n\n");
     out.push_str("    constructor(obj) {\n");
@@ -1707,20 +1696,15 @@ fn render_required_iface_js(
         ri.name
     ));
     let no_extras = std::collections::HashMap::new();
-    render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true, helper_aliases);
+    render_members_with_overloads_js(out, &ri.members, &ri.name, &no_extras, true);
     if ri.is_closable {
-        let define_dispose = helper_aliases.marker("defineSymbolDispose");
+        let define_dispose = lifetime_marker("defineSymbolDispose");
         out.push_str(&format!("\n    static {{ {define_dispose}(this); }}\n"));
     }
     out.push_str("}\n");
 }
 
-fn render_member_js(
-    out: &mut String,
-    member: &ProjectedMember,
-    class_name: &str,
-    helper_aliases: &HelperAliasMap,
-) {
+fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str) {
     match member {
         ProjectedMember::Constructor(ctor) => {
             let params_str = if ctor.overloads.is_empty() && ctor.protected_overloads.is_empty() {
@@ -1744,9 +1728,14 @@ fn render_member_js(
                 out.push_str(&render_jsdoc(doc, "    "));
             }
             let static_kw = if prop.is_static { "static " } else { "" };
-            let with_cast = ref_marker("withTemporaryCast");
+            let with_cast = lifetime_marker("withTemporaryCast");
             if !prop.getter_expr.is_empty() {
                 out.push_str(&format!("    {}get {}() {{\n", static_kw, prop.name));
+                if let Some(reader) = prop.getter_reader {
+                    out.push_str(&format!(
+                        "        return this.{reader}();\n    }}\n    {reader}(parent) {{\n"
+                    ));
+                }
                 if let Some(ref iid) = prop.getter_cast_iid {
                     out.push_str(&format!(
                         "        return {with_cast}(this._obj, {iid}, __target => {});\n",
@@ -1795,7 +1784,7 @@ fn render_member_js(
         ProjectedMember::Event(event) => {
             let static_kw = if event.is_static { "static " } else { "" };
             let receiver = if event.is_static { class_name } else { "this" };
-            let ev_ref = helper_aliases.marker("ev");
+            let ev_ref = lifetime_marker("ev");
             let add_accessor =
                 crate::codegen::winrt::javascript::signature::interface_method_accessor(
                     &event.add_iface_var,
@@ -1807,16 +1796,24 @@ fn render_member_js(
             let can_cast_shorthand = !event.is_static
                 && event.cast_iid.is_some()
                 && (event.remove_vtable_index.is_none() || add_accessor == remove_accessor);
-            let remove_expr = |idx: usize, tok: &str| {
-                let m_remove = interface_method_call(&event.remove_iface_var, idx);
+            let event_call = |method: String, receiver: &str, arg: &str| {
                 if let Some(ref iid) = event.cast_iid {
-                    let with_cast = ref_marker("withTemporaryCast");
+                    let with_cast = lifetime_marker("withTemporaryCast");
                     format!(
-                        "{with_cast}(this._obj, {iid}, __target => {m_remove}.invoke(__target, [{tok}]))"
+                        "{with_cast}(this._obj, {iid}, __target => {method}.invoke(__target, [{arg}]))"
                     )
+                } else if event.is_static {
+                    format!("{receiver}(__factory => {method}.invoke(__factory, [{arg}]))")
                 } else {
-                    format!("{m_remove}.invoke({}, [{tok}])", event.remove_obj_expr)
+                    format!("{method}.invoke({receiver}, [{arg}])")
                 }
+            };
+            let remove_expr = |idx: usize, tok: &str| {
+                event_call(
+                    interface_method_call(&event.remove_iface_var, idx),
+                    &event.remove_obj_expr,
+                    tok,
+                )
             };
             // Subscribe (onX)
             if !event.subscribe_name.is_empty() {
@@ -1832,6 +1829,18 @@ fn render_member_js(
                     static_kw, event.subscribe_name
                 ));
                 if let Some(ref create) = event.delegate_create {
+                    let subscription_callbacks = || {
+                        let add = event_call(
+                            interface_method_call(&event.add_iface_var, event.add_vtable_index),
+                            &event.add_obj_expr,
+                            "h",
+                        );
+                        let remove = event.remove_vtable_index.map_or_else(
+                            || format!("{receiver}.off{event_name}(t)"),
+                            |idx| remove_expr(idx, "t"),
+                        );
+                        format!("h => {add}, t => {remove}")
+                    };
                     if let Some(legacy) = &event.legacy_callback {
                         let name = &legacy.delegate_name;
                         let label = if class_name.is_empty() {
@@ -1856,23 +1865,9 @@ fn render_member_js(
                                 event.add_vtable_index, legacy.callback
                             ));
                         } else {
-                            let m_add =
-                                interface_method_call(&event.add_iface_var, event.add_vtable_index);
-                            let add_fn = if let Some(ref iid) = event.cast_iid {
-                                let with_cast = ref_marker("withTemporaryCast");
-                                format!(
-                                    "h => {with_cast}(this._obj, {iid}, __target => {m_add}.invoke(__target, [h]))"
-                                )
-                            } else {
-                                format!("h => {m_add}.invoke({}, [h])", event.add_obj_expr)
-                            };
-                            let rem_fn = if let Some(idx) = event.remove_vtable_index {
-                                format!("t => {}", remove_expr(idx, "t"))
-                            } else {
-                                format!("t => {receiver}.off{event_name}(t)")
-                            };
+                            let callbacks = subscription_callbacks();
                             out.push_str(&format!(
-                                "        return {ev_ref}.subLegacy({add_fn}, {rem_fn}, {receiver}, '{event_name}', DynWinRtValue, DynWinRtDelegate, callback, {label}, () => {iid_ref}, () => {param_types_ref}, {}, cb => {create}(cb){guard_arg});\n",
+                                "        return {ev_ref}.subLegacy({callbacks}, {receiver}, '{event_name}', DynWinRtValue, DynWinRtDelegate, callback, {label}, () => {iid_ref}, () => {param_types_ref}, {}, cb => {create}(cb){guard_arg});\n",
                                 legacy.callback
                             ));
                         }
@@ -1886,23 +1881,9 @@ fn render_member_js(
                             event.add_vtable_index
                         ));
                     } else {
-                        let m_add =
-                            interface_method_call(&event.add_iface_var, event.add_vtable_index);
-                        let add_fn = if let Some(ref iid) = event.cast_iid {
-                            let with_cast = ref_marker("withTemporaryCast");
-                            format!(
-                                "h => {with_cast}(this._obj, {iid}, __target => {m_add}.invoke(__target, [h]))"
-                            )
-                        } else {
-                            format!("h => {m_add}.invoke({}, [h])", event.add_obj_expr)
-                        };
-                        let rem_fn = if let Some(idx) = event.remove_vtable_index {
-                            format!("t => {}", remove_expr(idx, "t"))
-                        } else {
-                            format!("t => {receiver}.off{event_name}(t)")
-                        };
+                        let callbacks = subscription_callbacks();
                         out.push_str(&format!(
-                            "        return {ev_ref}.sub({add_fn}, {rem_fn}, {receiver}, '{event_name}', {create}(callback));\n"
+                            "        return {ev_ref}.sub({callbacks}, {receiver}, '{event_name}', {create}(callback));\n"
                         ));
                     }
                 } else {
@@ -1962,7 +1943,7 @@ fn render_member_js(
         ProjectedMember::Symbol(symbol) => {
             match &symbol.kind {
                 SymbolKind::ToString { iface_name } => {
-                    let release = ref_marker("releaseProjected");
+                    let release = lifetime_marker("releaseProjected");
                     out.push_str(&format!(
                         "    toString() {{ const _v = {}.from(this._obj); try {{ return _v.toString(); }} finally {{ {release}(_v); }} }}\n",
                         ref_marker(iface_name)
@@ -2008,9 +1989,10 @@ fn render_member_js(
                     }
                     out.push_str("    at(index) {\n");
                     out.push_str("        const n = this.size;\n");
-                    out.push_str("        const i = index < 0 ? n + index : index;\n");
-                    out.push_str("        if (i < 0 || i >= n) return undefined;\n");
-                    out.push_str("        return this.getAt(i);\n");
+                    out.push_str("        let k = Math.trunc(index) || 0;\n");
+                    out.push_str("        if (k < 0) k += n;\n");
+                    out.push_str("        if (k < 0 || k >= n) return undefined;\n");
+                    out.push_str("        return this.getAt(k);\n");
                     out.push_str("    }\n");
                 }
                 SymbolKind::CollectionToArray { .. } => {
@@ -2046,7 +2028,7 @@ fn render_member_js(
                     value_convert,
                     ..
                 } => {
-                    let iterate = helper_aliases.marker("iterateWinRtMap");
+                    let iterate = lifetime_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
@@ -2059,7 +2041,7 @@ fn render_member_js(
                     key_convert,
                     ..
                 } => {
-                    let iterate = helper_aliases.marker("iterateWinRtMap");
+                    let iterate = lifetime_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
@@ -2072,7 +2054,7 @@ fn render_member_js(
                     value_convert,
                     ..
                 } => {
-                    let iterate = helper_aliases.marker("iterateWinRtMap");
+                    let iterate = lifetime_marker("iterateWinRtMap");
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
@@ -2094,7 +2076,7 @@ fn render_member_js(
             out.push_str("    as(InterfaceClass) { return InterfaceClass.from(this._obj); }\n");
         }
         ProjectedMember::Close { interface_name } => {
-            let release = ref_marker("releaseProjected");
+            let release = lifetime_marker("releaseProjected");
             out.push_str(&format!(
                 "    close() {{ const _v = {}.from(this._obj); try {{ _v.close(); }} finally {{ {release}(_v); }} }}\n",
                 ref_marker(interface_name)

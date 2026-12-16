@@ -98,6 +98,45 @@ numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for
 `E_NOINTERFACE`) and string `.code` (`'GenericFailure'`, or `'ERR_WINRT_CANCELED'`
 with `hresult === undefined` for `AsyncStatus::Canceled`; typed as `DynWinRtError`).
 
+### Versioned support for generated WinRT packages
+
+`@microsoft/dynwinrt/winrt-support/v1` is a separate CommonJS and ESM entry for
+generated code. Importing it does not load the native addon. A package's
+`lifetime.js` passes its own runtime and literal contract version once:
+
+```js
+const runtime = require('@microsoft/dynwinrt');
+const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');
+const support = createWinrtSupport(runtime, 1, ['delegate-arrays', 'delegate-structs']);
+```
+
+`createWinrtSupport` runs `requireWinrtSupport(runtime, version, capabilities)`
+before creating an isolated scope and composition domain. Request only the
+native capabilities the package needs. The base check covers registration,
+scalar conversion, activation and dispatch. `arrays` and `structs` cover
+forward registration and conversion. `uncounted-fill` checks `withoutFillCount()`
+when a trailing UInt32 output is data rather than a fill count.
+`implementations` checks interface plans
+and controllers without requiring subclass composition. `delegates` checks callable
+wrappers and identity; request `delegate-arrays` and `delegate-structs`
+separately for managed handoff. `composition` checks override plans and
+base slots. `async` and `progress` select their respective signature
+constructors, while `scheduled` checks scheduled dispatch. Require
+`array-release` or `full-methods` only when the corresponding fallback
+is insufficient. The shim must supply its expected
+version, not copy the installed `WINRT_SUPPORT_VERSION`. Cache the result
+per package so types share tracking within that package only. The public
+types match `lifetime.d.ts`; the remaining helpers are internal to generated
+JavaScript. Newly generated standard packages require a runtime exposing this
+subpath with matching internal helpers. Update the JS runtime alongside codegen
+when regenerating bindings: temporary struct, array, reference and cast cleanup
+now uses the package's support module. Older embedded packages and packages
+generated with a custom `--import-name` still use embedded helpers.
+Keep the same `--import-name` when adding
+types to an existing package. For older inventories, including preview.25,
+codegen verifies the import in the generated declarations. To switch runtimes,
+regenerate the entire package in a clean directory.
+
 ### Generated module layout
 
 Generated WinRT implementations use canonical namespace paths. Prefer the root
@@ -385,7 +424,17 @@ are unsupported. Dispatch errors fail the native call; `takeError()` returns and
 clears the latest diagnostic, or `null` when there is none.
 
 In this low-level callback API, incoming reference values own retained native
-references. A callback that rejects an input without retaining it should release
+references. Forwarding the original native `args` array to a generated
+`descriptor.dispatch(slot, args)` transfers the original inputs in unchanged
+slots to the projection. Replaced inputs and values in caller-created arrays
+are borrowed, even on failure.
+Return the original `descriptor.dispatch` result array to the native bridge:
+it releases generated boxes and array/struct carriers after copying the outputs,
+including on conversion failure. A direct JS caller instead receives live results
+and must release newly created values. Handles supplied by the handler remain
+caller-owned in both cases.
+
+A callback that rejects an input without retaining it should release
 that `DynWinRtValue`, including on a throwing path. Waiting for garbage collection
 can keep a delegate's event-loop resource alive. Conversely, a value deliberately
 retained before throwing stays valid until explicitly released or collected.
@@ -721,6 +770,16 @@ Parameterized and composable activations support idiomatic forms such as
 `new Uri(base, relative)` and `new StackPanel()`. The generated static factory
 methods remain available for compatibility.
 
+Generated constructors and static calls borrow a factory for one call. The
+runtime caches factories per thread and apartment and clears them before the
+last managed apartment exits or the Windows App SDK shuts down. Regenerate
+older wrappers to remove their class-static factory handles. Temporary boxes,
+casts and packed inputs are released after the native call; passing an existing
+wrapper or raw value does not transfer ownership. Generated array returns
+release their native containers after extraction. Returned wrappers and raw
+elements have independent lifetimes: release them with `releaseProjected`,
+including when you supplied the destination elements to `getMany`.
+
 Generated `IReference<T>` values use `T | null` in JavaScript. Native values,
 `null`, and generated `IReference_*` wrappers are accepted as inputs.
 Collection factories take arrays of these inputs, typed as
@@ -730,6 +789,13 @@ way, including native PassArray arguments. Reads, iteration and returned
 arrays contain `T | null`, never an `IReference_*` wrapper.
 The same projection applies when `IReference<T>` appears inside a WinRT struct;
 packing boxes the field automatically and unpacking returns the native value.
+
+Generated `unpack*` helpers borrow their input. Returned object fields own
+independent handles. If a later field, array element, or output slot fails to
+convert, the projection releases the handles acquired for the unpublished
+result in reverse order, including fields inside `IReference<T>` values.
+Generated method calls also release their temporary
+struct carriers, including those containing async operations.
 
 Generated `Windows.Storage.Streams.Buffer` and `IBuffer` projections provide
 both copied byte conversion and scoped zero-copy access. `fromBuffer()` accepts
@@ -815,7 +881,10 @@ deterministic LIFO release; `releaseProjected(...values)` accepts one or more
 (skipping `null`/`undefined` cleanly), releases each handle, and removes
 released wrappers from any active scope. Projects that never create a scope do
 not retain projected values. Direct runtime users can also release an individual
-`DynWinRtValue` with `value.release()`.
+`DynWinRtValue` with `value.release()`. Repeated releases are harmless. A
+released handle still reports `isNull()` for inspection, but passing it as a
+WinRT input throws. To pass a nullable value, use `null` where supported or
+a live `DynWinRtValue.nullValue()`.
 
 For component trees or long-lived object graphs, `scope.createChildScope()`
 creates a detached child scope owned by `scope` that can be disposed in any

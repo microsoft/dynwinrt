@@ -545,6 +545,10 @@ if ("py" -in $Lang) {
 if ("ts" -in $Lang) {
     Write-Host "`n--- TypeScript static type check ---" -ForegroundColor Yellow
     $tsBindingsDir = Join-Path $e2eDir "ts"
+    # Both Node runners (including coverage) must resolve the same package and subpaths.
+    $scope = Join-Path $e2eDir "node_modules\@microsoft"
+    New-Item -ItemType Directory -Path $scope -Force | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $scope "dynwinrt") -Target (Join-Path $root "bindings\js") | Out-Null
     $tsTypecheck = Invoke-StrictTypeScriptTypecheck `
         -Root $root `
         -WorkingDir $e2eDir `

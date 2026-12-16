@@ -356,6 +356,16 @@ impl Drop for DynWinRTArray {
 
 #[napi]
 impl DynWinRTArray {
+  /// Release the backing storage, leaving an empty array of the same element type.
+  /// Values previously returned by toValue() retain their own copy.
+  #[napi]
+  pub fn release(&mut self) -> napi::Result<()> {
+    self.ensure_existing_com_apartment()?;
+    self.0 = dynwinrt::ArrayData::empty(self.0.element_type.clone());
+    self.1 = None;
+    Ok(())
+  }
+
   #[napi]
   pub fn len(&self) -> u32 {
     self.0.len() as u32
@@ -712,12 +722,12 @@ impl DynWinRTArray {
 
   // -- Batch string conversion --
 
-  #[napi]
-  pub fn to_string_vec(&self) -> Vec<String> {
+  #[napi(ts_return_type = "Array<string>")]
+  pub fn to_string_vec(&self) -> Vec<crate::utf16::JsHString> {
     (0..self.0.len())
       .map(|i| match self.0.get(i) {
-        dynwinrt::WinRTValue::HString(s) => s.to_string(),
-        other => format!("{:?}", other),
+        dynwinrt::WinRTValue::HString(s) => crate::utf16::JsHString(s),
+        other => crate::utf16::JsHString(HSTRING::from(format!("{:?}", other))),
       })
       .collect()
   }
@@ -985,10 +995,12 @@ impl DynWinRTArray {
   }
 
   #[napi]
-  pub fn from_string_values(values: Vec<String>) -> DynWinRTArray {
+  pub fn from_string_values(
+    #[napi(ts_arg_type = "Array<string>")] values: Vec<crate::utf16::JsHString>,
+  ) -> DynWinRTArray {
     let wvals: Vec<dynwinrt::WinRTValue> = values
       .into_iter()
-      .map(|s| dynwinrt::WinRTValue::HString(HSTRING::from(&s)))
+      .map(|s| dynwinrt::WinRTValue::HString(s.0))
       .collect();
     DynWinRTArray::new(dynwinrt::ArrayData::from_values(
       TABLE.make(dynwinrt::TypeKind::HString),

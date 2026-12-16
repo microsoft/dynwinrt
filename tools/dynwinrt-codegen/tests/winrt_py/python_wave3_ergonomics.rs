@@ -1347,9 +1347,9 @@ assert isinstance(inst, DepConstructible)
 dep_msgs = [str(w.message) for w in ctor_caught if issubclass(w.category, DeprecationWarning)]
 assert dep_msgs == ["Deprecated constructible"], f"expected single warning, got {dep_msgs!r}"
 
-# Directly exercise the <3.13 stdlib-free fallback class from _runtime.py
+# Directly exercise the <3.13 stdlib-free fallback class from the wheel.
 import pathlib
-runtime_src = pathlib.Path(sys.modules["dep_pkg._runtime"].__file__).read_text(encoding="utf-8")
+runtime_src = pathlib.Path(sys.modules["dynwinrt._projection_v1"].__file__).read_text(encoding="utf-8")
 ns = {}
 # Force the else branch by disabling the >=3.13 guard
 patched = runtime_src.replace(

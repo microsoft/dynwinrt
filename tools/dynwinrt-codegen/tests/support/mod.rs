@@ -377,6 +377,7 @@ export declare class DynWinRtMethodSig {
   addIn(typ: DynWinRtType): DynWinRtMethodSig;
   addOut(typ: DynWinRtType): DynWinRtMethodSig;
   addOutFill(typ: DynWinRtType): DynWinRtMethodSig;
+  withoutFillCount(): DynWinRtMethodSig;
   bindSlot(vtableIndex: number): DynWinRtMethodHandle;
 }
 export type DynWinRTMethodSig = DynWinRtMethodSig;
@@ -498,6 +499,7 @@ export declare class DynWinRtImplementationHandle<T> extends _DisposableWinRtRes
 export declare class DynWinRtArray {
   private constructor();
   private readonly __dynWinRtArrayBrand: never;
+  release(): void;
   len(): number;
   get(index: number): DynWinRtValue;
   toValues(): Array<DynWinRtValue>;
@@ -661,6 +663,7 @@ export declare class DynWinRtValue {
   private readonly __dynWinRtValueBrand: never;
   release(): void;
   static activationFactory(name: string): DynWinRtValue;
+  static _cachedActivationFactory(className: string, targetIid?: WinGuid | null): DynWinRtValue;
   static fromBuffer(data: Buffer | Uint8Array): DynWinRtValue;
   static createXamlApplication(
     metadataProvider: DynWinRtValue,

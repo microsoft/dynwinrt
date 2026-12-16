@@ -48,6 +48,12 @@ impl MethodSignature {
         Self(self.0.add_out_fill_type(ParameterType::winrt(typ)))
     }
 
+    /// Keep the full FillArray capacity when a trailing UInt32 out is data,
+    /// not a GetMany-style count retval.
+    pub fn without_fill_count(self) -> Self {
+        Self(self.0.without_fill_count())
+    }
+
     /// Logical outbound inputs, including the preallocated array for a fill parameter.
     pub fn input_types(&self) -> impl Iterator<Item = &TypeHandle> {
         self.0

@@ -111,6 +111,42 @@ fn generate_javascript(class: &ClassMeta, known: &HashSet<String>) -> (String, S
 }
 
 #[test]
+fn nullable_managed_field_joins_the_enclosing_unpacker_rollback() {
+    let leaf = TypeMeta::Struct {
+        namespace: "Synthetic".into(),
+        name: "Leaf".into(),
+        fields: vec![FieldMeta {
+            name: "Peer".into(),
+            typ: TypeMeta::Object,
+        }],
+    };
+    let envelope = TypeMeta::Struct {
+        namespace: "Synthetic".into(),
+        name: "Envelope".into(),
+        fields: vec![
+            FieldMeta {
+                name: "Value".into(),
+                typ: ireference(leaf),
+            },
+            FieldMeta {
+                name: "Check".into(),
+                typ: ireference(TypeMeta::U32),
+            },
+        ],
+    };
+    let (js, dts) = generate_javascript(
+        &class_with_struct("UsesEnvelope", envelope),
+        &HashSet::new(),
+    );
+    assert!(
+        js.contains("._fromOwned(v), ref => ref._readValue(_own)"),
+        "{js}"
+    );
+    assert!(js.contains("._fromOwned(v))"), "{js}");
+    assert!(!dts.contains("_readValue"));
+}
+
+#[test]
 fn synthetic_ireference_point_field_uses_native_optional_projection() {
     let class = synthetic_class();
     let js_reference_name = javascript::parameterized_name(
@@ -159,20 +195,23 @@ fn synthetic_ireference_point_field_uses_native_optional_projection() {
         "{dts}"
     );
     assert!(
-        js.contains("if (value.isNull()) return null;")
-            && js.contains("return _ref.value;")
-            && js.contains("(__get_releaseProjected())(_ref)")
-            && js.contains("(s.getObject(0))"),
+        js.contains("__rt.impl.unbox(s.getObject(0), v => ") && js.contains("._fromOwned(v))"),
         "{js}"
     );
     assert!(
         js.contains(
-            "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.structType('Windows.Foundation.Point', [DynWinRtType.f32(), DynWinRtType.f32()])); } finally { _p.release(); } })(((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packPoint(value)))"
+            "value => __rt.impl.pack(_packPoint(value)), () => DynWinRtType.structType('Windows.Foundation.Point', [DynWinRtType.f32(), DynWinRtType.f32()]), _own)"
         ),
         "{js}"
     );
     assert!(
-        js.contains("s.setObject(0, ((value) => value == null ? DynWinRtValue.nullValue()"),
+        js.contains(
+            "{ const _owned = []; const _own = (w) => (_owned.push(w), w); try { s.setObject(0, __rt.impl.wrapRef(DynWinRtValue, "
+        ),
+        "{js}"
+    );
+    assert!(
+        js.contains("finally { for (let _j = 0; _j < _owned.length; _j++) _owned[_j].release(); }"),
         "{js}"
     );
     assert!(
@@ -450,13 +489,10 @@ fn sdk_http_progress_ireference_u64_fields_are_native_optional_values() {
         "{dts}"
     );
     assert!(
-        js.contains("(s.getObject(2))")
-            && js.contains("(s.getObject(4))")
-            && js.contains("return _ref.value;")
-            && js.contains("(__get_releaseProjected())(_ref)")
-            && js.contains(
-                "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u64()); } finally { _p.release(); } })(DynWinRtValue.u64(value))"
-            ),
+        js.contains("__rt.impl.unbox(s.getObject(2), v => ")
+            && js.contains("__rt.impl.unbox(s.getObject(4), v => ")
+            && js.contains("._fromOwned(v))")
+            && js.contains("value => DynWinRtValue.u64(value), () => DynWinRtType.u64(), _own)"),
         "{js}"
     );
     assert!(

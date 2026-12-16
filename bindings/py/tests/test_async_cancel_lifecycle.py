@@ -11,6 +11,7 @@ import sys
 import textwrap
 import threading
 import time
+import types
 import weakref
 
 import pytest
@@ -1649,6 +1650,802 @@ def test_cross_thread_agile_await_and_unstarted_driver_close_cleanly():
     assert "cross-thread-agile-driver-ok" in result.stdout
 
 
+# ======================================================================
+# Regression tests for wait_terminal settlement race, immediate unstarted
+# task cancellation, and non-agile apartment affinity enforcement
+# ======================================================================
+
+
+def test_wait_terminal_concurrent_with_await_fileio_read_buffer(tmp_path):
+    """Concurrent asyncio.to_thread(op.wait_terminal) must never hang an awaiting Task (real FileIO)."""
+    payload = b"dynwinrt-wait-terminal-race-" * 2048
+    path = tmp_path / "wait-terminal-fileio.bin"
+    path.write_bytes(payload)
+
+    result = _run_child(f"""
+        import asyncio
+        from dynwinrt import (
+            DynWinRTMethodSig, DynWinRTType, DynWinRTValue, RoApartment, WinGUID,
+        )
+        from dynwinrt.dynwinrt import _DynWinRTAsync
+
+        expected = b"dynwinrt-wait-terminal-race-" * 2048
+        file_path = {str(path)!r}
+
+        with RoApartment():
+            storage_file_statics_iid = WinGUID.parse("5984c710-daf2-43c8-8bb4-a4d3eacfd03f")
+            storage_file_iid = WinGUID.parse("fa3f6186-4214-428c-a64c-14c9ac7315ea")
+            file_io_statics_iid = WinGUID.parse("887411eb-7f54-4732-a5f0-5e43e3b8c2f5")
+            ibuffer_iid = WinGUID.parse("905a0fe0-bc53-11df-8c49-001e4fc686da")
+
+            storage_file_type = DynWinRTType.runtime_class(
+                "Windows.Storage.StorageFile", DynWinRTType.interface(storage_file_iid)
+            )
+            ibuffer_type = DynWinRTType.interface(ibuffer_iid)
+
+            storage_statics = DynWinRTType.register_interface(
+                "Tests.IStorageFileStaticsWaitTerminalRace", storage_file_statics_iid
+            ).add_method(
+                "GetFileFromPathAsync",
+                DynWinRTMethodSig()
+                .add_in(DynWinRTType.hstring())
+                .add_out(DynWinRTType.i_async_operation(storage_file_type)),
+            )
+            file_io_statics = DynWinRTType.register_interface(
+                "Tests.IFileIOStaticsWaitTerminalRace", file_io_statics_iid
+            )
+            for placeholder in (
+                "ReadTextAsync",
+                "ReadTextWithEncodingAsync",
+                "WriteTextAsync",
+                "WriteTextWithEncodingAsync",
+                "AppendTextAsync",
+                "AppendTextWithEncodingAsync",
+                "ReadLinesAsync",
+                "ReadLinesWithEncodingAsync",
+                "WriteLinesAsync",
+                "WriteLinesWithEncodingAsync",
+                "AppendLinesAsync",
+                "AppendLinesWithEncodingAsync",
+            ):
+                file_io_statics = file_io_statics.add_method(placeholder, DynWinRTMethodSig())
+            file_io_statics = file_io_statics.add_method(
+                "ReadBufferAsync",
+                DynWinRTMethodSig()
+                .add_in(DynWinRTType.interface(storage_file_iid))
+                .add_out(DynWinRTType.i_async_operation(ibuffer_type)),
+            )
+
+            storage_factory = DynWinRTValue.activation_factory(
+                "Windows.Storage.StorageFile"
+            ).cast(storage_file_statics_iid)
+            file_io_factory = DynWinRTValue.activation_factory(
+                "Windows.Storage.FileIO"
+            ).cast(file_io_statics_iid)
+
+            async def run():
+                file_raw = storage_statics.method(6).invoke(
+                    storage_factory, [DynWinRTValue.from_hstring(file_path)]
+                )
+                storage_file = await _DynWinRTAsync(file_raw, lambda v: v)
+                file_raw.release()
+
+                for _ in range(25):
+                    read_raw = file_io_statics.method(18).invoke(
+                        file_io_factory, [storage_file]
+                    )
+                    op = _DynWinRTAsync(read_raw, lambda v: v)
+                    task = asyncio.create_task(op)
+                    await asyncio.sleep(0)
+                    assert await asyncio.to_thread(op.wait_terminal, 5.0) is True
+                    buf = await asyncio.wait_for(task, timeout=5.0)
+                    assert buf.to_bytes() == expected
+                    buf.release()
+                    op.release()
+                    read_raw.release()
+
+                storage_file.release()
+
+            asyncio.run(run())
+            file_io_factory.release()
+            storage_factory.release()
+        print("fileio-wait-terminal-ok", flush=True)
+    """)
+    assert "fileio-wait-terminal-ok" in result.stdout
+
+
+def test_immediate_cancel_unstarted_httpclient_task_drains_before_return_subprocess():
+    """Cancelling an unstarted HttpClient task (without awaiting a tick) must drain to terminal before returning."""
+    result = _run_child("""
+        import asyncio
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time
+        from dynwinrt import (
+            DynWinRTMethodSig, DynWinRTType, DynWinRTValue, RoApartment, WinGUID,
+        )
+        from dynwinrt.dynwinrt import _DynWinRTAsyncWithProgress
+
+        chunk = b"immediate-cancel-chunk-" * 1024
+        stop_server_stream = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                total = len(chunk) * 64
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                for _ in range(64):
+                    if stop_server_stream.is_set():
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except OSError:
+                        break
+                    time.sleep(0.015)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        host, port = server.server_address
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with RoApartment():
+                uri_factory_iid = WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
+                client_iid = WinGUID.parse("7fda1151-3574-4880-a8ba-e6b1e0061f3d")
+                ref_u64 = DynWinRTType.parameterized(
+                    WinGUID.parse("61c17706-2d65-11e0-9ae8-d48564015472"),
+                    [DynWinRTType.u64_type()],
+                )
+                stage = DynWinRTType.enum_type("Windows.Web.Http.HttpProgressStage")
+                progress_struct = DynWinRTType.struct_type(
+                    "Windows.Web.Http.HttpProgress",
+                    [
+                        stage,
+                        DynWinRTType.u64_type(),
+                        ref_u64,
+                        DynWinRTType.u64_type(),
+                        ref_u64,
+                        DynWinRTType.u32_type(),
+                    ],
+                )
+                uri_factory_t = DynWinRTType.register_interface(
+                    "Tests.IUriFactoryImmediateHttpCancel", uri_factory_iid
+                ).add_method(
+                    "CreateUri",
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.hstring())
+                    .add_out(DynWinRTType.object()),
+                )
+                client_t = DynWinRTType.register_interface(
+                    "Tests.IHttpClientImmediateCancel", client_iid
+                )
+                for name in (
+                    "DeleteAsync",
+                    "GetAsync",
+                    "GetWithOptionAsync",
+                    "GetBufferAsync",
+                    "GetInputStreamAsync",
+                ):
+                    client_t = client_t.add_method(name, DynWinRTMethodSig())
+                client_t = client_t.add_method(
+                    "GetStringAsync",
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.object())
+                    .add_out(
+                        DynWinRTType.i_async_operation_with_progress(
+                            DynWinRTType.hstring(), progress_struct
+                        )
+                    ),
+                )
+                uri_factory = DynWinRTValue.activation_factory(
+                    "Windows.Foundation.Uri"
+                ).cast(uri_factory_iid)
+                uri = uri_factory_t.method(6).invoke(
+                    uri_factory,
+                    [DynWinRTValue.from_hstring(f"http://{host}:{port}/stream")],
+                )
+                client = DynWinRTValue.activation_factory(
+                    "Windows.Web.Http.HttpClient"
+                ).activate()
+                client_view = client.cast(client_iid)
+
+                async def run():
+                    raw = client_t.method(11).invoke(client_view, [uri])
+                    op = _DynWinRTAsyncWithProgress(
+                        raw,
+                        lambda v: v.to_string(),
+                        lambda v: v.as_struct().get_u64(3),
+                    )
+                    task = asyncio.create_task(op)
+                    task.cancel("immediate-http-cancel")
+                    try:
+                        await asyncio.wait_for(task, timeout=10.0)
+                    except asyncio.CancelledError as exc:
+                        assert exc.args == ("immediate-http-cancel",), exc.args
+                    else:
+                        raise AssertionError("expected CancelledError")
+                    assert raw.wait_terminal(0.0) is True
+                    op.release()
+                    raw.release()
+
+                asyncio.run(run())
+        finally:
+            stop_server_stream.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        print("http-immediate-cancel-ok", flush=True)
+    """)
+    assert "http-immediate-cancel-ok" in result.stdout
+
+
+@requires_test_hooks
+@pytest.mark.parametrize("unstarted", [False, True])
+def test_cross_loop_await_does_not_cancel_first_waiter(unstarted):
+    with (
+        RoApartment(),
+        _TestSlowCancelResource() as ctx,
+        asyncio.Runner() as owner,
+        asyncio.Runner() as other,
+    ):
+        raw, probe = ctx.start_operation(mode="ignore_cancel", agile=True, result_text="owner result")
+        op = _DynWinRTAsyncWithProgress(raw, lambda v: v.to_string(), lambda v: v.to_string())
+
+        async def wait():
+            return await op
+
+        async def start():
+            task = asyncio.create_task(wait())
+            await asyncio.sleep(0)
+            return task, op.__await__() if unstarted else None
+
+        @types.coroutine
+        def resume(iterator):
+            return (yield from iterator)
+
+        async def wrong_loop():
+            with pytest.raises(RuntimeError, match="attached to a different loop"):
+                if unstarted:
+                    await resume(iterator)
+                else:
+                    await op
+            if not unstarted:
+                with pytest.raises(RuntimeError, match="attached to a different loop"):
+                    op.__await__()
+
+        task, iterator = owner.run(start())
+        try:
+            assert probe.status == 0 and not task.done()
+            other.run(wrong_loop())
+            assert probe.cancel_count == 0
+        finally:
+            probe.release_hung()
+            result = owner.run(asyncio.wait_for(task, timeout=5))
+        assert result == "owner result"
+        assert other.run(wait()) == result
+        assert probe.cancel_count == 0
+        op.release()
+        raw.release()
+
+
+@requires_test_hooks
+def test_wait_terminal_concurrent_with_await_slow_cancel_resource():
+    """Concurrent wait_terminal() must settle awaiting tasks for both normal completion and cancellation."""
+    with RoApartment():
+        async def run():
+            # 1. Normal completion with progress (gated so attach() deterministically
+            #    runs while Started even under PYTHONASYNCIODEBUG=1)
+            for idx in range(15):
+                with _TestSlowCancelResource() as ctx:
+                    raw, probe = ctx.start_operation(
+                        mode="ignore_cancel",
+                        agile=True,
+                        progress_interval_ms=2,
+                        result_text=f"wt-ok-{idx}",
+                    )
+                    op = _DynWinRTAsyncWithProgress(
+                        raw, lambda v: v.to_string(), lambda v: v.to_string()
+                    )
+                    seen = []
+                    op.progress(seen.append)
+                    task = asyncio.create_task(op)
+                    await asyncio.sleep(0)
+                    assert probe.status == 0  # AsyncStatus.Started
+                    waiter = asyncio.create_task(asyncio.to_thread(op.wait_terminal, 5.0))
+                    probe.release_hung()
+                    assert await waiter is True
+                    result = await asyncio.wait_for(task, timeout=5.0)
+                    assert result == f"wt-ok-{idx}"
+                    assert probe.completed_invocations == 1
+                    assert ctx.active_ops == 0
+                    op.release()
+                    raw.release()
+                assert not ctx.closed_while_active
+                assert probe.wait_worker_exit(5000)
+
+            # 1b. Pre-completed operation: attach() observes already-terminal status
+            #     without installing a completion callback.
+            with _TestSlowCancelResource() as ctx_pre:
+                raw_pre, probe_pre = ctx_pre.start_operation(
+                    mode="complete",
+                    agile=True,
+                    progress_interval_ms=1,
+                    initial_progress=1,
+                    result_text="wt-precompleted",
+                )
+                assert probe_pre.wait_worker_exit(5000)
+                op_pre = _DynWinRTAsyncWithProgress(
+                    raw_pre, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                task_pre = asyncio.create_task(op_pre)
+                assert await asyncio.to_thread(op_pre.wait_terminal, 5.0) is True
+                assert await asyncio.wait_for(task_pre, timeout=5.0) == "wt-precompleted"
+                assert probe_pre.completed_invocations == 0
+                assert ctx_pre.active_ops == 0
+                op_pre.release()
+                raw_pre.release()
+            assert not ctx_pre.closed_while_active
+
+            # 2. Slow cancellation with concurrent wait_terminal()
+            for _ in range(10):
+                with _TestSlowCancelResource() as ctx:
+                    raw, probe = ctx.start_operation(
+                        mode="slow_cancel",
+                        agile=True,
+                        progress_interval_ms=2,
+                        cancel_delay_ms=30,
+                        post_cancel_progress=3,
+                    )
+                    op = _DynWinRTAsyncWithProgress(
+                        raw, lambda v: v.to_string(), lambda v: v.to_string()
+                    )
+                    op.progress(lambda _: None)
+                    task = asyncio.create_task(op)
+                    await asyncio.sleep(0)
+                    task.cancel()
+                    assert await asyncio.to_thread(op.wait_terminal, 5.0) is True
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(task, timeout=5.0)
+                    assert probe.completed_invocations == 1
+                    assert ctx.active_ops == 0
+                    op.release()
+                    raw.release()
+                assert not ctx.closed_while_active
+                assert probe.wait_worker_exit(5000)
+
+        asyncio.run(run())
+
+
+@requires_test_hooks
+def test_immediate_cancel_unstarted_task_drains_slow_cancel_race_complete_and_double_cancel():
+    """task = asyncio.create_task(op); task.cancel(); await task (no sleep(0)) must drain native unwind."""
+    class CustomCancelledError(asyncio.CancelledError):
+        pass
+
+    with RoApartment():
+        async def run():
+            # 1. slow_cancel with progress registered before create_task + custom cancel reason + no exc pinning
+            with _TestSlowCancelResource() as ctx1:
+                raw1, probe1 = ctx1.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=80,
+                    post_cancel_progress=4,
+                )
+                op1 = _DynWinRTAsyncWithProgress(
+                    raw1, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                cancelled_flag = False
+
+                def on_token(tok):
+                    assert not cancelled_flag, f"late progress after immediate cancel: {tok}"
+
+                op1.progress(on_token)
+
+                async def run_immediate_cancel():
+                    nonlocal cancelled_flag
+                    task = asyncio.create_task(op1)
+                    cancelled_flag = True
+                    task.cancel("immediate-reason")
+                    try:
+                        await task
+                    except asyncio.CancelledError as exc:
+                        assert exc.args == ("immediate-reason",)
+                        return weakref.ref(exc)
+                    raise AssertionError("expected CancelledError")
+
+                exc_ref = await run_immediate_cancel()
+                assert probe1.cancel_count >= 1
+                assert probe1.completed_invocations == 1
+                assert probe1.post_cancel_progress_invocations >= 1
+                assert ctx1.active_ops == 0
+            assert not ctx1.closed_while_active
+            assert ctx1.use_after_close_count == 0
+            assert probe1.wait_worker_exit(5000)
+
+            await asyncio.sleep(0)
+            gc.collect()
+            assert exc_ref() is None, "immediate-cancel CancelledError was pinned"
+            with pytest.raises(asyncio.CancelledError):
+                await op1
+
+            # 2. race_complete: op finishes Completed during immediate cancel drain -> still raises CancelledError
+            with _TestSlowCancelResource() as ctx2:
+                raw2, probe2 = ctx2.start_operation(
+                    mode="race_complete",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=50,
+                    post_cancel_progress=2,
+                    result_text="raced-immediate",
+                )
+                op2 = _DynWinRTAsyncWithProgress(
+                    raw2, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                task2 = asyncio.create_task(op2)
+                task2.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task2
+                assert probe2.completed_invocations == 1
+                assert probe2.status == 1  # AsyncStatus.Completed
+                assert ctx2.active_ops == 0
+                with pytest.raises(asyncio.CancelledError):
+                    await op2
+            assert not ctx2.closed_while_active
+            assert ctx2.use_after_close_count == 0
+            assert probe2.wait_worker_exit(5000)
+
+            # 3. ignore_cancel: second cancel remains an escape hatch
+            ctx3 = _TestSlowCancelResource()
+            raw3, probe3 = ctx3.start_operation(
+                mode="ignore_cancel",
+                agile=True,
+                progress_interval_ms=5,
+            )
+            op3 = _DynWinRTAsyncWithProgress(
+                raw3, lambda v: v.to_string(), lambda v: v.to_string()
+            )
+            task3 = asyncio.create_task(op3)
+            task3.cancel()
+            t0 = time.monotonic()
+            with pytest.raises((asyncio.CancelledError, TimeoutError)):
+                await asyncio.wait_for(task3, timeout=0.04)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0, f"double cancel escape hatch hung ({elapsed}s)"
+            assert probe3.cancel_count >= 1
+            assert probe3.completed_invocations == 0
+            probe3.release_hung()
+            assert await asyncio.to_thread(op3.wait_terminal, 5.0) is True
+            assert probe3.wait_worker_exit(5000)
+            with pytest.raises(asyncio.CancelledError):
+                await op3
+            ctx3.close()
+            assert not ctx3.closed_while_active
+
+            # 4. op.release() before await task (before start) and while draining (after 1 tick)
+            with _TestSlowCancelResource() as ctx4a:
+                raw4a, probe4a = ctx4a.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=40,
+                    post_cancel_progress=2,
+                )
+                op4a = _DynWinRTAsync(raw4a, lambda v: v.to_string())
+                task4a = asyncio.create_task(op4a)
+                task4a.cancel()
+                op4a.release()
+                with pytest.raises(asyncio.CancelledError):
+                    await task4a
+                assert await asyncio.to_thread(raw4a.wait_terminal, 5.0) is True
+                raw4a.release()
+            assert not ctx4a.closed_while_active
+            assert probe4a.wait_worker_exit(5000)
+
+            with _TestSlowCancelResource() as ctx4b:
+                raw4b, probe4b = ctx4b.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=50,
+                    post_cancel_progress=2,
+                )
+                op4b = _DynWinRTAsync(raw4b, lambda v: v.to_string())
+                task4b = asyncio.create_task(op4b)
+                task4b.cancel()
+                await asyncio.sleep(0)
+                op4b.release()
+                with pytest.raises(asyncio.CancelledError):
+                    await task4b
+                assert probe4b.completed_invocations == 1
+                assert ctx4b.active_ops == 0
+                raw4b.release()
+            assert not ctx4b.closed_while_active
+            assert probe4b.wait_worker_exit(5000)
+
+            # 5. Subclass & legacy 2-arg throw(CancelledError, msg) inside running event loop
+            with _TestSlowCancelResource() as ctx5:
+                raw5, probe5 = ctx5.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=40,
+                    post_cancel_progress=2,
+                )
+                op5 = _DynWinRTAsync(raw5, lambda v: v.to_string())
+                yielded = op5.throw(CustomCancelledError("sub-cancel"))
+                assert isinstance(yielded, asyncio.Future)
+                assert getattr(yielded, "_asyncio_future_blocking", False) is True
+                done5 = asyncio.Event()
+                yielded.add_done_callback(lambda _: done5.set())
+                await asyncio.wait_for(done5.wait(), timeout=5.0)
+                with pytest.raises(CustomCancelledError) as sub_exc:
+                    op5.send(None)
+                assert sub_exc.value.args == ("sub-cancel",)
+                assert probe5.completed_invocations == 1
+                assert ctx5.active_ops == 0
+                raw5.release()
+            assert not ctx5.closed_while_active
+            assert probe5.wait_worker_exit(5000)
+
+            with _TestSlowCancelResource() as ctx6:
+                raw6, probe6 = ctx6.start_operation(
+                    mode="slow_cancel",
+                    agile=True,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=40,
+                    post_cancel_progress=2,
+                )
+                op6 = _DynWinRTAsync(raw6, lambda v: v.to_string())
+                yielded = op6.throw(asyncio.CancelledError, "legacy-cancel")
+                assert isinstance(yielded, asyncio.Future)
+                assert getattr(yielded, "_asyncio_future_blocking", False) is True
+                done6 = asyncio.Event()
+                yielded.add_done_callback(lambda _: done6.set())
+                await asyncio.wait_for(done6.wait(), timeout=5.0)
+                with pytest.raises(asyncio.CancelledError) as leg_exc:
+                    op6.send(None)
+                assert leg_exc.value.args == ("legacy-cancel",)
+                assert probe6.completed_invocations == 1
+                assert ctx6.active_ops == 0
+                raw6.release()
+            assert not ctx6.closed_while_active
+            assert probe6.wait_worker_exit(5000)
+
+        asyncio.run(run())
+
+        # 6. throw(CancelledError) outside any running event loop remains synchronous and closes coroutine
+        with _TestSlowCancelResource() as ctx_sync:
+            raw_s, probe_s = ctx_sync.start_operation(
+                mode="slow_cancel",
+                agile=True,
+                progress_interval_ms=2,
+                cancel_delay_ms=30,
+                post_cancel_progress=1,
+            )
+            op_s = _DynWinRTAsync(raw_s, lambda v: v.to_string())
+            with pytest.raises(asyncio.CancelledError, match="sync-no-loop"):
+                op_s.throw(asyncio.CancelledError("sync-no-loop"))
+            with pytest.raises(RuntimeError, match="closed WinRT async coroutine"):
+                op_s.__await__()
+            assert op_s.wait_terminal(5.0) is True
+            op_s.release()
+            raw_s.release()
+        assert not ctx_sync.closed_while_active
+        assert probe_s.wait_worker_exit(5000)
+
+
+@requires_test_hooks
+def test_non_agile_async_wrappers_enforce_apartment_affinity_across_all_entrypoints_subprocess():
+    """All entrypoints on non-agile _DynWinRTAsync/_DynWinRTAsyncWithProgress must fail closed off-thread without mutating state."""
+    result = _run_child("""
+        import asyncio
+        import threading
+        from dynwinrt import RO_INIT_SINGLETHREADED, RoApartment
+        from dynwinrt.dynwinrt import (
+            _DynWinRTAsync,
+            _DynWinRTAsyncWithProgress,
+            _TestSlowCancelResource,
+        )
+
+        def probe_all_entrypoints_from_mta(op, *, with_progress: bool):
+            errors = []
+
+            def worker():
+                with RoApartment():
+                    checks = [
+                        ("id", lambda: op.id),
+                        ("status", lambda: op.status),
+                        ("error_code", lambda: op.error_code),
+                        ("cancel", lambda: op.cancel()),
+                        ("wait", lambda: op.wait()),
+                        ("wait_terminal", lambda: op.wait_terminal(0.1)),
+                        ("__await__", lambda: op.__await__()),
+                        ("send", lambda: op.send(None)),
+                        ("throw_value_error", lambda: op.throw(ValueError("x"))),
+                        ("throw_cancelled", lambda: op.throw(asyncio.CancelledError("x"))),
+                        ("close", lambda: op.close()),
+                    ]
+                    if with_progress:
+                        checks.append(("progress_no_loop", lambda: op.progress(lambda _: None)))
+
+                    for name, fn in checks:
+                        try:
+                            fn()
+                        except RuntimeError as err:
+                            if "owning COM apartment" not in str(err):
+                                errors.append(f"{name}: wrong RuntimeError: {err}")
+                        except BaseException as err:
+                            errors.append(f"{name}: unexpected {type(err).__name__}: {err}")
+                        else:
+                            errors.append(f"{name}: unexpectedly succeeded on foreign thread")
+
+                    async def foreign_async_probes():
+                        try:
+                            await op
+                        except RuntimeError as err:
+                            if "owning COM apartment" not in str(err):
+                                errors.append(f"await: wrong RuntimeError: {err}")
+                        except BaseException as err:
+                            errors.append(f"await: unexpected {type(err).__name__}: {err}")
+                        else:
+                            errors.append("await: unexpectedly succeeded on foreign thread")
+
+                        if with_progress:
+                            try:
+                                op.progress(lambda _: None)
+                            except RuntimeError as err:
+                                if "owning COM apartment" not in str(err):
+                                    errors.append(f"progress_in_loop: wrong RuntimeError: {err}")
+                            except BaseException as err:
+                                errors.append(
+                                    f"progress_in_loop: unexpected {type(err).__name__}: {err}"
+                                )
+                            else:
+                                errors.append(
+                                    "progress_in_loop: unexpectedly succeeded on foreign thread"
+                                )
+
+                    asyncio.run(foreign_async_probes())
+
+            t = threading.Thread(target=worker)
+            t.start()
+            t.join(timeout=15)
+            assert not t.is_alive(), "MTA probe thread timed out"
+            assert not errors, "foreign-thread affinity violations:\\n" + "\\n".join(errors)
+
+        with RoApartment(RO_INIT_SINGLETHREADED):
+            # 1. Non-agile _DynWinRTAsync: reject all foreign probes with zero native side effects,
+            #    then complete normally via create_task() on the owning STA thread.
+            with _TestSlowCancelResource() as ctx1:
+                raw1, probe1 = ctx1.start_operation(
+                    mode="ignore_cancel",
+                    agile=False,
+                    progress_interval_ms=3,
+                    result_text="sta-async-ok",
+                )
+                op1 = _DynWinRTAsync(raw1, lambda v: v.to_string())
+                probe_all_entrypoints_from_mta(op1, with_progress=False)
+                assert probe1.cancel_count == 0
+                assert probe1.status == 0  # AsyncStatus.Started
+
+                async def finish_op1():
+                    task = asyncio.create_task(op1)
+                    await asyncio.sleep(0)
+                    assert probe1.status == 0  # attached while Started
+                    probe1.release_hung()
+                    return await task
+
+                assert asyncio.run(finish_op1()) == "sta-async-ok"
+                assert probe1.completed_invocations == 1
+                assert probe1.cancel_count == 0
+                op1.release()
+                raw1.release()
+            assert not ctx1.closed_while_active
+            assert probe1.wait_worker_exit(5000)
+
+            # 2. Non-agile _DynWinRTAsyncWithProgress: reject all foreign probes (including progress()),
+            #    then register progress() and complete normally on the owning STA thread.
+            with _TestSlowCancelResource() as ctx2:
+                raw2, probe2 = ctx2.start_operation(
+                    mode="ignore_cancel",
+                    agile=False,
+                    progress_interval_ms=5,
+                    result_text="sta-progress-ok",
+                )
+                op2 = _DynWinRTAsyncWithProgress(
+                    raw2, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                probe_all_entrypoints_from_mta(op2, with_progress=True)
+                assert probe2.cancel_count == 0
+                assert probe2.status == 0  # AsyncStatus.Started
+
+                async def finish_op2():
+                    seen = []
+                    op2.progress(seen.append)
+                    task = asyncio.create_task(op2)
+                    await asyncio.sleep(0)
+                    assert probe2.status == 0  # attached while Started
+                    probe2.release_hung()
+                    return await task
+
+                assert asyncio.run(finish_op2()) == "sta-progress-ok"
+                assert probe2.completed_invocations == 1
+                assert probe2.cancel_count == 0
+                op2.release()
+                raw2.release()
+            assert not ctx2.closed_while_active
+            assert probe2.wait_worker_exit(5000)
+
+            # 3. Non-agile slow_cancel: after rejected foreign probes, immediate cancel drains on STA.
+            with _TestSlowCancelResource() as ctx3:
+                raw3, probe3 = ctx3.start_operation(
+                    mode="slow_cancel",
+                    agile=False,
+                    progress_interval_ms=2,
+                    cancel_delay_ms=50,
+                    post_cancel_progress=2,
+                )
+                op3 = _DynWinRTAsyncWithProgress(
+                    raw3, lambda v: v.to_string(), lambda v: v.to_string()
+                )
+                probe_all_entrypoints_from_mta(op3, with_progress=True)
+                assert probe3.cancel_count == 0
+
+                async def cancel_op3():
+                    task = asyncio.create_task(op3)
+                    task.cancel("sta-cancel")
+                    try:
+                        await task
+                    except asyncio.CancelledError as exc:
+                        assert exc.args == ("sta-cancel",)
+                    else:
+                        raise AssertionError("expected CancelledError")
+
+                asyncio.run(cancel_op3())
+                assert probe3.cancel_count >= 1
+                assert probe3.completed_invocations == 1
+                op3.release()
+                raw3.release()
+            assert not ctx3.closed_while_active
+            assert probe3.wait_worker_exit(5000)
+
+            # 4. Agile op remains accessible across threads (wait_terminal, id, status).
+            with _TestSlowCancelResource() as ctx4:
+                raw4, probe4 = ctx4.start_operation(
+                    mode="complete",
+                    agile=True,
+                    progress_interval_ms=2,
+                    initial_progress=2,
+                    result_text="agile-cross-ok",
+                )
+                op4 = _DynWinRTAsync(raw4, lambda v: v.to_string())
+
+                async def check_agile():
+                    task = asyncio.create_task(op4)
+                    await asyncio.sleep(0)
+                    cross_id = await asyncio.to_thread(lambda: op4.id)
+                    assert cross_id >= 0
+                    assert await asyncio.to_thread(op4.wait_terminal, 5.0) is True
+                    return await asyncio.wait_for(task, timeout=5.0)
+
+                assert asyncio.run(check_agile()) == "agile-cross-ok"
+                op4.release()
+                raw4.release()
+            assert not ctx4.closed_while_active
+            assert probe4.wait_worker_exit(5000)
+
+        print("non-agile-affinity-all-entrypoints-ok", flush=True)
+    """)
+    assert "non-agile-affinity-all-entrypoints-ok" in result.stdout
+
+
 @requires_test_hooks
 def test_async_info_properties_match_winrt_semantics_and_thread_affinity():
     """id, status, and error_code mirror IAsyncInfo across Started, Completed, Canceled, Error, release, and non-agile threads."""
@@ -1909,6 +2706,457 @@ def test_implicit_mta_and_external_sta_cancelled_ops_do_not_block_same_thread_ro
         print("owner-scoped-cancelled-drain-ok", flush=True)
     """)
     assert "owner-scoped-cancelled-drain-ok" in result.stdout
+
+
+@requires_test_hooks
+def test_scope_close_after_cancelled_native_completion_does_not_strand_task():
+    """Closing projected_lifetime_scope() right after native cancel completion must settle terminal_future rather than stranding await task."""
+    with RoApartment():
+        async def run():
+            cases = [
+                ("async", "unstarted", "ignore_cancel", False),
+                ("async", "started", "ignore_cancel", False),
+                ("async_with_progress", "unstarted", "ignore_cancel", False),
+                ("async_with_progress", "started", "ignore_cancel", False),
+                ("async", "unstarted", "slow_cancel", False),
+                ("async_with_progress", "started", "slow_cancel", False),
+                ("async", "unstarted", "ignore_cancel", True),
+                ("async_with_progress", "started", "ignore_cancel", True),
+            ]
+            for iteration in range(12):
+                kind, timing, mode, release_wrapper_first = cases[iteration % len(cases)]
+                reason = f"scope-close-{kind}-{timing}-{mode}-{iteration}"
+                with _TestSlowCancelResource() as ctx:
+                    scope = projected_lifetime_scope()
+                    scope.__enter__()
+                    try:
+                        raw, probe = ctx.start_operation(
+                            mode=mode,
+                            agile=True,
+                            progress_interval_ms=2,
+                            cancel_delay_ms=15,
+                            post_cancel_progress=2,
+                        )
+                        if kind == "async":
+                            op = _DynWinRTAsync(raw, lambda v: v.to_string())
+                        else:
+                            op = _DynWinRTAsyncWithProgress(
+                                raw, lambda v: v.to_string(), lambda v: v.to_string()
+                            )
+                            op.progress(lambda _: None)
+
+                        task = asyncio.create_task(op)
+                        if timing == "unstarted":
+                            task.cancel(reason)
+                            await asyncio.sleep(0)
+                        else:
+                            await asyncio.sleep(0)
+                            task.cancel(reason)
+                            await asyncio.sleep(0)
+
+                        if release_wrapper_first:
+                            # Exercise DynWinRTAsyncDriver.release_owner directly when only
+                            # the driver remains tracked in the scope.
+                            op.release()
+
+                        if mode == "ignore_cancel":
+                            probe.release_hung()
+
+                        # Wait for native completion WITHOUT yielding to asyncio so
+                        # scope.close() races ahead of on_complete acquiring the GIL.
+                        deadline = time.monotonic() + 3.0
+                        while probe.completed_invocations == 0:
+                            assert time.monotonic() < deadline, f"{reason}: worker never completed"
+
+                        closed = False
+                        while not closed:
+                            try:
+                                scope.close()
+                                closed = True
+                            except RuntimeError as exc:
+                                if (
+                                    "still winding down" in str(exc)
+                                    and time.monotonic() < deadline
+                                ):
+                                    continue
+                                raise
+                    finally:
+                        scope.__exit__(None, None, None)
+
+                    with pytest.raises(asyncio.CancelledError) as caught:
+                        await asyncio.wait_for(task, timeout=3.0)
+                    assert caught.value.args == (reason,)
+                    assert ctx.active_ops == 0
+                    assert probe.wait_worker_exit(5000)
+                assert not ctx.closed_while_active
+
+        asyncio.run(run())
+
+
+@requires_test_hooks
+def test_direct_op_cancel_preserves_result_driver_until_awaited():
+    """Direct op.cancel() must keep scope.close() failing closed until an awaiting task consumes GetResults()."""
+    with RoApartment():
+        async def run():
+            cases = [
+                ("async", "slow_cancel"),
+                ("async", "race_complete"),
+                ("async_with_progress", "slow_cancel"),
+                ("async_with_progress", "race_complete"),
+            ]
+            for iteration in range(12):
+                kind, mode = cases[iteration % len(cases)]
+                expected_text = f"direct-cancel-{kind}-{mode}-{iteration}"
+                with _TestSlowCancelResource() as ctx:
+                    scope = projected_lifetime_scope()
+                    scope.__enter__()
+                    try:
+                        raw, probe = ctx.start_operation(
+                            mode=mode,
+                            agile=True,
+                            progress_interval_ms=2,
+                            cancel_delay_ms=15,
+                            post_cancel_progress=2,
+                            result_text=expected_text,
+                        )
+                        if kind == "async":
+                            op = _DynWinRTAsync(raw, lambda v: v.to_string())
+                        else:
+                            op = _DynWinRTAsyncWithProgress(
+                                raw, lambda v: v.to_string(), lambda v: v.to_string()
+                            )
+                            op.progress(lambda _: None)
+
+                        task = asyncio.create_task(op)
+                        await asyncio.sleep(0)
+
+                        # Direct op.cancel() (NOT task.cancel()) leaves `task` in the
+                        # normal await branch that still needs `driver._get_results()`.
+                        op.cancel()
+
+                        # Wait for native completion WITHOUT yielding to asyncio so
+                        # scope.close() races ahead of event-loop delivery.
+                        deadline = time.monotonic() + 3.0
+                        while probe.completed_invocations == 0:
+                            assert time.monotonic() < deadline, (
+                                f"{expected_text}: worker never completed"
+                            )
+
+                        # 1. Premature scope.close() before event-loop delivery must fail
+                        #    closed (retryable) without detaching `driver.operation`.
+                        with pytest.raises(
+                            RuntimeError, match="WinRT async future is pending"
+                        ):
+                            scope.close()
+                        assert not scope.disposed
+
+                        # 2. Even if `terminal_future` has settled on the loop before the
+                        #    task resumes to run `_get_results()`, scope.close() must still
+                        #    fail closed until `task` finishes consuming the result.
+                        if mode == "slow_cancel":
+                            with pytest.raises(asyncio.CancelledError):
+                                await asyncio.wait_for(task, timeout=3.0)
+                        else:
+                            value = await asyncio.wait_for(task, timeout=3.0)
+                            assert value == expected_text
+
+                        # 3. Retry scope.close() succeeds cleanly once `task` has finished.
+                        scope.close()
+                        assert scope.disposed
+                    finally:
+                        scope.__exit__(None, None, None)
+
+                    assert ctx.active_ops == 0
+                    assert probe.wait_worker_exit(5000)
+                assert not ctx.closed_while_active
+
+            # Deterministic post-terminal_future.done() window: `terminal_future` is
+            # already done on the open loop, but the coroutine has not yet resumed to
+            # invoke `driver._get_results(status)` (`result_box` is still empty).
+            for kind, mode in cases:
+                expected_text = f"post-done-{kind}-{mode}"
+                with _TestSlowCancelResource() as ctx:
+                    scope = projected_lifetime_scope()
+                    scope.__enter__()
+                    try:
+                        raw, probe = ctx.start_operation(
+                            mode=mode,
+                            agile=True,
+                            progress_interval_ms=2,
+                            cancel_delay_ms=10,
+                            post_cancel_progress=1,
+                            result_text=expected_text,
+                        )
+                        if kind == "async":
+                            op = _DynWinRTAsync(raw, lambda v: v.to_string())
+                        else:
+                            op = _DynWinRTAsyncWithProgress(
+                                raw, lambda v: v.to_string(), lambda v: v.to_string()
+                            )
+                            op.progress(lambda _: None)
+
+                        yielded = op.send(None)
+                        assert isinstance(yielded, asyncio.Future)
+                        settled = asyncio.Event()
+                        yielded.add_done_callback(lambda _: settled.set())
+
+                        op.cancel()
+                        await asyncio.wait_for(settled.wait(), timeout=3.0)
+                        assert yielded.done()
+
+                        with pytest.raises(
+                            RuntimeError, match="WinRT async future is pending"
+                        ):
+                            scope.close()
+                        assert not scope.disposed
+
+                        if mode == "slow_cancel":
+                            with pytest.raises(asyncio.CancelledError):
+                                op.send(None)
+                        else:
+                            with pytest.raises(StopIteration) as stop_info:
+                                op.send(None)
+                            assert stop_info.value.value == expected_text
+
+                        scope.close()
+                        assert scope.disposed
+                    finally:
+                        scope.__exit__(None, None, None)
+
+                    assert ctx.active_ops == 0
+                    assert probe.wait_worker_exit(5000)
+                assert not ctx.closed_while_active
+
+        asyncio.run(run())
+
+
+def test_wait_and_wait_terminal_synchronize_concurrent_asyncio_import_subprocess():
+    """loaded_asyncio must keep cold imports asyncio-free and synchronize with concurrent `import asyncio`."""
+    result = _run_child("""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import importlib.abc
+        import importlib.machinery
+        import sys
+        import threading
+        import time
+
+        assert "asyncio" not in sys.modules
+        from dynwinrt import (
+            DynWinRTMethodSig, DynWinRTType, DynWinRTValue, RoApartment, WinGUID,
+        )
+        from dynwinrt.dynwinrt import _DynWinRTAsyncWithProgress
+        assert "asyncio" not in sys.modules
+
+        http_release = threading.Event()
+        request_entered = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                request_entered.set()
+                http_release.wait(10.0)
+                body = b"concurrent-import-ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        host, port = server.server_address
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            with RoApartment():
+                uri_factory_iid = WinGUID.parse("44a9796f-723e-4fdf-a218-033e75b0c084")
+                client_iid = WinGUID.parse("7fda1151-3574-4880-a8ba-e6b1e0061f3d")
+                ref_u64 = DynWinRTType.parameterized(
+                    WinGUID.parse("61c17706-2d65-11e0-9ae8-d48564015472"),
+                    [DynWinRTType.u64_type()],
+                )
+                stage = DynWinRTType.enum_type("Windows.Web.Http.HttpProgressStage")
+                progress_struct = DynWinRTType.struct_type(
+                    "Windows.Web.Http.HttpProgress",
+                    [
+                        stage,
+                        DynWinRTType.u64_type(),
+                        ref_u64,
+                        DynWinRTType.u64_type(),
+                        ref_u64,
+                        DynWinRTType.u32_type(),
+                    ],
+                )
+                uri_factory_t = DynWinRTType.register_interface(
+                    "Tests.IUriFactoryAsyncioImportRace", uri_factory_iid
+                ).add_method(
+                    "CreateUri",
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.hstring())
+                    .add_out(DynWinRTType.object()),
+                )
+                client_t = DynWinRTType.register_interface(
+                    "Tests.IHttpClientAsyncioImportRace", client_iid
+                )
+                for name in (
+                    "DeleteAsync",
+                    "GetAsync",
+                    "GetWithOptionAsync",
+                    "GetBufferAsync",
+                    "GetInputStreamAsync",
+                ):
+                    client_t = client_t.add_method(name, DynWinRTMethodSig())
+                client_t = client_t.add_method(
+                    "GetStringAsync",
+                    DynWinRTMethodSig()
+                    .add_in(DynWinRTType.object())
+                    .add_out(
+                        DynWinRTType.i_async_operation_with_progress(
+                            DynWinRTType.hstring(), progress_struct
+                        )
+                    ),
+                )
+                uri_factory = DynWinRTValue.activation_factory(
+                    "Windows.Foundation.Uri"
+                ).cast(uri_factory_iid)
+                client = DynWinRTValue.activation_factory(
+                    "Windows.Web.Http.HttpClient"
+                ).activate()
+                client_view = client.cast(client_iid)
+
+                def start_op(tag):
+                    uri = uri_factory_t.method(6).invoke(
+                        uri_factory,
+                        [DynWinRTValue.from_hstring(f"http://{host}:{port}/data/{tag}")],
+                    )
+                    try:
+                        raw = client_t.method(11).invoke(client_view, [uri])
+                    finally:
+                        uri.release()
+                    op = _DynWinRTAsyncWithProgress(
+                        raw, lambda v: v.to_string(), lambda v: v
+                    )
+                    return raw, op
+
+                # 1. Zero-import fast path: wait_terminal() and wait() must not import asyncio.
+                raw1, op1 = start_op("fast")
+                assert request_entered.wait(5.0)
+                assert op1.wait_terminal(0.0) is False
+                assert "asyncio" not in sys.modules
+                http_release.set()
+                assert op1.wait() == "concurrent-import-ok"
+                assert "asyncio" not in sys.modules
+                op1.release()
+                raw1.release()
+
+                # 2. Concurrent partially initialized `import asyncio`: wait() and wait_terminal()
+                #    must synchronize via Python's per-module import lock instead of raising
+                #    AttributeError on the half-initialized module.
+                http_release.clear()
+                request_entered.clear()
+                import_entered = threading.Event()
+                import_release = threading.Event()
+
+                class _PausedAsyncioLoader(importlib.abc.Loader):
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def create_module(self, spec):
+                        if hasattr(self._inner, "create_module"):
+                            return self._inner.create_module(spec)
+                        return None
+
+                    def exec_module(self, module):
+                        import_entered.set()
+                        assert import_release.wait(5.0), "import_release timed out"
+                        return self._inner.exec_module(module)
+
+                class _PausedAsyncioFinder(importlib.abc.MetaPathFinder):
+                    def find_spec(self, fullname, path, target=None):
+                        if fullname != "asyncio":
+                            return None
+                        sys.meta_path.remove(self)
+                        spec = importlib.machinery.PathFinder.find_spec(
+                            fullname, path, target
+                        )
+                        if spec is not None and spec.loader is not None:
+                            spec.loader = _PausedAsyncioLoader(spec.loader)
+                        return spec
+
+                sys.meta_path.insert(0, _PausedAsyncioFinder())
+
+                raw2, op2 = start_op("wait")
+                raw3, op3 = start_op("wait-terminal")
+                assert request_entered.wait(5.0)
+
+                errors = []
+                results = {}
+
+                def run_import():
+                    try:
+                        import asyncio as _asyncio
+                        results["import"] = hasattr(_asyncio, "get_running_loop")
+                    except BaseException as exc:
+                        errors.append(("import", exc))
+
+                def run_wait():
+                    try:
+                        results["wait"] = op2.wait()
+                    except BaseException as exc:
+                        errors.append(("wait", exc))
+
+                def run_wait_terminal():
+                    try:
+                        results["wait_terminal"] = op3.wait_terminal(5.0)
+                    except BaseException as exc:
+                        errors.append(("wait_terminal", exc))
+
+                t_import = threading.Thread(target=run_import)
+                t_import.start()
+                assert import_entered.wait(5.0), "paused asyncio import never started"
+                assert "asyncio" in sys.modules
+                assert not hasattr(sys.modules["asyncio"], "get_running_loop")
+
+                t_wait = threading.Thread(target=run_wait)
+                t_wt = threading.Thread(target=run_wait_terminal)
+                t_wait.start()
+                t_wt.start()
+
+                time.sleep(0.05)
+                assert not errors, f"unexpected early errors while asyncio importing: {errors}"
+
+                import_release.set()
+                http_release.set()
+                t_import.join(timeout=10)
+                t_wait.join(timeout=10)
+                t_wt.join(timeout=10)
+                assert not t_import.is_alive()
+                assert not t_wait.is_alive()
+                assert not t_wt.is_alive()
+                assert not errors, f"concurrent asyncio import errors: {errors}"
+                assert results == {
+                    "import": True,
+                    "wait": "concurrent-import-ok",
+                    "wait_terminal": True,
+                }
+
+                op2.release()
+                raw2.release()
+                op3.release()
+                raw3.release()
+                client_view.release()
+                client.release()
+                uri_factory.release()
+        finally:
+            http_release.set()
+            server.shutdown()
+            server.server_close()
+            server_thread.join(timeout=5)
+        print("concurrent-asyncio-import-ok", flush=True)
+    """)
+    assert "concurrent-asyncio-import-ok" in result.stdout
 
 
 

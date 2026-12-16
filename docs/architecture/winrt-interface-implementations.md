@@ -245,15 +245,23 @@ For delegate values containing managed references (scalar references, arrays,
 and structs), the JS-to-native boundary accepts borrowed element/field lists at
 signature-declared array and struct slots so JS allocates no intermediate owning
 native array or struct wrappers. Rust owns the materialized array or struct and
-drops partial conversions on error. In the other direction, generated delegate
-code splits its owned array or struct into independent handles and releases the
-original handle whenever projection acquires a distinct view or unboxes a value.
+drops partial conversions on error. In the other direction, generated interface
+handlers, overrides, and delegates split owned arrays and structs into independent
+handles and release the original handle whenever projection acquires a distinct
+view or unboxes a value.
 A projection failure rolls back every undelivered handle across all slots; once
 delivered, the callback or caller may retain them. This does not consume arrays
 or structs passed to the low-level API by user code or change legacy
 notification element types.
 
 ## Value and output ownership
+
+Generated Node implementations, overrides, and result delegates record fresh
+output boxes and carriers at construction, never by comparing them with handler
+values. The shared native output reader runs the result array's non-enumerable
+cleanup hook after capture, even if a later slot fails. JS rolls back incomplete
+results before publication. Direct descriptor calls return live values; nested
+temporaries copied into native containers are released after that copy.
 
 Incoming native interface pointers and HSTRINGs are borrowed. The reverse
 marshaller retains or duplicates them before invoking user code, including
@@ -267,6 +275,20 @@ WinRT array directions have distinct plans:
 | Input/pass array | `UINT32 length, T* data` | Owned managed array of input elements |
 | Output/receive array | `UINT32* length, T** data` | Owned array result; allocation uses CoTaskMem |
 | Fill array | `UINT32 capacity, T* data` | Capacity input and exactly that many result elements |
+
+Forward calls keep WinMD declaration order, with the return slot last. A
+`UInt32` return on a fill method limits the visible array to the smaller of
+the count and capacity. The caller releases any initialized strings, objects,
+or managed struct fields beyond that prefix before returning the array.
+For compatibility, low-level signatures treat a trailing `UInt32` output as
+the count by default. When it is ordinary data, use `withoutFillCount()`
+(JavaScript) or `without_fill_count()` (Python/Rust) on the signature.
+Generated bindings mark ordinary UInt32 outputs even when they precede a
+fill, so older runtimes that scan backwards for a count reject the signature
+instead of truncating the buffer. The SDK's
+[`IXboxLiveDeviceAddress.GetSnapshotAsBytes`](https://learn.microsoft.com/uwp/api/windows.networking.xboxlive.xboxlivedeviceaddress.getsnapshotasbytes)
+uses an explicit `bytesWritten` count rather than a return slot. Its projected
+tuple contains both the trimmed bytes and the count.
 
 Before dispatch, every supplied output location is initialized, including
 output lengths, pointers, structs, and fill buffers. Null required storage

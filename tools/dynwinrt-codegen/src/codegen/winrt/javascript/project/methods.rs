@@ -8,7 +8,7 @@ use crate::codegen::winrt::javascript::JavaScriptProjectionContext;
 use crate::codegen::winrt::javascript::nullability::{
     OutputPosition, OutputSite, apply_nullability, output_admits_null,
 };
-use crate::codegen::winrt::javascript::signature::ref_marker;
+use crate::codegen::winrt::javascript::signature::{lifetime_marker, ref_marker};
 
 fn projected_method_outputs(method: &MethodMeta) -> Vec<(usize, &TypeMeta)> {
     let mut result_index = 0;
@@ -155,10 +155,13 @@ pub(super) fn convert_projected_return(
                     ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
                 format!(
                     "{}({expr}, {from_value})",
-                    ref_marker("projectOwnedDelegateArray"),
+                    lifetime_marker("projectOwnedDelegateArray"),
                 )
             } else {
-                format!("{expr}.asArray().toValues().map(v => v.isNull() ? null : v)")
+                format!(
+                    "{}({expr}, v => v.isNull() ? null : v)",
+                    lifetime_marker("projectOwnedArrayValue")
+                )
             }
         }
         Some(inner) if is_projected_delegate_type(context, Some(inner), delegate_names) => {
@@ -169,7 +172,7 @@ pub(super) fn convert_projected_return(
                     ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
                 format!(
                     "{}({expr}, {from_value})",
-                    ref_marker("projectOwnedDelegate"),
+                    lifetime_marker("projectOwnedDelegate"),
                 )
             } else {
                 format!("((v) => v.isNull() ? null : v)({expr})")
@@ -177,6 +180,34 @@ pub(super) fn convert_projected_return(
         }
         _ => convert_return(context, expr, typ, false, known_types, &NO_DEFERRED),
     }
+}
+
+fn convert_progress(
+    context: &JavaScriptProjectionContext,
+    typ: Option<&TypeMeta>,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+) -> Option<String> {
+    // createProgressAsync already releases rawProgress after unpacking.
+    let value = match typ {
+        Some(TypeMeta::Struct { .. }) => super::super::signature::convert_return_borrowed(
+            context,
+            "_p",
+            typ,
+            known_types,
+            &NO_DEFERRED,
+        ),
+        _ => convert_projected_return(
+            context,
+            "_p",
+            typ,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+        ),
+    };
+    (value != "_p").then_some(value)
 }
 
 fn is_com_object_type(typ: &TypeMeta) -> bool {
@@ -337,7 +368,7 @@ fn build_single_output_invoke(
                                 )
                             };
                         let wrapped = if needs_owned_inputs {
-                            format!("{}((_own) => {call})", ref_marker("withOwnedInputs"))
+                            format!("{}((_own) => {call})", lifetime_marker("withOwnedInputs"))
                         } else {
                             call
                         };
@@ -363,7 +394,10 @@ fn build_single_output_invoke(
     }
     let raw_invoke = format!("{m_call}.invoke({obj_expr}, [{args_expr}])");
     let invoke_expr = if needs_owned_inputs {
-        format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+        format!(
+            "{}((_own) => {raw_invoke})",
+            lifetime_marker("withOwnedInputs")
+        )
     } else {
         raw_invoke
     };
@@ -389,7 +423,7 @@ fn setter_line(
         );
     }
     if typ.is_some_and(type_needs_owned_inputs) {
-        let with_owned = ref_marker("withOwnedInputs");
+        let with_owned = lifetime_marker("withOwnedInputs");
         let owned_typ = typ.expect("owned input typ");
         let wrapped = wrap_owned_arg(context, "value", owned_typ, "_own");
         if is_com_object_type(owned_typ) {
@@ -481,13 +515,9 @@ fn convert_output(
                 delegate_sigs,
             )
         }
-        TypeMeta::Array(inner) => convert_array_return(
-            context,
-            &format!("{}.asArray()", expr),
-            inner,
-            known_types,
-            deferred,
-        ),
+        TypeMeta::Array(inner) => {
+            convert_array_return(context, expr, inner, known_types, deferred, None)
+        }
         _ if is_projected_delegate_type(context, Some(typ), delegate_names) => {
             convert_projected_return(
                 context,
@@ -537,62 +567,92 @@ fn project_multi_output(
         ),
     };
 
-    let converted = outputs
+    let fill = fill_array_uses_retval_count(method)
+        .then(|| fill_array_output_index(method).expect("FillArray output"));
+    let readers = outputs
         .iter()
         .map(|(index, typ)| {
-            if fill_array_uses_retval_count(method)
-                && fill_array_output_index(method) == Some(*index)
-            {
-                let count_index = method_abi_output_count(method) - 1;
-                if let TypeMeta::Array(inner) = typ
-                    && let Some(name) =
-                        supported_delegate_name(context, inner, delegate_names, delegate_sigs)
-                {
-                    let from_value = ref_marker(&context.delegate_helper_name(
-                        &name,
-                        "delegate-wrap",
-                        "FromValue",
-                    ));
+            if let TypeMeta::Array(inner) = typ {
+                let limit = (fill == Some(*index)).then_some("count");
+                if let Some(read) = super::super::structs::managed_read(context, inner) {
+                    let limit = limit.map_or(String::new(), |n| format!(", {n}"));
                     return format!(
-                        "{}(_r[{index}], {from_value}, _r[{count_index}].toNumber())",
-                        ref_marker("projectOwnedDelegateArray"),
+                        "(v, take, count, own) => {}(take(), v => {read}{limit})",
+                        lifetime_marker("projectOwnedArrayValue")
                     );
                 }
-                let converted = convert_output(
+                let converted = project_array_output(
                     context,
-                    &format!("_r[{}]", index),
-                    typ,
+                    "take()",
+                    inner,
                     known_types,
                     delegate_names,
                     delegate_sigs,
-                    &NO_DEFERRED,
+                    limit,
                 );
-                format!("{}.slice(0, _r[{}].toNumber())", converted, count_index)
-            } else {
-                convert_output(
-                    context,
-                    &format!("_r[{}]", index),
-                    typ,
-                    known_types,
-                    delegate_names,
-                    delegate_sigs,
-                    &NO_DEFERRED,
-                )
+                return format!("(v, take, count) => {converted}");
             }
+            if let Some(read) = super::super::structs::managed_read(context, typ) {
+                return format!("(v, take, count, own) => {read}");
+            }
+            if let Some(name) = supported_delegate_name(context, typ, delegate_names, delegate_sigs)
+            {
+                let from_value =
+                    ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+                return format!("v => v.isNull() ? null : {from_value}(v)");
+            }
+            if is_projected_delegate_type(context, Some(typ), delegate_names) {
+                return "v => v.isNull() ? null : v".into();
+            }
+            let value = super::super::signature::convert_return_borrowed(
+                context,
+                "v",
+                Some(typ),
+                known_types,
+                &NO_DEFERRED,
+            );
+            format!("v => {value}")
         })
-        .collect::<Vec<_>>();
-    let result = if converted.len() == 1 {
-        converted[0].clone()
-    } else {
-        format!("[{}]", converted.join(", "))
-    };
+        .collect::<Vec<_>>()
+        .join(", ");
+    let count = fill.map_or_else(String::new, |_| {
+        format!(", {}", method_abi_output_count(method) - 1)
+    });
     (
         return_type,
         format!(
-            "(() => {{ const _r = {}; return {}; }})()",
-            invoke_expr, result
+            "{}({invoke_expr}, [{readers}]{count})",
+            lifetime_marker("projectOwnedOutputs")
         ),
     )
+}
+
+fn project_array_output(
+    context: &JavaScriptProjectionContext,
+    raw: &str,
+    elem: &TypeMeta,
+    known_types: &HashSet<String>,
+    delegate_names: &HashSet<String>,
+    delegate_sigs: &HashMap<String, String>,
+    limit: Option<&str>,
+) -> String {
+    if let Some(name) = supported_delegate_name(context, elem, delegate_names, delegate_sigs) {
+        let from_value =
+            ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
+        let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
+        return format!(
+            "{}({raw}, {from_value}{limit})",
+            lifetime_marker("projectOwnedDelegateArray")
+        );
+    }
+    if is_projected_delegate_type(context, Some(elem), delegate_names) {
+        let limit = limit.map_or_else(String::new, |n| format!(", {n}"));
+        return format!(
+            "{}({raw}, v => v.isNull() ? null : v{limit})",
+            lifetime_marker("projectOwnedArrayValue")
+        );
+    }
+    convert_array_return(context, raw, elem, known_types, &NO_DEFERRED, limit)
 }
 
 // ======================================================================
@@ -635,7 +695,9 @@ pub(super) fn project_factory_method(
 
     let is_async = method.return_type.as_ref().is_some_and(|rt| rt.is_async());
     let iface_var = format!("_{}", iface.name);
-    let factory_call = format!("{}.f_{}()", class.name, iface.name);
+    let accessor = format!("{}.f_{}", class.name, iface.name);
+    let target = InvokeTarget::StaticFactory(&accessor);
+    let factory_call = target.obj_expr();
 
     let mut invoke_expr = if out_count > 1 {
         let m_call = interface_method_call(&iface_var, method.vtable_index);
@@ -645,7 +707,10 @@ pub(super) fn project_factory_method(
             result_index = out_count - 1,
         );
         if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         }
@@ -654,7 +719,7 @@ pub(super) fn project_factory_method(
             context,
             &iface_var,
             method,
-            &factory_call,
+            factory_call,
             None,
             &in_params,
             &args_expr,
@@ -663,7 +728,7 @@ pub(super) fn project_factory_method(
         )
         .0
     };
-    invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
+    invoke_expr = target.scoped(rewrite_delegate_args_in_expr(&invoke_expr, &params));
 
     let return_type;
     let async_kind;
@@ -830,8 +895,9 @@ pub(super) fn project_static_method(
     };
 
     let iface_var = format!("_{}", iface.name);
-    let statics_call = format!("{cls}.s_{iface}()", cls = class.name, iface = iface.name);
-    let target = InvokeTarget::Borrowed(&statics_call);
+    let accessor = format!("{}.s_{}", class.name, iface.name);
+    let target = InvokeTarget::StaticFactory(&accessor);
+    let statics_call = target.obj_expr();
     let mut doc = build_method_doc(method, &in_params);
 
     // Static event add
@@ -944,7 +1010,10 @@ pub(super) fn project_static_method(
         let m_call = interface_method_call(&iface_var, method.vtable_index);
         let raw_invoke = format!("{m_call}.invokeAll({statics_call}, [{args_expr}])");
         let expr = if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         };
@@ -954,7 +1023,7 @@ pub(super) fn project_static_method(
             context,
             &iface_var,
             method,
-            &statics_call,
+            statics_call,
             None,
             &in_params,
             &args_expr,
@@ -963,7 +1032,7 @@ pub(super) fn project_static_method(
         );
         (expr, fused)
     };
-    invoke_expr = rewrite_delegate_args_in_expr(&invoke_expr, &params);
+    invoke_expr = target.scoped(rewrite_delegate_args_in_expr(&invoke_expr, &params));
 
     let async_kind;
     let sync_return_expr;
@@ -994,18 +1063,13 @@ pub(super) fn project_static_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        // Build conversion expression for progress value
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,
@@ -1077,56 +1141,17 @@ pub(super) fn project_static_method(
         array_return_expr = None;
     } else if let Some(elem) = array_out_elem {
         async_kind = AsyncKind::None;
-        let arr_expr = if fill_array_uses_retval_count(method) {
-            format!(
-                "_r[{}].asArray()",
-                fill_array_output_index(method).expect("FillArray output index")
-            )
-        } else {
-            format!("{}.asArray()", invoke_expr)
-        };
         sync_return_expr = None;
         async_convert_v = None;
-        array_return_expr = if let Some(name) =
-            supported_delegate_name(context, elem, delegate_names, delegate_sigs)
-        {
-            let from_value =
-                ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
-            if fill_array_uses_retval_count(method) {
-                let fill_index = fill_array_output_index(method).expect("FillArray output index");
-                Some(format!(
-                    "(() => {{ const _r = {}; return {}(_r[{}], {}, _r[{}].toNumber()); }})()",
-                    invoke_expr,
-                    ref_marker("projectOwnedDelegateArray"),
-                    fill_index,
-                    from_value,
-                    method_abi_output_count(method) - 1
-                ))
-            } else {
-                Some(format!(
-                    "{}({}, {})",
-                    ref_marker("projectOwnedDelegateArray"),
-                    invoke_expr,
-                    from_value
-                ))
-            }
-        } else {
-            let converted = if is_projected_delegate_type(context, Some(elem), delegate_names) {
-                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-            } else {
-                convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
-            };
-            if fill_array_uses_retval_count(method) {
-                Some(format!(
-                    "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
-                    invoke_expr,
-                    converted,
-                    method_abi_output_count(method) - 1
-                ))
-            } else {
-                Some(converted)
-            }
-        };
+        array_return_expr = Some(project_array_output(
+            context,
+            &invoke_expr,
+            elem,
+            known_types,
+            delegate_names,
+            delegate_sigs,
+            None,
+        ));
     } else if let Some(output) = single_out {
         async_kind = AsyncKind::None;
         sync_return_expr = Some(convert_output(
@@ -1396,7 +1421,10 @@ pub(super) fn project_instance_method(
         let m_call = interface_method_call(iface_var, method.vtable_index);
         let raw_invoke = format!("{m_call}.invokeAll({obj_expr}, [{args_expr}])");
         let expr = if needs_owned_inputs {
-            format!("{}((_own) => {raw_invoke})", ref_marker("withOwnedInputs"))
+            format!(
+                "{}((_own) => {raw_invoke})",
+                lifetime_marker("withOwnedInputs")
+            )
         } else {
             raw_invoke
         };
@@ -1445,17 +1473,13 @@ pub(super) fn project_instance_method(
                 )
             })
             .unwrap_or_else(|| "unknown".to_string());
-        let p_convert = convert_projected_return(
+        progress_convert = convert_progress(
             context,
-            "_p",
             progress_type,
             known_types,
             delegate_type_names,
             delegate_sigs,
         );
-        if p_convert != "_p" {
-            progress_convert = Some(p_convert);
-        }
         let is_action = matches!(return_type_meta, Some(TypeMeta::AsyncActionWithProgress(_)));
         let inner_convert = convert_projected_return(
             context,
@@ -1511,7 +1535,7 @@ pub(super) fn project_instance_method(
         }
         sync_return_expr = None;
         array_return_expr = None;
-    } else if is_multi_output && !fill_array_uses_retval_count(method) {
+    } else if is_multi_output {
         async_kind = AsyncKind::None;
         let (multi_return, multi_expr) = project_multi_output(
             context,
@@ -1527,57 +1551,17 @@ pub(super) fn project_instance_method(
         array_return_expr = None;
     } else if let Some(elem) = array_out_elem {
         async_kind = AsyncKind::None;
-        let arr_expr = if fill_array_uses_retval_count(method) {
-            format!(
-                "_r[{}].asArray()",
-                fill_array_output_index(method).expect("FillArray output index")
-            )
-        } else {
-            format!("{}.asArray()", invoke_expr)
-        };
         sync_return_expr = None;
         async_convert_v = None;
-        array_return_expr = if let Some(name) =
-            supported_delegate_name(context, elem, delegate_type_names, delegate_sigs)
-        {
-            let from_value =
-                ref_marker(&context.delegate_helper_name(&name, "delegate-wrap", "FromValue"));
-            if fill_array_uses_retval_count(method) {
-                let fill_index = fill_array_output_index(method).expect("FillArray output index");
-                Some(format!(
-                    "(() => {{ const _r = {}; return {}(_r[{}], {}, _r[{}].toNumber()); }})()",
-                    invoke_expr,
-                    ref_marker("projectOwnedDelegateArray"),
-                    fill_index,
-                    from_value,
-                    method_abi_output_count(method) - 1
-                ))
-            } else {
-                Some(format!(
-                    "{}({}, {})",
-                    ref_marker("projectOwnedDelegateArray"),
-                    invoke_expr,
-                    from_value
-                ))
-            }
-        } else {
-            let converted = if is_projected_delegate_type(context, Some(elem), delegate_type_names)
-            {
-                format!("{}.toValues().map(v => v.isNull() ? null : v)", arr_expr)
-            } else {
-                convert_array_return(context, &arr_expr, elem, known_types, &NO_DEFERRED)
-            };
-            if fill_array_uses_retval_count(method) {
-                Some(format!(
-                    "(() => {{ const _r = {}; return {}.slice(0, _r[{}].toNumber()); }})()",
-                    invoke_expr,
-                    converted,
-                    method_abi_output_count(method) - 1
-                ))
-            } else {
-                Some(converted)
-            }
-        };
+        array_return_expr = Some(project_array_output(
+            context,
+            &invoke_expr,
+            elem,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+            None,
+        ));
     } else if let Some(output) = single_out {
         async_kind = AsyncKind::None;
         sync_return_expr = Some(convert_output(
@@ -1692,30 +1676,49 @@ fn project_property_getter(
     );
     let m_call = interface_method_call(iface_var, method.vtable_index);
     let invoke_expr = format!("{m_call}.invoke({obj_expr}, [])");
-    let (converted, consumed_cast) = fast_getter_expression(
-        context,
-        iface_var,
-        method.vtable_index,
-        obj_expr,
-        cast_iid.as_deref(),
-        return_type_meta,
-        known_types,
-        delegate_type_names,
-        delegate_sigs,
-    )
-    .unwrap_or_else(|| {
+    let managed_reference = iface.is_some_and(|i| {
+        i.generic_piid
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case("61c17706-2d65-11e0-9ae8-d48564015472"))
+    }) && method.name == "get_Value"
+        && return_type_meta.is_some_and(super::super::structs::is_managed_struct);
+    let (converted, consumed_cast) = if managed_reference {
+        let Some(TypeMeta::Struct { name, .. }) = return_type_meta else {
+            unreachable!()
+        };
+        let unpack = super::super::structs::struct_unpack_expr(context, name);
         (
-            convert_projected_return(
-                context,
-                &invoke_expr,
-                return_type_meta,
-                known_types,
-                delegate_type_names,
-                delegate_sigs,
+            format!(
+                "((v) => {{ try {{ return {unpack}(v, parent); }} finally {{ v.release(); }} }})({invoke_expr})"
             ),
             false,
         )
-    });
+    } else {
+        fast_getter_expression(
+            context,
+            iface_var,
+            method.vtable_index,
+            obj_expr,
+            cast_iid.as_deref(),
+            return_type_meta,
+            known_types,
+            delegate_type_names,
+            delegate_sigs,
+        )
+        .unwrap_or_else(|| {
+            (
+                convert_projected_return(
+                    context,
+                    &invoke_expr,
+                    return_type_meta,
+                    known_types,
+                    delegate_type_names,
+                    delegate_sigs,
+                ),
+                false,
+            )
+        })
+    };
 
     let setter = find_setter_for_property(
         context,
@@ -1740,9 +1743,10 @@ fn project_property_getter(
         readonly: setter_line.is_none(),
         is_static,
         doc,
-        getter_expr: converted,
+        getter_expr: target.scoped(converted),
+        getter_reader: managed_reference.then_some("_readValue"),
         setter_cast_iid: setter_line.as_ref().and_then(|_| cast_iid.clone()),
-        setter_line,
+        setter_line: setter_line.map(|line| target.scoped_setter(line)),
         getter_cast_iid: if consumed_cast { None } else { cast_iid },
     })
 }
@@ -1824,7 +1828,8 @@ fn project_property_setter(
         is_static,
         doc,
         getter_expr: String::new(),
-        setter_line: Some(line),
+        getter_reader: None,
+        setter_line: Some(target.scoped_setter(line)),
         getter_cast_iid: None,
         setter_cast_iid: target.cast_iid(),
     }))
@@ -1866,7 +1871,7 @@ fn project_event_remove(
         add_obj_expr: String::new(),
         remove_vtable_index: Some(method.vtable_index),
         remove_iface_var: iface_var.into(),
-        remove_obj_expr: target.obj_expr().into(),
+        remove_obj_expr: target.event_target().into(),
         cast_iid: target.cast_iid(),
     }))
 }
@@ -1884,7 +1889,7 @@ fn project_event_add(
     doc: Option<DocInfo>,
     is_static: bool,
 ) -> ProjectedMember {
-    let obj_expr = target.obj_expr();
+    let obj_expr = target.event_target();
     let in_params = get_in_params(method);
     let event_name = to_camel_case(method.name.strip_prefix("add_").unwrap_or(&method.name));
     let cap = capitalize(&event_name);
@@ -2223,8 +2228,8 @@ mod tests {
         assert_eq!(instance.return_type, "[number[], boolean]");
         let instance_expr = instance.sync_return_expr.expect("instance return");
         assert!(instance_expr.contains(".invokeAll("));
-        assert!(instance_expr.contains("_r[0].asArray().toF32Vec()"));
-        assert!(instance_expr.contains("_r[1].toBool()"));
+        assert!(instance_expr.contains("take(), a => a.toF32Vec()"));
+        assert!(instance_expr.contains("v => v.toBool()"));
 
         let iface = InterfaceMeta {
             name: "IWidgetStatics".into(),
@@ -2249,8 +2254,8 @@ mod tests {
         assert_eq!(static_method.return_type, "[number[], boolean]");
         let static_expr = static_method.sync_return_expr.expect("static return");
         assert!(static_expr.contains(".invokeAll("));
-        assert!(static_expr.contains("_r[0].asArray().toF32Vec()"));
-        assert!(static_expr.contains("_r[1].toBool()"));
+        assert!(static_expr.contains("take(), a => a.toF32Vec()"));
+        assert!(static_expr.contains("v => v.toBool()"));
     }
 
     #[test]

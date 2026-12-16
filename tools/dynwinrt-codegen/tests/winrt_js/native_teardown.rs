@@ -1,0 +1,163 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+use crate::support;
+use std::{fs, path::PathBuf, process::Command};
+
+#[test]
+fn generated_inputs_and_factories_release_before_apartment_teardown() {
+    let runtime = std::env::var_os("DYNWINRT_JS_PACKAGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| support::repo_root().join("bindings/js"));
+    if !runtime.join("dist/winrt.js").is_file() {
+        assert!(
+            std::env::var_os("DYNWINRT_JS_PACKAGE").is_none()
+                && !matches!(
+                    std::env::var("DYNWINRT_REQUIRE_JS_RUNTIME").as_deref(),
+                    Ok("1" | "true" | "TRUE")
+                ),
+            "Missing built JS runtime: {}",
+            runtime.display()
+        );
+        eprintln!("Skipping native teardown test: build bindings/js first");
+        return;
+    }
+    let Some(sdk) = support::resolve_windows_winmd() else {
+        return;
+    };
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let work = support::TempDir(
+        manifest
+            .join("target")
+            .join(format!("native-teardown-{}", std::process::id())),
+    );
+    let root = work.path();
+    fs::create_dir_all(root.join("node_modules/@microsoft")).unwrap();
+    let fixture = manifest.join("tests/fixtures/nullable_collection_inputs.winmd");
+    let callbacks = root.join("Callbacks.winmd");
+    fs::write(
+        &callbacks,
+        super::delegate_root_selection::full_signature_fixture(),
+    )
+    .unwrap();
+    let roots = concat!(
+        "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
+        "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
+        "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
+        "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
+        "Windows.Networking.XboxLive.XboxLiveDeviceAddress,Tests.Callbacks.IRead,",
+        "Tests.Callbacks.Only,Tests.Callbacks.Both,",
+        "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
+    );
+    let inputs = format!(
+        "{};{};{}",
+        fixture.display(),
+        callbacks.display(),
+        sdk.display()
+    );
+    for (format, directory) in [("cjs", "generated"), ("esm", "generated-esm")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+            .args([
+                "generate",
+                "--module-format",
+                format,
+                "--class-name",
+                roots,
+                "--winmd",
+                &inputs,
+                "--output",
+            ])
+            .arg(root.join(directory))
+            .output()
+            .expect("generate native teardown fixture");
+        assert!(output.status.success(), "codegen failed: {output:?}");
+    }
+
+    let link = Command::new("node")
+        .args([
+            "-e",
+            "require('node:fs').symlinkSync(process.argv[1], process.argv[2], 'junction')",
+        ])
+        .arg(&runtime)
+        .arg(root.join("node_modules/@microsoft/dynwinrt"))
+        .output()
+        .expect("link built JS runtime");
+    assert!(link.status.success(), "runtime link failed: {link:?}");
+    if let Some(tsc) = support::resolve_tsc() {
+        for directory in ["generated", "generated-esm"] {
+            fs::write(
+                root.join(directory).join("consumer.ts"),
+                r#"
+import { IRead, Only, Both } from './index.js';
+declare const only: Only;
+declare const both: Both;
+const code: number = only.impl.code;
+const combined: number | null = both.readOptional(both.impl.code);
+declare const reader: IRead;
+const result: number | null = reader.readOptional(7);
+const size: number = reader.measure(new Uint8Array([1, 2]));
+// @ts-expect-error A byte array is required.
+reader.measure(1);
+"#,
+            )
+            .unwrap();
+        }
+        let mut options = support::StrictTscOptions::default();
+        support::configure_node_types(&mut options, root, &runtime);
+        support::run_strict_tsc_with_options(&tsc, root, &options);
+    }
+    fs::write(root.join("test.cjs"), include_str!("native_teardown.cjs")).unwrap();
+    // Isolate native process teardown: an assertion before exit cannot catch a late crash.
+    for mode in ["0", "1"] {
+        for format in ["cjs", "esm"] {
+            for scenario in [
+                "helperShadowing",
+                "siblingShadowing",
+                "forwardOrder",
+                "reverseOutputs",
+                "managedFields",
+                "asyncField",
+            ] {
+                let result = Command::new("node")
+                    .current_dir(root)
+                    .args(["test.cjs", scenario, mode, format])
+                    .output()
+                    .expect("run callback output teardown child");
+                assert_eq!(
+                    result.status.code(),
+                    Some(0),
+                    "{scenario}({mode}, {format}): {result:?}"
+                );
+            }
+        }
+        let result = Command::new("node")
+            .current_dir(root)
+            .args(["test.cjs", "reverseArray", mode])
+            .output()
+            .expect("run reverse callback teardown child");
+        assert_eq!(
+            result.status.code(),
+            Some(0),
+            "reverseArray({mode}): {result:?}"
+        );
+    }
+    for scenario in [
+        "stringMap",
+        "uri",
+        "maps",
+        "vector",
+        "progress",
+        "geopath",
+        "appointment",
+        "decoderArray",
+        "nullableArray",
+        "inspectableArray",
+    ] {
+        let result = Command::new("node")
+            .current_dir(root)
+            .args(["test.cjs", scenario])
+            .output()
+            .expect("run native teardown child");
+        assert_eq!(result.status.code(), Some(0), "{scenario}: {result:?}");
+    }
+}

@@ -170,7 +170,7 @@ function defineSymbolDispose(ctor, disposeFn) {\n\
 }\n\
 function trackProjectedValue(value, typeName) {\n\
   if (activeScopeCount === 0) return value;\n\
-  getActiveScope()?.track(value, typeName);\n\
+  getActiveScope()?._track(value, typeName);\n\
   return value;\n\
 }\n\
 function withoutProjectedLifetimeScope(fn) {\n\
@@ -196,7 +196,7 @@ function removeTracking(scope, value) {\n\
 function untrackProjectedValue(value) {\n\
   const scopes = trackedScopes.get(value);\n\
   if (!scopes) return;\n\
-  for (const scope of [...scopes]) scope.untrack(value);\n\
+  for (const scope of [...scopes]) scope._untrack(value);\n\
 }\n\
 function castProjectedValueOwned(value, iid, typeName) {\n\
   let projected;\n\
@@ -329,6 +329,19 @@ function bindMethodHandle(method, DynWinRtValue) {\n\
     invokeObjToBool: typeof method.invokeObjToBool === 'function' ? (obj, a) => method.invokeObjToBool(obj, a) : (obj, a) => { const r = invokeObj(obj, a); try { return r.toBool(); } finally { _releaseFallbackTemp(r); } },\n\
   };\n\
 }\n\
+function withActivationFactory(Value, name, iid, invoke) {\n\
+  let factory;\n\
+  if (typeof Value._cachedActivationFactory === 'function') {\n\
+    factory = Value._cachedActivationFactory(name, iid);\n\
+  } else {\n\
+    const base = Value.activationFactory(name);\n\
+    if (iid == null) factory = base;\n\
+    else {\n\
+      try { factory = base.cast(iid); } finally { base.release(); }\n\
+    }\n\
+  }\n\
+  try { return invoke(factory); } finally { factory.release(); }\n\
+}\n\
 function withOwnedInputs(fn) {\n\
   const owned = [];\n\
   const own = (value) => { owned.push(value); return value; };\n\
@@ -340,6 +353,34 @@ function withOwnedInputs(fn) {\n\
   }\n\
 }\n\
 const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership');\n\
+function pack(carrier) {\n\
+  try { return carrier.toValue(); } finally { carrier.release(); }\n\
+}\n\
+function tempValue(carrier) {\n\
+  try { return carrier.toValue(); } finally { carrier.release?.(); }\n\
+}\n\
+function box(Value, payload, type) {\n\
+  try { return Value.boxReference(payload, type()); } finally { payload.release?.(); }\n\
+}\n\
+function wrapRef(Value, value, makePayload, type, own) {\n\
+  if (value != null) {\n\
+    if (value instanceof Value) return value;\n\
+    const raw = value._obj;\n\
+    if (raw != null) return raw;\n\
+  }\n\
+  const result = value == null ? Value.nullValue() : box(Value, makePayload(value), type);\n\
+  return own ? own(result) : result;\n\
+}\n\
+function cast(Value, value, iid, own) {\n\
+  if (value instanceof Value && value.isNull()) return value;\n\
+  const view = value.cast(iid());\n\
+  return own ? own(view) : view;\n\
+}\n\
+function unbox(value, project, read) {\n\
+  if (value.isNull()) return null;\n\
+  const ref = project(value);\n\
+  try { return read ? read(ref) : ref.value; } finally { releaseProjected(ref); }\n\
+}\n\
 function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {\n\
   if (value === null) return own(DynWinRtValue.nullValue());\n\
   const withOwnership = toWinrtObject?.[BOX_WITH_OWNERSHIP];\n\
@@ -860,43 +901,76 @@ function projectOwnedDelegate(value, fromValue) {\n\
   }\n\
   return projected;\n\
 }\n\
-function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
-  let values;\n\
-  try {\n\
-    values = typeof arrayValue.arrayValues === 'function'\n\
-      ? arrayValue.arrayValues()\n\
-      : arrayValue.asArray().toValues();\n\
-  } catch (error) {\n\
-    try { arrayValue.release(); } catch {}\n\
-    throw error;\n\
+function releaseOutput(item) {\n\
+  if (Array.isArray(item)) { for (const element of item) releaseOutput(element); }\n\
+  else if (item?._obj || typeof item?.release === 'function') {\n\
+    try { releaseProjected(item); } catch {}\n\
   }\n\
-  try { arrayValue.release(); }\n\
+}\n\
+// A generated unpacker registers only native field acquisitions. Nested\n\
+// unpackers share the enclosing result's rollback boundary until publication.\n\
+function projectStructFields(read, parent) {\n\
+  if (typeof parent === 'function') return read(parent);\n\
+  const fields = [];\n\
+  try { return read(value => { fields.push(value); return value; }); }\n\
   catch (error) {\n\
-    for (const value of values) {\n\
-      try { value.release(); } catch {}\n\
-    }\n\
+    while (fields.length) releaseOutput(fields.pop());\n\
     throw error;\n\
   }\n\
-  const count = limit === undefined ? values.length : Math.min(values.length, Math.max(0, limit));\n\
+}\n\
+function projectOwnedValues(values, read, limit = values.length) {\n\
+  // A reader borrows its slot unless it returns the same handle or takes it for nested cleanup.\n\
   const results = [];\n\
-  for (let i = 0; i < count; i++) {\n\
-    try { results.push(projectOwnedDelegate(values[i], fromValue)); }\n\
-    catch (error) {\n\
-      for (let j = i + 1; j < values.length; j++) {\n\
-        try { values[j].release(); } catch {}\n\
-      }\n\
-      for (const item of results) {\n\
-        if (item !== null) {\n\
-          try { releaseProjected(item); } catch {}\n\
-        }\n\
-      }\n\
-      throw error;\n\
+  const rollback = [];\n\
+  const own = value => { rollback.push(value); return value; };\n\
+  try {\n\
+    for (let i = 0; i < values.length && i < limit; i++) {\n\
+      const value = values[i];\n\
+      const before = rollback.length;\n\
+      const item = read(value, i, own);\n\
+      if (rollback.length === before) own(item);\n\
+      results.push(item);\n\
+      if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
+    return results;\n\
+  } catch (error) {\n\
+    while (rollback.length) releaseOutput(rollback.pop());\n\
+    throw error;\n\
+  } finally {\n\
+    for (const value of values) { try { value?.release(); } catch {} }\n\
   }\n\
-  for (let j = count; j < values.length; j++) {\n\
-    try { values[j].release(); } catch {}\n\
+}\n\
+function projectOwnedOutputs(values, readers, countIndex) {\n\
+  const result = projectOwnedValues(values, (v, i, own) => {\n\
+    const take = () => { values[i] = undefined; return v; };\n\
+    return readers[i](v, take, countIndex === undefined ? undefined : values[countIndex].toNumber(), own);\n\
+  }, readers.length);\n\
+  return result.length === 1 ? result[0] : result;\n\
+}\n\
+function consumeOwnedArrayValue(raw, read) {\n\
+  let elements;\n\
+  try {\n\
+    try {\n\
+      if (!read && typeof raw.arrayValues === 'function') elements = raw.arrayValues();\n\
+      else {\n\
+        const array = raw.asArray();\n\
+        try {\n\
+          if (read) return read(array);\n\
+          elements = array.toValues();\n\
+        } finally { array.release?.(); }\n\
+      }\n\
+      return elements;\n\
+    } finally { raw.release(); }\n\
+  } catch (error) {\n\
+    releaseOutput(elements);\n\
+    throw error;\n\
   }\n\
-  return results;\n\
+}\n\
+function projectOwnedArrayValue(raw, read, limit) {\n\
+  return projectOwnedValues(consumeOwnedArrayValue(raw), read, limit);\n\
+}\n\
+function projectOwnedDelegateArray(arrayValue, fromValue, limit) {\n\
+  return projectOwnedArrayValue(arrayValue, v => v.isNull() ? null : fromValue(v), limit);\n\
 }\n\
 function projectAs(value, type) {\n\
   const source = isObjectLike(value) && '_obj' in value ? value._obj : value;\n\
@@ -1318,7 +1392,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
         return value;\n\
       })();\n\
     },\n\
-    track(value, typeName) {\n\
+    _track(value, typeName) {\n\
       if (disposed || closed) {\n\
         throw createScopeError(\n\
           ProjectedLifetimeErrorCode.SCOPE_DISPOSED,\n\
@@ -1331,7 +1405,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
       if (!scopes) trackedScopes.set(value, scopes = new Set());\n\
       scopes.add(scope);\n\
     },\n\
-    untrack(value) {\n\
+    _untrack(value) {\n\
       registry.delete(value);\n\
       removeTracking(scope, value);\n\
     },\n\
@@ -1385,7 +1459,7 @@ function createProjectedLifetimeScopeImpl(activate, treeParent = null) {\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
         for (const [value] of [...registry].reverse()) {\n\
-          try { value.release(); scope.untrack(value); }\n\
+          try { value.release(); scope._untrack(value); }\n\
           catch (error) { if (!hasError) { hasError = true; firstError = error; } }\n\
         }\n\
         if (hasError) throw firstError;\n\
@@ -1578,24 +1652,31 @@ function requireDelegateArrays(DynWinRtValue) {\n\
 function requireDelegateStructs(DynWinRtStruct) {\n\
   if (typeof DynWinRtStruct.prototype.release !== 'function') throw new TypeError('Reference struct handoff requires a matching dynwinrt runtime with DynWinRtStruct.release()');\n\
 }\n\
-function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project) {\n\
+function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, project, descriptor = false) {\n\
   const values = raw.slice();\n\
   const owners = new Set();\n\
+  // Public descriptor calls borrow the input carriers, not extracted elements or views.\n\
+  const delivered = descriptor && Object.getOwnPropertyDescriptor(raw, '__dynwinrtOwnedImplementationArgs')?.value;\n\
+  const borrowed = descriptor ? new Set(values.filter((v, i) => delivered?.[i] !== v)) : null;\n\
+  const arrays = arraySlots.map(slot => values[slot]);\n\
   const own = (value, read, adopt = true) => {\n\
-    owners.add(value);\n\
+    const ownsSource = !borrowed?.has(value);\n\
+    if (ownsSource) owners.add(value);\n\
     const item = read(value);\n\
     const owner = adopt ? (item instanceof DynWinRtValue ? item : item?._obj) : undefined;\n\
     if (owner !== value) {\n\
-      if (owner instanceof DynWinRtValue) owners.add(owner);\n\
-      value.release();\n\
-      owners.delete(value);\n\
+      if (owner instanceof DynWinRtValue && !borrowed?.has(owner)) owners.add(owner);\n\
+      if (ownsSource) {\n\
+        value.release();\n\
+        owners.delete(value);\n\
+      }\n\
     }\n\
     return item;\n\
   };\n\
   try {\n\
-    for (const slot of ownedSlots) owners.add(raw[slot]);\n\
+    for (const slot of ownedSlots) if (!borrowed?.has(values[slot])) owners.add(values[slot]);\n\
     for (const slot of arraySlots) {\n\
-      const elements = raw[slot].arrayValues();\n\
+      const elements = values[slot].arrayValues();\n\
       for (const element of elements) owners.add(element);\n\
       values[slot] = elements;\n\
     }\n\
@@ -1604,7 +1685,27 @@ function projectDelegateValues(DynWinRtValue, raw, ownedSlots, arraySlots, proje
     for (const value of owners) { try { value.release(); } catch {} }\n\
     throw error;\n\
   } finally {\n\
-    for (const slot of arraySlots) { try { raw[slot].release(); } catch {} }\n\
+    for (const source of arrays) if (!borrowed?.has(source)) { try { source.release(); } catch {} }\n\
+  }\n\
+}\n\
+// Internal to impl in both support formats. Direct dispatch transfers the live\n\
+// values to JS; only native capture invokes the non-enumerable cleanup hook.\n\
+function implementationOutputs(write) {\n\
+  const owned = [];\n\
+  function release() {\n\
+    let failure;\n\
+    while (owned.length) {\n\
+      try { owned.pop().release?.(); } catch (error) { failure ??= error; }\n\
+    }\n\
+    if (failure) throw failure;\n\
+  }\n\
+  try {\n\
+    const outputs = write(value => { owned.push(value); return value; });\n\
+    if (owned.length) Object.defineProperty(outputs, '__dynwinrtReleaseOutputs', { value: release });\n\
+    return outputs;\n\
+  } catch (error) {\n\
+    release();\n\
+    throw error;\n\
   }\n\
 }\n\
 function createImplementationDescriptor(plan, dispatch) {\n\
@@ -1817,7 +1918,8 @@ function ovrOwnedArray(value, label, bytes, capacity, elementType, writeElem, Ar
       if (v !== null && el !== v && el !== v?._obj) temps.push(el);\n\
       items.push(el);\n\
     }\n\
-    return ArrayCtor.fromObjectValues(items, elementType).toValue();\n\
+    const array = ArrayCtor.fromObjectValues(items, elementType);\n\
+    try { return array.toValue(); } finally { array.release?.(); }\n\
   } finally {\n\
     for (let i = temps.length - 1; i >= 0; i--) {\n\
       try { temps[i].release?.(); } catch {}\n\
@@ -1845,6 +1947,7 @@ exports.withTemporaryCast = withTemporaryCast;\n\
 exports.installInterfaceMixin = installInterfaceMixin;\n\
 exports.bindMethodHandle = bindMethodHandle;\n\
 exports.withOwnedInputs = withOwnedInputs;\n\
+exports.withActivationFactory = withActivationFactory;\n\
 exports.boxOwnedObject = boxOwnedObject;\n\
 exports.awaitAbortableAsync = awaitAbortableAsync;\n\
 exports.createProgressAsync = createProgressAsync;\n\
@@ -1864,6 +1967,9 @@ exports.createWinRtMapIterMeta = createWinRtMapIterMeta;\n\
 exports.iterateWinRtMap = iterateWinRtMap;\n\
 exports.projectOwnedDelegate = projectOwnedDelegate;\n\
 exports.projectOwnedDelegateArray = projectOwnedDelegateArray;\n\
+exports.projectOwnedArrayValue = projectOwnedArrayValue;\n\
+exports.consumeOwnedArrayValue = consumeOwnedArrayValue;\n\
+exports.projectOwnedOutputs = projectOwnedOutputs;\n\
 exports.projectAs = projectAs;\n\
 exports.releaseProjected = releaseProjected;\n\
 exports.ProjectedLifetimeErrorCode = ProjectedLifetimeErrorCode;\n\
@@ -1881,6 +1987,7 @@ exports.composeWinRtSubclass = composeWinRtSubclass;\n\
 exports.ovrOwnedArray = ovrOwnedArray;\n\
 exports.ovrSync = ovrSync;\n\
 exports.impl = Object.freeze({\n\
+  pack, tempValue, box, wrapRef, cast, unbox,\n\
   check: implementationCheck,\n\
   field: implementationField,\n\
   array: implementationArray,\n\
@@ -1892,6 +1999,8 @@ exports.impl = Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
+  fields: projectStructFields,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -1912,6 +2021,7 @@ const ev = /*#__PURE__*/ Object.freeze({\n\
   offCast: removeEventTokenCast,\n\
 });\n\
 const impl = /*#__PURE__*/ Object.freeze({\n\
+  pack, tempValue, box, wrapRef, cast, unbox,\n\
   check: implementationCheck,\n\
   field: implementationField,\n\
   array: implementationArray,\n\
@@ -1923,11 +2033,19 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   reqArrays: requireDelegateArrays,\n\
   reqStructs: requireDelegateStructs,\n\
   project: projectDelegateValues,\n\
+  outputs: implementationOutputs,\n\
+  fields: projectStructFields,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
 });\n\
-export {\n\
+export {\n"
+    };
+}
+
+macro_rules! support_exports {
+    () => {
+        "\
   assertSyncCallback,\n\
   defineSymbolDispose,\n\
   trackProjectedValue,\n\
@@ -1939,6 +2057,7 @@ export {\n\
   installInterfaceMixin,\n\
   bindMethodHandle,\n\
   withOwnedInputs,\n\
+  withActivationFactory,\n\
   boxOwnedObject,\n\
   awaitAbortableAsync,\n\
   createProgressAsync,\n\
@@ -1950,6 +2069,9 @@ export {\n\
   iterateWinRtMap,\n\
   projectOwnedDelegate,\n\
   projectOwnedDelegateArray,\n\
+  projectOwnedArrayValue,\n\
+  consumeOwnedArrayValue,\n\
+  projectOwnedOutputs,\n\
   projectAs,\n\
   releaseProjected,\n\
   ProjectedLifetimeErrorCode,\n\
@@ -1966,8 +2088,7 @@ export {\n\
   composeWinRtSubclass,\n\
   ovrOwnedArray,\n\
   ovrSync,\n\
-  impl,\n\
-};\n"
+  impl,\n"
     };
 }
 
@@ -1989,12 +2110,104 @@ pub const LIFETIME_MODULE_ESM_JS: &str = concat!(
     lifetime_esm_bind_als!(),
     lifetime_part3!(),
     lifetime_esm_exports!(),
+    // The export list is shared with the package-local shims.
+    support_exports!(),
+    "};\n",
 );
 
 pub fn lifetime_module_js(format: JavaScriptModuleFormat) -> &'static str {
     match format {
         JavaScriptModuleFormat::Cjs => LIFETIME_MODULE_JS,
         JavaScriptModuleFormat::Esm => LIFETIME_MODULE_ESM_JS,
+    }
+}
+
+#[derive(Default)]
+pub struct SupportCapabilities(std::collections::BTreeSet<&'static str>);
+
+impl SupportCapabilities {
+    // Inspect emitted call sites, not runtime imports (which include unused types)
+    // or the original metadata (which may contain unsupported signatures). Retained
+    // modules from incremental generation use the same calling conventions.
+    pub fn include_module(&mut self, js: &str) {
+        super::render::javascript::visit_js_code_identifiers(js, |start, ident| {
+            let before = &js[..start];
+            let after = &js[start + ident.len()..];
+            if !before.ends_with('.') || !after.starts_with('(') {
+                return;
+            }
+            let capability = match ident {
+                "arrayType" | "addOutFill" | "asArray" => "arrays",
+                "withoutFillCount" => "uncounted-fill",
+                "structType" | "asStruct" => "structs",
+                "create" if before.ends_with("DynWinRtStruct.") => "structs",
+                "implement" if after.starts_with("(DynWinRtImplementationHandle,") => {
+                    "implementations"
+                }
+                _ if before.ends_with("DynWinRtArray.") => "arrays",
+                "reqArrays" if after.starts_with("(DynWinRtValue)") => "delegate-arrays",
+                "reqStructs" if after.starts_with("(DynWinRtStruct)") => "delegate-structs",
+                "delegate" if after.starts_with("(WinGuid.parse(") => "delegates",
+                "create" | "createWithSignature" if before.ends_with("DynWinRtDelegate.") => {
+                    "delegates"
+                }
+                "create" if before.ends_with("DynWinRtDelegateMethod.") => "delegates",
+                "invokeDelegate" => "delegates",
+                "iAsyncAction" | "iAsyncOperation" => "async",
+                "iAsyncActionWithProgress" | "iAsyncOperationWithProgress" => "progress",
+                "invokeScheduled" => "scheduled",
+                "invokeComposed" => "composition",
+                _ => return,
+            };
+            self.0.insert(capability);
+        });
+        // array-release and full-methods are optional: generated arrays guard
+        // release?.() and bindMethodHandle supplies the scalar fast-path fallback.
+    }
+
+    pub fn shim(&self, format: JavaScriptModuleFormat) -> String {
+        use std::fmt::Write;
+        // The v1 managed handoff checks already include the forward contracts.
+        let mut required = self.0.clone();
+        if required.contains("delegate-arrays") {
+            required.remove("arrays");
+        }
+        if required.contains("delegate-structs") {
+            required.remove("structs");
+        }
+        let capabilities = serde_json::to_string(&required).unwrap();
+        let mut js = match format {
+            JavaScriptModuleFormat::Cjs => String::from(
+                "'use strict';\n\
+                     const runtime = require('@microsoft/dynwinrt');\n\
+                     const { createWinrtSupport } = require('@microsoft/dynwinrt/winrt-support/v1');\n",
+            ),
+            JavaScriptModuleFormat::Esm => String::from(
+                "import * as runtime from '@microsoft/dynwinrt';\n\
+                     import { createWinrtSupport } from '@microsoft/dynwinrt/winrt-support/v1';\n",
+            ),
+        };
+        writeln!(
+            js,
+            "const support = createWinrtSupport(runtime, 1, {capabilities});"
+        )
+        .unwrap();
+        match format {
+            JavaScriptModuleFormat::Cjs => {
+                // Static assignments preserve Node's named imports from CommonJS.
+                for name in support_exports!().split_terminator(",\n") {
+                    writeln!(js, "exports.{name} = support.{name};").unwrap();
+                }
+            }
+            JavaScriptModuleFormat::Esm => {
+                js.push_str(concat!(
+                    "export const {\n",
+                    support_exports!(),
+                    "} = support;\n"
+                ));
+            }
+        }
+        js
     }
 }
 
@@ -2146,6 +2359,21 @@ export declare function disposeComposition(value: WinRtObject): void;\n";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_ignore_documentation_and_distinguish_progress_from_async() {
+        let mut requirements = SupportCapabilities::default();
+        requirements.include_module(
+            r#"/** Example: m.invokeComposed() */
+            const label = "DynWinRtDelegate.create()";
+            _T2.iAsyncOperationWithProgress(t, u);"#,
+        );
+        assert!(
+            requirements
+                .shim(JavaScriptModuleFormat::Esm)
+                .contains(r#"["progress"]"#)
+        );
+    }
 
     #[test]
     fn esm_lifetime_uses_native_node_imports_and_matches_cjs_exports() {

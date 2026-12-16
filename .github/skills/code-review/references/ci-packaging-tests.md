@@ -1,88 +1,63 @@
-# CI, packaging, test truthfulness & docs
+# Tests, CI and packaging
 
-Load this reference when a diff touches `eng/`, `.github/workflows/`,
-`bindings/*/scripts/`, packaging/wheel/artifact verification, native PE imports,
-security boundaries, test harnesses, or documentation.
+## Could the test pass without the fix?
 
-Related docs:
-[`lazy-system-helpers.md`](../../../../docs/architecture/lazy-system-helpers.md),
-[`codegen-and-compat.md`](codegen-and-compat.md).
+- Run the focused selector and confirm the intended cases executed. Check
+  filters, skips, feature flags, artifact paths and versions. A successful
+  command with zero selected tests is not evidence. When feasible, run the
+  same probe on the parent and head with identical inputs.
+- Identify the last real boundary exercised. Source assertions check emitted
+  text; a fake method can check argument selection but not native conversion,
+  ownership or dispatch. For a native claim use the real runtime with an SDK
+  call or an ABI-complete fixture. Verify the actual slot, payload and caller
+  state. Use [strict consumer checks](codegen-and-compat.md) for declarations.
+- Match the full vtable prefix, calling convention and signature even for
+  slots expected never to run. Do not register placeholder methods under a
+  real IID in a shared process. Isolate conflicting registrations, cold imports
+  and uninitialized COM apartments in subprocesses; a fresh thread can still
+  see the process MTA.
+- For races, control the ordering with gates and bounded waits. Contrast
+  already-completed work with work completed after attachment. Assert caller
+  settlement and resource state, not a fixed callback count or elapsed sleep.
+  Serialize checks that share process-wide subsystem or capacity counters.
 
-## Packaging, native imports, `test-hooks` isolation & security
+## Does the CI configuration exercise that path?
 
-- **Binary & import-table hygiene:** Production `.node` and `.pyd` artifacts
-  must not leak `test-hooks` exports or add unintended static/delay PE DLL
-  imports; lazy system helpers must load via `LOAD_LIBRARY_SEARCH_SYSTEM32` and
-  stay green under `npm run test:imports`, `verify-runtime-artifact.mjs`, and
-  `bindings/js/scripts/check-ui-helper-imports.mjs`.
-- **Untrusted input boundaries:** Check untrusted buffer lengths, offsets, WinMD
-  metadata, and CLI/CI paths against integer overflow, arbitrary pointer
-  adoption, and path or command injection.
-- **Codegen, packaging & DLL-loading filesystem safety and ownership:** For
-  codegen output, wheel/package emission, and native DLL fallback loading, check
-  symlink/reparse-point escapes (including walker-internal `scandir` and
-  ancestor paths under Windows long-path prefixes), path traversal (`..`), and
-  cleanup of obsolete legacy packaging artifacts. Before overwriting or removing
-  any file (including `py.typed`), verify generated-header/manifest ownership;
-  preflight manifest consistency and clean orphan `__init__.py`/`.pyi` files
-  across `--pyi`/`--no-pyi` switches; and share one manifest-aware ownership
-  boundary across *all* collectors and no-inventory cleanup fallbacks when
-  multiple domains (e.g., WinRT + Classic COM) share `--output`.
-- **Packaging version chain & real import validation:** Verify PEP 440
-  consistency end-to-end (Cargo -> wheel filename -> `METADATA` ->
-  `Requires-Dist` lower bound, ensuring `+local` never enters `>=`) and confirm
-  built packages actually `import` rather than checking ZIP structure alone.
-- **Release & change-classification contracts:** When adding paths, packages, or
-  artifacts, verify `eng/ci/classify_changes.py`, runtime artifact merging, and
-  wheel verification scripts remain aligned.
+- Match runs to the reviewed SHA. Inspect the actual failing step, logs and
+  artifact provenance. Distinguish missing infrastructure, a product failure
+  and a harness that never reached the assertion. Do not infer a flaky test
+  from a single passing retry.
+- Where a test supports both codegen-only and installed-runtime jobs, run
+  the affected modes separately. A missing or incompatible wheel under
+  `DYNWINRT_REQUIRE_IMPLEMENTATION_RUNTIME=1` must fail, not select a stub.
+  Check stub imports against generated helpers; a successful root import
+  may defer failure until first use.
+- Verify explicit SDK and tool overrides fail visibly when invalid. Follow
+  `DYNWINRT_TEST_PYTHON`, `DYNWINRT_TSC`, `DYNWINRT_PYRIGHT`, metadata paths
+  and `DYNWINRT_REQUIRE_*` from job setup to the child process. Check step
+  scope vs `GITHUB_ENV`, `.cmd` vs executable resolution and hidden network
+  dependencies. In PowerShell, inspect the intended exit code before clearing
+  an expected negative result; do not mask an unrelated failure.
+- For interacting changes, run the narrow shared consumer or CI job on the
+  individual revisions and their local combination. Include changes to
+  generated imports, fixtures, packaging and job filters even if Git reports
+  no conflicting files. Do not merge or publish branches to test this.
 
-## Validation, test truthfulness & documentation accuracy
+## Is the artifact the one users install?
 
-- **Real typecheckers & truthful native tests:** Confirm tests exercise real
-  strict typecheckers (`tsc --strict` with `skipLibCheck: false` and no
-  `[key: string]: any` or `strict: false` escape hatches in declaration stubs,
-  `pyright` strict mode, `mypy --strict`, and `stubtest`), negative fail-closed
-  and `@ts-expect-error` checks, and truthful native boundaries (complete
-  vtables/QI rather than substring-only checks or silent skips). For codegen and
-  projection PRs, also follow the local generation and smoke-load checks in
-  [`codegen-and-compat.md`](codegen-and-compat.md).
-- **Fail-closed test gates & environment portability:** When adding or
-  tightening `DYNWINRT_REQUIRE_*` gates, tool/metadata resolvers, or E2E
-  scripts, verify:
-  - *(a) Explicit paths fail fast:* explicitly configured tool or metadata paths
-    (`DYNWINRT_TSC`, `DYNWINRT_PYRIGHT`, `DYNWINRT_TEST_PYTHON`,
-    `DYNWINRT_WINDOWS_WINMD`, `DYNWINRT_WIN32_WINMD`) fail fast even when
-    `DYNWINRT_REQUIRE_*` is unset rather than silently skipping.
-  - *(b) Sibling & runner parity:* sibling tests and companion E2E runners honor
-    pinned metadata env vars and the new requirement flags instead of hardcoding
-    machine SDK paths or silently returning.
-  - *(c) Hermetic & portable invocation:* enabling a local type-check gate
-    neither introduces hidden network or internal-proxy dependencies (such as
-    unisolated `pip install` or hardcoded internal registry URLs) nor assumes
-    uniform `.js` vs `.cmd`/`.exe` invocation without checking. Python tests
-    honoring `DYNWINRT_REQUIRE_PYRIGHT=1` must resolve `DYNWINRT_PYRIGHT` (e.g.,
-    npm `pyright.cmd` in CI) before falling back to `python -m pyright`.
-  - *(d) Split-job CI & PowerShell harnesses:* when refactoring or splitting CI
-    jobs/phases, verify `GITHUB_ENV` vs step-local env-var propagation
-    (`DYNWINRT_TSC`, `DYNWINRT_PYRIGHT`, `DYNWINRT_REQUIRE_*`) and cached tool
-    availability (`tsc`, `pyright`, `mypy`, `node`) in every split job, inspect
-    live CI logs for silent `"Skipping:"` lines or suspiciously fast (`~0.01s`)
-    skipped tests, and ensure PowerShell negative-assertion harnesses reset
-    `$global:LASTEXITCODE = 0` when expected failures invoke native tools (such
-    as `cargo-llvm-cov`) installed locally.
-- **Apartment-isolated tests:** Tests requiring a truly uninitialized COM
-  apartment must run in a separate subprocess because in-process tests may
-  retain a process-wide MTA. In parallel Rust unit tests on Windows, avoid
-  in-process `CoInitializeEx(MTA)` + `CoUninitialize()` (which tears down the
-  process-wide implicit MTA observed by sibling parallel test threads); use
-  per-thread STA or a subprocess.
-- **Deterministic async readiness over fixed sleeps:** Never rely on
-  `Atomics.wait` or fixed sleeps for OS threadpool async completion readiness
-  in tests; wait on observable completion state (e.g., `IAsyncInfo.Status` or
-  completion callbacks) with a bounded timeout instead.
-- **Process-global subsystem test serialization:** Serialize parallel unit tests
-  that inspect or assert process-wide subsystem lease counts (`Winsock`,
-  `GDI+`) to avoid TOCTOU adopt/drop crashes.
-- **Documentation & PR accuracy:** Confirm README, architecture docs, and PR
-  descriptions match observed runtime behavior, failure modes, escape hatches,
-  and compatibility boundaries.
+- Trace versions from Cargo through PEP 440 wheel names, `METADATA` and
+  `Requires-Dist` (no `+local` in ordered lower bounds). Install the built
+  artifact away from the source tree and exercise the relevant export.
+  Compare documented setup, runtime capabilities and actual behavior.
+- Check `eng/ci/classify_changes.py`, target selection, artifact merging and
+  release verification for new paths. Production `.node` and `.pyd` builds
+  must exclude `test-hooks`. Check ordinary and delay imports against the
+  [DLL policy](../../../../docs/architecture/lazy-system-helpers.md), including
+  `LOAD_LIBRARY_SEARCH_SYSTEM32` for lazy helpers. Use `npm run test:imports`,
+  `verify-runtime-artifact.mjs` or `check-ui-helper-imports.mjs` as applicable.
+- Check untrusted lengths, offsets, CLI arguments and output paths before
+  allocation, command execution or file access.
+  Preflight manifests before writes or cleanup, including symlinks, reparse
+  points and Windows long paths. Verify switching stub modes or combining
+  domains in one output removes only obsolete generated files, never user
+  files. Check failure leaves the previous package usable.

@@ -46,6 +46,12 @@ impl DynWinRTMethodSig {
     DynWinRTMethodSig(self.0.clone().add_out_fill(typ.0.clone()))
   }
 
+  /// Keep the full FillArray when a trailing UInt32 output is not a count.
+  #[napi]
+  pub fn without_fill_count(&self) -> DynWinRTMethodSig {
+    DynWinRTMethodSig(self.0.clone().without_fill_count())
+  }
+
   /// Bind a private MethodHandle directly to vtable `vtableIndex` from this
   /// signature without modifying the global IID interface registry.
   #[napi]
@@ -1338,6 +1344,10 @@ mod tests {
         assert!(value.is_released());
         assert!(value.is_null());
         assert!(value.borrow_object_raw("not an Object").is_err());
+        assert!(value.checked_winrt_value().is_err());
+        assert!(value.borrow_checked_winrt_value().is_err());
+        assert!(value.clone_checked_winrt_value().is_err());
+        assert!(value.checked_as_object().is_err());
         assert!(value.ensure_not_actively_borrowed().is_err());
         // Physical COM reference is STILL alive and performed 0 AddRefs.
         assert_eq!(released_flag.load(Ordering::SeqCst), 0);

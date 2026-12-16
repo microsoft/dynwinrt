@@ -599,43 +599,8 @@ def test_observable_vector_reports_mutations_and_unsubscribes():
             DynWinRTMethodSig().add_in(DynWinRTType.i64_type()),
         )
 
-        vector_interface = DynWinRTType.register_interface(
-            "IVector_HString_Test",
-            vector_type.iid(),
-        )
-        vector_view_type = DynWinRTType.parameterized(
-            WinGUID.parse("BBE1FA4C-B0E3-4583-BAEF-1F1B2E483E56"),
-            [element_type],
-        )
+        vector_interface = _string_vector_interface(vector_type.iid())
         u32_type = DynWinRTType.u32_type()
-        # This real IID shares metadata with other projections, including readers.
-        # Register its actual ABI prefix rather than padding up to Append's slot.
-        for name, signature in [
-            (
-                "GetAt",
-                DynWinRTMethodSig().add_in(u32_type).add_out(element_type),
-            ),
-            ("get_Size", DynWinRTMethodSig().add_out(u32_type)),
-            ("GetView", DynWinRTMethodSig().add_out(vector_view_type)),
-            (
-                "IndexOf",
-                DynWinRTMethodSig()
-                .add_in(element_type)
-                .add_out(u32_type)
-                .add_out(DynWinRTType.bool_type()),
-            ),
-            (
-                "SetAt",
-                DynWinRTMethodSig().add_in(u32_type).add_in(element_type),
-            ),
-            (
-                "InsertAt",
-                DynWinRTMethodSig().add_in(u32_type).add_in(element_type),
-            ),
-            ("RemoveAt", DynWinRTMethodSig().add_in(u32_type)),
-            ("Append", DynWinRTMethodSig().add_in(element_type)),
-        ]:
-            vector_interface.add_method(name, signature)
 
         event_args_interface = DynWinRTType.register_interface(
             "IVectorChangedEventArgs_Test",
@@ -702,6 +667,108 @@ def test_observable_vector_reports_mutations_and_unsubscribes():
             del delegate
 
 
+def _string_vector_interface(iid):
+    # Register the real ABI prefix: readers and writers share the same IID.
+    string = DynWinRTType.hstring()
+    u32 = DynWinRTType.u32_type()
+    view_type = DynWinRTType.parameterized(
+        WinGUID.parse("bbe1fa4c-b0e3-4583-baef-1f1b2e483e56"), [string]
+    )
+    interface = DynWinRTType.register_interface("IVector_HString_Test", iid)
+    for name, signature in [
+        ("GetAt", DynWinRTMethodSig().add_in(u32).add_out(string)),
+        ("get_Size", DynWinRTMethodSig().add_out(u32)),
+        ("GetView", DynWinRTMethodSig().add_out(view_type)),
+        ("IndexOf", DynWinRTMethodSig().add_in(string).add_out(u32).add_out(DynWinRTType.bool_type())),
+        ("SetAt", DynWinRTMethodSig().add_in(u32).add_in(string)),
+        ("InsertAt", DynWinRTMethodSig().add_in(u32).add_in(string)),
+        ("RemoveAt", DynWinRTMethodSig().add_in(u32)),
+        ("Append", DynWinRTMethodSig().add_in(string)),
+    ]:
+        interface.add_method(name, signature)
+    return interface
+
+
+def test_observable_string_vector_reads_exact_element_through_required_vector():
+    from dynwinrt.dynwinrt import _StringCollectionReader
+
+    string = DynWinRTType.hstring()
+    iid = DynWinRTType.parameterized(
+        WinGUID.parse("5917eb53-50b4-4a0d-b309-65862b3f1dbc"), [string]
+    ).iid()
+    original = "a\ud800b"
+    with RoApartment(1):
+        vector = DynWinRTValue.create_vector([DynWinRTValue.from_hstring(original)], string)
+        observable = vector.cast(iid)
+        try:
+            reader = _StringCollectionReader.for_vector(iid)
+            assert reader is not None
+            assert reader(observable, 0) == original
+        finally:
+            observable.release()
+            vector.release()
+
+
+def test_string_vector_exact_search_and_slice_mutation():
+    from dynwinrt.dynwinrt import _WinRTMutableSequenceMixin
+
+    string = DynWinRTType.hstring()
+    iid = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"), [string]
+    ).iid()
+    interface = _string_vector_interface(iid)
+
+    class Vector(_WinRTMutableSequenceMixin):
+        _dynwinrt_interface_iid = iid
+
+        def __init__(self, items):
+            self._obj = DynWinRTValue.create_vector(
+                [DynWinRTValue.from_hstring(item) for item in items], string
+            ).cast(iid)
+
+        @property
+        def size(self):
+            return interface.method(7).invoke(self._obj, []).to_u32()
+
+        def get_at(self, i):
+            return interface.method(6).invoke(self._obj, [DynWinRTValue.from_u32(i)]).to_string()
+
+        def replace_all(self, items):
+            replace = DynWinRTMethodSig().add_in(DynWinRTType.array_type(string))._bind_slot(17)
+            replace.invoke(self._obj, [DynWinRTArray.from_string_values(items).to_value()])
+
+        def remove_at(self, i):
+            interface.method(12).invoke(self._obj, [DynWinRTValue.from_u32(i)])
+
+    original, replacement = "a\ud800b", "a\ufffdb"
+    with RoApartment(1):
+        v = Vector([original, "b"])
+        try:
+            assert v.get_at(0) == replacement  # Low-level decoding is unchanged.
+            assert original in v and replacement not in v
+            assert v.count(original) == 1 and v.count(replacement) == 0
+            with pytest.raises(ValueError):
+                v.index(replacement)
+            with pytest.raises(ValueError):
+                v.remove(replacement)
+            assert list(v) == [original, "b"]
+            v[1:] = ["c"]
+            assert v[:] == [original, "c"]
+            v[1:1] = [original, "d"]
+            assert v.index(original, 1, -1) == 1
+            with pytest.raises(ValueError):
+                v[::-2] = ["x"]
+            assert v[:] == [original, original, "d", "c"]
+            v[::-2] = ["x", "y"]
+            assert v[:] == [original, "y", "d", "x"]
+            del v[3:0:-2]
+            assert v[:] == [original, "d"]
+            v.remove(original)
+            assert v[:] == ["d"]
+        finally:
+            v._obj.release()
+
+
 def test_new_vector_copies_projected_iterables_for_observable_use():
     class ProjectedIterable:
             def __init__(self, native):
@@ -726,9 +793,582 @@ def test_new_vector_copies_projected_iterables_for_observable_use():
     ).iid()
     observable = copied.cast(observable_iid)
     assert not observable.is_null()
+    assert copied.identity_raw() != source.identity_raw()
     observable.release()
     copied.release()
     source.release()
+
+
+def test_collection_projection_helpers_separate_array_factory_and_view_contracts():
+    from collections.abc import Iterable, Mapping
+    from types import MappingProxyType
+    from dynwinrt.dynwinrt import (
+        _dynwinrt_array,
+        _dynwinrt_map_view,
+        _dynwinrt_new_map,
+        _dynwinrt_vector_view,
+    )
+
+    hstring = DynWinRTType.hstring()
+    u8_type = DynWinRTType.u8_type()
+    vec_iid = DynWinRTType.parameterized(
+        WinGUID.parse("913337e9-11a1-4345-a3a2-4e7f956e222d"),
+        [hstring],
+    ).iid()
+    vec_view_iid = DynWinRTType.parameterized(
+        WinGUID.parse("bbe1fa4c-b0e3-4583-baef-1f1b2e483e56"),
+        [hstring],
+    ).iid()
+    map_iid = DynWinRTType.parameterized(
+        WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+        [hstring, hstring],
+    ).iid()
+    map_view_iid = DynWinRTType.parameterized(
+        WinGUID.parse("e480ce40-a338-4ada-adcf-272272e48cb9"),
+        [hstring, hstring],
+    ).iid()
+
+    class ProjectedSequence(Iterable):
+        def __init__(self, native, items):
+            self._obj = native
+            self._items = list(items)
+
+        def __iter__(self):
+            return iter(self._items)
+
+    class ProjectedMapping(Mapping):
+        def __init__(self, native, items):
+            self._obj = native
+            self._items = dict(items)
+
+        def __getitem__(self, key):
+            return self._items[key]
+
+        def __iter__(self):
+            return iter(self._items)
+
+        def __len__(self):
+            return len(self._items)
+
+    uri_factory = DynWinRTValue.activation_factory("Windows.Foundation.Uri")
+    raw_map = DynWinRTValue.create_map(
+        [DynWinRTValue.from_hstring("a")],
+        [DynWinRTValue.from_hstring("1")],
+        hstring,
+        hstring,
+    )
+    raw_map_view = DynWinRTValue.create_map_view(
+        [DynWinRTValue.from_hstring("a")],
+        [DynWinRTValue.from_hstring("1")],
+        hstring,
+        hstring,
+    )
+    raw_vec = DynWinRTValue.create_vector(
+        [DynWinRTValue.from_hstring("x"), DynWinRTValue.from_hstring("y")],
+        hstring,
+    )
+    try:
+        # 1. _dynwinrt_array never unwraps arbitrary projected ._obj wrappers.
+        arr_from_projected = _dynwinrt_array(
+            ProjectedSequence(uri_factory, ["x", "y"]),
+            DynWinRTValue.from_hstring,
+            hstring,
+            False,
+        )
+        assert arr_from_projected.is_array()
+        assert arr_from_projected.as_array().to_string_list() == ["x", "y"]
+
+        arr_from_bytes_seq = _dynwinrt_array(
+            ProjectedSequence(uri_factory, [1, 2, 3]),
+            DynWinRTValue.from_u8,
+            u8_type,
+            True,
+        )
+        assert arr_from_bytes_seq.as_array().to_u8_list() == b"\x01\x02\x03"
+
+        direct_arr = DynWinRTArray.from_string_values(["p", "q"])
+        assert _dynwinrt_array(direct_arr, DynWinRTValue.from_hstring, hstring, False).as_array().to_string_list() == ["p", "q"]
+
+        raw_arr_val = direct_arr.to_value()
+        assert _dynwinrt_array(raw_arr_val, DynWinRTValue.from_hstring, hstring, False) is raw_arr_val
+
+        with pytest.raises(TypeError):
+            _dynwinrt_array(SimpleNamespace(_obj=uri_factory), DynWinRTValue.from_hstring, hstring, False)
+
+        # 2. _dynwinrt_new_map always allocates an independent IMap copy.
+        fresh_map = _dynwinrt_new_map(
+            ProjectedMapping(raw_map, {"a": "1", "b": "2"}),
+            DynWinRTValue.from_hstring,
+            DynWinRTValue.from_hstring,
+            hstring,
+            hstring,
+        )
+        try:
+            assert fresh_map.identity_raw() != raw_map.identity_raw()
+            casted = fresh_map.cast(map_iid)
+            casted.release()
+        finally:
+            fresh_map.release()
+
+        # 3. _dynwinrt_map_view: zero-copy pass-through for live IMapView and null,
+        # snapshot materialization for dict/MappingProxyType/IMap wrapper, fail-closed otherwise.
+        assert _dynwinrt_map_view(
+            ProjectedMapping(raw_map_view, {"a": "1"}),
+            DynWinRTValue.from_hstring,
+            DynWinRTValue.from_hstring,
+            hstring,
+            hstring,
+            map_view_iid,
+        ) is raw_map_view
+        assert _dynwinrt_map_view(
+            raw_map_view,
+            DynWinRTValue.from_hstring,
+            DynWinRTValue.from_hstring,
+            hstring,
+            hstring,
+            map_view_iid,
+        ) is raw_map_view
+        null_val = DynWinRTValue.null_value()
+        assert _dynwinrt_map_view(
+            null_val,
+            DynWinRTValue.from_hstring,
+            DynWinRTValue.from_hstring,
+            hstring,
+            hstring,
+            map_view_iid,
+        ) is null_val
+
+        for source in (
+            {},
+            {"k": "v"},
+            MappingProxyType({"k": "v"}),
+            ProjectedMapping(raw_map, {"k": "v"}),
+        ):
+            materialized = _dynwinrt_map_view(
+                source,
+                DynWinRTValue.from_hstring,
+                DynWinRTValue.from_hstring,
+                hstring,
+                hstring,
+                map_view_iid,
+            )
+            try:
+                assert materialized.identity_raw() != raw_map.identity_raw()
+                probe = materialized.cast(map_view_iid)
+                probe.release()
+                with pytest.raises(OSError) as exc_info:
+                    materialized.cast(map_iid)
+                assert exc_info.value.winerror == -2147467262
+            finally:
+                materialized.release()
+
+        for bad in (SimpleNamespace(_obj=uri_factory), uri_factory, raw_map):
+            with pytest.raises(OSError) as exc_info:
+                _dynwinrt_map_view(
+                    bad,
+                    DynWinRTValue.from_hstring,
+                    DynWinRTValue.from_hstring,
+                    hstring,
+                    hstring,
+                    map_view_iid,
+                )
+            assert exc_info.value.winerror == -2147467262
+
+        released_view = DynWinRTValue.create_map_view([], [], hstring, hstring)
+        released_view.release()
+        with pytest.raises(RuntimeError, match="has been released"):
+            _dynwinrt_map_view(
+                ProjectedMapping(released_view, {}),
+                DynWinRTValue.from_hstring,
+                DynWinRTValue.from_hstring,
+                hstring,
+                hstring,
+                map_view_iid,
+            )
+        with pytest.raises(RuntimeError, match="cast\\(\\) requires an Object value"):
+            _dynwinrt_map_view(
+                DynWinRTValue.from_i32(7),
+                DynWinRTValue.from_hstring,
+                DynWinRTValue.from_hstring,
+                hstring,
+                hstring,
+                map_view_iid,
+            )
+
+        # 4. _dynwinrt_vector_view: zero-copy pass-through, E_NOINTERFACE fallback for
+        # Iterable wrappers (e.g. native IVector not implementing IVectorView), fail-closed
+        # on unrelated COM objects, Mapping wrappers, and released values.
+        assert _dynwinrt_vector_view(
+            ProjectedSequence(raw_vec, ["x", "y"]),
+            DynWinRTValue.from_hstring,
+            hstring,
+            vec_view_iid,
+        ) is raw_vec
+        assert _dynwinrt_vector_view(
+            null_val,
+            DynWinRTValue.from_hstring,
+            hstring,
+            vec_view_iid,
+        ) is null_val
+
+        for source in (
+            ["x", "y"],
+            ("x", "y"),
+            {"x": "1", "y": "2"},
+            ProjectedSequence(uri_factory, ["x", "y"]),
+            ProjectedMapping(raw_map, {"a": "1"}),
+        ):
+            materialized_vec = _dynwinrt_vector_view(
+                source,
+                DynWinRTValue.from_hstring,
+                hstring,
+                vec_view_iid,
+            )
+            try:
+                probe = materialized_vec.cast(vec_view_iid)
+                probe.release()
+                # Immutable SingleThreadedVectorView must reject QI for mutable IVector.
+                with pytest.raises(OSError) as exc_info:
+                    materialized_vec.cast(vec_iid)
+                assert exc_info.value.winerror == -2147467262
+            finally:
+                materialized_vec.release()
+
+        for bad_vec in (
+            SimpleNamespace(_obj=uri_factory),
+            uri_factory,
+        ):
+            with pytest.raises(OSError) as exc_info:
+                _dynwinrt_vector_view(
+                    bad_vec,
+                    DynWinRTValue.from_hstring,
+                    hstring,
+                    vec_view_iid,
+                )
+            assert exc_info.value.winerror == -2147467262
+
+        released_vec = DynWinRTValue.create_vector([], hstring)
+        released_vec.release()
+        with pytest.raises(RuntimeError, match="has been released"):
+            _dynwinrt_vector_view(
+                ProjectedSequence(released_vec, []),
+                DynWinRTValue.from_hstring,
+                hstring,
+                vec_view_iid,
+            )
+
+        # Wrong-thread non-agile COM object must propagate RuntimeError rather than falling through.
+        non_agile_map = DynWinRTValue.create_map([], [], hstring, DynWinRTType.object())
+        thread_errors = []
+
+        def check_wrong_thread():
+            try:
+                _dynwinrt_map_view(
+                    ProjectedMapping(non_agile_map, {}),
+                    DynWinRTValue.from_hstring,
+                    DynWinRTValue.from_hstring,
+                    hstring,
+                    hstring,
+                    map_view_iid,
+                )
+            except Exception as exc:
+                thread_errors.append(exc)
+
+        worker = threading.Thread(target=check_wrong_thread)
+        worker.start()
+        worker.join()
+        non_agile_map.release()
+        assert len(thread_errors) == 1
+        assert isinstance(thread_errors[0], RuntimeError)
+        assert "owning COM apartment thread" in str(thread_errors[0])
+
+        # 5. Cross-type native map/vector copies preserve matching slots verbatim,
+        # reject unpaired UTF-16 surrogates on converted slots with UnicodeEncodeError,
+        # and fail closed with E_NOINTERFACE when source collection types are unknown.
+        from dynwinrt import to_winrt_object, unbox_object
+        from dynwinrt.dynwinrt import _WinRTMappingMixin, _WinRTSequenceMixin
+
+        obj_type = DynWinRTType.object()
+        obj_map_iid = DynWinRTType.parameterized(
+            WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+            [hstring, obj_type],
+        ).iid()
+        obj_map_reader = (
+            DynWinRTType.register_interface("Phase1.CrossTypeObjMap", obj_map_iid)
+            .add_method("Lookup", DynWinRTMethodSig().add_in(hstring).add_out(obj_type))
+            .add_method("get_Size", DynWinRTMethodSig().add_out(DynWinRTType.u32_type()))
+            .add_method("HasKey", DynWinRTMethodSig().add_in(hstring).add_out(DynWinRTType.bool_type()))
+        )
+
+        class TypedStringMapWrapper(_WinRTMappingMixin):
+            def __init__(self, native):
+                self._obj = native
+            @staticmethod
+            def _dynwinrt_collection_types():
+                return (DynWinRTType.hstring(), DynWinRTType.hstring())
+            @property
+            def size(self):
+                return 0
+            def has_key(self, key):
+                return False
+            def lookup(self, key):
+                raise KeyError(key)
+            def _iter_pairs(self):
+                return iter(())
+
+        class UntypedLegacyMapWrapper(_WinRTMappingMixin):
+            def __init__(self, native):
+                self._obj = native
+            @property
+            def size(self):
+                return 0
+            def has_key(self, key):
+                return False
+            def lookup(self, key):
+                raise KeyError(key)
+            def _iter_pairs(self):
+                return iter(())
+
+        class TypedStringVecWrapper(_WinRTSequenceMixin):
+            def __init__(self, native):
+                self._obj = native
+            @staticmethod
+            def _dynwinrt_collection_types():
+                return (DynWinRTType.hstring(),)
+            @property
+            def size(self):
+                return 0
+            def get_at(self, idx):
+                raise IndexError(idx)
+
+        ak, ar = "a\ud800b", "a\ufffdb"
+        surr_raw_map = DynWinRTValue.create_map(
+            [DynWinRTValue.from_hstring(ak), DynWinRTValue.from_hstring(ar)],
+            [DynWinRTValue.from_hstring("one"), DynWinRTValue.from_hstring("two")],
+            hstring,
+            hstring,
+        )
+        bad_val_raw_map = DynWinRTValue.create_map(
+            [DynWinRTValue.from_hstring("ok")],
+            [DynWinRTValue.from_hstring(ak)],
+            hstring,
+            hstring,
+        )
+        bad_raw_vec = DynWinRTValue.create_vector([DynWinRTValue.from_hstring(ak)], hstring)
+        try:
+            copied_obj_map = _dynwinrt_new_map(
+                TypedStringMapWrapper(surr_raw_map),
+                DynWinRTValue.from_hstring,
+                to_winrt_object,
+                hstring,
+                obj_type,
+            )
+            try:
+                typed_obj = copied_obj_map.cast(obj_map_iid)
+                try:
+                    assert obj_map_reader.method(7).invoke(typed_obj, []).to_u32() == 2
+                    assert obj_map_reader.method(8).invoke(typed_obj, [DynWinRTValue.from_hstring(ak)]).to_bool() is True
+                    assert obj_map_reader.method(8).invoke(typed_obj, [DynWinRTValue.from_hstring(ar)]).to_bool() is True
+                    v1 = obj_map_reader.method(6).invoke(typed_obj, [DynWinRTValue.from_hstring(ak)])
+                    v2 = obj_map_reader.method(6).invoke(typed_obj, [DynWinRTValue.from_hstring(ar)])
+                    try:
+                        assert unbox_object(v1) == "one"
+                        assert unbox_object(v2) == "two"
+                    finally:
+                        v1.release()
+                        v2.release()
+                finally:
+                    typed_obj.release()
+            finally:
+                copied_obj_map.release()
+
+            with pytest.raises(UnicodeEncodeError):
+                _dynwinrt_new_map(
+                    TypedStringMapWrapper(bad_val_raw_map),
+                    DynWinRTValue.from_hstring,
+                    to_winrt_object,
+                    hstring,
+                    obj_type,
+                )
+
+            with pytest.raises(UnicodeEncodeError):
+                _dynwinrt_new_vector(
+                    TypedStringVecWrapper(bad_raw_vec),
+                    to_winrt_object,
+                    obj_type,
+                )
+
+            with pytest.raises(OSError) as exc_info:
+                _dynwinrt_new_map(
+                    UntypedLegacyMapWrapper(surr_raw_map),
+                    DynWinRTValue.from_hstring,
+                    to_winrt_object,
+                    hstring,
+                    obj_type,
+                )
+            assert exc_info.value.winerror == -2147467262
+        finally:
+            bad_raw_vec.release()
+            bad_val_raw_map.release()
+            surr_raw_map.release()
+    finally:
+        raw_vec.release()
+        raw_map_view.release()
+        raw_map.release()
+        uri_factory.release()
+
+
+def test_cross_type_foundation_struct_conversion_validates_exact_field_layout():
+    import subprocess
+    import textwrap
+
+    cases = [
+        (
+            "short_point",
+            """
+            point = T.struct_type("Windows.Foundation.Point", [T.f32_type()])
+            s = S.create(point)
+            s.set_f32(0, 1.0)
+            src = make_map_source(point, s)
+            try:
+                _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+                raise AssertionError("expected TypeError for short Point layout")
+            except TypeError:
+                pass
+            finally:
+                src._obj.release()
+            """,
+        ),
+        (
+            "wrong_kind_point",
+            """
+            point = T.struct_type("Windows.Foundation.Point", [T.i32_type(), T.i32_type()])
+            s = S.create(point)
+            s.set_i32(0, 1)
+            s.set_i32(1, 2)
+            src = make_map_source(point, s)
+            try:
+                _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+                raise AssertionError("expected TypeError for Point([I32, I32])")
+            except TypeError:
+                pass
+            finally:
+                src._obj.release()
+            """,
+        ),
+        (
+            "wrong_kind_datetime",
+            """
+            dt = T.struct_type("Windows.Foundation.DateTime", [T.u64_type()])
+            s = S.create(dt)
+            s.set_u64(0, 100)
+            vec_src = make_vec_source(dt, s)
+            try:
+                _dynwinrt_new_vector(vec_src, to_winrt_object, T.object())
+                raise AssertionError("expected TypeError for DateTime([U64])")
+            except TypeError:
+                pass
+            finally:
+                vec_src._obj.release()
+            """,
+        ),
+        (
+            "canonical_point_control",
+            """
+            from dynwinrt.values import Point
+            point = T.struct_type("Windows.Foundation.Point", [T.f32_type(), T.f32_type()])
+            s = S.create(point)
+            s.set_f32(0, 1.0)
+            s.set_f32(1, 2.0)
+            src = make_map_source(point, s)
+            copied = _dynwinrt_new_map(src, V.from_hstring, to_winrt_object, T.hstring(), T.object())
+            try:
+                map_iid = T.parameterized(
+                    WinGUID.parse("3c2925fe-8519-45c1-aa79-197b6718c1c1"),
+                    [T.hstring(), T.object()],
+                ).iid()
+                reader = T.register_interface("Subproc.ObjMap", map_iid).add_method(
+                    "Lookup",
+                    DynWinRTMethodSig().add_in(T.hstring()).add_out(T.object()),
+                )
+                typed = copied.cast(map_iid)
+                try:
+                    raw_val = reader.method(6).invoke(typed, [V.from_hstring("x")])
+                    try:
+                        assert unbox_object(raw_val) == Point(1.0, 2.0)
+                    finally:
+                        raw_val.release()
+                finally:
+                    typed.release()
+            finally:
+                copied.release()
+                src._obj.release()
+            """,
+        ),
+    ]
+
+    preamble = textwrap.dedent(
+        """
+        from dynwinrt import (
+            DynWinRTMethodSig,
+            DynWinRTStruct as S,
+            DynWinRTType as T,
+            DynWinRTValue as V,
+            RoApartment,
+            WinGUID,
+            to_winrt_object,
+            unbox_object,
+        )
+        from dynwinrt.dynwinrt import (
+            _WinRTMappingMixin,
+            _WinRTSequenceMixin,
+            _dynwinrt_new_map,
+            _dynwinrt_new_vector,
+        )
+
+        def make_map_source(val_type, struct_val):
+            raw = V.create_map([V.from_hstring("x")], [struct_val.to_value()], T.hstring(), val_type)
+            class MapSource(_WinRTMappingMixin):
+                _obj = raw
+                @staticmethod
+                def _dynwinrt_collection_types():
+                    return (T.hstring(), val_type)
+                @property
+                def size(self): return 0
+                def has_key(self, key): return False
+                def lookup(self, key): raise KeyError(key)
+                def _iter_pairs(self): return iter(())
+            return MapSource()
+
+        def make_vec_source(elem_type, struct_val):
+            raw = V.create_vector([struct_val.to_value()], elem_type)
+            class VecSource(_WinRTSequenceMixin):
+                _obj = raw
+                @staticmethod
+                def _dynwinrt_collection_types():
+                    return (elem_type,)
+                @property
+                def size(self): return 0
+                def get_at(self, idx): raise IndexError(idx)
+            return VecSource()
+
+        with RoApartment(1):
+        """
+    )
+
+    for label, snippet in cases:
+        body = textwrap.indent(textwrap.dedent(snippet).strip(), "    ")
+        script = f"{preamble}{body}\n"
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, (
+            f"case {label} failed (rc={result.returncode}):\n"
+            f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+        )
 
 
 def test_com_identity_and_element_factory_callback_release():
@@ -2584,7 +3224,8 @@ def test_winrt_datetime_and_timespan_sentinels_and_100ns_precision():
     just_over = _dynwinrt_ticks_to_datetime(2_650_467_744_000_000_000)
     assert just_over.out_of_range is True
     shifted_back = just_over - timedelta(days=1)
-    assert type(shifted_back) is datetime and shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
+    assert isinstance(shifted_back, WinRTDateTime) and not shifted_back.out_of_range
+    assert shifted_back == datetime(9999, 12, 31, tzinfo=timezone.utc)
 
     # Sub-microsecond 100ns DateTime & TimeSpan preserve exact ticks on round-trip
     # and compare at exact 100ns precision (not truncated microseconds).
@@ -2629,10 +3270,10 @@ def test_winrt_datetime_and_timespan_tick_exact_arithmetic_and_boundary_hashing(
 
     # Tick-exact WinRTDateTime +/- WinRTTimeSpan in both operand orders.
     dt_aligned = dt1 + WinRTTimeSpan(9)
-    assert type(dt_aligned) is datetime
+    assert isinstance(dt_aligned, WinRTDateTime)
     assert dt_aligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
     dt_raligned = WinRTTimeSpan(9) + dt1
-    assert type(dt_raligned) is datetime
+    assert isinstance(dt_raligned, WinRTDateTime)
     assert dt_raligned == datetime(1601, 1, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
     dt_sub_ts = WinRTDateTime(10) - WinRTTimeSpan(3)
     assert isinstance(dt_sub_ts, WinRTDateTime) and dt_sub_ts.universal_time == 7

@@ -42,7 +42,7 @@ before(() => {
       '--winmd',
       `${winmd};${nullableFixture}`,
       '--class-name',
-      'Windows.Storage.StorageFile,Windows.UI.Notifications.NotificationData,Windows.ApplicationModel.Contacts.ContactPicker,Windows.UI.Xaml.Data.ICollectionView,Tests.IProbe',
+      'Windows.Storage.StorageFile,Windows.UI.Notifications.NotificationData,Windows.ApplicationModel.Contacts.ContactPicker,Windows.UI.Xaml.Data.ICollectionView,Windows.Foundation.Collections.PropertySet,Windows.ApplicationModel.Appointments.Appointment,Tests.IProbe',
       '--output',
       output,
     ],
@@ -88,6 +88,60 @@ function collection(prefix) {
   assert.equal(typeof generated[names[0]].create, 'function')
   return generated[names[0]]
 }
+
+test('expired Uri cannot overwrite a PropertySet entry with null', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const map = keep(new generated.PropertySet())
+  const values = runtime.objectValueView(map)
+  map.set('k', 'keep')
+  const scope = generated.createProjectedLifetimeScope()
+  const uri = scope.run(() => new generated.Uri('https://example.com/'))
+  scope.dispose()
+  assert.throws(() => map.set('k', uri), /released/)
+  assert.equal(values.get('k'), 'keep')
+  map.set('k', null)
+  assert.equal(values.get('k'), null)
+})
+
+test('released TimeSpan reference cannot clear an Appointment reminder', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const appointment = keep(new generated.Appointment())
+  const names = Object.keys(generated).filter((name) => name.startsWith('IReference_WindowsFoundationTimeSpan_'))
+  assert.equal(names.length, 1)
+  const span = keep(runtime.toWinrtObject({ duration: 600000000n }, runtime.PropertyType.TimeSpan))
+  const ref = generated[names[0]].from(span)
+  appointment.reminder = ref
+  const before = appointment.reminder
+  assert.notEqual(before, null)
+  generated.releaseProjected(ref)
+  for (const input of [ref, ref._obj]) {
+    assert.throws(() => {
+      appointment.reminder = input
+    }, /released/)
+    assert.deepEqual(appointment.reminder, before)
+  }
+  appointment.reminder = null
+  assert.equal(appointment.reminder, null)
+})
+
+test('released UInt32 reference cannot read or delete a real null map key', (t) => {
+  const keep = own(t)
+  const runtime = require(runtimeRoot)
+  const MapType = collection('IMap_WindowsFoundationIReference_UInt32_UInt32_')
+  const map = keep(MapType.create([null, 7], [99, 77]))
+  const boxed = keep(runtime.toWinrtObject(7, runtime.PropertyType.UInt32))
+  const ref = generated.IReference_UInt32.from(boxed)
+  assert.equal(map.get(ref), 77)
+  generated.releaseProjected(ref)
+  generated.releaseProjected(ref)
+  assert.throws(() => map.get(ref), /released/)
+  assert.throws(() => map.delete(ref), /released/)
+  assert.equal(map.get(null), 99)
+  assert.equal(map.get(keep(runtime.DynWinRtValue.nullValue())), 99)
+  assert.equal(map.get(7), 77)
+})
 
 test('generated string vector factory accepts nonempty Unicode strings', (t) => {
   const keep = own(t)
@@ -376,4 +430,53 @@ test('generated factories support owned non-POD structs with HSTRING content equ
   vector.clear()
   assert.equal(vector.size, 0)
   assert.deepEqual(snapshot.toArray(), [first])
+})
+
+test('generated IVector_String preserves lone UTF-16 surrogates across getAt, getMany, and replaceAll', (t) => {
+  const keep = own(t)
+  const high = '🚀'.slice(0, 1)
+  const low = '\udc00'
+  const items = [high, low, `a\0${high}b${low}`, '', '🚀']
+  const vector = keep(generated.IVector_String.create(items))
+  for (let i = 0; i < items.length; i++) {
+    assert.equal(vector.getAt(i), items[i])
+  }
+  assert.deepEqual(vector.getMany(0, items.length), items)
+  assert.deepEqual(vector.toArray(), items)
+
+  const replacement = [low, high, `${low}\0${high}`]
+  vector.replaceAll(replacement)
+  assert.equal(vector.size, replacement.length)
+  assert.deepEqual(vector.getMany(0, replacement.length), replacement)
+  assert.deepEqual(vector.toArray(), replacement)
+})
+
+test('generated collection .at() matches ECMA-262 Array.prototype.at() semantics', (t) => {
+  const keep = own(t)
+  const items = ['alpha', 'beta', 'gamma']
+  const vector = keep(generated.IVector_String.create(items))
+  const view = keep(vector.getView())
+  for (const col of [vector, view]) {
+    assert.equal(col.at(0), 'alpha')
+    assert.equal(col.at(-1), 'gamma')
+    assert.equal(col.at(1.9), 'beta')
+    assert.equal(col.at(-0.5), 'alpha')
+    assert.equal(col.at(-1.9), 'gamma')
+    assert.equal(col.at(Number.NaN), 'alpha')
+    assert.equal(col.at(undefined), 'alpha')
+    assert.equal(col.at(Number.POSITIVE_INFINITY), undefined)
+    assert.equal(col.at(Number.NEGATIVE_INFINITY), undefined)
+    assert.equal(col.at(99), undefined)
+    assert.equal(col.at(-99), undefined)
+    assert.throws(() => col.at(0n), TypeError)
+  }
+
+  const empty = keep(generated.IVector_String.create([]))
+  const emptyView = keep(empty.getView())
+  for (const col of [empty, emptyView]) {
+    assert.equal(col.at(0), undefined)
+    assert.equal(col.at(Number.NaN), undefined)
+    assert.equal(col.at(-0.5), undefined)
+    assert.equal(col.at(-1), undefined)
+  }
 })

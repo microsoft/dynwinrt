@@ -104,16 +104,12 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
     {
         let (js, _) = project_factory(VECTOR, vec![TypeMeta::Object]);
         assert!(
-            js.contains(
-                "_items.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, i, _own))"
-            ),
+            js.contains("_items.push(__rt.boxOwnedObject(toWinrtObject, DynWinRtValue, i, _own))"),
             "{js}"
         );
         let (js, _) = project_factory(MAP, vec![TypeMeta::String, TypeMeta::Object]);
         assert!(
-            js.contains(
-                "_values.push((__get_boxOwnedObject())(toWinrtObject, DynWinRtValue, v, _own))"
-            ),
+            js.contains("_values.push(__rt.boxOwnedObject(toWinrtObject, DynWinRtValue, v, _own))"),
             "{js}"
         );
     }
@@ -138,11 +134,10 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
             .nth(1)
             .or_else(|| js.split("static create(").nth(1))
             .unwrap();
-        assert!(factory.contains("value == null ? _own(DynWinRtValue.nullValue())"));
-        assert!(factory.contains("value instanceof DynWinRtValue ? value : value?._obj"));
-        assert!(factory.contains(
-            "_own(((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.u32()); } finally { _p.release(); } })(DynWinRtValue.u32(value)))"
-        ));
+        assert!(factory.contains("__rt.impl.wrapRef(DynWinRtValue, "));
+        assert!(
+            factory.contains("value => DynWinRtValue.u32(value), () => DynWinRtType.u32(), _own)")
+        );
     }
 
     for (typ, expression) in [
@@ -167,7 +162,7 @@ fn collection_factories_preserve_projected_references_and_struct_packing() {
                     typ: TypeMeta::I64,
                 }],
             },
-            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packDateTime(i))",
+            "__rt.impl.pack(_packDateTime(i))",
         ),
         (
             TypeMeta::Struct {
@@ -267,22 +262,21 @@ fn reference_factories_preserve_managed_nulls_before_querying_every_role() {
             } else {
                 js.split("static create(").nth(1).unwrap()
             };
-            let owned_guard =
-                "value instanceof DynWinRtValue && value.isNull() ? value : _own(value.cast(";
-            assert!(factory.contains(owned_guard), "{factory}");
+            let owned_guard = "__rt.impl.cast(DynWinRtValue, ";
             for var in variables {
                 let unwrap = format!("_unwrap({var})");
                 assert_eq!(factory.matches(&unwrap).count(), 1, "{factory}");
-                assert!(factory.contains(&format!("))({unwrap})")), "{factory}");
+                assert!(
+                    factory.contains(&format!("{owned_guard}{unwrap}, () => ")),
+                    "{factory}"
+                );
             }
             // Class elements in automatically converted arrays/maps must use
             // the same null-preserving expected-IID query as direct inputs.
             if matches!(typ, TypeMeta::Parameterized { .. }) {
-                let nested_guard =
-                    "value instanceof DynWinRtValue && value.isNull() ? value : value.cast(";
-                assert!(factory.contains(&format!(
-                    "{nested_guard}IID_ARG_Windows_ApplicationModel_Contacts_ContactDate)"
-                )));
+                assert!(factory.contains(
+                    "() => IID_ARG_Windows_ApplicationModel_Contacts_ContactDate, _own)"
+                ));
             }
         }
     }

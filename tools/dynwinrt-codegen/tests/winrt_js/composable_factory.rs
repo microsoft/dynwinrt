@@ -96,8 +96,8 @@ fn composable_factory_returns_public_instance() {
 
     assert!(
         js.contains(
-            "Widget._fromNative((__get_withOwnedInputs())((_own) => _mIWidgetFactory(6).invokeAll("
-        ) && js.contains("])[1]))"),
+            "Widget._fromNative(Widget.f_IWidgetFactory(__factory => __rt.withOwnedInputs((_own) => _mIWidgetFactory(6).invokeAll(__factory,"
+        ) && js.contains("])[1])))"),
         "composable factory must select the final public-instance output:\n{js}"
     );
     assert!(js.contains("static _fromNative(obj)"));
@@ -108,13 +108,21 @@ fn composable_factory_returns_public_instance() {
     assert!(js.contains("lifetime.js"));
     assert!(js.contains("constructor(...args)"));
     assert!(js.contains("this._obj = Widget.createInstance(null)._obj;"));
-    assert!(js.contains("(__get_composeWinRtSubclass())("));
+    assert!(js.contains("__rt.composeWinRtSubclass("));
     assert!(js.contains("invokeComposed("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#"["composition"]"#)
+    );
     assert!(js.contains("measureOverride()"));
-    assert!(js.contains("(__get_withBaseCast())(this._obj, IID_IWidgetOverrides"));
+    assert!(js.contains("__rt.withBaseCast(this._obj, IID_IWidgetOverrides"));
     assert!(js.contains("bindSlot(6)"));
     assert!(js.contains("dispose()"));
-    assert!(js.contains("(__get_defineSymbolDispose())("));
+    assert!(js.contains("__rt.defineSymbolDispose("));
     assert!(!dts.contains("_fromNative"));
     assert!(dts.contains("constructor();"));
     assert!(dts.contains("protected measureOverride(): void;"));
@@ -210,7 +218,7 @@ fn composable_factory_returns_public_instance() {
     ));
     assert!(
         duplicate_js.contains("invokeComposed(")
-            && duplicate_js.contains("(__get_composeWinRtSubclass())("),
+            && duplicate_js.contains("__rt.composeWinRtSubclass("),
         "same-signature JS activation must retain composable subclass support:\n{duplicate_js}"
     );
     let duplicate_py = common::generate_class(
@@ -292,7 +300,7 @@ fn composable_factory_returns_public_instance() {
     );
     assert!(
         protected_js.contains("invokeComposed(")
-            && protected_js.contains("(__get_composeWinRtSubclass())("),
+            && protected_js.contains("__rt.composeWinRtSubclass("),
         "protected JS composable class must support subclass composition:\n{protected_js}"
     );
     assert!(
@@ -407,7 +415,7 @@ fn class_without_default_interface_tracks_each_ownership_path_once() {
     );
     let js = render_js::render(&projected);
     assert_eq!(
-        js.matches("(__get_trackProjectedValue())(obj, 'Opaque')")
+        js.matches("__rt.trackProjectedValue(obj, 'Opaque')")
             .count(),
         2,
         "owned and borrowed raw values must each be tracked once:\n{js}"
@@ -647,11 +655,19 @@ fn winui_application_projects_fluent_bootstrap_helpers() {
         "{js}"
     );
     assert!(
-        js.contains("_launchedValue?.release(); _launchedOwner?.release(); (__get_releaseProjected())(_provider);"),
+        js.contains("_launchedValue?.release(); _launchedOwner?.release(); __rt.releaseProjected(_provider);"),
         "{js}"
     );
     assert!(js.contains("static startScheduled(callback)"));
     assert!(js.contains(".invokeScheduled("));
+    let mut requirements =
+        dynwinrt_codegen::codegen::winrt::javascript::lifetime::SupportCapabilities::default();
+    requirements.include_module(&js);
+    assert!(
+        requirements
+            .shim(dynwinrt_codegen::codegen::winrt::javascript::JavaScriptModuleFormat::Cjs)
+            .contains(r#""scheduled""#)
+    );
     assert!(!js.contains("registerWinuiDispatcherQueue"));
     assert!(!js.contains("setWinuiDispatcherLoopActive"));
     assert!(js.contains("let _resourcesInitialized = false"));
@@ -1797,7 +1813,7 @@ fn composable_overrides_capability_is_conditional_and_preserved_incrementally() 
     let python_exe = common::resolve_python();
     let probe = format!(
         r#"import sys, types
-BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface"}})
+BASELINE = frozenset({{"winrt-core", "projected-lifetime-scope", "interface-implementations", "try-query-interface", "collection-views", "projection-support-v1"}})
 seen_caps = []
 def _req(min_abi, max_abi, caps=()):
     seen_caps.append(tuple(caps))
@@ -2169,6 +2185,7 @@ class FakeOwner:
         owner_disconnects.append(True)
 
 stub_mod = types.ModuleType("dynwinrt")
+enable_projection(stub_mod)
 stub_mod._require_runtime_contract = lambda *a, **kw: None
 stub_mod.register_xaml_runtime_class = lambda *a, **kw: None
 stub_mod.DynWinRTType = FakeType
@@ -2183,13 +2200,13 @@ stub_mod.DynWinRTInterfacePlan = object
 stub_mod.DynWinRTImplementationMethod = object
 stub_mod.DynWinRTImplementation = object
 stub_mod.DynWinRTImplementationDescriptor = object
-stub_mod.DynWinRTImplementationHandle = object
 stub_inner = types.ModuleType("dynwinrt.dynwinrt")
 for name in [
     "_dynwinrt_array", "_dynwinrt_datetime_to_ticks", "_dynwinrt_guid",
-    "_dynwinrt_map", "_dynwinrt_new_vector", "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta",
-    "_dynwinrt_timedelta_to_ticks", "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
-    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector",
+    "_dynwinrt_map", "_dynwinrt_map_view", "_dynwinrt_new_map", "_dynwinrt_new_vector",
+    "_dynwinrt_ticks_to_datetime", "_dynwinrt_ticks_to_timedelta", "_dynwinrt_timedelta_to_ticks",
+    "_dynwinrt_cache_projected", "_dynwinrt_projected_from_native",
+    "_dynwinrt_track_projected", "_dynwinrt_uuid", "_dynwinrt_vector", "_dynwinrt_vector_view",
     "_dynwinrt_wrap_delegate_callback", "_active_projected_lifetime_scope",
 ]:
     setattr(stub_inner, name, lambda *a, **kw: None)
@@ -2255,7 +2272,7 @@ print("INTERLEAVED_SUPER_AND_CLEANUP_OK")
         root = scratch.display(),
     );
     let run = Command::new(&python_exe)
-        .args(["-c", &probe])
+        .args(["-c", &common::with_projection_stub(&probe)])
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&scratch);
@@ -3240,7 +3257,10 @@ runtime.roInitialize(1);
 const {{ getCompositionOwner, releaseProjected }} = require('./lifetime.js');
 
 const fixture = new runtime.TestComposablePanelFixture(true, true);
-ComposablePanel.f_IPanelFactory = () => fixture.factory();
+ComposablePanel.f_IPanelFactory = fn => {{
+  const factory = fixture.factory();
+  try {{ return fn(factory); }} finally {{ factory.release(); }}
+}};
 
 // 1. Direct ProtectedComposition construction must fail closed!
 assert.throws(
@@ -3310,15 +3330,25 @@ assert.equal(owner.isClosed, true);
 assert.equal(fixture.innerDrops, 1);
 
 // 3. Self-release inside generated override callback does not UAF!
+let overrideResult;
 class SelfReleasing extends ComposablePanel {{
     measureOverride(availableSize) {{
         releaseProjected(this);
+        // Observe only the reverse result, not the forward trigger's input.
+        const proto = runtime.DynWinRtStruct.prototype;
+        const toValue = proto.toValue;
+        proto.toValue = function () {{
+            proto.toValue = toValue;
+            overrideResult = toValue.call(this);
+            return overrideResult;
+        }};
         return {{ width: availableSize.width + 1, height: availableSize.height + 2 }};
     }}
 }}
 const sr = new SelfReleasing();
 const srOut = sr.triggerMeasure({{ width: 5, height: 6 }});
 assert.deepEqual(srOut, {{ width: 6, height: 8 }});
+assert.throws(() => runtime.sameWinrtObject(overrideResult, null), /released/i);
 assert.equal(fixture.innerDrops, 2);
 
 // 4. Async override method rejected eagerly at construction!
@@ -3590,7 +3620,10 @@ const { EdgePanel } = require('./EdgePanel.js');
 const { getCompositionOwner } = require('./lifetime.js');
 
 const fixture = new runtime.TestComposablePanelFixture(true, false);
-EdgePanel.f_IPanelFactory = () => fixture.factory();
+EdgePanel.f_IPanelFactory = fn => {
+  const factory = fixture.factory();
+  try { return fn(factory); } finally { factory.release(); }
+};
 
 // 1. Direct invocation of protected constructor on mixed class fails closed.
 assert.throws(() => new EdgePanel(), /cannot be constructed directly with this protected constructor/);

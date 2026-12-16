@@ -27,31 +27,36 @@ test('the production sample contains no handwritten IIDs, method tables, or asyn
 })
 
 test('StorageFile.OpenAsync has the closed IAsyncOperation<IRandomAccessStream> contract', () => {
-    const source = generated('windows', 'storage', 'StorageFile.js')
-    const signature = source.split('\n').find((line) => line.includes('.addMethod("OpenAsync",'))
+    const registration = generated('windows', 'storage', 'IStorageFile.js')
+    const signature = registration.split('\n').find((line) => line.includes('.addMethod("OpenAsync",'))
     assert.ok(signature)
-    assert.match(signature, /addOut\(DynWinRtType\.iAsyncOperation\(DynWinRtType\.interface\(WinGuid\.parse\('905a0fe1-bc53-11df-8c49-001e4fc686da'/)
-    assert.match(source, /_IStorageFile\.method\(8\)\.invoke/)
+    assert.match(signature, /addOut\(_T\.iAsyncOperation\(_T\.interface\(WinGuid\.parse\('905a0fe1-bc53-11df-8c49-001e4fc686da'/)
+    assert.match(generated('windows', 'storage', 'StorageFile.js'), /_mIStorageFile\(8\)\.invokeI32\(this\._obj, accessMode\)/)
     assert.match(generated('windows', 'storage', 'StorageFile.d.ts'), /openAsync\(accessMode: FileAccessMode, signal\?: AbortSignal\): Promise<IRandomAccessStream>/)
 })
 
 test('decoder and ImageBuffer dispatch match the pinned complete metadata tables', () => {
     const decoder = generated('windows', 'graphics', 'imaging', 'BitmapDecoder.js')
     assert.match(decoder, /\.addMethod\("GetDecoderInformationEnumerator"/)
-    assert.match(decoder, /_IBitmapDecoderStatics\.method\(14\)\.invoke/)
-    for (const name of ['CreateAsync', 'GetSoftwareBitmapAsync', 'GetSoftwareBitmapConvertedAsync']) {
-        const signature = decoder.split('\n').find((line) => line.includes(`.addMethod("${name}",`))
+    assert.match(decoder, /_mIBitmapDecoderStatics\(14\)\.invokeObj\(__factory, \(stream /)
+    assert.match(decoder, /const _rt_BitmapDecoder = .*DynWinRtType\.runtimeClass\('Windows\.Graphics\.Imaging\.BitmapDecoder'/)
+    assert.match(decoder, /\.addMethod\("CreateAsync", .*\.addOut\(_T\.iAsyncOperation\(_rt_BitmapDecoder\(\)\)\)/)
+    const frame = generated('windows', 'graphics', 'imaging', 'IBitmapFrameWithSoftwareBitmap.js')
+    assert.match(frame, /const _rt_SoftwareBitmap = .*DynWinRtType\.runtimeClass\('Windows\.Graphics\.Imaging\.SoftwareBitmap'/)
+    for (const name of ['GetSoftwareBitmapAsync', 'GetSoftwareBitmapConvertedAsync']) {
+        const signature = frame.split('\n').find((line) => line.includes(`.addMethod("${name}",`))
         assert.ok(signature)
-        assert.match(signature, /addOut\(DynWinRtType\.iAsyncOperation\(DynWinRtType\.runtimeClass/)
+        assert.match(signature, /addOut\(_T\.iAsyncOperation\(_rt_SoftwareBitmap\(\)\)\)/)
     }
     const image = generated('microsoft', 'graphics', 'imaging', 'ImageBuffer.js')
     assert.match(image, /\.addMethod\("CreateForBuffer"/)
-    assert.match(image, /_IImageBufferStatics\.method\(7\)\.invoke/)
+    assert.match(image, /\.addMethod\("CreateForSoftwareBitmap", .*\.addIn\(_rt_SoftwareBitmap\(\)\)\.addOut\(_rt_ImageBuffer\(\)\)/)
+    assert.match(image, /_mIImageBufferStatics\(7\)\.invokeObj\(__factory, \(softwareBitmap /)
 })
 
 test('the picker uses a metadata-defined WindowId and typed nullable-result conversion', () => {
     const picker = generated('microsoft', 'windows', 'storage', 'pickers', 'FileOpenPicker.js')
-    assert.match(picker, /structType\('Microsoft\.UI\.WindowId', \[DynWinRtType\.u64\(\)\]\)/)
+    assert.match(picker, /\.addMethod\("CreateInstance", .*\.addIn\(_T\.structType\('Microsoft\.UI\.WindowId', \[_T\.u64\(\)\]\)\)/)
     assert.match(picker, /pickSingleFileAsync\(signal\)/)
     assert.match(picker, /v\.isNull\(\) \? null : .*PickFileResult/)
     assert.match(generated('microsoft', 'windows', 'storage', 'pickers', 'PickFileResult.d.ts'), /get path\(\): string/)
@@ -68,7 +73,12 @@ test('AI async results and recognized lines remain typed rather than Object/IStr
 })
 
 test('the pure model helpers only load generated enum modules, never the addon', () => {
-    for (const name of ['AIFeatureReadyState', 'AIFeatureReadyResultState']) {
+    const model = readFileSync(join(root, 'model.ts'), 'utf8')
+    const enums = ['AIFeatureReadyState', 'AIFeatureReadyResultState']
+    const imports = model.matchAll(/^import (?!type ).* from ['"](#winapp\/bindings[^'"]+)['"]/gm)
+    assert.deepEqual(Array.from(imports, (match) => match[1]).sort(),
+        enums.map((name) => `#winapp/bindings/microsoft/windows/ai/${name}`).sort())
+    for (const name of enums) {
         assert.doesNotMatch(generated('microsoft', 'windows', 'ai', `${name}.js`), /require\(|from ['"]@microsoft\/dynwinrt/)
     }
 })

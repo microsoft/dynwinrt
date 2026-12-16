@@ -14,13 +14,14 @@ Requires: Windows 10/11 with standard SDK (no extra installs needed).
 """
 
 import asyncio
-from collections.abc import Coroutine
+from collections.abc import Coroutine, ItemsView, Mapping
 from contextvars import ContextVar
 import gc
 import http.server
 import sys
 import threading
 import time
+from types import MappingProxyType
 import weakref
 
 import pytest
@@ -39,10 +40,264 @@ from dynwinrt import (
 from dynwinrt.dynwinrt import (
     _DynWinRTAsyncWithProgress,
     _dynwinrt_track_projected,
+    _dynwinrt_vector,
 )
 
 # Initialize WinRT once for the entire module
 ro_initialize(1)
+
+
+def test_file_io_write_lines_accepts_winrt_iterator(storage_sdk, tmp_path):
+    class CustomIterableUri(storage_sdk.Uri):
+        def __iter__(self):
+            return iter(["custom", "lines"])
+
+    async def run():
+        path = tmp_path / "lines.txt"
+        path.touch()
+        file = await storage_sdk.StorageFile.get_file_from_path_async(str(path))
+        vec = storage_sdk.IVector_String.create(["one", "two"])
+        wrap = DynWinRTValue.from_hstring
+        element = DynWinRTType.hstring()
+        view = vec.get_view()
+        assert _dynwinrt_vector(vec, wrap, element) is vec._obj
+        assert _dynwinrt_vector(vec._obj, wrap, element) is vec._obj
+        assert _dynwinrt_vector(view, wrap, element) is view._obj
+        with pytest.raises(OSError) as mismatch:
+            view._obj.cast(storage_sdk.IVector_String._dynwinrt_interface_iid)
+        assert mismatch.value.winerror == -2147467262  # E_NOINTERFACE
+
+        write = storage_sdk.FileIO.write_lines_async
+        await write(file, vec.first())
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["one", "two"]
+        remaining = vec.first()
+        assert next(remaining) == "one"
+        await write(file, remaining)
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["two"]
+        assert list(remaining) == []
+        await write(file, CustomIterableUri("https://example.org"))
+        assert path.read_text(encoding="utf-8-sig").splitlines() == ["custom", "lines"]
+        with pytest.raises(OSError) as error:
+            await write(file, storage_sdk.Uri("https://example.org"))
+        assert error.value.winerror == -2147467262  # E_NOINTERFACE
+
+        native_map = storage_sdk.StringMap()
+        native_map["key"] = "value"
+        mapping = storage_sdk.IMap_String_String.create({"key": "value"})
+        for source in (native_map, mapping, mapping.get_view()):
+            await write(file, source)
+            assert path.read_text(encoding="utf-8-sig").splitlines() == ["key"]
+
+        path.write_bytes(b"keep")
+        invalid = storage_sdk.IVector_String.create(["a\ud800b"])
+        for source in (invalid, invalid.first()):
+            with pytest.raises(OSError) as error:
+                await write(file, source)
+            assert error.value.winerror & 0xFFFFFFFF == 0x80070459
+            assert path.read_bytes() == b"keep"
+
+    with projected_lifetime_scope():
+        asyncio.run(run())
+
+
+def test_projected_string_map_reads_and_updates_preserve_utf16(storage_sdk):
+    original, replacement = "a\ud800b", "a\ufffdb"
+    expected = {"a": original, "b": replacement}
+    with projected_lifetime_scope():
+        source = storage_sdk.StringMap()
+        source.update(expected)
+        alias = storage_sdk.IMap_String_String.from_value(source._obj)
+        copied = storage_sdk.IMap_String_String.create(expected)
+        for mapping in (source, alias, alias.get_view(), copied):
+            assert mapping.lookup("a") == mapping["a"] == mapping.get("a") == original
+            assert dict(mapping.items()) == expected
+            assert {pair.key: pair.value for pair in mapping.first()} == expected
+            assert set(mapping.values()) == set(expected.values())
+            assert mapping == expected
+            assert mapping != dict.fromkeys(expected, replacement)
+
+        observable = storage_sdk.IObservableMap_String_String.from_value(source._obj)
+        for other in (
+            source, source.items(), alias, alias.items(), observable, MappingProxyType(source)
+        ):
+            source.update(other)
+            assert alias.lookup("a").encode("utf-16-le", "surrogatepass") == b"a\0\0\xd8b\0"
+            assert source == expected
+        source.update(alias.get_view())
+        source.update(alias.get_view().items())
+        assert source == expected
+        dest = storage_sdk.StringMap()
+        dest.update(source.items())
+        assert dest == expected
+
+
+def test_string_map_update_snapshots_keys_and_values_as_pairs(storage_sdk):
+    with projected_lifetime_scope():
+        mapping = storage_sdk.StringMap()
+        mapping.update(ab="ef", cd="gh")
+        mapping.update(mapping.values())
+        assert mapping == {"ab": "ef", "cd": "gh", "e": "f", "g": "h"}
+        mapping.clear()
+        mapping.update(ab="ef", cd="gh")
+        mapping.update(mapping.keys())
+        assert mapping == {"ab": "ef", "cd": "gh", "a": "b", "c": "d"}
+
+
+def test_projected_string_vector_bulk_reads_preserve_utf16(storage_sdk):
+    strings = ["a\ud800b", "a\ufffdb", "\ufeff\U0001f600\0\udfff"]
+    with projected_lifetime_scope():
+        vector = storage_sdk.IVector_String.create(strings)
+        for sequence in (vector, vector.get_view()):
+            assert sequence.get_at(0) == sequence.first().current == strings[0]
+            assert sequence.get_many(0, [""] * len(strings)) == strings
+            assert sequence.first().get_many([""] * len(strings)) == strings
+            assert list(sequence.first()) == strings
+        vector.replace_all(vector.get_many(0, [""] * len(strings)))
+        for index, value in enumerate(strings):
+            assert vector.index_of(value) == (index, True)
+        assert DynWinRTArray.from_string_values(strings).to_string_list() == strings
+        assert DynWinRTValue.from_hstring(strings[0]).to_string() == strings[1]
+
+
+@pytest.mark.parametrize("name", ["PropertySet", "ValueSet"])
+def test_object_maps_snapshot_live_update_sources(storage_sdk, name):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        mapping = getattr(storage_sdk, name)()
+        view = object_value_view(mapping)
+        expected = {"a\ud800b": "one", "a\ufffdb": "two"}
+        view.update(expected)
+        alias = storage_sdk.IMap_String_Object.from_value(mapping._obj)
+        for source in (mapping, mapping.items(), alias, alias.items()):
+            mapping.update(source)
+            assert view == expected
+        for source in (mapping, view, view.items(), object_value_view(alias), alias.items()):
+            view.update(source)
+            assert view == expected
+
+
+@pytest.mark.parametrize("name", ["PropertySet", "ValueSet"])
+def test_object_view_updates_copy_original_boxes(storage_sdk, name):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        mapping = getattr(storage_sdk, name)()
+        strings = ["a\ud800b", "a\ufffdb"]
+        factory = storage_sdk.PropertyValue
+        read = storage_sdk.IPropertyValue.from_value
+        array = factory.create_string_array(strings)
+        boxes = {
+            "a": factory.create_string(strings[0]),
+            "b": factory.create_string(strings[1]),
+            "array": array,
+            "nested": factory.create_inspectable_array([array]),
+        }
+        mapping.update(boxes)
+        view = object_value_view(mapping, preserve_type=True)
+        alias = storage_sdk.IMap_String_Object.from_value(mapping._obj)
+        for source in (
+            view, view.items(), MappingProxyType(view), object_value_view(alias),
+            mapping, mapping.items(), MappingProxyType(mapping),
+        ):
+            view.update(source)
+            for key, box in boxes.items():
+                assert mapping[key].identity_raw() == box.identity_raw()
+        view.update(object_value_view(alias.get_view()))
+        dest = object_value_view(getattr(storage_sdk, name)())
+        dest.update(view.items(), extra="converted")
+        assert dest["extra"] == "converted"
+        for raw in (mapping, dest.raw):
+            assert [read(raw[key]).get_string() for key in ("a", "b")] == strings
+            assert read(raw["array"]).get_string_array() == strings
+            nested = read(raw["nested"]).get_inspectable_array()
+            assert read(nested[0]).get_string_array() == strings
+
+
+def test_object_view_update_respects_custom_items_and_transformed_mappings(storage_sdk):
+    from dynwinrt.values import object_value_view
+
+    class OnlyA(ItemsView):
+        def __iter__(self):
+            for key, value in super().__iter__():
+                if key == "a":
+                    yield key, value
+
+    class Transformed(Mapping):
+        def __getitem__(self, key):
+            return source[key].upper()
+
+        def __iter__(self):
+            return iter(source)
+
+        def __len__(self):
+            return len(source)
+
+        def keys(self):
+            return source.keys()
+
+    with projected_lifetime_scope():
+        source = object_value_view(storage_sdk.PropertySet())
+        source.update(a="copy", b="omit")
+        dest = object_value_view(storage_sdk.ValueSet())
+        dest["b"] = "keep"
+        dest.update(OnlyA(source))
+        assert dest == {"a": "copy", "b": "keep"}
+        source.update(MappingProxyType(Transformed()))
+        assert source == {"a": "COPY", "b": "OMIT"}
+
+
+def test_object_view_keys_and_values_still_supply_iterable_pairs(storage_sdk):
+    from dynwinrt.values import object_value_view
+
+    with projected_lifetime_scope():
+        source = object_value_view(storage_sdk.PropertySet())
+        source.update(ab="cd")
+        dest = object_value_view(storage_sdk.ValueSet())
+        dest.update(source.keys())
+        dest.update(source.values())
+        assert dest == {"a": "b", "c": "d"}
+
+
+def test_map_update_streams_unrelated_iterables(storage_sdk):
+    with projected_lifetime_scope():
+        mapping = storage_sdk.StringMap()
+
+        def pairs():
+            yield "a", "first"
+            assert mapping["a"] == "first"
+            yield "b", None
+            pytest.fail("update read past a failed write")
+
+        with pytest.raises(TypeError):
+            mapping.update(pairs())
+        assert mapping == {"a": "first"}
+
+
+def test_native_iterator_copies_preserve_remaining_utf16(storage_sdk):
+    vector = storage_sdk.IVector_String
+    with projected_lifetime_scope():
+        source = vector.create(["skip", "a\ud800b"])
+        cursor = source.first()
+        assert next(cursor) == "skip"
+        copied = vector.create(cursor)
+        assert copied.index_of("a\ud800b") == (0, True)
+        assert not copied.index_of("a\ufffdb")[1]
+        copied.replace_all(cursor)
+        assert len(copied) == 0
+        copied.replace_all(source.first())
+        assert copied.index_of("a\ud800b") == (1, True)
+        assert not copied.index_of("a\ufffdb")[1]
+
+        # The legacy IIterable helper cannot infer a different source type.
+        cursor = source.first()
+        with pytest.raises(OSError) as mismatch:
+            _dynwinrt_vector(cursor, DynWinRTValue.from_u32, DynWinRTType.u32_type())
+        assert mismatch.value.winerror == -2147467262
+        assert next(cursor) == "skip"
+        cursor._obj.release()
+        with pytest.raises(RuntimeError, match="released"):
+            vector.create(cursor)
 
 
 # ======================================================================
@@ -314,64 +569,37 @@ class TestPropertyValue:
         bool_t = DynWinRTType.bool_type()
         hstr = DynWinRTType.hstring()
 
-        # IPropertyValueStatics: vtable[6..39]
-        # We only register the methods we need with placeholder skips
-        statics_methods = [
-            ("CreateEmpty", [], [obj]),           # [6]
-            ("CreateUInt8", [DynWinRTType.u8_type()], [obj]),  # [7]
-            ("CreateInt16", [DynWinRTType.i16_type()], [obj]), # [8]
-            ("CreateUInt16", [DynWinRTType.u16_type()], [obj]),# [9]
-            ("CreateInt32", [i32], [obj]),         # [10]
-            ("CreateUInt32", [DynWinRTType.u32_type()], [obj]),# [11]
-            ("CreateInt64", [DynWinRTType.i64_type()], [obj]), # [12]
-            ("CreateUInt64", [DynWinRTType.u64_type()], [obj]),# [13]
-            ("CreateSingle", [DynWinRTType.f32_type()], [obj]),# [14]
-            ("CreateDouble", [f64], [obj]),        # [15]
-            ("CreateChar16", [DynWinRTType.char16()], [obj]),  # [16]
-            ("CreateBoolean", [bool_t], [obj]),    # [17]
-            ("CreateString", [hstr], [obj]),       # [18]
-            ("CreateInspectable", [obj], [obj]),   # [19]
-            ("SkippedCreateGuid", [], []),         # [20]
-            ("CreateDateTime", [DynWinRTType.struct_type(
-                "Windows.Foundation.DateTime", [DynWinRTType.i64_type()]
-            )], [obj]),                            # [21]
-            ("SkippedCreateTimeSpan", [], []),     # [22]
-            ("SkippedCreatePoint", [], []),        # [23]
-            ("SkippedCreateSize", [], []),         # [24]
-            ("SkippedCreateRect", [], []),         # [25]
-            ("CreateUInt8Array", [DynWinRTType.array_type(DynWinRTType.u8_type())], [obj]), # [26]
-            ("SkippedCreateInt16Array", [], []),   # [27]
-            ("SkippedCreateUInt16Array", [], []),  # [28]
-            ("CreateInt32Array", [DynWinRTType.array_type(i32)], [obj]), # [29]
-            ("SkippedCreateUInt32Array", [], []),  # [30]
-            ("SkippedCreateInt64Array", [], []),   # [31]
-            ("SkippedCreateUInt64Array", [], []),  # [32]
-            ("SkippedCreateSingleArray", [], []),  # [33]
-            ("SkippedCreateDoubleArray", [], []),  # [34]
-            ("CreateChar16Array", [DynWinRTType.array_type(
-                DynWinRTType.char16()
-            )], [obj]),                             # [35]
-        ]
-        _, statics_iid, statics_h = _register("E2E_IPropertyValueStatics", self.IPVSTATICS_IID, statics_methods)
-
-        # IPropertyValue getter methods (vtable[6..])
-        pv_methods = [
-            ("Type", [], [i32]),                  # [6] PropertyType enum
-            ("IsNumericScalar", [], [bool_t]),     # [7]
-            ("GetUInt8", [], [DynWinRTType.u8_type()]),  # [8]
-            ("GetInt16", [], [DynWinRTType.i16_type()]), # [9]
-            ("GetUInt16", [], [DynWinRTType.u16_type()]),# [10]
-            ("GetInt32", [], [i32]),               # [11]
-            ("GetUInt32", [], [DynWinRTType.u32_type()]),# [12]
-            ("GetInt64", [], [DynWinRTType.i64_type()]), # [13]
-            ("GetUInt64", [], [DynWinRTType.u64_type()]),# [14]
-            ("GetSingle", [], [DynWinRTType.f32_type()]),# [15]
-            ("GetDouble", [], [f64]),              # [16]
-            ("GetChar16", [], [DynWinRTType.char16()]),  # [17]
-            ("GetBoolean", [], [bool_t]),          # [18]
-            ("GetString", [], [hstr]),             # [19]
-        ]
-        _, pv_iid, pv_h = _register("E2E_IPropertyValue", self.IPV_IID, pv_methods)
+        # Bind only the slots under test without publishing partial tables
+        # under the same IIDs as the generated PropertyValue projection.
+        statics_iid = WinGUID.parse(self.IPVSTATICS_IID)
+        pv_iid = WinGUID.parse(self.IPV_IID)
+        statics_h = {
+            name: DynWinRTMethodSig().add_in(arg).add_out(obj)._bind_slot(slot)
+            for name, slot, arg in (
+                ("CreateInt32", 10, i32),
+                ("CreateInt64", 12, DynWinRTType.i64_type()),
+                ("CreateDouble", 15, f64),
+                ("CreateChar16", 16, DynWinRTType.char16()),
+                ("CreateBoolean", 17, bool_t),
+                ("CreateString", 18, hstr),
+                ("CreateDateTime", 21, DynWinRTType.struct_type(
+                    "Windows.Foundation.DateTime", [DynWinRTType.i64_type()]
+                )),
+                ("CreateUInt8Array", 26, DynWinRTType.array_type(DynWinRTType.u8_type())),
+                ("CreateInt32Array", 29, DynWinRTType.array_type(i32)),
+                ("CreateChar16Array", 35, DynWinRTType.array_type(DynWinRTType.char16())),
+            )
+        }
+        pv_h = {
+            name: DynWinRTMethodSig().add_out(result)._bind_slot(slot)
+            for name, slot, result in (
+                ("get_IsNumericScalar", 7, bool_t),
+                ("GetInt32", 11, i32),
+                ("GetDouble", 16, f64),
+                ("GetBoolean", 18, bool_t),
+                ("GetString", 19, hstr),
+            )
+        }
 
         factory = DynWinRTValue.activation_factory("Windows.Foundation.PropertyValue")
         factory_cast = factory.cast(statics_iid)
@@ -492,10 +720,10 @@ class TestPropertyValue:
         statics_h, pv_iid, pv_h, factory = self._setup()
         
         pv_int = statics_h["CreateInt32"].invoke(factory, [DynWinRTValue.from_i32(1)])
-        assert pv_h["IsNumericScalar"].get_bool(pv_int.cast(pv_iid)) is False
+        assert pv_h["get_IsNumericScalar"].get_bool(pv_int.cast(pv_iid)) is False
         
         pv_str = statics_h["CreateString"].invoke(factory, [DynWinRTValue.from_hstring("x")])
-        assert pv_h["IsNumericScalar"].get_bool(pv_str.cast(pv_iid)) is False
+        assert pv_h["get_IsNumericScalar"].get_bool(pv_str.cast(pv_iid)) is False
 
 
 # ======================================================================

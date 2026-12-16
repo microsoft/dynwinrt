@@ -245,6 +245,34 @@ impl TypeHandle {
         Ok(normalized)
     }
 
+    /// If this type is `Windows.Foundation.IReference<T>`, returns `T`.
+    pub fn ireference_inner_type(&self) -> Option<TypeHandle> {
+        let TypeKind::Parameterized(idx) = self.kind else {
+            return None;
+        };
+        let (generic_def, args) = self.table.get_parameterized(idx);
+        let piid = match generic_def {
+            TypeKind::Generic { piid, .. } | TypeKind::Interface(piid) => piid,
+            _ => return None,
+        };
+        if piid == IREFERENCE && args.len() == 1 {
+            Some(TypeHandle {
+                table: Arc::clone(&self.table),
+                kind: args[0],
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Returns the registered WinRT struct full name and field kinds when this handle is a struct.
+    pub fn struct_name_and_fields(&self) -> Option<(String, Vec<TypeKind>)> {
+        match self.kind {
+            TypeKind::Struct(idx) => Some(self.table.get_struct_name_and_fields(idx)),
+            _ => None,
+        }
+    }
+
     /// Reverse-lookup an enum member name from its i32 value.
     /// Returns None if not an Enum type or no member matches.
     pub fn enum_member_name(&self, value: i32) -> Option<String> {
@@ -275,6 +303,15 @@ impl TypeHandle {
 
     pub fn signature_string(&self) -> String {
         self.table.signature_string_kind(self.kind)
+    }
+
+    pub fn try_signature_string(&self) -> crate::result::Result<String> {
+        self.table.try_signature_string_kind(self.kind)
+    }
+
+    /// Non-panicking human-readable type name for error messages and diagnostics.
+    pub fn display_name(&self) -> String {
+        self.table.display_name_kind(self.kind)
     }
 
     pub fn iid(&self) -> Option<GUID> {
@@ -311,6 +348,13 @@ impl TypeHandle {
 
     pub fn element_size(&self) -> usize {
         self.table.size_of_kind(self.kind)
+    }
+
+    /// Fallible element ABI byte size for valid WinRT array element types.
+    /// Returns `None` without panicking for non-array-element kinds such as
+    /// nested `Array`, open `Generic`, `OutValue`, `ArrayOfIUnknown`, or empty structs.
+    pub fn try_element_size(&self) -> Option<usize> {
+        self.table.try_array_element_size_kind(self.kind)
     }
 
     pub fn default_winrt_value(&self) -> WinRTValue {

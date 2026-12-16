@@ -4,7 +4,7 @@
 //! Member, overload, and asynchronous JavaScript emitters.
 
 use crate::codegen::winrt::javascript::ir::*;
-use crate::codegen::winrt::javascript::signature::ref_marker;
+use crate::codegen::winrt::javascript::signature::{lifetime_marker, ref_marker};
 
 // ======================================================================
 // Async & method body scaffolding
@@ -16,7 +16,7 @@ pub(super) fn emit_method_body(out: &mut String, method: &ProjectedMethod) {
     match &method.async_kind {
         AsyncKind::None => {
             if let Some(ref iid) = method.target_cast_iid {
-                let with_cast = ref_marker("withTemporaryCast");
+                let with_cast = lifetime_marker("withTemporaryCast");
                 if let Some(ref arr_expr) = method.array_return_expr {
                     out.push_str(&format!(
                         "        return {with_cast}(this._obj, {iid}, __target => {arr_expr});\n"
@@ -87,7 +87,7 @@ pub(super) fn emit_method_body(out: &mut String, method: &ProjectedMethod) {
 
 fn start_op_expr(invoke_expr: &str, target_cast_iid: Option<&str>) -> String {
     if let Some(iid) = target_cast_iid {
-        let with_cast = ref_marker("withTemporaryCast");
+        let with_cast = lifetime_marker("withTemporaryCast");
         format!("() => {with_cast}(this._obj, {iid}, __target => {invoke_expr})")
     } else {
         format!("() => {invoke_expr}")
@@ -101,7 +101,7 @@ pub(super) fn emit_abortable_async_body(
     is_action: bool,
     target_cast_iid: Option<&str>,
 ) {
-    let helper = ref_marker("awaitAbortableAsync");
+    let helper = lifetime_marker("awaitAbortableAsync");
     let start_op = start_op_expr(invoke_expr, target_cast_iid);
     if is_action {
         out.push_str(&format!("        await {helper}(signal, {start_op});\n"));
@@ -120,7 +120,7 @@ pub(super) fn emit_with_progress_body(
     progress_convert: Option<&str>,
     target_cast_iid: Option<&str>,
 ) {
-    let helper = ref_marker("createProgressAsync");
+    let helper = lifetime_marker("createProgressAsync");
     let start_op = start_op_expr(invoke_expr, target_cast_iid);
     let result_arg = if is_action {
         "undefined".to_string()
@@ -379,7 +379,7 @@ fn argument_kind_condition(
             }
         }
         JsArgumentKind::ByteArray => {
-            let is_typed = ref_marker("isTypedArray");
+            let is_typed = lifetime_marker("isTypedArray");
             let competes_with_array = peer_kinds.iter().any(|peer| {
                 matches!(
                     peer,
@@ -408,7 +408,7 @@ fn argument_kind_condition(
             }
         }
         JsArgumentKind::TypedArray(typed_array) => {
-            let is_typed = ref_marker("isTypedArray");
+            let is_typed = lifetime_marker("isTypedArray");
             let competes_with_array = peer_kinds.iter().any(|peer| {
                 matches!(
                     peer,
@@ -607,7 +607,7 @@ fn argument_kind_condition(
             }
         }
         JsArgumentKind::Buffer { wrapper, iid_expr } => {
-            let is_typed = ref_marker("isTypedArray");
+            let is_typed = lifetime_marker("isTypedArray");
             let competes_with_byte_array = peer_kinds.iter().any(|peer| match peer {
                 Some(JsArgumentKind::ByteArray) => true,
                 Some(JsArgumentKind::Reference { inner, .. }) => {
@@ -1132,15 +1132,15 @@ fn emit_dispatch_call(
             out.push_str(&format!("{indent}return this.{internal_name}({args});\n"));
         }
         DispatchTarget::RequiredInterface(iface_name) => {
-            let obj_expr = if candidate.method.is_static {
-                format!("{class_name}.s_{iface_name}()")
-            } else {
-                "this._obj".to_string()
-            };
             let iface_ref = ref_marker(iface_name);
-            let release = ref_marker("releaseProjected");
+            let view = if candidate.method.is_static {
+                format!("{class_name}.s_{iface_name}(__factory => {iface_ref}.from(__factory))")
+            } else {
+                format!("{iface_ref}.from(this._obj)")
+            };
+            let release = lifetime_marker("releaseProjected");
             out.push_str(&format!(
-                "{indent}const _view = {iface_ref}.from({obj_expr}); try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
+                "{indent}const _view = {view}; try {{ return _view.{method_name}({args}); }} finally {{ {release}(_view); }}\n"
             ));
         }
     }
@@ -1558,7 +1558,7 @@ mod tests {
         );
         // IBuffer branch must NOT claim isTypedArray when competing directly with ByteArray.
         assert!(!three_dispatch.contains(
-            "(__DWRT_REF__isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"
+            "(__DWRT_REF__$isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"
         ));
     }
 
@@ -1588,7 +1588,7 @@ mod tests {
 
         let dispatch_start = output.find("setPresenter(...args)").unwrap();
         let dispatch = &output[dispatch_start..];
-        assert!(dispatch.contains("(__DWRT_REF__isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"));
+        assert!(dispatch.contains("(__DWRT_REF__$isTypedArray__(args[0], 'Uint8Array') || args[0] instanceof __DWRT_REF__IBuffer__)"));
         assert!(
             dispatch.contains(
                 "_canCast(args[0], WinGuid.parse('905a0fe0-bc53-11df-8c49-001e4fc686da'))"

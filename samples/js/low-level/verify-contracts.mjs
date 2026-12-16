@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { runInNewContext } from 'node:vm'
@@ -115,17 +115,54 @@ function readManualContracts() {
 
 function readGeneratedContract(filename, name) {
     const source = ts.createSourceFile(filename, readFileSync(filename, 'utf8'), ts.ScriptTarget.Latest, true)
-    const names = new Set([`IID_${name}`, `_${name}Cache`, `_${name}`])
-    const declarations = source.statements.filter((statement) =>
-        ts.isVariableStatement(statement) && statement.declarationList.declarations.some((declaration) =>
-            ts.isIdentifier(declaration.name) && names.has(declaration.name.text)))
-    assert.equal(declarations.length, 3, `Cannot locate the complete generated registration for ${name}`)
+    // Extract the registration chain itself, without evaluating the lazy slot cache or binding a handle.
+    let registration
+    function visit(node) {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+            && node.expression.name.text === 'registerInterface' && node.arguments[0]?.text === name) {
+            assert.ok(!registration, `Duplicate generated registration for ${name}`)
+            registration = node
+            while (ts.isPropertyAccessExpression(registration.parent) && registration.parent.name.text === 'addMethod'
+                && ts.isCallExpression(registration.parent.parent)) {
+                registration = registration.parent.parent
+            }
+        }
+        ts.forEachChild(node, visit)
+    }
+    visit(source)
+    assert.ok(registration, `Cannot locate the generated registration for ${name}`)
+    // Follow local dependencies in source order, including cached type thunks and their aliases.
+    const variables = new Map()
+    for (const statement of source.statements) {
+        if (!ts.isVariableStatement(statement)) continue
+        for (const { name } of statement.declarationList.declarations) {
+            if (ts.isIdentifier(name)) variables.set(name.text, statement)
+        }
+    }
+    const needed = new Set()
+    function collect(node) {
+        const statement = ts.isIdentifier(node) && variables.get(node.text)
+        if (statement && !needed.has(statement)) {
+            needed.add(statement)
+            collect(statement)
+        }
+        ts.forEachChild(node, collect)
+    }
+    collect(registration)
+    const declarations = source.statements.filter((statement) => needed.has(statement))
     const { api, interfaces } = recordingRuntime()
-    // Evaluate only the metadata-derived declarations, not generated application methods or imports.
-    runInNewContext(`${declarations.map((declaration) => declaration.getText(source)).join('\n')}\nvoid _${name}.method;`, api, {
-        filename,
-        timeout: 5000,
-    })
+    const code = [...declarations, registration].map((node) => node.getText(source)).join('\n')
+    runInNewContext(code, {
+        ...api,
+        require(specifier) {
+            // Enum descriptors live in sibling modules. Give them no loader or native runtime.
+            assert.match(specifier, /^\.\/\w+\.js$/)
+            const path = join(dirname(filename), specifier)
+            const exports = {}
+            runInNewContext(readFileSync(path, 'utf8'), { exports }, { filename: path, timeout: 5000 })
+            return exports
+        },
+    }, { filename, timeout: 5000 })
     assert.equal(interfaces.size, 1)
     return interfaces.get(name)
 }

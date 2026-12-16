@@ -32,8 +32,9 @@ separated into three layers:
      - `owned_fields: Arc<[OwnedFieldOp]>` (flat offset table for recursive
        `HSTRING` and COM reference fields; empty for POD types),
      - `eq_fields: Arc<[EqFieldOp]>` (flat leaf comparison table ignoring
-       internal/tail padding, using `HSTRING` content equality, canonical COM
-       `IUnknown` identity plus boxed `IPropertyValue` string equivalence,
+       internal/tail padding, using `HSTRING` content equality, `IReference<T>`
+       boxed value equality, canonical COM `IUnknown` identity plus boxed
+       `IPropertyValue` string equivalence for non-`IReference` COM slots,
        integer/enum/GUID byte equality, and numerical equality for `f32`/`f64`
        where `+0.0 == -0.0` and `NaN != NaN` without normalizing stored bits).
 
@@ -95,8 +96,49 @@ duplicate-key coalescing) enforce one unified equality contract in
   the empty string; embedded NULs are preserved; case-sensitive).
 - **Structs**: recursive field-by-field equality over semantic leaf fields
   (`EqFieldOp`), ignoring internal and tail padding bytes.
-- **COM interface / `Object` (`IInspectable`) elements, map keys, and struct
-  fields** (`ComObjectIdentity` / `com_objects_equal`):
+- **Nullable value types (`Windows.Foundation.IReference<T>`)** — both as
+  top-level collection elements/keys (`IVector<IReference<T>>`,
+  `IVectorView<IReference<T>>`, `IMap<IReference<T>, V>`,
+  `IMapView<IReference<T>, V>`) and recursively as struct fields:
+  1. `ElementPlan` recognizes `IReference<T>` (`PIID = 61c17706-2d65-11e0-9ae8-d48564015472`,
+     arity 1) and compiles an immutable `IReferenceValueSpec` containing the
+     closed `IReference<T>` IID and `T`'s compiled `ElementSpec` (retaining no
+     `Arc<MetadataTable>`).
+  2. Two null `IReference<T>` pointers compare equal (`None == None`); null and
+     non-null never compare equal (so `None != box(0)` and `None != box("")`).
+  3. Non-null `IReference<T>` instances are queried for `IReference<T>` and
+     unboxed via vtable slot 6 (`get_Value(this, out: *mut T) -> HRESULT`)
+     strictly outside collection mutexes (under `ActiveComProbeGuard`
+     reentrancy protection, with zero `windows_core::Error` / TLS `IErrorInfo`
+     side effects). Because `get_Value` always writes through an indirect
+     pointer, the same slot-6 probe works identically across x64, ARM64, and
+     i686 for every WinRT type `T` (primitives, `HSTRING`, `GUID`, enums,
+     `DateTime`/`TimeSpan`/`Point`/`Size`/`Rect`, and arbitrary POD or non-POD
+     structs, including both Windows `PropertyValue` and `DynamicReference`).
+  4. Extracted payloads are stored in `ComObjectIdentity` as an immutable
+     `Arc<OwnedIReferenceValue>` (so snapshot cloning under lock is an O(1),
+     infallible `Arc::clone` that never triggers `Release` under lock) and
+     compared purely in memory using `T`'s `ElementSpec` equality—including
+     IEEE 754 float semantics (`+0.0 == -0.0`, and `NaN != NaN` even for the
+     exact same raw `IReference<f32>`/`IReference<f64>` pointer), `HSTRING`
+     content equality, and padding-ignoring struct comparison.
+  5. Non-null pointers in an `IReference<T>` slot fail closed when
+     `QueryInterface(IReference<T>)` fails (or returns `S_OK` with a null
+     pointer, mapped to `E_NOINTERFACE`) or when `IReference<T>::get_Value`
+     returns an error `HRESULT`: the error is propagated from collection
+     constructors, mutators, and lookup methods without mutating the
+     collection, so a transient probe failure can never degrade identity and
+     create duplicate keys in `IMap<IReference<T>, V>`. When an identical raw
+     pointer is already stored in the collection, lookups and in-place
+     replacements (`HasKey`, `Lookup`, `Remove`, `IndexOf`, `Insert`
+     replacement) reuse its cached `ComObjectIdentity` without re-invoking
+     `QueryInterface` or `get_Value`, whereas an uncached pointer or a distinct
+     interface pointer on the same object runs the probe and propagates any
+     failure.
+  6. `IReference<T>` keys remain excluded from `MapKeyIndex` (matching COM key
+     slots) so lookup and insertion semantics never diverge.
+- **Non-`IReference` COM interface / `Object` (`IInspectable`) elements, map
+  keys, and struct fields** (`ComObjectIdentity` / `com_objects_equal`):
   1. **Fast path**: identical raw pointers (including both null) compare equal
      with no COM calls.
   2. **Null mismatch**: null and non-null never compare equal.
@@ -109,31 +151,39 @@ duplicate-key coalescing) enforce one unified equality contract in
      equal when their `HSTRING` payloads match. This supports XAML
      `ResourceDictionary` (`IMap<Object, Object>`) lookups where callers supply
      freshly boxed string keys. Non-string boxed `IPropertyValue` instances
-     (such as `PropertyType::UInt64` or `PropertyType::Int32`) compare only by
-     canonical COM identity.
+     (such as `PropertyType::UInt64` or `PropertyType::Int32`) passed to an
+     untyped `Object` slot remain unchanged and compare only by canonical COM
+     identity.
   5. **Panic-free and lock-free equality probes (reentrancy-safe)**: COM
-     identity and boxed-string probes (`QueryInterface`,
-     `IPropertyValue::Type`/`GetString`, and their temporary `Release`s)
-     execute strictly outside `me.items` / `me.entries` mutexes—eagerly at
-     write staging (`Append`, `SetAt`, `InsertAt`, `ReplaceAll`, `IMap::Insert`,
-     and collection construction) and at search needle preparation (`IndexOf`,
-     `Lookup`, `HasKey`, `Remove`)—while retaining the collection owner across
-     external probes and using raw vtable queries without `windows_core::Error`
-     / TLS `IErrorInfo` side effects. Pre-resolved `ComObjectIdentity` entries
-     are stored in a flat `ElementStorage` sidecar (empty / zero-allocation
-     when `com_eq_field_count == 0` or untracked such as `IMap` values and
+     identity, `IReference<T>::get_Value`, and boxed-string probes
+     (`QueryInterface`, `get_Value`, `IPropertyValue::Type`/`GetString`, and
+     their temporary `Release`s) execute strictly outside `me.items` /
+     `me.entries` mutexes—eagerly at write staging (`Append`, `SetAt`,
+     `InsertAt`, `ReplaceAll`, `IMap::Insert`, and collection construction) and
+     at search needle preparation (`IndexOf`, `Lookup`, `HasKey`, `Remove`)—while
+     retaining the collection owner across external probes and using raw vtable
+     queries without `windows_core::Error` / TLS `IErrorInfo` side effects.
+     Pre-resolved `ComObjectIdentity` entries are stored in a flat
+     `ElementStorage` sidecar (empty / zero-allocation when
+     `com_eq_field_count == 0` or untracked such as `IMap` values and
      iterators) so locked equality searches perform only pure in-memory
-     comparisons and never deadlock if a COM object's `QueryInterface`
-     re-enters the live collection. (Output-cloning paths such as `GetAt`,
-     `Lookup`, `GetMany`, `First`, and `GetView` still `AddRef` returned or
-     snapshotted COM elements under lock.)
+     comparisons and never deadlock if a COM object's `QueryInterface` or
+     `get_Value` re-enters the live collection. (Output-cloning paths such as
+     `GetAt`, `Lookup`, `GetMany`, `First`, and `GetView` still `AddRef`
+     returned or snapshotted COM elements under lock.)
+- **Direct read-only `IMapView<K, V>` construction**:
+  `create_map_view_from_values` and `create_map_view_value_from_values` share
+  the exact same validation, duplicate-key coalescing, and equality pipeline as
+  `create_map_from_values`, constructing an immutable `SingleThreadedMapView`
+  directly in one step without creating or cloning an intermediate
+  `SingleThreadedMap`.
 - **Hash index consistency (`MapKeyIndex`)**: `ElementSpec::supports_map_hash_index`
   enables `MapKeyIndex` (> 16 entries) only for value-hashable scalar, `GUID`,
   and `HSTRING` keys (hashing `-0.0` as `+0.0` and omitting `NaN` keys from
-  buckets). COM pointer / `Object` keys (`WordKind::Object` and
-  `EqFieldKind::ComPointer`) are explicitly excluded from `MapKeyIndex` so
-  raw-pointer hashing can never diverge from canonical `IUnknown` identity or
-  boxed `IPropertyValue` string equality.
+  buckets). COM pointer / `Object` / `IReference<T>` keys (`WordKind::Object`
+  and `EqFieldKind::ComPointer`) are explicitly excluded from `MapKeyIndex` so
+  raw-pointer hashing can never diverge from `IReference<T>` value equality,
+  canonical `IUnknown` identity, or boxed `IPropertyValue` string equality.
 
 ## Panic-free COM ABI contract
 

@@ -48,6 +48,7 @@ from typing import (
     ClassVar,
     Final,
     Literal,
+    NamedTuple,
     Protocol,
     Self,
     SupportsFloat,
@@ -850,6 +851,11 @@ def _read(raw: _RawObjectSlot, preserve_type: bool) -> WinRTObjectValue:
     return raw
 
 
+class _ConvertedPair(NamedTuple):
+    key: str | UUID
+    value: WinRTObjectValue
+
+
 class ObjectValueView(Mapping[_K, WinRTObjectValue]):
     """A live, read-only view of a generated WinRT map whose values are ``Object``.
 
@@ -900,6 +906,11 @@ class ObjectValueView(Mapping[_K, WinRTObjectValue]):
 
     def __iter__(self) -> Iterator[_K]:
         return iter(self._map)
+
+    def _iter_pairs(self) -> Iterator[_ConvertedPair]:
+        # Decoded HSTRING keys need not round-trip to the original map entry.
+        for key, raw in self._map.items():
+            yield _ConvertedPair(key, _read(raw, self._preserve_type))
 
     def __len__(self) -> int:
         return len(self._map)
@@ -981,7 +992,8 @@ class MutableObjectValueView(ObjectValueView[_K], MutableMapping[_K, WinRTObject
     def update(self: MutableObjectValueView[str], /, **kwargs: object) -> None: ...
     def update(self, other: Any = (), /, **kwargs: object) -> None:
         mapping_update: Callable[..., None] = MutableMapping.update
-        mapping_update(self, other, **kwargs)
+        entries = _native._dynwinrt_update_source(self.raw, other, raw_objects=True)
+        mapping_update(self, entries, **kwargs)
 
     # Typeshed's self-typed overload infers "-> None" for a value type that includes None.
     def setdefault(  # type: ignore[override]

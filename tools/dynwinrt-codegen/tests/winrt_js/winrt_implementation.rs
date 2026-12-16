@@ -265,7 +265,7 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
     assert!(
         !js.contains("function __implementationCheck(")
             && js_lifetime.contains("FillArray result must match capacity")
-            && runtime.contains("FillArray result must match capacity")
+            && runtime.contains("_implementation_array,")
     );
     assert!(dts.contains("private constructor();"));
     assert!(dts.contains("static fromImplementation(owner: DynWinRtImplementation | DynWinRtImplementationHandle<unknown>): IContract;"));
@@ -274,20 +274,16 @@ fn implementation_renderers_preserve_abi_order_and_emit_typed_named_results() {
             "def from_implementation(cls, owner: DynWinRTImplementation | DynWinRTImplementationHandle[object]) -> IContract: ..."
         )
     );
-    assert!(js.contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"));
+    assert!(js.contains(
+        "__rt.impl.fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"
+    ));
     assert!(js_lifetime.contains("const value = owner.toValue();"));
     assert!(js_lifetime.contains("return iface.from(value);\n} finally {\nvalue.release();"));
     assert!(
         py.contains("class IContract(_ImplementableInterfaceBase):"),
         "{py}"
     );
-    assert!(runtime.contains("value = owner.to_value()"));
-    assert!(runtime.contains("native = value.cast(cls._dynwinrt_interface_iid)"));
-    assert!(runtime.contains("cls._set_native(view, native, cache=False)"));
-    assert!(runtime.contains(
-        "except BaseException:\n                native.release()\n                raise"
-    ));
-    assert!(runtime.contains("finally:\n            value.release()"));
+    assert!(runtime.contains("_ImplementableInterfaceBase = _ctx._ImplementableInterfaceBase"));
 }
 
 #[test]
@@ -373,7 +369,7 @@ fn implementation_invalid_contracts_keep_outbound_generation_and_reject_factorie
         assert!(js.contains("class IContract") && py.contains("class IContract"));
         assert!(dts.contains("handlers: never") && !pyi.contains("def implement("));
         assert!(
-            !js.contains("(__get_impl()).implement(")
+            !js.contains("__rt.impl.implement(")
                 && !py.contains("DynWinRTImplementationHandle._create")
         );
     }
@@ -397,7 +393,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         assert_eq!(iface.methods[0].vtable_index, 6);
         let [js, dts, py, pyi] = generated(iface);
         assert!(
-            js.contains("(__get_impl()).implement(")
+            js.contains("__rt.impl.implement(")
                 && py.contains("_ImplementableInterfaceBase")
                 && py.contains("_dynwinrt_impl_spec ="),
             "{js}\n{py}"
@@ -441,7 +437,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
     }));
     let [js, _, py, _] = generated(&reader);
     assert!(
-        js.contains("addOutFill") && js.contains("(__get_impl()).implement("),
+        js.contains("addOutFill") && js.contains("__rt.impl.implement("),
         "{js}"
     );
     assert!(
@@ -453,9 +449,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
         .find(|iface| iface.name == "IPropertyValue")
         .unwrap();
     let [js, _, py, _] = generated(properties);
-    assert!(
-        js.contains("DynWinRtArray.fromObjectValues") && js.contains("(__get_impl()).implement(")
-    );
+    assert!(js.contains("DynWinRtArray.fromObjectValues") && js.contains("__rt.impl.implement("));
     assert!(
         py.contains("DynWinRTArray.from_object_values")
             && py.contains("_ImplementableInterfaceBase")
@@ -472,7 +466,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
                 .any(|param| param.direction == ParamDirection::Out)
     }));
     let [js, dts, py, pyi] = generated(&transform);
-    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
+    assert!(js.contains("__rt.impl.implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("result: boolean") && pyi.contains("result: bool"));
     let streams = meta::parse_interfaces(winmd, "Windows.Storage.Streams").unwrap();
     let random_access = streams
@@ -495,7 +489,7 @@ fn implementation_stock_winmd_covers_background_strings_closing_properties_event
             .any(|method| method.name == "ReadAsync" || method.name == "WriteAsync")
     );
     let [js, dts, py, pyi] = generated(random_access);
-    assert!(js.contains("(__get_impl()).implement(") && py.contains("_ImplementableInterfaceBase"));
+    assert!(js.contains("__rt.impl.implement(") && py.contains("_ImplementableInterfaceBase"));
     assert!(dts.contains("Required QI views") && pyi.contains("Required QI views"));
     for iid in [
         "905a0fe2-bc53-11df-8c49-001e4fc686da",
@@ -521,6 +515,7 @@ class Value {
     }
     toString() { return this.value; } toNumber() { return this.value; } toBool() { return this.value; }
     asArray() { return this.value; } isNull() { return this.value === null; }
+    arrayValues() { return this.asArray().toValues().map(v => new Value(v.kind, v.value)); }
     cast(iid) {
         if (this.kind !== 'object') throw new TypeError('not an object');
         if (this.value?.owner?.failQueryInterface) throw new TypeError('QueryInterface failure');
@@ -550,11 +545,11 @@ Value.hresult = value => {
     return new Value('hresult', value);
 };
 Value.nullValue = () => new Value('null', null);
-Value.boxReference = value => new Value('object', { boxed: value });
+Value.boxReference = value => new Value('object', { boxed: new Value(value.kind, value.value) });
 const Type = new Proxy({}, { get(_, key) { return (...args) => ({
     key, args, iid() { return args[0]; }, addMethod() { return this; },
     method(slot) { return { invoke(obj, args) {
-        if (obj.value.boxed) { assert.equal(slot, 6); return obj.value.boxed; }
+        if (obj.value.boxed) { assert.equal(slot, 6); return new Value(obj.value.boxed.kind, obj.value.boxed.value); }
         return obj.value.owner.callback(0, slot, args)[0] ?? Value.nullValue();
     } }; },
 }); } });
@@ -616,13 +611,17 @@ assert.equal(descriptor.dispatch(6, [])[0].value, 'start');
 descriptor.dispatch(7, [Value.hstring('changed')]); assert.equal(title, 'changed');
 const values = ArrayValue.fromObjectValues([Value.i32(4), Value.i32(5)]).toValue();
 const results = descriptor.dispatch(8, [values, Value.u32(3)]);
+assert.equal(values.releases, 0);
 assert.deepEqual(seen, [[4, 5], 3]);
 assert.deepEqual(results.map(v => v.kind), ['hstring', 'array', 'boolValue']);
 assert.deepEqual(results[1].asArray().toValues().map(v => v.value), [5, 5, 5]);
 assert.equal(descriptor.dispatch(9, [new Value('object', {})])[0].value, 'delegate:7');
 assert.equal(descriptor.dispatch(9, [new Value('object', null)])[0].value, 'null');
 assert.equal(descriptor.dispatch(10, [])[0].isNull(), true);
-assert.equal(descriptor.dispatch(11, [Value.boxReference(Value.i32(8))])[0].value.boxed.value, 8);
+const box = Value.boxReference(Value.i32(8));
+assert.equal(descriptor.dispatch(11, [box])[0].value.boxed.value, 8);
+assert.equal(descriptor.dispatch(11, [box])[0].value.boxed.value, 8);
+assert.equal(box.releases, 0);
 assert.equal(descriptor.dispatch(11, [Value.nullValue()])[0].isNull(), true);
 assert.equal(descriptor.dispatch(13, [new Value('object', {})])[0].value, true);
 const semanticHresult = descriptor.dispatch(14, [Value.hresult(-2147467259)])[0];
@@ -637,6 +636,10 @@ assert.throws(() => IContract.implementation({ ...handlers, getTitle: () => ({ t
 assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [], result: true }) }).dispatch(8, [values, Value.u32(3)]), /match capacity/);
 assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ label: 'bad', buffer: [2147483648], result: true }) }).dispatch(8, [values, Value.u32(1)]), /invalid implementation result/);
 assert.throws(() => IContract.implementation({ ...handlers, transform: () => ({ buffer: [1], result: true }) }).dispatch(8, [values, Value.u32(1)]), /missing data field/);
+const throwing = IContract.implementation({ ...handlers, transform() { throw new Error('handler failed'); } });
+assert.throws(() => throwing.dispatch(8, [values, Value.u32(3)]), /handler failed/);
+assert.equal(descriptor.dispatch(8, [values, Value.u32(3)])[0].value, 'ok');
+assert.equal(values.releases, 0);
 const handle = IContract.implement(handlers);
 const owner = Implementation.last;
 assert.equal(owner.callback(0, 6, [])[0].value, 'changed');
@@ -806,7 +809,7 @@ fn implementation_python_projection_validates_handlers_results_arrays_and_dispat
         assert!(source.contains("def __call__(self, /) -> str: ..."));
     }
     let test = r#"
-import sys, json, types, typing, datetime, uuid, weakref, ast, math, threading
+import sys, json, types, ast
 payload = json.load(sys.stdin)
 source = payload['code']
 # Projection-only doubles, not native ABI fixtures.
@@ -903,40 +906,36 @@ class Array:
     def to_value(self): return Value('array', self)
     def to_values(self): return self.values[:]
     def to_i32_list(self): return [value.value for value in self.values]
-runtime = types.ModuleType('generated._runtime')
-runtime.__getattr__ = lambda name: None
+native = types.ModuleType('dynwinrt.dynwinrt')
+native.__getattr__ = lambda name: None
 def from_native(cls, obj, setter, *, release_redundant=True):
     instance = object.__new__(cls)
     getattr(instance, setter)(obj)
     return instance
-for name, value in dict(
-    TYPE_CHECKING=False, Callable=typing.Callable, DynWinRTType=Type, DynWinRTMethodSig=Signature,
-    DynWinRTValue=Value, DynWinRTArray=Array, WinGUID=types.SimpleNamespace(parse=lambda value: value),
-    DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
-    DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor,
-    _property=property, _weakref_ref=weakref.ref, _threading_lock=threading.Lock, UUID=uuid.UUID,
-    _math_isfinite=math.isfinite,
-    datetime=datetime.datetime, timedelta=datetime.timedelta,
-    _dynwinrt_projected_from_native=from_native,
-    _dynwinrt_track_projected=lambda value, *args: value,
-    _dynwinrt_cache_projected=lambda value: None,
-    _dynwinrt_symbol=lambda module, name: namespace[name],
-    _dynwinrt_array=lambda values, wrap, element_type, bytes_allowed: Array([wrap(value) for value in values]).to_value(),
-).items(): setattr(runtime, name, value)
+native._dynwinrt_projected_from_native = from_native
+native._dynwinrt_track_projected = lambda value, *args: value
+native._dynwinrt_cache_projected = lambda value: None
+native._dynwinrt_array = lambda values, wrap, element_type, bytes_allowed: Array([wrap(value) for value in values]).to_value()
 binding = types.ModuleType('dynwinrt')
+enable_projection(binding)
+binding._require_runtime_contract = lambda *args: None
+binding.DynWinRTType = Type
+binding.DynWinRTMethodSig = Signature
+binding.DynWinRTArray = Array
+binding.WinGUID = types.SimpleNamespace(parse=lambda value: value)
+binding.DynWinRTStruct = binding.DynWinRtDelegate = binding.DynWinRTOverrideInterface = object
 for name, value in dict(DynWinRTInterfacePlan=Plan, DynWinRTImplementationMethod=Method,
     DynWinRTImplementation=Implementation, DynWinRTImplementationDescriptor=Descriptor).items(): setattr(binding, name, value)
 binding.DynWinRTValue = Value
 binding.release_projected = release_projected
 exec(payload['handle'], binding.__dict__)
-runtime.DynWinRTImplementationDescriptor = binding.DynWinRTImplementationDescriptor
-runtime.DynWinRTImplementationHandle = binding.DynWinRTImplementationHandle
-_bind_start = payload['support'].index('_FULL_METHOD_HANDLE_TYPE = None')
-_bind_end = payload['support'].index('_IID_IActivationFactory =')
-exec(payload['support'][_bind_start:_bind_end], runtime.__dict__)
-exec('import inspect as _implementation_inspect' + payload['support'].split('import inspect as _implementation_inspect', 1)[1], runtime.__dict__)
+runtime = types.ModuleType('generated._runtime')
+runtime.__package__ = 'generated'
 package = types.ModuleType('generated'); package.__path__ = []
 sys.modules.update({'generated': package, 'generated._runtime': runtime, 'dynwinrt': binding})
+sys.modules['dynwinrt.dynwinrt'] = native
+exec(payload['support'], runtime.__dict__)
+runtime._dynwinrt_symbol = lambda module, name: namespace[name]
 namespace = {'__name__': 'generated.contract', '__package__': 'generated'}
 exec(compile(source, 'contract.py', 'exec'), namespace)
 for declaration in (source, payload['stub']):
@@ -1081,7 +1080,7 @@ print('Python projection assertions passed')
 "#;
     let output = run(
         "python",
-        &["-c", test],
+        &["-c", &common::with_projection_stub(test)],
         &serde_json::json!({
             "code": py,
             "stub": pyi,
@@ -1181,11 +1180,9 @@ fn implementation_cli_emits_background_instance_public_views() {
     }
     std::fs::remove_dir_all(&scratch).unwrap();
     assert!(artifacts[0].0.contains("static fromImplementation(owner)"));
-    assert!(
-        artifacts[0]
-            .0
-            .contains("(__get_impl()).fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);")
-    );
+    assert!(artifacts[0].0.contains(
+        "__rt.impl.fromOwner(DynWinRtImplementation, DynWinRtImplementationHandle, this, owner);"
+    ));
     assert!(
         javascript::lifetime::LIFETIME_MODULE_JS
             .contains("return iface.from(value);\n} finally {\nvalue.release();")
