@@ -208,11 +208,17 @@ references. Wrong-thread and post-WinUI teardown handling, native-output adoptio
 retryable explicit cleanup and Automation destruction remain COM-local.
 
 An explicit WinRT apartment keeps weak references to thread-local native
-owners, not JS objects. The last lease checks borrows and byte-view slots,
+owners, not JS objects. Mutable reference-bearing structs can join on a
+setter even if created before the first lease. The last lease checks native
+call and callback depth, borrows, byte-view slots and pending deliveries,
 checks cancelled operations, clears factories, disconnects callback owners
 and drains payloads in reverse registration order. Cleanup repeats for new
 owners created by reentrant releases. Queued delegate and progress callbacks
 carry core values; the JS thread constructs and registers their wrappers.
+The dispatcher retains a delivery token through `GetResults` and result
+conversion. Scheduled calls retain one through dispatch and cleanup. Both
+retire their native owners and tokens before invoking JS Promise resolvers,
+which can synchronously run a continuation that leaves the apartment.
 Classic COM constructors bypass this registry even when both leases coexist.
 
 Win32 byte/string pointers use `win32_storage::PointerStorage` directly, without

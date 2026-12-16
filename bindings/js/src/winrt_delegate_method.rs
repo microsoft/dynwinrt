@@ -122,6 +122,7 @@ impl DynWinRtDelegateMethod {
     #[napi(ts_arg_type = "DynWinRtValue")] value: Unknown<'_>,
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
     unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(

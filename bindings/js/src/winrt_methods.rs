@@ -286,6 +286,7 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -330,6 +331,7 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<PromiseRaw<'env, ()>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let target = obj.clone_checked_winrt_value()?;
     let leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
@@ -345,6 +347,7 @@ impl DynWinRTMethodHandle {
     obj: &DynWinRTValue,
     args: Vec<&DynWinRTValue>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -380,6 +383,7 @@ impl DynWinRTMethodHandle {
     )]
     callback: Option<Function<'_, (), Unknown<'_>>>,
   ) -> napi::Result<DynWinRtCompositionResult<'env>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     winrt_composition::invoke_composed(
       env,
       &self.0,

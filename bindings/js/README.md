@@ -103,10 +103,15 @@ or replace explicit event unsubscription, `close()`, or lifetime scopes.
 Implicit MTA calls and separate Classic COM leases are unaffected.
 
 Final teardown throws and leaves the lease active during a synchronous
-WinRT callback, a native borrow,
-an active `withByteView` lease, or a cancelled async operation that still
-holds native resources. Retry after the callback or byte view finishes, or
-after `waitTerminal()` for a cancelled operation.
+WinRT callback, native argument conversion, a native borrow, or an active
+`withByteView` lease. Retry after the call returns. Await outstanding
+`invokeScheduled()`, `toPromise()` and `waitTerminal()` deliveries before
+leaving. A terminal notification alone does not mean `toPromise()` has
+collected the result. For a cancelled operation that still holds native
+resources, await `waitTerminal()` before retrying.
+
+A reference-bearing struct created before entry also joins the apartment
+when a setter stores a reference or copies a reference-bearing struct into it.
 
 Synchronous and asynchronous WinRT failures preserve their `.message` and attach
 numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for

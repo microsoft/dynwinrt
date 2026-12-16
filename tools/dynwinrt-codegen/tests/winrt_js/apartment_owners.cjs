@@ -19,10 +19,122 @@ const turn = () => new Promise(resolve => setImmediate(resolve));
 async function main() {
   const path = `./${directory}/index.js`;
   const g = directory.startsWith('esm') ? await import(path) : require(path);
+  if (scenario === 'struct') {
+    const holderType = T.structType('Tests.PreLeaseHolder', [T.object()]);
+    const holder = rt.DynWinRtStruct.create(holderType);
+    const untouched = rt.DynWinRtStruct.create(holderType);
+    const outer = rt.DynWinRtStruct.create(T.structType('Tests.Outer', [holderType]));
+    const apt = rt.enterRoApartment(Number(mode));
+    const value = V.activationFactory('Windows.Foundation.Uri');
+    holder.setObject(0, value);
+    outer.setStruct(0, holder);
+    value.release();
+    globalThis.holders = [holder, outer, untouched];
+    apt.dispose();
+    assert.equal(holder.isReleased(), true);
+    assert.equal(outer.isReleased(), true);
+    assert.equal(untouched.isReleased(), false);
+    return;
+  }
   const apt = rt.enterRoApartment(Number(mode));
   const uri = () => new g.Uri('https://example.com/');
   const checks = [];
   switch (scenario) {
+    case 'async': {
+      const fixture = () => require('./owner-async.cjs')(rt, { kind: 'operationString' });
+      const waiter = fixture();
+      const terminal = waiter.operation.waitTerminal();
+      assert.throws(() => apt.dispose(), /async delivery/);
+      waiter.finish();
+      assert.equal(await terminal, true);
+      apt.dispose();
+
+      const second = rt.enterRoApartment(Number(mode));
+      const both = fixture();
+      const result = both.operation.toPromise();
+      const done = both.operation.waitTerminal();
+      both.finish();
+      assert.equal(await done, true);
+      if (both.resultCalls === 0) assert.throws(() => second.dispose(), /async delivery/);
+      assert.equal((await result).toString(), 'owner-result');
+      assert.equal(both.resultCalls, 1);
+      second.dispose();
+
+      const last = rt.enterRoApartment(Number(mode));
+      const single = fixture();
+      const delivered = single.operation.toPromise().then(value => {
+        assert.equal(value.toString(), 'owner-result');
+        last.dispose();
+      });
+      assert.throws(() => last.dispose(), /async delivery/);
+      single.finish();
+      await delivered;
+      assert.equal(last.disposed, true);
+
+      const failed = rt.enterRoApartment(Number(mode));
+      const failing = require('./owner-async.cjs')(rt, { kind: 'operationString', fail: true });
+      const rejection = failing.operation.toPromise().catch(error => {
+        assert.match(error.message, /0x80004005/i);
+        failed.dispose();
+      });
+      failing.finish();
+      await rejection;
+      assert.equal(failed.disposed, true);
+      return;
+    }
+    case 'scheduled': {
+      const iid = rt.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3');
+      const signature = new rt.DynWinRtMethodSig().addOut(T.hstring());
+      const type = T.registerInterface('Windows.Foundation.IStringable', iid).addMethod('ToString', signature);
+      const method = type.method(6);
+      const plan = rt.DynWinRtInterfacePlan.create('Windows.Foundation.IStringable', type,
+        [{ name: 'ToString', vtableIndex: 6, signature }]);
+      const owner = rt.DynWinRtImplementation.create([plan], () => [V.hstring('scheduled')]);
+      const identity = owner.toValue();
+      const view = identity.cast(iid);
+      const pending = method.invokeScheduled(view, []);
+      owner.release();
+      g.releaseProjected(identity, view);
+      assert.throws(() => apt.dispose(), /invokeScheduled/);
+      assert.equal(owner.isClosed, false);
+      await pending;
+      assert.equal(owner.isClosed, true);
+      const u = uri();
+      const target = u._obj.cast(iid);
+      await method.invokeScheduled(target, []);
+      g.releaseProjected(target, u);
+      apt.dispose();
+      return;
+    }
+    case 'getters': {
+      const v = V.activationFactory('Windows.Foundation.Uri');
+      for (const convert of [
+        rhs => rt.sameWinrtObject(v, rhs),
+        rhs => rt.toWinrtObject([v, rhs], rt.PropertyType.InspectableArray),
+      ]) {
+        for (const fail of [false, true]) {
+          let blocked = false;
+          const rhs = { get _obj() {
+            rt.enterRoApartment(Number(mode)).dispose();
+            assert.throws(() => apt.dispose(), /active native call/);
+            blocked = true;
+            if (fail) throw new Error('getter failure');
+            return v;
+          }};
+          if (fail) assert.throws(() => convert(rhs), /getter failure/);
+          else {
+            const result = convert(rhs);
+            if (typeof result === 'boolean') assert.equal(result, true);
+            else result.release();
+          }
+          assert.equal(blocked, true);
+          assert.equal(apt.disposed, false);
+          assert.equal(v.isNull(), false);
+        }
+      }
+      apt.dispose();
+      return;
+    }
     case 'values':
       retained.push(uri()._obj, g.PropertyValue.createString('ok'), new g.StringMap()._obj);
       break;
@@ -142,4 +254,6 @@ async function main() {
     assert.equal(fresh._obj.isNull(), true);
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+// A stranded Promise by itself does not keep Node alive.
+process.exitCode = 1;
+main().then(() => { process.exitCode = 0; }, error => { console.error(error); });

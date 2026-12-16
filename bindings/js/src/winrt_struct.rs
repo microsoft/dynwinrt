@@ -6,8 +6,9 @@ use crate::{com_input, js_numbers::*, utf16::JsHString, DynWinRTType, DynWinRTVa
 use napi::bindgen_prelude::{BigInt, Either};
 use napi_derive::napi;
 use std::{
-  cell::{Ref, RefCell, RefMut},
+  cell::{Cell, Ref, RefCell, RefMut},
   mem,
+  rc::Rc,
 };
 
 native_class! {
@@ -15,6 +16,7 @@ native_class! {
 }
 
 struct StructOwner {
+  generation: Cell<Option<u64>>,
   data: RefCell<Option<dynwinrt::ValueTypeData>>,
   fields: RefCell<Vec<Option<com_input::InputBindings>>>,
 }
@@ -48,10 +50,26 @@ impl DynWinRTStruct {
       .map(|index| inputs.map(|inputs| inputs.element_bookkeeping(index)))
       .collect();
     let owner = StructOwner {
+      generation: Cell::new(None),
       data: RefCell::new(Some(data)),
       fields: RefCell::new(fields),
     };
-    Self(Storage::container(owner, &typ))
+    if !crate::apartment_owners::owns_references(&typ) {
+      return Self(Storage::Inline(owner));
+    }
+    let result = Self(Storage::Tracked(Rc::new(owner)));
+    result.enroll();
+    result
+  }
+
+  fn enroll(&self) {
+    if let (Storage::Tracked(owner), Some(generation)) =
+      (&self.0, crate::initialization::apartment_generation())
+    {
+      if owner.generation.replace(Some(generation)) != Some(generation) {
+        crate::apartment_owners::register(owner);
+      }
+    }
   }
 
   fn data(&self) -> napi::Result<Ref<'_, dynwinrt::ValueTypeData>> {
@@ -328,6 +346,7 @@ impl DynWinRTStruct {
     let index = self.checked_field_index(index, "setHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
+    self.enroll();
     self
       .data_mut()?
       .set_field_hstring(index, value.0)
@@ -365,6 +384,7 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn set_struct(&mut self, index: f64, value: &DynWinRTStruct) -> napi::Result<()> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     value.ensure_existing_com_apartment()?;
     let nested = value.data()?;
     let index = self.checked_field_index(index, "setStruct", "struct", |kind| {
@@ -378,6 +398,9 @@ impl DynWinRTStruct {
       )));
     }
     let inputs = com_input::InputBindings::fields(&value.0.fields.borrow());
+    if matches!(value.0, Storage::Tracked(_)) {
+      self.enroll();
+    }
     self.data_mut()?.set_field_struct(index, &nested);
     self.0.fields.borrow_mut()[index] = Some(inputs);
     Ok(())
@@ -406,6 +429,7 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn set_object(&mut self, index: f64, value: &DynWinRTValue) -> napi::Result<()> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let is_null = value.checked_winrt_value()?.is_null_object();
     let index = self.checked_field_index(index, "setObject", "WinRT object", |kind| {
       kind.is_com_pointer()
@@ -418,6 +442,9 @@ impl DynWinRTStruct {
         napi::Error::from_reason("setObject requires a WinRT object or null value")
       })?)
     };
+    if object.is_some() {
+      self.enroll();
+    }
     self
       .data_mut()?
       .set_field_object(index, object.as_ref())

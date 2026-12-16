@@ -59,6 +59,11 @@ fn projected_handles_release_before_apartment_teardown() {
         include_str!("apartment_owners.cjs"),
     )
     .unwrap();
+    fs::copy(
+        support::repo_root().join("bindings/js/__test__/fixtures/owner-async.cjs"),
+        root.join("owner-async.cjs"),
+    )
+    .unwrap();
     fs::write(
         root.join("test.cjs"),
         include_str!("projection_lifetime.cjs"),
@@ -107,6 +112,10 @@ fn projected_handles_release_before_apartment_teardown() {
                         "events",
                         "unbox",
                         "containers",
+                        "async",
+                        "scheduled",
+                        "struct",
+                        "getters",
                         "guards",
                         "mixed",
                         "gc",

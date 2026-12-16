@@ -644,6 +644,7 @@ impl DynWinRTValue {
     metadata_provider: &DynWinRTValue,
     launched_callback: Option<&DynWinRTValue>,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     Self::create_xaml_application_native(metadata_provider, launched_callback)?.map_err(|e| {
       crate::winrt_error::throw_dynwinrt_context(env, e, "createXamlApplication failed")
     })
@@ -742,6 +743,7 @@ impl DynWinRTValue {
     value: &DynWinRTValue,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     Self::box_reference_native(value, value_type)?
       .map_err(|e| crate::winrt_error::throw_dynwinrt(env, e))
   }
@@ -787,6 +789,7 @@ impl DynWinRTValue {
     items: Vec<&DynWinRTValue>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let iids = TABLE
       .try_vector_iids(&element_type.0)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
@@ -815,6 +818,7 @@ impl DynWinRTValue {
     key_type: &DynWinRTType,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     if keys.len() != values.len() {
       return Err(napi::Error::from_reason(
         "createMap: keys and values must have the same length",
@@ -846,6 +850,7 @@ impl DynWinRTValue {
 
   #[napi]
   pub fn to_promise<'env>(&self, env: Env) -> napi::Result<PromiseRaw<'env, DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info("toPromise: not an async value")?;
     async_promise::to_promise(
       env,
@@ -891,6 +896,7 @@ impl DynWinRTValue {
   /// Throws if this value is not an async operation.
   #[napi]
   pub fn cancel(&self, env: Env, options: Option<DynWinRtCancelOptions>) -> napi::Result<()> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let force = options.and_then(|opts| opts.force).unwrap_or(false);
     let async_info = self.checked_async_info("cancel: not an async value")?;
     let value = dynwinrt::WinRTValue::Async(async_info);
@@ -932,6 +938,7 @@ impl DynWinRTValue {
     env: Env,
     timeout_ms: Option<f64>,
   ) -> napi::Result<PromiseRaw<'env, bool>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info_opt()?;
     let shared = self
       .async_state_clone()
@@ -948,6 +955,7 @@ impl DynWinRTValue {
   ) -> napi::Result<()> {
     use napi::bindgen_prelude::ToNapiValue;
 
+    let _call = crate::initialization::NativeCallGuard::enter();
     let async_info = self.checked_async_info("onProgress: not an async value")?;
 
     let progress_type = async_info
@@ -1121,6 +1129,7 @@ impl DynWinRTValue {
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let _guard = self.acquire_borrow_guard()?;
     let target = self.clone_checked_winrt_value()?;
     winrt_delegate_method::invoke_delegate_value(env, target, iid, signature, args)
@@ -1384,6 +1393,7 @@ fn extract_same_object_operand(
   ts_args_type = "a: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined, b: DynWinRtValue | { readonly _obj: DynWinRtValue } | null | undefined"
 )]
 pub fn same_winrt_object(env: Env, a: Unknown, b: Unknown) -> napi::Result<bool> {
+  let _call = crate::initialization::NativeCallGuard::enter();
   let val_a = extract_same_object_operand(env, &a, "a")?;
   let val_b = extract_same_object_operand(env, &b, "b")?;
   val_a.same_object(&val_b).map_err(|error| match error {

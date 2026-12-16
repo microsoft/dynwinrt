@@ -20,8 +20,36 @@ pub(crate) trait ApartmentOwner {
   }
 }
 
-// Keep implicit-MTA and Classic COM carriers inline. Only an explicit WinRT
-// lease needs stable storage separate from the movable N-API wrapper.
+// The pending registration, not the completion callback, owns this token.
+// Dropping it before invoking JS allows a continuation to leave immediately.
+pub(crate) struct PendingDelivery(&'static str);
+
+impl PendingDelivery {
+  pub(crate) fn start(label: &'static str) -> Option<Arc<Self>> {
+    crate::initialization::managed_apartment_active().then(|| {
+      let token = Arc::new(Self(label));
+      register_shared(&token);
+      token
+    })
+  }
+}
+
+impl ApartmentOwner for PendingDelivery {
+  fn check(&self) -> napi::Result<()> {
+    Err(napi::Error::from_reason(format!(
+      "Cannot leave the WinRT apartment while {} is pending; await delivery and retry",
+      self.0
+    )))
+  }
+}
+
+pub(crate) fn owns_references(typ: &dynwinrt::TypeHandle) -> bool {
+  typ.kind().needs_drop()
+    || (matches!(typ.kind(), dynwinrt::TypeKind::Struct(_))
+      && (0..typ.field_count()).any(|index| owns_references(&typ.field_type(index))))
+}
+
+// Mutable reference-bearing structs need stable storage even before entry.
 pub(crate) enum Storage<T> {
   Inline(T),
   Tracked(Rc<T>),
@@ -29,11 +57,6 @@ pub(crate) enum Storage<T> {
 
 impl<T: ApartmentOwner + 'static> Storage<T> {
   pub(crate) fn container(value: T, typ: &dynwinrt::TypeHandle) -> Self {
-    fn owns_references(typ: &dynwinrt::TypeHandle) -> bool {
-      typ.kind().needs_drop()
-        || (matches!(typ.kind(), dynwinrt::TypeKind::Struct(_))
-          && (0..typ.field_count()).any(|index| owns_references(&typ.field_type(index))))
-    }
     if crate::initialization::managed_apartment_active() && owns_references(typ) {
       Self::new(value)
     } else {

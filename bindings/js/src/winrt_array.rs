@@ -1051,6 +1051,7 @@ impl DynWinRTArray {
   pub fn from_string_values(
     #[napi(ts_arg_type = "Array<string>")] values: Vec<crate::utf16::JsHString>,
   ) -> DynWinRTArray {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let wvals: Vec<dynwinrt::WinRTValue> = values
       .into_iter()
       .map(|s| dynwinrt::WinRTValue::HString(s.0))
@@ -1072,6 +1073,7 @@ impl DynWinRTArray {
     values: Vec<&DynWinRTValue>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTArray> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let wvals = values
       .iter()
       .map(|v| v.clone_checked_winrt_value())
