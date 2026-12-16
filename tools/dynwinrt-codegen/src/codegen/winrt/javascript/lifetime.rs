@@ -921,8 +921,12 @@ function projectOwnedDelegate(value, fromValue) {\n\
   }\n\
   return projected;\n\
 }\n\
-function releaseOutput(item) {\n\
-  if (Array.isArray(item)) { for (const element of item) releaseOutput(element); }\n\
+// Key field acquisitions by their result so reentrant calls during Current stay independent.\n\
+let pendingStep;\n\
+function releaseOutput(item, fields) {\n\
+  const owned = fields?.get(item);\n\
+  if (owned) releaseOutput(owned);\n\
+  else if (Array.isArray(item)) { for (const element of item) releaseOutput(element, fields); }\n\
   else if (item?._obj || typeof item?.release === 'function') {\n\
     try { releaseProjected(item); } catch {}\n\
   }\n\
@@ -950,6 +954,19 @@ function consumeMapValue(source, result, Value) {\n\
     const owners = trackedScopes.get(source);\n\
     if (owners) for (const scope of owners) unboxed(source, result, Value, scope);\n\
   } finally { releaseProjected(source); }\n\
+}\n\
+function step(it) {\n\
+  if (!it.hasCurrent) return { value: undefined, done: true };\n\
+  const previous = pendingStep;\n\
+  const pending = {};\n\
+  let value;\n\
+  pendingStep = pending;\n\
+  try { value = it.current; } finally { pendingStep = previous; }\n\
+  try { it.moveNext(); } catch (error) {\n\
+    releaseOutput(value, pending.fields);\n\
+    throw error;\n\
+  }\n\
+  return { value, done: false };\n\
 }\n\
 function iter(it) {\n\
   function finish() {\n\
@@ -980,6 +997,7 @@ function projectStructFields(read, parent) {\n\
   try {\n\
     const result = read(value => { fields.push(value); return value; });\n\
     trackOwnedOutputs(fields);\n\
+    if (pendingStep) (pendingStep.fields ??= new Map()).set(result, fields);\n\
     return result;\n\
   }\n\
   catch (error) {\n\
@@ -998,6 +1016,7 @@ function projectOwnedValues(values, read, limit = values.length) {\n\
       const before = rollback.length;\n\
       const item = read(value, i, own);\n\
       if (rollback.length === before) own(item);\n\
+      else if (pendingStep) (pendingStep.fields ??= new Map()).set(item, rollback.slice(before));\n\
       results.push(item);\n\
       if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
@@ -2075,7 +2094,7 @@ exports.impl = Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
-  unboxed, consumeMapValue, iter,\n\
+  unboxed, consumeMapValue, step, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -2110,7 +2129,7 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
-  unboxed, consumeMapValue, iter,\n\
+  unboxed, consumeMapValue, step, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\

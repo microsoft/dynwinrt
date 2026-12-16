@@ -897,7 +897,9 @@ Scopes also own raw `Object` results, including struct fields and
 track newly materialized `InspectableArray` children in the scope without
 consuming the borrowed `unbox()` receiver. `IIterable[Symbol.iterator]()` acquires
 its iterator immediately and releases it on completion, error, or early exit.
-An explicit `first()` remains caller-owned.
+An explicit `first()` remains caller-owned. If `moveNext()` fails during
+`next()`, the iterator releases only the element it could not return, not
+previously yielded elements.
 
 For component trees or long-lived object graphs, `scope.createChildScope()`
 creates a detached child scope owned by `scope` that can be disposed in any

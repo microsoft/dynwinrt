@@ -5,7 +5,7 @@
 const assert = require('node:assert/strict');
 const { isMainThread, Worker } = require('node:worker_threads');
 const [, , directory, mode, scenario] = process.argv;
-if (scenario === 'nested' && isMainThread) {
+if (['nested', 'advance', 'nativeAdvance'].includes(scenario) && isMainThread) {
   const worker = new Worker(__filename, { argv: process.argv.slice(2) });
   worker.on('exit', code => assert.equal(code, 0));
   return;
@@ -17,7 +17,106 @@ function released(value) {
   assert.throws(() => rt.sameWinrtObject(value, null), /released/i);
 }
 
+const entryIterable = g => g.IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb;
+
+function checkAdvance(g, source, fail) {
+  const first = source.first;
+  let native, pending;
+  source.first = () => {
+    native = first.call(source);
+    const { get } = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(native), 'current');
+    Object.defineProperty(native, 'current', { get() { return pending = get.call(this); } });
+    return native;
+  };
+  for (const scoped of [false, true]) {
+    for (const manual of [false, true]) {
+      const it = manual ? source.first() : source[Symbol.iterator]();
+      const earlier = it.next().value;
+      const matches = fail(native);
+      const drained = [];
+      try {
+        const run = scope => {
+          assert.throws(() => it.next(), matches);
+          assert.notEqual(pending, earlier);
+          released(pending._obj);
+          assert.equal(earlier.name, 'a');
+          assert.equal(native._obj.isNull(), !manual);
+          if (scope) {
+            const untrack = scope._untrack;
+            scope._untrack = value => { drained.push(value); untrack(value); };
+          }
+        };
+        if (scoped) g.withProjectedLifetimeScope(run);
+        else run();
+        assert.equal(drained.length, 0);
+      } finally {
+        g.releaseProjected(earlier);
+        if (manual) g.releaseProjected(native);
+      }
+    }
+  }
+  delete source.first;
+}
+
 const cases = {
+  advance(g) {
+    const decoder = new g.WwwFormUrlDecoder('?a=1&b=2');
+    const source = entryIterable(g).from(decoder);
+    try {
+      checkAdvance(g, source, native => {
+        const failure = Error('advance failed');
+        native.moveNext = () => { throw failure; };
+        return error => error === failure;
+      });
+    } finally { g.releaseProjected(source, decoder); }
+  },
+  nativeAdvance(g) {
+    const { DynWinRtType: T, DynWinRtMethodSig: Sig, DynWinRtImplementation: Impl, WinGuid } = rt;
+    const entry = T.interface(WinGuid.parse('125e7431-f678-4e8e-b670-20a9b06c512d'));
+    const generic = id => T.interface(T.parameterized(WinGuid.parse(id), [entry]).iid());
+    const iterator = generic('6a79e863-4300-459a-9966-cbb660963ee1');
+    const iterable = generic('faa585ea-6214-4217-afda-7f46de5869b3');
+    const plan = (name, type, methods) => rt.DynWinRtInterfacePlan.create(name, type,
+      methods.map(([name, signature], i) => ({ name, signature, vtableIndex: i + 6 })));
+    const decoder = new g.WwwFormUrlDecoder('?a=1');
+    const sdkEntry = decoder.getAt(0);
+    const item = g.IWwwFormUrlDecoderEntry.implement({ getName: () => 'a', getValue: () => '1' });
+    let current = sdkEntry;
+    const yes = rt.DynWinRtValue.boolValue(true);
+    let fail;
+    const cursor = Impl.create([plan('Tests.Iterator', iterator, [
+      ['get_Current', new Sig().addOut(entry)],
+      ['get_HasCurrent', new Sig().addOut(T.boolType())],
+      ['MoveNext', new Sig().addOut(T.boolType())],
+      ['GetMany', new Sig().addOutFill(T.arrayType(entry)).addOut(T.u32())],
+    ])], (_, slot) => {
+      if (slot === 6) return [current._obj];
+      if (slot === 8 && fail) throw Error('advance failed');
+      if (slot === 7 || slot === 8) return [yes];
+      assert.fail('Unexpected GetMany');
+    });
+    const raw = cursor.toValue();
+    const owner = Impl.create([plan('Tests.Iterable', iterable, [['First', new Sig().addOut(iterator)]])], () => {
+      fail = false;
+      return [raw];
+    });
+    const handle = owner.toValue();
+    const source = entryIterable(g).from(handle);
+    try {
+      for (current of [sdkEntry, item.value]) {
+        checkAdvance(g, source, () => {
+          fail = true;
+          return error => error.hresult === -2147467259;
+        });
+      }
+    } finally {
+      g.releaseProjected(source, handle, raw, yes, sdkEntry, decoder);
+      owner.release();
+      cursor.release();
+      item.dispose();
+    }
+    assert.ok(owner.isClosed && cursor.isClosed);
+  },
   async nested(g) {
     const box = g.PropertyValue.createString('source');
     const cell = { peer: box, count: 7, label: 'ok' };
@@ -43,6 +142,30 @@ const cases = {
         for (const handle of handles) assert.equal(handle.unbox(), 'source');
       });
       handles.forEach(released);
+      // Exercise both a standalone unpacker and the parent collector for array elements.
+      const { impl } = await import(`./${directory}/lifetime.js`);
+      const packed = g.packCell(cell);
+      const input = packed.toValue();
+      packed.release();
+      let unrelated, standalone, cells, duringAdvance;
+      const failure = Error('advance failed');
+      try {
+        assert.throws(() => impl.step({
+          hasCurrent: true,
+          get current() {
+            unrelated = g.unpackCell(input);
+            standalone = g.unpackCell(input);
+            cells = owner.value.readCells();
+            return [standalone, cells];
+          },
+          moveNext() {
+            duringAdvance = g.unpackCell(input);
+            throw failure;
+          },
+        }), error => error === failure);
+        for (const value of [standalone, ...cells]) released(value.peer);
+        for (const value of [unrelated, duringAdvance]) assert.equal(value.peer.unbox(), 'source');
+      } finally { g.releaseProjected(input, unrelated?.peer, duringAdvance?.peer); }
       assert.equal(box.unbox(), 'source');
     } finally { owner.dispose(); g.releaseProjected(box); }
 

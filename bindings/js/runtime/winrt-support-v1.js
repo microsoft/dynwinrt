@@ -1649,9 +1649,14 @@ function createWinrtSupport(runtime, version, capabilities) {
     }
     return projected
   }
-  function releaseOutput(item) {
-    if (Array.isArray(item)) {
-      for (const element of item) releaseOutput(element)
+  // Key field acquisitions by their result so reentrant calls during Current stay independent.
+  let pendingStep
+  function releaseOutput(item, fields) {
+    const owned = fields?.get(item)
+    if (owned) {
+      releaseOutput(owned)
+    } else if (Array.isArray(item)) {
+      for (const element of item) releaseOutput(element, fields)
     } else if (item?._obj || typeof item?.release === 'function') {
       try {
         releaseProjected(item)
@@ -1683,6 +1688,25 @@ function createWinrtSupport(runtime, version, capabilities) {
     } finally {
       releaseProjected(source)
     }
+  }
+  function step(it) {
+    if (!it.hasCurrent) return { value: undefined, done: true }
+    const previous = pendingStep
+    const pending = {}
+    let value
+    pendingStep = pending
+    try {
+      value = it.current
+    } finally {
+      pendingStep = previous
+    }
+    try {
+      it.moveNext()
+    } catch (error) {
+      releaseOutput(value, pending.fields)
+      throw error
+    }
+    return { value, done: false }
   }
   function iter(it) {
     function finish() {
@@ -1726,6 +1750,7 @@ function createWinrtSupport(runtime, version, capabilities) {
         return value
       })
       trackOwnedOutputs(fields)
+      if (pendingStep) (pendingStep.fields ??= new Map()).set(result, fields)
       return result
     } catch (error) {
       while (fields.length) releaseOutput(fields.pop())
@@ -1746,6 +1771,7 @@ function createWinrtSupport(runtime, version, capabilities) {
         const before = rollback.length
         const item = read(value, i, own)
         if (rollback.length === before) own(item)
+        else if (pendingStep) (pendingStep.fields ??= new Map()).set(item, rollback.slice(before))
         results.push(item)
         if (item === value || item?._obj === value) values[i] = undefined
       }
@@ -2959,6 +2985,7 @@ function createWinrtSupport(runtime, version, capabilities) {
     fields: projectStructFields,
     unboxed,
     consumeMapValue,
+    step,
     iter,
     descriptor: createImplementationDescriptor,
     implement: implementInterface,

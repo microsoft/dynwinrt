@@ -2013,14 +2013,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     if let Some(ref doc) = symbol.doc {
                         out.push_str(&format!("    /** {} */\n", doc));
                     }
-                    out.push_str("    next() {\n");
-                    out.push_str(
-                        "        if (!this.hasCurrent) return { value: undefined, done: true };\n",
-                    );
-                    out.push_str("        const value = this.current;\n");
-                    out.push_str("        this.moveNext();\n");
-                    out.push_str("        return { value, done: false };\n");
-                    out.push_str("    }\n");
+                    out.push_str(&format!(
+                        "    next() {{ return {}.step(this); }}\n",
+                        lifetime_marker("impl")
+                    ));
                 }
                 SymbolKind::MapIterator { object_values, .. } => {
                     out.push_str("    [Symbol.iterator]() { return this.entries(); }\n");
