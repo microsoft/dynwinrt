@@ -343,14 +343,16 @@ impl DynWinRTStruct {
     index: f64,
     #[napi(ts_arg_type = "string")] value: JsHString,
   ) -> napi::Result<()> {
+    let _call = crate::initialization::NativeCallGuard::enter();
     let index = self.checked_field_index(index, "setHstring", "HSTRING", |kind| {
       kind == dynwinrt::TypeKind::HString
     })?;
-    self.enroll();
     self
       .data_mut()?
       .set_field_hstring(index, value.0)
-      .map_err(|error| napi::Error::from_reason(error.message()))
+      .map_err(|error| napi::Error::from_reason(error.message()))?;
+    self.enroll();
+    Ok(())
   }
 
   #[napi]
@@ -398,10 +400,10 @@ impl DynWinRTStruct {
       )));
     }
     let inputs = com_input::InputBindings::fields(&value.0.fields.borrow());
+    self.data_mut()?.set_field_struct(index, &nested);
     if matches!(value.0, Storage::Tracked(_)) {
       self.enroll();
     }
-    self.data_mut()?.set_field_struct(index, &nested);
     self.0.fields.borrow_mut()[index] = Some(inputs);
     Ok(())
   }
@@ -442,13 +444,13 @@ impl DynWinRTStruct {
         napi::Error::from_reason("setObject requires a WinRT object or null value")
       })?)
     };
-    if object.is_some() {
-      self.enroll();
-    }
     self
       .data_mut()?
       .set_field_object(index, object.as_ref())
       .map_err(|error| napi::Error::from_reason(error.message()))?;
+    if object.is_some() {
+      self.enroll();
+    }
     self.0.fields.borrow_mut()[index] = Some(inputs.element_bookkeeping(0));
     Ok(())
   }

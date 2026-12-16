@@ -6,7 +6,7 @@ use crate::{
   DynWinRTArray, DynWinRTStruct, DynWinRTType, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{BigInt, Either, FromNapiValue, PromiseRaw, Unknown},
+  bindgen_prelude::{Array, BigInt, Either, FromNapiValue, PromiseRaw, Unknown},
   sys, Env, JsValue, ValueType,
 };
 use napi_derive::napi;
@@ -786,10 +786,11 @@ impl DynWinRTValue {
   #[napi]
   pub fn create_vector(
     env: Env,
-    items: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] items: Array<'_>,
     element_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let items = crate::winrt_array::read_values(items)?;
     let iids = TABLE
       .try_vector_iids(&element_type.0)
       .map_err(|error| crate::winrt_error::throw_dynwinrt(env, error))?;
@@ -813,12 +814,14 @@ impl DynWinRTValue {
   #[napi]
   pub fn create_map(
     env: Env,
-    keys: Vec<&DynWinRTValue>,
-    values: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] keys: Array<'_>,
+    #[napi(ts_arg_type = "Array<DynWinRtValue>")] values: Array<'_>,
     key_type: &DynWinRTType,
     value_type: &DynWinRTType,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let keys = crate::winrt_array::read_values(keys)?;
+    let values = crate::winrt_array::read_values(values)?;
     if keys.len() != values.len() {
       return Err(napi::Error::from_reason(
         "createMap: keys and values must have the same length",
@@ -1127,9 +1130,10 @@ impl DynWinRTValue {
     env: Env,
     #[napi(ts_arg_type = "WinGuid")] iid: Unknown<'_>,
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
-    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_items(args)?;
     let _guard = self.acquire_borrow_guard()?;
     let target = self.clone_checked_winrt_value()?;
     winrt_delegate_method::invoke_delegate_value(env, target, iid, signature, args)

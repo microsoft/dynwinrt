@@ -116,6 +116,7 @@ fn projected_handles_release_before_apartment_teardown() {
                         "scheduled",
                         "struct",
                         "getters",
+                        "array-getters",
                         "guards",
                         "mixed",
                         "gc",

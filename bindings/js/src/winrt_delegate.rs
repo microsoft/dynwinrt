@@ -126,13 +126,15 @@ impl DynWinRtDelegate {
   pub fn create(
     env: Env,
     iid: &WinGUID,
-    param_types: Vec<&DynWinRTType>,
+    #[napi(ts_arg_type = "Array<DynWinRtType>")] param_types: napi::bindgen_prelude::Array<'_>,
     #[napi(ts_arg_type = "(...args: DynWinRTValue[]) => void")]
     callback: napi::bindgen_prelude::Function<'static, Vec<DynWinRTValue>, ()>,
   ) -> napi::Result<DynWinRtDelegate> {
     use napi::bindgen_prelude::ToNapiValue;
     use windows::Win32::System::Threading::GetCurrentThreadId;
 
+    let _call = crate::initialization::NativeCallGuard::enter();
+    let param_types = crate::winrt_array::read_items::<&DynWinRTType>(param_types)?;
     // Track the thread we were registered on. WinRT delegate callbacks that
     // fire on this same thread are dispatched synchronously (see closure below),
     // which is required when the JS thread is running a WinUI/DispatcherQueue

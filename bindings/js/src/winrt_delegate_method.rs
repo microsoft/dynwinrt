@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use napi::{bindgen_prelude::Unknown, Env, JsValue};
+use napi::{
+  bindgen_prelude::{Array, Unknown},
+  Env, JsValue,
+};
 use napi_derive::napi;
 use windows::core::{IInspectable, IUnknown, Interface, GUID};
 
@@ -120,9 +123,10 @@ impl DynWinRtDelegateMethod {
     &self,
     env: Env,
     #[napi(ts_arg_type = "DynWinRtValue")] value: Unknown<'_>,
-    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
+    #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_items(args)?;
     require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
     unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(

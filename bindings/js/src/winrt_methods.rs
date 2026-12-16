@@ -9,7 +9,7 @@ use crate::{
   DynWinRtOverrideInterfaceSpec, WinGUID, TABLE,
 };
 use napi::{
-  bindgen_prelude::{BigInt, Either, Function, PromiseRaw, Unknown},
+  bindgen_prelude::{Array, BigInt, Either, Function, PromiseRaw, Unknown},
   Env,
 };
 use napi_derive::napi;
@@ -284,9 +284,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<DynWinRTValue> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let receiver = obj.borrow_object_raw("invoke() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -329,9 +330,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<PromiseRaw<'env, ()>> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let target = obj.clone_checked_winrt_value()?;
     let leases = com_value::collect_invocation_leases(&args)?;
     let wrt_args = checked_winrt_args(&args)?;
@@ -345,9 +347,10 @@ impl DynWinRTMethodHandle {
     &self,
     env: Env,
     obj: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
     let receiver = obj.borrow_object_raw("invoke_all() requires an Object value")?;
     let raw = receiver.as_raw();
     let is_create_ref = self.0.is_memory_buffer_create_reference();
@@ -372,18 +375,23 @@ impl DynWinRTMethodHandle {
     &self,
     env: &'env Env,
     factory: &DynWinRTValue,
-    args: Vec<&DynWinRTValue>,
+    #[napi(ts_arg_type = "Array<DynWinRTValue>")] args: Array<'_>,
     outer_index: f64,
     inner_output_index: f64,
     instance_output_index: f64,
     agile: Option<bool>,
-    overrides: Option<Vec<DynWinRtOverrideInterfaceSpec<'_>>>,
+    #[napi(ts_arg_type = "Array<DynWinRtOverrideInterfaceSpec> | undefined | null")]
+    overrides: Option<Array<'_>>,
     #[napi(
       ts_arg_type = "((interfaceIndex: number, vtableIndex: number, args: DynWinRtValue[]) => DynWinRtValue[]) | null"
     )]
     callback: Option<Function<'_, (), Unknown<'_>>>,
   ) -> napi::Result<DynWinRtCompositionResult<'env>> {
     let _call = crate::initialization::NativeCallGuard::enter();
+    let args = crate::winrt_array::read_values(args)?;
+    let overrides = overrides
+      .map(crate::winrt_array::read_items::<DynWinRtOverrideInterfaceSpec>)
+      .transpose()?;
     winrt_composition::invoke_composed(
       env,
       &self.0,

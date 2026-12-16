@@ -24,7 +24,13 @@ async function main() {
     const holder = rt.DynWinRtStruct.create(holderType);
     const untouched = rt.DynWinRtStruct.create(holderType);
     const outer = rt.DynWinRtStruct.create(T.structType('Tests.Outer', [holderType]));
+    const iid = rt.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3');
+    const saved = rt.DynWinRtStruct.create(T.structType('Tests.Saved', [T.interface(iid), T.i32()]));
+    saved.setI32(1, 27);
     const apt = rt.enterRoApartment(Number(mode));
+    const buf = V.fromBuffer(Buffer.of(1));
+    assert.throws(() => saved.setObject(0, buf), /80004002/i);
+    buf.release();
     const value = V.activationFactory('Windows.Foundation.Uri');
     holder.setObject(0, value);
     outer.setStruct(0, holder);
@@ -34,12 +40,73 @@ async function main() {
     assert.equal(holder.isReleased(), true);
     assert.equal(outer.isReleased(), true);
     assert.equal(untouched.isReleased(), false);
+    assert.equal(saved.isReleased(), false);
+    assert.equal(saved.getI32(1), 27);
+    const retry = rt.enterRoApartment(Number(mode));
+    saved.setObject(0, new g.Uri('https://example.com/')._obj);
+    retry.dispose();
+    assert.equal(saved.isReleased(), true);
     return;
   }
   const apt = rt.enterRoApartment(Number(mode));
   const uri = () => new g.Uri('https://example.com/');
   const checks = [];
   switch (scenario) {
+    case 'array-getters': {
+      const v = uri()._obj;
+      const iid = rt.WinGuid.parse('173490ba-b3cc-42f4-8441-66fcdbcef1d3');
+      const signature = new rt.DynWinRtMethodSig().addIn(T.object()).addIn(T.object());
+      const type = T.registerInterface('Tests.IPair', iid).addMethod('Pair', signature);
+      const plan = rt.DynWinRtInterfacePlan.create('Tests.IPair', type,
+        [{ name: 'Pair', vtableIndex: 6, signature }]);
+      const owner = rt.DynWinRtImplementation.create([plan], () => []);
+      const target = owner.toValue().cast(iid);
+      const method = type.method(6);
+      const delegateIid = rt.WinGuid.parse('a0b5fe55-fa57-40e4-b15c-5a23791ad381');
+      const delegate = rt.DynWinRtDelegate.createWithSignature(delegateIid, signature, () => []);
+      const handler = delegate.toValue();
+      const caller = rt.DynWinRtDelegateMethod.create(delegateIid, signature);
+      const keys = [V.hstring('a'), V.hstring('b')];
+      for (const [sample, convert, validationError] of [
+        [v, items => rt.DynWinRtArray.fromObjectValues(items, T.object())],
+        ['text', items => rt.DynWinRtArray.fromStringValues(items)],
+        [1, items => rt.DynWinRtArray.fromI32Values(items)],
+        [v, items => V.createVector(items, T.object())],
+        [v, items => V.createMap(keys, items, T.hstring(), T.object())],
+        [keys[1], items => V.createMap(items, [v, v], T.hstring(), T.object())],
+        [v, items => method.invoke(target, items)],
+        [v, items => method.invokeAll(target, items)],
+        [v, items => method.invokeScheduled(target, items)],
+        [v, items => method.invokeComposed(target, items, -1, 0, 1), /outerIndex/],
+        [{ plan, overriddenSlots: [6] }, items =>
+          method.invokeComposed(target, [], -1, 0, 1, false, items), /outerIndex/],
+        [v, items => handler.invokeDelegate(delegateIid, signature, items)],
+        [v, items => caller.invoke(handler, items)],
+      ]) {
+        for (const fail of [false, true]) {
+          let reads = 0;
+          const items = [sample === keys[1] ? keys[0] : sample, sample];
+          Object.defineProperty(items, 1, { get() {
+            ++reads;
+            rt.enterRoApartment(Number(mode)).dispose();
+            assert.throws(() => apt.dispose(), /active native call/);
+            if (fail) throw new Error('outer getter failed');
+            return sample;
+          }});
+          if (fail || validationError) assert.throws(() => convert(items), fail ? /outer getter failed/ : validationError);
+          else await convert(items);
+          assert.equal(reads, 1);
+          assert.equal(apt.disposed, false);
+          assert.equal(owner.isClosed, false);
+          assert.equal(v.isNull(), false);
+        }
+      }
+      assert.throws(() => V.createVector([T.object()], T.object()));
+      assert.throws(() => method.invoke(target, { length: 0 }));
+      apt.dispose();
+      assert.equal(owner.isClosed, true);
+      return;
+    }
     case 'async': {
       const fixture = () => require('./owner-async.cjs')(rt, { kind: 'operationString' });
       const waiter = fixture();
