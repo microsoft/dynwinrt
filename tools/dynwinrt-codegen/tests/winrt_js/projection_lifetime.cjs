@@ -3,8 +3,14 @@
 
 'use strict';
 const assert = require('node:assert/strict');
-const rt = require('@microsoft/dynwinrt');
+const { isMainThread, Worker } = require('node:worker_threads');
 const [, , directory, mode, scenario] = process.argv;
+if (scenario === 'nested' && isMainThread) {
+  const worker = new Worker(__filename, { argv: process.argv.slice(2) });
+  worker.on('exit', code => assert.equal(code, 0));
+  return;
+}
+const rt = require('@microsoft/dynwinrt');
 
 function released(value) {
   assert.ok(value.isNull(), `${scenario}: still live`);
@@ -12,6 +18,82 @@ function released(value) {
 }
 
 const cases = {
+  async nested(g) {
+    const box = g.PropertyValue.createString('source');
+    const cell = { peer: box, count: 7, label: 'ok' };
+    const owner = g.IOutputs.implement(new Proxy({
+      readCell: () => cell,
+      readMixed: () => ({ first: box, result: cell }),
+      readCells: () => [cell, cell],
+      readOptionalCell: () => cell,
+      readBatch: () => ({ items: [cell], result: cell }),
+    }, {
+      getOwnPropertyDescriptor(target, key) {
+        return Object.getOwnPropertyDescriptor(target, key) ?? { configurable: true, value: assert.fail };
+      },
+    }));
+    try {
+      const handles = [];
+      g.withProjectedLifetimeScope(() => {
+        const api = owner.value;
+        const [raw, mixed] = api.readMixed();
+        const [items, result] = api.readBatch();
+        handles.push(raw, mixed.peer, api.readCell().peer, api.readOptionalCell().peer,
+          ...api.readCells().map(c => c.peer), items[0].peer, result.peer);
+        for (const handle of handles) assert.equal(handle.unbox(), 'source');
+      });
+      handles.forEach(released);
+      assert.equal(box.unbox(), 'source');
+    } finally { owner.dispose(); g.releaseProjected(box); }
+
+    const uri = g.Uri.createUri('https://example.com/');
+    const array = g.PropertyValue.createInspectableArray([uri]);
+    const nested = g.PropertyValue.createInspectableArray([array]);
+    const property = g.IPropertyValue.from(nested);
+    const map = new g.PropertySet();
+    const view = rt.objectValueView(map);
+    const tagged = rt.objectValueView(map, { preserveType: true });
+    try {
+      map.set('array', nested);
+      map.set('scalar', 'ok');
+      map.set('uri', uri);
+      if (directory.endsWith('-embedded')) {
+        const other = await import(`./${directory.replace('-embedded', '-packaged')}/lifetime.js`);
+        let outside;
+        other.withProjectedLifetimeScope(() => { outside = view.get('array')[0][0]; });
+        assert.ok(rt.sameWinrtObject(outside, uri));
+        g.releaseProjected(outside);
+      }
+      const children = [];
+      g.withProjectedLifetimeScope(() => {
+        children.push(property.unbox()[0][0], property.unbox({ preserveType: true }).value[0].value[0],
+          view.get('array')[0][0], tagged.lookup('array').value[0].value[0]);
+        for (const child of children) assert.ok(rt.sameWinrtObject(child, uri));
+        const pass = view.get('uri');
+        assert.ok(rt.sameWinrtObject(pass, uri));
+        children.push(pass._obj ?? pass);
+      });
+      children.forEach(released);
+      assert.ok(!property._obj.isNull());
+      assert.ok(!uri._obj.isNull());
+      let deep = nested;
+      for (let i = 0; i < 65; i++) {
+        const next = g.PropertyValue.createInspectableArray([deep]);
+        if (deep !== nested) g.releaseProjected(deep);
+        deep = next;
+      }
+      map.set('deep', deep);
+      g.releaseProjected(deep);
+      const drained = [];
+      g.withProjectedLifetimeScope(scope => {
+        for (let i = 0; i < 100; i++) assert.equal(view.get('scalar'), 'ok');
+        assert.throws(() => view.get('deep'), /nest more than 64 levels/);
+        const untrack = scope._untrack;
+        scope._untrack = value => { drained.push(value); untrack(value); };
+      });
+      assert.equal(drained.length, 0);
+    } finally { g.releaseProjected(map, property, nested, array, uri); }
+  },
   async object(g) {
     const { castProjectedValueOwned } = await import(`./${directory}/lifetime.js`);
     for (const valid of [true, false]) {
@@ -97,6 +179,29 @@ const cases = {
     }
   },
   iterator(g) {
+    const vector = g.IVector_String.create(['A', 'B']);
+    const source = g.IIterable_String.from(vector);
+    const acquire = source.first.bind(source);
+    let native;
+    source.first = () => (native = acquire());
+    const early = source[Symbol.iterator]();
+    assert.deepEqual(early.return(42), { value: 42, done: true });
+    released(native._obj);
+    const aborted = source[Symbol.iterator]();
+    assert.throws(() => aborted.throw(Error('abort')), /abort/);
+    released(native._obj);
+    const broken = source[Symbol.iterator]();
+    native.next = () => { throw Error('read failed'); };
+    assert.throws(() => broken.next(), /read failed/);
+    released(native._obj);
+    assert.ok(broken.next().done);
+    const iter = source[Symbol.iterator]();
+    vector.setAt(0, 'C');
+    g.releaseProjected(source, vector);
+    g.withProjectedLifetimeScope(() => assert.equal(iter.next().value, 'A'));
+    assert.equal(iter.next().value, 'B');
+    assert.ok(iter.next().done);
+    released(native._obj);
     const calendar = new g.Calendar();
     const languages = calendar.languages;
     const iterable = g.IIterable_String.from(languages);

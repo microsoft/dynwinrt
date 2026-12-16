@@ -1658,15 +1658,75 @@ function createWinrtSupport(runtime, version, capabilities) {
       } catch {}
     }
   }
+  function trackOwnedOutputs(items) {
+    if (!activeScopeCount) return
+    for (const item of items) {
+      if (Array.isArray(item)) trackOwnedOutputs(item)
+      else if (typeof item?.release === 'function' && !item._obj) trackProjectedValue(item, 'Object')
+    }
+  }
+  function unboxed(source, result, Value, scope = getActiveScope()) {
+    if (!scope || result === source) return result
+    if (Array.isArray(result)) {
+      for (const child of result) unboxed(source, child, Value, scope)
+    } else if (result instanceof Value) {
+      scope._track(result, 'Object')
+    } else if (result && Object.hasOwn(result, 'propertyType')) {
+      unboxed(source, result.value, Value, scope)
+    }
+    return result
+  }
+  function consumeMapValue(source, result, Value) {
+    try {
+      const owners = trackedScopes.get(source)
+      if (owners) for (const scope of owners) unboxed(source, result, Value, scope)
+    } finally {
+      releaseProjected(source)
+    }
+  }
+  function iter(it) {
+    function finish() {
+      const current = it
+      it = null
+      if (current) releaseProjected(current)
+    }
+    return {
+      [Symbol.iterator]() {
+        return this
+      },
+      next() {
+        try {
+          if (it) {
+            const step = it.next()
+            if (!step.done) return step
+          }
+        } catch (error) {
+          finish()
+          throw error
+        }
+        return this.return()
+      },
+      return(value) {
+        finish()
+        return { value, done: true }
+      },
+      throw(error) {
+        finish()
+        throw error
+      },
+    }
+  }
   // Generated unpackers share the enclosing result's rollback boundary.
   function projectStructFields(read, parent) {
     if (typeof parent === 'function') return read(parent)
     const fields = []
     try {
-      return read((value) => {
+      const result = read((value) => {
         fields.push(value)
         return value
       })
+      trackOwnedOutputs(fields)
+      return result
     } catch (error) {
       while (fields.length) releaseOutput(fields.pop())
       throw error
@@ -1687,11 +1747,9 @@ function createWinrtSupport(runtime, version, capabilities) {
         const item = read(value, i, own)
         if (rollback.length === before) own(item)
         results.push(item)
-        if (item === value || item?._obj === value) {
-          if (item === value && typeof value?.release === 'function') trackProjectedValue(value, 'Object')
-          values[i] = undefined
-        }
+        if (item === value || item?._obj === value) values[i] = undefined
       }
+      trackOwnedOutputs(rollback)
       return results
     } catch (error) {
       while (rollback.length) releaseOutput(rollback.pop())
@@ -2899,6 +2957,9 @@ function createWinrtSupport(runtime, version, capabilities) {
     project: projectDelegateValues,
     outputs: implementationOutputs,
     fields: projectStructFields,
+    unboxed,
+    consumeMapValue,
+    iter,
     descriptor: createImplementationDescriptor,
     implement: implementInterface,
     fromOwner: fromImplementationOwner,

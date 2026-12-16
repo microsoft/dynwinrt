@@ -186,13 +186,7 @@ class IIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb {
         return ((v) => v.isNull() ? null : (__get_IIterator_WindowsFoundationIWwwFormUrlDecoderEntry_g498f64075ebd0fce())._fromOwned(v))(_mIIterable_WindowsFoundationIWwwFormUrlDecoderEntry_gd13025e9604dbcdb(6).getObj(this._obj));
     }
 
-    *[Symbol.iterator]() {
-        const it = this.first();
-        if (!it) return;
-        try {
-            while (it.hasCurrent) { yield it.current; it.moveNext(); }
-        } finally { __rt.releaseProjected(it); }
-    }
+    [Symbol.iterator]() { return __rt.impl.iter(this.first()); }
 }
 exports.IID_WwwFormUrlDecoder = IID_WwwFormUrlDecoder;
 exports.WwwFormUrlDecoder = WwwFormUrlDecoder;

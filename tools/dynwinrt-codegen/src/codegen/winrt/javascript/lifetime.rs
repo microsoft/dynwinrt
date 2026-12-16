@@ -927,12 +927,61 @@ function releaseOutput(item) {\n\
     try { releaseProjected(item); } catch {}\n\
   }\n\
 }\n\
+function trackOwnedOutputs(items) {\n\
+  if (!activeScopeCount) return;\n\
+  for (const item of items) {\n\
+    if (Array.isArray(item)) trackOwnedOutputs(item);\n\
+    else if (typeof item?.release === 'function' && !item._obj) trackProjectedValue(item, 'Object');\n\
+  }\n\
+}\n\
+function unboxed(source, result, Value, scope = getActiveScope()) {\n\
+  if (!scope || result === source) return result;\n\
+  if (Array.isArray(result)) {\n\
+    for (const child of result) unboxed(source, child, Value, scope);\n\
+  } else if (result instanceof Value) {\n\
+    scope._track(result, 'Object');\n\
+  } else if (result && Object.hasOwn(result, 'propertyType')) {\n\
+    unboxed(source, result.value, Value, scope);\n\
+  }\n\
+  return result;\n\
+}\n\
+function consumeMapValue(source, result, Value) {\n\
+  try {\n\
+    const owners = trackedScopes.get(source);\n\
+    if (owners) for (const scope of owners) unboxed(source, result, Value, scope);\n\
+  } finally { releaseProjected(source); }\n\
+}\n\
+function iter(it) {\n\
+  function finish() {\n\
+    const current = it;\n\
+    it = null;\n\
+    if (current) releaseProjected(current);\n\
+  }\n\
+  return {\n\
+    [Symbol.iterator]() { return this; },\n\
+    next() {\n\
+      try {\n\
+        if (it) {\n\
+          const step = it.next();\n\
+          if (!step.done) return step;\n\
+        }\n\
+      } catch (error) { finish(); throw error; }\n\
+      return this.return();\n\
+    },\n\
+    return(value) { finish(); return { value, done: true }; },\n\
+    throw(error) { finish(); throw error; },\n\
+  };\n\
+}\n\
 // A generated unpacker registers only native field acquisitions. Nested\n\
 // unpackers share the enclosing result's rollback boundary until publication.\n\
 function projectStructFields(read, parent) {\n\
   if (typeof parent === 'function') return read(parent);\n\
   const fields = [];\n\
-  try { return read(value => { fields.push(value); return value; }); }\n\
+  try {\n\
+    const result = read(value => { fields.push(value); return value; });\n\
+    trackOwnedOutputs(fields);\n\
+    return result;\n\
+  }\n\
   catch (error) {\n\
     while (fields.length) releaseOutput(fields.pop());\n\
     throw error;\n\
@@ -950,11 +999,9 @@ function projectOwnedValues(values, read, limit = values.length) {\n\
       const item = read(value, i, own);\n\
       if (rollback.length === before) own(item);\n\
       results.push(item);\n\
-      if (item === value || item?._obj === value) {\n\
-        if (item === value && typeof value?.release === 'function') trackProjectedValue(value, 'Object');\n\
-        values[i] = undefined;\n\
-      }\n\
+      if (item === value || item?._obj === value) values[i] = undefined;\n\
     }\n\
+    trackOwnedOutputs(rollback);\n\
     return results;\n\
   } catch (error) {\n\
     while (rollback.length) releaseOutput(rollback.pop());\n\
@@ -2028,6 +2075,7 @@ exports.impl = Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
+  unboxed, consumeMapValue, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\
@@ -2062,6 +2110,7 @@ const impl = /*#__PURE__*/ Object.freeze({\n\
   project: projectDelegateValues,\n\
   outputs: implementationOutputs,\n\
   fields: projectStructFields,\n\
+  unboxed, consumeMapValue, iter,\n\
   descriptor: createImplementationDescriptor,\n\
   implement: implementInterface,\n\
   fromOwner: fromImplementationOwner,\n\

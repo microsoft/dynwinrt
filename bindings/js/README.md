@@ -892,9 +892,12 @@ released handle still reports `isNull()` for inspection, but passing it as a
 WinRT input throws. To pass a nullable value, use `null` where supported or
 a live `DynWinRtValue.nullValue()`.
 
-Scopes also own raw `Object` results, including `--raw-object-returns`.
-`unbox()` borrows its receiver. Iterating an `IIterable` releases its implicit
-iterator on completion or early exit; an explicit `first()` remains caller-owned.
+Scopes also own raw `Object` results, including struct fields and
+`--raw-object-returns`. Generated `IPropertyValue.unbox()` and `objectValueView`
+track newly materialized `InspectableArray` children in the scope without
+consuming the borrowed `unbox()` receiver. `IIterable[Symbol.iterator]()` acquires
+its iterator immediately and releases it on completion, error, or early exit.
+An explicit `first()` remains caller-owned.
 
 For component trees or long-lived object graphs, `scope.createChildScope()`
 creates a detached child scope owned by `scope` that can be disposed in any

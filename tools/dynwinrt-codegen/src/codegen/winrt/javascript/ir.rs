@@ -297,6 +297,7 @@ pub enum SymbolKind {
     MapIterator {
         key_type: String,
         value_type: String,
+        object_values: bool,
     },
     MapEntries {
         key_type: String,

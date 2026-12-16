@@ -1961,14 +1961,10 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                 }
                 SymbolKind::Iterator { body_lines, .. } => {
                     if body_lines.is_empty() {
-                        let release = lifetime_marker("releaseProjected");
-                        out.push_str("    *[Symbol.iterator]() {\n");
-                        out.push_str("        const it = this.first();\n");
-                        out.push_str("        if (!it) return;\n");
-                        out.push_str("        try {\n");
-                        out.push_str("            while (it.hasCurrent) { yield it.current; it.moveNext(); }\n");
-                        out.push_str(&format!("        }} finally {{ {release}(it); }}\n"));
-                        out.push_str("    }\n");
+                        out.push_str(&format!(
+                            "    [Symbol.iterator]() {{ return {}.iter(this.first()); }}\n",
+                            lifetime_marker("impl")
+                        ));
                     } else if body_lines.len() == 1 && body_lines[0].starts_with("return ") {
                         // Simple return (e.g. IIterator: return this)
                         out.push_str(&format!(
@@ -2026,8 +2022,14 @@ fn render_member_js(out: &mut String, member: &ProjectedMember, class_name: &str
                     out.push_str("        return { value, done: false };\n");
                     out.push_str("    }\n");
                 }
-                SymbolKind::MapIterator { .. } => {
+                SymbolKind::MapIterator { object_values, .. } => {
                     out.push_str("    [Symbol.iterator]() { return this.entries(); }\n");
+                    if *object_values {
+                        out.push_str(&format!(
+                            "    [Symbol.for('dynwinrt.consumeMapValue')](source, result) {{ {}.consumeMapValue(source, result, DynWinRtValue); }}\n",
+                            lifetime_marker("impl")
+                        ));
+                    }
                 }
                 SymbolKind::MapEntries {
                     iter_helper,

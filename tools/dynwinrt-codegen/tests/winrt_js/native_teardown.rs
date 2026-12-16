@@ -59,7 +59,15 @@ fn projected_handles_release_before_apartment_teardown() {
         include_str!("projection_lifetime.cjs"),
     )
     .unwrap();
+    let callbacks = root.join("Callbacks.winmd");
+    fs::write(
+        &callbacks,
+        super::delegate_root_selection::full_signature_fixture(),
+    )
+    .unwrap();
+    let inputs = format!("{};{}", callbacks.display(), sdk.display());
     let roots = concat!(
+        "Tests.Callbacks.IOutputs,Windows.Foundation.Uri,Windows.Storage.Pickers.FileOpenPicker,",
         "Windows.Foundation.PropertyValue,Windows.Foundation.IPropertyValue,Windows.Foundation.Collections.PropertySet,",
         "Windows.Foundation.Collections.ValueSet,Windows.Foundation.Collections.StringMap,",
         "Windows.Storage.Streams.DataWriter,Windows.Storage.Streams.DataReader,",
@@ -77,7 +85,7 @@ fn projected_handles_release_before_apartment_teardown() {
                 roots,
                 "--winmd",
             ])
-            .arg(&sdk)
+            .arg(&inputs)
             .arg("--output")
             .arg(root.join(&directory));
             if kind == "embedded" {
@@ -88,7 +96,7 @@ fn projected_handles_release_before_apartment_teardown() {
             let output = cmd.output().expect("generate projection lifetime fixture");
             assert!(output.status.success(), "codegen failed: {output:?}");
             for mode in ["0", "1"] {
-                for scenario in ["object", "close", "iterator", "event"] {
+                for scenario in ["object", "close", "iterator", "event", "nested"] {
                     if kind == "raw" && scenario != "object" {
                         continue;
                     }
