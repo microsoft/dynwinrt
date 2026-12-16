@@ -808,6 +808,53 @@ function createWinrtSupport(runtime, version, capabilities) {
       }
     }
   }
+  // Keep these primitives in sync with the embedded lifetime.js fallback.
+  function pack(carrier) {
+    try {
+      return carrier.toValue()
+    } finally {
+      carrier.release()
+    }
+  }
+  // Arrays and reverse-call struct carriers support older addons without release.
+  function tempValue(carrier) {
+    try {
+      return carrier.toValue()
+    } finally {
+      carrier.release?.()
+    }
+  }
+  function box(Value, payload, type) {
+    try {
+      return Value.boxReference(payload, type())
+    } finally {
+      payload.release?.()
+    }
+  }
+  function wrapRef(Value, value, makePayload, type, own) {
+    if (value != null) {
+      if (value instanceof Value) return value
+      const raw = value._obj
+      if (raw != null) return raw
+    }
+    const result = value == null ? Value.nullValue() : box(Value, makePayload(value), type)
+    return own ? own(result) : result
+  }
+  function cast(Value, value, iid, own) {
+    // A released handle also reports null. Let native dispatch reject it.
+    if (value instanceof Value && value.isNull()) return value
+    const view = value.cast(iid())
+    return own ? own(view) : view
+  }
+  function unbox(value, project, read) {
+    if (value.isNull()) return null
+    const ref = project(value)
+    try {
+      return read ? read(ref) : ref.value
+    } finally {
+      releaseProjected(ref)
+    }
+  }
   const BOX_WITH_OWNERSHIP = Symbol.for('dynwinrt.toWinrtObjectWithOwnership')
   function boxOwnedObject(toWinrtObject, DynWinRtValue, value, own) {
     if (value === null) return own(DynWinRtValue.nullValue())
@@ -2800,6 +2847,12 @@ function createWinrtSupport(runtime, version, capabilities) {
     offCast: removeEventTokenCast,
   })
   const impl = /*#__PURE__*/ Object.freeze({
+    pack,
+    tempValue,
+    box,
+    wrapRef,
+    cast,
+    unbox,
     check: implementationCheck,
     field: implementationField,
     array: implementationArray,

@@ -132,14 +132,11 @@ pub(crate) fn struct_field_getter(
         };
         let wrapper =
             ref_marker(&context.projected_parameterized_name(namespace, name, piid, args));
-        let release = ref_marker("releaseProjected");
-        let read = if is_managed_struct(inner) {
-            "_ref._readValue(_own)"
-        } else {
-            "_ref.value"
-        };
-        return format!(
-            "((value) => {{ if (value.isNull()) return null; const _ref = {wrapper}._fromOwned(value); try {{ return {read}; }} finally {{ {release}(_ref); }} }})(s.getObject({index}))"
+        return super::signature::unwrap_nullable_reference_return(
+            &format!("s.getObject({index})"),
+            &wrapper,
+            true,
+            is_managed_struct(inner).then_some("_own"),
         );
     }
 

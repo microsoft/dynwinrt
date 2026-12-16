@@ -324,7 +324,7 @@ mod tests {
                 iid: "dc102dcc-3be2-5414-8599-94b6e76ef39b".into(),
             })),
         };
-        let expected_cast = "((value) => value instanceof DynWinRtValue && value.isNull() ? value : value.cast(IID_ARG_Microsoft_UI_Xaml_Media_Geometry))(_unwrap(value))";
+        let expected_cast = "__DWRT_REF__impl__.cast(DynWinRtValue, _unwrap(value), () => IID_ARG_Microsoft_UI_Xaml_Media_Geometry)";
 
         assert_eq!(
             wrap_arg("value", &geometry),
@@ -371,7 +371,7 @@ mod tests {
 
         assert!(
             wrap_arg("value", &reference(TypeMeta::String)).contains(
-                "((_p) => { try { return DynWinRtValue.boxReference(_p, DynWinRtType.hstring()); } finally { _p.release(); } })(DynWinRtValue.hstring(value))"
+                ".wrapRef(DynWinRtValue, value, value => DynWinRtValue.hstring(value), () => DynWinRtType.hstring())"
             )
         );
         assert!(
@@ -383,9 +383,7 @@ mod tests {
                     fields: vec![],
                 })
             )
-            .contains(
-                "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packPoint(value))"
-            )
+            .contains(".pack(_packPoint(value))")
         );
         assert!(
             wrap_arg(

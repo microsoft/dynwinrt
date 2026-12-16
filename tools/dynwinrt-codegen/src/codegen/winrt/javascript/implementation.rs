@@ -646,9 +646,9 @@ impl Projector<'_> {
     fn write_reference(&self, inner: &TypeMeta, value: &str, label: &str, own: bool) -> String {
         let inner = validate_type(inner, false).expect("validated IReference");
         let boxed = format!(
-            "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {}); }} finally {{ _p.release?.(); }} }})({})",
-            self.native(&inner),
+            "__impl.box(DynWinRtValue, {}, () => {})",
             self.write(&inner, "v", label, None),
+            self.native(&inner),
         );
         let boxed = if own { format!("_own({boxed})") } else { boxed };
         format!(
@@ -719,7 +719,7 @@ impl Projector<'_> {
                 }
             }
             ImplementationAbi::Struct(_) => format!(
-                "((s) => {{ try {{ return s.toValue(); }} finally {{ s.release?.(); }} }})({})",
+                "__impl.tempValue({})",
                 self.write_struct_handle(typ, value, label)
             ),
             ImplementationAbi::HResult => format!(
@@ -920,7 +920,7 @@ impl Projector<'_> {
         match &typ.abi {
             ImplementationAbi::Reference => "DynWinRtValue.nullValue()".into(),
             ImplementationAbi::Struct(_) => format!(
-                "((s) => {{ try {{ return s.toValue(); }} finally {{ s.release?.(); }} }})(DynWinRtStruct.create({}))",
+                "__impl.tempValue(DynWinRtStruct.create({}))",
                 self.native(typ)
             ),
             ImplementationAbi::Array(_) => unreachable!("nested arrays were rejected"),

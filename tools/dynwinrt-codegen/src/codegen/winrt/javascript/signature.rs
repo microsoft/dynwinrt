@@ -700,14 +700,12 @@ fn pack_struct_to_value(
     value_expr: &str,
 ) -> String {
     let pack = super::structs::struct_pack_expr(context, struct_name);
-    format!(
-        "((_s) => {{ try {{ return _s.toValue(); }} finally {{ _s.release(); }} }})({pack}({value_expr}))"
-    )
+    format!("{}.pack({pack}({value_expr}))", ref_marker("impl"))
 }
 
 pub(super) fn temporary_array_value(array: &str) -> String {
     // Older addons do not expose early release for DynWinRtArray.
-    format!("((_a) => {{ try {{ return _a.toValue(); }} finally {{ _a.release?.(); }} }})({array})")
+    format!("{}.tempValue({array})", ref_marker("impl"))
 }
 
 fn wrap_arg_impl(
@@ -720,15 +718,10 @@ fn wrap_arg_impl(
     if let Some(inner) = ireference_inner_type(typ) {
         let value_type = ts_dynwinrt_type(context, inner);
         let wrapped = wrap_reference_value(context, "value", inner);
-        let null_val = mark_owned("DynWinRtValue.nullValue()".into(), own_fn);
-        let boxed = mark_owned(
-            format!(
-                "((_p) => {{ try {{ return DynWinRtValue.boxReference(_p, {value_type}); }} finally {{ _p.release(); }} }})({wrapped})"
-            ),
-            own_fn,
-        );
+        let owner = own_fn.map_or(String::new(), |f| format!(", {f}"));
         return format!(
-            "((value) => value == null ? {null_val} : value instanceof DynWinRtValue ? value : value?._obj ?? {boxed})({name})"
+            "{}.wrapRef(DynWinRtValue, {name}, value => {wrapped}, () => {value_type}{owner})",
+            ref_marker("impl")
         );
     }
 
@@ -1003,9 +996,10 @@ fn wrap_reference_value(
 }
 
 fn nullable_reference_cast_expr_impl(name: &str, iid: &str, own_fn: Option<&str>) -> String {
-    let cast = mark_owned(format!("value.cast({iid})"), own_fn);
+    let owner = own_fn.map_or(String::new(), |f| format!(", {f}"));
     format!(
-        "((value) => value instanceof DynWinRtValue && value.isNull() ? value : {cast})(_unwrap({name}))"
+        "{}.cast(DynWinRtValue, _unwrap({name}), () => {iid}{owner})",
+        ref_marker("impl")
     )
 }
 
@@ -1231,10 +1225,10 @@ pub(super) fn unwrap_nullable_reference_return(
     parent: Option<&str>,
 ) -> String {
     let ctor = if release_source { "_fromOwned" } else { "from" };
-    let release = ref_marker("releaseProjected");
-    let read = parent.map_or_else(|| "value".into(), |p| format!("_readValue({p})"));
+    let read = parent.map_or(String::new(), |p| format!(", ref => ref._readValue({p})"));
     format!(
-        "((v) => {{ if (v.isNull()) return null; const _ref = {wrapper}.{ctor}(v); try {{ return _ref.{read}; }} finally {{ {release}(_ref); }} }})({expr})"
+        "{}.unbox({expr}, v => {wrapper}.{ctor}(v){read})",
+        ref_marker("impl")
     )
 }
 
@@ -1573,7 +1567,7 @@ mod tests {
                     fields: vec![],
                 }
             ),
-            "((_s) => { try { return _s.toValue(); } finally { _s.release(); } })(_packSortEntry(_i))"
+            "__DWRT_REF__impl__.pack(_packSortEntry(_i))"
         );
     }
 
