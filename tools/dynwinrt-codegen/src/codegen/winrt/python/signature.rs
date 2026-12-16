@@ -925,6 +925,9 @@ pub(crate) fn py_build_method_sig(method: &MethodMeta) -> String {
     if let Some(ref return_type) = method.return_type {
         parts.push(format!(".add_out({})", py_dynwinrt_type(return_type)));
     }
+    if crate::codegen::winrt::shared::imports::needs_uncounted_fill(method) {
+        parts.push(".without_fill_count()".into());
+    }
 
     if parts.is_empty() {
         "DynWinRTMethodSig()".to_string()

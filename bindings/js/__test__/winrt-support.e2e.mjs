@@ -168,6 +168,7 @@ test('capability checks name each missing dependency and leave unrelated feature
     'DynWinRtCompositionOwner.prototype.takeError',
   )
   rejects('array-release', 'DynWinRtArray.prototype.release')
+  rejects('uncounted-fill', 'DynWinRtMethodSig.prototype.withoutFillCount')
   rejects('implementations', 'DynWinRtInterfacePlan.create', 'DynWinRtImplementationHandle.prototype.value')
   for (const name of ['DynWinRtImplementation', 'DynWinRtImplementationHandle']) {
     rejects(

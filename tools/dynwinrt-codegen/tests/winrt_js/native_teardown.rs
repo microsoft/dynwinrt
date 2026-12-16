@@ -44,7 +44,7 @@ fn generated_inputs_and_factories_release_before_apartment_teardown() {
         "Tests.IProbe,Windows.Foundation.Collections.StringMap,Windows.Foundation.Uri,",
         "Windows.Web.Http.HttpClient,Windows.Devices.Geolocation.Geopath,",
         "Windows.ApplicationModel.Appointments.Appointment,Windows.Foundation.PropertyValue,",
-        "Windows.Foundation.WwwFormUrlDecoder,Tests.Callbacks.IOutputs,",
+        "Windows.Foundation.WwwFormUrlDecoder,Windows.Foundation.IStringable,Tests.Callbacks.IOutputs,",
         "Tests.Callbacks.OptionalFactory,Tests.Callbacks.OptionalBatch,Tests.Callbacks.HolderFactory,Tests.Callbacks.IOrder"
     );
     let inputs = format!(

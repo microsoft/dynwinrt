@@ -85,6 +85,7 @@ def _supports_projection_v1(native: object) -> bool:
     return callable(factory) and (exact is None or callable(exact))
 
 
+_native = import_module(".dynwinrt", __package__)
 RUNTIME_ABI_VERSION: Final[int] = 1
 RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
     {
@@ -103,8 +104,13 @@ RUNTIME_CAPABILITIES: Final[frozenset[str]] = frozenset(
         "collection-views",
     }
     | (
+        {"uncounted-fill"}
+        if callable(getattr(getattr(_native, "DynWinRTMethodSig", None), "without_fill_count", None))
+        else set()
+    )
+    | (
         {"projection-support-v1"}
-        if _supports_projection_v1(import_module(".dynwinrt", __package__))
+        if _supports_projection_v1(_native)
         else set()
     )
 )

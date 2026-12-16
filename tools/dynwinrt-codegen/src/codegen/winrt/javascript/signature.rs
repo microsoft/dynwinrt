@@ -43,6 +43,9 @@ pub(crate) fn build_method_sig(
         ));
     }
 
+    if crate::codegen::winrt::shared::imports::needs_uncounted_fill(method) {
+        parts.push(".withoutFillCount()".into());
+    }
     if parts.is_empty() {
         "new DynWinRtMethodSig()".to_string()
     } else {

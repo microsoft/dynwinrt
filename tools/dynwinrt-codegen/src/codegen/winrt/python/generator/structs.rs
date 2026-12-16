@@ -110,7 +110,7 @@ pub fn generate_struct(context: &PythonProjectionContext, s: &TypeMeta) -> Optio
     let mut out = String::new();
     out.push_str(HEADER);
     out.push_str(FUTURE_ANNOTATIONS);
-    out.push_str(&filtered_runtime_imports(context, &runtime_used, &[]));
+    out.push_str(&filtered_runtime_imports(context, &runtime_used, &body));
     out.push_str(&generate_struct_imports_filtered(
         context,
         &dependencies,

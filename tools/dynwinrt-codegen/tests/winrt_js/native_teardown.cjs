@@ -213,7 +213,18 @@ const scenarios = {
     }
   },
   forwardOrder() {
+    let inputs;
+    function stamped(capacity, seq) {
+      assert.equal(capacity, 3);
+      return { stamp: seq, items: [7, 8, 9] };
+    }
     const owner = g.IOrder.implement({
+      flagged: stamped,
+      trailing: stamped,
+      actual(capacity, seq) {
+        assert.equal(capacity, 3);
+        return { items: inputs, result: seq };
+      },
       mixed(seq, values) {
         assert.deepEqual([seq, values], [-17, [3, 5]]);
         return { label: 'first', items: [5, 3], result: true };
@@ -228,6 +239,24 @@ const scenarios = {
     try {
       assert.deepEqual(view.mixed(-17, [3, 5]), ['first', [5, 3], true]);
       assert.deepEqual(view.fill([0, 0, 0], 41), [79, [41, 42]]);
+      for (const count of [0, 1]) {
+        assert.deepEqual(view.flagged([0, 0, 0], count), [count, [7, 8, 9]]);
+        assert.deepEqual(view.trailing([0, 0, 0], count), [[7, 8, 9], count]);
+        const children = Array.from({ length: 3 }, () => g.IStringable.implement({ toString: () => 'item' }));
+        inputs = children.map(child => child.toValue());
+        try {
+          const visible = view.actual([null, null, null], count);
+          assert.equal(visible.length, count);
+          visible.forEach((item, i) => {
+            assert.ok(sameWinrtObject(item, inputs[i]));
+            item.release();
+          });
+        } finally {
+          inputs.forEach(value => value.release());
+          children.forEach(child => child.release());
+        }
+        assert.deepEqual(children.map(child => child.isClosed), [true, true, true]);
+      }
     } finally {
       owner.dispose();
     }

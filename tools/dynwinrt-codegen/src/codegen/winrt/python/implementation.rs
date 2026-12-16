@@ -544,6 +544,9 @@ impl Projector<'_> {
         if let Some(typ) = &method.return_type {
             signature.push_str(&format!(".add_out({})", self.native(typ)));
         }
+        if method.uncounted_fill {
+            signature.push_str(".without_fill_count()");
+        }
         signature
     }
 

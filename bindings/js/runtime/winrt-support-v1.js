@@ -121,6 +121,9 @@ function requireWinrtSupport(runtime, version, capabilities = []) {
   if (!Array.isArray(capabilities)) mismatch('expected a list of native capabilities')
   for (const capability of capabilities) {
     switch (capability) {
+      case 'uncounted-fill':
+        check('DynWinRtMethodSig', ['withoutFillCount'])
+        break
       case 'array-release':
         check('DynWinRtArray', ['release'])
         break

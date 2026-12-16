@@ -150,11 +150,22 @@ fn emit_module_lazy_getattr(
 fn filtered_runtime_imports(
     context: &PythonProjectionContext,
     used: &HashSet<&str>,
-    extra: &[String],
+    body: &str,
 ) -> String {
-    let mut candidates = runtime_imports(context);
-    candidates.extend(extra.iter().cloned());
-    imports::format_filtered_from_import("._runtime", &candidates, used)
+    let mut imports =
+        imports::format_filtered_from_import("._runtime", &runtime_imports(context), used);
+    // A projected method named WithoutFillCount is not a signature builder.
+    if body
+        .lines()
+        .any(|line| line.contains("DynWinRTMethodSig()") && line.contains(").without_fill_count()"))
+    {
+        imports.push_str(&format!(
+            "from ._runtime import _require as _dynwinrt_require\n_dynwinrt_require({}, {}, ('uncounted-fill',))\n",
+            crate::codegen::package::PYTHON_RUNTIME_ABI_VERSION,
+            crate::codegen::package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
+        ));
+    }
+    imports
 }
 
 fn runtime_imports(context: &PythonProjectionContext) -> Vec<String> {

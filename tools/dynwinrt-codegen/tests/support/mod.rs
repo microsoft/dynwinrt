@@ -377,6 +377,7 @@ export declare class DynWinRtMethodSig {
   addIn(typ: DynWinRtType): DynWinRtMethodSig;
   addOut(typ: DynWinRtType): DynWinRtMethodSig;
   addOutFill(typ: DynWinRtType): DynWinRtMethodSig;
+  withoutFillCount(): DynWinRtMethodSig;
   bindSlot(vtableIndex: number): DynWinRtMethodHandle;
 }
 export type DynWinRTMethodSig = DynWinRtMethodSig;

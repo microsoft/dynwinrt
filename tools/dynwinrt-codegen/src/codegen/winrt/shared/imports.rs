@@ -347,6 +347,19 @@ pub(crate) fn fill_array_uses_retval_count(method: &MethodMeta) -> bool {
         && matches!(method.return_type, Some(TypeMeta::U32))
 }
 
+/// Disambiguate ordinary UInt32 outputs from the legacy GetMany convention.
+pub(crate) fn needs_uncounted_fill(method: &MethodMeta) -> bool {
+    method.return_type.is_none()
+        && method
+            .params
+            .iter()
+            .any(|p| p.direction == ParamDirection::OutFill)
+        && method
+            .params
+            .iter()
+            .any(|p| p.direction == ParamDirection::Out && matches!(p.typ, TypeMeta::U32))
+}
+
 pub(crate) fn method_abi_output_count(method: &MethodMeta) -> usize {
     method
         .params

@@ -1303,6 +1303,44 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
                 ("seq", Type::I32, ParamAttributes::In),
             ],
         ),
+        (
+            "Flagged",
+            Type::Void,
+            vec![
+                ("stamp", Type::U32, ParamAttributes::Out),
+                (
+                    "items",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+            ],
+        ),
+        (
+            "Trailing",
+            Type::Void,
+            vec![
+                (
+                    "items",
+                    Type::Array(Box::new(Type::I32)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+                ("stamp", Type::U32, ParamAttributes::Out),
+            ],
+        ),
+        (
+            "Actual",
+            Type::U32,
+            vec![
+                (
+                    "items",
+                    Type::Array(Box::new(Type::Object)),
+                    ParamAttributes::Out,
+                ),
+                ("seq", Type::I32, ParamAttributes::In),
+            ],
+        ),
     ] {
         file.MethodDef(
             name,
@@ -1553,29 +1591,40 @@ console.log(JSON.stringify({ callbacks }));
 
 #[test]
 fn python_forward_order_round_trips_through_generated_implementation() {
+    let Some(sdk) = windows_winmd() else { return };
     let fixture = Fixture::new();
     let metadata = fixture.0.join("Order.winmd");
     fs::write(&metadata, full_signature_fixture()).unwrap();
     let output = fixture.0.join("generated");
-    let result = generate(
-        &metadata,
-        &output,
-        "Tests.Callbacks",
-        Some("IOrder"),
-        "py",
-        false,
-    );
+    let result = Command::new(env!("CARGO_BIN_EXE_dynwinrt-codegen"))
+        .args(["generate", "--winmd"])
+        .arg(format!("{};{}", metadata.display(), sdk.display()))
+        .args([
+            "--class-name",
+            "Tests.Callbacks.IOrder,Windows.Foundation.IStringable",
+            "--lang",
+            "py",
+            "--output",
+        ])
+        .arg(&output)
+        .output()
+        .unwrap();
     assert!(result.status.success(), "{}", diagnostics(&result));
     let consumer = fixture.0.join("consumer.py");
     fs::write(
         &consumer,
         r#"# pyright: strict, reportUnnecessaryTypeIgnoreComment=true
 from typing import assert_type
+from dynwinrt import DynWinRTMethodSig
 from generated.tests.callbacks import IOrder
 
 def consume(view: IOrder) -> None:
+    assert_type(DynWinRTMethodSig().without_fill_count(), DynWinRTMethodSig)
+    DynWinRTMethodSig().without_fill_count(1)  # type: ignore[call-arg]
     assert_type(view.mixed(-17, [3, 5]), tuple[str, list[int], bool])
     assert_type(view.fill([0, 0, 0], 41), tuple[int, list[int]])
+    assert_type(view.flagged([0, 0, 0], 1), tuple[int, list[int]])
+    assert_type(view.trailing([0, 0, 0], 1), tuple[list[int], int])
     view.fill(41, [0, 0, 0])  # type: ignore[arg-type]
 "#,
     )
@@ -1596,6 +1645,25 @@ def consume(view: IOrder) -> None:
         assert!(checked.status.success(), "{}", diagnostics(&checked));
     }
     if has_python_delegate_runtime() {
+        let stale = Command::new(python())
+            .env("PYTHONPATH", output.join("src"))
+            .args([
+                "-B",
+                "-c",
+                r#"
+import dynwinrt._contract as contract
+contract.RUNTIME_CAPABILITIES -= {"uncounted-fill"}
+try:
+    from generated.tests.callbacks import IOrder
+except RuntimeError as error:
+    assert "uncounted-fill" in str(error), error
+else:
+    raise AssertionError("missing FillArray support must fail at import")
+"#,
+            ])
+            .output()
+            .unwrap();
+        assert!(stale.status.success(), "{}", diagnostics(&stale));
         for mode in ["0", "1"] {
             let child = Command::new(python())
                 .env("PYTHONPATH", output.join("src"))
@@ -1606,6 +1674,11 @@ def consume(view: IOrder) -> None:
 import sys
 from dynwinrt import RoApartment, projected_lifetime_scope
 from generated.tests.callbacks import IOrder
+from generated.windows.foundation import IStringable
+
+class Text:
+    def to_string(self):
+        return "item"
 
 class Handlers:
     def mixed(self, seq, values):
@@ -1616,12 +1689,39 @@ class Handlers:
         assert (items_capacity, seq) == (3, 41)
         return {"stamp": 79, "items": [41, 42, 99], "result": 2}
 
+    def flagged(self, items_capacity, seq):
+        assert items_capacity == 3
+        return {"stamp": seq, "items": [7, 8, 9]}
+
+    trailing = flagged
+
+    def actual(self, items_capacity, seq):
+        assert items_capacity == 3
+        return {"items": inputs, "result": seq}
+
 with RoApartment(int(sys.argv[1])), projected_lifetime_scope():
     with IOrder.implement(Handlers()) as owner:
         view = owner.value
         raw = view._obj
         assert view.mixed(-17, [3, 5]) == ("first", [5, 3], True)
         assert view.fill([0, 0, 0], 41) == (79, [41, 42])
+        for count in (0, 1):
+            assert view.flagged([0] * 3, count) == (count, [7, 8, 9])
+            assert view.trailing([0] * 3, count) == ([7, 8, 9], count)
+            children = [IStringable.implement(Text()) for _ in range(3)]
+            inputs = [child.to_value() for child in children]
+            try:
+                visible = view.actual([None] * 3, count)
+                assert len(visible) == count
+                for i, item in enumerate(visible):
+                    assert item.identity_raw() == inputs[i].identity_raw()
+                    item.release()
+            finally:
+                for value in inputs:
+                    value.release()
+                for child in children:
+                    child.release()
+            assert [child.is_closed for child in children] == [True] * 3
     assert owner.is_closed and raw.is_released()
 "#,
                     mode,
@@ -1669,7 +1769,7 @@ fn complete_delegate_contracts_round_trip_through_generated_native_callers() {
             let shim = fs::read_to_string(output.join("lifetime.js")).unwrap();
             assert!(
                 shim.contains(
-                    r#"["delegate-arrays","delegate-structs","delegates","implementations"]"#
+                    r#"["delegate-arrays","delegate-structs","delegates","implementations","uncounted-fill"]"#
                 ),
                 "{shim}"
             );
@@ -1801,12 +1901,17 @@ def consume(host: IHost, raw_host: DynWinRTValue) -> int:
             }
             let consumer = output.parent().unwrap().join("consumer.ts");
             fs::write(&consumer, r#"
-import { DynWinRtValue } from '@microsoft/dynwinrt';
+import { DynWinRtMethodSig, DynWinRtValue } from '@microsoft/dynwinrt';
 import { IHost, IHostHandlers, ValueHandlerCallable, ValueHandlerCreate, ValueHandlerFromValue, ArrayHandlerCreate, VoidBytesCallable, VoidBytesCreate, VoidBytesFromValue, VoidBatchCreate, ReadBatchCreate, ReadBatchFromValue, ThenOutputCreate, ThenOutputFromValue, VoidDelegateHolderCreate, releaseProjected } from './generated/index.js';
+const uncounted: DynWinRtMethodSig = new DynWinRtMethodSig().withoutFillCount();
+// @ts-expect-error The count policy is not an output index.
+uncounted.withoutFillCount(1);
 declare const host: IHost;
 declare const order: import('./generated/index.js').IOrder;
 const mixed: [string, number[], boolean] = order.mixed(-17, [3, 5]);
 const filled: [number, number[]] = order.fill([0, 0, 0], 41);
+const flagged: [number, number[]] = order.flagged([0, 0, 0], 1);
+const trailing: [number[], number] = order.trailing([0, 0, 0], 1);
 // @ts-expect-error The capacity buffer precedes the scalar input.
 order.fill(41, [0, 0, 0]);
 declare const rawHost: DynWinRtValue;
