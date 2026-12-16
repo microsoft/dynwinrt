@@ -9,6 +9,7 @@ export type WinrtSupportCapability =
   | 'structs'
   | 'implementations'
   | 'array-release'
+  | 'uncounted-fill'
   | 'delegate-arrays'
   | 'delegate-structs'
   | 'delegates'

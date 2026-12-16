@@ -520,6 +520,15 @@ mod tests {
                 ".add_in(DynWinRTType.hstring()).add_out(DynWinRTType.u32_type())"
             )
         );
+
+        let mut uncounted = m;
+        uncounted.return_type = None;
+        uncounted.params[1].typ = TypeMeta::U32;
+        assert!(!build_method_sig(&uncounted).contains(".withoutFillCount()"));
+        assert!(!py_build_method_sig(&uncounted).contains(".without_fill_count()"));
+        uncounted.params[1..].rotate_left(1);
+        assert!(build_method_sig(&uncounted).ends_with(".withoutFillCount()"));
+        assert!(py_build_method_sig(&uncounted).ends_with(".without_fill_count()"));
     }
 
     #[test]

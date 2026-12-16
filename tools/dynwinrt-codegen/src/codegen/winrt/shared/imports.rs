@@ -356,8 +356,8 @@ pub(crate) fn needs_uncounted_fill(method: &MethodMeta) -> bool {
             .any(|p| p.direction == ParamDirection::OutFill)
         && method
             .params
-            .iter()
-            .any(|p| p.direction == ParamDirection::Out && matches!(p.typ, TypeMeta::U32))
+            .last()
+            .is_some_and(|p| p.direction == ParamDirection::Out && matches!(p.typ, TypeMeta::U32))
 }
 
 pub(crate) fn method_abi_output_count(method: &MethodMeta) -> usize {

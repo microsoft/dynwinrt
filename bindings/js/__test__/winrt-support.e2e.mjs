@@ -46,6 +46,7 @@ test('both entries check the actual addon against the generated contract', () =>
       'structs',
       'implementations',
       'array-release',
+      'uncounted-fill',
       'delegate-arrays',
       'delegate-structs',
       'delegates',

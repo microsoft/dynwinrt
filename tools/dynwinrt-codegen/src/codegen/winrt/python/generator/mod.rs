@@ -160,7 +160,7 @@ fn filtered_runtime_imports(
         .any(|line| line.contains("DynWinRTMethodSig()") && line.contains(").without_fill_count()"))
     {
         imports.push_str(&format!(
-            "from ._runtime import _require as _dynwinrt_require\n_dynwinrt_require({}, {}, ('uncounted-fill',))\n",
+            "from dynwinrt import _require_runtime_contract as _dynwinrt_require\n_dynwinrt_require({}, {}, ('uncounted-fill',))\n",
             crate::codegen::package::PYTHON_RUNTIME_ABI_VERSION,
             crate::codegen::package::PYTHON_RUNTIME_ABI_MAX_EXCLUSIVE,
         ));
