@@ -1220,8 +1220,13 @@ fn wrap_nullable_parameterized_return(expr: &str, wrapper: &str) -> String {
     )
 }
 
-fn unwrap_nullable_return(expr: &str) -> String {
-    format!("((v) => v.isNull() ? null : v)({})", expr)
+pub(super) fn unwrap_nullable_return(expr: &str, owned: bool) -> String {
+    let result = if owned {
+        format!("{}(v, 'Object')", lifetime_marker("trackProjectedValue"))
+    } else {
+        "v".into()
+    };
+    format!("((v) => v.isNull() ? null : {result})({expr})")
 }
 
 pub(super) fn unwrap_nullable_reference_return(
@@ -1423,7 +1428,7 @@ fn convert_return_impl(
         }
         Some(TypeMeta::Object) => {
             if context.raw_object_returns() {
-                unwrap_nullable_return(expr)
+                unwrap_nullable_return(expr, release_source)
             } else {
                 let helper = if release_source {
                     "projectOwnedObject"
@@ -1433,7 +1438,7 @@ fn convert_return_impl(
                 format!("{}({})", ref_marker(helper), expr)
             }
         }
-        Some(TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr),
+        Some(TypeMeta::Delegate { .. }) => unwrap_nullable_return(expr, release_source),
         Some(TypeMeta::Interface { name, .. }) if known_types.contains(name) => {
             let r = resolve_type_name(name, deferred);
             wrap_nullable_interface_return(expr, &r)
@@ -1453,11 +1458,11 @@ fn convert_return_impl(
                     format!("((v) => v.isNull() ? null : {r}.from(v))({expr})")
                 }
             } else {
-                unwrap_nullable_return(expr)
+                unwrap_nullable_return(expr, release_source)
             }
         }
         Some(TypeMeta::RuntimeClass { .. } | TypeMeta::Interface { .. }) => {
-            unwrap_nullable_return(expr)
+            unwrap_nullable_return(expr, release_source)
         }
         Some(TypeMeta::Array(inner)) => {
             convert_array_return(context, expr, inner, known_types, deferred, None)

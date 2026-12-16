@@ -28,9 +28,10 @@ thread_local! {
   static REGISTERED_ENVS: RefCell<HashSet<usize>> = RefCell::default();
 }
 
-pub(crate) fn clear() {
+pub(crate) fn clear() -> bool {
   // Release may reenter the binding. Never hold a TLS borrow across COM calls.
-  drop(CACHE.with(RefCell::take));
+  let cache = CACHE.with(RefCell::take);
+  !cache.entries.is_empty()
 }
 
 pub(crate) fn get(env: Env, class_name: String, iid: Option<GUID>) -> napi::Result<WinRTValue> {

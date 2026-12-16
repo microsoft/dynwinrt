@@ -2,8 +2,8 @@
 // Licensed under the MIT License.
 
 use crate::{
-  create_direct_callback_resources, invoke_direct_js_callback_catching, managed_tsfn,
-  DirectJsCallback, DynWinRTValue, WinGUID,
+  apartment_owners::ApartmentOwner, create_direct_callback_resources,
+  invoke_direct_js_callback_catching, managed_tsfn, DirectJsCallback, DynWinRTValue, WinGUID,
 };
 use napi::Env;
 use napi_derive::napi;
@@ -26,9 +26,20 @@ struct ElementFactoryCallbacks {
 
 type SharedElementFactoryCallbacks = Arc<Mutex<Option<Arc<ElementFactoryCallbacks>>>>;
 
+impl ApartmentOwner for Mutex<Option<Arc<ElementFactoryCallbacks>>> {
+  fn disconnect(&self) -> napi::Result<()> {
+    let taken = self
+      .lock()
+      .map_err(|_| napi::Error::from_reason("IElementFactory callback state is poisoned"))?
+      .take();
+    drop(taken);
+    Ok(())
+  }
+}
+
 native_class! {
   pub struct DynWinRtElementFactory {
-    value: dynwinrt::WinRTValue,
+    value: DynWinRTValue,
     callbacks: SharedElementFactoryCallbacks,
   }
 }
@@ -208,25 +219,26 @@ impl DynWinRtElementFactory {
       }
     });
 
+    crate::apartment_owners::register_shared(&callbacks);
     Ok(DynWinRtElementFactory {
-      value: dynwinrt::create_element_factory_value(get_callback, recycle_callback),
+      value: DynWinRTValue::new(dynwinrt::create_element_factory_value(
+        get_callback,
+        recycle_callback,
+      )),
       callbacks,
     })
   }
 
   #[napi]
-  pub fn to_value(&self) -> DynWinRTValue {
-    DynWinRTValue::new(self.value.clone())
+  pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
+    self
+      .value
+      .clone_checked_winrt_value()
+      .map(DynWinRTValue::new)
   }
 
   #[napi]
   pub fn release_callbacks(&self) -> napi::Result<()> {
-    let taken = self
-      .callbacks
-      .lock()
-      .map_err(|_| napi::Error::from_reason("IElementFactory callback state is poisoned"))?
-      .take();
-    drop(taken);
-    Ok(())
+    self.callbacks.disconnect()
   }
 }

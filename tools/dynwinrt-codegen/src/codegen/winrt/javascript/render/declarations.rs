@@ -1341,6 +1341,7 @@ fn render_member_dts(out: &mut String, member: &ProjectedMember) {
             SymbolKind::MapIterator {
                 key_type,
                 value_type,
+                ..
             } => {
                 out.push_str(&format!(
                     "\n    [Symbol.iterator](): IterableIterator<[{}, {}]>;\n",

@@ -1483,7 +1483,13 @@ pub(super) fn full_signature_fixture() -> Vec<u8> {
         (
             "ReadBatch",
             cell.clone(),
-            vec![("items", Type::ArrayRef(Box::new(cell)))],
+            vec![("items", Type::ArrayRef(Box::new(cell.clone())))],
+        ),
+        ("ReadMixed", cell.clone(), vec![("first", Type::Object)]),
+        (
+            "ReadOptionalCell",
+            closed("Windows.Foundation", "IReference`1", cell),
+            vec![],
         ),
     ] {
         file.MethodDef(

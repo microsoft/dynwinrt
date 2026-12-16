@@ -586,7 +586,7 @@ impl ComApartmentBinding {
   }
 }
 
-impl DynWinRTValue {
+impl super::ValueOwner {
   fn from_state(state: DynWinRTValueState) -> Self {
     Self {
       state: RefCell::new(state),
@@ -596,7 +596,7 @@ impl DynWinRTValue {
     }
   }
 
-  pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
+  fn new(value: dynwinrt::WinRTValue) -> Self {
     let inputs = com_input::winrt_has_interfaces(&value).then(com_input::InputBindings::deferred);
     let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
@@ -610,6 +610,20 @@ impl DynWinRTValue {
       async_state,
       memory_buffer_parent: None,
     })
+  }
+}
+
+impl DynWinRTValue {
+  pub(crate) fn new(value: dynwinrt::WinRTValue) -> Self {
+    Self(crate::apartment_owners::Storage::new(
+      super::ValueOwner::new(value),
+    ))
+  }
+
+  pub(crate) fn classic(value: dynwinrt::WinRTValue) -> Self {
+    Self(crate::apartment_owners::Storage::Inline(
+      super::ValueOwner::new(value),
+    ))
   }
 
   pub(crate) fn async_state_clone(
@@ -1039,7 +1053,9 @@ impl DynWinRTValue {
     raw_cleanup.run();
     drop(cleared);
   }
+}
 
+impl super::ValueOwner {
   pub(crate) fn release_value(&self) -> napi::Result<()> {
     if self.released.get() {
       return Ok(());
@@ -1088,7 +1104,9 @@ impl DynWinRTValue {
     drop(cleared);
     Ok(())
   }
+}
 
+impl DynWinRTValue {
   pub(crate) fn bind_current_com_apartment(&self) -> napi::Result<()> {
     self.bind_current_com_apartment_opt(None)
   }
@@ -1353,19 +1371,21 @@ impl DynWinRTValue {
   pub(crate) fn with_borrowed_pointer(value: dynwinrt::WinRTValue) -> Self {
     let async_state = matches!(&value, dynwinrt::WinRTValue::Async(_))
       .then(|| std::sync::Arc::new(crate::async_promise::SharedJsAsyncState::new()));
-    Self::from_state(DynWinRTValueState {
-      winrt: value,
-      storage: None,
-      com: ComValueState {
-        pointer: NativePointerState {
-          owner: None,
-          provenance: PointerProvenance::Borrowed,
+    Self(crate::apartment_owners::Storage::Inline(
+      super::ValueOwner::from_state(DynWinRTValueState {
+        winrt: value,
+        storage: None,
+        com: ComValueState {
+          pointer: NativePointerState {
+            owner: None,
+            provenance: PointerProvenance::Borrowed,
+          },
+          ..Default::default()
         },
-        ..Default::default()
-      },
-      async_state,
-      memory_buffer_parent: None,
-    })
+        async_state,
+        memory_buffer_parent: None,
+      }),
+    ))
   }
 
   pub(crate) fn with_detached_com_owner(
@@ -1410,7 +1430,7 @@ impl DynWinRTValue {
     } else {
       None
     };
-    let result = Self::new(value);
+    let result = Self::classic(value);
     {
       let mut state = result.state.borrow_mut();
       if let (Some(inputs), Some(binding)) = (&state.com.inputs, &apartment) {
@@ -1432,12 +1452,12 @@ impl DynWinRTValue {
     let result = match value {
       dynwinrt::com::Value::WinRt(value) => Self::from_com_result(value, output_kind),
       dynwinrt::com::Value::NativeStruct(value) => {
-        let result = Self::new(dynwinrt::WinRTValue::Null);
+        let result = Self::classic(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::NativeStruct(value);
         result
       }
       dynwinrt::com::Value::Buffer(value) => {
-        let result = Self::new(dynwinrt::WinRTValue::Null);
+        let result = Self::classic(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Buffer(value);
         result
       }
@@ -1452,7 +1472,7 @@ impl DynWinRTValue {
       | dynwinrt::com::Value::FormatEtc(_)
       | dynwinrt::com::Value::StgMedium(_)
       | dynwinrt::com::Value::AudioFormat(_)) => {
-        let result = Self::new(dynwinrt::WinRTValue::Null);
+        let result = Self::classic(dynwinrt::WinRTValue::Null);
         result.state.borrow_mut().com.payload = ComPayload::Automation(AutomationValue::new(value));
         result
       }
@@ -1591,7 +1611,7 @@ impl DynWinRTValue {
   }
 }
 
-impl Drop for DynWinRTValue {
+impl Drop for super::ValueOwner {
   fn drop(&mut self) {
     let state = self.state.get_mut();
     if state

@@ -196,6 +196,7 @@ pub(crate) fn invoke_direct_js_callback_catching<R>(
   }
 
   let env = direct.env;
+  let _callback = crate::initialization::SyncCallbackGuard::enter();
   let mut scope = CallbackHandleScope::open(env)?;
   let result = (|| {
     let mut function = std::ptr::null_mut();

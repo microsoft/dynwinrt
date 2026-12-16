@@ -459,7 +459,7 @@ fn query_owned_com_value(
 }
 
 fn managed_from_owned_com_value(env: Option<Env>, value: IUnknown) -> napi::Result<DynWinRTValue> {
-  let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(value));
+  let value = DynWinRTValue::classic(dynwinrt::WinRTValue::object(value));
   match env {
     Some(env) => value.bind_current_com_apartment_in(env)?,
     None => value.bind_current_com_apartment()?,

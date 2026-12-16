@@ -331,7 +331,9 @@ fn unbound_winrt_bookkeeping_allows_cross_thread_use_and_frees_on_drop() {
   let async_value = unbound_async_value();
   let object_alive = value.input_bindings().unwrap().state_alive_probe();
   let async_alive = async_value.input_bindings().unwrap().state_alive_probe();
+  let [value, async_value] = [value, async_value].map(TestTransfer);
   std::thread::spawn(move || {
+    let (value, async_value) = (value.take(), async_value.take());
     let alias = value.cast_native(&WinGUID(TEST_IID)).unwrap().unwrap();
     let array =
       DynWinRTArray::from_object_values(vec![&alias], &DynWinRTType(TABLE.interface(TEST_IID)))
@@ -422,7 +424,11 @@ fn unbound_winrt_values_first_enter_com_on_the_consumer_thread() {
     .unwrap();
     structure.set_object(0.0, &value).unwrap();
     let snapshot = structure.to_value().unwrap();
+    let values = [value, async_value, array_value, snapshot].map(TestTransfer);
+    let (array, structure) = (TestTransfer(array), TestTransfer(structure));
     std::thread::spawn(move || {
+      let [value, async_value, array_value, snapshot] = values.map(TestTransfer::take);
+      let (array, structure) = (array.take(), structure.take());
       if explicit_binding {
         value.bind_current_com_apartment().unwrap();
       }
@@ -478,7 +484,11 @@ fn com_argument_apartment_rejection_precedes_all_interface_refcount_and_qi_actio
     counts.addrefs.load(Ordering::SeqCst),
     counts.releases.load(Ordering::SeqCst),
   );
+  let values = [value, array, carrier, extracted, struct_value].map(TestTransfer);
+  let (winrt_array, structure) = (TestTransfer(winrt_array), TestTransfer(structure));
   let returned = std::thread::spawn(move || {
+    let [value, array, carrier, extracted, struct_value] = values.map(TestTransfer::take);
+    let (winrt_array, structure) = (winrt_array.take(), structure.take());
     for input in [&value, &array, &carrier, &extracted, &struct_value] {
       assert_rejected(input, "different apartment thread");
       assert!(input.to_com_value().is_err());
@@ -495,13 +505,9 @@ fn com_argument_apartment_rejection_precedes_all_interface_refcount_and_qi_actio
     )
     .is_err());
     (
-      value,
-      array,
-      carrier,
-      winrt_array,
-      extracted,
-      structure,
-      struct_value,
+      [value, array, carrier, extracted, struct_value].map(TestTransfer),
+      TestTransfer(winrt_array),
+      TestTransfer(structure),
     )
   })
   .join()
@@ -630,7 +636,7 @@ fn com_argument_guard_preserves_plain_values_and_winrt_array_construction() {
     &DynWinRTType(TABLE.interface(MF_BUFFER)),
   )
   .unwrap();
-  assert_eq!(array.0.len(), 1);
+  assert_eq!(array.len(), 1);
   assert_rejected(&array.to_value().unwrap(), "poisoned");
 }
 

@@ -64,6 +64,10 @@ thread_local! {
   static WINUI_DISPATCHER_LOOP_ENTERED: Cell<bool> = const { Cell::new(false) };
   static MANUAL_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
   static MANAGED_APARTMENT_DEPTH: Cell<usize> = const { Cell::new(0) };
+  static LEAVING: Cell<bool> = const { Cell::new(false) };
+  static SYNC_CALLBACK_DEPTH: Cell<usize> = const { Cell::new(0) };
+  static NATIVE_CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+  static APARTMENT_GENERATION: Cell<u64> = const { Cell::new(0) };
 }
 
 pub(crate) fn winui_dispatcher_loop_active() -> bool {
@@ -500,10 +504,65 @@ fn ro_init_type(apartment_type: Option<i32>) -> (windows::Win32::System::WinRT::
   }
 }
 
+pub(crate) fn managed_apartment_active() -> bool {
+  MANAGED_APARTMENT_DEPTH.get() != 0
+}
+
+pub(crate) fn apartment_generation() -> Option<u64> {
+  managed_apartment_active().then(|| APARTMENT_GENERATION.get())
+}
+
+pub(crate) struct NativeCallGuard;
+
+impl NativeCallGuard {
+  pub(crate) fn enter() -> Self {
+    NATIVE_CALL_DEPTH.set(NATIVE_CALL_DEPTH.get() + 1);
+    Self
+  }
+}
+
+impl Drop for NativeCallGuard {
+  fn drop(&mut self) {
+    NATIVE_CALL_DEPTH.set(NATIVE_CALL_DEPTH.get() - 1);
+  }
+}
+
+pub(crate) struct SyncCallbackGuard;
+
+impl SyncCallbackGuard {
+  pub(crate) fn enter() -> Self {
+    SYNC_CALLBACK_DEPTH.set(SYNC_CALLBACK_DEPTH.get() + 1);
+    Self
+  }
+}
+
+impl Drop for SyncCallbackGuard {
+  fn drop(&mut self) {
+    SYNC_CALLBACK_DEPTH.set(SYNC_CALLBACK_DEPTH.get() - 1);
+  }
+}
+
+struct LeaveGuard;
+impl Drop for LeaveGuard {
+  fn drop(&mut self) {
+    LEAVING.set(false);
+  }
+}
+
+fn ensure_not_leaving() -> napi::Result<()> {
+  if LEAVING.get() {
+    return Err(napi::Error::from_reason(
+      "WinRT apartment teardown cannot be reentered",
+    ));
+  }
+  Ok(())
+}
+
 fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Result<i32> {
   use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
   use windows::Win32::System::WinRT::RoInitialize;
 
+  ensure_not_leaving()?;
   let (init_type, normalized) = ro_init_type(apartment_type);
   // Both S_OK and S_FALSE (same apartment model already initialized, e.g. Electron STA
   // or repeated roInitialize(1)) return Ok(()) and increment the thread's COM init count.
@@ -526,6 +585,9 @@ fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Resul
       env, &error, message,
     ));
   }
+  if !managed_apartment_active() {
+    APARTMENT_GENERATION.set(APARTMENT_GENERATION.get().wrapping_add(1));
+  }
   MANAGED_APARTMENT_DEPTH.with(|depth| depth.set(depth.get() + 1));
   Ok(normalized)
 }
@@ -533,6 +595,9 @@ fn enter_managed_apartment(env: Env, apartment_type: Option<i32>) -> napi::Resul
 fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
   use windows::Win32::System::WinRT::RoUninitialize;
 
+  ensure_not_leaving()?;
+  LEAVING.set(true);
+  let _guard = LeaveGuard;
   if dynwinrt::com::borrowed::callbacks_suppressed() {
     return Err(napi::Error::from_reason(format!(
       "{operation} cannot run during a native borrowed-copy transaction"
@@ -545,28 +610,42 @@ fn leave_managed_apartment(operation: &str) -> napi::Result<()> {
     ));
   }
   if depth == 1 {
-    // Synchronously poll any retained unobservable cancelled ops and release
-    // terminal retained COM references on this apartment thread BEFORE checking
-    // the pending-cancel teardown guard.
-    crate::async_promise::prune_retained_cancelled_for_current_thread();
-    if crate::async_promise::has_unsettled_cancelled_ops_for_thread(std::thread::current().id()) {
+    if SYNC_CALLBACK_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread is still winding down; await waitTerminal() and retry"
+        "{operation} cannot leave the WinRT apartment during a synchronous native callback"
       )));
     }
-    // Close the TOCTOU window where an operation settles between the first
-    // prune and the unsettled check: prune again and fail closed if any
-    // retained COM reference still remains on this apartment thread.
-    crate::async_promise::prune_retained_cancelled_for_current_thread();
-    if crate::async_promise::has_retained_cancelled_ops_for_current_thread() {
+    if NATIVE_CALL_DEPTH.get() != 0 {
       return Err(napi::Error::from_reason(format!(
-        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread still holds an unreleased COM reference; await waitTerminal() and retry"
+        "{operation} cannot leave the WinRT apartment during an active native call"
       )));
     }
-    crate::value::clear_activation_factory_cache_for_current_thread();
+    crate::apartment_owners::drain(operation)?;
   }
   MANAGED_APARTMENT_DEPTH.with(|state| state.set(depth - 1));
   unsafe { RoUninitialize() };
+  Ok(())
+}
+
+pub(crate) fn check_cancelled_operations(operation: &str) -> napi::Result<()> {
+  // Synchronously poll any retained unobservable cancelled ops and release
+  // terminal retained COM references on this apartment thread BEFORE checking
+  // the pending-cancel teardown guard.
+  crate::async_promise::prune_retained_cancelled_for_current_thread();
+  if crate::async_promise::has_unsettled_cancelled_ops_for_thread(std::thread::current().id()) {
+    return Err(napi::Error::from_reason(format!(
+        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread is still winding down; await waitTerminal() and retry"
+      )));
+  }
+  // Close the TOCTOU window where an operation settles between the first
+  // prune and the unsettled check: prune again and fail closed if any
+  // retained COM reference still remains on this apartment thread.
+  crate::async_promise::prune_retained_cancelled_for_current_thread();
+  if crate::async_promise::has_retained_cancelled_ops_for_current_thread() {
+    return Err(napi::Error::from_reason(format!(
+        "Cannot leave the WinRT apartment via {operation} while a cancelled WinRT async operation on this thread still holds an unreleased COM reference; await waitTerminal() and retry"
+      )));
+  }
   Ok(())
 }
 
@@ -607,7 +686,7 @@ native_class! {
   /// thread to balance `RoInitialize` with `RoUninitialize`.
   pub struct DynWinRtApartment {
     apartment_type: i32,
-    active: bool,
+    active: Cell<bool>,
     owner_thread: ThreadId,
   }
 }
@@ -621,22 +700,22 @@ impl DynWinRtApartment {
 
   #[napi(getter)]
   pub fn disposed(&self) -> bool {
-    !self.active
+    !self.active.get()
   }
 
   /// Uninitialize this apartment lease on its owning thread. Idempotent once disposed.
   #[napi]
-  pub fn dispose(&mut self) -> napi::Result<()> {
+  pub fn dispose(&self) -> napi::Result<()> {
     if std::thread::current().id() != self.owner_thread {
       return Err(napi::Error::from_reason(
         "DynWinRtApartment.dispose() must run on the OS thread where enterRoApartment() was called",
       ));
     }
-    if !self.active {
+    if !self.active.get() {
       return Ok(());
     }
     leave_managed_apartment("DynWinRtApartment.dispose()")?;
-    self.active = false;
+    self.active.set(false);
     Ok(())
   }
 }
@@ -717,10 +796,10 @@ pub fn enter_ro_apartment<'env>(
   let normalized = enter_managed_apartment(*env, apartment_type)?;
   let apartment = DynWinRtApartment {
     apartment_type: normalized,
-    active: true,
+    active: Cell::new(true),
     owner_thread: std::thread::current().id(),
   };
-  let mut instance = match apartment.into_instance(env) {
+  let instance = match apartment.into_instance(env) {
     Ok(instance) => instance,
     Err(error) => {
       let _ = leave_managed_apartment("enterRoApartment()");
