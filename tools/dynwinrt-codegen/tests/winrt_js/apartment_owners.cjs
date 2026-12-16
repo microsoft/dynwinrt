@@ -67,6 +67,36 @@ async function main() {
       const handler = delegate.toValue();
       const caller = rt.DynWinRtDelegateMethod.create(delegateIid, signature);
       const keys = [V.hstring('a'), V.hstring('b')];
+
+      // A getter in the first argument can resize the second before it is read.
+      const required = [rt.WinGuid.parse('96369f54-8eb6-48f0-abce-c1b211e627c3')];
+      const dependent = rt.DynWinRtInterfacePlan.create('Tests.IPair', type, [{
+        name: 'Pair', vtableIndex: 6, get signature() {
+          required.unshift(rt.WinGuid.parse('00000000-0000-0000-c000-000000000046'));
+          return signature;
+        },
+      }], required);
+      assert.throws(() => rt.DynWinRtImplementation.create([dependent], () => []), /requires.*separate/i);
+
+      const values = [v];
+      const mapKeys = [keys[0]];
+      Object.defineProperty(mapKeys, 0, { get() { values.unshift(target); return keys[0]; } });
+      assert.throws(() => V.createMap(mapKeys, values, T.hstring(), T.object()), /same length/);
+
+      const numbers = [1];
+      const names = ['One'];
+      Object.defineProperty(names, 0, { get() { numbers.push(2); return 'One'; } });
+      assert.throws(() => T.enumType('Tests.Resized', names, numbers), /equally sized/);
+
+      const overrides = [];
+      const args = [v];
+      Object.defineProperty(args, 0, { get() {
+        overrides.push({ plan, overriddenSlots: [6] });
+        return v;
+      } });
+      assert.throws(() => method.invokeComposed(target, args, 0, 0, 1, false, overrides, null),
+        /requires a synchronous override callback/);
+
       for (const [sample, convert, validationError] of [
         [v, items => rt.DynWinRtArray.fromObjectValues(items, T.object())],
         ['text', items => rt.DynWinRtArray.fromStringValues(items)],

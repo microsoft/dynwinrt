@@ -14,9 +14,14 @@ use std::{
 };
 use windows::core::HSTRING;
 
-// Array captures the length without running element getters. Expand only
-// after entering the native call, using napi-rs's normal type-tag checks.
+// napi-rs caches all argument lengths before entering the native call. Earlier
+// getters can resize a later array, so snapshot its length when its turn starts.
+fn current_array(array: Array<'_>) -> napi::Result<Array<'_>> {
+  Array::from_unknown(array.to_unknown())
+}
+
 pub(crate) fn read_values<'env>(array: Array<'env>) -> napi::Result<Vec<&'env DynWinRTValue>> {
+  let array = current_array(array)?;
   (0..array.len())
     .map(|i| {
       array
@@ -27,6 +32,7 @@ pub(crate) fn read_values<'env>(array: Array<'env>) -> napi::Result<Vec<&'env Dy
 }
 
 pub(crate) fn read_items<T: FromNapiValue>(array: Array<'_>) -> napi::Result<Vec<T>> {
+  let array = current_array(array)?;
   (0..array.len())
     .map(|i| {
       array
