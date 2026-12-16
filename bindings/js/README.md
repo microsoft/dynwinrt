@@ -93,6 +93,20 @@ apartment model throws an error with `error.hresult === (0x80010106 | 0)`
 (returns an explicitly disposable `DynWinRtApartment` supporting `dispose()`
 and `[Symbol.dispose]()` for `using`; disposal is explicit rather than GC-driven).
 
+Leaving the **last** explicit WinRT lease on a thread (`dispose()` or
+`roUninitialize()`) disconnects remaining WinRT implementations and composition
+overrides, then releases outstanding WinRT handles created in that apartment
+before calling `RoUninitialize()`. This includes unscoped handles and callback
+arguments. Nested leases share this lifetime. Handles do not become usable
+again when you re-enter. The registry is weak: it does not prevent earlier GC
+or replace explicit event unsubscription, `close()`, or lifetime scopes.
+Implicit MTA calls and separate Classic COM leases are unaffected.
+
+Final teardown throws and leaves the lease active during a native borrow,
+an active `withByteView` lease, or a cancelled async operation that still
+holds native resources. Retry after the callback or byte view finishes, or
+after `waitTerminal()` for a cancelled operation.
+
 Synchronous and asynchronous WinRT failures preserve their `.message` and attach
 numeric `.hresult` (signed 32-bit Windows `HRESULT`, e.g. `0x80004002 | 0` for
 `E_NOINTERFACE`) and string `.code` (`'GenericFailure'`, or `'ERR_WINRT_CANCELED'`

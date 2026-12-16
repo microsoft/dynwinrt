@@ -207,6 +207,14 @@ snapshots preserve the existing shared identity slots and independent native
 references. Wrong-thread and post-WinUI teardown handling, native-output adoption,
 retryable explicit cleanup and Automation destruction remain COM-local.
 
+An explicit WinRT apartment keeps weak references to thread-local native
+owners, not JS objects. The last lease checks borrows and byte-view slots,
+checks cancelled operations, clears factories, disconnects callback owners
+and drains payloads in reverse registration order. Cleanup repeats for new
+owners created by reentrant releases. Queued delegate and progress callbacks
+carry core values; the JS thread constructs and registers their wrappers.
+Classic COM constructors bypass this registry even when both leases coexist.
+
 Win32 byte/string pointers use `win32_storage::PointerStorage` directly, without
 a WinRT/COM value carrier. `RetainedNativePointer` distinguishes that storage
 from an explicitly managed COM input. Win32 resource ownership, aggregate field
@@ -221,7 +229,7 @@ call plans retain their existing `Arc` ownership and synchronization.
 
 | Modules | Responsibility |
 |---|---|
-| `initialization.rs` | Existing WinAppSDK initialization and thread-local WinUI loop state. |
+| `initialization.rs`, `apartment_owners.rs` | Explicit WinRT lease depth and native owner teardown, WinAppSDK initialization and thread-local WinUI loop state. |
 | `winrt_types.rs`, `winrt_methods.rs` | The single lazy metadata table, type/signature wrappers, method invocation and fast getters. |
 | `value.rs`, `winrt_array.rs`, `winrt_struct.rs`, `property_value.rs` | Existing WinRT value, container and explicit property-value conversions. |
 | `com_value.rs`, `com_input.rs` | COM carrier state, ownership and apartment/input lifetime checks. |

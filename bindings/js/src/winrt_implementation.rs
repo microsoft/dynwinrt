@@ -50,6 +50,26 @@ struct ImplementationState {
   native: RefCell<WinRtImplementation>,
 }
 
+impl crate::apartment_owners::ApartmentOwner for ImplementationState {
+  fn check(&self) -> napi::Result<()> {
+    self
+      .native
+      .try_borrow_mut()
+      .map(drop)
+      .map_err(|_| napi::Error::from_reason("Active WinRT implementation borrow"))
+  }
+
+  fn disconnect(&self) -> napi::Result<()> {
+    self
+      .native
+      .borrow_mut()
+      .dispose()
+      .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+    forget_implementation(self.env_key, self.id);
+    Ok(())
+  }
+}
+
 fn environment(env: Env) -> napi::Result<Rc<Environment>> {
   let key = env.raw() as usize;
   if let Some(environment) = ENVIRONMENTS.with(|entries| entries.borrow().get(&key).cloned()) {
@@ -267,6 +287,7 @@ impl DynWinRtImplementation {
       id,
       native: RefCell::new(native),
     });
+    crate::apartment_owners::register(&state);
     environment
       .implementations
       .borrow_mut()

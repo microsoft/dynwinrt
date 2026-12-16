@@ -159,6 +159,17 @@ struct LeaseSlot<L> {
   is_agile: bool,
 }
 
+impl<L> crate::apartment_owners::ApartmentOwner for LeaseSlot<L> {
+  fn check(&self) -> napi::Result<()> {
+    if self.lease.borrow().is_some() {
+      return Err(napi::Error::from_reason(
+        "Cannot leave the WinRT apartment with an active byte view",
+      ));
+    }
+    Ok(())
+  }
+}
+
 unsafe extern "C" fn finalize_lease<L: ByteLease>(
   _env: sys::napi_env,
   _finalize_data: *mut c_void,
@@ -304,14 +315,23 @@ fn invoke_with_view(
 ///   buffers (e.g. Electron V8 sandbox `napi_no_external_buffers_allowed`).
 pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
   env: Env,
-  mut lease: L,
+  lease: L,
   callback: Unknown<'env>,
   label: &str,
 ) -> napi::Result<Unknown<'env>> {
   let raw_env = env.raw();
+  let slot = Rc::new(LeaseSlot {
+    is_agile: lease.is_agile(),
+    lease: RefCell::new(Some(lease)),
+    finalized: Cell::new(false),
+    creating: Cell::new(false),
+  });
+  // Track the lease itself, not the source handle: a transferred backing
+  // store can retain the lease even after release() or callback return.
+  crate::apartment_owners::register(&slot);
   check_callback(raw_env, &callback, label)?;
 
-  let len = lease.len();
+  let len = slot.lease.borrow().as_ref().unwrap().len();
   validate_byte_view_len(len, label)?;
 
   if len == 0 {
@@ -331,7 +351,7 @@ pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
       let _ = detach_arraybuffer(raw_env, ab);
       None
     };
-    drop(lease);
+    drop(slot.lease.take());
     return finish_invocation(
       raw_env,
       call_status,
@@ -342,15 +362,11 @@ pub(crate) fn with_scoped_byte_view<'env, L: ByteLease>(
     );
   }
 
-  let is_agile = lease.is_agile();
-  let sandbox_hint = lease.sandbox_fallback_hint();
-  let data_ptr = lease.as_mut_ptr();
-  let slot = Rc::new(LeaseSlot {
-    lease: RefCell::new(Some(lease)),
-    finalized: Cell::new(false),
-    creating: Cell::new(false),
-    is_agile,
-  });
+  let (sandbox_hint, data_ptr) = {
+    let mut borrow = slot.lease.borrow_mut();
+    let lease = borrow.as_mut().unwrap();
+    (lease.sandbox_fallback_hint(), lease.as_mut_ptr())
+  };
 
   let mut ab = ptr::null_mut();
   let create_status = create_external_ab_with(&slot, |finalize_cb, hint| unsafe {

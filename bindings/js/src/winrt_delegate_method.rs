@@ -123,14 +123,16 @@ impl DynWinRtDelegateMethod {
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
     require_instance::<DynWinRTValue>(&value, "DynWinRtValue")?;
-    let target = unsafe {
+    unsafe {
       crate::native_class_ref::with_ref::<DynWinRTValue, _>(
         value.value().env,
         value.raw(),
-        |value| value.clone_checked_winrt_value(),
+        |value| {
+          let target = value.borrow_checked_winrt_value()?;
+          let args = self.arguments(args)?;
+          self.invoke_native(env, target.clone(), &args)
+        },
       )
-    }?;
-    let args = self.arguments(args)?;
-    self.invoke_native(env, target, &args)
+    }
   }
 }

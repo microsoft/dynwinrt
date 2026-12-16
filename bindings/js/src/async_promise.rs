@@ -224,7 +224,7 @@ pub(crate) struct SharedJsAsyncState {
   force_canceled: AtomicBool,
   progress_active: Arc<AtomicBool>,
   progress_in_flight: Arc<InFlightCounter>,
-  progress_target: Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>>,
+  progress_target: Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<dynwinrt::WinRTValue>>>>,
   progress_registered: AtomicBool,
   waiters: Arc<Mutex<WaiterTable>>,
   owner_dispatcher: Arc<Mutex<Option<Weak<EnvAsyncDispatcher>>>>,
@@ -306,7 +306,7 @@ impl SharedJsAsyncState {
 
   pub(crate) fn progress_target(
     &self,
-  ) -> &Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<DynWinRTValue>>>> {
+  ) -> &Arc<Mutex<Option<crate::managed_tsfn::ManagedTsfn<dynwinrt::WinRTValue>>>> {
     &self.progress_target
   }
 

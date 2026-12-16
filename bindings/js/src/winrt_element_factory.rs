@@ -28,7 +28,7 @@ type SharedElementFactoryCallbacks = Arc<Mutex<Option<Arc<ElementFactoryCallback
 
 native_class! {
   pub struct DynWinRtElementFactory {
-    value: dynwinrt::WinRTValue,
+    value: DynWinRTValue,
     callbacks: SharedElementFactoryCallbacks,
   }
 }
@@ -209,14 +209,20 @@ impl DynWinRtElementFactory {
     });
 
     Ok(DynWinRtElementFactory {
-      value: dynwinrt::create_element_factory_value(get_callback, recycle_callback),
+      value: DynWinRTValue::new(dynwinrt::create_element_factory_value(
+        get_callback,
+        recycle_callback,
+      )),
       callbacks,
     })
   }
 
   #[napi]
-  pub fn to_value(&self) -> DynWinRTValue {
-    DynWinRTValue::new(self.value.clone())
+  pub fn to_value(&self) -> napi::Result<DynWinRTValue> {
+    self
+      .value
+      .clone_checked_winrt_value()
+      .map(DynWinRTValue::new)
   }
 
   #[napi]

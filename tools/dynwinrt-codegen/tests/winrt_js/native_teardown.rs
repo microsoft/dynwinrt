@@ -55,6 +55,11 @@ fn projected_handles_release_before_apartment_teardown() {
     link_runtime(&runtime, &root.join("node_modules/@microsoft/dynwinrt"));
     link_runtime(&runtime, &root.join("node_modules/custom-runtime"));
     fs::write(
+        root.join("owners.cjs"),
+        include_str!("apartment_owners.cjs"),
+    )
+    .unwrap();
+    fs::write(
         root.join("test.cjs"),
         include_str!("projection_lifetime.cjs"),
     )
@@ -96,6 +101,34 @@ fn projected_handles_release_before_apartment_teardown() {
             let output = cmd.output().expect("generate projection lifetime fixture");
             assert!(output.status.success(), "codegen failed: {output:?}");
             for mode in ["0", "1"] {
+                if kind == "packaged" {
+                    for scenario in [
+                        "values",
+                        "events",
+                        "unbox",
+                        "containers",
+                        "guards",
+                        "mixed",
+                        "gc",
+                    ] {
+                        for host in ["main", "worker"] {
+                            let mut node = Command::new("node");
+                            if host == "main" || scenario == "gc" {
+                                node.arg("--expose-gc");
+                            }
+                            let result = node
+                                .current_dir(root)
+                                .args(["owners.cjs", &directory, mode, scenario, host])
+                                .output()
+                                .unwrap();
+                            assert_eq!(
+                                result.status.code(),
+                                Some(0),
+                                "{scenario}({mode}, {directory}, {host}): {result:?}"
+                            );
+                        }
+                    }
+                }
                 for scenario in [
                     "object",
                     "close",

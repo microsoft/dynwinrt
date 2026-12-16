@@ -93,4 +93,20 @@ if (typeof native.TestSlowCancelResource === 'function') {
   op.release()
 }
 
+if (typeof native.winrtImplementationTestInvokeAsyncHandlerForeign === 'function') {
+  const apt = runtime.enterRoApartment(1)
+  const iid = runtime.WinGuid.parse('a4ed5c81-76c9-40bd-8be6-b1d90fb20ae7')
+  const status = await new Promise((resolve) => {
+    const delegate = runtime.DynWinRtDelegate.create(
+      iid,
+      [runtime.DynWinRtType.object(), runtime.DynWinRtType.i32()],
+      (_sender, value) => resolve(value),
+    )
+    native.winrtImplementationTestInvokeAsyncHandlerForeign(delegate.toValue(), iid, 1)
+  })
+  assert.equal(status.toNumber(), 1)
+  apt.dispose()
+  assert.equal(status.isNull(), true)
+}
+
 console.log('ro-apartment-ok')

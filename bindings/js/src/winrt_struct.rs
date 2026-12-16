@@ -1,47 +1,71 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use crate::apartment_owners::{ApartmentOwner, Storage};
 use crate::{com_input, js_numbers::*, utf16::JsHString, DynWinRTType, DynWinRTValue, WinGUID};
 use napi::bindgen_prelude::{BigInt, Either};
 use napi_derive::napi;
-use std::mem;
+use std::{
+  cell::{Ref, RefCell, RefMut},
+  mem,
+};
 
 native_class! {
-  pub struct DynWinRTStruct(
-    pub(crate) Option<dynwinrt::ValueTypeData>,
-    pub(crate) Vec<Option<com_input::InputBindings>>,
-  );
+  pub struct DynWinRTStruct(Storage<StructOwner>);
 }
-unsafe impl Send for DynWinRTStruct {}
-unsafe impl Sync for DynWinRTStruct {}
+
+struct StructOwner {
+  data: RefCell<Option<dynwinrt::ValueTypeData>>,
+  fields: RefCell<Vec<Option<com_input::InputBindings>>>,
+}
+
+impl ApartmentOwner for StructOwner {
+  fn check(&self) -> napi::Result<()> {
+    self
+      .data
+      .try_borrow_mut()
+      .map_err(|_| napi::Error::from_reason("Active WinRT struct borrow"))?;
+    for input in self.fields.borrow().iter().flatten() {
+      input.ensure_owner()?;
+    }
+    Ok(())
+  }
+  fn release(&self) -> napi::Result<()> {
+    let data = self.data.take();
+    let fields = self.fields.take();
+    drop((data, fields));
+    Ok(())
+  }
+}
 
 impl DynWinRTStruct {
   pub(crate) fn from_data(
     data: dynwinrt::ValueTypeData,
     inputs: Option<&com_input::InputBindings>,
   ) -> Self {
-    let fields = (0..data.type_handle().field_count())
+    let typ = data.type_handle().clone();
+    let fields = (0..typ.field_count())
       .map(|index| inputs.map(|inputs| inputs.element_bookkeeping(index)))
       .collect();
-    Self(Some(data), fields)
+    let owner = StructOwner {
+      data: RefCell::new(Some(data)),
+      fields: RefCell::new(fields),
+    };
+    Self(Storage::container(owner, &typ))
   }
 
-  fn data(&self) -> napi::Result<&dynwinrt::ValueTypeData> {
-    self
-      .0
-      .as_ref()
-      .ok_or_else(|| napi::Error::from_reason("DynWinRtStruct has been released"))
+  fn data(&self) -> napi::Result<Ref<'_, dynwinrt::ValueTypeData>> {
+    Ref::filter_map(self.0.data.borrow(), Option::as_ref)
+      .map_err(|_| napi::Error::from_reason("DynWinRtStruct has been released"))
   }
 
-  fn data_mut(&mut self) -> napi::Result<&mut dynwinrt::ValueTypeData> {
-    self
-      .0
-      .as_mut()
-      .ok_or_else(|| napi::Error::from_reason("DynWinRtStruct has been released"))
+  fn data_mut(&mut self) -> napi::Result<RefMut<'_, dynwinrt::ValueTypeData>> {
+    RefMut::filter_map(self.0.data.borrow_mut(), Option::as_mut)
+      .map_err(|_| napi::Error::from_reason("DynWinRtStruct has been released"))
   }
 
   fn ensure_existing_com_apartment(&self) -> napi::Result<()> {
-    for input in self.1.iter().flatten() {
+    for input in self.0.fields.borrow().iter().flatten() {
       if input.is_apartment_bound() {
         input.ensure_owner()?;
       }
@@ -76,16 +100,17 @@ impl DynWinRTStruct {
   }
 }
 
-impl Drop for DynWinRTStruct {
+impl Drop for StructOwner {
   fn drop(&mut self) {
-    if self.0.is_some()
+    if self.data.get_mut().is_some()
       && self
-        .1
+        .fields
+        .get_mut()
         .iter()
         .flatten()
         .any(|input| input.is_apartment_bound() && !input.is_owner())
     {
-      mem::forget(self.0.take());
+      mem::forget(self.data.take());
     }
   }
 }
@@ -106,15 +131,13 @@ impl DynWinRTStruct {
 
   #[napi]
   pub fn is_released(&self) -> bool {
-    self.0.is_none()
+    self.0.data.borrow().is_none()
   }
 
   #[napi]
   pub fn release(&mut self) -> napi::Result<()> {
     self.ensure_existing_com_apartment()?;
-    self.0 = None;
-    self.1.clear();
-    Ok(())
+    self.0.release()
   }
 
   #[napi]
@@ -336,7 +359,7 @@ impl DynWinRTStruct {
     })?;
     Ok(DynWinRTStruct::from_data(
       self.data()?.get_field_struct(index),
-      self.1[index].as_ref(),
+      self.0.fields.borrow()[index].as_ref(),
     ))
   }
 
@@ -354,9 +377,9 @@ impl DynWinRTStruct {
         "setStruct: field {index} requires {expected:?}, found {actual:?}",
       )));
     }
-    let inputs = com_input::InputBindings::fields(&value.1);
-    self.data_mut()?.set_field_struct(index, nested);
-    self.1[index] = Some(inputs);
+    let inputs = com_input::InputBindings::fields(&value.0.fields.borrow());
+    self.data_mut()?.set_field_struct(index, &nested);
+    self.0.fields.borrow_mut()[index] = Some(inputs);
     Ok(())
   }
 
@@ -372,7 +395,7 @@ impl DynWinRTStruct {
     {
       Some(object) => {
         let value = DynWinRTValue::new(dynwinrt::WinRTValue::object(object));
-        if let Some(inputs) = &self.1[index] {
+        if let Some(inputs) = &self.0.fields.borrow()[index] {
           value.set_input_bindings(Some(inputs.copy_bookkeeping()));
         }
         Ok(value)
@@ -399,7 +422,7 @@ impl DynWinRTStruct {
       .data_mut()?
       .set_field_object(index, object.as_ref())
       .map_err(|error| napi::Error::from_reason(error.message()))?;
-    self.1[index] = Some(inputs.element_bookkeeping(0));
+    self.0.fields.borrow_mut()[index] = Some(inputs.element_bookkeeping(0));
     Ok(())
   }
 
@@ -409,7 +432,9 @@ impl DynWinRTStruct {
     self.ensure_existing_com_apartment()?;
     let value = DynWinRTValue::new(dynwinrt::WinRTValue::Struct(self.data()?.clone()));
     if value.has_input_bindings() {
-      value.set_input_bindings(Some(com_input::InputBindings::fields(&self.1)));
+      value.set_input_bindings(Some(com_input::InputBindings::fields(
+        &self.0.fields.borrow(),
+      )));
     }
     Ok(value)
   }

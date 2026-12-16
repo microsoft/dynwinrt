@@ -74,23 +74,44 @@ pub(crate) struct DynWinRTValueState {
 }
 
 native_class! {
-  pub struct DynWinRTValue {
-    pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
-    // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
-    // marks logical release without ever calling `state.borrow_mut()`.
-    pub(crate) released: std::cell::Cell<bool>,
-    pub(crate) active_borrows: std::cell::Cell<u32>,
-    pub(crate) deferred_release: std::cell::Cell<bool>,
+  pub struct DynWinRTValue(pub(crate) crate::apartment_owners::Storage<ValueOwner>);
+}
+
+pub struct ValueOwner {
+  pub(crate) state: std::cell::RefCell<DynWinRTValueState>,
+  // Kept outside `RefCell` so reentrant `release()` while `active_borrows > 0`
+  // marks logical release without ever calling `state.borrow_mut()`.
+  pub(crate) released: std::cell::Cell<bool>,
+  pub(crate) active_borrows: std::cell::Cell<u32>,
+  pub(crate) deferred_release: std::cell::Cell<bool>,
+}
+
+impl std::ops::Deref for DynWinRTValue {
+  type Target = ValueOwner;
+  fn deref(&self) -> &ValueOwner {
+    &self.0
   }
 }
-// Unbound WinRT values may be constructed on native callback threads (for
-// example ManagedTsfn) and moved to the owning JS Env thread before wrapping.
-// Once wrapped as a JS object, all N-API calls run on that single JS Env
-// thread; interior mutability avoids aliasing `&mut DynWinRTValue` across
-// synchronous JS reentrancy while owner checks protect apartment-local Rc
-// state and foreign destruction leaks only bound state and its native owners.
-unsafe impl Send for DynWinRTValue {}
-unsafe impl Sync for DynWinRTValue {}
+
+impl crate::apartment_owners::ApartmentOwner for ValueOwner {
+  fn check(&self) -> napi::Result<()> {
+    if self.active_borrows.get() != 0 || self.state.try_borrow_mut().is_err() {
+      return Err(napi::Error::from_reason(
+        "Cannot leave the WinRT apartment during an active native borrow",
+      ));
+    }
+    self.state.borrow().ensure_existing_com_apartment()
+  }
+
+  fn release(&self) -> napi::Result<()> {
+    self.release_value()?;
+    // Explicit release keeps waitTerminal() available. At final apartment
+    // teardown the completion state must not survive in the V8 wrapper.
+    let state = self.state.borrow_mut().async_state.take();
+    drop(state);
+    Ok(())
+  }
+}
 
 /// Pins `DynWinRTValue`'s `state` against physical mutation or drop while
 /// `active_borrows > 0`, without holding a `RefCell` borrow across COM calls
@@ -501,6 +522,19 @@ impl DynWinRTValue {
     Ok(dynwinrt::copy_from_ibuffer(&checked))
   }
 
+  fn wrap_cast(&self, value: dynwinrt::WinRTValue) -> Self {
+    let result = if matches!(self.0, crate::apartment_owners::Storage::Inline(_))
+      && self.com_binding().is_some()
+    {
+      Self::classic(value)
+    } else {
+      Self::new(value)
+    };
+    result.copy_com_bookkeeping_from(self);
+    result.set_memory_buffer_parent(self.memory_buffer_parent());
+    result
+  }
+
   pub(crate) fn cast_native(
     &self,
     iid: &WinGUID,
@@ -522,12 +556,7 @@ impl DynWinRTValue {
       }
       other => other.cast(&iid.0),
     };
-    Ok(casted.map(|result| {
-      let result = DynWinRTValue::new(result);
-      result.copy_com_bookkeeping_from(self);
-      result.set_memory_buffer_parent(self.memory_buffer_parent());
-      result
-    }))
+    Ok(casted.map(|result| self.wrap_cast(result)))
   }
 
   pub(crate) fn cast_base_native(
@@ -540,10 +569,7 @@ impl DynWinRTValue {
     Ok(dynwinrt::query_base_interface(&object, &iid.0).map(|base| {
       // Aggregated inner base pointers must remain unverified (`GUID::zeroed()`,
       // `is_inspectable: false`) so passing them to parameters delegates QI to outer.
-      let result = DynWinRTValue::new(dynwinrt::WinRTValue::object(base));
-      result.copy_com_bookkeeping_from(self);
-      result.set_memory_buffer_parent(self.memory_buffer_parent());
-      result
+      self.wrap_cast(dynwinrt::WinRTValue::object(base))
     }))
   }
 
@@ -977,8 +1003,9 @@ impl DynWinRTValue {
       1024,
       true,
       "WinRT progress",
-      |value: DynWinRTValue, env| {
-        unsafe { DynWinRTValue::to_napi_value(env, value) }.map(|value| vec![value])
+      |value: dynwinrt::WinRTValue, env| {
+        unsafe { DynWinRTValue::to_napi_value(env, DynWinRTValue::new(value)) }
+          .map(|value| vec![value])
       },
       None,
     )?;
@@ -1007,7 +1034,7 @@ impl DynWinRTValue {
           let Some(tsfn) = tsfn else {
             return windows::core::HRESULT(0);
           };
-          let status = tsfn.call(DynWinRTValue::new(val));
+          let status = tsfn.call(val);
           if status == napi::Status::Ok {
             windows::core::HRESULT(0)
           } else {
@@ -1110,6 +1137,7 @@ impl DynWinRTValue {
     #[napi(ts_arg_type = "DynWinRtMethodSig")] signature: Unknown<'_>,
     #[napi(ts_arg_type = "(DynWinRtValue | readonly DynWinRtValue[])[]")] args: Vec<Unknown<'_>>,
   ) -> napi::Result<Vec<DynWinRTValue>> {
+    let _guard = self.acquire_borrow_guard()?;
     let target = self.clone_checked_winrt_value()?;
     winrt_delegate_method::invoke_delegate_value(env, target, iid, signature, args)
   }
@@ -1257,7 +1285,7 @@ impl DynWinRTValue {
   #[napi]
   pub fn as_array(&self) -> napi::Result<DynWinRTArray> {
     let data = self.checked_array_data()?;
-    Ok(DynWinRTArray(data, self.copy_input_bindings()))
+    Ok(DynWinRTArray::with_inputs(data, self.copy_input_bindings()))
   }
 
   #[napi]
