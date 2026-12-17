@@ -12,7 +12,7 @@ The application samples below use generated bindings and the
 | [`electron-smtc`](electron-smtc/)                             | Electron system media controls and GSMTC loopback            |
 | [`electron-aion-chat`](electron-aion-chat/) | Local Aion streaming chat in Electron; requires Snapdragon ARM64, QNN, and the Aion preview framework |
 | [`interface-implementation`](interface-implementation/) | Standalone JavaScript-backed WinRT interfaces, native IBackgroundTask calls, and multi-interface lifetime |
-| [`win32`](win32/) | Generated Win32 DLL exports, `Apis` constants, typed `SYSTEMTIME` POD fields, Registry cleanup, DPAPI, piped child process stdout, `FreeWith` known folder paths, and IOCP async file I/O |
+| [`win32`](win32/) | Generated Win32 DLL exports, `Apis` constants, typed `SYSTEMTIME` POD fields, Registry cleanup, DPAPI, piped child process stdout, `FreeWith` known folder paths, IOCP async file I/O, and tray icon events |
 | [`ocr`](ocr/) | Windows AI TextRecognizer OCR, generated bindings, interactive picker or `--image`, and private WinApp CLI identity |
 
 For metadata, apartment, WinAppSDK bootstrap, architecture, or contract errors,

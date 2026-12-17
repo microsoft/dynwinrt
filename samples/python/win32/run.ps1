@@ -1,7 +1,14 @@
 #!/usr/bin/env pwsh
 
+[CmdletBinding(DefaultParameterSetName = "Default", PositionalBinding = $false)]
 param(
-    [string]$Python = "python"
+    [Parameter(ParameterSetName = "Default", Position = 0)]
+    [Parameter(ParameterSetName = "Selected")]
+    [string]$Python = "python",
+    [Parameter(ParameterSetName = "Selected")]
+    [ValidateSet("app", "tray")][string]$Sample = "app",
+    [Parameter(ParameterSetName = "Selected", ValueFromRemainingArguments)]
+    [string[]]$SampleArgs
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,7 +42,11 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-& $Python (Join-Path $PSScriptRoot "app.py")
+if ($Sample -eq "tray") {
+    & $Python (Join-Path $PSScriptRoot "tray_icon.py") @SampleArgs
+} else {
+    & $Python (Join-Path $PSScriptRoot "app.py")
+}
 if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }

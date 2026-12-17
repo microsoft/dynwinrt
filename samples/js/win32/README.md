@@ -12,6 +12,7 @@ native call signatures are required.
 | [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Generated `Apis` constants (`HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, `WIN32_ERROR.ERROR_SUCCESS`), size probing, UTF-16 buffer decoding, and deterministic `HKEY` cleanup. |
 | [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | Generated file enums, IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
 | [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `SetHandleInformation`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`SetHandleInformation` non-inheritable parent ends + `STARTUPINFOW` `stdInput`/`stdOutput`/`stdError` handle leases), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
+| [tray-icon.mjs](tray-icon.mjs) | `Shell_NotifyIconW`, `LoadIconW`, `CopyIcon`, `CreatePopupMenu` | Version 4 tray callbacks, balloon notifications, Explorer restart recovery, and owned icon and menu cleanup. |
 
 None of the samples requires administrator privileges, network access at
 runtime, package identity, or WinAppSDK initialization. Application code uses
@@ -69,6 +70,7 @@ npm run system-info
 npm run registry
 npm run overlapped-file
 npm run desktop-scenarios
+npm run tray-icon -- --seconds 10
 Pop-Location
 ```
 
@@ -76,7 +78,7 @@ Generated files and `node_modules` are local artifacts and are not tracked.
 
 ## Generated modules
 
-The eight namespaces are kept in separate directories:
+The nine namespaces are kept in separate directories:
 
 ```text
 generated\
@@ -90,6 +92,7 @@ generated\
     windows\win32\system\system-information\
     windows\win32\system\threading\
     windows\win32\ui\shell\
+    windows\win32\ui\windows-and-messaging\
 ```
 
 Each namespace contains `Apis.js`, `Apis.d.ts`, namespace indexes, and any
@@ -180,6 +183,31 @@ Piped child stdout: dynwinrt-win32-js
 Known folder (Profile): C:\Users\example
 Known folder (Desktop): C:\Users\example\Desktop
 ```
+
+### Tray icon
+
+`npm run tray-icon` shows an information icon for 10 seconds by default.
+Look in the notification area overflow if it is hidden. Hover for the tooltip
+or click to log events. Windows notification settings can suppress the balloon.
+Use `npm run tray-icon -- --seconds 0` to add and remove the icon without waiting.
+
+Example output after a right-click:
+
+```text
+Tray icon added (version 4).
+WM_CONTEXTMENU (1510, 1030)
+NIM_DELETE: true
+```
+
+`DynWin32MessageWindow` receives `WM_APP + 1` and `TaskbarCreated`. The sample
+restores the icon and version after Explorer restarts. On timeout or Ctrl+C it
+requests deletion before closing the copied icon and window. If `NIM_ADD`
+fails, the sample explains that an interactive Explorer taskbar may be unavailable.
+
+Right-clicks are logged, not displayed as menus. The sample builds and destroys
+a popup menu to show ownership. `TrackPopupMenu` needs an owner window on the
+calling thread. In WinUI or Electron, use the host window on its UI thread,
+not the helper window owned by a separate thread.
 
 ## Common setup issues
 

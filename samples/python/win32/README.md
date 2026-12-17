@@ -34,6 +34,11 @@ stock Windows 10/11 machine:
    while confirming clean isolation between `generated.com`, `generated.win32`,
    and the WinRT-only `dynwinrt` root.
 
+[tray_icon.py](tray_icon.py) uses the same wheel's `Windows.Win32.UI.Shell`
+and `Windows.Win32.UI.WindowsAndMessaging` bindings to show a tray icon and
+receive events with `asyncio`. The default [app.py](app.py) runs only the
+seven workflows above.
+
 None of these workflows requires administrator privileges, runtime network
 access, package identity, or Windows App SDK initialization.
 
@@ -71,6 +76,7 @@ From `samples\python\win32`:
   -Codegen ..\..\..\target\release\dynwinrt-codegen.exe
 
 .\run.ps1 -Python ..\..\..\bindings\py\.venv\Scripts\python.exe
+.\run.ps1 -Python ..\..\..\bindings\py\.venv\Scripts\python.exe -Sample tray --seconds 10
 ```
 
 If you installed `dynwinrt` and `dynwinrt-codegen` from PyPI into your active
@@ -81,6 +87,7 @@ interpreter, you can omit `-Codegen` and `-Python` (and omit `-Win32Winmd` when
 ```powershell
 .\generate.ps1
 .\run.ps1
+.\run.ps1 -Sample tray
 ```
 
 To install the emitted wheel manually in PowerShell (note PowerShell does not
@@ -91,6 +98,7 @@ regenerated wheel into an interpreter that already has `dynwinrt` installed):
 ```powershell
 python -m pip install (Get-ChildItem .\generated\dist\*.whl).FullName
 python .\app.py
+python .\tray_icon.py --seconds 10
 ```
 
 ## Expected output
@@ -108,6 +116,31 @@ profile path depend on the host machine):
 7. Classic COM interop: IShellLinkW=('DynWinRT Python COM + Win32 Sample', '--sample=win32-com'), IMalloc='dynwinrt-imalloc'
 python-win32-com-ok
 ```
+
+### Tray icon
+
+`.\run.ps1 -Sample tray` shows an information icon for 10 seconds by default.
+Check the notification area overflow, hover for the tooltip, or click to log
+events. Windows notification settings can suppress the balloon. Use
+`.\run.ps1 -Sample tray --seconds 0` to add and remove the icon without waiting.
+
+Example output after a right-click:
+
+```text
+Tray icon added (version 4).
+WM_CONTEXTMENU (1510, 1030)
+NIM_DELETE: True
+```
+
+`await win.next_message()` receives `WM_APP + 1` and `TaskbarCreated`. The
+sample restores the icon and version after Explorer restarts. On timeout or
+Ctrl+C it requests deletion before closing the copied icon and window. If
+`NIM_ADD` fails, the sample explains that an interactive Explorer taskbar may
+be unavailable.
+
+Right-clicks are logged. The sample builds and destroys a popup menu without
+showing it: `TrackPopupMenu` needs an owner window on the calling thread,
+whereas `DynWin32MessageWindow` owns its window on a separate thread.
 
 ## Troubleshooting
 
