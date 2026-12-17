@@ -30,6 +30,82 @@ import * as abi from '../dist/win32-abi.js'
 import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
+
+test('Win32 hidden window filters messages and preserves pointer-width values', async (t) => {
+  t.timeout(10000)
+  const events: safe.DynWin32WindowMessage[] = []
+  let finish!: () => void
+  const done = new Promise<void>((resolve) => { finish = resolve })
+  const window = new safe.DynWin32MessageWindow((event) => {
+    events.push(event)
+    if (event.message === registered) finish()
+  })
+  t.teardown(() => window.close())
+  const hwnd: safe.DynWin32Handle<'HWND'> = window.hwnd
+  const registered = window.registerWindowMessage('dynwinrt-test-msg')
+  const high = process.arch === 'ia32' ? 0xffffffffn : 0xffffffffffffffffn
+  window.subscribe(registered)
+  window.subscribe(0x8001)
+  window.unsubscribe(0x8001)
+  window.postMessage(0x8001)
+  window.postMessage(registered, high, -17n)
+  await done
+  t.deepEqual(events, [{ hwnd, message: registered, wParam: high, lParam: -17n }])
+  t.throws(() => window.subscribe(0x100008001))
+  t.throws(() => window.postMessage(registered, -1n))
+  t.throws(() => window.postMessage(registered, 0n, 1n << 63n))
+  if (typeof Symbol.dispose === 'symbol') window[Symbol.dispose]()
+  else window.dispose()
+  window.close()
+  t.true(window.closed)
+  t.throws(() => window.hwnd, { message: /closed/ })
+  t.throws(() => window.subscribe(registered), { message: /closed/ })
+  t.throws(() => new safe.DynWin32MessageWindow(async () => {}))
+  if (false) {
+    // @ts-expect-error HWND is not an owning or interchangeable HICON
+    const icon: safe.DynWin32Handle<'HICON'> = hwnd
+    // @ts-expect-error pointer-width payloads require bigint
+    window.postMessage(registered, 12)
+    void icon
+  }
+})
+
+test('Win32 hidden window permits natural process and worker exit with pending notifications', (t) => {
+  const body = `
+    const { DynWin32MessageWindow } = require(${JSON.stringify(require.resolve('../dist/win32.js'))})
+    const win = globalThis.win = new DynWin32MessageWindow(() => {})
+    win.subscribe(0x8001)
+    for (let i = 0; i < 512; ++i) win.postMessage(0x8001)
+  `
+  for (const close of ['', 'win.close()']) {
+    const source = body + close
+    const result = spawnSync(process.execPath, ['-e', `
+      ${source}
+      new (require('node:worker_threads').Worker)(${JSON.stringify(source)}, { eval: true })
+        .on('exit', code => { if (code !== 0) process.exitCode = 1; console.log('exit', code) })
+    `], { encoding: 'utf8', timeout: 15000 })
+    t.is(result.status, 0, result.error?.message ?? result.stderr)
+    t.regex(result.stdout, /exit 0/)
+  }
+})
+
+test('Win32 hidden window reports callback errors and allows close inside a callback', (t) => {
+  const result = spawnSync(process.execPath, ['-e', `
+    const { DynWin32MessageWindow } = require(${JSON.stringify(require.resolve('../dist/win32.js'))})
+    const timeout = setTimeout(() => { process.exitCode = 1 }, 5000)
+    const win = new DynWin32MessageWindow(({ wParam }) => {
+      if (wParam === 1n) throw new Error('window listener failed')
+      win.close()
+      clearTimeout(timeout)
+    })
+    win.subscribe(0x8001)
+    win.postMessage(0x8001, 1n)
+    win.postMessage(0x8001, 2n)
+  `], { encoding: 'utf8', timeout: 10000 })
+  t.is(result.status, 0, result.error?.message ?? result.stderr)
+  t.regex(result.stderr, /window listener failed/)
+})
+
 const machine = () => DynWin32.handle(0x80000002n)
 const openKey = (path = DynWin32.wideString('SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion')) => {
   const open = DynWin32Function.bind({
@@ -84,6 +160,7 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
     [
       'DynWin32',
       'DynWin32CallError',
+      'DynWin32MessageWindow',
       'DynWin32NativeStruct',
       'DynWin32OverlappedOperation',
       'DynWin32Resource',

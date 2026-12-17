@@ -425,6 +425,8 @@ def _create_connected_overlapped_pipe_pair() -> tuple[DynWin32Resource, DynWin32
 
 def test_three_layer_export_partition_and_zero_leakage():
     forbidden_on_root = {
+        "DynWin32MessageWindow",
+        "DynWin32WindowMessage",
         "DynWin32",
         "DynWin32Unsafe",
         "DynWin32Resource",
@@ -502,7 +504,7 @@ def test_three_layer_export_partition_and_zero_leakage():
         "init_media_foundation",
         "require_subsystem",
     }
-    assert set(win32.__all__) == expected_safe
+    assert set(win32.__all__) == expected_safe | {"DynWin32MessageWindow", "DynWin32WindowMessage"}
     assert win32.HANDLE is com.HANDLE
     assert win32.HWND is com.HWND
     assert win32.HKEY is com.HKEY
@@ -2024,6 +2026,12 @@ import dynwinrt.win32.abi as win32_abi
 import dynwinrt.win32.unsafe as win32_unsafe
 
 async def check_async(res_handle: win32.DynWin32Resource) -> int:
+    with win32.DynWin32MessageWindow() as window:
+        _hwnd: win32.HWND = window.hwnd
+        window.subscribe(0x8001)
+        window.post_message(0x8001, 42, -7)
+        _event: win32.DynWin32WindowMessage = await window.next_message()
+        _sender: win32.HWND = _event.hwnd
     sub: win32.Win32Subsystem = win32.Win32Subsystem.WINSOCK
     with win32.init_winsock() as ctx:
         win32.require_subsystem(ctx, sub)
@@ -2087,6 +2095,7 @@ import dynwinrt.win32 as win32
 import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # type: ignore[attr-defined]
+win32.DynWin32MessageWindow().subscribe("bad")  # type: ignore[arg-type]
 win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
@@ -2105,6 +2114,7 @@ import dynwinrt.win32 as win32
 import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+win32.DynWin32MessageWindow().subscribe("bad")  # pyright: ignore[reportArgumentType]
 win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
