@@ -49,8 +49,9 @@ try {
     ...identity, uFlags: 7, uCallbackMessage: callback, hIcon: icon, szTip: "dynwinrt tray test",
   });
   const desktop = Boolean(findWindowW("Shell_TrayWnd", null).result);
+  let added = false;
   try {
-    const added = shell_NotifyIconW(NIM.NIM_ADD, nid);
+    added = shell_NotifyIconW(NIM.NIM_ADD, nid);
     const modified = shell_NotifyIconW(NIM.NIM_MODIFY, createNotifyIconDataW({
       ...identity, uFlags: 4, szTip: "dynwinrt updated",
     }));
@@ -67,7 +68,7 @@ try {
     }
   } finally {
     const deleted = shell_NotifyIconW(NIM.NIM_DELETE, nid);
-    if (desktop) assert.equal(deleted, true);
+    if (desktop && added) assert.equal(deleted, true);
   }
   assert.ok(destroyMenu(menu).result);
   assert.ok(menu.closed);

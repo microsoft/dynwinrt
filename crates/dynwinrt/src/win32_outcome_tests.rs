@@ -1312,6 +1312,27 @@ fn winsock_zero_descriptor_is_valid_owned_resource_and_runs_cleanup() {
 }
 
 #[test]
+fn popup_menu_can_be_closed_or_dropped_on_another_thread() {
+    let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+    let is_menu: unsafe extern "system" fn(*mut c_void) -> i32 =
+        unsafe { std::mem::transmute(module.export(c"IsMenu").unwrap()) };
+    for explicit in [true, false] {
+        let menu = allocated_resource(Cleanup::DestroyMenu);
+        let raw = menu.raw() as *mut c_void;
+        assert_ne!(unsafe { is_menu(raw) }, 0);
+        std::thread::spawn(move || {
+            if explicit {
+                menu.close().unwrap();
+            }
+            drop(menu);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(unsafe { is_menu(raw) }, 0);
+    }
+}
+
+#[test]
 fn destroy_window_enforces_owner_thread_and_retains_handle_for_owner_retry() {
     let (resource, _) = allocated_resource_with_context(Cleanup::DestroyWindow);
     let raw = resource.raw();

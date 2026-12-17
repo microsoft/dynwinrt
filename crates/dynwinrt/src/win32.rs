@@ -518,7 +518,7 @@ impl Cleanup {
     /// Returns whether this cleanup requires execution on the OS thread that
     /// created or adopted the resource.
     pub const fn is_thread_affine(self) -> bool {
-        matches!(self, Self::DestroyWindow | Self::DestroyMenu)
+        matches!(self, Self::DestroyWindow)
     }
 
     /// Lazily resolves any optional System32 DLL export required by this

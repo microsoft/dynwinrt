@@ -68,6 +68,7 @@ with DynWin32MessageWindow() as win:
             **identity, u_flags=7, u_callback_message=callback, h_icon=icon, sz_tip="dynwinrt tray test"
         )
         desktop = bool(find_window_w("Shell_TrayWnd", None).result)
+        added = False
         try:
             added = shell_notify_icon_w(NIM.NIM_ADD, nid)
             modified = shell_notify_icon_w(
@@ -88,7 +89,7 @@ with DynWin32MessageWindow() as win:
                 raise AssertionError("Timed out waiting for posted tray callback")
         finally:
             deleted = shell_notify_icon_w(NIM.NIM_DELETE, nid)
-            if desktop:
+            if desktop and added:
                 assert deleted
         assert destroy_menu(menu).result
         assert menu.closed

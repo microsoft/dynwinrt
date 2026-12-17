@@ -47,8 +47,8 @@ or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. The builder sets
 `uTimeout`/`uVersion` union as `uVersion` for `NIM_SETVERSION`.
 
 `LoadIconW(NULL, "#32512")` borrows the shared application icon. Only its
-`CopyIcon` duplicate is owned. `CreatePopupMenu` returns an owned, thread-affine
-menu; keep it standalone and close it on the creating thread. The generated
+`CopyIcon` duplicate is owned. `CreatePopupMenu` returns an owned standalone
+menu that can be closed on another thread. The generated
 `DestroyMenu` now consumes a managed `HMENU` rather than accepting raw handles.
 Both factories return a nullable `result` with `lastError` / `last_error`.
 
