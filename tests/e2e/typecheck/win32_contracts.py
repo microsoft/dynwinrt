@@ -99,6 +99,9 @@ from win32.windows.win32.system.threading import (
     take_process_information_process,
 )
 from win32.windows.win32.ui.shell import (
+    NOTIFY_ICON_DATA_FLAGS as NIF,
+    NOTIFY_ICON_INFOTIP_FLAGS as NIIF,
+    NOTIFY_ICON_STATE as NIS,
     create_notify_icon_data_w,
     shell_notify_icon_w,
     create_shell_execute_info_w,
@@ -129,12 +132,18 @@ def check_tray(win: DynWin32MessageWindow, raw: HMENU) -> None:
         h_wnd=win.hwnd, h_icon=icon, h_balloon_icon=stock, u_flags=7, sz_tip="tray"
     )
     assert_type(shell_notify_icon_w(0, nid), bool)
+    create_notify_icon_data_w(
+        h_wnd=win.hwnd, u_flags=NIF.NIF_MESSAGE | NIF.NIF_TIP,
+        dw_state=NIS.NIS_HIDDEN, dw_info_flags=NIIF.NIIF_INFO,
+    )
+    win.track_popup_menu(raw, 0, 0)  # type: ignore[arg-type]
     create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, None, None)
     create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, raw, None)
     set_menu(win.hwnd, raw)
     set_menu(win.hwnd, None)
     if menu is not None:
         assert_type(is_menu(menu), bool)
+        assert_type(win.track_popup_menu(menu, -1, 0), int)
         create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, menu, None)  # type: ignore[arg-type]
         set_menu(win.hwnd, menu)  # type: ignore[arg-type]
         destroy_menu(menu)

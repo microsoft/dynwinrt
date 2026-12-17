@@ -208,7 +208,7 @@ pub(super) fn unsafe_pointer(value: Unknown) -> napi::Result<PointerStorage> {
   ))
 }
 
-fn utf16(env: sys::napi_env, raw: sys::napi_value) -> napi::Result<Vec<u16>> {
+pub(super) fn utf16(env: sys::napi_env, raw: sys::napi_value) -> napi::Result<Vec<u16>> {
   let mut length = 0;
   napi::check_status!(unsafe {
     sys::napi_get_value_string_utf16(env, raw, ptr::null_mut(), 0, &mut length)

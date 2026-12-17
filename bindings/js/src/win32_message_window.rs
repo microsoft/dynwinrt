@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use super::map_win32_error;
+use super::{check_integer, map_win32_error, DynWin32Resource};
 use crate::managed_tsfn::ManagedTsfn;
 use dynwinrt::win32::message_window::{Win32MessageWindow, WindowMessage, QUEUE_CAPACITY};
 use napi::{
@@ -9,7 +9,10 @@ use napi::{
   Env, JsValue, Status,
 };
 use napi_derive::napi;
-use std::{sync::Mutex, thread};
+use std::{
+  sync::{Arc, Mutex},
+  thread,
+};
 
 pub struct WindowCarrier {
   window: Win32MessageWindow,
@@ -64,18 +67,77 @@ pub fn win32_window_create(env: Env, callback: Function) -> napi::Result<WindowC
 
 #[napi]
 pub fn win32_window_close(value: &WindowCarrier) -> napi::Result<()> {
-  let result = value.window.close().map_err(map_win32_error);
+  value.window.close().map_err(map_win32_error)?;
   if let Some(relay) = value.relay.lock().unwrap_or_else(|e| e.into_inner()).take() {
     relay
       .join()
       .map_err(|_| napi::Error::from_reason("window relay panicked"))?;
   }
-  result
+  Ok(())
 }
 
 #[napi]
 pub fn win32_window_closed(value: &WindowCarrier) -> bool {
   value.window.closed()
+}
+
+#[napi]
+pub fn win32_window_track_popup_menu(
+  env: Env,
+  value: &WindowCarrier,
+  menu: &DynWin32Resource,
+  x: f64,
+  y: f64,
+  flags: f64,
+  callback: Function,
+) -> napi::Result<()> {
+  check_integer(x, i32::MIN as f64, i32::MAX as f64, "trackPopupMenu x")?;
+  check_integer(y, i32::MIN as f64, i32::MAX as f64, "trackPopupMenu y")?;
+  check_integer(flags, 0.0, u32::MAX as f64, "trackPopupMenu flags")?;
+  // Reserve the menu before returning to JS. Only the wait runs off-thread.
+  let request = Arc::new(
+    value
+      .window
+      .track_popup_menu(&menu.0, x as i32, y as i32, flags as u32)
+      .map_err(map_win32_error)?,
+  );
+  let closing = request.clone();
+  let waiter = Arc::new(Mutex::new(None::<thread::JoinHandle<()>>));
+  let cleanup = waiter.clone();
+  let notify = ManagedTsfn::create(
+    env.raw(),
+    callback.raw(),
+    1,
+    false,
+    |result: Result<u32, String>, env| unsafe {
+      Ok(vec![match result {
+        Ok(command) => u32::to_napi_value(env, command)?,
+        Err(message) => String::to_napi_value(env, message)?,
+      }])
+    },
+    Some(Box::new(move |_| {
+      // A terminating Worker may abort the TSFN with the menu still open.
+      let _ = closing.cancel();
+      if let Some(thread) = cleanup.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = thread.join();
+      }
+    })),
+  )
+  .inspect_err(|_| {
+    let _ = request.cancel();
+  })?;
+  let pending = request.clone();
+  let handle = thread::Builder::new()
+    .name("dynwinrt-popup-js".into())
+    .spawn(move || {
+      notify.call(pending.wait().map_err(|error| error.message()));
+    })
+    .map_err(|error| {
+      let _ = request.cancel();
+      napi::Error::from_reason(error.to_string())
+    })?;
+  *waiter.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+  Ok(())
 }
 
 #[napi]

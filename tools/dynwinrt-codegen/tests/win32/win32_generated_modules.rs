@@ -361,8 +361,10 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84669, 'the pinned public namespace export census must not regress');
-  console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
+  assert.equal(namespaceExports, 84669, 'the pinned Apis module export census must not regress');
+  const enumModules = modules.filter(file => basename(file) !== 'Apis.js').length;
+  assert.equal(enumModules, 732, 'the pinned enum module census must not regress');
+  console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} Apis exports and ${enumModules} enums without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;
     let Some(tsc) = tsc else {
@@ -414,7 +416,11 @@ import {{ WINSOCK_SOCKET_TYPE }} from {socket_type:?}
 import {{ certOpenSystemStoreW, createCryptIntegerBlob, takeCryptIntegerBlobData, getCryptIntegerBlobCbData, createCryptProtectPromptStruct, cryptProtectData, cryptUnprotectData }} from {crypto:?}
 import {{ HWND_TOP, showWindow, copyIcon, destroyIcon, type HWND }} from {windowing:?}
 import {{ SHOW_WINDOW_CMD }} from {show_cmd:?}
-import {{ shGetKnownFolderPath, createShellExecuteInfoW, shellExecuteExW, takeShellExecuteInfoWProcess }} from {shell:?}
+import {{ shGetKnownFolderPath, createShellExecuteInfoW, shellExecuteExW, takeShellExecuteInfoWProcess, createNotifyIconDataW }} from {shell:?}
+import {{ NOTIFY_ICON_DATA_FLAGS }} from {notify_flags:?}
+import {{ NOTIFY_ICON_STATE }} from {notify_state:?}
+import {{ NOTIFY_ICON_INFOTIP_FLAGS }} from {notify_info:?}
+import {{ STARTUPINFOW_FLAGS }} from {startup_flags:?}
 import {{ convertSidToStringSidW }} from {auth:?}
 import {{ stringFromCLSID }} from {com_mod:?}
 import {{ gdipCreateMatrix, gdipIsMatrixIdentity, gdipDeleteMatrix, gdipCreatePath, gdipAddPathLine, gdipGetPointCount, gdipDeletePath, gdipCreateSolidFill, gdipGetSolidFillColor, gdipDeleteBrush, gdipCreatePen1, gdipDeletePen, gdipCreateBitmapFromScan0, gdipGetImageWidth, gdipDisposeImage, gdipCreateFontFamilyFromName, gdipDeleteFontFamily, gdipDeleteGraphics }} from {gdiplus:?}
@@ -422,6 +428,14 @@ import {{ FillMode }} from {fill_mode:?}
 import {{ Unit }} from {gdip_unit:?}
 
 const access: REG_SAM_FLAGS = REG_SAM_FLAGS.KEY_QUERY_VALUE | REG_SAM_FLAGS.KEY_SET_VALUE
+const trayFlags: NOTIFY_ICON_DATA_FLAGS = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_TIP
+createNotifyIconDataW({{ hWnd: HWND_TOP, uFlags: trayFlags, dwState: NOTIFY_ICON_STATE.NIS_HIDDEN, dwInfoFlags: NOTIFY_ICON_INFOTIP_FLAGS.NIIF_INFO }})
+createNotifyIconDataW({{ hWnd: HWND_TOP, uFlags: 7 }})
+createStartupInfoW({{ flags: STARTUPINFOW_FLAGS.STARTF_USESHOWWINDOW }})
+// @ts-expect-error builder inputs accept numeric values, not enum objects
+createNotifyIconDataW({{ hWnd: HWND_TOP, uFlags: NOTIFY_ICON_DATA_FLAGS }})
+// @ts-expect-error flags from a different enum are not members of the data flags object
+NOTIFY_ICON_DATA_FLAGS.NIS_HIDDEN
 const flags: REG_ROUTINE_FLAGS = REG_ROUTINE_FLAGS.RRF_RT_REG_DWORD | REG_ROUTINE_FLAGS.RRF_ZEROONFAILURE
 const fileFlags: FILE_FLAGS_AND_ATTRIBUTES = FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_WRITE_THROUGH | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED
 setFileAttributes('fixture', fileFlags)
@@ -644,6 +658,10 @@ ptInRect(rect, rect)
             windowing = module("Windows.Win32.UI.WindowsAndMessaging", "Apis"),
             show_cmd = module("Windows.Win32.UI.WindowsAndMessaging", "SHOW_WINDOW_CMD"),
             shell = module("Windows.Win32.UI.Shell", "Apis"),
+            notify_flags = module("Windows.Win32.UI.Shell", "NOTIFY_ICON_DATA_FLAGS"),
+            notify_state = module("Windows.Win32.UI.Shell", "NOTIFY_ICON_STATE"),
+            notify_info = module("Windows.Win32.UI.Shell", "NOTIFY_ICON_INFOTIP_FLAGS"),
+            startup_flags = module("Windows.Win32.System.Threading", "STARTUPINFOW_FLAGS"),
             auth = module("Windows.Win32.Security.Authorization", "Apis"),
             com_mod = module("Windows.Win32.System.Com", "Apis"),
             gdiplus = module("Windows.Win32.Graphics.GdiPlus", "Apis"),

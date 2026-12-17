@@ -775,7 +775,11 @@ impl OwnedResource {
                             drop(state);
                             return Err(windows_core::Error::new(
                                 ERROR_BUSY_HR,
-                                "cannot close a Win32 resource while asynchronous I/O is pending",
+                                if self.cleanup == Cleanup::DestroyMenu {
+                                    "cannot close a busy menu while popup tracking is pending"
+                                } else {
+                                    "cannot close a Win32 resource while asynchronous I/O is pending"
+                                },
                             ));
                         }
                         state.activity = ResourceActivity::Closing { thread: current };

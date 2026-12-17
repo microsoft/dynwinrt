@@ -517,9 +517,14 @@ pub enum NativeBuilderFieldKind {
     InlineUtf16,
     Guid,
     Boolean,
-    U16,
-    I32,
+    U16 {
+        enum_name: Option<String>,
+    },
+    I32 {
+        enum_name: Option<String>,
+    },
     U32 {
+        enum_name: Option<String>,
         allowed_bits: Option<u32>,
     },
     DataPointer {

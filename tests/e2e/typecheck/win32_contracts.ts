@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import { NOTIFY_ICON_DATA_FLAGS as NIF, NOTIFY_ICON_INFOTIP_FLAGS as NIIF, NOTIFY_ICON_STATE as NIS } from "../e2e_generated/win32/win32/windows/win32/ui/shell/index.js";
 import {
   copyIcon, createPopupMenu, createWindowEx, createWindowExA, createWindowExW,
   destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
@@ -234,6 +235,16 @@ function trayChecks(win: DynWin32MessageWindow, raw: HMENU) {
     hWnd: win.hwnd, hIcon: icon, hBalloonIcon: stock, uFlags: 7, szTip: "tray",
   });
   const added: boolean = shell_NotifyIconW(0, nid);
+  createNotifyIconDataW({
+    hWnd: win.hwnd, uFlags: NIF.NIF_MESSAGE | NIF.NIF_TIP,
+    dwState: NIS.NIS_HIDDEN, dwInfoFlags: NIIF.NIIF_INFO,
+  });
+  if (menu) {
+    const command: Promise<number> = win.trackPopupMenu(menu, -1, 0);
+    void command;
+  }
+  // @ts-expect-error A borrowed menu cannot be retained across pump dispatch.
+  win.trackPopupMenu(raw, 0, 0);
   createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, null, null);
   createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, raw, null);
   createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);

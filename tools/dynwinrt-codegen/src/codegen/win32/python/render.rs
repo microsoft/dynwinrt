@@ -1111,9 +1111,9 @@ fn render_native_builder_py(out: &mut String, layout_symbol: &str, builder: &PyN
                     "    _value.set_bool32_field({native_lit}, {local})\n"
                 ));
             }
-            NativeBuilderFieldKind::U16
-            | NativeBuilderFieldKind::I32
-            | NativeBuilderFieldKind::U32 { allowed_bits: None } => {
+            NativeBuilderFieldKind::U16 { .. }
+            | NativeBuilderFieldKind::I32 { .. }
+            | NativeBuilderFieldKind::U32 { allowed_bits: None, .. } => {
                 out.push_str(&format!(
                     "    if {local} is not None:\n\
                      \x20       if isinstance({local}, bool) or not isinstance({local}, int):\n\
@@ -1125,6 +1125,7 @@ fn render_native_builder_py(out: &mut String, layout_symbol: &str, builder: &PyN
             }
             NativeBuilderFieldKind::U32 {
                 allowed_bits: Some(allowed),
+                ..
             } => {
                 out.push_str(&format!(
                     "    if {local} is not None:\n\

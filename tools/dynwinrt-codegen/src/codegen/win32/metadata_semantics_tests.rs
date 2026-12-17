@@ -415,13 +415,16 @@ fn native_builders_encode_size_retention_and_native_owned_result_fields() {
                 ProjectedNativeBuilderField {
                     native_name: "dwFlags".into(),
                     surface_name: "flags".into(),
-                    kind: NativeBuilderFieldKind::U32 { allowed_bits: None },
+                    kind: NativeBuilderFieldKind::U32 {
+                        enum_name: Some("STARTUPINFOW_FLAGS".into()),
+                        allowed_bits: None,
+                    },
                     optional: true,
                 },
                 ProjectedNativeBuilderField {
                     native_name: "wShowWindow".into(),
                     surface_name: "showWindow".into(),
-                    kind: NativeBuilderFieldKind::U16,
+                    kind: NativeBuilderFieldKind::U16 { enum_name: None },
                     optional: true,
                 },
                 ProjectedNativeBuilderField {
@@ -704,6 +707,7 @@ fn shell_execute_info_builders_enforce_fmask_allowlist_before_dispatch() {
         assert_eq!(
             fmask.kind,
             NativeBuilderFieldKind::U32 {
+                enum_name: None,
                 allowed_bits: Some(expected_mask),
             }
         );
