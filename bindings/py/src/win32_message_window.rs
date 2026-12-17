@@ -2,8 +2,10 @@
 // Licensed under the MIT License.
 
 use crate::com_automation::{NativeSend, drop_detached_if_attached};
+use crate::com_input::{parse_i32, parse_u32};
+use crate::win32::DynWin32Resource;
 use crate::win32_error::map_win32_error;
-use dynwinrt::win32::message_window::{Win32MessageWindow, WindowMessage};
+use dynwinrt::win32::message_window::{PopupMenuRequest, Win32MessageWindow, WindowMessage};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
 use std::{
     sync::{
@@ -12,6 +14,26 @@ use std::{
     },
     time::Duration,
 };
+
+#[pyclass(frozen, module = "dynwinrt._win32")]
+struct PopupRequest {
+    request: PopupMenuRequest,
+}
+
+#[pymethods]
+impl PopupRequest {
+    fn try_wait(&self) -> PyResult<Option<u32>> {
+        self.request.try_wait().map_err(map_win32_error)
+    }
+
+    fn wait(&self, py: Python<'_>) -> PyResult<u32> {
+        py.detach(|| self.request.wait()).map_err(map_win32_error)
+    }
+
+    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.request.cancel()).map_err(map_win32_error)
+    }
+}
 
 #[pyclass(frozen, module = "dynwinrt._win32")]
 pub(crate) struct MessageWindow {
@@ -71,6 +93,22 @@ impl MessageWindow {
     fn post_message(&self, message: u32, wparam: usize, lparam: isize) -> PyResult<()> {
         self.inner()
             .post_message(message, wparam, lparam)
+            .map_err(map_win32_error)
+    }
+
+    fn track_popup_menu(
+        &self,
+        py: Python<'_>,
+        menu: &DynWin32Resource,
+        x: &Bound<'_, PyAny>,
+        y: &Bound<'_, PyAny>,
+        flags: &Bound<'_, PyAny>,
+    ) -> PyResult<PopupRequest> {
+        let x = parse_i32(x, "x")?;
+        let y = parse_i32(y, "y")?;
+        let flags = parse_u32(flags, "flags")?;
+        py.detach(|| self.inner().track_popup_menu(menu.inner(), x, y, flags))
+            .map(|request| PopupRequest { request })
             .map_err(map_win32_error)
     }
 

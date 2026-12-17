@@ -1704,6 +1704,38 @@ isolated layers:
 | `dynwinrt.win32.abi` | Validated dynamic ABI & codegen plumbing (`DynWin32Function`, `DynWin32CallResult`, `bind`, `assert_native_struct_layout`, `native_struct`, `native_struct_value`, `to_native_struct`, `host_architecture`) imported internally by safe generated Python Win32 modules (not re-exported by `dynwinrt.win32` or generated safe `.pyi` stubs) and never exposes raw pointers or legacy adoption. |
 | `dynwinrt.win32.unsafe` | Strictly unsafe raw operations: `DynWin32Unsafe` (`bind_unsafe`, `raw_pointer`, `pointer_address`, `mark_legacy`, `initialize_mapi_utilities`). Never imported by `dynwinrt.win32` or safe generated Win32 bindings. |
 
+### Message windows, tray icons, and popup menus
+
+`dynwinrt.win32.loword` and `hiword` extract unsigned 16-bit words from bits
+0–15 and 16–31 of a Python integer. `signed_loword` and `signed_hiword`
+sign-extend each word, so negative screen coordinates work on multi-monitor
+desktops. All four reject booleans and non-integers.
+
+`load_icon_from_file(path, width=0, height=0)` accepts a string or text
+`os.PathLike` naming an `.ico` file. Both dimensions defaulting to zero
+selects the system icon size. Use `with load_icon_from_file(path) as icon:`
+to own the resulting `DynWin32Resource[HICON]` until `DestroyIcon` cleanup.
+
+```python
+from dynwinrt.win32 import (
+    DynWin32MessageWindow, DynWin32Resource, HMENU, signed_loword, signed_hiword,
+)
+
+async def show_menu(window: DynWin32MessageWindow, menu: DynWin32Resource[HMENU],
+                    packed_position: int) -> int:
+    x, y = signed_loword(packed_position), signed_hiword(packed_position)
+    return await window.track_popup_menu_async(menu, x, y, flags=2)  # TPM_RIGHTBUTTON
+```
+
+Pass the managed menu from `create_popup_menu().result`, not its numeric
+value. The window's pump tracks one popup at a time at screen coordinates,
+returning the selected command ID or zero on dismissal. The helper supplies
+`TPM_RETURNCMD | TPM_NONOTIFY`; pass only supported positioning, button,
+layout and animation flags. `track_popup_menu` waits without holding the GIL.
+The async variant polls the pump every 10 ms without using the default
+executor. Cancellation dismisses the popup and waits for its menu lease to
+end before propagating `asyncio.CancelledError`.
+
 ### Generating and packaging Python Flat Win32 bindings
 
 Generate snake_case `.py` + strict `.pyi` bindings (`mypy --strict` and strict

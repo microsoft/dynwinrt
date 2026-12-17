@@ -75,7 +75,7 @@ pub(crate) fn project_apis(raw: &RawApis) -> PyProjectionResult {
     async_functions.sort_by(|left, right| left.py_name.cmp(&right.py_name));
 
     let raw_field_map = collect_raw_struct_fields(raw);
-    let mut native_builders = project_native_builders(&functions, &raw_field_map);
+    let mut native_builders = project_native_builders(&functions, &raw_field_map, &surviving_enums);
     let builder_keys = native_builders
         .iter()
         .map(|b| (b.layout_namespace.clone(), b.layout_name.clone()))
@@ -581,6 +581,7 @@ fn apply_resolved_layout_symbols(
 fn project_native_builders(
     functions: &[PyFunction],
     raw_field_map: &RawStructFieldMap,
+    surviving_enums: &BTreeMap<(String, String), EnumDefinition>,
 ) -> Vec<PyNativeBuilder> {
     let mut layouts = BTreeMap::<(String, String), &NativeLayout>::new();
     for function in functions {
@@ -595,7 +596,7 @@ fn project_native_builders(
     layouts
         .into_values()
         .filter_map(|layout| {
-            let lowered = lower_native_builder(layout, raw_field_map)?;
+            let lowered = lower_native_builder(layout, raw_field_map, surviving_enums)?;
             let snake_builder = to_snake_case(&lowered.canonical_name);
             let factory_name = format!("create_{snake_builder}");
             let mut used_fields = BTreeSet::new();

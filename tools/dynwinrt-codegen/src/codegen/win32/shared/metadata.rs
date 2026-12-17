@@ -360,6 +360,7 @@ pub(crate) fn canonical_builder_name(kind: BuilderKind) -> &'static str {
 pub(crate) fn lower_native_builder(
     layout: &NativeLayout,
     raw_field_map: &RawStructFieldMap,
+    surviving_enums: &BTreeMap<(String, String), EnumDefinition>,
 ) -> Option<LoweredNativeBuilder> {
     let contract = Registry::builtin()
         .ok()?
@@ -369,6 +370,24 @@ pub(crate) fn lower_native_builder(
     let builder_kind = contract.builder?;
     let canonical_name = canonical_builder_name(builder_kind).to_string();
     let raw_fields = raw_field_map.get(&(layout.namespace.clone(), layout.name.clone()));
+    let scalar_enum = |field: &str| {
+        let RawType {
+            base:
+                RawBaseType::Named {
+                    namespace,
+                    name,
+                    kind: RawNamedKind::Enum { .. },
+                },
+            pointer_depth: 0,
+            ..
+        } = raw_fields?.get(field)?
+        else {
+            return None;
+        };
+        surviving_enums
+            .get(&(namespace.clone(), name.clone()))
+            .map(|definition| definition.name.clone())
+    };
     let mut fields = Vec::new();
     let mut outputs = Vec::new();
     for field in &contract.fields {
@@ -393,7 +412,10 @@ pub(crate) fn lower_native_builder(
             FieldContract::U32UnionInput { member } => fields.push(LoweredNativeBuilderField {
                 native_name,
                 stripped_name: member.clone(),
-                kind: NativeBuilderFieldKind::U32 { allowed_bits: None },
+                kind: NativeBuilderFieldKind::U32 {
+                    enum_name: None,
+                    allowed_bits: None,
+                },
                 optional: true,
             }),
             FieldContract::RetainedPointer { nullable, optional } => {
@@ -444,13 +466,17 @@ pub(crate) fn lower_native_builder(
             FieldContract::U16Input { optional } => fields.push(LoweredNativeBuilderField {
                 native_name,
                 stripped_name,
-                kind: NativeBuilderFieldKind::U16,
+                kind: NativeBuilderFieldKind::U16 {
+                    enum_name: scalar_enum(&field.name),
+                },
                 optional: *optional,
             }),
             FieldContract::I32Input { optional } => fields.push(LoweredNativeBuilderField {
                 native_name,
                 stripped_name,
-                kind: NativeBuilderFieldKind::I32,
+                kind: NativeBuilderFieldKind::I32 {
+                    enum_name: scalar_enum(&field.name),
+                },
                 optional: *optional,
             }),
             FieldContract::U32Input {
@@ -460,6 +486,7 @@ pub(crate) fn lower_native_builder(
                 native_name,
                 stripped_name,
                 kind: NativeBuilderFieldKind::U32 {
+                    enum_name: scalar_enum(&field.name),
                     allowed_bits: *allowed_bits,
                 },
                 optional: *optional,

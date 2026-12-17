@@ -4,7 +4,7 @@
 //! Hidden top-level windows with one owning pump per window. No host code runs
 //! in a window procedure, including during synchronous, reentrant sends.
 
-use super::{SystemModule, invalid_argument};
+use super::{Cleanup, OwnedResource, OwnedResourceAsyncLease, SystemModule, invalid_argument};
 use crate::result::{Error, Result};
 use std::{
     cell::RefCell,
@@ -20,13 +20,28 @@ use std::{
 use windows::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
     UI::WindowsAndMessaging::{
-        MSG, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSW,
+        MSG, TPM_BOTTOMALIGN, TPM_CENTERALIGN, TPM_HORNEGANIMATION, TPM_HORPOSANIMATION,
+        TPM_LAYOUTRTL, TPM_NOANIMATION, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN,
+        TPM_RIGHTBUTTON, TPM_VCENTERALIGN, TPM_VERNEGANIMATION, TPM_VERPOSANIMATION, WM_APP,
+        WM_CANCELMODE, WM_CLOSE, WM_NCDESTROY, WM_NULL, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     },
 };
 use windows_core::PCWSTR;
 
 pub const QUEUE_CAPACITY: usize = 256;
+const TRACK_MENU: u32 = WM_USER + 0x7000;
+const ALLOWED_FLAGS: u32 = TPM_RIGHTBUTTON.0
+    | TPM_CENTERALIGN.0
+    | TPM_RIGHTALIGN.0
+    | TPM_VCENTERALIGN.0
+    | TPM_BOTTOMALIGN.0
+    | TPM_HORPOSANIMATION.0
+    | TPM_HORNEGANIMATION.0
+    | TPM_VERPOSANIMATION.0
+    | TPM_VERNEGANIMATION.0
+    | TPM_NOANIMATION.0
+    | TPM_LAYOUTRTL.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WindowMessage {
@@ -70,6 +85,10 @@ window_api! {
     dispatch: user.c"DispatchMessageW" => unsafe extern "system" fn(*const MSG) -> LRESULT,
     quit: user.c"PostQuitMessage" => unsafe extern "system" fn(i32),
     post: user.c"PostMessageW" => unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> i32,
+    notify: user.c"SendNotifyMessageW" => unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> i32,
+    foreground: user.c"SetForegroundWindow" => unsafe extern "system" fn(HWND) -> i32,
+    track: user.c"TrackPopupMenuEx" => unsafe extern "system" fn(usize, u32, i32, i32, HWND, *const c_void) -> i32,
+    end_menu: user.c"EndMenu" => unsafe extern "system" fn() -> i32,
     wake: user.c"PostThreadMessageW" => unsafe extern "system" fn(u32, u32, WPARAM, LPARAM) -> i32,
     register_message: user.c"RegisterWindowMessageW" => unsafe extern "system" fn(PCWSTR) -> u32,
 }
@@ -80,6 +99,120 @@ static API: OnceLock<Api> = OnceLock::new();
 struct Shared {
     subscriptions: Mutex<HashSet<u32>>,
     stopped: AtomicBool,
+    popup: Mutex<Option<Popup>>,
+}
+
+struct Popup {
+    cancelled: Arc<AtomicBool>,
+    pending: Option<MenuCall>,
+}
+
+struct MenuCall {
+    menu: OwnedResourceAsyncLease,
+    x: i32,
+    y: i32,
+    flags: u32,
+    reply: SyncSender<u32>,
+}
+
+pub struct PopupMenuRequest {
+    shared: Arc<Shared>,
+    hwnd: usize,
+    cancelled: Arc<AtomicBool>,
+    result: Mutex<Receiver<u32>>,
+}
+
+impl PopupMenuRequest {
+    pub fn try_wait(&self) -> Result<Option<u32>> {
+        let result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        match result.try_recv() {
+            Ok(command) => Ok(Some(command)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(invalid_argument(
+                "message window closed before menu completion",
+            )),
+        }
+    }
+
+    pub fn wait(&self) -> Result<u32> {
+        self.result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv()
+            .map_err(|_| invalid_argument("message window closed before menu completion"))
+    }
+
+    pub fn cancel(&self) -> Result<()> {
+        self.shared.cancel_popup(self.hwnd, Some(&self.cancelled))
+    }
+}
+
+impl Drop for PopupMenuRequest {
+    fn drop(&mut self) {
+        let _ = self.cancel();
+    }
+}
+
+impl Shared {
+    fn cancel_popup(&self, hwnd: usize, request: Option<&Arc<AtomicBool>>) -> Result<()> {
+        let slot = self.popup.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(popup) = slot.as_ref() else {
+            return Ok(());
+        };
+        if request.is_some_and(|id| !Arc::ptr_eq(id, &popup.cancelled)) {
+            return Ok(());
+        }
+        popup.cancelled.store(true, Ordering::Release);
+        if popup.pending.is_none() {
+            let api = API.get().expect("published window API");
+            let hwnd = HWND(hwnd as *mut _);
+            // A saturated posted-message queue must not strand a modal pump.
+            unsafe {
+                if (api.post)(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0)) == 0
+                    && (api.notify)(hwnd, WM_CANCELMODE, WPARAM(0), LPARAM(0)) == 0
+                {
+                    return Err(last_error());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn track(&self, api: &Api, hwnd: HWND) {
+        let (call, cancelled) = {
+            let mut slot = self.popup.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(popup) = slot.as_mut() else { return };
+            let Some(call) = popup.pending.take() else {
+                return;
+            };
+            (call, popup.cancelled.clone())
+        };
+        // USER32 runs a nested message loop. Hold neither a lock nor a TLS
+        // borrow across these calls; only the pump owns the transferred lease.
+        let stopping = || cancelled.load(Ordering::Acquire) || self.stopped.load(Ordering::Acquire);
+        if !stopping() {
+            unsafe { (api.foreground)(hwnd) };
+        }
+        let command = if stopping() {
+            0
+        } else {
+            unsafe {
+                let command = (api.track)(
+                    call.menu.raw(),
+                    call.flags | TPM_RETURNCMD.0 | TPM_NONOTIFY.0,
+                    call.x,
+                    call.y,
+                    hwnd,
+                    std::ptr::null(),
+                );
+                (api.post)(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                command as u32
+            }
+        };
+        drop(call.menu);
+        self.popup.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = call.reply.send(command);
+    }
 }
 
 struct Dispatch {
@@ -126,6 +259,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
     });
     if destroyed {
         unsafe { (api.quit)(0) };
+    }
+    if message == WM_CANCELMODE
+        && OWNER.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.hwnd == hwnd)
+        })
+    {
+        unsafe { (api.end_menu)() };
     }
     unsafe { (api.default_proc)(hwnd, message, w, l) }
 }
@@ -190,6 +332,11 @@ fn pump(
                     0 => break,
                     _ => {}
                 }
+                // Only the outer loop can start tracking, never a nested send.
+                if msg.message == TRACK_MENU && msg.hwnd == hwnd {
+                    shared.track(api, hwnd);
+                    continue;
+                }
                 // DispatchMessage interprets WM_TIMER.lParam as a function pointer.
                 if msg.message != WM_TIMER || msg.lParam.0 == 0 {
                     unsafe {
@@ -200,6 +347,15 @@ fn pump(
             }
         }
         shared.stopped.store(true, Ordering::Release);
+        let popup = shared
+            .popup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(call) = popup.and_then(|p| p.pending) {
+            drop(call.menu);
+            let _ = call.reply.send(0);
+        }
         if OWNER.with(|slot| slot.borrow().is_some()) && unsafe { (api.destroy)(hwnd) } == 0 {
             return Err(last_error());
         }
@@ -270,7 +426,11 @@ impl Win32MessageWindow {
 
     fn subscription(&self, message: u32, enabled: bool) -> Result<()> {
         self.hwnd()?;
-        if matches!(message, WM_NULL | WM_CLOSE | WM_QUIT | WM_NCDESTROY) || message > 0xffff {
+        if matches!(
+            message,
+            WM_NULL | WM_CLOSE | WM_QUIT | WM_NCDESTROY | TRACK_MENU
+        ) || message > 0xffff
+        {
             return Err(invalid_argument("invalid or reserved window message"));
         }
         let mut ids = self
@@ -320,12 +480,62 @@ impl Win32MessageWindow {
         Ok(())
     }
 
+    /// Reserve a managed menu before returning to the host. Wait off the host
+    /// event loop; dropping the request also dismisses its own menu.
+    pub fn track_popup_menu(
+        &self,
+        menu: &Arc<OwnedResource>,
+        x: i32,
+        y: i32,
+        flags: u32,
+    ) -> Result<PopupMenuRequest> {
+        if flags & !ALLOWED_FLAGS != 0 {
+            return Err(invalid_argument("unsupported popup menu flags"));
+        }
+        let mut slot = self.shared.popup.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = self.hwnd()?;
+        if slot.is_some() {
+            return Err(invalid_argument(
+                "message window is busy tracking a popup menu",
+            ));
+        }
+        let menu = menu.async_lease(Cleanup::DestroyMenu)?;
+        let (reply, result) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        *slot = Some(Popup {
+            cancelled: cancelled.clone(),
+            pending: Some(MenuCall {
+                menu,
+                x,
+                y,
+                flags,
+                reply,
+            }),
+        });
+        if unsafe { (self.api.post)(HWND(hwnd as *mut _), TRACK_MENU, WPARAM(0), LPARAM(0)) } == 0 {
+            let error = last_error();
+            slot.take();
+            return Err(error);
+        }
+        Ok(PopupMenuRequest {
+            shared: self.shared.clone(),
+            hwnd,
+            cancelled,
+            result: Mutex::new(result),
+        })
+    }
+
     pub fn close(&self) -> Result<()> {
         let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(handle) = thread.take() {
-            if !self.shared.stopped.swap(true, Ordering::AcqRel) {
-                // A full queue already wakes GetMessage. The flag stops even a
-                // saturated pump before its next wait.
+            self.shared.stopped.store(true, Ordering::Release);
+            if let Err(error) = self.shared.cancel_popup(self.hwnd, None) {
+                *thread = Some(handle);
+                return Err(error);
+            }
+            // A full queue already wakes GetMessage. The flag stops even a
+            // saturated pump before its next wait.
+            if !handle.is_finished() {
                 unsafe { (self.api.wake)(self.thread_id, WM_NULL, WPARAM(0), LPARAM(0)) };
             }
             join(handle)?;
@@ -345,6 +555,61 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+
+    #[test]
+    fn modal_menu_dismissal_and_shutdown_release_the_lease() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, GUI_POPUPMENUMODE, GUITHREADINFO, GetGUIThreadInfo,
+            MF_STRING, TPM_RECURSE,
+        };
+        let raw = unsafe { CreatePopupMenu().unwrap() };
+        let menu = unsafe { OwnedResource::adopt(raw.0 as usize, Cleanup::DestroyMenu).unwrap() };
+        unsafe { AppendMenuW(raw, MF_STRING, 42, windows_core::w!("Test")).unwrap() };
+        let (window, _) = Win32MessageWindow::new().unwrap();
+        assert!(window.subscribe(TRACK_MENU).is_err());
+        assert!(window.post_message(TRACK_MENU, 0, 0).is_err());
+        assert!(window.track_popup_menu(&menu, 0, 0, TPM_RECURSE.0).is_err());
+        for closing in [false, true] {
+            let request = Arc::new(
+                window
+                    .track_popup_menu(&menu, 10, 10, TPM_NOANIMATION.0)
+                    .unwrap(),
+            );
+            let waiter = request.clone();
+            let thread = thread::spawn(move || waiter.wait());
+            // TPM_NONOTIFY suppresses WM_ENTERMENULOOP. Observe USER32's
+            // actual modal state rather than merely seeing the queued lease.
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                unsafe { GetGUIThreadInfo(window.thread_id, &mut gui).unwrap() };
+                if gui.flags.contains(GUI_POPUPMENUMODE) {
+                    break;
+                }
+                assert!(
+                    !thread.is_finished() && std::time::Instant::now() < deadline,
+                    "popup did not enter modal tracking: {:?}",
+                    gui.flags
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(menu.close().is_err());
+            assert!(window.track_popup_menu(&menu, 0, 0, 0).is_err());
+            if closing {
+                window.close().unwrap();
+            } else {
+                request.cancel().unwrap();
+            }
+            assert_eq!(thread.join().unwrap().unwrap(), 0);
+            assert!(!menu.has_async_leases());
+        }
+        menu.close().unwrap();
+        let (other, _) = Win32MessageWindow::new().unwrap();
+        assert!(other.track_popup_menu(&menu, 0, 0, 0).is_err());
+    }
 
     #[test]
     fn subscribed_messages_preserve_pointer_width_and_order() {

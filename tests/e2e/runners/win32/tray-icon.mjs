@@ -3,13 +3,21 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { DynWin32MessageWindow } from "../../../../bindings/js/dist/win32.js";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  DynWin32MessageWindow, hiword, loadIconFromFile, loword, signedHiword, signedLoword,
+} from "../../../../bindings/js/dist/win32.js";
 import {
   createNotifyIconDataW, NOTIFYICON_VERSION_4, shell_NotifyIconW,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
-import { NOTIFY_ICON_MESSAGE as NIM } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/NOTIFY_ICON_MESSAGE.js";
 import {
-  appendMenuW, copyIcon, createPopupMenu, createWindowExW, destroyMenu, destroyWindow,
+  NOTIFY_ICON_MESSAGE as NIM, NOTIFY_ICON_DATA_FLAGS as NIF,
+  NOTIFY_ICON_INFOTIP_FLAGS as NIIF, NOTIFY_ICON_STATE as NIS,
+} from "../../e2e_generated/win32/win32/windows/win32/ui/shell/index.mjs";
+import {
+  appendMenuW, copyIcon, createPopupMenu, createWindowExW, destroyIcon, destroyMenu, destroyWindow,
   findWindowW, IDI_APPLICATION, isMenu, loadIconW, setMenu,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 
@@ -84,7 +92,18 @@ try {
   win.subscribe(win.registerWindowMessage("TaskbarCreated"));
   const stock = loadIconW(null, `#${IDI_APPLICATION}`).result;
   assert.ok(stock);
-  icon = copyIcon(stock).result;
+  assert.ok(destroyIcon(copyIcon(stock).result).result);
+  const dir = mkdtempSync(join(tmpdir(), "dynwinrt-icon-"));
+  try {
+    const path = join(dir, "test.ico");
+    // ICONDIR, one entry, a 1x1 BGRA DIB and its padded AND mask.
+    writeFileSync(path, Buffer.from(
+      "00000100010001010000010020003000000016000000" +
+      "280000000100000002000000010020000000000004000000000000000000000000000000000000000080ffff00000000", "hex"));
+    icon = loadIconFromFile(path);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
   assert.ok(icon);
   menu = createPopupMenu().result;
   assert.ok(menu);
@@ -120,7 +139,9 @@ try {
   assert.equal(probe.getField("Anonymous"), 4);
   assert.equal(probe.getField("guidItem").toLowerCase(), guidItem);
   const nid = createNotifyIconDataW({
-    ...identity, uFlags: 7, uCallbackMessage: callback, hIcon: icon, szTip: "dynwinrt tray test",
+    ...identity, uFlags: NIF.NIF_MESSAGE | NIF.NIF_ICON | NIF.NIF_TIP,
+    dwStateMask: NIS.NIS_HIDDEN, dwInfoFlags: NIIF.NIIF_INFO,
+    uCallbackMessage: callback, hIcon: icon, szTip: "dynwinrt tray test",
   });
   const desktop = Boolean(findWindowW("Shell_TrayWnd", null).result);
   const probeOk = desktop && probeTray();
@@ -139,7 +160,9 @@ try {
     win.postMessage(callback, 42n, -7n);
     const timer = setTimeout(() => deliver(null), 5000);
     try {
-      assert.deepEqual(await delivered, { hwnd: win.hwnd, message: callback, wParam: 42n, lParam: -7n });
+      const event = await delivered;
+      assert.deepEqual(event, { hwnd: win.hwnd, message: callback, wParam: 42n, lParam: -7n });
+      assert.deepEqual([loword(event.wParam), hiword(event.wParam), signedLoword(event.lParam), signedHiword(event.lParam)], [42, 0, -7, -1]);
     } finally {
       clearTimeout(timer);
     }
@@ -148,13 +171,25 @@ try {
     if (probeOk && added) assert.equal(deleted, true);
   }
   assert.ok(isMenu(menu));
+  await assert.rejects(win.trackPopupMenu(icon, 0, 0));
+  await assert.rejects(win.trackPopupMenu(menu, 0, 0, 1));
+  const command = win.trackPopupMenu(menu, 10, 10);
+  try {
+    assert.throws(() => menu.close());
+    await assert.rejects(win.trackPopupMenu(menu, 0, 0));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } finally {
+    win.close();
+  }
+  assert.equal(await command, 0);
   assert.ok(destroyMenu(menu).result);
   assert.ok(menu.closed);
-  icon.close();
+  assert.ok(destroyIcon(icon).result);
+  assert.ok(icon.closed);
   assert.throws(() => shell_NotifyIconW(NIM.NIM_MODIFY, nid), /closed/i);
   console.log(`[win32] tray lifecycle passed (Explorer tray: ${desktop})`);
 } finally {
-  try { menu?.close(); } finally {
-    try { icon?.close(); } finally { win.close(); }
+  try { win.close(); } finally {
+    try { icon?.close(); } finally { menu?.close(); }
   }
 }

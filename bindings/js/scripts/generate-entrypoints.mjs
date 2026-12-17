@@ -740,6 +740,7 @@ writeFileSync(
 const win32NativeExports = [
   'win32WindowCreate', 'win32WindowClosed', 'win32WindowClose', 'win32WindowHwnd',
   'win32WindowRegister', 'win32WindowSubscription', 'win32WindowPost',
+  'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
   'DynWin32', 'DynWin32Unsafe', 'win32CarrierKind',
   'win32NativeStructBytes', 'win32NativeStructLength',
   'win32NativeStructAlignment', 'win32NativeStructFieldNames',
@@ -994,6 +995,7 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   'module.exports.DynWinRtValue = native.DynWinRtValue',
   'module.exports.asWin32Handle = function asWin32Handle(value) { return native.win32HandleBits(value, false) }',
   'module.exports.asWin32Hwnd = function asWin32Hwnd(value) { return native.win32HandleBits(value, true) }',
+  'module.exports.loadIconFromFile = (...args) => project(native.win32LoadIconFromFile(...args))',
   ...win32CarrierNames.map((name) => `module.exports.${name} = ${name}`),
   '',
 ].join('\n'))

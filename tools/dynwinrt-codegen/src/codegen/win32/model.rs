@@ -2251,10 +2251,48 @@ pub(super) fn enum_definitions(raw: &RawFunction) -> Result<Vec<EnumDefinition>,
         collect_raw_enum(&parameter.typ, &mut definitions)?;
         if let Some(buffer) = &parameter.buffer {
             collect_raw_enum(&buffer.element, &mut definitions)?;
+        } else if !parameter.reserved && parameter.direction != RawDirection::Out {
+            collect_builder_enums(&parameter.typ, &mut definitions)?;
         }
     }
     collect_raw_enum(&raw.return_type, &mut definitions)?;
     Ok(definitions.into_values().collect())
+}
+
+fn collect_builder_enums(
+    raw: &RawType,
+    definitions: &mut BTreeMap<(String, String), EnumDefinition>,
+) -> Result<(), String> {
+    let RawBaseType::Named {
+        kind: RawNamedKind::NativeStruct { layout },
+        ..
+    } = &raw.base
+    else {
+        return Ok(());
+    };
+    let Some(contract) = Registry::builtin()?
+        .layout_contract(layout)?
+        .filter(|contract| contract.builder.is_some())
+    else {
+        return Ok(());
+    };
+    // Only expose enums for scalar inputs the builder actually accepts.
+    for policy in &contract.fields {
+        if !matches!(
+            policy.contract,
+            FieldContract::U16Input { .. }
+                | FieldContract::U32Input { .. }
+                | FieldContract::I32Input { .. }
+        ) {
+            continue;
+        }
+        for variant in &layout.variants {
+            if let Some(field) = variant.fields.iter().find(|f| f.name == policy.name) {
+                collect_raw_enum(&field.typ, definitions)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_raw_enum(

@@ -726,6 +726,33 @@ subpaths:
   utility initialization. Never imported by Tier 1 or safe generated Win32
   modules.
 
+The safe `/win32` entrypoint also exposes `DynWin32MessageWindow` and helpers
+for tray applications. `loword` and `hiword` extract bits 0–15 and 16–31;
+`signedLoword` and `signedHiword` interpret them as signed screen coordinates.
+All four accept a `bigint` or safe integer and return a `number`.
+
+```js
+import { loadIconFromFile, signedLoword, signedHiword } from '@microsoft/dynwinrt/win32'
+
+const icon = loadIconFromFile('app.ico', 16, 16)
+// Keep icon alive until the tray entry is removed, then call icon.close().
+
+// For a message whose wParam packs screen coordinates:
+function showMenu(win, menu, wParam) {
+  return win.trackPopupMenu(menu, signedLoword(wParam), signedHiword(wParam))
+}
+```
+
+`loadIconFromFile(path, width?, height?)` returns an owned
+`DynWin32Resource<'HICON'>` cleaned up with `DestroyIcon`. Dimensions must be
+nonnegative integers. Omit both or pass two zeros for the system default size.
+`win.trackPopupMenu(menu, x, y, flags?)` borrows a managed `HMENU` immediately
+and returns a `Promise<number>` without blocking Node. Await it before closing
+the menu. The result is the selected command ID or zero on dismissal. The
+window supplies `TPM_RETURNCMD | TPM_NONOTIFY`; pass only supported positioning,
+right-button, layout or animation flags. Keep the window alive until `close()`,
+which also dismisses an active menu.
+
 Generated `Apis` modules (`WIN32_MANIFEST_VERSION = 4`) emit:
 
 - **Constants and enums** (`HKEY_LOCAL_MACHINE`, `KEY_READ`, bitwise flags,

@@ -1114,6 +1114,20 @@ impl DynWin32NativeStruct {
 pub struct DynWin32Resource(Arc<dynwinrt::win32::OwnedResource>);
 boundary::carrier!(DynWin32Resource, 3, "DynWin32Resource");
 
+#[napi]
+pub fn win32_load_icon_from_file(
+  #[napi(ts_arg_type = "string")] path: Unknown,
+  width: f64,
+  height: f64,
+) -> napi::Result<DynWin32Resource> {
+  check_integer(width, 0.0, i32::MAX as f64, "loadIconFromFile width")?;
+  check_integer(height, 0.0, i32::MAX as f64, "loadIconFromFile height")?;
+  let units = storage::utf16(path.value().env, path.raw())?;
+  dynwinrt::win32::load_icon_from_file(&units, width as i32, height as i32)
+    .map(DynWin32Resource)
+    .map_err(map_win32_error)
+}
+
 impl DynWin32Resource {
   pub fn value(&self) -> BigInt {
     BigInt::from(self.0.raw() as u64)
