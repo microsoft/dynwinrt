@@ -122,6 +122,9 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
                 )
             },
         ),
+        (json!({"kind":"raw-handle-input","parameter":1}), |e| {
+            matches!(e, FunctionEffect::RawHandleInput { parameter: 1 })
+        }),
         (json!({"kind":"return-status","status":"zero"}), |e| {
             matches!(
                 e,
@@ -476,6 +479,13 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
             FunctionEffect::BorrowedResourceInput {
                 parameter: 0,
                 cleanup: Cleanup::FindClose,
+            },
+        ],
+        vec![
+            FunctionEffect::RawHandleInput { parameter: 0 },
+            FunctionEffect::BorrowedResourceInput {
+                parameter: 0,
+                cleanup: Cleanup::DestroyMenu,
             },
         ],
         vec![FunctionEffect::BorrowedResourceInput {

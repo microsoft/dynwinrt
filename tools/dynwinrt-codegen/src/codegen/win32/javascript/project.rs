@@ -149,6 +149,8 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
             name: unique_name(input_name(&param.raw_name, surface_index), &mut input_names),
             typ: if param.consumes_resource {
                 SurfaceType::ManagedResource(param.typ.handle_name())
+            } else if param.raw_handle_input {
+                SurfaceType::RawHandle(param.typ.handle_name().expect("validated raw handle"))
             } else if param.null_null_terminated && matches!(param.typ, ValueType::StringPointer(_))
             {
                 match param.typ {

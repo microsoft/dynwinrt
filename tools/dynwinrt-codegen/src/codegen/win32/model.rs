@@ -419,7 +419,12 @@ pub(super) fn validate_function_with_policy(
                     ));
                 }
             }
-            let mut resource_cleanup = handle_resource_cleanup(&parameter.typ);
+            let raw_handle_input = policy.raw_handle_input(parameter_index);
+            let mut resource_cleanup = if raw_handle_input {
+                Cleanup::None
+            } else {
+                handle_resource_cleanup(&parameter.typ)
+            };
             if cleanup != Cleanup::None
                 && matches!(&typ, ValueType::Handle { .. })
                 && !compatible_handle_cleanup(&parameter.typ, cleanup)
@@ -497,6 +502,7 @@ pub(super) fn validate_function_with_policy(
                 reserved: parameter.reserved,
                 null_null_terminated: parameter.null_null_terminated,
                 cleanup,
+                raw_handle_input,
                 consumes_resource,
                 resource_cleanup,
                 buffer,

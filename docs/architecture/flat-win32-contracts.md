@@ -40,7 +40,8 @@ listeners before closing. Close wakes and joins the pump and is idempotent.
 Generate `Windows.Win32.UI.Shell.Apis` and
 `Windows.Win32.UI.WindowsAndMessaging.Apis` together. Pass the message
 window's `hwnd` directly to `createNotifyIconDataW({ hWnd: win.hwnd, ... })`
-or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. The builder sets
+or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. Use a live, nonzero
+`hWnd`; check lookup results such as `FindWindowW` first. The builder sets
 `cbSize` (976 bytes on x64 and ARM64, 956 on x86), checks `uFlags` against
 `0xff`, and reserves a terminating NUL in `szTip`, `szInfo`, and `szInfoTitle`
 (127, 255, and 63 usable UTF-16 code units). It exposes the four-byte
@@ -51,6 +52,10 @@ or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. The builder sets
 menu that can be closed on another thread. The generated
 `DestroyMenu` now consumes a managed `HMENU` rather than accepting raw handles.
 Both factories return a nullable `result` with `lastError` / `last_error`.
+`AppendMenuW` and `TrackPopupMenu` borrow managed menus. `CreateWindowExA/W`
+and `SetMenu` accept only raw `HMENU` values or null because destroying a
+window also destroys its attached menu. For `WS_CHILD`, the same creation
+slot carries a control ID rather than transferring ownership.
 
 Subscribe to the callback and `TaskbarCreated` before `NIM_ADD`. Use
 `shell_NotifyIconW` / `shell_notify_icon_w` with `NOTIFY_ICON_MESSAGE` values;

@@ -201,6 +201,9 @@ pub(crate) enum FunctionEffect {
         #[serde(deserialize_with = "string_enum")]
         cleanup: Cleanup,
     },
+    RawHandleInput {
+        parameter: usize,
+    },
     ReturnStatus {
         #[serde(deserialize_with = "string_enum")]
         status: StatusMeaning,
@@ -245,6 +248,7 @@ impl FunctionEffect {
             }
             Self::OwnedReturn { .. } | Self::BorrowedReturn {} => "return".into(),
             Self::OwnedOutput { parameter, .. }
+            | Self::RawHandleInput { parameter }
             | Self::ConsumedInput { parameter, .. }
             | Self::BorrowedResourceInput { parameter, .. } => {
                 format!("ownership:{parameter}")
@@ -650,6 +654,12 @@ impl FunctionPolicy<'_> {
             .or_else(|| self.result_cleanup(ResultTarget::Parameter { index }))
     }
 
+    pub fn raw_handle_input(&self, index: usize) -> bool {
+        self.effects().any(|effect| {
+            matches!(effect, FunctionEffect::RawHandleInput { parameter } if *parameter == index)
+        })
+    }
+
     pub fn consumed_input(&self, index: usize) -> Option<Cleanup> {
         self.effects().find_map(|effect| match effect {
             FunctionEffect::ConsumedInput { parameter, cleanup } if *parameter == index => {
@@ -772,6 +782,7 @@ impl FunctionPolicy<'_> {
                 FunctionEffect::OwnedReturn { .. }
                 | FunctionEffect::BorrowedReturn {}
                 | FunctionEffect::OwnedOutput { .. }
+                | FunctionEffect::RawHandleInput { .. }
                 | FunctionEffect::ConsumedInput { .. }
                 | FunctionEffect::BorrowedResourceInput { .. }
                 | FunctionEffect::ReturnStatus { .. }
@@ -1030,6 +1041,7 @@ impl Registry {
                     } => vec![*parameter, *count_parameter],
                     FunctionEffect::UnsupportedCountUnit { parameter }
                     | FunctionEffect::OwnedOutput { parameter, .. }
+                    | FunctionEffect::RawHandleInput { parameter }
                     | FunctionEffect::ConsumedInput { parameter, .. }
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter }
@@ -1396,6 +1408,20 @@ impl Registry {
                                         }
                                     );
                             handle_out || string_out || opaque_handle_out
+                        })
+                    }
+                    FunctionEffect::RawHandleInput { parameter } => {
+                        raw.parameters.get(*parameter).is_some_and(|p| {
+                            p.direction == RawDirection::In
+                                && p.typ.pointer_depth == 0
+                                && p.buffer.is_none()
+                                && matches!(
+                                    p.typ.base,
+                                    RawBaseType::Named {
+                                        kind: RawNamedKind::Handle { .. },
+                                        ..
+                                    }
+                                )
                         })
                     }
                     FunctionEffect::ConsumedInput { parameter, .. }

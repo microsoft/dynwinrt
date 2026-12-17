@@ -10955,6 +10955,64 @@
       ]
     },
     {
+      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexa.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CreateWindowExA",
+        "name": "CreateWindowExA",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "5FD1DF68FF7F6B9B3E82DB8896016555CDC7250556DD355F40DA20BA578E911C"
+      },
+      "contracts": [
+        {
+          "kind": "raw-handle-input",
+          "parameter": 9
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexa"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.createwindowexw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CreateWindowExW",
+        "name": "CreateWindowExW",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "D6C7960C921056D6E54E9D6E4597EB8A2A67A631CDEA457CFACCCD8D7693729E"
+      },
+      "contracts": [
+        {
+          "kind": "raw-handle-input",
+          "parameter": 9
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowexw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.ui.windowsandmessaging.apis.destroyicon.v1",
       "selector": {
         "architectures": 7,
@@ -11035,6 +11093,35 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-loadiconw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.setmenu.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "SetMenu",
+        "name": "SetMenu",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "0096B810317853F1291FE8969AC103850A49B49C9305B48099A2A81AFC9EB0D6"
+      },
+      "contracts": [
+        {
+          "kind": "raw-handle-input",
+          "parameter": 1
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setmenu"
         },
         {
           "kind": "sdk-header",

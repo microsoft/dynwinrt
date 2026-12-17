@@ -3,7 +3,8 @@
 
 import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
 import {
-  copyIcon, createPopupMenu, destroyIcon, destroyMenu, loadIconW,
+  copyIcon, createPopupMenu, createWindowExW, destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
+  type HMENU,
 } from "../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import {
   getTickCount,
@@ -183,7 +184,7 @@ function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
 }
 void w9_7bChecks;
 
-function trayChecks(win: DynWin32MessageWindow) {
+function trayChecks(win: DynWin32MessageWindow, raw: HMENU) {
   const stock = loadIconW(null, "#32512").result;
   const icon: DynWin32Resource<"HICON"> | null = copyIcon(stock).result;
   const menu: DynWin32Resource<"HMENU"> | null = createPopupMenu().result;
@@ -191,7 +192,18 @@ function trayChecks(win: DynWin32MessageWindow) {
     hWnd: win.hwnd, hIcon: icon, hBalloonIcon: stock, uFlags: 7, szTip: "tray",
   });
   const added: boolean = shell_NotifyIconW(0, nid);
-  if (menu) destroyMenu(menu);
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, null, null);
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, raw, null);
+  setMenu(win.hwnd, raw);
+  setMenu(win.hwnd, null);
+  if (menu) {
+    isMenu(menu);
+    // @ts-expect-error Window attachment is not a temporary borrow.
+    createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, menu, null);
+    // @ts-expect-error A managed menu cannot be attached to a window.
+    setMenu(win.hwnd, menu);
+    destroyMenu(menu);
+  }
   // @ts-expect-error Shared icons cannot be destroyed.
   destroyIcon(stock);
   // @ts-expect-error A key cannot identify a window.

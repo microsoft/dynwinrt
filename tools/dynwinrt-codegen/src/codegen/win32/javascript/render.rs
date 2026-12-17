@@ -1681,6 +1681,7 @@ fn handle_input_dts_type(name: &str) -> String {
 fn collect_handle_alias(typ: &SurfaceType, handles: &mut BTreeSet<String>) {
     match typ {
         SurfaceType::Handle(name)
+        | SurfaceType::RawHandle(name)
         | SurfaceType::ManagedResource(Some(name))
         | SurfaceType::Resource(Some(name))
         | SurfaceType::ResourceOrHandle(Some(name)) => {
@@ -1789,7 +1790,9 @@ fn dts_type(typ: &SurfaceType) -> String {
         SurfaceType::Boolean => "boolean".into(),
         SurfaceType::Number => "number".into(),
         SurfaceType::BigInt => "bigint".into(),
-        SurfaceType::Enum(name) | SurfaceType::Handle(name) => name.clone(),
+        SurfaceType::Enum(name) | SurfaceType::Handle(name) | SurfaceType::RawHandle(name) => {
+            name.clone()
+        }
         SurfaceType::Buffer => "Buffer | Uint8Array".into(),
         SurfaceType::String(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | Buffer | Uint8Array".into()

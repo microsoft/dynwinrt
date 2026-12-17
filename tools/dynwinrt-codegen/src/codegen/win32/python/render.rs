@@ -70,6 +70,7 @@ pub(crate) fn collect_handles(apis: &PyProjectedApis) -> BTreeSet<String> {
     }
     let collect_surface = |typ: &PySurfaceType, out: &mut BTreeSet<String>| match typ {
         PySurfaceType::Handle(name)
+        | PySurfaceType::RawHandle(name)
         | PySurfaceType::ManagedResource(Some(name))
         | PySurfaceType::Resource(Some(name))
         | PySurfaceType::ResourceOrHandle(Some(name)) => {

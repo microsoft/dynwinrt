@@ -108,13 +108,16 @@ from win32.windows.win32.ui.shell import (
 from win32.windows.win32.ui.windows_and_messaging import (
     copy_icon,
     create_popup_menu,
+    create_window_ex_w,
     destroy_icon,
     destroy_menu,
+    is_menu,
     load_icon_w,
+    set_menu,
 )
 
 
-def check_tray(win: DynWin32MessageWindow) -> None:
+def check_tray(win: DynWin32MessageWindow, raw: HMENU) -> None:
     stock = load_icon_w(None, "#32512").result
     assert_type(stock, HICON)
     icon = copy_icon(stock).result
@@ -125,7 +128,14 @@ def check_tray(win: DynWin32MessageWindow) -> None:
         h_wnd=win.hwnd, h_icon=icon, h_balloon_icon=stock, u_flags=7, sz_tip="tray"
     )
     assert_type(shell_notify_icon_w(0, nid), bool)
+    create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, None, None)
+    create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, raw, None)
+    set_menu(win.hwnd, raw)
+    set_menu(win.hwnd, None)
     if menu is not None:
+        assert_type(is_menu(menu), bool)
+        create_window_ex_w(0, "STATIC", None, 0, 0, 0, 1, 1, None, menu, None)  # type: ignore[arg-type]
+        set_menu(win.hwnd, menu)  # type: ignore[arg-type]
         destroy_menu(menu)
     destroy_icon(stock)  # type: ignore[arg-type]
     create_notify_icon_data_w(h_wnd=HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]

@@ -22,9 +22,13 @@ from win32.windows.win32.ui.windows_and_messaging import (
     append_menu_w,
     copy_icon,
     create_popup_menu,
+    create_window_ex_w,
     destroy_menu,
+    destroy_window,
     find_window_w,
+    is_menu,
     load_icon_w,
+    set_menu,
 )
 
 
@@ -36,6 +40,15 @@ def rejected(**fields):
     raise AssertionError(f"Accepted invalid fields: {fields}")
 
 
+def rejects_managed_menu(function, *args):
+    try:
+        function(*args)
+    except DynWin32CallError as error:
+        assert "resource cleanup kind" in str(error)
+    else:
+        raise AssertionError("Dispatched with a managed menu in a raw-only slot")
+
+
 callback = 0x8001
 with DynWin32MessageWindow() as win:
     win.subscribe(callback)
@@ -43,6 +56,18 @@ with DynWin32MessageWindow() as win:
     stock = load_icon_w(None, f"#{IDI_APPLICATION}").result
     assert stock
     with copy_icon(stock).result as icon, create_popup_menu().result as menu:
+        window_args = (0, "STATIC", None, 0, 0, 0, 1, 1, None)
+        rejects_managed_menu(create_window_ex_w, *window_args, menu, None)
+        hwnd = create_window_ex_w(*window_args, None, None).result
+        assert hwnd
+        try:
+            rejects_managed_menu(set_menu, hwnd, menu)
+            assert set_menu(hwnd, None).result
+            child = create_window_ex_w(0, "STATIC", None, 0x40000000, 0, 0, 1, 1, hwnd, 42, None)
+            assert child.result
+        finally:
+            assert destroy_window(hwnd).result
+        assert is_menu(menu)
         assert append_menu_w(menu, 0, 1, "Exit").result
         identity = dict(h_wnd=win.hwnd, u_id=1)
         rejected(h_wnd=None)
@@ -91,6 +116,7 @@ with DynWin32MessageWindow() as win:
             deleted = shell_notify_icon_w(NIM.NIM_DELETE, nid)
             if desktop and added:
                 assert deleted
+        assert is_menu(menu)
         assert destroy_menu(menu).result
         assert menu.closed
     try:

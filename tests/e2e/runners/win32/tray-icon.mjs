@@ -8,7 +8,8 @@ import {
 } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
 import { NOTIFY_ICON_MESSAGE as NIM } from "../../e2e_generated/win32/win32/windows/win32/ui/shell/NOTIFY_ICON_MESSAGE.js";
 import {
-  appendMenuW, copyIcon, createPopupMenu, destroyMenu, findWindowW, IDI_APPLICATION, loadIconW,
+  appendMenuW, copyIcon, createPopupMenu, createWindowExW, destroyMenu, destroyWindow,
+  findWindowW, IDI_APPLICATION, isMenu, loadIconW, setMenu,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 
 const callback = 0x8001;
@@ -27,6 +28,19 @@ try {
   assert.ok(icon);
   menu = createPopupMenu().result;
   assert.ok(menu);
+  const createWindow = (hMenu) => createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, hMenu, null).result;
+  assert.throws(() => createWindow(menu), /resource cleanup kind/);
+  const hwnd = createWindow(null);
+  assert.ok(hwnd);
+  try {
+    assert.throws(() => setMenu(hwnd, menu), /resource cleanup kind/);
+    assert.ok(setMenu(hwnd, null).result);
+    const child = createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, hwnd, 42, null);
+    assert.ok(child.result);
+  } finally {
+    assert.ok(destroyWindow(hwnd).result);
+  }
+  assert.ok(isMenu(menu));
   assert.ok(appendMenuW(menu, 0, 1n, "Exit").result);
   const identity = { hWnd: win.hwnd, uID: 1 };
   assert.throws(() => createNotifyIconDataW(), /null/);
@@ -70,6 +84,7 @@ try {
     const deleted = shell_NotifyIconW(NIM.NIM_DELETE, nid);
     if (desktop && added) assert.equal(deleted, true);
   }
+  assert.ok(isMenu(menu));
   assert.ok(destroyMenu(menu).result);
   assert.ok(menu.closed);
   icon.close();

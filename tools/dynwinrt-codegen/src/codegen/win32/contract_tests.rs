@@ -1317,6 +1317,87 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
 }
 
 #[test]
+fn menu_attachment_requires_raw_handles_but_menu_operations_borrow_resources() {
+    use crate::codegen::win32::{generate_apis_files, generate_apis_py_files};
+    let Some(path) = metadata() else { return };
+    let mut api =
+        crate::win32_metadata::parse_apis(&path, "Windows.Win32.UI.WindowsAndMessaging", "Apis")
+            .unwrap();
+    let cases = [
+        (
+            "CreateWindowExA",
+            "createWindowExA",
+            "create_window_ex_a",
+            9,
+            true,
+        ),
+        (
+            "CreateWindowExW",
+            "createWindowExW",
+            "create_window_ex_w",
+            9,
+            true,
+        ),
+        ("SetMenu", "setMenu", "set_menu", 1, true),
+        ("AppendMenuW", "appendMenuW", "append_menu_w", 0, false),
+        ("IsMenu", "isMenu", "is_menu", 0, false),
+        (
+            "TrackPopupMenu",
+            "trackPopupMenu",
+            "track_popup_menu",
+            0,
+            false,
+        ),
+    ];
+    api.functions
+        .retain(|f| cases.iter().any(|c| c.0 == f.name));
+    let (js, omitted) = generate_apis_files(&api, "@microsoft/dynwinrt/win32");
+    assert!(omitted.is_empty(), "{omitted:?}");
+    let (py, omitted) = generate_apis_py_files(&api);
+    assert!(omitted.is_empty(), "{omitted:?}");
+    for (name, js_name, py_name, index, raw) in cases {
+        let function = project_one(
+            api.functions
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap()
+                .clone(),
+        );
+        let parameter = &function.runtime.parameters[index];
+        assert!(!parameter.consumes_resource);
+        assert_eq!(
+            parameter.resource_cleanup,
+            if raw {
+                Cleanup::None
+            } else {
+                Cleanup::DestroyMenu
+            },
+            "{name}"
+        );
+        let ts = js
+            .dts
+            .lines()
+            .find(|line| line.starts_with(&format!("export declare function {js_name}(")))
+            .unwrap();
+        let stub = py
+            .pyi
+            .lines()
+            .find(|line| line.starts_with(&format!("def {py_name}(")))
+            .unwrap();
+        if raw {
+            assert!(ts.contains("hMenu: HMENU | null"), "{ts}");
+            assert!(stub.contains("h_menu: HMENU | None"), "{stub}");
+        } else {
+            assert!(ts.contains("hMenu: DynWin32HandleInput<'HMENU'>"), "{ts}");
+            assert!(
+                stub.contains("h_menu: HMENU | _DynWin32Resource[HMENU]"),
+                "{stub}"
+            );
+        }
+    }
+}
+
+#[test]
 fn notification_icon_builder_matches_shellapi_and_omits_ansi() {
     let Some(path) = metadata() else { return };
     let shell = "Windows.Win32.UI.Shell";
