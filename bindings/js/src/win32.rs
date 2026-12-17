@@ -26,6 +26,8 @@ mod call_error;
 #[path = "win32_io.rs"]
 mod io;
 pub use io::DynWin32OverlappedOperation;
+#[path = "win32_message_window.rs"]
+mod message_window;
 #[path = "win32_spec.rs"]
 mod specification;
 #[path = "win32_storage.rs"]

@@ -4956,6 +4956,7 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
     m.add_class::<DynWin32Function>()?;
     m.add_class::<DynWin32CallResult>()?;
     m.add_class::<DynWin32SubsystemContext>()?;
+    m.add_class::<crate::win32_message_window::MessageWindow>()?;
 
     m.add_function(wrap_pyfunction!(init_winsock, &m)?)?;
     m.add_function(wrap_pyfunction!(init_gdi_plus, &m)?)?;

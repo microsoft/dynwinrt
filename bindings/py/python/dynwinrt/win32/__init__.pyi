@@ -6,7 +6,7 @@ import sys
 from collections.abc import Generator, Mapping, Sequence
 from enum import StrEnum
 from types import TracebackType
-from typing import Any, Generic, Literal, SupportsIndex, TypeAlias, final
+from typing import Any, Generic, Literal, NamedTuple, SupportsIndex, TypeAlias, final
 from typing_extensions import TypeVar as _DefaultTypeVar
 from uuid import UUID
 
@@ -105,6 +105,8 @@ __all__ = [
     "SOCKET",
     "Win32Subsystem",
     "DynWin32",
+    "DynWin32MessageWindow",
+    "DynWin32WindowMessage",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",
@@ -228,6 +230,28 @@ class DynWin32NativeStruct(Generic[_LayoutT_co]):
         def __release_buffer__(self, buffer: memoryview, /) -> None: ...
     def __repr__(self) -> str: ...
 
+
+class DynWin32WindowMessage(NamedTuple):
+    hwnd: HWND
+    message: int
+    wparam: int
+    lparam: int
+
+class DynWin32MessageWindow:
+    def __init__(self) -> None: ...
+    @property
+    def hwnd(self) -> HWND: ...
+    @property
+    def closed(self) -> bool: ...
+    def subscribe(self, message_id: int) -> None: ...
+    def unsubscribe(self, message_id: int) -> None: ...
+    def register_window_message(self, name: str) -> int: ...
+    def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None: ...
+    def receive(self, timeout_ms: int = 0) -> DynWin32WindowMessage | None: ...
+    async def next_message(self) -> DynWin32WindowMessage: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> DynWin32MessageWindow: ...
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None: ...
 
 @final
 class DynWin32SubsystemContext:

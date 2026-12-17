@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from enum import StrEnum as _StrEnum
 from importlib import import_module as _import_module
-from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any, NamedTuple as _NamedTuple
 
 if _TYPE_CHECKING:
     from asyncio import Future as _Future
@@ -82,6 +82,64 @@ async def _await_overlapped(future: _Future[int], retired: _Future[None]) -> int
         raise
 
 
+class DynWin32WindowMessage(_NamedTuple):
+    hwnd: HWND
+    message: int
+    wparam: int
+    lparam: int
+
+
+class DynWin32MessageWindow:
+    """Hidden top-level window. The HWND is borrowed until close."""
+
+    def __init__(self) -> None:
+        self._window = _native_win32.MessageWindow()
+
+    @property
+    def hwnd(self) -> HWND:
+        return HWND(self._window.hwnd)
+
+    @property
+    def closed(self) -> bool:
+        return self._window.closed
+
+    def subscribe(self, message_id: int) -> None:
+        self._window.subscribe(message_id)
+
+    def unsubscribe(self, message_id: int) -> None:
+        self._window.unsubscribe(message_id)
+
+    def register_window_message(self, name: str) -> int:
+        return self._window.register_window_message(name)
+
+    def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None:
+        self._window.post_message(message_id, wparam, lparam)
+
+    def receive(self, timeout_ms: int = 0) -> DynWin32WindowMessage | None:
+        """Wait up to timeout_ms without the GIL, returning None on timeout."""
+        record = self._window.receive(timeout_ms)
+        return None if record is None else DynWin32WindowMessage(*record)
+
+    async def next_message(self) -> DynWin32WindowMessage:
+        """Wait without leaving a consuming worker behind on cancellation."""
+        import asyncio
+
+        while (record := self.receive()) is None:
+            await asyncio.sleep(0.01)
+        return record
+
+    def close(self) -> None:
+        self._window.close()
+
+    def __enter__(self) -> DynWin32MessageWindow:
+        if self.closed:
+            raise ValueError("message window is closed")
+        return self
+
+    def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+        self.close()
+
+
 class Win32Subsystem(_StrEnum):
     """Supported safe optional Win32 subsystem identifiers."""
 
@@ -144,6 +202,8 @@ __all__ = [
     "SOCKET",
     "Win32Subsystem",
     "DynWin32",
+    "DynWin32MessageWindow",
+    "DynWin32WindowMessage",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",
