@@ -650,13 +650,27 @@ fn upper_first(value: &str) -> String {
 }
 
 fn render_async_function_js(output: &mut String, function: &ProjectedAsyncFunction) {
-    let runtime_method = match function.kind {
-        AsyncIoKind::Read => "beginReadFile",
-        AsyncIoKind::Write => "beginWriteFile",
+    let (parameters, start, result) = match function.kind {
+        AsyncIoKind::Read => (
+            "file, buffer, offset",
+            "beginReadFile(file, buffer, offset ?? 0n)",
+            "bytesTransferred",
+        ),
+        AsyncIoKind::Write => (
+            "file, buffer, offset",
+            "beginWriteFile(file, buffer, offset ?? 0n)",
+            "bytesTransferred",
+        ),
+        AsyncIoKind::ConnectNamedPipe => ("pipe", "beginConnectNamedPipe(pipe)", "undefined"),
+        AsyncIoKind::ReadDirectoryChanges => (
+            "directory, buffer, watchSubtree, notifyFilter",
+            "beginReadDirectoryChanges(directory, buffer, watchSubtree, notifyFilter)",
+            "{ bytesTransferred, overflow: bytesTransferred === 0 }",
+        ),
     };
     output.push_str(&format!(
-        "function {}(file, buffer, offset, signal) {{\n  try {{\n    if (signal != null && (typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function' || typeof signal.aborted !== 'boolean')) return Promise.reject(new TypeError('signal must be an AbortSignal'))\n    if (signal?.aborted) {{ const error = new Error('The operation was aborted'); error.name = 'AbortError'; return Promise.reject(error) }}\n  }} catch (error) {{ return Promise.reject(error) }}\n  let operation\n  let aborted = false\n  const abort = () => {{ aborted = true; operation?.cancel() }}\n  try {{ signal?.addEventListener('abort', abort, {{ once: true }}) }} catch (error) {{ return Promise.reject(error) }}\n  try {{ operation = DynWin32.{}(file, buffer, offset ?? 0n) }} catch (error) {{ signal?.removeEventListener('abort', abort); return Promise.reject(error) }}\n  if (aborted) operation.cancel()\n  const promise = new Promise((resolve, reject) => {{\n    try {{ operation.start((error, bytesTransferred) => error ? reject(error) : resolve(bytesTransferred)) }} catch (error) {{ reject(error) }}\n  }})\n  return promise.catch((cause) => {{\n    const message = String(cause?.message ?? '')\n    const cancelled = message.includes('Win32 error 995') || message.includes('OVERLAPPED operation was aborted')\n    if (!aborted || !cancelled) throw cause\n    const error = new Error('The operation was aborted')\n    error.name = 'AbortError'\n    error.cause = cause\n    throw error\n  }}).finally(() => signal?.removeEventListener('abort', abort))\n}}\nexports.{0} = {0}\n",
-        function.js_name, runtime_method
+        "function {}({parameters}, signal) {{\n  try {{\n    if (signal != null && (typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function' || typeof signal.aborted !== 'boolean')) return Promise.reject(new TypeError('signal must be an AbortSignal'))\n    if (signal?.aborted) {{ const error = new Error('The operation was aborted'); error.name = 'AbortError'; return Promise.reject(error) }}\n  }} catch (error) {{ return Promise.reject(error) }}\n  let operation\n  let aborted = false\n  const abort = () => {{ aborted = true; operation?.cancel() }}\n  try {{ signal?.addEventListener('abort', abort, {{ once: true }}) }} catch (error) {{ return Promise.reject(error) }}\n  try {{ operation = DynWin32.{start} }} catch (error) {{ signal?.removeEventListener('abort', abort); return Promise.reject(error) }}\n  if (aborted) operation.cancel()\n  const promise = new Promise((resolve, reject) => {{\n    try {{ operation.start((error, bytesTransferred) => error ? reject(error) : resolve({result})) }} catch (error) {{ reject(error) }}\n  }})\n  return promise.catch((cause) => {{\n    const message = String(cause?.message ?? '')\n    const cancelled = message.includes('Win32 error 995') || message.includes('OVERLAPPED operation was aborted')\n    if (!aborted || !cancelled) throw cause\n    const error = new Error('The operation was aborted')\n    error.name = 'AbortError'\n    error.cause = cause\n    throw error\n  }}).finally(() => signal?.removeEventListener('abort', abort))\n}}\nexports.{0} = {0}\n",
+        function.js_name
     ));
 }
 
@@ -1439,8 +1453,19 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
         }
     }
     for function in &apis.async_functions {
+        let (parameters, result) = match function.kind {
+            AsyncIoKind::Read | AsyncIoKind::Write => (
+                "file: DynWin32Resource<'HANDLE'>, buffer: Buffer, offset?: bigint",
+                "number",
+            ),
+            AsyncIoKind::ConnectNamedPipe => ("pipe: DynWin32Resource<'HANDLE'>", "void"),
+            AsyncIoKind::ReadDirectoryChanges => (
+                "directory: DynWin32Resource<'HANDLE'>, buffer: Buffer, watchSubtree: boolean, notifyFilter: number",
+                "{ readonly bytesTransferred: number; readonly overflow: boolean }",
+            ),
+        };
         output.push_str(&format!(
-            "export declare function {}(file: DynWin32Resource<'HANDLE'>, buffer: Buffer, offset?: bigint, signal?: AbortSignal): Promise<number>\n",
+            "export declare function {}({parameters}, signal?: AbortSignal): Promise<{result}>\n",
             function.js_name
         ));
     }

@@ -1787,6 +1787,12 @@ async def roundtrip(path: str) -> bytes:
         return bytes(out[:n])
 ```
 
+For managed overlapped handles, `await connect_named_pipe_async(pipe)` returns
+`None` on connection. `await read_directory_changes_w_async(directory, buffer,
+watch_subtree, notify_filter)` returns `(bytes_transferred, overflow)`. Read
+only the validated `FILE_NOTIFY_INFORMATION` prefix of the writable buffer;
+rescan on overflow. Both support `Task.cancel()`.
+
 When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
 exposes each failed cleanup target and retained `DynWin32Resource`; call

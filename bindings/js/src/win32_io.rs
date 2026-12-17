@@ -122,8 +122,9 @@ thread_local! {
   static PENDING: RefCell<HashMap<u64, JsPendingIo>> = RefCell::new(HashMap::new());
 }
 
-struct JsPendingIo {
-  buffer: RetainedBuffer,
+enum JsPendingIo {
+  Buffered(RetainedBuffer),
+  ConnectNamedPipe(sys::napi_env),
 }
 
 struct JsPreparedIo {
@@ -180,7 +181,7 @@ impl DynWin32OverlappedOperation {
       }
     };
     let env = callback.value().env;
-    if task.pending.buffer.env() != env {
+    if task.pending.env() != env {
       return Err(napi::Error::from_reason(
         "OVERLAPPED operation belongs to a different Node environment",
       ));
@@ -258,16 +259,55 @@ pub(super) fn prepare(
     }
   }
   .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  Ok(operation(
+    native,
+    JsPendingIo::Buffered(RetainedBuffer::new(buffer, env)),
+  ))
+}
+
+pub(super) fn prepare_connect_named_pipe(
+  env: napi::Env,
+  pipe: &DynWin32Resource,
+) -> napi::Result<DynWin32OverlappedOperation> {
+  let native = IocpRuntime::shared()
+    .and_then(|runtime| runtime.prepare_connect_named_pipe(&pipe.0))
+    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  Ok(operation(native, JsPendingIo::ConnectNamedPipe(env.raw())))
+}
+
+pub(super) fn prepare_read_directory_changes(
+  directory: &DynWin32Resource,
+  buffer: Unknown,
+  watch_subtree: bool,
+  notify_filter: u32,
+) -> napi::Result<DynWin32OverlappedOperation> {
+  let env = buffer.value().env;
+  let buffer = storage::native_buffer(buffer)?;
+  let native = IocpRuntime::shared()
+    .and_then(|runtime| {
+      runtime.prepare_read_directory_changes(
+        &directory.0,
+        buffer.len(),
+        watch_subtree,
+        notify_filter,
+      )
+    })
+    .map_err(|error| napi::Error::from_reason(error.to_string()))?;
+  Ok(operation(
+    native,
+    JsPendingIo::Buffered(RetainedBuffer::new(buffer, env)),
+  ))
+}
+
+fn operation(native: PreparedIo, pending: JsPendingIo) -> DynWin32OverlappedOperation {
   let cancellation = native.cancellation();
-  Ok(DynWin32OverlappedOperation {
+  DynWin32OverlappedOperation {
     state: RefCell::new(OverlappedOpState::Prepared(JsPreparedIo {
       native,
-      pending: JsPendingIo {
-        buffer: RetainedBuffer::new(buffer, env),
-      },
+      pending,
     })),
     cancellation,
-  })
+  }
 }
 
 fn take_pending(id: u64) -> Option<JsPendingIo> {
@@ -275,6 +315,13 @@ fn take_pending(id: u64) -> Option<JsPendingIo> {
 }
 
 impl JsPendingIo {
+  fn env(&self) -> sys::napi_env {
+    match self {
+      Self::Buffered(buffer) => buffer.env(),
+      Self::ConnectNamedPipe(env) => *env,
+    }
+  }
+
   fn resolve(
     self,
     kind: IoKind,
@@ -282,21 +329,30 @@ impl JsPendingIo {
     env: sys::napi_env,
     output: u32,
   ) -> napi::Result<u32> {
-    if self.buffer.env() != env {
+    if self.env() != env {
       return Err(napi::Error::from_reason(
         "OVERLAPPED result belongs to a different Node environment",
       ));
     }
+    let Self::Buffered(buffer) = self else {
+      return if kind == IoKind::ConnectNamedPipe && output == 0 {
+        Ok(0)
+      } else {
+        Err(napi::Error::from_reason(
+          "Invalid ConnectNamedPipe completion",
+        ))
+      };
+    };
     let transferred = usize::try_from(output)
       .map_err(|_| napi::Error::from_reason("OVERLAPPED result exceeds usize"))?;
-    let original = self.buffer.original();
+    let original = buffer.original();
     if transferred > original.length || transferred > native.len() {
       return Err(napi::Error::from_reason(
         "OVERLAPPED result exceeds the original Buffer length",
       ));
     }
-    if kind == IoKind::Read {
-      let raw = self.buffer.into_value()?;
+    if matches!(kind, IoKind::Read | IoKind::ReadDirectoryChanges) {
+      let raw = buffer.into_value()?;
       let mut is_buffer = false;
       napi::check_status!(
         unsafe { sys::napi_is_buffer(env, raw, &mut is_buffer) },
@@ -384,9 +440,23 @@ mod tests {
 
   fn pending() -> JsPendingIo {
     let buffer = Buffer::from(vec![1, 2, 3]);
-    JsPendingIo {
-      buffer: RetainedBuffer::new(buffer, std::ptr::null_mut()),
-    }
+    JsPendingIo::Buffered(RetainedBuffer::new(buffer, std::ptr::null_mut()))
+  }
+
+  #[test]
+  fn pipe_completion_requires_the_owner_environment_but_no_buffer() {
+    let env = std::ptr::null_mut();
+    let pipe = || JsPendingIo::ConnectNamedPipe(env);
+    assert_eq!(
+      pipe()
+        .resolve(IoKind::ConnectNamedPipe, &[], env, 0)
+        .unwrap(),
+      0
+    );
+    assert!(pipe().resolve(IoKind::Read, &[], env, 0).is_err());
+    assert!(pipe()
+      .resolve(IoKind::ConnectNamedPipe, &[], std::ptr::dangling_mut(), 0)
+      .is_err());
   }
 
   #[test]
@@ -397,7 +467,7 @@ mod tests {
         .unwrap(),
       2
     );
-    for kind in [IoKind::Read, IoKind::Write] {
+    for kind in [IoKind::Read, IoKind::Write, IoKind::ReadDirectoryChanges] {
       assert!(pending()
         .resolve(kind, &[1, 2, 3], std::ptr::null_mut(), 4)
         .unwrap_err()

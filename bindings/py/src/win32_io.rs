@@ -358,7 +358,7 @@ fn finalize_completion(
     let outcome = match completion.result() {
         Ok(transferred) => {
             let transferred_usize = transferred as usize;
-            if kind == IoKind::Read {
+            if matches!(kind, IoKind::Read | IoKind::ReadDirectoryChanges) {
                 if transferred_usize > expected_len || transferred_usize > completion.buffer().len()
                 {
                     Err(PyBufferError::new_err(
@@ -429,6 +429,39 @@ impl Drop for DynWin32OverlappedOperation {
 }
 
 impl DynWin32OverlappedOperation {
+    pub(crate) fn prepare_connect_named_pipe(pipe: &DynWin32Resource) -> PyResult<Self> {
+        let native = IocpRuntime::shared()
+            .and_then(|runtime| runtime.prepare_connect_named_pipe(pipe.inner()))
+            .map_err(map_io_error)?;
+        Ok(Self::prepared(IoKind::ConnectNamedPipe, native, None, 0))
+    }
+
+    pub(crate) fn prepare_read_directory_changes(
+        directory: &DynWin32Resource,
+        buffer: &Bound<'_, PyAny>,
+        watch_subtree: bool,
+        notify_filter: u32,
+    ) -> PyResult<Self> {
+        let len =
+            validate_writable_buffer(buffer, "begin_read_directory_changes() buffer", 1, false)?;
+        let native = IocpRuntime::shared()
+            .and_then(|runtime| {
+                runtime.prepare_read_directory_changes(
+                    directory.inner(),
+                    len,
+                    watch_subtree,
+                    notify_filter,
+                )
+            })
+            .map_err(map_io_error)?;
+        Ok(Self::prepared(
+            IoKind::ReadDirectoryChanges,
+            native,
+            Some(buffer.clone().unbind()),
+            len,
+        ))
+    }
+
     pub(crate) fn prepare(
         py: Python<'_>,
         kind: IoKind,
@@ -467,8 +500,17 @@ impl DynWin32OverlappedOperation {
                 ));
             }
         };
+        Ok(Self::prepared(kind, native, target_buffer, expected_len))
+    }
+
+    fn prepared(
+        kind: IoKind,
+        native: PreparedIo,
+        target_buffer: Option<Py<PyAny>>,
+        expected_len: usize,
+    ) -> Self {
         let cancellation = native.cancellation();
-        Ok(Self {
+        Self {
             kind,
             state: Mutex::new(OverlappedOpState::Prepared {
                 native,
@@ -477,7 +519,7 @@ impl DynWin32OverlappedOperation {
                 kind,
             }),
             cancellation,
-        })
+        }
     }
 
     fn take_prepared(&self) -> PyResult<(PreparedIo, Option<Py<PyAny>>, usize, IoKind)> {

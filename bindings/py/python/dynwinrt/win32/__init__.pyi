@@ -249,7 +249,7 @@ class DynWin32SubsystemContext:
 @final
 class DynWin32OverlappedOperation:
     @property
-    def kind(self) -> Literal["read", "write"]: ...
+    def kind(self) -> Literal["read", "write", "connectNamedPipe", "readDirectoryChanges"]: ...
     @property
     def started(self) -> bool: ...
     def cancel(self) -> None: ...
@@ -429,6 +429,17 @@ class DynWin32:
         value: str | _Buffer | None,
         nullable: bool = ...,
     ) -> DynWin32Value: ...
+    @staticmethod
+    def begin_connect_named_pipe(
+        pipe: DynWin32Resource[Any],
+    ) -> DynWin32OverlappedOperation: ...
+    @staticmethod
+    def begin_read_directory_changes(
+        directory: DynWin32Resource[Any],
+        buffer: _WritableBuffer,
+        watch_subtree: bool,
+        notify_filter: SupportsIndex,
+    ) -> DynWin32OverlappedOperation: ...
     @staticmethod
     def begin_read_file(
         file: DynWin32Resource[Any],

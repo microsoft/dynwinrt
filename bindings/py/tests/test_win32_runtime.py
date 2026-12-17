@@ -1559,6 +1559,24 @@ def test_fail_closed_negative_validations():
     # Read-only bytes rejected for begin_read_file
     with pytest.raises((TypeError, BufferError)):
         DynWin32.begin_read_file(ev, b"readonly")  # type: ignore[arg-type]
+    with pytest.raises((TypeError, BufferError)):
+        DynWin32.begin_read_directory_changes(ev, b"readonly", False, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="watch_subtree"):
+        DynWin32.begin_read_directory_changes(ev, bytearray(16), 1, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="notify_filter"):
+        DynWin32.begin_read_directory_changes(ev, bytearray(16), False, True)
+    for invalid_filter in (-1, 2**32):
+        with pytest.raises(OverflowError, match="notify_filter"):
+            DynWin32.begin_read_directory_changes(ev, bytearray(16), False, invalid_filter)
+    assert not ev.busy
+    connect = DynWin32.begin_connect_named_pipe(ev)
+    assert connect.kind == "connectNamedPipe" and ev.busy
+    connect.cancel()
+    assert not ev.busy
+    changes = DynWin32.begin_read_directory_changes(ev, bytearray(16), True, 0xFFFFFFFF)
+    assert changes.kind == "readDirectoryChanges" and ev.busy
+    changes.cancel()
+    assert not ev.busy
     # Managed resource passed to a handle parameter without matching resource_cleanup fails closed
     untyped_set_event = win32_abi.bind(
         {
@@ -2067,6 +2085,10 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
     fut: asyncio.Future[int] = op.to_future(loop=loop)
     n_fut: int = await fut
     n_op: int = await win32.DynWin32.begin_write_file(res_handle, b"ok")
+    n_connect: int = await win32.DynWin32.begin_connect_named_pipe(res_handle)
+    n_changes: int = win32.DynWin32.begin_read_directory_changes(
+        res_handle, buf, False, 1
+    ).wait()
 
     try:
         raise win32.DynWin32CallError("boom", winerror=6)
@@ -2075,7 +2097,7 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
             failures: tuple[win32.DynWin32CleanupFailure, ...] = exc.cleanup_failures
             exc.retry_cleanup()
             _ = failures
-    return n_fut + n_op
+    return n_fut + n_op + n_connect + n_changes
 """,
         encoding="utf-8",
     )
@@ -2091,6 +2113,9 @@ win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
 win32.DynWin32.writable_data_pointer(b"ro")  # type: ignore[arg-type]
+def invalid_io(handle: win32.DynWin32Resource) -> None:
+    win32.DynWin32.begin_connect_named_pipe(1)  # type: ignore[arg-type]
+    win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # type: ignore[arg-type]
 win32.DynWin32.bool32(1)  # type: ignore[arg-type]
 win32.DynWin32.i32("bad")  # type: ignore[arg-type]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # type: ignore[arg-type]
@@ -2109,6 +2134,9 @@ win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnkn
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.writable_data_pointer(b"ro")  # pyright: ignore[reportArgumentType]
+def invalid_io(handle: win32.DynWin32Resource) -> None:
+    win32.DynWin32.begin_connect_named_pipe(1)  # pyright: ignore[reportArgumentType]
+    win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.bool32(1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.i32("bad")  # pyright: ignore[reportArgumentType]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # pyright: ignore[reportArgumentType]

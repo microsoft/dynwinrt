@@ -57,10 +57,22 @@ from win32.windows.win32.storage.file_system import (
     WIN32_FIND_DATAW,
     find_close,
     find_first_file_w,
+    read_directory_changes_w_async,
     read_file_async,
     write_file_async,
 )
 from win32.windows.win32.system.com import co_is_handler_connected, string_from_clsid
+from win32.windows.win32.system.diagnostics.tool_help import (
+    PROCESSENTRY32W,
+    create_toolhelp32_snapshot,
+    process32_first_w,
+    process32_next_w,
+)
+from win32.windows.win32.system.pipes import (
+    connect_named_pipe_async,
+    create_named_pipe_w,
+    disconnect_named_pipe,
+)
 from win32.windows.win32.system.registry import (
     HKEY_LOCAL_MACHINE,
     REG_SAM_FLAGS,
@@ -150,7 +162,29 @@ async def check_async_io(file: DynWin32Resource[HANDLE], data: bytearray) -> tup
     read = await read_file_async(file, data, 0)
     assert_type(written, int)
     assert_type(read, int)
+    changes = await read_directory_changes_w_async(file, data, False, 1)
+    assert_type(changes, tuple[int, bool])
+    await read_directory_changes_w_async(file, b"readonly", False, 1)  # type: ignore[arg-type]
+    await read_directory_changes_w_async(HANDLE(1), data, False, 1)  # type: ignore[arg-type]
+    await connect_named_pipe_async(HANDLE(1))  # type: ignore[arg-type]
     return written, read
+
+
+async def check_snapshot_and_pipe() -> None:
+    snapshot = create_toolhelp32_snapshot(2, 0)
+    assert_type(snapshot.last_error, int)
+    assert_type(snapshot.result, DynWin32Resource[HANDLE] | None)
+    if snapshot.result is not None:
+        entry = PROCESSENTRY32W(dw_size=PROCESSENTRY32W.SIZE)
+        assert_type(process32_first_w(snapshot.result, entry).result, bool)
+        assert_type(entry.th32_process_id, int)
+        assert_type(process32_next_w(snapshot.result, entry).result, bool)
+        process32_next_w(snapshot.result, WIN32_FIND_DATAW())  # type: ignore[arg-type]
+    pipe = create_named_pipe_w("pipe", 0x40000003, 8, 1, 4096, 4096, 0, None)
+    assert_type(pipe, DynWin32Resource[HANDLE] | None)
+    if pipe is not None:
+        assert_type(disconnect_named_pipe(pipe).result, bool)
+        return await connect_named_pipe_async(pipe)
 
 
 def check_builders_freewith_subsystems_and_com(

@@ -173,6 +173,84 @@ assert.equal(calls.at(-1).kind,undefined)
 }
 
 #[test]
+fn snapshot_owns_only_a_successful_audited_handle() {
+    let Some(path) = metadata() else { return };
+    let raw = metadata_function(
+        &path,
+        "Windows.Win32.System.Diagnostics.ToolHelp",
+        "CreateToolhelp32Snapshot",
+    );
+    let projected = project_one(raw.clone());
+    assert!(projected.runtime.capture_last_error);
+    assert_eq!(projected.runtime.return_cleanup, Cleanup::CloseHandle);
+    for width in [32, 64] {
+        let shape = projected.runtime.signature_shape(width);
+        assert!(!shape.succeeds(if width == 32 {
+            u32::MAX.into()
+        } else {
+            u64::MAX
+        }));
+        assert!(shape.succeeds(42));
+    }
+    let mut unaudited = raw;
+    unaudited.evidence = None;
+    assert_eq!(project_apis(&apis(vec![unaudited])).complete_count(), 0);
+}
+
+#[test]
+fn pipe_and_directory_operations_require_exact_async_evidence() {
+    let Some(path) = metadata() else { return };
+    for (ns, kind) in [
+        ("Windows.Win32.System.Pipes", AsyncIoKind::ConnectNamedPipe),
+        (
+            "Windows.Win32.Storage.FileSystem",
+            AsyncIoKind::ReadDirectoryChanges,
+        ),
+    ] {
+        let raw = metadata_function(&path, ns, kind.entry_point());
+        let projected = project_apis(&apis(vec![raw.clone()]));
+        assert_eq!(projected.projected.async_functions[0].kind, kind);
+        assert!(projected.projected.functions.is_empty());
+        for index in 0..raw.parameters.len() {
+            let mut changed = raw.clone();
+            changed.parameters[index].nullable ^= true;
+            let rejected = apis(vec![changed]);
+            assert_eq!(project_apis(&rejected).complete_count(), 0);
+            assert_eq!(project_apis_py(&rejected).complete_count(), 0);
+        }
+    }
+}
+
+#[test]
+fn directory_watch_reports_overflow_without_exposing_native_callback_slots() {
+    let Some(path) = metadata() else { return };
+    let raw = metadata_function(
+        &path,
+        "Windows.Win32.Storage.FileSystem",
+        "ReadDirectoryChangesW",
+    );
+    let (generated, omitted) = generate_apis_files(&apis(vec![raw]), "@test/runtime/win32");
+    assert!(omitted.is_empty());
+    run_js(
+        &generated,
+        r#"
+const assert = require('node:assert/strict')
+const directory = {}, buffer = Buffer.alloc(16)
+const runtime = { DynWin32: { beginReadDirectoryChanges(...args) {
+  assert.deepEqual(args, [directory, buffer, true, 3])
+  return { start(callback) { callback(null, 0) } }
+} } }
+"#,
+        r#"
+projected.readDirectoryChangesWAsync(directory, buffer, true, 3).then(result => {
+  assert.equal(result.bytesTransferred, 0)
+  assert.equal(result.overflow, true)
+}).catch(error => { console.error(error); process.exitCode = 1 })
+"#,
+    );
+}
+
+#[test]
 fn overlapped_read_write_require_exact_native_roles_and_emit_the_correct_async_helper() {
     let Some(path) = metadata() else { return };
     let mut raw =

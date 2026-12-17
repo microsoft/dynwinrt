@@ -113,7 +113,7 @@ _None currently. Reserved for issues that make v0.1 unshippable (crash on happy 
       Win32 cleanups), typed POD structs (with PEP 688 `memoryview` in Python),
       branded handle types, data-driven struct builders with `allowedBits`,
       `FreeWith` string outputs, generalized IOCP async file I/O, deterministic
-      `win32-census` (`9,473 / 18,321`, 51.71%, 522 POD structs, 71,626
+      `win32-census` (`9,476 / 18,321`, 51.72%, 522 POD structs, 71,626
       constants across 182 namespaces), and stock-Windows JS + Python E2E
       (`-Lang win32,win32-py`) on x64 and native ARM64.
       See [Win32 architecture and tests](../architecture/flat-win32-contracts.md).

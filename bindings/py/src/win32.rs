@@ -4479,6 +4479,26 @@ impl DynWin32 {
     }
 
     #[staticmethod]
+    fn begin_connect_named_pipe(pipe: &DynWin32Resource) -> PyResult<DynWin32OverlappedOperation> {
+        DynWin32OverlappedOperation::prepare_connect_named_pipe(pipe)
+    }
+
+    #[staticmethod]
+    fn begin_read_directory_changes(
+        directory: &DynWin32Resource,
+        buffer: &Bound<'_, PyAny>,
+        watch_subtree: &Bound<'_, PyAny>,
+        notify_filter: &Bound<'_, PyAny>,
+    ) -> PyResult<DynWin32OverlappedOperation> {
+        DynWin32OverlappedOperation::prepare_read_directory_changes(
+            directory,
+            buffer,
+            parse_bool_strict(watch_subtree, "watch_subtree")?,
+            parse_u32(notify_filter, "notify_filter")?,
+        )
+    }
+
+    #[staticmethod]
     #[pyo3(signature = (file, buffer, offset = None))]
     fn begin_read_file(
         py: Python<'_>,
