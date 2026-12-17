@@ -244,6 +244,7 @@ pub enum Cleanup {
     FindClose,
     DestroyWindow,
     DestroyIcon,
+    DestroyMenu,
     DeleteObject,
     #[serde(rename = "delete-dc")]
     DeleteDC,

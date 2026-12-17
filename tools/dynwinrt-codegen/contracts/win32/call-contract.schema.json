@@ -15,6 +15,7 @@
         "find-close",
         "destroy-window",
         "destroy-icon",
+        "destroy-menu",
         "delete-object",
         "delete-dc",
         "cert-close-store",

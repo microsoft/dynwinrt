@@ -197,6 +197,8 @@ fn project_lowered_function(lowered: &LoweredFunction) -> PyFunction {
                 ),
                 typ: if param.consumes_resource {
                     PySurfaceType::ManagedResource(param.typ.handle_name())
+                } else if param.raw_handle_input {
+                    PySurfaceType::RawHandle(param.typ.handle_name().expect("validated raw handle"))
                 } else if param.null_null_terminated
                     && matches!(param.typ, ValueType::StringPointer(_))
                 {

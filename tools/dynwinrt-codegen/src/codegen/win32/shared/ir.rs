@@ -315,6 +315,7 @@ pub struct ParameterContract {
     pub reserved: bool,
     pub null_null_terminated: bool,
     pub cleanup: Cleanup,
+    pub raw_handle_input: bool,
     pub consumes_resource: bool,
     pub resource_cleanup: Cleanup,
     pub buffer: Option<BufferContract>,
@@ -513,6 +514,8 @@ pub struct LoweredPodField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeBuilderFieldKind {
+    InlineUtf16,
+    Guid,
     Boolean,
     U16,
     I32,
@@ -583,6 +586,7 @@ pub struct LoweredParameter {
     pub direction: Direction,
     pub constness: Constness,
     pub nullable: bool,
+    pub raw_handle_input: bool,
     pub consumes_resource: bool,
     pub resource_cleanup: Cleanup,
     pub null_null_terminated: bool,

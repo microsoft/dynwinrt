@@ -19,6 +19,7 @@ pub enum PySurfaceType {
     Float,
     Enum(String),
     Handle(String),
+    RawHandle(String),
     Buffer { writable: bool },
     String(StringEncoding),
     OwnedString { nullable: bool },

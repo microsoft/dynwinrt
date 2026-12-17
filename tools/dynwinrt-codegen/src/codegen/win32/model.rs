@@ -419,7 +419,12 @@ pub(super) fn validate_function_with_policy(
                     ));
                 }
             }
-            let mut resource_cleanup = handle_resource_cleanup(&parameter.typ);
+            let raw_handle_input = policy.raw_handle_input(parameter_index);
+            let mut resource_cleanup = if raw_handle_input {
+                Cleanup::None
+            } else {
+                handle_resource_cleanup(&parameter.typ)
+            };
             if cleanup != Cleanup::None
                 && matches!(&typ, ValueType::Handle { .. })
                 && !compatible_handle_cleanup(&parameter.typ, cleanup)
@@ -497,6 +502,7 @@ pub(super) fn validate_function_with_policy(
                 reserved: parameter.reserved,
                 null_null_terminated: parameter.null_null_terminated,
                 cleanup,
+                raw_handle_input,
                 consumes_resource,
                 resource_cleanup,
                 buffer,
@@ -1593,6 +1599,19 @@ fn compute_native_layout_variant(
         let (typ, element_size, element_alignment) =
             native_field_type(&raw_field.typ, architecture, visiting, field_contract)?;
         let count = raw_field.fixed_count.unwrap_or(1);
+        match field_contract {
+            Some(FieldContract::InlineUtf16 { capacity })
+                if *capacity < 2 || count != *capacity as usize =>
+            {
+                return Err("inline UTF-16 capacity conflicts with native array".into());
+            }
+            Some(FieldContract::GuidInput {} | FieldContract::U32UnionInput { .. })
+                if count != 1 =>
+            {
+                return Err("scalar builder input cannot target an array".into());
+            }
+            _ => {}
+        }
         if field_contract.is_some_and(FieldContract::is_output)
             && (raw.kind != RawLayoutKind::Sequential || count != 1)
         {
@@ -1759,6 +1778,35 @@ fn native_field_type(
                 }
                 return Ok((NativeFieldType::Pointer { cleanup: *cleanup }, width, width));
             }
+            FieldContract::InlineUtf16 { .. }
+                if raw.pointer_depth == 0 && raw.base == RawBaseType::Scalar(RawScalar::Char16) => {
+            }
+            FieldContract::GuidInput {}
+                if raw.pointer_depth == 0
+                    && matches!(
+                        raw.base,
+                        RawBaseType::Named {
+                            kind: RawNamedKind::Guid,
+                            ..
+                        }
+                    ) => {}
+            FieldContract::U32UnionInput { member } => {
+                let (NativeFieldType::Union { layout, .. }, 4, alignment) =
+                    native_field_type(raw, architecture, visiting, None)?
+                else {
+                    return Err("u32 union input requires a four-byte native union".into());
+                };
+                if !layout.fields.iter().any(|arm| &arm.name == member)
+                    || layout.fields.iter().any(|arm| {
+                        arm.count != 1 || arm.typ != NativeFieldType::Scalar(NativeScalar::U32)
+                    })
+                {
+                    return Err(
+                        "u32 union input requires a selected member and only ULONG arms".into(),
+                    );
+                }
+                return Ok((NativeFieldType::Scalar(NativeScalar::U32), 4, alignment));
+            }
             FieldContract::ZeroedPointerUnion {} => {
                 let RawBaseType::Named {
                     kind: RawNamedKind::NativeStruct { layout },
@@ -1816,7 +1864,7 @@ fn native_field_type(
                     width,
                 ));
             }
-            FieldContract::BorrowedHandle {}
+            FieldContract::BorrowedHandle { .. }
             | FieldContract::NullHandle {}
             | FieldContract::OwnedHandle { .. } => {
                 if raw.pointer_depth != 0
@@ -1886,7 +1934,9 @@ fn native_field_type(
                     ) => {}
             FieldContract::OutputU32 {}
                 if raw.pointer_depth == 0 && raw.base == RawBaseType::Scalar(RawScalar::U32) => {}
-            FieldContract::BooleanInput { .. }
+            FieldContract::InlineUtf16 { .. }
+            | FieldContract::GuidInput {}
+            | FieldContract::BooleanInput { .. }
             | FieldContract::U16Input { .. }
             | FieldContract::U32Input { .. }
             | FieldContract::I32Input { .. }
@@ -2412,6 +2462,7 @@ fn parse_cleanup(value: &str) -> Result<Cleanup, String> {
         "FindClose" => Ok(Cleanup::FindClose),
         "DestroyWindow" => Ok(Cleanup::DestroyWindow),
         "DestroyIcon" => Ok(Cleanup::DestroyIcon),
+        "DestroyMenu" => Ok(Cleanup::DestroyMenu),
         "DeleteObject" => Ok(Cleanup::DeleteObject),
         "DeleteDC" => Ok(Cleanup::DeleteDC),
         "CertCloseStore" => Ok(Cleanup::CertCloseStore),

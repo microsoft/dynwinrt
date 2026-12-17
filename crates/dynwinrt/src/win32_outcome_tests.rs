@@ -674,6 +674,14 @@ fn allocated_resource_with_context(
             assert!(!hwnd.is_null());
             hwnd as usize
         }
+        Cleanup::DestroyMenu => {
+            let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+            let create: unsafe extern "system" fn() -> *mut c_void =
+                unsafe { std::mem::transmute(module.export(c"CreatePopupMenu").unwrap()) };
+            let menu = unsafe { create() };
+            assert!(!menu.is_null());
+            menu as usize
+        }
         Cleanup::DestroyIcon => {
             let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
             type CreateIconFn = unsafe extern "system" fn(
@@ -985,6 +993,7 @@ fn every_cleanup_kind_uses_its_real_allocator_once_on_close_and_drop() {
         Cleanup::FindClose,
         Cleanup::DestroyWindow,
         Cleanup::DestroyIcon,
+        Cleanup::DestroyMenu,
         Cleanup::DeleteObject,
         Cleanup::DeleteDC,
         Cleanup::CertCloseStore,
@@ -1071,6 +1080,7 @@ fn sentinel_handle_values_cannot_be_adopted_or_cleaned_as_owned_resources() {
     for kind in [
         Cleanup::DestroyWindow,
         Cleanup::DestroyIcon,
+        Cleanup::DestroyMenu,
         Cleanup::DeleteObject,
         Cleanup::DeleteDC,
         Cleanup::CertCloseStore,
@@ -1302,6 +1312,27 @@ fn winsock_zero_descriptor_is_valid_owned_resource_and_runs_cleanup() {
 }
 
 #[test]
+fn popup_menu_can_be_closed_or_dropped_on_another_thread() {
+    let module = unsafe { SystemModule::cached("user32.dll") }.unwrap();
+    let is_menu: unsafe extern "system" fn(*mut c_void) -> i32 =
+        unsafe { std::mem::transmute(module.export(c"IsMenu").unwrap()) };
+    for explicit in [true, false] {
+        let menu = allocated_resource(Cleanup::DestroyMenu);
+        let raw = menu.raw() as *mut c_void;
+        assert_ne!(unsafe { is_menu(raw) }, 0);
+        std::thread::spawn(move || {
+            if explicit {
+                menu.close().unwrap();
+            }
+            drop(menu);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(unsafe { is_menu(raw) }, 0);
+    }
+}
+
+#[test]
 fn destroy_window_enforces_owner_thread_and_retains_handle_for_owner_retry() {
     let (resource, _) = allocated_resource_with_context(Cleanup::DestroyWindow);
     let raw = resource.raw();
@@ -1428,6 +1459,7 @@ fn fallible_new_cleanups_retain_handle_on_failure_for_retry() {
         Cleanup::FindClose,
         Cleanup::DestroyWindow,
         Cleanup::DestroyIcon,
+        Cleanup::DestroyMenu,
         Cleanup::DeleteObject,
         Cleanup::DeleteDC,
         Cleanup::UnmapViewOfFile,

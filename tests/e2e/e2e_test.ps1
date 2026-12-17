@@ -484,6 +484,7 @@ $win32Namespaces = @(
     "Windows.Win32.System.Diagnostics.ToolHelp",
     "Windows.Win32.Storage.FileSystem",
     "Windows.Win32.UI.Shell",
+    "Windows.Win32.UI.WindowsAndMessaging",
     "Windows.Win32.Security.Cryptography",
     "Windows.Win32.Security.Authorization"
 )
@@ -703,7 +704,7 @@ if ("win32" -in $Lang) {
         --types node --typeRoots (Join-Path $root "bindings\js\node_modules\@types") `
         (Join-Path $PSScriptRoot "typecheck\win32_contracts.ts")
     if ($LASTEXITCODE -ne 0) { Write-Error "Flat Win32 declarations failed typecheck"; exit 1 }
-    $win32Runners = @("registry.mjs", "returns.mjs", "subsystems.mjs", "contracts.mjs", "owned-fields.mjs", "snapshot-io.mjs")
+    $win32Runners = @("registry.mjs", "returns.mjs", "subsystems.mjs", "contracts.mjs", "owned-fields.mjs", "snapshot-io.mjs", "tray-icon.mjs")
     $win32Passed = 0
     foreach ($runner in $win32Runners) {
         Write-Host "  $runner"
@@ -748,7 +749,7 @@ if ("win32-py" -in $Lang) {
     if (-not $win32PyTypecheck.Ok) { Write-Error $win32PyTypecheck.Error; exit 1 }
 
     Write-Host "`n--- Flat Win32 Python E2E ---" -ForegroundColor Yellow
-    $win32PyRunners = @("contracts.py", "registry.py", "returns.py", "subsystems.py", "snapshot_io.py")
+    $win32PyRunners = @("contracts.py", "registry.py", "returns.py", "subsystems.py", "snapshot_io.py", "tray_icon.py")
     $win32PyPassed = 0
     $win32PyFailed = 0
     foreach ($runner in $win32PyRunners) {

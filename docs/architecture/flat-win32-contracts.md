@@ -35,6 +35,38 @@ emit warnings. Python supports `with`, GIL-free `receive(timeout_ms)` and
 `await window.next_message()` (cancellable 10 ms polling). Remove external
 listeners before closing. Close wakes and joins the pump and is idempotent.
 
+### Notification area icons
+
+Generate `Windows.Win32.UI.Shell.Apis` and
+`Windows.Win32.UI.WindowsAndMessaging.Apis` together. Pass the message
+window's `hwnd` directly to `createNotifyIconDataW({ hWnd: win.hwnd, ... })`
+or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. Use a live, nonzero
+`hWnd`; check lookup results such as `FindWindowW` first. The builder sets
+`cbSize` (976 bytes on x64 and ARM64, 956 on x86), checks `uFlags` against
+`0xff`, and reserves a terminating NUL in `szTip`, `szInfo`, and `szInfoTitle`
+(127, 255, and 63 usable UTF-16 code units). It exposes the four-byte
+`uTimeout`/`uVersion` union as `uVersion` for `NIM_SETVERSION`.
+
+`LoadIconW(NULL, "#32512")` borrows the shared application icon. Only its
+`CopyIcon` duplicate is owned. `CreatePopupMenu` returns an owned standalone
+menu that can be closed on another thread. The generated
+`DestroyMenu` now consumes a managed `HMENU` rather than accepting raw handles.
+Both factories return a nullable `result` with `lastError` / `last_error`.
+`AppendMenuW` and `TrackPopupMenu` borrow managed menus. `CreateWindowExA/W`
+and `SetMenu` accept only raw `HMENU` values or null because destroying a
+window also destroys its attached menu. For `WS_CHILD`, the same creation
+slot carries a control ID rather than transferring ownership. TypeScript
+accepts unbranded `number` and `bigint` inputs in these slots, but rejects
+managed resources and handles branded for another type.
+
+Subscribe to the callback and `TaskbarCreated` before `NIM_ADD`. Use
+`shell_NotifyIconW` / `shell_notify_icon_w` with `NOTIFY_ICON_MESSAGE` values;
+the result is a Boolean, not a LastError record. Set the version after each
+successful add, including after Explorer restarts. The builder borrows icon
+handles for dispatch; keep the window and resources alive until `NIM_DELETE`
+in `finally`. See the [JS](../../tests/e2e/runners/win32/tray-icon.mjs) and
+[Python](../../tests/e2e/runners/win32_py/tray_icon.py) desktop examples.
+
 ## Metadata and supported capabilities
 
 Built-in contracts are validated against
@@ -42,9 +74,9 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,476 complete projections (51.72%): 9,472 synchronous functions
+exports and 9,479 complete projections (51.74%): 9,475 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs, 71,626 constants, and 84,636 public exports including
+522 typed POD structs, 71,626 constants, and 84,644 public exports including
 Unicode aliases, constants, POD wrappers, builders, enums, and helper functions
 with full JS/TS and Python parity. These are generation counts, not a claim
 that every API has been exercised against a live system.
@@ -54,8 +86,8 @@ that every API has been exercised against a live system.
 | Native ABI | All admitted scalars, enums (`IntEnum`/`IntFlag` in Python, const/flags in TS), GUID/scalar pointers, native structures/unions, pointer and by-value aggregate shapes; system/cdecl calls and target availability. |
 | Return contracts | Direct, void, status/HRESULT/GDI+ Status and LastError behavior, including expected failure results. |
 | Strings and buffers | UTF-16/ANSI storage, double-NUL lists, `FreeWith`-owned double-pointer string outputs (`OwnedWideString` / `OwnedAnsiString` for `PWSTR*`/`PSTR*` with `CoTaskMemFree`/`LocalFree` immediate decode + free honoring resolved result policies, defaulting to `Undefined` on failure unless explicitly evidenced), reserved inputs, counted buffers, capacity/actual-size relationships and caller-owned output semantics. |
-| Resources | 32 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 9 Wave 9 Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
-| Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
+| Resources | 33 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 10 additional Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DestroyMenu`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
+| Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `NOTIFYICONDATAW`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
 | COM inputs | Exact-IID, borrowed managed interface inputs without changing the WinRT model. |
 | Asynchronous I/O | Pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing `ReadFile`, `WriteFile`, `ConnectNamedPipe` and `ReadDirectoryChangesW` via JS Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`). |
 | Subsystems | Lazy-loaded Winsock, GDI+, Media Foundation, and explicit unsafe MAPI utility contexts (`crates/dynwinrt/src/win32_subsystem.rs`) with resource-backed subsystem retention. |

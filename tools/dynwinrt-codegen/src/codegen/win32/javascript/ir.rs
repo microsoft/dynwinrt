@@ -22,6 +22,7 @@ pub enum SurfaceType {
     BigInt,
     Enum(String),
     Handle(String),
+    RawHandle(String),
     Buffer,
     String(StringEncoding),
     OwnedString { nullable: bool },

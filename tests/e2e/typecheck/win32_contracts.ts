@@ -1,7 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import {
+  copyIcon, createPopupMenu, createWindowEx, createWindowExA, createWindowExW,
+  destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
+  type HMENU,
+} from "../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import {
   getTickCount,
   getTickCount64,
@@ -55,6 +60,8 @@ import {
 } from "../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
 import {
   shGetKnownFolderPath,
+  createNotifyIconDataW,
+  shell_NotifyIconW,
   createShellExecuteInfoW,
   shellExecuteExW,
   takeShellExecuteInfoWProcess,
@@ -177,6 +184,49 @@ function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
   void [si, ok, bytes, desc, folderPath, seiOk, seiProc];
 }
 void w9_7bChecks;
+
+function trayChecks(win: DynWin32MessageWindow, raw: HMENU) {
+  const stock = loadIconW(null, "#32512").result;
+  const icon: DynWin32Resource<"HICON"> | null = copyIcon(stock).result;
+  const menu: DynWin32Resource<"HMENU"> | null = createPopupMenu().result;
+  const nid = createNotifyIconDataW({
+    hWnd: win.hwnd, hIcon: icon, hBalloonIcon: stock, uFlags: 7, szTip: "tray",
+  });
+  const added: boolean = shell_NotifyIconW(0, nid);
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, null, null);
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, raw, null);
+  createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
+  createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42n, null);
+  createWindowExA(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
+  createWindowEx(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
+  setMenu(win.hwnd, raw);
+  setMenu(win.hwnd, 42n);
+  setMenu(win.hwnd, null);
+  // @ts-expect-error An HICON is not a menu or an unbranded control ID.
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, stock, null);
+  // @ts-expect-error A branded registry key is not a menu.
+  setMenu(win.hwnd, HKEY_LOCAL_MACHINE);
+  if (menu) {
+    isMenu(menu);
+    // @ts-expect-error Window attachment is not a temporary borrow.
+    createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, menu, null);
+    // @ts-expect-error A managed menu cannot be attached to a window.
+    setMenu(win.hwnd, menu);
+    destroyMenu(menu);
+  }
+  // @ts-expect-error Shared icons cannot be destroyed.
+  destroyIcon(stock);
+  // @ts-expect-error A key cannot identify a window.
+  createNotifyIconDataW({ hWnd: HKEY_LOCAL_MACHINE });
+  // @ts-expect-error A menu cannot supply the tray icon.
+  createNotifyIconDataW({ hWnd: win.hwnd, hIcon: menu });
+  // @ts-expect-error A notification needs a window.
+  createNotifyIconDataW();
+  // @ts-expect-error NIM messages are a closed enumeration.
+  shell_NotifyIconW(5, nid);
+  return added;
+}
+void trayChecks;
 
 // @ts-expect-error raw handles cannot be consumed as managed resources
 regCloseKey(rawMachine);

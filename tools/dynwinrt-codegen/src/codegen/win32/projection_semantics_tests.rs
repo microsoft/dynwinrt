@@ -300,6 +300,7 @@ fn allocator_owned_pointer_returns_use_exact_cleanup_and_nonnull_success() {
         ("FindClose", Cleanup::FindClose),
         ("DestroyWindow", Cleanup::DestroyWindow),
         ("DestroyIcon", Cleanup::DestroyIcon),
+        ("DestroyMenu", Cleanup::DestroyMenu),
         ("DeleteObject", Cleanup::DeleteObject),
         ("DeleteDC", Cleanup::DeleteDC),
         ("CertCloseStore", Cleanup::CertCloseStore),
