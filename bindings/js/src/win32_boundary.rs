@@ -211,7 +211,7 @@ pub(crate) use carrier;
 
 #[napi]
 pub fn win32_carrier_kind(value: Unknown) -> napi::Result<u32> {
-  for kind in 1..=8 {
+  for kind in 1..=9 {
     if unsafe { has_tag(value.value().env, value.raw(), kind) }? {
       return Ok(kind);
     }
@@ -220,7 +220,7 @@ pub fn win32_carrier_kind(value: Unknown) -> napi::Result<u32> {
 }
 
 pub(super) fn has_carrier(env: sys::napi_env, raw: sys::napi_value) -> napi::Result<bool> {
-  for kind in 1..=8 {
+  for kind in 1..=9 {
     if unsafe { has_tag(env, raw, kind) }? {
       return Ok(true);
     }

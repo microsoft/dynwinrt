@@ -29,6 +29,7 @@ mod values;
 mod win32;
 mod win32_error;
 mod win32_io;
+mod win32_message_window;
 mod win32_subsystem;
 #[cfg(feature = "test-hooks")]
 mod winui_test_hooks;

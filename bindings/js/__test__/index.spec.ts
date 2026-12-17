@@ -211,6 +211,8 @@ test('Classic COM is isolated from the WinRT root entrypoint', (t) => {
 test('package facades exactly partition native exports', (t) => {
   const nativeKeys = moduleKeys(nativeRuntime)
   const win32NativeNames = new Set([
+    'win32WindowCreate', 'win32WindowClosed', 'win32WindowClose', 'win32WindowHwnd',
+    'win32WindowRegister', 'win32WindowSubscription', 'win32WindowPost',
     'DynWin32',
     'DynWin32Unsafe',
     'win32Bind',
@@ -423,7 +425,7 @@ test('package facades exactly partition native exports', (t) => {
   const win32Keys = moduleKeys(win32CjsRuntime)
   const win32AbiKeys = moduleKeys(win32AbiCjsRuntime)
   const unsafeWin32Keys = moduleKeys(unsafeWin32Runtime)
-  t.deepEqual(win32Keys, [...safeWin32Names].sort())
+  t.deepEqual(win32Keys, [...safeWin32Names, 'DynWin32MessageWindow'].sort())
   t.deepEqual(win32AbiKeys, [...abiWin32Names].sort())
   t.deepEqual(unsafeWin32Keys, [...unsafeWin32Names].sort())
   t.true(win32Keys.length < win32AbiKeys.length)
