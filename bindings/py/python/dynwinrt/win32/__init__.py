@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from enum import StrEnum as _StrEnum
 from importlib import import_module as _import_module
-from typing import Any as _Any
+from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any
+
+if _TYPE_CHECKING:
+    from asyncio import Future as _Future
 
 from .._handles import (
     DPI_AWARENESS_CONTEXT as DPI_AWARENESS_CONTEXT,
@@ -60,6 +63,23 @@ from .._handles import (
 )
 
 _native_win32: _Any = _import_module("dynwinrt.dynwinrt")._win32
+
+
+async def _await_overlapped(future: _Future[int], retired: _Future[None]) -> int:
+    import asyncio
+
+    try:
+        return await future
+    except asyncio.CancelledError:
+        # Cancelling the result requests CancelIoEx and prevents late copy-back.
+        # A result already delivered by the relay has released its lease.
+        if future.cancelled():
+            while not retired.done():
+                try:
+                    await asyncio.shield(retired)
+                except asyncio.CancelledError:
+                    continue
+        raise
 
 
 class Win32Subsystem(_StrEnum):

@@ -59,6 +59,7 @@ fn map_io_error(error: IoError) -> PyErr {
 
 struct PendingAsyncIo {
     future: Py<PyAny>,
+    retired: Option<Py<PyAny>>,
     target_buffer: Option<Py<PyAny>>,
     expected_len: usize,
     kind: IoKind,
@@ -264,6 +265,9 @@ impl _Win32OverlappedDeliverCallback {
             && let Some((_, record)) = guard.as_ref()
         {
             visit.call(&record.future)?;
+            if let Some(retired) = &record.retired {
+                visit.call(retired)?;
+            }
             if let Some(target_buffer) = record.target_buffer.as_ref() {
                 visit.call(target_buffer)?;
             }
@@ -299,7 +303,11 @@ impl _Win32OverlappedDeliverCallback {
             .unwrap_or(true);
         if done {
             drop_detached_if_attached(NativeSend(completion));
-            drop(record);
+            // Task cancellation already settled the result future. Skip copy-back
+            // even if native success raced cancellation, then unblock cleanup.
+            if let Some(retired) = record.retired {
+                retired.call_method1(py, "set_result", (py.None(),))?;
+            }
             return Ok(());
         }
 
@@ -545,6 +553,77 @@ impl DynWin32OverlappedOperation {
             }
         }
     }
+
+    fn submit_future(
+        &self,
+        py: Python<'_>,
+        r#loop: Option<&Bound<'_, PyAny>>,
+        retired: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        if !crate::runtime::python_callback_available() {
+            return Err(PyRuntimeError::new_err(
+                "Python callbacks have been shut down; cannot start OVERLAPPED asyncio operation",
+            ));
+        }
+        let event_loop = match r#loop {
+            Some(explicit) => explicit.clone(),
+            None => py.import("asyncio")?.call_method0("get_running_loop")?,
+        };
+        let is_closed: bool = event_loop.call_method0("is_closed")?.extract()?;
+        if is_closed {
+            return Err(PyRuntimeError::new_err(
+                "Cannot submit OVERLAPPED operation on a closed asyncio event loop",
+            ));
+        }
+
+        let relay = PyCompletionRelay::shared()?;
+        let future = event_loop.call_method0("create_future")?;
+        let cancel_cb = Py::new(
+            py,
+            _Win32OverlappedCancelCallback {
+                cancellation: self.cancellation.clone(),
+            },
+        )?;
+        future.call_method1("add_done_callback", (cancel_cb,))?;
+
+        let (native, target_buffer, expected_len, kind) = self.take_prepared()?;
+
+        let token = loop {
+            let current = NEXT_IO_TOKEN.load(Ordering::Relaxed);
+            let Some(next) = current.checked_add(1) else {
+                return Err(PyRuntimeError::new_err(
+                    "OVERLAPPED delivery identifiers exhausted",
+                ));
+            };
+            if NEXT_IO_TOKEN
+                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break current;
+            }
+        };
+
+        relay.register(
+            token,
+            PendingAsyncIo {
+                future: future.clone().unbind(),
+                retired,
+                target_buffer,
+                expected_len,
+                kind,
+                cancellation: self.cancellation.clone(),
+            },
+        )?;
+
+        let sender = relay.sender.clone();
+        let submit_result = py.detach(move || native.submit(token, sender));
+        if let Err(error) = submit_result {
+            drop(relay.unregister(token));
+            return Err(map_io_error(error));
+        }
+
+        Ok(future.unbind())
+    }
 }
 
 #[pymethods]
@@ -627,68 +706,7 @@ impl DynWin32OverlappedOperation {
     /// resolved on the running (or explicitly provided) `asyncio` event loop.
     #[pyo3(signature = (*, r#loop = None))]
     fn to_future(&self, py: Python<'_>, r#loop: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
-        if !crate::runtime::python_callback_available() {
-            return Err(PyRuntimeError::new_err(
-                "Python callbacks have been shut down; cannot start OVERLAPPED asyncio operation",
-            ));
-        }
-        let event_loop = match r#loop {
-            Some(explicit) => explicit.clone(),
-            None => py.import("asyncio")?.call_method0("get_running_loop")?,
-        };
-        let is_closed: bool = event_loop.call_method0("is_closed")?.extract()?;
-        if is_closed {
-            return Err(PyRuntimeError::new_err(
-                "Cannot submit OVERLAPPED operation on a closed asyncio event loop",
-            ));
-        }
-
-        let relay = PyCompletionRelay::shared()?;
-        let future = event_loop.call_method0("create_future")?;
-        let cancel_cb = Py::new(
-            py,
-            _Win32OverlappedCancelCallback {
-                cancellation: self.cancellation.clone(),
-            },
-        )?;
-        future.call_method1("add_done_callback", (cancel_cb,))?;
-
-        let (native, target_buffer, expected_len, kind) = self.take_prepared()?;
-
-        let token = loop {
-            let current = NEXT_IO_TOKEN.load(Ordering::Relaxed);
-            let Some(next) = current.checked_add(1) else {
-                return Err(PyRuntimeError::new_err(
-                    "OVERLAPPED delivery identifiers exhausted",
-                ));
-            };
-            if NEXT_IO_TOKEN
-                .compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
-                break current;
-            }
-        };
-
-        relay.register(
-            token,
-            PendingAsyncIo {
-                future: future.clone().unbind(),
-                target_buffer,
-                expected_len,
-                kind,
-                cancellation: self.cancellation.clone(),
-            },
-        )?;
-
-        let sender = relay.sender.clone();
-        let submit_result = py.detach(move || native.submit(token, sender));
-        if let Err(error) = submit_result {
-            drop(relay.unregister(token));
-            return Err(map_io_error(error));
-        }
-
-        Ok(future.unbind())
+        self.submit_future(py, r#loop, None)
     }
 
     fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
@@ -727,8 +745,16 @@ impl DynWin32OverlappedOperation {
 
     fn __await__(slf: Bound<'_, Self>) -> PyResult<Py<PyAny>> {
         let py = slf.py();
-        let future = slf.get().to_future(py, None)?;
-        Ok(future.bind(py).call_method0("__await__")?.unbind())
+        let wait = py.import("dynwinrt.win32")?.getattr("_await_overlapped")?;
+        let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
+        let retired = event_loop.call_method0("create_future")?;
+        let future =
+            slf.get()
+                .submit_future(py, Some(&event_loop), Some(retired.clone().unbind()))?;
+        Ok(wait
+            .call1((future, retired))?
+            .call_method0("__await__")?
+            .unbind())
     }
 
     fn __repr__(&self) -> String {

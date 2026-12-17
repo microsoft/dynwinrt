@@ -69,20 +69,23 @@ async def pending_operation(handle, operation):
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        # Task cancellation can precede the native cancellation completion.
-        async with asyncio.timeout(5):
-            while handle.busy:
-                await asyncio.sleep(0.01)
-        assert not handle.active
+        assert not handle.active and not handle.busy
 
 
-async def check_cancellation(handle, task) -> None:
+async def check_cancellation(handle, task, mode: str) -> None:
     try:
         handle.close()
     except (RuntimeError, ValueError, OSError):
         assert not handle.closed
     else:
         raise AssertionError("Close while I/O was pending unexpectedly succeeded")
+    if mode == "timeout":
+        try:
+            await asyncio.wait_for(task, 0.05)
+        except TimeoutError:
+            assert task.cancelled()
+            return
+        raise AssertionError("Pending operation unexpectedly succeeded")
     task.cancel()
     try:
         await task
@@ -99,41 +102,49 @@ async def check_pipe(mode: str) -> None:
         return owned(create_file_w(name, 0xC0000000, 0, None, 3, 0, None))
 
     # PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_REJECT_REMOTE_CLIENTS
-    server = create_named_pipe_w(name, 0x40000003, 8, 1, 4096, 4096, 0, None)
-    assert server is not None
-    with server as pipe:
+    def open_server():
+        server = create_named_pipe_w(name, 0x40000003, 8, 1, 4096, 4096, 0, None)
+        assert server is not None
+        return server
+
+    with open_server() as pipe:
         if mode == "early":
             with open_client():
                 assert await connect_named_pipe_async(pipe) is None
                 assert disconnect_named_pipe(pipe).result
         else:
             async with pending_operation(pipe, connect_named_pipe_async(pipe)) as task:
-                if mode == "cancel":
-                    await check_cancellation(pipe, task)
+                if mode in ("cancel", "timeout"):
+                    await check_cancellation(pipe, task, mode)
                 else:
                     with open_client():
                         assert await task is None
                         assert disconnect_named_pipe(pipe).result
+    assert pipe.closed
+    if mode in ("cancel", "timeout"):
+        open_server().close()  # Only one instance of this name is allowed.
 
 
-async def watch(file: Path, notify_filter: int, action: int | None) -> None:
+async def watch(file: Path, notify_filter: int, action: int | str) -> None:
     # FILE_LIST_DIRECTORY, all sharing, OPEN_EXISTING, OVERLAPPED | BACKUP_SEMANTICS
     with owned(create_file_w(str(file.parent), 1, 7, None, 3, 0x42000000, None)) as directory:
         buffer = bytearray(b"\xa5" * 4096)
         operation = read_directory_changes_w_async(directory, buffer, False, notify_filter)
         async with pending_operation(directory, operation) as task:
-            if action is None:
-                await check_cancellation(directory, task)
-                return
-            with file.open("ab") as stream:
-                stream.write(b"change")
-            size, overflow = await task
-            assert overflow is False and 12 <= size <= len(buffer)
-            assert buffer[size:] == b"\xa5" * (len(buffer) - size)
-            _, actual_action, length = struct.unpack_from("<III", buffer)
-            assert actual_action == action
-            assert 12 + length <= size
-            assert buffer[12 : 12 + length].decode("utf-16-le") == file.name
+            if isinstance(action, str):
+                await check_cancellation(directory, task, action)
+                assert buffer == b"\xa5" * len(buffer)
+            else:
+                with file.open("ab") as stream:
+                    stream.write(b"change")
+                size, overflow = await task
+                assert overflow is False and 12 <= size <= len(buffer)
+                assert buffer[size:] == b"\xa5" * (len(buffer) - size)
+                _, actual_action, length = struct.unpack_from("<III", buffer)
+                assert actual_action == action
+                assert 12 + length <= size
+                assert buffer[12 : 12 + length].decode("utf-16-le") == file.name
+    assert directory.closed
 
 
 async def main() -> None:
@@ -141,13 +152,14 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
     errors = []
     loop.set_exception_handler(lambda _, context: errors.append(context))
-    for mode in ("early", "pending", "cancel"):
+    for mode in ("early", "pending", "cancel", "timeout"):
         await asyncio.wait_for(check_pipe(mode), timeout=10)
     with temp_directory("dynwinrt-watch-") as directory:
         file = directory / "change-Ω.txt"
         await asyncio.wait_for(watch(file, 1, 1), timeout=10)  # FILE_ACTION_ADDED
         await asyncio.wait_for(watch(file, 0x10, 3), timeout=10)  # FILE_ACTION_MODIFIED
-        await asyncio.wait_for(watch(file, 1, None), timeout=10)
+        for mode in ("cancel", "timeout"):
+            await asyncio.wait_for(watch(file, 1, mode), timeout=10)
     await asyncio.sleep(0)
     assert not errors, f"Unexpected asyncio errors (duplicate settlement?): {errors}"
     print("PASS win32-py snapshot enumeration, named pipes and directory notifications")

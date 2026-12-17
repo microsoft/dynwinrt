@@ -1144,6 +1144,51 @@ def test_asyncio_iocp_overlapped_named_pipe_roundtrip():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_asyncio_iocp_cancelled_await_retires_read_before_close(timeout):
+    async def run() -> None:
+        server, client = _create_connected_overlapped_pipe_pair()
+        with client, server:
+            buffer = bytearray(b"\xa5" * 64)
+            operation = DynWin32.begin_read_file(server, buffer)
+            task = asyncio.ensure_future(operation)
+            await asyncio.sleep(0)  # Start the read before requesting cancellation.
+            assert operation.started and not task.done()
+            if timeout:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(task, 0.05)
+            else:
+                # Make data available without letting the loop deliver the read.
+                # Even a queued native success must not copy back after cancel.
+                assert DynWin32.begin_write_file(client, b"late").wait() == 4
+                task.cancel("first")
+                asyncio.get_running_loop().call_soon(task.cancel, "again")
+                with pytest.raises(asyncio.CancelledError, match="first"):
+                    await task
+        assert server.closed and buffer == b"\xa5" * 64
+
+    asyncio.run(run())
+
+
+def test_asyncio_iocp_cancel_does_not_wait_for_another_read():
+    async def run() -> None:
+        server, client = _create_connected_overlapped_pipe_pair()
+        with client, server:
+            other = DynWin32.begin_read_file(server, bytearray(1)).to_future()
+            task = asyncio.ensure_future(DynWin32.begin_read_file(server, bytearray(1)))
+            await asyncio.sleep(0)
+            task.cancel()
+            try:
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done and task.cancelled()
+                assert server.busy and not other.done()
+            finally:
+                await DynWin32.begin_write_file(client, b"x")
+                assert await other == 1
+
+    asyncio.run(run())
+
+
 def test_asyncio_iocp_overlapped_cancellation_and_cleanup():
     async def run() -> None:
         server, client = _create_connected_overlapped_pipe_pair()
