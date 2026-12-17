@@ -10704,6 +10704,54 @@
       ]
     },
     {
+      "id": "windows.win32.ui.shell.apis.shell_notifyiconw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "SHELL32.dll",
+        "entryPoint": "Shell_NotifyIconW",
+        "name": "Shell_NotifyIconW",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "6C9D8777B379253EDB3BE4F8FE630D2C2D3F782469169CB549BF909ACAD8197D"
+      },
+      "contracts": [
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "value"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "value"
+              },
+              "delivery": "deliver"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.ui.shell.apis.shellexecuteexa.v1",
       "selector": {
         "architectures": 7,
@@ -10878,6 +10926,35 @@
       ]
     },
     {
+      "id": "windows.win32.ui.windowsandmessaging.apis.createpopupmenu.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "CreatePopupMenu",
+        "name": "CreatePopupMenu",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "6338E350794017036026881675E35F1F2BD8BC7D158C991283C8432680DF5F8A"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "destroy-menu"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createpopupmenu"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.ui.windowsandmessaging.apis.destroyicon.v1",
       "selector": {
         "architectures": 7,
@@ -10900,6 +10977,64 @@
         {
           "kind": "microsoft-learn",
           "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroyicon"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.destroymenu.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "DestroyMenu",
+        "name": "DestroyMenu",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "4D8AD7B444594D4781963B04FA297EA19D25F85F938F25277A12154CF8DA3D1C"
+      },
+      "contracts": [
+        {
+          "kind": "consumed-input",
+          "parameter": 0,
+          "cleanup": "destroy-menu"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-destroymenu"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "winuser.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.ui.windowsandmessaging.apis.loadiconw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "USER32.dll",
+        "entryPoint": "LoadIconW",
+        "name": "LoadIconW",
+        "namespace": "Windows.Win32.UI.WindowsAndMessaging",
+        "sourceFingerprint": "2E66CBEF58DD8307F25E6B0FAAB91B8FD652E6F4CE66DE4C13FE54E0338CFB4C"
+      },
+      "contracts": [
+        {
+          "kind": "borrowed-return"
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-loadiconw"
         },
         {
           "kind": "sdk-header",

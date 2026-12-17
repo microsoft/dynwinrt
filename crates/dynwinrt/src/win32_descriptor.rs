@@ -140,6 +140,7 @@ pub fn parse_cleanup(value: &str) -> Result<Cleanup> {
         "findclose" => Ok(Cleanup::FindClose),
         "destroywindow" => Ok(Cleanup::DestroyWindow),
         "destroyicon" => Ok(Cleanup::DestroyIcon),
+        "destroymenu" => Ok(Cleanup::DestroyMenu),
         "deleteobject" => Ok(Cleanup::DeleteObject),
         "deletedc" => Ok(Cleanup::DeleteDC),
         "certclosestore" => Ok(Cleanup::CertCloseStore),

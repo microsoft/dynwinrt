@@ -325,8 +325,21 @@ fn every_closed_type_and_aggregate_field_meaning_is_typed() {
             matches!(v, FieldContract::NullPointer {})
         }),
         (json!({"kind":"borrowed-handle"}), |v| {
-            matches!(v, FieldContract::BorrowedHandle {})
+            matches!(v, FieldContract::BorrowedHandle { required: false })
         }),
+        (json!({"kind":"borrowed-handle","required":true}), |v| {
+            matches!(v, FieldContract::BorrowedHandle { required: true })
+        }),
+        (json!({"kind":"inline-utf16","capacity":128}), |v| {
+            matches!(v, FieldContract::InlineUtf16 { capacity: 128 })
+        }),
+        (json!({"kind":"guid-input"}), |v| {
+            matches!(v, FieldContract::GuidInput {})
+        }),
+        (
+            json!({"kind":"u32-union-input","member":"uVersion"}),
+            |v| matches!(v, FieldContract::U32UnionInput { member } if member == "uVersion"),
+        ),
         (
             json!({"kind":"owned-handle","cleanup":"close-handle"}),
             |v| {

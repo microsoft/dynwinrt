@@ -1280,6 +1280,18 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
         "CopyIcon",
     ));
     assert_eq!(copy_icon.runtime.return_cleanup, Cleanup::DestroyIcon);
+    let ui = "Windows.Win32.UI.WindowsAndMessaging";
+    let stock = project_one(metadata_function(&path, ui, "LoadIconW"));
+    assert_eq!(stock.runtime.return_cleanup, Cleanup::None);
+    let menu = project_one(metadata_function(&path, ui, "CreatePopupMenu"));
+    assert_eq!(menu.runtime.return_cleanup, Cleanup::DestroyMenu);
+    assert!(menu.runtime.capture_last_error);
+    let destroy_menu = project_one(metadata_function(&path, ui, "DestroyMenu"));
+    assert!(destroy_menu.runtime.parameters[0].consumes_resource);
+    assert_eq!(
+        destroy_menu.runtime.parameters[0].resource_cleanup,
+        Cleanup::DestroyMenu
+    );
     let destroy_icon = project_one(metadata_function(
         &path,
         "Windows.Win32.UI.WindowsAndMessaging",
@@ -1302,6 +1314,48 @@ fn expanded_cleanup_contracts_unlock_winsock_find_token_gdi_memory_cert_and_wind
             .unwrap_err()
             .contains("direct handle return `HCERTSTORE`")
     );
+}
+
+#[test]
+fn notification_icon_builder_matches_shellapi_and_omits_ansi() {
+    let Some(path) = metadata() else { return };
+    let shell = "Windows.Win32.UI.Shell";
+    let notify = semantic(&metadata_function(&path, shell, "Shell_NotifyIconW"));
+    assert_eq!(notify.success_rule, SuccessRule::ReturnNonZero);
+    assert_eq!(notify.parameters[1].direction, Direction::In);
+    let ValueType::NativeStructPointer { layout: nid } = &notify.parameters[1].typ else {
+        panic!("expected NOTIFYICONDATAW pointer");
+    };
+    assert_eq!(nid.x86.size, 956);
+    for layout in [&nid.x64, &nid.arm64] {
+        assert_eq!((layout.size, layout.alignment), (976, 8));
+        assert_eq!(
+            layout
+                .fields
+                .iter()
+                .map(|f| (f.name.as_str(), f.offset, f.count))
+                .collect::<Vec<_>>(),
+            [
+                ("cbSize", 0, 1),
+                ("hWnd", 8, 1),
+                ("uID", 16, 1),
+                ("uFlags", 20, 1),
+                ("uCallbackMessage", 24, 1),
+                ("hIcon", 32, 1),
+                ("szTip", 40, 128),
+                ("dwState", 296, 1),
+                ("dwStateMask", 300, 1),
+                ("szInfo", 304, 256),
+                ("Anonymous", 816, 1),
+                ("szInfoTitle", 820, 64),
+                ("dwInfoFlags", 948, 1),
+                ("guidItem", 952, 1),
+                ("hBalloonIcon", 968, 1),
+            ]
+        );
+    }
+    let ansi = metadata_function(&path, shell, "Shell_NotifyIconA");
+    assert!(crate::codegen::win32::validate_function(&ansi).is_err());
 }
 
 #[test]

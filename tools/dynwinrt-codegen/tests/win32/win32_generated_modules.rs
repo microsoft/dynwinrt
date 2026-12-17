@@ -139,7 +139,7 @@ fn all_supported_win32_modules_load_and_have_valid_declarations() {
             total_constants,
             total_pod_structs
         ),
-        (9_476, 18_321, 182, 71_626, 522),
+        (9_479, 18_321, 182, 71_626, 522),
         "the pinned Win32Metadata complete-export, constant, and POD struct census must not regress"
     );
     let gdiplus_dts = fs::read_to_string(
@@ -362,7 +362,7 @@ const { pathToFileURL } = require('node:url');
     }
   }
   assert.equal(failures.length, 0, failures.join('\n'));
-  assert.equal(namespaceExports, 84636, 'the pinned public namespace export census must not regress');
+  assert.equal(namespaceExports, 84644, 'the pinned public namespace export census must not regress');
   console.log(`Loaded ${modules.length} generated modules with ${namespaceExports} public namespace exports without native calls`);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 "#;

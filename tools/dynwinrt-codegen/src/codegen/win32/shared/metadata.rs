@@ -353,6 +353,7 @@ pub(crate) fn canonical_builder_name(kind: BuilderKind) -> &'static str {
         BuilderKind::WsaBuf => "WsaBuf",
         BuilderKind::ShellExecuteInfoAnsi => "ShellExecuteInfoA",
         BuilderKind::ShellExecuteInfoWide => "ShellExecuteInfoW",
+        BuilderKind::NotifyIconDataWide => "NotifyIconDataW",
     }
 }
 
@@ -372,8 +373,29 @@ pub(crate) fn lower_native_builder(
     let mut outputs = Vec::new();
     for field in &contract.fields {
         let native_name = field.name.clone();
-        let stripped_name = strip_builder_prefix(&field.name).to_string();
+        let stripped_name = match builder_kind {
+            BuilderKind::NotifyIconDataWide => field.name.clone(),
+            _ => strip_builder_prefix(&field.name).to_string(),
+        };
         match &field.contract {
+            FieldContract::InlineUtf16 { .. } => fields.push(LoweredNativeBuilderField {
+                native_name,
+                stripped_name,
+                kind: NativeBuilderFieldKind::InlineUtf16,
+                optional: true,
+            }),
+            FieldContract::GuidInput {} => fields.push(LoweredNativeBuilderField {
+                native_name,
+                stripped_name,
+                kind: NativeBuilderFieldKind::Guid,
+                optional: true,
+            }),
+            FieldContract::U32UnionInput { member } => fields.push(LoweredNativeBuilderField {
+                native_name,
+                stripped_name: member.clone(),
+                kind: NativeBuilderFieldKind::U32 { allowed_bits: None },
+                optional: true,
+            }),
             FieldContract::RetainedPointer { nullable, optional } => {
                 fields.push(LoweredNativeBuilderField {
                     native_name,
@@ -442,7 +464,7 @@ pub(crate) fn lower_native_builder(
                 },
                 optional: *optional,
             }),
-            FieldContract::BorrowedHandle {} => {
+            FieldContract::BorrowedHandle { required } => {
                 let raw_field = raw_fields.and_then(|map| map.get(&native_name));
                 let handle_name = raw_field.and_then(|t| match &t.base {
                     RawBaseType::Named {
@@ -461,9 +483,9 @@ pub(crate) fn lower_native_builder(
                     kind: NativeBuilderFieldKind::BorrowedHandle {
                         handle_name,
                         cleanup,
-                        nullable: true,
+                        nullable: !required,
                     },
-                    optional: true,
+                    optional: !required,
                 });
             }
             FieldContract::OwnedHandle { cleanup } => {
@@ -747,6 +769,7 @@ pub(crate) fn cleanup_name(cleanup: Cleanup) -> &'static str {
         Cleanup::FindClose => "findClose",
         Cleanup::DestroyWindow => "destroyWindow",
         Cleanup::DestroyIcon => "destroyIcon",
+        Cleanup::DestroyMenu => "destroyMenu",
         Cleanup::DeleteObject => "deleteObject",
         Cleanup::DeleteDC => "deleteDC",
         Cleanup::CertCloseStore => "certCloseStore",

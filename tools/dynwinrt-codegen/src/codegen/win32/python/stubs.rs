@@ -611,6 +611,8 @@ fn render_native_builder_pyi(
     let mut params = Vec::new();
     for field in &builder.fields {
         let typ = match &field.kind {
+            NativeBuilderFieldKind::InlineUtf16 => "str | None".to_string(),
+            NativeBuilderFieldKind::Guid => "_GuidLike | None".to_string(),
             NativeBuilderFieldKind::Boolean => "bool".to_string(),
             NativeBuilderFieldKind::U16
             | NativeBuilderFieldKind::I32

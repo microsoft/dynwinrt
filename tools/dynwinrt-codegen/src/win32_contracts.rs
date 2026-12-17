@@ -319,6 +319,7 @@ pub(crate) enum BuilderKind {
     WsaBuf,
     ShellExecuteInfoAnsi,
     ShellExecuteInfoWide,
+    NotifyIconDataWide,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -342,7 +343,17 @@ pub(crate) enum FieldContract {
     },
     NullPointer {},
     ZeroedPointerUnion {},
-    BorrowedHandle {},
+    InlineUtf16 {
+        capacity: u32,
+    },
+    GuidInput {},
+    U32UnionInput {
+        member: String,
+    },
+    BorrowedHandle {
+        #[serde(default)]
+        required: bool,
+    },
     NullHandle {},
     OwnedHandle {
         #[serde(deserialize_with = "string_enum")]

@@ -513,6 +513,8 @@ pub struct LoweredPodField {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeBuilderFieldKind {
+    InlineUtf16,
+    Guid,
     Boolean,
     U16,
     I32,

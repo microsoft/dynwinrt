@@ -715,13 +715,38 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["kind", "capacity"],
+          "properties": {
+            "kind": { "const": "inline-utf16" },
+            "capacity": { "type": "integer", "minimum": 2, "maximum": 4294967295 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "guid-input" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "member"],
+          "properties": {
+            "kind": { "const": "u32-union-input" },
+            "member": { "type": "string", "minLength": 1 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": [
             "kind"
           ],
           "properties": {
             "kind": {
               "const": "borrowed-handle"
-            }
+            },
+            "required": { "type": "boolean" }
           }
         },
         {
@@ -1021,7 +1046,8 @@
                 "crypt-protect-prompt-struct",
                 "wsa-buf",
                 "shell-execute-info-ansi",
-                "shell-execute-info-wide"
+                "shell-execute-info-wide",
+                "notify-icon-data-wide"
               ]
             },
             {

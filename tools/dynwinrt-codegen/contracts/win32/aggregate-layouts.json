@@ -382,6 +382,130 @@
       ]
     },
     {
+      "id": "windows.win32.ui.shell.notifyicondataw.aggregate.v1",
+      "selector": {
+        "name": "NOTIFYICONDATAW",
+        "namespace": "Windows.Win32.UI.Shell",
+        "sourceFingerprint": "77B8B0895D8CC749453DC7366BCC2EDF5DECBDC7D19A13DD20ADEE1C9C57CEDF"
+      },
+      "meaning": null,
+      "status": null,
+      "aggregate": {
+        "builder": "notify-icon-data-wide",
+        "sizeField": "cbSize",
+        "requireExplicitOutputContract": true,
+        "fields": [
+          {
+            "name": "hWnd",
+            "contract": {
+              "kind": "borrowed-handle",
+              "required": true
+            }
+          },
+          {
+            "name": "uID",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "uFlags",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true,
+              "allowedBits": 255
+            }
+          },
+          {
+            "name": "uCallbackMessage",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "hIcon",
+            "contract": {
+              "kind": "borrowed-handle"
+            }
+          },
+          {
+            "name": "szTip",
+            "contract": {
+              "kind": "inline-utf16",
+              "capacity": 128
+            }
+          },
+          {
+            "name": "dwState",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "dwStateMask",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "szInfo",
+            "contract": {
+              "kind": "inline-utf16",
+              "capacity": 256
+            }
+          },
+          {
+            "name": "Anonymous",
+            "contract": {
+              "kind": "u32-union-input",
+              "member": "uVersion"
+            }
+          },
+          {
+            "name": "szInfoTitle",
+            "contract": {
+              "kind": "inline-utf16",
+              "capacity": 64
+            }
+          },
+          {
+            "name": "dwInfoFlags",
+            "contract": {
+              "kind": "u32-input",
+              "optional": true
+            }
+          },
+          {
+            "name": "guidItem",
+            "contract": {
+              "kind": "guid-input"
+            }
+          },
+          {
+            "name": "hBalloonIcon",
+            "contract": {
+              "kind": "borrowed-handle"
+            }
+          }
+        ],
+        "anonymousLayouts": []
+      },
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/shellapi/ns-shellapi-notifyicondataw"
+        },
+        {
+          "kind": "sdk-header",
+          "file": "shellapi.h"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.ui.shell.shellexecuteinfoa.aggregate.v1",
       "selector": {
         "name": "SHELLEXECUTEINFOA",

@@ -9,9 +9,12 @@ from typing import assert_type
 
 from dynwinrt import DynWinRTValue
 from dynwinrt.win32 import (
+    DynWin32MessageWindow,
     DynWin32Resource,
     DynWin32SubsystemContext,
     HANDLE,
+    HICON,
+    HMENU,
     HKEY,
     SOCKET,
 )
@@ -95,11 +98,39 @@ from win32.windows.win32.system.threading import (
     take_process_information_process,
 )
 from win32.windows.win32.ui.shell import (
+    create_notify_icon_data_w,
+    shell_notify_icon_w,
     create_shell_execute_info_w,
     sh_get_known_folder_path,
     shell_execute_ex_w,
     take_shell_execute_info_w_process,
 )
+from win32.windows.win32.ui.windows_and_messaging import (
+    copy_icon,
+    create_popup_menu,
+    destroy_icon,
+    destroy_menu,
+    load_icon_w,
+)
+
+
+def check_tray(win: DynWin32MessageWindow) -> None:
+    stock = load_icon_w(None, "#32512").result
+    assert_type(stock, HICON)
+    icon = copy_icon(stock).result
+    menu = create_popup_menu().result
+    assert_type(icon, DynWin32Resource[HICON] | None)
+    assert_type(menu, DynWin32Resource[HMENU] | None)
+    nid = create_notify_icon_data_w(
+        h_wnd=win.hwnd, h_icon=icon, h_balloon_icon=stock, u_flags=7, sz_tip="tray"
+    )
+    assert_type(shell_notify_icon_w(0, nid), bool)
+    if menu is not None:
+        destroy_menu(menu)
+    destroy_icon(stock)  # type: ignore[arg-type]
+    create_notify_icon_data_w(h_wnd=HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
+    create_notify_icon_data_w(h_wnd=win.hwnd, h_icon=menu)  # type: ignore[arg-type]
+    create_notify_icon_data_w()  # type: ignore[call-arg]
 
 
 def check_scalars_and_pod() -> None:

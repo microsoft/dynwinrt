@@ -1,7 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-import { DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
+import {
+  copyIcon, createPopupMenu, destroyIcon, destroyMenu, loadIconW,
+} from "../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import {
   getTickCount,
   getTickCount64,
@@ -55,6 +58,8 @@ import {
 } from "../e2e_generated/win32/win32/windows/win32/security/cryptography/Apis.js";
 import {
   shGetKnownFolderPath,
+  createNotifyIconDataW,
+  shell_NotifyIconW,
   createShellExecuteInfoW,
   shellExecuteExW,
   takeShellExecuteInfoWProcess,
@@ -177,6 +182,29 @@ function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
   void [si, ok, bytes, desc, folderPath, seiOk, seiProc];
 }
 void w9_7bChecks;
+
+function trayChecks(win: DynWin32MessageWindow) {
+  const stock = loadIconW(null, "#32512").result;
+  const icon: DynWin32Resource<"HICON"> | null = copyIcon(stock).result;
+  const menu: DynWin32Resource<"HMENU"> | null = createPopupMenu().result;
+  const nid = createNotifyIconDataW({
+    hWnd: win.hwnd, hIcon: icon, hBalloonIcon: stock, uFlags: 7, szTip: "tray",
+  });
+  const added: boolean = shell_NotifyIconW(0, nid);
+  if (menu) destroyMenu(menu);
+  // @ts-expect-error Shared icons cannot be destroyed.
+  destroyIcon(stock);
+  // @ts-expect-error A key cannot identify a window.
+  createNotifyIconDataW({ hWnd: HKEY_LOCAL_MACHINE });
+  // @ts-expect-error A menu cannot supply the tray icon.
+  createNotifyIconDataW({ hWnd: win.hwnd, hIcon: menu });
+  // @ts-expect-error A notification needs a window.
+  createNotifyIconDataW();
+  // @ts-expect-error NIM messages are a closed enumeration.
+  shell_NotifyIconW(5, nid);
+  return added;
+}
+void trayChecks;
 
 // @ts-expect-error raw handles cannot be consumed as managed resources
 regCloseKey(rawMachine);
