@@ -31,6 +31,110 @@ import * as safe from '../dist/win32.js'
 
 const require = createRequire(import.meta.url)
 
+test('Win32 word helpers extract unsigned words and signed screen coordinates without precision loss', (t) => {
+  for (const packed of [0x8000ffff, -2147418113, (1n << 100n) | 0x8000ffffn, -2147418113n]) {
+    t.is(safe.loword(packed), 65535)
+    t.is(safe.hiword(packed), 32768)
+    t.is(safe.signedLoword(packed), -1)
+    t.is(safe.signedHiword(packed), -32768)
+  }
+  t.is(safe.signedHiword(Number.MAX_SAFE_INTEGER), -1)
+  t.is(safe.signedLoword(0x7fff), 32767)
+  t.deepEqual([safe.signedLoword(-65537n), safe.signedHiword(-65537n)], [-1, -2])
+  for (const fn of [safe.loword, safe.hiword, safe.signedLoword, safe.signedHiword]) {
+    t.is(fn(0), 0)
+    for (const bad of [NaN, Infinity, 1.5, 2 ** 53, '42', null, true]) {
+      t.throws(() => fn(bad as number), { instanceOf: TypeError })
+    }
+  }
+})
+
+test('Win32 loadIconFromFile returns a disposable, private HICON and validates before loading', (t) => {
+  // ICO directory, one 1x1 32-bit DIB, BGRA pixel and padded AND mask.
+  const bytes = Buffer.from(
+    '00000100010001010000010020003000000016000000' +
+      '28000000010000000200000001002000' + '00'.repeat(24) + 'ff0000ff00000000',
+    'hex',
+  )
+  const path = join(tmpdir(), `icon-图-${randomUUID()}.ico`)
+  t.throws(() => safe.loadIconFromFile(path))
+  writeFileSync(path, 'corrupt')
+  t.teardown(() => unlinkSync(path))
+  const error = t.throws(() => safe.loadIconFromFile(path))
+  t.notRegex(error.message, /completed successfully/i)
+  writeFileSync(path, bytes)
+  const icon: safe.DynWin32Resource<'HICON'> = safe.loadIconFromFile(path)
+  const sized = safe.loadIconFromFile(path, 16, 16)
+  t.teardown(() => { icon.close(); sized.close() })
+  t.true(icon instanceof safe.DynWin32Resource)
+  t.not(icon.value, 0n)
+  t.not(icon.value, sized.value)
+  icon.dispose()
+  t.true(icon.closed)
+  t.false(sized.closed)
+  for (const bad of [-1, NaN, Infinity, 0.5, 2 ** 31]) {
+    t.throws(() => safe.loadIconFromFile(path, bad))
+    t.throws(() => safe.loadIconFromFile(path, 0, bad))
+  }
+  t.throws(() => safe.loadIconFromFile(''))
+  t.throws(() => safe.loadIconFromFile(`${path}\0ignored`), { message: /NUL/ })
+  t.throws(() => safe.loadIconFromFile(`${path}\ud800`), { message: /UTF-16/ })
+  if (false) {
+    // @ts-expect-error packed values cannot be strings
+    safe.loword('123')
+    // @ts-expect-error icon dimensions are numbers, not bigint
+    safe.loadIconFromFile(path, 16n)
+    // @ts-expect-error a managed HICON is not a raw handle
+    const raw: safe.DynWin32Handle<'HICON'> = icon
+    void raw
+  }
+})
+
+test('Win32 trackPopupMenu requires a live managed HMENU and returns a promise on the JS thread', async (t) => {
+  t.timeout(10000)
+  const win = new safe.DynWin32MessageWindow(() => {})
+  t.teardown(() => win.close())
+  const result = DynWin32Function.bind({
+    dll: 'user32.dll',
+    entryPoint: 'CreatePopupMenu',
+    parameters: [],
+    returnType: 'handle',
+    returnCleanup: 'destroyMenu',
+    successRule: 'nonnull',
+  }).invoke([])
+  const menu = DynWin32.toResource(result.returnValue!) as safe.DynWin32Resource<'HMENU'>
+  t.teardown(() => menu.close())
+  const key = openKey()
+  t.teardown(() => key.close())
+  for (const bad of [key, menu.value, Object.create(safe.DynWin32Resource.prototype), null]) {
+    await t.throwsAsync(win.trackPopupMenu(bad, 0, 0))
+  }
+  for (const bad of [0.5, NaN, Infinity, 2 ** 31, -(2 ** 31) - 1]) {
+    await t.throwsAsync(win.trackPopupMenu(menu, bad, 0))
+    await t.throwsAsync(win.trackPopupMenu(menu, 0, bad))
+  }
+  for (const bad of [-1, 1.5, 2 ** 32, 0x100]) {
+    await t.throwsAsync(win.trackPopupMenu(menu, 0, 0, bad))
+  }
+  const command: Promise<number> = win.trackPopupMenu(menu, -1, -1, 2)
+  win.close()
+  t.is(await command, 0)
+  t.false(menu.busy)
+  await t.throwsAsync(win.trackPopupMenu(menu, 0, 0), { message: /closed/ })
+  menu.close()
+  const other = new safe.DynWin32MessageWindow(() => {})
+  t.teardown(() => other.close())
+  await t.throwsAsync(other.trackPopupMenu(menu, 0, 0))
+  if (false) {
+    // @ts-expect-error popup menus require managed resources, not raw handles
+    win.trackPopupMenu(menu.value, 0, 0)
+    // @ts-expect-error icon owners cannot stand in for menu owners
+    win.trackPopupMenu(safe.loadIconFromFile('icon.ico'), 0, 0)
+    // @ts-expect-error flags must be numbers
+    win.trackPopupMenu(menu, 0, 0, 2n)
+  }
+})
+
 test('Win32 hidden window filters messages and preserves pointer-width values', async (t) => {
   t.timeout(10000)
   const events: safe.DynWin32WindowMessage[] = []
@@ -169,6 +273,11 @@ test('Win32 facades retain the full isolated runtime without manual safe descrip
       'DynWinRtValue',
       'asWin32Handle',
       'asWin32Hwnd',
+      'loword',
+      'hiword',
+      'signedLoword',
+      'signedHiword',
+      'loadIconFromFile',
     ].sort(),
   )
   t.deepEqual(

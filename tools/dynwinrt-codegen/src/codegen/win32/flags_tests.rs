@@ -34,6 +34,55 @@ fn enum_type(name: &str, underlying: RawScalar, is_flags: bool, high: i128) -> R
 }
 
 #[test]
+fn builder_declarations_preserve_enum_names_and_numeric_inputs() {
+    let Some(path) = metadata() else { return };
+    let raw = apis(vec![metadata_function(
+        &path,
+        "Windows.Win32.UI.Shell",
+        "Shell_NotifyIconW",
+    )]);
+    let (js, _) = generate_apis_files(&raw, "@test/runtime/win32");
+    let (py, _) = generate_apis_py_files(&raw);
+    for (js_field, py_field, name) in [
+        ("uFlags", "u_flags", "NOTIFY_ICON_DATA_FLAGS"),
+        ("dwState", "dw_state", "NOTIFY_ICON_STATE"),
+        ("dwStateMask", "dw_state_mask", "NOTIFY_ICON_STATE"),
+        ("dwInfoFlags", "dw_info_flags", "NOTIFY_ICON_INFOTIP_FLAGS"),
+    ] {
+        assert!(js.dts.contains(&format!("{js_field}?: {name} | number")));
+        assert!(py.pyi.contains(&format!("{py_field}: {name} | int | None")));
+    }
+    assert!(js.dts.contains("uVersion?: number"));
+    assert!(py.pyi.contains("u_version: int | None"));
+}
+
+#[test]
+fn builder_enums_participate_in_name_collision_checks_only_for_inputs() {
+    let Some(path) = metadata() else { return };
+    let mut notify = metadata_function(&path, "Windows.Win32.UI.Shell", "Shell_NotifyIconW");
+    let mut other = synthetic_function("UseOtherFlags");
+    other.parameters = vec![parameter(
+        "flags",
+        enum_type("NOTIFY_ICON_DATA_FLAGS", RawScalar::U32, true, 128),
+        RawDirection::In,
+    )];
+    let projection = project_apis(&apis(vec![notify.clone(), other]));
+    assert_eq!(projection.omitted.len(), 2);
+    assert!(
+        projection
+            .omitted
+            .iter()
+            .all(|omission| omission.reason.contains("enum simple name is ambiguous"))
+    );
+    assert!(projection.projected.enums.is_empty());
+
+    notify.parameters[1].direction = RawDirection::Out;
+    let definitions = model::enum_definitions(&notify).unwrap();
+    assert_eq!(definitions.len(), 1);
+    assert_eq!(definitions[0].name, "NOTIFY_ICON_MESSAGE");
+}
+
+#[test]
 fn flags_allow_combinations_without_widening_ordinary_enum_members() {
     for (underlying, high, abi, conversion) in [
         (RawScalar::I8, -128, AbiType::I8, Conversion::I8),

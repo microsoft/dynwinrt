@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import asyncio
+import os
 import sys
 from collections.abc import Generator, Mapping, Sequence
 from enum import StrEnum
@@ -107,6 +108,11 @@ __all__ = [
     "DynWin32",
     "DynWin32MessageWindow",
     "DynWin32WindowMessage",
+    "loword",
+    "hiword",
+    "signed_loword",
+    "signed_hiword",
+    "load_icon_from_file",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",
@@ -231,6 +237,14 @@ class DynWin32NativeStruct(Generic[_LayoutT_co]):
     def __repr__(self) -> str: ...
 
 
+def loword(value: int) -> int: ...
+def hiword(value: int) -> int: ...
+def signed_loword(value: int) -> int: ...
+def signed_hiword(value: int) -> int: ...
+def load_icon_from_file(
+    path: str | os.PathLike[str], width: int = 0, height: int = 0
+) -> DynWin32Resource[HICON]: ...
+
 class DynWin32WindowMessage(NamedTuple):
     hwnd: HWND
     message: int
@@ -247,6 +261,12 @@ class DynWin32MessageWindow:
     def unsubscribe(self, message_id: int) -> None: ...
     def register_window_message(self, name: str) -> int: ...
     def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None: ...
+    def track_popup_menu(
+        self, menu: DynWin32Resource[HMENU], x: int, y: int, flags: int = 0
+    ) -> int: ...
+    async def track_popup_menu_async(
+        self, menu: DynWin32Resource[HMENU], x: int, y: int, flags: int = 0
+    ) -> int: ...
     def receive(self, timeout_ms: int = 0) -> DynWin32WindowMessage | None: ...
     async def next_message(self) -> DynWin32WindowMessage: ...
     def close(self) -> None: ...

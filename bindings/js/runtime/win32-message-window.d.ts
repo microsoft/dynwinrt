@@ -1,6 +1,17 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+export declare function loword(value: number | bigint): number
+export declare function hiword(value: number | bigint): number
+export declare function signedLoword(value: number | bigint): number
+export declare function signedHiword(value: number | bigint): number
+/** Load a private file icon. Close the owner after its last use. */
+export declare function loadIconFromFile(
+  path: string,
+  width?: number,
+  height?: number,
+): import('./index.js').DynWin32Resource<'HICON'>
+
 export interface DynWin32WindowMessage {
   readonly hwnd: import('./win32-handles.js').DynWin32Handle<'HWND'>
   readonly message: number
@@ -22,6 +33,8 @@ export declare class DynWin32MessageWindow extends _WindowBase {
   unsubscribe(messageId: number): void
   registerWindowMessage(name: string): number
   postMessage(messageId: number, wParam?: bigint, lParam?: bigint): void
+  /** Track at screen coordinates and resolve to the selected command ID, or zero on dismissal. */
+  trackPopupMenu(menu: import('./index.js').DynWin32Resource<'HMENU'>, x: number, y: number, flags?: number): Promise<number>
   close(): void
   dispose(): void
 }

@@ -90,6 +90,11 @@ fn all_supported_win32_python_modules_match_js_census_and_typecheck() {
         }
         js_namespaces += 1;
         py_namespaces += 1;
+        assert_eq!(
+            py_proj.projected.enums, js_proj.projected.enums,
+            "Python enum definitions diverged from JS in {}",
+            raw.namespace
+        );
         js_pods += js_proj.projected.pod_structs.len();
         py_pods += py_proj.projected.pod_structs.len();
         assert_eq!(
@@ -239,9 +244,16 @@ from win32.windows.win32.system.registry import (
     reg_open_key_ex_w,
 )
 from win32.windows.win32.ui.windows_and_messaging import get_desktop_window
+from win32.windows.win32.ui.shell import (
+    NOTIFY_ICON_DATA_FLAGS,
+    NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFY_ICON_STATE,
+    create_notify_icon_data_w,
+)
 from win32.windows.win32.graphics.gdi import POINT, RECT, get_dc, pt_in_rect
 from win32.windows.win32.security.cryptography import create_crypt_integer_blob
 from win32.windows.win32.system.threading import (
+    STARTUPINFOW_FLAGS,
     create_process_information,
     create_startup_info_w,
     take_process_information_process,
@@ -255,7 +267,13 @@ if isinstance(_res.key, DynWin32Resource):
 _rect = RECT(left=0, top=0, right=10, bottom=10)
 _pt = POINT(x=5, y=5)
 _inside: bool = pt_in_rect(_rect, _pt)
-_si = create_startup_info_w()
+_si = create_startup_info_w(flags=STARTUPINFOW_FLAGS.STARTF_USESHOWWINDOW)
+tray_flags: NOTIFY_ICON_DATA_FLAGS = NOTIFY_ICON_DATA_FLAGS.NIF_MESSAGE | NOTIFY_ICON_DATA_FLAGS.NIF_TIP
+create_notify_icon_data_w(
+    h_wnd=hwnd, u_flags=tray_flags, dw_state=NOTIFY_ICON_STATE.NIS_HIDDEN,
+    dw_info_flags=NOTIFY_ICON_INFOTIP_FLAGS.NIIF_INFO,
+)
+create_notify_icon_data_w(h_wnd=hwnd, u_flags=7)
 _pi = create_process_information()
 _proc = take_process_information_process(_pi)
 _blob = create_crypt_integer_blob(data=b"immutable")
@@ -263,6 +281,8 @@ _blob_mv = create_crypt_integer_blob(data=memoryview(b"immutable"))
 _ = (_hdc, _inside, _proc, _blob, _blob_mv)
 
 # Negative typing checks (must error in BOTH mypy --strict AND pyright strict):
+create_notify_icon_data_w(h_wnd=hwnd, u_flags=NOTIFY_ICON_DATA_FLAGS)  # type: ignore[arg-type]
+_ = NOTIFY_ICON_DATA_FLAGS.NIS_HIDDEN  # type: ignore[attr-defined]
 reg_open_key_ex_w(hwnd, "SOFTWARE", 0, REG_SAM_FLAGS.KEY_READ)  # type: ignore[arg-type]
 get_dc(HKEY_LOCAL_MACHINE)  # type: ignore[arg-type]
 pt_in_rect(_pt, _rect)  # type: ignore[arg-type]
