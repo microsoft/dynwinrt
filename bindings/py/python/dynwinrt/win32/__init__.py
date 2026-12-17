@@ -65,7 +65,7 @@ from .._handles import (
 _native_win32: _Any = _import_module("dynwinrt.dynwinrt")._win32
 
 
-async def _await_overlapped(future: _Future[int], retired: _Future[None]) -> int:
+async def _await_overlapped(future: _Future[int], retired: _Future[None], retirement: _Any) -> int:
     import asyncio
 
     try:
@@ -74,9 +74,14 @@ async def _await_overlapped(future: _Future[int], retired: _Future[None]) -> int
         # Cancelling the result requests CancelIoEx and prevents late copy-back.
         # A result already delivered by the relay has released its lease.
         if future.cancelled():
-            while not retired.done():
+            while not retirement.is_retired():
                 try:
-                    await asyncio.shield(retired)
+                    if retired.done():
+                        # Shutdown disabled Python delivery. Only the native
+                        # relay can confirm release of this operation's lease.
+                        await asyncio.sleep(0.005)
+                    else:
+                        await asyncio.shield(retired)
                 except asyncio.CancelledError:
                     continue
         raise

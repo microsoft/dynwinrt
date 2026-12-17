@@ -66,9 +66,43 @@ struct PendingAsyncIo {
     cancellation: IoCancellation,
 }
 
+#[pyclass(frozen, module = "dynwinrt.dynwinrt._win32")]
+struct _IoRetirement(Arc<AtomicBool>);
+
+#[pymethods]
+impl _IoRetirement {
+    fn is_retired(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+struct RetireOnDrop(Arc<AtomicBool>);
+
+impl Drop for RetireOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+// Shutdown takes only the Python record. The native guard stays registered
+// until the relay receives the terminal packet, even with the gate closed.
+struct RelaySlot {
+    record: Option<PendingAsyncIo>,
+    retirement: Option<RetireOnDrop>,
+}
+
+// Rust drops fields in declaration order: release the lease before publishing
+// retirement on every discard path, including event-loop callback GC.
+struct RelayCompletion {
+    completion: IoCompletion,
+    retirement: Option<RetireOnDrop>,
+}
+
+type PendingMap = Mutex<HashMap<u64, RelaySlot>>;
+
 struct PyCompletionRelay {
     sender: Sender<IoCompletion>,
-    pending: Arc<Mutex<HashMap<u64, PendingAsyncIo>>>,
+    pending: Arc<PendingMap>,
 }
 
 impl PyCompletionRelay {
@@ -105,31 +139,14 @@ impl PyCompletionRelay {
         })?;
 
         let (sender, receiver) = channel::<IoCompletion>();
-        let pending = Arc::new(Mutex::new(HashMap::<u64, PendingAsyncIo>::new()));
+        let pending = Arc::new(Mutex::new(HashMap::new()));
         let map = Arc::clone(&pending);
 
         std::thread::Builder::new()
             .name("dynwinrt-py-win32-io-relay".into())
             .spawn(move || {
                 while let Ok(completion) = receiver.recv() {
-                    let token = completion.token();
-                    let record = map
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .remove(&token);
-                    let Some(record) = record else {
-                        drop(completion);
-                        continue;
-                    };
-                    if RELAY_SHUTTING_DOWN.load(Ordering::Acquire)
-                        || !crate::runtime::python_callback_available()
-                    {
-                        // Never touch Python refcounts after interpreter shutdown.
-                        drop(completion);
-                        std::mem::forget(record);
-                        continue;
-                    }
-                    deliver_to_event_loop(completion, record);
+                    deliver_to_event_loop(completion, &map);
                 }
             })
             .map_err(|error| {
@@ -139,7 +156,7 @@ impl PyCompletionRelay {
         Ok(Self { sender, pending })
     }
 
-    fn register(&self, token: u64, record: PendingAsyncIo) -> PyResult<()> {
+    fn register(&self, token: u64, slot: RelaySlot) -> PyResult<()> {
         let mut pending = self
             .pending
             .lock()
@@ -157,11 +174,11 @@ impl PyCompletionRelay {
         pending
             .try_reserve(1)
             .map_err(|_| PyRuntimeError::new_err("Unable to retain OVERLAPPED completion state"))?;
-        pending.insert(token, record);
+        pending.insert(token, slot);
         Ok(())
     }
 
-    fn unregister(&self, token: u64) -> Option<PendingAsyncIo> {
+    fn unregister(&self, token: u64) -> Option<RelaySlot> {
         self.pending
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -169,55 +186,71 @@ impl PyCompletionRelay {
     }
 }
 
-fn deliver_to_event_loop(completion: IoCompletion, record: PendingAsyncIo) {
-    let mut deferred = Some((completion, record));
-    let delivered = crate::runtime::with_python_terminal_callback(|py| {
-        let (completion, record) = deferred.take().expect("pending completion");
-        let event_loop = match record.future.call_method0(py, "get_loop") {
-            Ok(loop_obj) => loop_obj,
-            Err(_) => {
+fn deliver_to_event_loop(completion: IoCompletion, pending: &PendingMap) {
+    let token = completion.token();
+    let mut deferred = Some(completion);
+    // Claim Python references only inside the gate, so concurrent shutdown
+    // can still find and wake the waiter if callback admission fails.
+    if !RELAY_SHUTTING_DOWN.load(Ordering::Acquire) {
+        crate::runtime::with_python_terminal_callback(|py| {
+            let slot = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token);
+            let Some(slot) = slot else { return };
+            let completion = RelayCompletion {
+                completion: deferred.take().expect("pending completion"),
+                retirement: slot.retirement,
+            };
+            if let Some(record) = slot.record {
+                schedule_delivery(py, completion, record);
+            } else {
                 drop_detached_if_attached(NativeSend(completion));
-                drop(record);
-                return;
             }
-        };
-        let is_closed = event_loop
-            .call_method0(py, "is_closed")
-            .and_then(|value| value.extract::<bool>(py))
-            .unwrap_or(true);
-        if is_closed {
+        });
+    }
+    if let Some(completion) = deferred {
+        drop(completion);
+        let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = map.get_mut(&token) {
+            // Leave any Python references for shutdown on an attached thread.
+            if slot.record.is_none() {
+                map.remove(&token);
+            } else {
+                slot.retirement = None;
+            }
+        }
+    }
+}
+
+fn schedule_delivery(py: Python<'_>, completion: RelayCompletion, record: PendingAsyncIo) {
+    let event_loop = match record.future.call_method0(py, "get_loop") {
+        Ok(loop_obj) => loop_obj,
+        Err(_) => {
             drop_detached_if_attached(NativeSend(completion));
             drop(record);
-            drop(event_loop);
             return;
         }
-        let payload = Arc::new(Mutex::new(Some((completion, record))));
-        let callback = match Py::new(
-            py,
-            _Win32OverlappedDeliverCallback {
-                payload: Arc::clone(&payload),
-            },
-        ) {
-            Ok(cb) => cb,
-            Err(_) => {
-                if let Some((completion, record)) = payload
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .take()
-                {
-                    drop_detached_if_attached(NativeSend(completion));
-                    drop(record);
-                }
-                drop(event_loop);
-                return;
-            }
-        };
-        if event_loop
-            .call_method1(py, "call_soon_threadsafe", (callback,))
-            .is_err()
-        {
-            // Loop closed concurrently before callback was queued; drop now
-            // while attached so native lease and Python refs are released cleanly.
+    };
+    let is_closed = event_loop
+        .call_method0(py, "is_closed")
+        .and_then(|value| value.extract::<bool>(py))
+        .unwrap_or(true);
+    if is_closed {
+        drop_detached_if_attached(NativeSend(completion));
+        drop(record);
+        drop(event_loop);
+        return;
+    }
+    let payload = Arc::new(Mutex::new(Some((completion, record))));
+    let callback = match Py::new(
+        py,
+        _Win32OverlappedDeliverCallback {
+            payload: Arc::clone(&payload),
+        },
+    ) {
+        Ok(cb) => cb,
+        Err(_) => {
             if let Some((completion, record)) = payload
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -226,22 +259,31 @@ fn deliver_to_event_loop(completion: IoCompletion, record: PendingAsyncIo) {
                 drop_detached_if_attached(NativeSend(completion));
                 drop(record);
             }
+            drop(event_loop);
+            return;
         }
-        drop(event_loop);
-    });
-    if delivered.is_none()
-        && let Some((completion, record)) = deferred.take()
+    };
+    if event_loop
+        .call_method1(py, "call_soon_threadsafe", (callback,))
+        .is_err()
     {
-        // Interpreter is shutting down; release native storage/lease without
-        // touching Python refcounts.
-        drop(completion);
-        std::mem::forget(record);
+        // Loop closed concurrently before callback was queued; drop now
+        // while attached so native lease and Python refs are released cleanly.
+        if let Some((completion, record)) = payload
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            drop_detached_if_attached(NativeSend(completion));
+            drop(record);
+        }
     }
+    drop(event_loop);
 }
 
 #[pyclass(frozen, module = "dynwinrt.dynwinrt._win32")]
 struct _Win32OverlappedDeliverCallback {
-    payload: Arc<Mutex<Option<(IoCompletion, PendingAsyncIo)>>>,
+    payload: Arc<Mutex<Option<(RelayCompletion, PendingAsyncIo)>>>,
 }
 
 impl Drop for _Win32OverlappedDeliverCallback {
@@ -313,11 +355,12 @@ impl _Win32OverlappedDeliverCallback {
 
         let outcome = finalize_completion(
             py,
-            completion,
+            completion.completion,
             record.kind,
             record.target_buffer.as_ref().map(|buf| buf.bind(py)),
             record.expected_len,
         );
+        drop(completion.retirement);
         // `completion` has ALREADY been dropped inside `finalize_completion`,
         // releasing `OwnedResourceAsyncLease` and `CapacityPermit` BEFORE the
         // awaiting coroutine resumes!
@@ -558,7 +601,7 @@ impl DynWin32OverlappedOperation {
         &self,
         py: Python<'_>,
         r#loop: Option<&Bound<'_, PyAny>>,
-        retired: Option<Py<PyAny>>,
+        retirement: Option<(Py<PyAny>, Arc<AtomicBool>)>,
     ) -> PyResult<Py<PyAny>> {
         if !crate::runtime::python_callback_available() {
             return Err(PyRuntimeError::new_err(
@@ -603,15 +646,19 @@ impl DynWin32OverlappedOperation {
             }
         };
 
+        let (retired, flag) = retirement.unzip();
         relay.register(
             token,
-            PendingAsyncIo {
-                future: future.clone().unbind(),
-                retired,
-                target_buffer,
-                expected_len,
-                kind,
-                cancellation: self.cancellation.clone(),
+            RelaySlot {
+                retirement: flag.map(RetireOnDrop),
+                record: Some(PendingAsyncIo {
+                    future: future.clone().unbind(),
+                    retired,
+                    target_buffer,
+                    expected_len,
+                    kind,
+                    cancellation: self.cancellation.clone(),
+                }),
             },
         )?;
 
@@ -748,11 +795,14 @@ impl DynWin32OverlappedOperation {
         let wait = py.import("dynwinrt.win32")?.getattr("_await_overlapped")?;
         let event_loop = py.import("asyncio")?.call_method0("get_running_loop")?;
         let retired = event_loop.call_method0("create_future")?;
-        let future =
-            slf.get()
-                .submit_future(py, Some(&event_loop), Some(retired.clone().unbind()))?;
+        let retirement = _IoRetirement(Arc::new(AtomicBool::new(false)));
+        let future = slf.get().submit_future(
+            py,
+            Some(&event_loop),
+            Some((retired.clone().unbind(), retirement.0.clone())),
+        )?;
         Ok(wait
-            .call1((future, retired))?
+            .call1((future, retired, retirement))?
             .call_method0("__await__")?
             .unbind())
     }
@@ -766,8 +816,7 @@ impl DynWin32OverlappedOperation {
     }
 }
 
-/// Cancels all in-flight asyncio OVERLAPPED operations and drops their Python
-/// references during interpreter shutdown (`atexit`).
+/// Cancel pending asyncio operations when the callback gate or interpreter closes.
 #[pyfunction]
 pub(crate) fn _shutdown_io_relay(py: Python<'_>) {
     RELAY_SHUTTING_DOWN.store(true, Ordering::Release);
@@ -777,14 +826,42 @@ pub(crate) fn _shutdown_io_relay(py: Python<'_>) {
                 .pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            pending.drain().map(|(_, record)| record).collect()
+            let mut records = Vec::new();
+            pending.retain(|_, slot| {
+                if let Some(record) = slot.record.take() {
+                    records.push(record);
+                }
+                slot.retirement.is_some()
+            });
+            records
         };
         for record in drained {
             let cancel = record.cancellation.clone();
             py.detach(move || cancel.cancel());
-            drop(record);
+            // The task may still await the result or already be draining a
+            // cancellation. Wake either wait on its loop, not on this thread.
+            if let Err(error) = wake_shutdown_waiters(py, &record) {
+                error.write_unraisable(py, Some(record.future.bind(py)));
+            }
         }
     }
+}
+
+fn wake_shutdown_waiters(py: Python<'_>, record: &PendingAsyncIo) -> PyResult<()> {
+    let event_loop = record.future.call_method0(py, "get_loop")?;
+    if !event_loop
+        .call_method0(py, "is_closed")?
+        .extract::<bool>(py)?
+    {
+        for future in record.retired.iter().chain([&record.future]) {
+            event_loop.call_method1(
+                py,
+                "call_soon_threadsafe",
+                (future.getattr(py, "cancel")?,),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn register_io_types(m: &Bound<'_, PyModule>) -> PyResult<()> {

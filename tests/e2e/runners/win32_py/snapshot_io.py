@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import struct
+import subprocess
+import sys
 from uuid import uuid4
 
 from _helpers import setup_generated_imports, temp_directory
 
-setup_generated_imports()
+generated_root = setup_generated_imports()
 
 from win32.windows.win32.storage.file_system import create_file_w, read_directory_changes_w_async
 from win32.windows.win32.system.diagnostics.tool_help import (
@@ -147,6 +149,81 @@ async def watch(file: Path, notify_filter: int, action: int | str) -> None:
     assert directory.closed
 
 
+def check_shutdown() -> None:
+    script = r"""
+import asyncio, atexit, os, sys, uuid
+sys.path.insert(0, sys.argv[1])
+mode = sys.argv[2]
+runner = asyncio.Runner()
+if mode == "before":
+    atexit.register(runner.close)
+
+import dynwinrt
+from win32.windows.win32.storage.file_system import create_file_w, read_directory_changes_w_async, read_file_async
+from win32.windows.win32.system.pipes import create_named_pipe_w, connect_named_pipe_async
+
+if mode == "after":
+    atexit.register(runner.close)
+
+def server():
+    name = rf"\\.\pipe\dynwinrt-{uuid.uuid4()}"
+    return name, create_named_pipe_w(name, 0x40000003, 8, 1, 4096, 4096, 0, None)
+
+async def pending(handle, operation):
+    try:
+        with handle:
+            await operation
+    except asyncio.CancelledError:
+        assert handle.closed and not handle.busy
+        print("retired", flush=True)
+        raise
+    raise AssertionError("unexpected completion")
+
+async def start():
+    global client
+    directory = create_file_w(os.getcwd(), 1, 7, None, 3, 0x42000000, None).result
+    _, pipe = server()
+    name, reader = server()
+    client = create_file_w(name, 0xC0000000, 0, None, 3, 0, None).result
+    assert client is not None
+    tasks = [
+        asyncio.create_task(pending(directory, read_directory_changes_w_async(directory, bytearray(4096), False, 1))),
+        asyncio.create_task(pending(pipe, connect_named_pipe_async(pipe))),
+        asyncio.create_task(pending(reader, read_file_async(reader, bytearray(16), 0))),
+    ]
+    async with asyncio.timeout(5):
+        while not all(h.active for h in (directory, pipe, reader)):
+            await asyncio.sleep(0.01)
+    if mode in ("live", "live-cancel"):
+        if mode == "live-cancel":
+            for task in tasks:
+                task.cancel()
+        dynwinrt.shutdown_python_callbacks()
+        for task in tasks:
+            try:
+                await task
+            except asyncio.CancelledError:
+                assert task.cancelled()
+            else:
+                raise AssertionError("expected cancellation")
+    return tasks
+
+tasks = runner.run(start())
+if mode in ("live", "live-cancel"):
+    runner.close()
+    client.close()
+"""
+    with temp_directory("dynwinrt-shutdown-") as directory:
+        for mode in ("before", "after", "live-cancel", "live"):
+            child = subprocess.run(
+                [sys.executable, "-c", script, str(generated_root), mode],
+                cwd=directory, capture_output=True, text=True, timeout=20,
+            )
+            assert child.returncode == 0 and child.stdout.splitlines() == ["retired"] * 3, (
+                mode, child.stdout, child.stderr
+            )
+
+
 async def main() -> None:
     check_snapshot()
     loop = asyncio.get_running_loop()
@@ -166,4 +243,5 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    check_shutdown()
     asyncio.run(main())

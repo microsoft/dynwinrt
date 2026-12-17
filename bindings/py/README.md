@@ -1800,6 +1800,11 @@ same handle still prevent closing it. Cancelling a low-level `op.to_future()`
 instead cancels the Future immediately and requests native cancellation
 asynchronously.
 
+If `shutdown_python_callbacks()` closes the callback gate with pending
+overlapped I/O, it requests cancellation and wakes the affected tasks. Keep
+the loop running until those tasks finish so they can confirm native cleanup
+before you close their handles.
+
 When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
 exposes each failed cleanup target and retained `DynWin32Resource`; call
