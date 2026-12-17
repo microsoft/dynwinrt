@@ -250,6 +250,31 @@
             "flagsParameter"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "retain-parent",
+              "type": "string"
+            },
+            "outputParameter": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "parentParameter": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "kind",
+            "outputParameter",
+            "parentParameter"
+          ],
+          "type": "object"
         }
       ]
     },

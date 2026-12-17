@@ -33,6 +33,7 @@ from win32.windows.win32.graphics.gdi import (
     create_rect,
     pt_in_rect,
 )
+import win32.windows.win32.graphics.gdi_plus as drawing
 from win32.windows.win32.graphics.gdi_plus import (
     GpBitmap,
     GpPath,
@@ -286,6 +287,39 @@ def check_builders_freewith_subsystems_and_com(
             assert_type(bmp.bitmap, DynWin32Resource[GpBitmap])
             w = gdip_get_image_width(gdip, bmp.bitmap, 0).width
             assert_type(w, int | None)
+            g = drawing.gdip_get_image_graphics_context(gdip, bmp.bitmap).graphics
+            pen = drawing.gdip_create_pen1(gdip, 0xFF0000FF, 1, 2).pen
+            if g is not None and pen is not None:
+                assert_type(g, DynWin32Resource[drawing.GpGraphics])
+                drawing.gdip_graphics_clear(gdip, g, 0xFFFF0000)
+                drawing.gdip_set_compositing_mode(gdip, g, 0)
+                drawing.gdip_set_compositing_quality(gdip, g, 0)
+                drawing.gdip_set_smoothing_mode(gdip, g, 3)
+                drawing.gdip_set_pixel_offset_mode(gdip, g, 3)
+                drawing.gdip_set_interpolation_mode(gdip, g, 5)
+                drawing.gdip_draw_line(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_line_i(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_arc(gdip, g, pen, 0, 0, 4, 4, 0, 90)
+                drawing.gdip_draw_arc_i(gdip, g, pen, 0, 0, 4, 4, 0, 90)
+                drawing.gdip_draw_bezier(gdip, g, pen, 0, 0, 1, 2, 3, 4, 5, 6)
+                drawing.gdip_draw_bezier_i(gdip, g, pen, 0, 0, 1, 2, 3, 4, 5, 6)
+                drawing.gdip_draw_rectangle(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_rectangle_i(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_ellipse(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_ellipse_i(gdip, g, pen, 0, 0, 4, 4)
+                drawing.gdip_draw_pie(gdip, g, pen, 0, 0, 4, 4, 0, 90)
+                drawing.gdip_draw_pie_i(gdip, g, pen, 0, 0, 4, 4, 0, 90)
+                drawing.gdip_draw_image(gdip, g, bmp.bitmap, 0, 0)
+                drawing.gdip_draw_image_i(gdip, g, bmp.bitmap, 0, 0)
+                drawing.gdip_draw_image_rect(gdip, g, bmp.bitmap, 0, 0, 4, 4)
+                drawing.gdip_draw_image_rect_i(gdip, g, bmp.bitmap, 0, 0, 4, 4)
+                drawing.gdip_draw_image_point_rect(gdip, g, bmp.bitmap, 0, 0, 0, 0, 4, 4, 2)
+                drawing.gdip_draw_image_point_rect_i(gdip, g, bmp.bitmap, 0, 0, 0, 0, 4, 4, 2)
+                drawing.gdip_graphics_clear(gdip, pen, 0)  # type: ignore[arg-type]
+                drawing.gdip_get_image_graphics_context(gdip, pen)  # type: ignore[arg-type]
+                drawing.gdip_draw_image_i(gdip, g, pen, 0, 0)  # type: ignore[arg-type]
+                g.close()
+                pen.close()
             gdip_dispose_image(gdip, bmp.bitmap)
         path_obj = gdip_create_path(gdip, 0)
         if path_obj.path is not None:
@@ -324,6 +358,8 @@ def check_negative_contracts() -> None:
     create_crypt_integer_blob(data=bytearray(b"mutable"))  # type: ignore[arg-type]
     # GdipDeletePath rejects raw int handle
     gdip_delete_path(gdip, 1)  # type: ignore[arg-type]
+    # The graphics context must retain a managed owner, not just a branded address.
+    drawing.gdip_get_image_graphics_context(gdip, GpBitmap(1))  # type: ignore[arg-type]
     # FindClose rejects branded non-resource HANDLE
     find_close(HANDLE(1))  # type: ignore[arg-type]
     # closesocket rejects branded non-resource SOCKET

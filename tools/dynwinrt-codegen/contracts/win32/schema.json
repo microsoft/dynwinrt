@@ -149,6 +149,7 @@
       "maximum": 1023
     },
     "callContract": {
+      "description": "Version 4 is required exclusively for retain-parent resource effects; ordinary slot and aggregate contracts remain compatible with earlier runtimes.",
       "$ref": "call-contract.schema.json"
     },
     "resultContract": {

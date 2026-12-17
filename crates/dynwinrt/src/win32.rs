@@ -1601,6 +1601,21 @@ impl CallPlan {
             .any(|value| matches!(value, Value::AggregatePointer(_)));
 
         if self.has_resources {
+            for effect in &self.contract.resource_effects {
+                if let ResourceEffect::RetainParent {
+                    parent_parameter, ..
+                } = *effect
+                {
+                    let parent = &self.parameters[parent_parameter];
+                    let index = parent.input_index.expect("validated parent input");
+                    if !matches!(&args[index], Value::Resource(owner) if owner.cleanup() == parent.spec.resource_cleanup && !owner.is_closed())
+                    {
+                        return Err(invalid_argument(
+                            "parent requires a matching managed Win32 resource that is not closed",
+                        ));
+                    }
+                }
+            }
             for parameter in &self.parameters {
                 if !parameter.spec.consumes_resource {
                     continue;
@@ -2196,7 +2211,10 @@ impl CallPlan {
                 let ResourceEffect::AddFileCompletionModes {
                     handle_parameter,
                     flags_parameter,
-                } = *effect;
+                } = *effect
+                else {
+                    continue;
+                };
                 let input = self.parameters[handle_parameter]
                     .input_index
                     .expect("validated resource state input");
@@ -2227,6 +2245,7 @@ impl CallPlan {
                     ResultTarget::Return {},
                     value,
                     &mut return_storage.cleanup,
+                    None,
                 )?;
             }
         }
@@ -2235,11 +2254,21 @@ impl CallPlan {
             let cleanup = output_storage.cleanup.as_mut_slice();
             for (index, parameter) in self.parameters.iter().enumerate() {
                 if let Some(output) = parameter.output_index {
+                    let parent = self.contract.retained_parent(index).map(|parent| {
+                        let input = self.parameters[parent]
+                            .input_index
+                            .expect("validated parent input");
+                        let Value::Resource(owner) = &args[input] else {
+                            unreachable!("validated parent resource")
+                        };
+                        owner
+                    });
                     unsafe {
                         result_owners.capture(
                             ResultTarget::Parameter { index },
                             &values[output],
                             &mut cleanup[output],
+                            parent,
                         )?;
                     }
                 }
