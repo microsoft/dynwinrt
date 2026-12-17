@@ -1385,7 +1385,12 @@ fn menu_attachment_requires_raw_handles_but_menu_operations_borrow_resources() {
             .find(|line| line.starts_with(&format!("def {py_name}(")))
             .unwrap();
         if raw {
-            assert!(ts.contains("hMenu: HMENU | null"), "{ts}");
+            assert!(
+                ts.contains(
+                    "hMenu: Exclude<DynWin32HandleInput<'HMENU'>, DynWin32Resource<'HMENU'>> | null"
+                ),
+                "{ts}"
+            );
             assert!(stub.contains("h_menu: HMENU | None"), "{stub}");
         } else {
             assert!(ts.contains("hMenu: DynWin32HandleInput<'HMENU'>"), "{ts}");

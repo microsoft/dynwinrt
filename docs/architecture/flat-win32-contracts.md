@@ -55,7 +55,9 @@ Both factories return a nullable `result` with `lastError` / `last_error`.
 `AppendMenuW` and `TrackPopupMenu` borrow managed menus. `CreateWindowExA/W`
 and `SetMenu` accept only raw `HMENU` values or null because destroying a
 window also destroys its attached menu. For `WS_CHILD`, the same creation
-slot carries a control ID rather than transferring ownership.
+slot carries a control ID rather than transferring ownership. TypeScript
+accepts unbranded `number` and `bigint` inputs in these slots, but rejects
+managed resources and handles branded for another type.
 
 Subscribe to the callback and `TaskbarCreated` before `NIM_ADD`. Use
 `shell_NotifyIconW` / `shell_notify_icon_w` with `NOTIFY_ICON_MESSAGE` values;

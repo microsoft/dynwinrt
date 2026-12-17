@@ -1701,6 +1701,10 @@ fn function_parameter_dts_type(
     if let SurfaceType::Handle(name) = typ {
         return handle_input_dts_type(name);
     }
+    if let SurfaceType::RawHandle(name) = typ {
+        let tags = handle_input_tag_union(name);
+        return format!("Exclude<DynWin32HandleInput<{tags}>, DynWin32Resource<{tags}>>");
+    }
     if matches!(
         typ,
         SurfaceType::NativeStruct(_) | SurfaceType::NativeUnion(_)

@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { DynWin32MessageWindow } from "../../../../bindings/js/dist/win32.js";
 import {
   createNotifyIconDataW, NOTIFYICON_VERSION_4, shell_NotifyIconW,
@@ -11,6 +12,65 @@ import {
   appendMenuW, copyIcon, createPopupMenu, createWindowExW, destroyMenu, destroyWindow,
   findWindowW, IDI_APPLICATION, isMenu, loadIconW, setMenu,
 } from "../../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
+
+// A taskbar window can exist even when Explorer refuses notification icons.
+// Use a separate native window and layout, independent of the generated calls.
+function probeTray() {
+  const script = String.raw`
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class TrayProbe {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct NOTIFYICONDATAW {
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uID, uFlags, uCallbackMessage;
+        public IntPtr hIcon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+        public uint dwState, dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+        public uint uVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    static extern IntPtr CreateWindowExW(uint ex, string cls, string title, uint style,
+        int x, int y, int w, int h, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("shell32.dll", ExactSpelling = true, SetLastError = true)]
+    static extern bool Shell_NotifyIconW(uint message, ref NOTIFYICONDATAW data);
+
+    public static void Run() {
+        var data = new NOTIFYICONDATAW { uID = 2, uFlags = 4, szTip = "probe" };
+        data.cbSize = (uint)Marshal.SizeOf(data);
+        if (data.cbSize != (IntPtr.Size == 8 ? 976 : 956)) throw new Exception("Unexpected tray layout");
+        data.hWnd = CreateWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1,
+            IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+        if (data.hWnd == IntPtr.Zero) throw new System.ComponentModel.Win32Exception();
+        try {
+            bool added = Shell_NotifyIconW(0, ref data);
+            int error = Marshal.GetLastWin32Error();
+            if (added && !Shell_NotifyIconW(2, ref data)) throw new System.ComponentModel.Win32Exception();
+            Console.WriteLine("{0} {1} {2}", added, error, data.cbSize);
+        } finally {
+            if (!DestroyWindow(data.hWnd)) throw new Exception("DestroyWindow failed");
+        }
+    }
+}
+'@
+[TrayProbe]::Run()
+`;
+  const result = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script],
+    { encoding: "utf8", timeout: 30000 }).trim();
+  assert.match(result, /^(True|False) -?\d+ (976|956)$/);
+  const [added, lastError, cbSize] = result.split(" ");
+  console.log(`[win32] native probeOk=${added} lastError=${lastError} cbSize=${cbSize}`);
+  return added === "True";
+}
 
 const callback = 0x8001;
 let deliver;
@@ -63,6 +123,8 @@ try {
     ...identity, uFlags: 7, uCallbackMessage: callback, hIcon: icon, szTip: "dynwinrt tray test",
   });
   const desktop = Boolean(findWindowW("Shell_TrayWnd", null).result);
+  const probeOk = desktop && probeTray();
+  console.log(`[win32] projected length=${nid.length} cbSize=${nid.getField("cbSize")}`);
   let added = false;
   try {
     added = shell_NotifyIconW(NIM.NIM_ADD, nid);
@@ -72,7 +134,8 @@ try {
     const versioned = shell_NotifyIconW(NIM.NIM_SETVERSION, createNotifyIconDataW({
       ...identity, uVersion: NOTIFYICON_VERSION_4,
     }));
-    if (desktop) assert.deepEqual([added, modified, versioned], [true, true, true]);
+    console.log(`[win32] added=${added} modified=${modified} versioned=${versioned}`);
+    if (probeOk) assert.deepEqual([added, modified, versioned], [true, true, true]);
     win.postMessage(callback, 42n, -7n);
     const timer = setTimeout(() => deliver(null), 5000);
     try {
@@ -82,7 +145,7 @@ try {
     }
   } finally {
     const deleted = shell_NotifyIconW(NIM.NIM_DELETE, nid);
-    if (desktop && added) assert.equal(deleted, true);
+    if (probeOk && added) assert.equal(deleted, true);
   }
   assert.ok(isMenu(menu));
   assert.ok(destroyMenu(menu).result);

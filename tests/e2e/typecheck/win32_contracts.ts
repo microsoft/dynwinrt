@@ -3,7 +3,8 @@
 
 import { DynWin32MessageWindow, DynWin32Resource } from "../../../bindings/js/dist/win32.js";
 import {
-  copyIcon, createPopupMenu, createWindowExW, destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
+  copyIcon, createPopupMenu, createWindowEx, createWindowExA, createWindowExW,
+  destroyIcon, destroyMenu, isMenu, loadIconW, setMenu,
   type HMENU,
 } from "../e2e_generated/win32/win32/windows/win32/ui/windows-and-messaging/Apis.js";
 import {
@@ -194,8 +195,17 @@ function trayChecks(win: DynWin32MessageWindow, raw: HMENU) {
   const added: boolean = shell_NotifyIconW(0, nid);
   createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, null, null);
   createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, raw, null);
+  createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
+  createWindowExW(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42n, null);
+  createWindowExA(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
+  createWindowEx(0, "STATIC", null, 0x40000000, 0, 0, 1, 1, win.hwnd, 42, null);
   setMenu(win.hwnd, raw);
+  setMenu(win.hwnd, 42n);
   setMenu(win.hwnd, null);
+  // @ts-expect-error An HICON is not a menu or an unbranded control ID.
+  createWindowExW(0, "STATIC", null, 0, 0, 0, 1, 1, null, stock, null);
+  // @ts-expect-error A branded registry key is not a menu.
+  setMenu(win.hwnd, HKEY_LOCAL_MACHINE);
   if (menu) {
     isMenu(menu);
     // @ts-expect-error Window attachment is not a temporary borrow.

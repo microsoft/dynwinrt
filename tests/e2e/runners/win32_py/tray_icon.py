@@ -3,6 +3,8 @@
 
 """Exercise the notification area without requiring an interactive desktop."""
 
+import ctypes
+from ctypes import wintypes
 from time import monotonic
 from uuid import UUID
 
@@ -30,6 +32,43 @@ from win32.windows.win32.ui.windows_and_messaging import (
     load_icon_w,
     set_menu,
 )
+
+
+class NotifyIconDataW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("uFlags", wintypes.UINT),
+        ("uCallbackMessage", wintypes.UINT),
+        ("hIcon", wintypes.HICON),
+        ("szTip", wintypes.WCHAR * 128),
+        ("dwState", wintypes.DWORD),
+        ("dwStateMask", wintypes.DWORD),
+        ("szInfo", wintypes.WCHAR * 256),
+        ("uVersion", wintypes.UINT),
+        ("szInfoTitle", wintypes.WCHAR * 64),
+        ("dwInfoFlags", wintypes.DWORD),
+        ("guidItem", wintypes.DWORD * 4),
+        ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+def probe_tray(hwnd):
+    # Check Explorer independently of the generated layout and dispatch path.
+    notify = ctypes.WinDLL("shell32", use_last_error=True).Shell_NotifyIconW
+    notify.argtypes = [wintypes.DWORD, ctypes.POINTER(NotifyIconDataW)]
+    notify.restype = wintypes.BOOL
+    size = ctypes.sizeof(NotifyIconDataW)
+    assert size == (976 if ctypes.sizeof(ctypes.c_void_p) == 8 else 956)
+    data = NotifyIconDataW(cbSize=size, hWnd=hwnd, uID=2, uFlags=4, szTip="probe")
+    ctypes.set_last_error(0)
+    probe_ok = bool(notify(0, ctypes.byref(data)))
+    error = ctypes.get_last_error()
+    if probe_ok and not notify(2, ctypes.byref(data)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    print(f"[win32-py] native probe_ok={probe_ok} last_error={error} cbSize={size}", flush=True)
+    return probe_ok
 
 
 def rejected(**fields):
@@ -93,6 +132,8 @@ with DynWin32MessageWindow() as win:
             **identity, u_flags=7, u_callback_message=callback, h_icon=icon, sz_tip="dynwinrt tray test"
         )
         desktop = bool(find_window_w("Shell_TrayWnd", None).result)
+        probe_ok = desktop and probe_tray(win.hwnd)
+        print(f"[win32-py] projected byte_size={nid.byte_size} cbSize={nid.get_field('cbSize')}", flush=True)
         added = False
         try:
             added = shell_notify_icon_w(NIM.NIM_ADD, nid)
@@ -102,7 +143,8 @@ with DynWin32MessageWindow() as win:
             versioned = shell_notify_icon_w(
                 NIM.NIM_SETVERSION, create_notify_icon_data_w(**identity, u_version=NOTIFYICON_VERSION_4)
             )
-            if desktop:
+            print(f"[win32-py] added={added} modified={modified} versioned={versioned}", flush=True)
+            if probe_ok:
                 assert added and modified and versioned
             win.post_message(callback, 42, -7)
             deadline = monotonic() + 5
@@ -114,7 +156,7 @@ with DynWin32MessageWindow() as win:
                 raise AssertionError("Timed out waiting for posted tray callback")
         finally:
             deleted = shell_notify_icon_w(NIM.NIM_DELETE, nid)
-            if desktop and added:
+            if probe_ok and added:
                 assert deleted
         assert is_menu(menu)
         assert destroy_menu(menu).result
