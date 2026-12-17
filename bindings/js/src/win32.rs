@@ -1865,6 +1865,25 @@ impl DynWin32 {
   }
 
   #[napi]
+  pub fn begin_connect_named_pipe(
+    env: Env,
+    pipe: &DynWin32Resource,
+  ) -> napi::Result<DynWin32OverlappedOperation> {
+    io::prepare_connect_named_pipe(env, pipe)
+  }
+
+  #[napi]
+  pub fn begin_read_directory_changes(
+    directory: &DynWin32Resource,
+    #[napi(ts_arg_type = "Buffer")] buffer: Unknown,
+    watch_subtree: bool,
+    notify_filter: f64,
+  ) -> napi::Result<DynWin32OverlappedOperation> {
+    let filter = crate::js_numbers::js_u32(notify_filter, "notifyFilter")?;
+    io::prepare_read_directory_changes(directory, buffer, watch_subtree, filter)
+  }
+
+  #[napi]
   pub fn begin_read_file(
     file: &DynWin32Resource,
     #[napi(ts_arg_type = "Buffer")] buffer: Unknown,

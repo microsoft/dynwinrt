@@ -31,9 +31,21 @@ import {
   ptInRect,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi/Apis.js";
 import {
+  readDirectoryChangesWAsync,
   readFileAsync,
   writeFileAsync,
 } from "../e2e_generated/win32/win32/windows/win32/storage/file-system/Apis.js";
+import {
+  createToolhelp32Snapshot,
+  PROCESSENTRY32W,
+  process32FirstW,
+  process32NextW,
+} from "../e2e_generated/win32/win32/windows/win32/system/diagnostics/tool-help/Apis.js";
+import {
+  connectNamedPipeAsync,
+  createNamedPipeW,
+  disconnectNamedPipe,
+} from "../e2e_generated/win32/win32/windows/win32/system/pipes/Apis.js";
 import { createStartupInfoW } from "../e2e_generated/win32/win32/windows/win32/system/threading/Apis.js";
 import {
   createCryptIntegerBlob,
@@ -97,9 +109,42 @@ if (opened.key instanceof DynWin32Resource) {
 function asyncIo(file: DynWin32Resource<'HANDLE'>, bytes: Buffer, signal: AbortSignal) {
   const read: Promise<number> = readFileAsync(file, bytes, 0n, signal);
   const write: Promise<number> = writeFileAsync(file, bytes, 0n, signal);
-  return [read, write];
+  const watch: Promise<{ bytesTransferred: number; overflow: boolean }> =
+    readDirectoryChangesWAsync(file, bytes, false, 1, signal);
+  // @ts-expect-error writable directory notifications require a Buffer
+  readDirectoryChangesWAsync(file, new Uint8Array(128), false, 1);
+  // @ts-expect-error raw handles cannot retain an overlapped operation
+  readDirectoryChangesWAsync(1n, bytes, false, 1);
+  // @ts-expect-error server must be a managed HANDLE
+  connectNamedPipeAsync(1n);
+  // @ts-expect-error a native OVERLAPPED cannot replace an AbortSignal
+  connectNamedPipeAsync(file, bytes);
+  return [read, write, watch];
 }
 void asyncIo;
+
+function snapshotAndPipe(signal: AbortSignal) {
+  const snapshot = createToolhelp32Snapshot(2, 0);
+  const handle: DynWin32Resource<'HANDLE'> | null = snapshot.result;
+  const error: number = snapshot.lastError;
+  if (handle) {
+    const entry = new PROCESSENTRY32W({ dwSize: PROCESSENTRY32W.byteSize });
+    const first: boolean = process32FirstW(handle, entry).result;
+    const pid: number = entry.th32ProcessID;
+    const next: boolean = process32NextW(handle, entry).result;
+    // @ts-expect-error cannot substitute an unrelated struct for PROCESSENTRY32W
+    process32NextW(handle, rect);
+    void [first, pid, next];
+  }
+  const pipe = createNamedPipeW("pipe", 0x40000003, 8, 1, 4096, 4096, 0, null);
+  if (pipe) {
+    const connect: Promise<void> = connectNamedPipeAsync(pipe, signal);
+    const disconnect: boolean = disconnectNamedPipe(pipe).result;
+    void [connect, disconnect];
+  }
+  return error;
+}
+void snapshotAndPipe;
 
 function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
   const si = createStartupInfoW({

@@ -2141,6 +2141,28 @@ test.serial('Win32 IOCP cancel() immediately releases pre-start leases and capac
   }
 })
 
+test.serial('Win32 IOCP pipe and directory preparation validates inputs and releases leases on cancel', (t) => {
+  const event = createEvent()
+  try {
+    const buffer = Buffer.alloc(128)
+    for (const filter of [-1, 2 ** 32, 1.5, NaN, Infinity]) {
+      t.throws(() => DynWin32.beginReadDirectoryChanges(event, buffer, false, filter), { message: /notifyFilter/ })
+    }
+    t.throws(() => DynWin32.beginReadDirectoryChanges(event, Buffer.alloc(0), true, 1), { message: /non-empty/ })
+    t.false(event.busy)
+    const connect = DynWin32.beginConnectNamedPipe(event)
+    t.true(event.busy)
+    connect.cancel()
+    t.false(event.busy)
+    const changes = DynWin32.beginReadDirectoryChanges(event, buffer, true, 0xffffffff)
+    t.true(event.busy)
+    changes.cancel()
+    t.false(event.busy)
+  } finally {
+    event.close()
+  }
+})
+
 test.serial('Win32 IOCP submission errors release reservations and leave resources usable', async (t) => {
   t.timeout(20000)
   const event = createEvent()

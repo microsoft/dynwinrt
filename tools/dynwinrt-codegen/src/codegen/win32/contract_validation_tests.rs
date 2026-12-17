@@ -146,18 +146,14 @@ fn every_closed_function_effect_has_typed_json_and_rejects_extra_or_missing_fiel
             |e| matches!(e, FunctionEffect::ResultContract { contract } if contract.target == ResultTarget::Return {} && contract.may_be_unavailable()),
         ),
         (
-            json!({"kind":"overlapped-io","operation":"read","fileParameter":0,"bufferParameter":1,"countParameter":2,"transferredParameter":3,"overlappedParameter":4}),
+            json!({"kind":"overlapped-io","operation":"read","roles":["file","buffer","count","transferred","overlapped"]}),
             |e| {
                 matches!(
                     e,
                     FunctionEffect::OverlappedIo {
                         operation: AsyncIoKind::Read,
-                        file_parameter: 0,
-                        buffer_parameter: 1,
-                        count_parameter: 2,
-                        transferred_parameter: 3,
-                        overlapped_parameter: 4
-                    }
+                        roles
+                    } if roles == AsyncIoKind::Read.roles()
                 )
             },
         ),
@@ -496,11 +492,7 @@ fn contract_conflicts_and_invalid_roles_are_rejected_not_prioritized() {
         }],
         vec![FunctionEffect::OverlappedIo {
             operation: AsyncIoKind::Read,
-            file_parameter: 0,
-            buffer_parameter: 1,
-            count_parameter: 2,
-            transferred_parameter: 3,
-            overlapped_parameter: 3,
+            roles: vec![AsyncIoRole::File, AsyncIoRole::File],
         }],
         vec![
             FunctionEffect::Subsystem {
@@ -1224,11 +1216,7 @@ fn ordinary_registry_data_can_override_direct_and_output_result_policies() {
     let mut asynchronous = entry;
     asynchronous.contracts.push(FunctionEffect::OverlappedIo {
         operation: AsyncIoKind::Read,
-        file_parameter: 0,
-        buffer_parameter: 1,
-        count_parameter: 2,
-        transferred_parameter: 3,
-        overlapped_parameter: 4,
+        roles: AsyncIoKind::Read.roles().to_vec(),
     });
     assert!(Registry::validate(vec![asynchronous], Vec::new(), Vec::new()).is_err());
 }

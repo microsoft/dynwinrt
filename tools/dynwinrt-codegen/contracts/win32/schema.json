@@ -389,11 +389,7 @@
           "required": [
             "kind",
             "operation",
-            "fileParameter",
-            "bufferParameter",
-            "countParameter",
-            "transferredParameter",
-            "overlappedParameter"
+            "roles"
           ],
           "properties": {
             "kind": {
@@ -402,33 +398,30 @@
             "operation": {
               "enum": [
                 "read",
+                "connect-named-pipe",
+                "read-directory-changes",
                 "write"
               ]
             },
-            "fileParameter": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1023
-            },
-            "bufferParameter": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1023
-            },
-            "countParameter": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1023
-            },
-            "transferredParameter": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1023
-            },
-            "overlappedParameter": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 1023
+            "roles": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "file",
+                  "buffer",
+                  "count",
+                  "transferred",
+                  "overlapped",
+                  "pipe",
+                  "directory",
+                  "subtree",
+                  "filter",
+                  "null-completion-routine"
+                ]
+              },
+              "uniqueItems": true,
+              "minItems": 2,
+              "maxItems": 8
             }
           }
         },

@@ -1868,6 +1868,20 @@ fn render_async_function_py(out: &mut String, function: &PyAsyncFunction) {
     let runtime_method = match function.kind {
         AsyncIoKind::Read => "begin_read_file",
         AsyncIoKind::Write => "begin_write_file",
+        AsyncIoKind::ConnectNamedPipe => {
+            out.push_str(&format!(
+                "async def {}(pipe: _DynWin32Resource[_dw_Any]) -> None:\n    await _DynWin32.begin_connect_named_pipe(pipe)\n\n\n",
+                function.py_name
+            ));
+            return;
+        }
+        AsyncIoKind::ReadDirectoryChanges => {
+            out.push_str(&format!(
+                "async def {}(directory: _DynWin32Resource[_dw_Any], buffer: _dw_Any, watch_subtree: bool, notify_filter: int) -> tuple[int, bool]:\n    count = await _DynWin32.begin_read_directory_changes(directory, buffer, watch_subtree, notify_filter)\n    return count, count == 0\n\n\n",
+                function.py_name
+            ));
+            return;
+        }
     };
     out.push_str(&format!(
         "async def {}(file: _DynWin32Resource[_dw_Any], buffer: _dw_Any, offset: int = 0) -> int:\n\

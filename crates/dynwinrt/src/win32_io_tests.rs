@@ -27,6 +27,28 @@ static NEXT_NAME: AtomicUsize = AtomicUsize::new(1);
 const TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_TOKEN: u64 = 0x1234_5678_9abc_def0;
 
+#[test]
+fn directory_records_are_bounded_by_completed_bytes() {
+    let mut bytes = [0u8; 32];
+    bytes[0] = 16;
+    bytes[8] = 2;
+    bytes[24] = 4;
+    assert_eq!(validate_directory_changes(&bytes, 0).unwrap(), 0);
+    assert_eq!(validate_directory_changes(&bytes, 32).unwrap(), 32);
+    for count in [1, 12, 16, 31, 33] {
+        assert!(validate_directory_changes(&bytes, count).is_err());
+    }
+    for next in [4, 12, 14, 32, 36] {
+        bytes[0] = next;
+        assert!(validate_directory_changes(&bytes, 32).is_err());
+    }
+    bytes[0] = 16;
+    for length in [0, 1, 6, 24] {
+        bytes[8] = length;
+        assert!(validate_directory_changes(&bytes, 32).is_err());
+    }
+}
+
 struct LocalFile {
     resource: Arc<OwnedResource>,
     path: PathBuf,

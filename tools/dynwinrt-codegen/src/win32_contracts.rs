@@ -16,6 +16,7 @@ use crate::codegen::win32::ir::{
     AsyncIoKind, CallContract, Cleanup, ResultContract, ResultOwnership, ResultPolicy,
     ResultTarget, Subsystem,
 };
+use crate::codegen::win32::shared::ir::AsyncIoRole;
 use crate::win32_metadata::{RawFunction, RawScalar};
 
 pub(crate) const METADATA_SHA256: &str =
@@ -219,11 +220,7 @@ pub(crate) enum FunctionEffect {
     OverlappedIo {
         #[serde(deserialize_with = "string_enum")]
         operation: AsyncIoKind,
-        file_parameter: usize,
-        buffer_parameter: usize,
-        count_parameter: usize,
-        transferred_parameter: usize,
-        overlapped_parameter: usize,
+        roles: Vec<AsyncIoRole>,
     },
     Subsystem {
         #[serde(deserialize_with = "string_enum")]
@@ -1026,20 +1023,17 @@ impl Registry {
                     | FunctionEffect::BorrowedResourceInput { parameter, .. }
                     | FunctionEffect::MutableString { parameter }
                     | FunctionEffect::NullPointerOnly { parameter } => vec![*parameter],
-                    FunctionEffect::OverlappedIo {
-                        file_parameter,
-                        buffer_parameter,
-                        count_parameter,
-                        transferred_parameter,
-                        overlapped_parameter,
-                        ..
-                    } => vec![
-                        *file_parameter,
-                        *buffer_parameter,
-                        *count_parameter,
-                        *transferred_parameter,
-                        *overlapped_parameter,
-                    ],
+                    FunctionEffect::OverlappedIo { operation, roles } => {
+                        if roles != operation.roles()
+                            || selector.entry_point != operation.entry_point()
+                        {
+                            return Err(format!(
+                                "win32.contract-conflict: parameter roles {}",
+                                entry.id
+                            ));
+                        }
+                        Vec::new()
+                    }
                     _ => Vec::new(),
                 };
                 if positions.iter().any(|p| *p > 1023)
@@ -1509,22 +1503,9 @@ impl Registry {
                     FunctionEffect::ResultContract { contract } => {
                         raw_result_target(self, raw, contract.target)
                     }
-                    FunctionEffect::OverlappedIo {
-                        file_parameter,
-                        buffer_parameter,
-                        count_parameter,
-                        transferred_parameter,
-                        overlapped_parameter,
-                        ..
-                    } => [
-                        file_parameter,
-                        buffer_parameter,
-                        count_parameter,
-                        transferred_parameter,
-                        overlapped_parameter,
-                    ]
-                    .into_iter()
-                    .all(|p| *p < raw.parameters.len()),
+                    FunctionEffect::OverlappedIo { roles, .. } => {
+                        roles.len() == raw.parameters.len()
+                    }
                     FunctionEffect::Subsystem { .. }
                     | FunctionEffect::SubsystemExempt {}
                     | FunctionEffect::ManagedLifecycle { .. }

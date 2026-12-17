@@ -56,6 +56,15 @@ function positiveUsage(
   const num: number = SafeDynWin32.toNumber(val)
   const failures: readonly DynWin32CleanupFailure[] = callError.cleanupFailures
   const target: DynWin32ResultTarget = failures[0].target
+  const connect: DynWin32OverlappedOperation = SafeDynWin32.beginConnectNamedPipe(resource)
+  const changes: DynWin32OverlappedOperation = SafeDynWin32.beginReadDirectoryChanges(
+    resource,
+    Buffer.alloc(128),
+    false,
+    1,
+  )
+  connect.cancel()
+  changes.cancel()
   resource.close()
   resource.dispose()
   subsystem.close()
@@ -201,6 +210,12 @@ function negativeUsage(
   point: SamplePOINT,
   rect: SampleRECT,
 ): void {
+  // @ts-expect-error a pipe operation needs a managed resource, not a raw handle
+  SafeDynWin32.beginConnectNamedPipe(0n)
+  // @ts-expect-error watchSubtree is a boolean
+  SafeDynWin32.beginReadDirectoryChanges(hkeyRes, Buffer.alloc(128), 1, 1)
+  // @ts-expect-error notifyFilter is a number, not a bigint
+  SafeDynWin32.beginReadDirectoryChanges(hkeyRes, Buffer.alloc(128), false, 1n)
   // Tier 1 /win32 excludes ABI & unsafe plumbing
   // @ts-expect-error Tier 1 /win32 must not expose DynWin32Function
   void win32Tier1.DynWin32Function

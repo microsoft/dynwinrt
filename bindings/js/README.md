@@ -746,8 +746,12 @@ Generated `Apis` modules (`WIN32_MANIFEST_VERSION = 4`) emit:
 - **`FreeWith`-owned double-pointer string outputs** (`shGetKnownFolderPath`,
   `stringFromCLSID`, `convertSidToStringSidW`), decoded and freed immediately
   with `CoTaskMemFree` / `LocalFree`.
-- **IOCP-backed asynchronous file I/O** (`readFileAsync` / `writeFileAsync`
-  returning Promises with `AbortSignal` cancellation and EOF support).
+- **IOCP-backed asynchronous I/O** on managed overlapped handles supports
+  `AbortSignal` cancellation. Alongside `readFileAsync` / `writeFileAsync`,
+  `connectNamedPipeAsync(pipe, signal?)` resolves to `undefined` on connection.
+  `readDirectoryChangesWAsync(directory, buffer, watchSubtree, notifyFilter, signal?)`
+  returns `{ bytesTransferred, overflow }`. Read only the validated
+  `FILE_NOTIFY_INFORMATION` prefix of `buffer`; rescan on overflow.
 
 Winsock, GDI+, and Media Foundation functions that require initialization take
 an explicit subsystem context (`initializeWinsock()`, `initializeGdiPlus()`,

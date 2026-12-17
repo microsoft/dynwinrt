@@ -491,11 +491,15 @@ def main() -> None:
                     except asyncio.CancelledError:
                         pass
 
-                    retire_deadline = time.monotonic() + 5.0
-                    while client.busy and time.monotonic() < retire_deadline:
-                        await asyncio.sleep(0.01)
                     assert client.active is False
                     assert client.busy is False
+                    try:
+                        await asyncio.wait_for(read_file_async(client, bytearray(16), 0), 0.05)
+                    except TimeoutError:
+                        pass
+                    else:
+                        raise AssertionError("Expected pending read to time out")
+                assert client.closed
             finally:
                 server.close()
 

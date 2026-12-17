@@ -910,7 +910,7 @@ writeFileSync(join(distDir, 'win32-internal.js'), [
   '  }',
   '}',
   'class DynWin32OverlappedOperation {',
-  "  constructor() { throw new TypeError('Use a generated ReadFile/WriteFile wrapper') }",
+  "  constructor() { throw new TypeError('Use a generated asynchronous Win32 I/O wrapper') }",
   '  cancel() { return native.win32OverlappedCancel(this) }',
   '  start(callback) { return native.win32OverlappedStart(this, callback) }',
   '}',

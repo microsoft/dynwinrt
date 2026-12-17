@@ -14,12 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::win32_contracts::{FunctionEffect, Registry};
 use crate::win32_metadata::{
     RawApis, RawBaseType, RawBufferSize, RawCallingConvention, RawDirection, RawFunction,
-    RawNamedKind, RawScalar,
+    RawNamedKind, RawParameter, RawScalar,
 };
 
 use super::super::model;
 use super::ir::{
-    AbiType, AsyncIoKind, Cleanup, Delivery, Direction, FunctionContract, LoweredApis,
+    AbiType, AsyncIoKind, AsyncIoRole, Cleanup, Delivery, Direction, FunctionContract, LoweredApis,
     LoweredAsyncFunction, LoweredFunction, LoweredInput, LoweredOutput, LoweredParameter,
     LoweredResultDelivery, LoweredReturn, ParameterContract, ResultContract, ResultOwnership,
     ResultPolicy, ResultTarget, RuntimeParameter, RuntimePlan, ValueType,
@@ -75,36 +75,14 @@ pub(crate) fn lower_apis(raw: &RawApis) -> LoweredApis {
 pub(crate) fn detect_async_function(function: &RawFunction) -> Option<LoweredAsyncFunction> {
     let registry = Registry::builtin().ok()?;
     let entry = registry.function_entry(function)?;
-    let policy = registry.function_policy(function).ok()?;
-    let _ = policy;
-    let (kind, roles) = entry.contracts.iter().find_map(|effect| match effect {
-        FunctionEffect::OverlappedIo {
-            operation,
-            file_parameter,
-            buffer_parameter,
-            count_parameter,
-            transferred_parameter,
-            overlapped_parameter,
-        } => Some((
-            *operation,
-            [
-                *file_parameter,
-                *buffer_parameter,
-                *count_parameter,
-                *transferred_parameter,
-                *overlapped_parameter,
-            ],
-        )),
+    registry.function_policy(function).ok()?;
+    let kind = entry.contracts.iter().find_map(|effect| match effect {
+        FunctionEffect::OverlappedIo { operation, .. } => Some(*operation),
         _ => None,
     })?;
-    // The runtime primitive implements the five-argument OVERLAPPED ABI; the
-    // exact import and parameter roles come from pinned evidence.
-    if roles != [0, 1, 2, 3, 4] {
-        return None;
-    }
-    if function.parameters.len() != 5
-        || function.calling_convention != RawCallingConvention::System
+    if function.calling_convention != RawCallingConvention::System
         || function.variadic
+        || function.return_type.pointer_depth != 0
         || !function.architectures.x64
         || !function.architectures.arm64
         || !function.supports_last_error
@@ -115,52 +93,74 @@ pub(crate) fn detect_async_function(function: &RawFunction) -> Option<LoweredAsy
     {
         return None;
     }
-    let [file, buffer, count, transferred, overlapped] = function.parameters.as_slice() else {
-        return None;
-    };
-    let file_ok = file.direction == RawDirection::In
-        && file.typ.pointer_depth == 0
-        && matches!(
-            &file.typ.base,
-            RawBaseType::Named {
-                name,
-                kind: RawNamedKind::Handle { .. },
-                ..
-            } if name == "HANDLE"
-        );
-    let buffer_ok = buffer.direction
-        == match kind {
-            AsyncIoKind::Read => RawDirection::Out,
-            AsyncIoKind::Write => RawDirection::In,
-        }
-        && buffer.typ.pointer_depth > 0
-        && matches!(
-            buffer.buffer.as_ref().map(|buffer| &buffer.size),
-            Some(RawBufferSize::ByteCountParam(2))
-        );
-    let count_ok = count.direction == RawDirection::In
-        && count.typ.pointer_depth == 0
-        && matches!(count.typ.base, RawBaseType::Scalar(RawScalar::U32));
-    let transferred_ok = transferred.direction == RawDirection::Out
-        && transferred.typ.pointer_depth == 1
-        && matches!(transferred.typ.base, RawBaseType::Scalar(RawScalar::U32));
-    let overlapped_ok = overlapped.direction == RawDirection::InOut
-        && overlapped.nullable
-        && overlapped.typ.pointer_depth == 1
-        && matches!(
-            &overlapped.typ.base,
-            RawBaseType::Named {
-                name,
-                kind: RawNamedKind::NativeStruct { .. },
-                ..
-            } if name == "OVERLAPPED"
-        );
-    (file_ok && buffer_ok && count_ok && transferred_ok && overlapped_ok).then(|| {
-        LoweredAsyncFunction {
+    // The registry has already checked role order and exact arity.
+    kind.roles()
+        .iter()
+        .zip(&function.parameters)
+        .all(|(&role, parameter)| valid_io_parameter(kind, role, parameter))
+        .then(|| LoweredAsyncFunction {
             metadata_name: function.name.clone(),
             kind,
+        })
+}
+
+fn valid_io_parameter(kind: AsyncIoKind, role: AsyncIoRole, p: &RawParameter) -> bool {
+    use AsyncIoRole::*;
+    use RawDirection::{In, InOut, Out};
+    let shape = |direction, depth, nullable| {
+        p.direction == direction && p.typ.pointer_depth == depth && p.nullable == nullable
+    };
+    let base = &p.typ.base;
+    match role {
+        File | Pipe | Directory => {
+            shape(In, 0, false)
+                && matches!(base,
+            RawBaseType::Named { namespace, name, kind: RawNamedKind::Handle { .. } }
+                if namespace == "Windows.Win32.Foundation" && name == "HANDLE")
         }
-    })
+        Buffer => {
+            let Some(RawBufferSize::ByteCountParam(index)) = p.buffer.as_ref().map(|b| &b.size)
+            else {
+                return false;
+            };
+            if kind.roles().get(*index) != Some(&Count) {
+                return false;
+            }
+            match kind {
+                AsyncIoKind::Read => {
+                    shape(Out, 1, true) && matches!(base, RawBaseType::Scalar(RawScalar::U8))
+                }
+                AsyncIoKind::Write => {
+                    shape(In, 1, true) && matches!(base, RawBaseType::Scalar(RawScalar::U8))
+                }
+                AsyncIoKind::ReadDirectoryChanges => {
+                    shape(Out, 1, false) && matches!(base, RawBaseType::Void)
+                }
+                AsyncIoKind::ConnectNamedPipe => false,
+            }
+        }
+        Count => shape(In, 0, false) && matches!(base, RawBaseType::Scalar(RawScalar::U32)),
+        Subtree => shape(In, 0, false) && matches!(base, RawBaseType::Scalar(RawScalar::Bool32)),
+        Filter => {
+            shape(In, 0, false)
+                && matches!(base,
+            RawBaseType::Named { namespace, name, kind: RawNamedKind::Enum { underlying: RawScalar::U32, is_flags: true, .. } }
+                if namespace == "Windows.Win32.Storage.FileSystem" && name == "FILE_NOTIFY_CHANGE")
+        }
+        Transferred => shape(Out, 1, true) && matches!(base, RawBaseType::Scalar(RawScalar::U32)),
+        Overlapped => {
+            shape(InOut, 1, true)
+                && matches!(base,
+            RawBaseType::Named { namespace, name, kind: RawNamedKind::NativeStruct { .. } }
+                if namespace == "Windows.Win32.System.IO" && name == "OVERLAPPED")
+        }
+        NullCompletionRoutine => {
+            shape(In, 0, true)
+                && matches!(base,
+            RawBaseType::Named { namespace, name, kind: RawNamedKind::FunctionPointer }
+                if namespace == "Windows.Win32.System.IO" && name == "LPOVERLAPPED_COMPLETION_ROUTINE")
+        }
+    }
 }
 
 pub(crate) fn count_buffer_relations(

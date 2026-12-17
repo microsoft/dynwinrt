@@ -7849,6 +7849,41 @@
       ]
     },
     {
+      "id": "windows.win32.storage.filesystem.apis.readdirectorychangesw.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "ReadDirectoryChangesW",
+        "name": "ReadDirectoryChangesW",
+        "namespace": "Windows.Win32.Storage.FileSystem",
+        "sourceFingerprint": "D17BD9212F8ED8136438DE98DF34B7E3A1738F1C862BFEA57D623C86B5388DDB"
+      },
+      "contracts": [
+        {
+          "kind": "overlapped-io",
+          "operation": "read-directory-changes",
+          "roles": [
+            "directory",
+            "buffer",
+            "count",
+            "subtree",
+            "filter",
+            "transferred",
+            "overlapped",
+            "null-completion-routine"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-readdirectorychangesw"
+        }
+      ]
+    },
+    {
       "id": "windows.win32.storage.filesystem.apis.readfile.v1",
       "selector": {
         "architectures": 7,
@@ -7864,11 +7899,13 @@
         {
           "kind": "overlapped-io",
           "operation": "read",
-          "fileParameter": 0,
-          "bufferParameter": 1,
-          "countParameter": 2,
-          "transferredParameter": 3,
-          "overlappedParameter": 4
+          "roles": [
+            "file",
+            "buffer",
+            "count",
+            "transferred",
+            "overlapped"
+          ]
         }
       ],
       "evidence": [
@@ -7927,11 +7964,13 @@
         {
           "kind": "overlapped-io",
           "operation": "write",
-          "fileParameter": 0,
-          "bufferParameter": 1,
-          "countParameter": 2,
-          "transferredParameter": 3,
-          "overlappedParameter": 4
+          "roles": [
+            "file",
+            "buffer",
+            "count",
+            "transferred",
+            "overlapped"
+          ]
         }
       ],
       "evidence": [
@@ -8028,6 +8067,51 @@
         {
           "kind": "sdk-header",
           "file": "combaseapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.diagnostics.toolhelp.apis.createtoolhelp32snapshot.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "CreateToolhelp32Snapshot",
+        "name": "CreateToolhelp32Snapshot",
+        "namespace": "Windows.Win32.System.Diagnostics.ToolHelp",
+        "sourceFingerprint": "0D31518C538F28D955C5BBBF058F5DE8B911B89D99120A59C1D13D665921EF1C"
+      },
+      "contracts": [
+        {
+          "kind": "owned-return",
+          "cleanup": "close-handle"
+        },
+        {
+          "kind": "result-contract",
+          "contract": {
+            "target": {
+              "kind": "return"
+            },
+            "onSuccess": {
+              "kind": "defined",
+              "ownership": {
+                "kind": "owned",
+                "cleanup": "close-handle"
+              },
+              "delivery": "deliver"
+            },
+            "onFailure": {
+              "kind": "undefined"
+            },
+            "overrides": []
+          }
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot"
         }
       ]
     },
@@ -8560,6 +8644,35 @@
         {
           "kind": "sdk-header",
           "file": "memoryapi.h"
+        }
+      ]
+    },
+    {
+      "id": "windows.win32.system.pipes.apis.connectnamedpipe.v1",
+      "selector": {
+        "architectures": 7,
+        "callingConvention": "system",
+        "container": "Apis",
+        "dll": "KERNEL32.dll",
+        "entryPoint": "ConnectNamedPipe",
+        "name": "ConnectNamedPipe",
+        "namespace": "Windows.Win32.System.Pipes",
+        "sourceFingerprint": "15C3251FA7B86BF5F88BE2A2665E80E719CE122DF06D6AACDDC98BF844EFEDB6"
+      },
+      "contracts": [
+        {
+          "kind": "overlapped-io",
+          "operation": "connect-named-pipe",
+          "roles": [
+            "pipe",
+            "overlapped"
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "kind": "microsoft-learn",
+          "url": "https://learn.microsoft.com/windows/win32/api/namedpipeapi/nf-namedpipeapi-connectnamedpipe"
         }
       ]
     },

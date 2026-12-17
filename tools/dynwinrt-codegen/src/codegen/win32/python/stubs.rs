@@ -148,17 +148,31 @@ pub(crate) fn render_pyi(apis: &PyProjectedApis) -> String {
 
     // Async I/O functions
     for function in &apis.async_functions {
-        let buf_type = match function.kind {
-            AsyncIoKind::Read => "_WritableBuffer",
-            AsyncIoKind::Write => "_Buffer",
-        };
         let handle_type = if handles.contains("HANDLE") {
             "_DynWin32Resource[HANDLE]"
         } else {
             "_DynWin32Resource[_dw_Any]"
         };
+        let (handle, rest, result) = match function.kind {
+            AsyncIoKind::Read => (
+                "file",
+                ", buffer: _WritableBuffer, offset: _dw_SupportsIndex = ...",
+                "int",
+            ),
+            AsyncIoKind::Write => (
+                "file",
+                ", buffer: _Buffer, offset: _dw_SupportsIndex = ...",
+                "int",
+            ),
+            AsyncIoKind::ConnectNamedPipe => ("pipe", "", "None"),
+            AsyncIoKind::ReadDirectoryChanges => (
+                "directory",
+                ", buffer: _WritableBuffer, watch_subtree: bool, notify_filter: _dw_SupportsIndex",
+                "tuple[int, bool]",
+            ),
+        };
         body.push_str(&format!(
-            "async def {}(file: {handle_type}, buffer: {buf_type}, offset: _dw_SupportsIndex = ...) -> int: ...\n",
+            "async def {}({handle}: {handle_type}{rest}) -> {result}: ...\n",
             function.py_name
         ));
     }

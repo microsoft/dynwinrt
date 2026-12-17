@@ -419,6 +419,52 @@ impl RuntimePlan {
 pub enum AsyncIoKind {
     Read,
     Write,
+    ConnectNamedPipe,
+    ReadDirectoryChanges,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AsyncIoRole {
+    File,
+    Pipe,
+    Directory,
+    Buffer,
+    Count,
+    Subtree,
+    Filter,
+    Transferred,
+    Overlapped,
+    NullCompletionRoutine,
+}
+
+impl AsyncIoKind {
+    pub fn entry_point(self) -> &'static str {
+        match self {
+            Self::Read => "ReadFile",
+            Self::Write => "WriteFile",
+            Self::ConnectNamedPipe => "ConnectNamedPipe",
+            Self::ReadDirectoryChanges => "ReadDirectoryChangesW",
+        }
+    }
+
+    pub fn roles(self) -> &'static [AsyncIoRole] {
+        use AsyncIoRole::*;
+        match self {
+            Self::Read | Self::Write => &[File, Buffer, Count, Transferred, Overlapped],
+            Self::ConnectNamedPipe => &[Pipe, Overlapped],
+            Self::ReadDirectoryChanges => &[
+                Directory,
+                Buffer,
+                Count,
+                Subtree,
+                Filter,
+                Transferred,
+                Overlapped,
+                NullCompletionRoutine,
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
