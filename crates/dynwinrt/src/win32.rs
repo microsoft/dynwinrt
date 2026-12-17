@@ -421,6 +421,7 @@ pub fn load_icon_from_file(path: &[u16], width: i32, height: i32) -> Result<Arc<
     }
     let path: Vec<_> = path.iter().copied().chain([0]).collect();
     let icon = unsafe {
+        SetLastError(Default::default());
         load(
             std::ptr::null_mut(),
             path.as_ptr(),
@@ -431,7 +432,9 @@ pub fn load_icon_from_file(path: &[u16], width: i32, height: i32) -> Result<Arc<
         )
     };
     if icon.is_null() {
-        return Err(Error::WindowsError(windows_core::Error::from_thread()));
+        return Err(Error::WindowsError(win32_failure(
+            "LoadImageW failed to load icon from file",
+        )));
     }
     // LR_SHARED is deliberately absent: this call transfers one unique HICON.
     unsafe { OwnedResource::adopt(icon as usize, Cleanup::DestroyIcon) }
@@ -3111,7 +3114,16 @@ mod tests {
         assert!(load_icon_from_file(&[], 0, 0).is_err());
         assert!(load_icon_from_file(&[65, 0, 66], 0, 0).is_err());
         std::fs::write(&path, b"not an icon").unwrap();
-        assert!(load_icon_from_file(&wide, 0, 0).is_err());
+        let Err(Error::WindowsError(error)) = load_icon_from_file(&wide, 0, 0) else {
+            panic!("expected a native error for corrupt icon data")
+        };
+        assert!(error.code().is_err());
+        assert!(
+            !error
+                .message()
+                .to_lowercase()
+                .contains("completed successfully")
+        );
         // ICO directory, one 32-bit pixel, and a DWORD-aligned AND mask.
         let mut image = [0u8; 70];
         image[..22].copy_from_slice(&[

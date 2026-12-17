@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -39,8 +40,9 @@ def test_message_words_ignore_upper_bits_and_sign_extend_each_half():
 def test_private_icon_from_unicode_path(tmp_path):
     path = tmp_path / "小图标.ico"
     path.write_bytes(b"corrupt")
-    with pytest.raises(OSError):
+    with pytest.raises(OSError) as error:
         load_icon_from_file(path)
+    assert "completed successfully" not in str(error.value).lower()
     # One 1x1 BGRA DIB followed by the padded monochrome AND mask.
     dib = struct.pack("<IiiHH6I", 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0)
     image = dib + b"\x11\x22\x33\xff" + bytes(4)
@@ -66,7 +68,8 @@ def test_private_icon_from_unicode_path(tmp_path):
             load_icon_from_file(path, 0, invalid)
 
 
-def test_async_popup_cancellation_retires_menu_lease():
+@pytest.fixture
+def popup_menu():
     create = bind({
         "dll": "user32.dll",
         "entry_point": "CreatePopupMenu",
@@ -77,14 +80,21 @@ def test_async_popup_cancellation_retires_menu_lease():
         "capture_last_error": True,
     })
 
+    with DynWin32.to_resource(create.invoke([]).return_value) as menu:
+        user = ctypes.WinDLL("user32", use_last_error=True)
+        assert user.AppendMenuW(ctypes.c_void_p(menu.value), 0, 1, "Cancel")
+        yield menu
+
+
+def test_async_popup_cancellation_retires_menu_lease(popup_menu):
+    menu = popup_menu
+
     async def run():
-        with DynWin32MessageWindow() as window, DynWin32.to_resource(create.invoke([]).return_value) as menu:
+        with DynWin32MessageWindow() as window:
             with pytest.raises(TypeError):
                 window.track_popup_menu(menu.value, 0, 0)
             with pytest.raises(ValueError, match="flags"):
                 window.track_popup_menu(menu, 0, 0, flags=0x80000000)
-            user = ctypes.WinDLL("user32", use_last_error=True)
-            assert user.AppendMenuW(ctypes.c_void_p(menu.value), 0, 1, "Cancel")
             task = asyncio.create_task(window.track_popup_menu_async(menu, -1, -1))
             await asyncio.sleep(0.1)
             assert menu.busy
@@ -98,6 +108,33 @@ def test_async_popup_cancellation_retires_menu_lease():
             menu.close()
             with pytest.raises(ValueError):
                 window.track_popup_menu(menu, 0, 0)
+
+    asyncio.run(run())
+
+
+def test_popup_cancellation_does_not_depend_on_default_executor(popup_menu):
+    async def run():
+        loop = asyncio.get_running_loop()
+        release = Event()
+        with ThreadPoolExecutor(max_workers=1) as pool, DynWin32MessageWindow() as window:
+            loop.set_default_executor(pool)
+            worker = pool.submit(release.wait, 5)
+            try:
+                task = asyncio.create_task(window.track_popup_menu_async(popup_menu, 10, 10))
+                await asyncio.sleep(0.1)
+                assert popup_menu.busy
+                task.cancel()
+                pool.shutdown(wait=False, cancel_futures=True)
+                done, _ = await asyncio.wait({task}, timeout=1)
+                assert task in done
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not popup_menu.busy
+                popup_menu.close()
+                assert popup_menu.closed
+                assert not worker.done()
+            finally:
+                release.set()
 
     asyncio.run(run())
 

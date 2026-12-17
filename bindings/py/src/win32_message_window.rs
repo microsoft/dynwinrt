@@ -22,6 +22,10 @@ struct PopupRequest {
 
 #[pymethods]
 impl PopupRequest {
+    fn try_wait(&self) -> PyResult<Option<u32>> {
+        self.request.try_wait().map_err(map_win32_error)
+    }
+
     fn wait(&self, py: Python<'_>) -> PyResult<u32> {
         py.detach(|| self.request.wait()).map_err(map_win32_error)
     }

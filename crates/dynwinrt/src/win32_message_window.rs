@@ -123,6 +123,17 @@ pub struct PopupMenuRequest {
 }
 
 impl PopupMenuRequest {
+    pub fn try_wait(&self) -> Result<Option<u32>> {
+        let result = self.result.lock().unwrap_or_else(|e| e.into_inner());
+        match result.try_recv() {
+            Ok(command) => Ok(Some(command)),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err(invalid_argument(
+                "message window closed before menu completion",
+            )),
+        }
+    }
+
     pub fn wait(&self) -> Result<u32> {
         self.result
             .lock()

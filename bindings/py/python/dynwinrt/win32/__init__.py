@@ -165,29 +165,23 @@ class DynWin32MessageWindow:
         """Track a menu at screen coordinates, releasing its lease before cancellation returns."""
         import asyncio
 
-        loop = asyncio.get_running_loop()
         request = self._window.track_popup_menu(menu, x, y, flags)
         try:
-            result = loop.run_in_executor(None, request.wait)
-        except BaseException:
-            request.cancel()
-            request.wait()
-            raise
-        try:
-            return await asyncio.shield(result)
+            while (command := request.try_wait()) is None:
+                await asyncio.sleep(0.01)
+            return command
         except asyncio.CancelledError:
+            request.cancel()
+            # Only the pump's reply or disconnect confirms lease retirement,
+            # even if the host cancels the task again during shutdown.
             try:
-                request.cancel()
-            finally:
-                # Repeated cancellation and concurrent window shutdown must
-                # not interrupt retirement or replace the task's cancellation.
-                while not result.done():
+                while request.try_wait() is None:
                     try:
-                        await asyncio.wait({result})
+                        await asyncio.sleep(0.01)
                     except asyncio.CancelledError:
                         continue
-                if not result.cancelled():
-                    result.exception()
+            except ValueError:
+                pass  # The pump disconnected before replying.
             raise
 
     def receive(self, timeout_ms: int = 0) -> DynWin32WindowMessage | None:

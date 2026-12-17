@@ -1732,8 +1732,9 @@ value. The window's pump tracks one popup at a time at screen coordinates,
 returning the selected command ID or zero on dismissal. The helper supplies
 `TPM_RETURNCMD | TPM_NONOTIFY`; pass only supported positioning, button,
 layout and animation flags. `track_popup_menu` waits without holding the GIL.
-The async variant dismisses the popup and waits for its menu lease to end
-before propagating `asyncio.CancelledError`.
+The async variant polls the pump every 10 ms without using the default
+executor. Cancellation dismisses the popup and waits for its menu lease to
+end before propagating `asyncio.CancelledError`.
 
 ### Generating and packaging Python Flat Win32 bindings
 
