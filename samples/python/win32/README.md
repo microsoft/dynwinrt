@@ -120,27 +120,37 @@ python-win32-com-ok
 ### Tray icon
 
 `.\run.ps1 -Sample tray` shows an information icon for 10 seconds by default.
-Check the notification area overflow, hover for the tooltip, or click to log
-events. Windows notification settings can suppress the balloon. Use
+Check the notification area overflow if it is hidden. Right-click and choose
+**Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
+stop early. Windows notification settings can suppress the balloon. Use
 `.\run.ps1 -Sample tray --seconds 0` to add and remove the icon without waiting.
 
-Example output after a right-click:
+To load your own `.ico` with `load_icon_from_file` instead of copying the
+stock icon, pass `--icon` with an existing file:
+
+```powershell
+.\run.ps1 -Sample tray --icon "C:\Icons\app.ico" --seconds 30
+```
+
+Example output after choosing **Update tooltip** and then **Exit**:
 
 ```text
 Tray icon added (version 4).
 WM_CONTEXTMENU (1510, 1030)
+Tooltip updated.
+WM_CONTEXTMENU (1510, 1030)
 NIM_DELETE: True
 ```
 
-`await win.next_message()` receives `WM_APP + 1` and `TaskbarCreated`. The
-sample restores the icon and version after Explorer restarts. On timeout or
-Ctrl+C it requests deletion before closing the copied icon and window. If
-`NIM_ADD` fails, the sample explains that an interactive Explorer taskbar may
-be unavailable.
+The sample uses generated notification flags and decodes `WM_APP + 1` with
+`loword` and `hiword`. `signed_loword` and `signed_hiword` preserve negative
+screen coordinates. `await win.track_popup_menu_async(menu, x, y)` waits for
+a selection or dismissal without blocking the event loop.
 
-Right-clicks are logged. The sample builds and destroys a popup menu without
-showing it: `TrackPopupMenu` needs an owner window on the calling thread,
-whereas `DynWin32MessageWindow` owns its window on a separate thread.
+`TaskbarCreated` restores the icon, current tooltip, and version after Explorer
+restarts. On exit, timeout, or Ctrl+C the sample requests deletion and the
+context managers close the window before the menu. If `NIM_ADD` fails, the
+sample explains that an interactive Explorer taskbar may be unavailable.
 
 ## Troubleshooting
 

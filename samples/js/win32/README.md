@@ -12,7 +12,7 @@ native call signatures are required.
 | [registry-product-name.mjs](registry-product-name.mjs) | `RegOpenKeyExW`, `RegQueryValueExW`, `RegCloseKey` | Generated `Apis` constants (`HKEY_LOCAL_MACHINE`, `REG_SAM_FLAGS.KEY_READ`, `WIN32_ERROR.ERROR_SUCCESS`), size probing, UTF-16 buffer decoding, and deterministic `HKEY` cleanup. |
 | [overlapped-file.mjs](overlapped-file.mjs) | `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle` | Generated file enums, IOCP-backed Promises, file offsets, retained buffers, and an `AbortSignal`. |
 | [desktop-scenarios.mjs](desktop-scenarios.mjs) | `CryptProtectData`, `CryptUnprotectData`, `CreatePipe`, `SetHandleInformation`, `CreateProcessW`, `PeekNamedPipe`, `SHGetKnownFolderPath` | DPAPI round-trip (`CRYPT_INTEGER_BLOB` builder + owned-bytes extraction), piped child process stdout redirection (`SetHandleInformation` non-inheritable parent ends + `STARTUPINFOW` `stdInput`/`stdOutput`/`stdError` handle leases), and `FreeWith`-owned known folder paths (`CoTaskMemFree`). |
-| [tray-icon.mjs](tray-icon.mjs) | `Shell_NotifyIconW`, `LoadIconW`, `CopyIcon`, `CreatePopupMenu` | Version 4 tray callbacks, balloon notifications, Explorer restart recovery, and owned icon and menu cleanup. |
+| [tray-icon.mjs](tray-icon.mjs) | `Shell_NotifyIconW`, `LoadIconW`, `CopyIcon`, `CreatePopupMenu` | Stock or private icons, version 4 callbacks, balloon notifications, a right-click menu, and Explorer restart recovery. |
 
 None of the samples requires administrator privileges, network access at
 runtime, package identity, or WinAppSDK initialization. Application code uses
@@ -21,6 +21,7 @@ the generated safe wrappers, not the manual unsafe Win32 entrypoint.
 ## Prerequisites
 
 - Windows 10 or later with a 64-bit Node.js 18+ process (x64 or ARM64).
+  The tray sample uses `util.parseArgs` (Node.js 18.3+).
   Flat Win32 invocation is not supported in a 32-bit process.
 - Rust with the Windows MSVC build tools/SDK, PowerShell, and NuGet.
 - `Microsoft.Windows.SDK.Win32Metadata` version `71.0.14-preview`, containing
@@ -187,27 +188,37 @@ Known folder (Desktop): C:\Users\example\Desktop
 ### Tray icon
 
 `npm run tray-icon` shows an information icon for 10 seconds by default.
-Look in the notification area overflow if it is hidden. Hover for the tooltip
-or click to log events. Windows notification settings can suppress the balloon.
+Look in the notification area overflow if it is hidden. Right-click and choose
+**Update tooltip**, then hover to see the new timestamp. Choose **Exit** to
+stop early. Windows notification settings can suppress the balloon.
 Use `npm run tray-icon -- --seconds 0` to add and remove the icon without waiting.
 
-Example output after a right-click:
+To load your own `.ico` with `loadIconFromFile` instead of copying the stock
+icon, pass `--icon` with an existing file:
+
+```powershell
+npm run tray-icon -- --icon "C:\Icons\app.ico" --seconds 30
+```
+
+Example output after choosing **Update tooltip** and then **Exit**:
 
 ```text
 Tray icon added (version 4).
 WM_CONTEXTMENU (1510, 1030)
+Tooltip updated.
+WM_CONTEXTMENU (1510, 1030)
 NIM_DELETE: true
 ```
 
-`DynWin32MessageWindow` receives `WM_APP + 1` and `TaskbarCreated`. The sample
-restores the icon and version after Explorer restarts. On timeout or Ctrl+C it
-requests deletion before closing the copied icon and window. If `NIM_ADD`
-fails, the sample explains that an interactive Explorer taskbar may be unavailable.
+The sample uses generated notification flags and decodes `WM_APP + 1` with
+`loword` and `hiword`. `signedLoword` and `signedHiword` preserve negative
+screen coordinates. `win.trackPopupMenu` runs on the window's thread and
+returns a Promise, so the synchronous callback does not block Node.
 
-Right-clicks are logged, not displayed as menus. The sample builds and destroys
-a popup menu to show ownership. `TrackPopupMenu` needs an owner window on the
-calling thread. In WinUI or Electron, use the host window on its UI thread,
-not the helper window owned by a separate thread.
+`TaskbarCreated` restores the icon, current tooltip, and version after Explorer
+restarts. On exit, timeout, or Ctrl+C the sample requests deletion and closes
+the window to dismiss any open menu before destroying it. If `NIM_ADD` fails,
+the sample explains that an interactive Explorer taskbar may be unavailable.
 
 ## Common setup issues
 
