@@ -12,6 +12,29 @@ separate from WinRT activation and Classic COM vtables.
 > codegen versions, regenerate Win32 bindings when upgrading, and validate the
 > APIs you rely on in your target environment.
 
+## Controlled message windows
+
+`DynWin32MessageWindow` lives on `@microsoft/dynwinrt/win32` and
+`dynwinrt.win32`. Each instance owns a hidden, non-activating top-level tool
+window and a dedicated message pump. Its borrowed `hwnd` remains valid until
+close. Unlike a message-only window, it receives broadcasts such as the
+registered `TaskbarCreated` notification. The runtime loads USER32 on demand;
+it never exposes a window procedure or executes host code on the pump.
+
+Subscribe to numeric IDs before posting or registering an external listener.
+`postMessage` / `post_message` accepts only application and registered IDs
+(`0x8000`–`0xffff`). Parameters are unsigned `WPARAM` and signed `LPARAM`
+bits, not usable pointers. Unsubscribe stops new forwarding, not records
+already queued. Each queue (native and, for Node, the callback queue) holds
+256 records and drops new arrivals when full.
+
+Node takes a synchronous callback receiving `{ hwnd, message, wParam, lParam }`
+with `bigint` handles and parameters. Keep the window alive and use `close()`
+or `using`; the callback does not keep the event loop running. Callback errors
+emit warnings. Python supports `with`, GIL-free `receive(timeout_ms)` and
+`await window.next_message()` (cancellable 10 ms polling). Remove external
+listeners before closing. Close wakes and joins the pump and is idempotent.
+
 ## Metadata and supported capabilities
 
 Built-in contracts are validated against
