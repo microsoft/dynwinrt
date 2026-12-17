@@ -397,6 +397,46 @@ fn resolve_destroy_icon() -> windows_core::Result<BoolHandleCleanupFn> {
     })
 }
 
+/// Load a private icon. The path is UTF-16 without a trailing terminator.
+pub fn load_icon_from_file(path: &[u16], width: i32, height: i32) -> Result<Arc<OwnedResource>> {
+    use windows::Win32::UI::WindowsAndMessaging::{IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE};
+    if path.is_empty() || path.contains(&0) || width < 0 || height < 0 {
+        return Err(invalid_argument(
+            "expected a nonempty NUL-free icon path and nonnegative dimensions",
+        ));
+    }
+    type LoadImage =
+        unsafe extern "system" fn(*mut c_void, *const u16, u32, i32, i32, u32) -> *mut c_void;
+    static LOAD: OnceLock<LoadImage> = OnceLock::new();
+    Cleanup::DestroyIcon
+        .resolve()
+        .map_err(Error::WindowsError)?;
+    let load = resolve_single_export(&LOAD, "user32.dll", c"LoadImageW", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+    .map_err(Error::WindowsError)?;
+    let mut flags = LR_LOADFROMFILE;
+    if width == 0 && height == 0 {
+        flags |= LR_DEFAULTSIZE;
+    }
+    let path: Vec<_> = path.iter().copied().chain([0]).collect();
+    let icon = unsafe {
+        load(
+            std::ptr::null_mut(),
+            path.as_ptr(),
+            IMAGE_ICON.0,
+            width,
+            height,
+            flags.0,
+        )
+    };
+    if icon.is_null() {
+        return Err(Error::WindowsError(windows_core::Error::from_thread()));
+    }
+    // LR_SHARED is deliberately absent: this call transfers one unique HICON.
+    unsafe { OwnedResource::adopt(icon as usize, Cleanup::DestroyIcon) }
+}
+
 fn resolve_destroy_menu() -> windows_core::Result<BoolHandleCleanupFn> {
     static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
     resolve_single_export(&API, "user32.dll", c"DestroyMenu", |ptr| unsafe {
@@ -3062,6 +3102,35 @@ mod result_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_icons_require_valid_paths_and_are_independently_owned() {
+        use std::os::windows::ffi::OsStrExt;
+        let path = std::env::temp_dir().join(format!("dynwinrt-{}.ico", std::process::id()));
+        let wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        assert!(load_icon_from_file(&[], 0, 0).is_err());
+        assert!(load_icon_from_file(&[65, 0, 66], 0, 0).is_err());
+        std::fs::write(&path, b"not an icon").unwrap();
+        assert!(load_icon_from_file(&wide, 0, 0).is_err());
+        // ICO directory, one 32-bit pixel, and a DWORD-aligned AND mask.
+        let mut image = [0u8; 70];
+        image[..22].copy_from_slice(&[
+            0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, 48, 0, 0, 0, 22, 0, 0, 0,
+        ]);
+        image[22..38].copy_from_slice(&[40, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 32, 0]);
+        image[62..66].fill(255);
+        std::fs::write(&path, image).unwrap();
+        assert!(load_icon_from_file(&wide, -1, 0).is_err());
+        assert!(load_icon_from_file(&wide, 0, -1).is_err());
+        let first = load_icon_from_file(&wide, 0, 0).unwrap();
+        let second = load_icon_from_file(&wide, 1, 1).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(load_icon_from_file(&wide, 0, 0).is_err());
+        assert_ne!(first.raw(), second.raw());
+        assert_eq!(first.cleanup(), Cleanup::DestroyIcon);
+        first.close().unwrap();
+        second.close().unwrap();
+    }
 
     #[cfg(target_pointer_width = "64")]
     pub(super) fn fake_plan(

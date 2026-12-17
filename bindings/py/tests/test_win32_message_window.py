@@ -3,13 +3,103 @@
 
 import asyncio
 import ctypes
+import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from dynwinrt.win32 import DynWin32MessageWindow, DynWin32WindowMessage
+from dynwinrt.win32 import (
+    DynWin32,
+    DynWin32MessageWindow,
+    DynWin32WindowMessage,
+    hiword,
+    load_icon_from_file,
+    loword,
+    signed_hiword,
+    signed_loword,
+)
+from dynwinrt.win32.abi import bind
+
+
+def test_message_words_ignore_upper_bits_and_sign_extend_each_half():
+    for value in (0x12345678FFFF8000, -32768):
+        assert (loword(value), hiword(value)) == (32768, 65535)
+        assert (signed_loword(value), signed_hiword(value)) == (-32768, -1)
+    assert (signed_loword(0x7FFF0000), signed_hiword(0x7FFF0000)) == (0, 32767)
+    assert (signed_loword(-65537), signed_hiword(-65537)) == (-1, -2)
+    for extract in (loword, hiword, signed_loword, signed_hiword):
+        assert extract(0) == 0
+        for invalid in (False, True, 1.0, "1", None):
+            with pytest.raises(TypeError):
+                extract(invalid)
+
+
+def test_private_icon_from_unicode_path(tmp_path):
+    path = tmp_path / "小图标.ico"
+    path.write_bytes(b"corrupt")
+    with pytest.raises(OSError):
+        load_icon_from_file(path)
+    # One 1x1 BGRA DIB followed by the padded monochrome AND mask.
+    dib = struct.pack("<IiiHH6I", 40, 1, 2, 1, 32, 0, 4, 0, 0, 0, 0)
+    image = dib + b"\x11\x22\x33\xff" + bytes(4)
+    path.write_bytes(struct.pack("<HHHBBBBHHII", 0, 1, 1, 1, 1, 0, 0, 1, 32, len(image), 22) + image)
+    with load_icon_from_file(path) as icon, load_icon_from_file(str(path), 16, 16) as small:
+        assert icon.value and small.value and icon.value != small.value
+        assert icon.cleanup == small.cleanup == "destroyIcon"
+        with DynWin32MessageWindow() as window, pytest.raises(ValueError, match="cleanup"):
+            window.track_popup_menu(icon, 0, 0)
+    assert icon.closed and small.closed
+    with pytest.raises(OSError):
+        load_icon_from_file(tmp_path / "missing.ico")
+    with pytest.raises(TypeError):
+        load_icon_from_file(b"bad.ico")
+    with pytest.raises(ValueError):
+        load_icon_from_file(str(path) + "\0suffix")
+    with pytest.raises(ValueError):
+        load_icon_from_file("")
+    for invalid in (-1, 2**31, False, 0.5):
+        with pytest.raises((ValueError, TypeError, OverflowError)):
+            load_icon_from_file(path, invalid)
+        with pytest.raises((ValueError, TypeError, OverflowError)):
+            load_icon_from_file(path, 0, invalid)
+
+
+def test_async_popup_cancellation_retires_menu_lease():
+    create = bind({
+        "dll": "user32.dll",
+        "entry_point": "CreatePopupMenu",
+        "parameters": [],
+        "return_type": "handle",
+        "return_cleanup": "destroyMenu",
+        "success_rule": "returnNonNull",
+        "capture_last_error": True,
+    })
+
+    async def run():
+        with DynWin32MessageWindow() as window, DynWin32.to_resource(create.invoke([]).return_value) as menu:
+            with pytest.raises(TypeError):
+                window.track_popup_menu(menu.value, 0, 0)
+            with pytest.raises(ValueError, match="flags"):
+                window.track_popup_menu(menu, 0, 0, flags=0x80000000)
+            user = ctypes.WinDLL("user32", use_last_error=True)
+            assert user.AppendMenuW(ctypes.c_void_p(menu.value), 0, 1, "Cancel")
+            task = asyncio.create_task(window.track_popup_menu_async(menu, -1, -1))
+            await asyncio.sleep(0.1)
+            assert menu.busy
+            with pytest.raises(ValueError, match="busy"):
+                window.track_popup_menu(menu, 0, 0)
+            task.cancel()
+            asyncio.get_running_loop().call_soon(task.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not menu.busy
+            menu.close()
+            with pytest.raises(ValueError):
+                window.track_popup_menu(menu, 0, 0)
+
+    asyncio.run(run())
 
 
 def test_hidden_window_receives_native_posts_and_owns_clipboard_listener():

@@ -213,6 +213,7 @@ test('package facades exactly partition native exports', (t) => {
   const win32NativeNames = new Set([
     'win32WindowCreate', 'win32WindowClosed', 'win32WindowClose', 'win32WindowHwnd',
     'win32WindowRegister', 'win32WindowSubscription', 'win32WindowPost',
+    'win32WindowTrackPopupMenu', 'win32LoadIconFromFile',
     'DynWin32',
     'DynWin32Unsafe',
     'win32Bind',
@@ -425,10 +426,12 @@ test('package facades exactly partition native exports', (t) => {
   const win32Keys = moduleKeys(win32CjsRuntime)
   const win32AbiKeys = moduleKeys(win32AbiCjsRuntime)
   const unsafeWin32Keys = moduleKeys(unsafeWin32Runtime)
-  t.deepEqual(win32Keys, [...safeWin32Names, 'DynWin32MessageWindow'].sort())
+  const windowHelpers = ['DynWin32MessageWindow', 'loword', 'hiword', 'signedLoword', 'signedHiword', 'loadIconFromFile']
+  t.deepEqual(win32Keys, [...safeWin32Names, ...windowHelpers].sort())
+  for (const name of windowHelpers) t.false(Object.hasOwn(winrtCjsRuntime, name))
   t.deepEqual(win32AbiKeys, [...abiWin32Names].sort())
   t.deepEqual(unsafeWin32Keys, [...unsafeWin32Names].sort())
-  t.true(win32Keys.length < win32AbiKeys.length)
+  t.false(Object.hasOwn(win32CjsRuntime, 'DynWin32Function'))
   t.true(win32AbiKeys.length < unsafeWin32Keys.length)
   for (const name of safeWin32Names) {
     if (name === 'DynWin32') continue

@@ -202,20 +202,21 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                     "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean({local}))\n",
                     field.native_name
                 )),
-                NativeBuilderFieldKind::U16 => output.push_str(&format!(
+                NativeBuilderFieldKind::U16 { .. } => output.push_str(&format!(
                     "  if ({local} !== undefined) DynWin32.setNativeStructU16(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
                     field.native_name
                 )),
-                NativeBuilderFieldKind::I32 => output.push_str(&format!(
+                NativeBuilderFieldKind::I32 { .. } => output.push_str(&format!(
                     "  if ({local} !== undefined) DynWin32.setNativeStructI32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
                     field.native_name
                 )),
-                NativeBuilderFieldKind::U32 { allowed_bits: None } => output.push_str(&format!(
+                NativeBuilderFieldKind::U32 { allowed_bits: None, .. } => output.push_str(&format!(
                     "  if ({local} !== undefined) DynWin32.setNativeStructU32(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
                     field.native_name
                 )),
                 NativeBuilderFieldKind::U32 {
                     allowed_bits: Some(allowed),
+                    ..
                 } => output.push_str(&format!(
                     "  if ({local} !== undefined) {{\n\
                      \x20   if (typeof {local} !== 'number' || !Number.isInteger({local}) || {local} < 0 || {local} > 0xffffffff) throw new RangeError('{1}.{2} must be an unsigned 32-bit integer')\n\
@@ -1330,9 +1331,12 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                         "string".to_string()
                     }
                     NativeBuilderFieldKind::Boolean => "boolean".to_string(),
-                    NativeBuilderFieldKind::U16
-                    | NativeBuilderFieldKind::I32
-                    | NativeBuilderFieldKind::U32 { .. } => "number".to_string(),
+                    NativeBuilderFieldKind::U16 { enum_name }
+                    | NativeBuilderFieldKind::I32 { enum_name }
+                    | NativeBuilderFieldKind::U32 { enum_name, .. } => match enum_name {
+                        Some(name) => format!("{name} | number"),
+                        None => "number".to_string(),
+                    },
                     NativeBuilderFieldKind::DataPointer { nullable: true }
                     | NativeBuilderFieldKind::CountedBuffer { nullable: true, .. } => {
                         "Buffer | Uint8Array | null".to_string()

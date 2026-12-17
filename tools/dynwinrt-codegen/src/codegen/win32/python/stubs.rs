@@ -614,13 +614,13 @@ fn render_native_builder_pyi(
             NativeBuilderFieldKind::InlineUtf16 => "str | None".to_string(),
             NativeBuilderFieldKind::Guid => "_GuidLike | None".to_string(),
             NativeBuilderFieldKind::Boolean => "bool".to_string(),
-            NativeBuilderFieldKind::U16
-            | NativeBuilderFieldKind::I32
-            | NativeBuilderFieldKind::U32 { .. } => {
-                if field.optional {
-                    "int | None".to_string()
-                } else {
-                    "int".to_string()
+            NativeBuilderFieldKind::U16 { enum_name }
+            | NativeBuilderFieldKind::I32 { enum_name }
+            | NativeBuilderFieldKind::U32 { enum_name, .. } => {
+                let numeric = if field.optional { "int | None" } else { "int" };
+                match enum_name {
+                    Some(name) => format!("{name} | {numeric}"),
+                    None => numeric.to_string(),
                 }
             }
             NativeBuilderFieldKind::DataPointer { nullable: true } => "_Buffer | None".to_string(),

@@ -28,9 +28,10 @@
 //! mutate aliased views while a Win32 call on that buffer is in flight.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{CString, c_char, c_int, c_void};
+use std::ffi::{CString, OsString, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit, size_of};
+use std::os::windows::ffi::OsStrExt;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1251,6 +1252,21 @@ fn parse_win32_handle_int(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usiz
 #[pyclass(frozen, module = "dynwinrt.win32")]
 pub(crate) struct DynWin32Resource {
     inner: ManuallyDrop<Arc<OwnedResource>>,
+}
+
+#[pyfunction]
+fn load_icon_from_file(
+    py: Python<'_>,
+    path: OsString,
+    width: &Bound<'_, PyAny>,
+    height: &Bound<'_, PyAny>,
+) -> PyResult<DynWin32Resource> {
+    let width = parse_i32(width, "width")?;
+    let height = parse_i32(height, "height")?;
+    let path: Vec<u16> = path.encode_wide().collect();
+    py.detach(|| dynwinrt::win32::load_icon_from_file(&path, width, height))
+        .map(DynWin32Resource::from_arc)
+        .map_err(map_win32_error)
 }
 
 impl Drop for DynWin32Resource {
@@ -4959,6 +4975,7 @@ pub(crate) fn register_win32_submodule(parent: &Bound<'_, PyModule>) -> PyResult
     m.add_class::<DynWin32SubsystemContext>()?;
     m.add_class::<crate::win32_message_window::MessageWindow>()?;
 
+    m.add_function(wrap_pyfunction!(load_icon_from_file, &m)?)?;
     m.add_function(wrap_pyfunction!(init_winsock, &m)?)?;
     m.add_function(wrap_pyfunction!(init_gdi_plus, &m)?)?;
     m.add_function(wrap_pyfunction!(init_media_foundation, &m)?)?;

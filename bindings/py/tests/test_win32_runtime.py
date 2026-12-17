@@ -424,9 +424,16 @@ def _create_connected_overlapped_pipe_pair() -> tuple[DynWin32Resource, DynWin32
 
 
 def test_three_layer_export_partition_and_zero_leakage():
-    forbidden_on_root = {
+    window_exports = {
         "DynWin32MessageWindow",
         "DynWin32WindowMessage",
+        "loword",
+        "hiword",
+        "signed_loword",
+        "signed_hiword",
+        "load_icon_from_file",
+    }
+    forbidden_on_root = window_exports | {
         "DynWin32",
         "DynWin32Unsafe",
         "DynWin32Resource",
@@ -504,7 +511,7 @@ def test_three_layer_export_partition_and_zero_leakage():
         "init_media_foundation",
         "require_subsystem",
     }
-    assert set(win32.__all__) == expected_safe | {"DynWin32MessageWindow", "DynWin32WindowMessage"}
+    assert set(win32.__all__) == expected_safe | window_exports
     assert win32.HANDLE is com.HANDLE
     assert win32.HWND is com.HWND
     assert win32.HKEY is com.HKEY
@@ -2084,17 +2091,23 @@ def _write_typing_fixtures(tmp_path: Path) -> tuple[Path, Path, Path]:
     positive.write_text(
         """
 import asyncio
+from pathlib import Path
 import dynwinrt.win32 as win32
 import dynwinrt.win32.abi as win32_abi
 import dynwinrt.win32.unsafe as win32_unsafe
 
-async def check_async(res_handle: win32.DynWin32Resource) -> int:
+async def check_async(res_handle: win32.DynWin32Resource, menu: win32.DynWin32Resource[win32.HMENU]) -> int:
     with win32.DynWin32MessageWindow() as window:
+        with win32.load_icon_from_file(Path("tray.ico"), width=16, height=16) as icon:
+            _icon_handle: win32.HICON = icon.value
         _hwnd: win32.HWND = window.hwnd
         window.subscribe(0x8001)
         window.post_message(0x8001, 42, -7)
         _event: win32.DynWin32WindowMessage = await window.next_message()
         _sender: win32.HWND = _event.hwnd
+        x, y = win32.signed_loword(_event.wparam), win32.signed_hiword(_event.wparam)
+        _command: int = await window.track_popup_menu_async(menu, x, y, flags=2)
+        _sync: int = window.track_popup_menu(menu, win32.loword(x), win32.hiword(y))
     sub: win32.Win32Subsystem = win32.Win32Subsystem.WINSOCK
     with win32.init_winsock() as ctx:
         win32.require_subsystem(ctx, sub)
@@ -2163,6 +2176,11 @@ import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32MessageWindow().subscribe("bad")  # type: ignore[arg-type]
+win32.loword("bad")  # type: ignore[arg-type]
+win32.load_icon_from_file(b"bad")  # type: ignore[arg-type]
+win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # type: ignore[arg-type]
+async def invalid_popup() -> None:
+    await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # type: ignore[arg-type]
 win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
@@ -2185,6 +2203,11 @@ import dynwinrt.win32.abi as win32_abi
 
 win32.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32MessageWindow().subscribe("bad")  # pyright: ignore[reportArgumentType]
+win32.loword("bad")  # pyright: ignore[reportArgumentType]
+win32.load_icon_from_file(b"bad")  # pyright: ignore[reportArgumentType]
+win32.DynWin32MessageWindow().track_popup_menu(win32.load_icon_from_file("bad.ico"), 0, 0)  # pyright: ignore[reportArgumentType]
+async def invalid_popup() -> None:
+    await win32.DynWin32MessageWindow().track_popup_menu_async(1, 0, 0)  # pyright: ignore[reportArgumentType]
 win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]

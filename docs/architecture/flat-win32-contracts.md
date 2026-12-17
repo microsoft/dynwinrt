@@ -35,6 +35,20 @@ emit warnings. Python supports `with`, GIL-free `receive(timeout_ms)` and
 `await window.next_message()` (cancellable 10 ms polling). Remove external
 listeners before closing. Close wakes and joins the pump and is idempotent.
 
+`loword` and `hiword` extract unsigned words from any message parameter.
+Use `signedLoword` / `signedHiword` (`signed_loword` / `signed_hiword` in
+Python) for signed screen coordinates on monitors left of or above the origin.
+
+`window.trackPopupMenu(menu, x, y, flags)` returns a Promise for a command
+ID (zero on dismissal). Python has blocking `track_popup_menu` and awaitable
+`track_popup_menu_async`. The window reserves one managed popup menu before
+dispatch and rejects overlapping requests. Only the outer pump handles the
+private wake message `0x7400`. It foregrounds the owner, tracks with
+`TPM_RETURNCMD | TPM_NONOTIFY`, then posts `WM_NULL`. Callers can specify
+alignment, button, animation and RTL flags, not recursion. Closing the window
+or cancelling the Python task dismisses tracking on the owning thread before
+the menu lease is released.
+
 ### Notification area icons
 
 Generate `Windows.Win32.UI.Shell.Apis` and
@@ -48,7 +62,13 @@ or `create_notify_icon_data_w(h_wnd=win.hwnd, ...)`. Use a live, nonzero
 `uTimeout`/`uVersion` union as `uVersion` for `NIM_SETVERSION`.
 
 `LoadIconW(NULL, "#32512")` borrows the shared application icon. Only its
-`CopyIcon` duplicate is owned. `CreatePopupMenu` returns an owned standalone
+`CopyIcon` duplicate is owned. `loadIconFromFile` / `load_icon_from_file`
+loads a private, managed `HICON` directly from an `.ico` file, using the
+system default size when both dimensions are zero. Scalar builder fields
+retain numeric inputs and also expose their WinMD enums in the generated
+namespace, including `NOTIFY_ICON_DATA_FLAGS`, `NOTIFY_ICON_INFOTIP_FLAGS`
+and `NOTIFY_ICON_STATE`. Enum values do not bypass the builder's flag masks.
+`CreatePopupMenu` returns an owned standalone
 menu that can be closed on another thread. The generated
 `DestroyMenu` now consumes a managed `HMENU` rather than accepting raw handles.
 Both factories return a nullable `result` with `lastError` / `last_error`.
@@ -76,9 +96,10 @@ Built-in contracts are validated against
 The measured deterministic `win32-census` inventory contains 18,321 eligible
 exports and 9,504 complete projections (51.87%): 9,500 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs, 71,626 constants, and 84,669 public exports including
-Unicode aliases, constants, POD wrappers, builders, enums, and helper functions
-with full JS/TS and Python parity. These are generation counts, not a claim
+522 typed POD structs and 71,626 constants. The 84,669 `Apis` exports include
+Unicode aliases, constants, POD wrappers, builders and helper functions;
+namespace indexes also expose 732 enum modules. The JS/TS and Python
+projections agree on the enum definitions. These are generation counts, not a claim
 that every API has been exercised against a live system.
 
 `GdipGetImageGraphicsContext` creates an owned `GpGraphics` on `Status::Ok`.

@@ -15,6 +15,7 @@ must be avoided by callers.
 
 from __future__ import annotations
 
+import os as _os
 from enum import StrEnum as _StrEnum
 from importlib import import_module as _import_module
 from typing import TYPE_CHECKING as _TYPE_CHECKING, Any as _Any, NamedTuple as _NamedTuple
@@ -63,6 +64,38 @@ from .._handles import (
 )
 
 _native_win32: _Any = _import_module("dynwinrt.dynwinrt")._win32
+
+
+def _message_int(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("expected a non-boolean integer")
+    return int.__index__(value)
+
+
+def loword(value: int) -> int:
+    return _message_int(value) & 0xFFFF
+
+
+def hiword(value: int) -> int:
+    return (_message_int(value) >> 16) & 0xFFFF
+
+
+def signed_loword(value: int) -> int:
+    return (loword(value) ^ 0x8000) - 0x8000
+
+
+def signed_hiword(value: int) -> int:
+    return (hiword(value) ^ 0x8000) - 0x8000
+
+
+def load_icon_from_file(
+    path: str | _os.PathLike[str], width: int = 0, height: int = 0
+) -> DynWin32Resource[HICON]:
+    """Load a private icon from an .ico file; close it with a context manager."""
+    filename = _os.fspath(path)
+    if not isinstance(filename, str):
+        raise TypeError("expected a text path")
+    return _native_win32.load_icon_from_file(filename, width, height)
 
 
 async def _await_overlapped(future: _Future[int], retired: _Future[None], retirement: _Any) -> int:
@@ -119,6 +152,43 @@ class DynWin32MessageWindow:
 
     def post_message(self, message_id: int, wparam: int = 0, lparam: int = 0) -> None:
         self._window.post_message(message_id, wparam, lparam)
+
+    def track_popup_menu(
+        self, menu: DynWin32Resource[HMENU], x: int, y: int, flags: int = 0
+    ) -> int:
+        """Wait without the GIL for a command ID, or zero on dismissal."""
+        return self._window.track_popup_menu(menu, x, y, flags).wait()
+
+    async def track_popup_menu_async(
+        self, menu: DynWin32Resource[HMENU], x: int, y: int, flags: int = 0
+    ) -> int:
+        """Track a menu at screen coordinates, releasing its lease before cancellation returns."""
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        request = self._window.track_popup_menu(menu, x, y, flags)
+        try:
+            result = loop.run_in_executor(None, request.wait)
+        except BaseException:
+            request.cancel()
+            request.wait()
+            raise
+        try:
+            return await asyncio.shield(result)
+        except asyncio.CancelledError:
+            try:
+                request.cancel()
+            finally:
+                # Repeated cancellation and concurrent window shutdown must
+                # not interrupt retirement or replace the task's cancellation.
+                while not result.done():
+                    try:
+                        await asyncio.wait({result})
+                    except asyncio.CancelledError:
+                        continue
+                if not result.cancelled():
+                    result.exception()
+            raise
 
     def receive(self, timeout_ms: int = 0) -> DynWin32WindowMessage | None:
         """Wait up to timeout_ms without the GIL, returning None on timeout."""
@@ -209,6 +279,11 @@ __all__ = [
     "DynWin32",
     "DynWin32MessageWindow",
     "DynWin32WindowMessage",
+    "loword",
+    "hiword",
+    "signed_loword",
+    "signed_hiword",
+    "load_icon_from_file",
     "DynWin32Resource",
     "DynWin32NativeStruct",
     "DynWin32SubsystemContext",

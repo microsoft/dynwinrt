@@ -3,8 +3,11 @@
 
 """Exercise the notification area without requiring an interactive desktop."""
 
+import asyncio
 import ctypes
 from ctypes import wintypes
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 from uuid import UUID
 
@@ -12,8 +15,14 @@ from _helpers import setup_generated_imports
 
 setup_generated_imports()
 
-from dynwinrt.win32 import DynWin32CallError, DynWin32MessageWindow
+from dynwinrt.win32 import (
+    DynWin32CallError, DynWin32MessageWindow, hiword, load_icon_from_file, loword,
+    signed_hiword, signed_loword,
+)
 from win32.windows.win32.ui.shell import (
+    NOTIFY_ICON_DATA_FLAGS as NIF,
+    NOTIFY_ICON_INFOTIP_FLAGS as NIIF,
+    NOTIFY_ICON_STATE as NIS,
     NOTIFY_ICON_MESSAGE as NIM,
     NOTIFYICON_VERSION_4,
     create_notify_icon_data_w,
@@ -88,13 +97,34 @@ def rejects_managed_menu(function, *args):
         raise AssertionError("Dispatched with a managed menu in a raw-only slot")
 
 
+async def close_during_popup(window, menu):
+    command = asyncio.create_task(window.track_popup_menu_async(menu, 10, 10))
+    try:
+        await asyncio.sleep(0.1)
+        assert menu.busy
+    finally:
+        window.close()
+    assert await command == 0
+    assert not menu.busy
+
+
 callback = 0x8001
 with DynWin32MessageWindow() as win:
     win.subscribe(callback)
     win.subscribe(win.register_window_message("TaskbarCreated"))
     stock = load_icon_w(None, f"#{IDI_APPLICATION}").result
     assert stock
-    with copy_icon(stock).result as icon, create_popup_menu().result as menu:
+    with copy_icon(stock).result as duplicate:
+        assert not duplicate.closed
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "test.ico"
+        # ICONDIR, one entry, a 1x1 BGRA DIB and its padded AND mask.
+        path.write_bytes(bytes.fromhex(
+            "00000100010001010000010020003000000016000000"
+            "280000000100000002000000010020000000000004000000000000000000000000000000000000000080ffff00000000"
+        ))
+        loaded = load_icon_from_file(path)
+    with loaded as icon, create_popup_menu().result as menu:
         window_args = (0, "STATIC", None, 0, 0, 0, 1, 1, None)
         rejects_managed_menu(create_window_ex_w, *window_args, menu, None)
         hwnd = create_window_ex_w(*window_args, None, None).result
@@ -129,7 +159,9 @@ with DynWin32MessageWindow() as win:
         assert probe.get_field("Anonymous") == 4
         assert str(guid) in str(probe.get_field("guidItem")).lower()
         nid = create_notify_icon_data_w(
-            **identity, u_flags=7, u_callback_message=callback, h_icon=icon, sz_tip="dynwinrt tray test"
+            **identity, u_flags=NIF.NIF_MESSAGE | NIF.NIF_ICON | NIF.NIF_TIP,
+            dw_state_mask=NIS.NIS_HIDDEN, dw_info_flags=NIIF.NIIF_INFO,
+            u_callback_message=callback, h_icon=icon, sz_tip="dynwinrt tray test"
         )
         desktop = bool(find_window_w("Shell_TrayWnd", None).result)
         probe_ok = desktop and probe_tray(win.hwnd)
@@ -151,6 +183,8 @@ with DynWin32MessageWindow() as win:
             while monotonic() < deadline:
                 event = win.receive(100)
                 if event == (win.hwnd, callback, 42, -7):
+                    assert (loword(event[2]), hiword(event[2])) == (42, 0)
+                    assert (signed_loword(event[3]), signed_hiword(event[3])) == (-7, -1)
                     break
             else:
                 raise AssertionError("Timed out waiting for posted tray callback")
@@ -159,8 +193,10 @@ with DynWin32MessageWindow() as win:
             if probe_ok and added:
                 assert deleted
         assert is_menu(menu)
+        asyncio.run(close_during_popup(win, menu))
         assert destroy_menu(menu).result
         assert menu.closed
+    assert icon.closed
     try:
         shell_notify_icon_w(NIM.NIM_MODIFY, nid)
     except DynWin32CallError as error:
