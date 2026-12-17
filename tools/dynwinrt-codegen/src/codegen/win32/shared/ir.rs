@@ -587,7 +587,7 @@ pub struct LoweredParameter {
     pub constness: Constness,
     pub nullable: bool,
     pub raw_handle_input: bool,
-    pub consumes_resource: bool,
+    pub requires_managed_resource: bool,
     pub resource_cleanup: Cleanup,
     pub null_null_terminated: bool,
     pub minimum_bytes: Option<usize>,

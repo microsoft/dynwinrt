@@ -1644,6 +1644,21 @@ fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_c
         Cleanup::GdipDeletePath
     );
 
+    let graphics = project_one(metadata_function(
+        &path,
+        "Windows.Win32.Graphics.GdiPlus",
+        "GdipGetImageGraphicsContext",
+    ));
+    assert_eq!(graphics.runtime.call_contract.retained_parent(1), Some(0));
+    assert_eq!(
+        graphics.runtime.parameters[0].resource_cleanup,
+        Cleanup::GdipDisposeImage
+    );
+    assert_eq!(
+        graphics.runtime.parameters[1].cleanup,
+        Cleanup::GdipDeleteGraphics
+    );
+
     //    - Uncontracted GDI+ exports (missing SAL array/direction annotations), borrowed-parent
     //      constructors, shared static singleton getters, and uncounted-array APIs MUST ALL
     //      fail closed via the domain-level `requireExplicitFunctionContract: true` policy!
@@ -1656,7 +1671,6 @@ fn w9_7b_builders_owned_string_outputs_and_gdiplus_opaque_handles_enforce_fail_c
         "GdipCreateFromHDC2",
         "GdipCreateFromHWND",
         "GdipCreateFromHWNDICM",
-        "GdipGetImageGraphicsContext",
         "GdipCreateBitmapFromHBITMAP",
         "GdipCreateCachedBitmap",
         "GdipCreateBitmapFromGraphics",

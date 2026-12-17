@@ -40,6 +40,23 @@ struct ResourceState {
     activity: ResourceActivity,
     borrow_threads: Vec<ThreadId>,
     subsystem_retention: Option<SubsystemRetention>,
+    parent: Option<OwnedResourceRetention>,
+}
+
+impl ResourceState {
+    fn retire(&mut self) -> (Option<OwnedResourceRetention>, Option<SubsystemRetention>) {
+        self.value = None;
+        (self.parent.take(), self.subsystem_retention.take())
+    }
+}
+
+#[derive(Debug)]
+struct OwnedResourceRetention(Arc<OwnedResource>);
+
+impl Drop for OwnedResourceRetention {
+    fn drop(&mut self) {
+        self.0.control.dependents.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug)]
@@ -47,6 +64,7 @@ struct ResourceControl {
     state: Mutex<ResourceState>,
     state_changed: Condvar,
     retained: AtomicUsize,
+    dependents: AtomicUsize,
     active: AtomicUsize,
 }
 
@@ -58,11 +76,23 @@ impl ResourceControl {
                 activity: ResourceActivity::Idle,
                 borrow_threads: Vec::new(),
                 subsystem_retention,
+                parent: None,
             }),
             state_changed: Condvar::new(),
             retained: AtomicUsize::new(0),
+            dependents: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
         }
+    }
+
+    fn ensure_no_dependents(&self) -> windows_core::Result<()> {
+        if self.dependents.load(Ordering::Acquire) != 0 {
+            return Err(windows_core::Error::new(
+                ERROR_BUSY_HR,
+                "cannot close a Win32 resource while dependent resources are open",
+            ));
+        }
+        Ok(())
     }
 
     fn acquire_borrow(&self, thread_affine: bool) -> Result<usize> {
@@ -193,6 +223,9 @@ impl ResourceControl {
                     }
                 },
                 ResourceAccess::Consume | ResourceAccess::MutateState(_) => {
+                    if access == ResourceAccess::Consume {
+                        self.ensure_no_dependents().map_err(Error::WindowsError)?;
+                    }
                     if self.retained.load(Ordering::Acquire) != 0 {
                         drop(state);
                         return Err(match access {
@@ -403,8 +436,7 @@ impl OwnedResourceCallGuard<'_> {
                 .state
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state.value = None;
-            state.subsystem_retention.take()
+            state.retire()
         };
         self.value = None;
         drop(retention);
@@ -527,6 +559,19 @@ impl Drop for CloseReservationGuard<'_> {
 }
 
 impl OwnedResource {
+    /// The caller holds the parent's native borrow until capture finishes, so
+    /// neither close nor consumption can slip between dispatch and retention.
+    pub(super) fn retain_borrowed_parent(&mut self, parent: &Arc<Self>) {
+        let state = self
+            .control
+            .state
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        debug_assert!(state.parent.is_none());
+        parent.control.dependents.fetch_add(1, Ordering::AcqRel);
+        state.parent = Some(OwnedResourceRetention(Arc::clone(parent)));
+    }
+
     pub(super) fn try_new(value: usize, cleanup: Cleanup) -> Result<Self> {
         debug_assert!(!cleanup.is_invalid_sentinel(value));
         debug_assert!(cleanup.owns_resource());
@@ -723,6 +768,7 @@ impl OwnedResource {
                     drop(state);
                     return self.ensure_owner_thread("close");
                 }
+                self.control.ensure_no_dependents()?;
                 match state.activity {
                     ResourceActivity::Idle => {
                         if self.has_async_leases() {
@@ -791,12 +837,7 @@ impl OwnedResource {
                 .unwrap_or_else(|error| error.into_inner());
             guard.armed = false;
             state.activity = ResourceActivity::Idle;
-            let retention = if result.is_ok() {
-                state.value = None;
-                state.subsystem_retention.take()
-            } else {
-                None
-            };
+            let retention = result.is_ok().then(|| state.retire());
             self.control.state_changed.notify_all();
             retention
         };
@@ -825,7 +866,7 @@ impl Drop for OwnedResource {
             .get_mut()
             .unwrap_or_else(|error| error.into_inner());
         let value = state.value.take();
-        let retention = state.subsystem_retention.take();
+        let retention = state.retire();
         if let Some(value) = value {
             if let Some(owner) = self.owner_thread
                 && owner != std::thread::current().id()

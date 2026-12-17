@@ -74,12 +74,20 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,479 complete projections (51.74%): 9,475 synchronous functions
+exports and 9,504 complete projections (51.87%): 9,500 synchronous functions
 and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs, 71,626 constants, and 84,644 public exports including
+522 typed POD structs, 71,626 constants, and 84,669 public exports including
 Unicode aliases, constants, POD wrappers, builders, enums, and helper functions
 with full JS/TS and Python parity. These are generation counts, not a claim
 that every API has been exercised against a live system.
+
+`GdipGetImageGraphicsContext` creates an owned `GpGraphics` on `Status::Ok`.
+Its version 4 `retain-parent` effect keeps the managed image (including a
+`GpBitmap`) alive and rejects both close and `GdipDisposeImage` until graphics
+cleanup succeeds. Older runtimes reject this descriptor; unrelated calls still
+use version 3. Closing the subsystem context defers shutdown until the last
+resource closes. The 24 audited clear, state, drawing and blit calls borrow
+their handles only during dispatch.
 
 | Area | Supported behavior |
 | --- | --- |

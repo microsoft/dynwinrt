@@ -15,6 +15,8 @@ pub use shape::{
 pub use validation::validate_condition_structure;
 
 pub const CURRENT_VERSION: u32 = 3;
+/// Only descriptors with a parent edge require the newer runtime.
+pub const RETENTION_VERSION: u32 = 4;
 pub const SLOT_VERSION: u32 = 2;
 pub const LEGACY_VERSION: u32 = 1;
 pub const MAX_CONTRACT_BYTES: usize = 1024 * 1024;
@@ -96,7 +98,14 @@ impl CallContract {
 
     pub fn current(results: Vec<ResultContract>, resource_effects: Vec<ResourceEffect>) -> Self {
         Self {
-            version: CURRENT_VERSION,
+            version: if resource_effects
+                .iter()
+                .any(|effect| matches!(effect, ResourceEffect::RetainParent { .. }))
+            {
+                RETENTION_VERSION
+            } else {
+                CURRENT_VERSION
+            },
             outputs: Vec::new(),
             results,
             resource_effects,
@@ -111,6 +120,25 @@ impl CallContract {
         self.resource_effects.iter().any(|effect| matches!(
             effect, ResourceEffect::AddFileCompletionModes { handle_parameter, .. } if *handle_parameter == parameter
         ))
+    }
+
+    pub fn retained_parent(&self, output: usize) -> Option<usize> {
+        self.resource_effects
+            .iter()
+            .find_map(|effect| match *effect {
+                ResourceEffect::RetainParent {
+                    output_parameter,
+                    parent_parameter,
+                } if output == output_parameter => Some(parent_parameter),
+                _ => None,
+            })
+    }
+
+    pub fn retains_input(&self, index: usize) -> bool {
+        self.resource_effects.iter().any(|effect| {
+            matches!(effect,
+            ResourceEffect::RetainParent { parent_parameter, .. } if *parent_parameter == index)
+        })
     }
 }
 
@@ -332,6 +360,10 @@ pub enum ResourceEffect {
     AddFileCompletionModes {
         handle_parameter: usize,
         flags_parameter: usize,
+    },
+    RetainParent {
+        output_parameter: usize,
+        parent_parameter: usize,
     },
 }
 

@@ -50,9 +50,9 @@ impl CallContract {
     /// Metadata planners may replace any policy with stronger reviewed evidence.
     pub fn upgrade(&self, shape: &SignatureShape) -> Result<Self> {
         self.validate_structure()?;
-        if matches!(self.version, SLOT_VERSION | CURRENT_VERSION) {
+        if self.version >= SLOT_VERSION {
             let mut contract = self.clone();
-            contract.version = CURRENT_VERSION;
+            contract.version = self.version.max(CURRENT_VERSION);
             contract.validate_signature(shape)?;
             return Ok(contract);
         }

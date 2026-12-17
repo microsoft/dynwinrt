@@ -66,6 +66,7 @@ import {
   shellExecuteExW,
   takeShellExecuteInfoWProcess,
 } from "../e2e_generated/win32/win32/windows/win32/ui/shell/Apis.js";
+import * as drawing from "../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
 import {
   initializeGdiPlus,
   gdipCreateBitmapFromScan0,
@@ -74,6 +75,10 @@ import {
   gdipCreatePath,
   gdipDeletePath,
 } from "../e2e_generated/win32/win32/windows/win32/graphics/gdi-plus/Apis.js";
+
+declare const rawBitmap: drawing.GpBitmap;
+// @ts-expect-error a borrowed raw handle cannot keep the parent alive
+drawing.gdipGetImageGraphicsContext(initializeGdiPlus(), rawBitmap);
 
 const ticks: number = getTickCount();
 const ticks64: bigint = getTickCount64();
@@ -176,6 +181,42 @@ function w9_7bChecks(pipeWrite: DynWin32Resource<'HANDLE'>) {
   const bmp = gdipCreateBitmapFromScan0(gdip, 8, 8, 32, 0x0026200a);
   if (bmp.bitmap) {
     const w: number | null = gdipGetImageWidth(gdip, bmp.bitmap, 0).width;
+    const g = drawing.gdipGetImageGraphicsContext(gdip, bmp.bitmap).graphics;
+    const pen = drawing.gdipCreatePen1(gdip, 0xff0000ff, 1, 2).pen;
+    if (g && pen) {
+      drawing.gdipGraphicsClear(gdip, g, 0xffff0000);
+      drawing.gdipSetCompositingMode(gdip, g, 0);
+      drawing.gdipSetCompositingQuality(gdip, g, 0);
+      drawing.gdipSetSmoothingMode(gdip, g, 3);
+      drawing.gdipSetPixelOffsetMode(gdip, g, 3);
+      drawing.gdipSetInterpolationMode(gdip, g, 5);
+      drawing.gdipDrawLine(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawLineI(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawArc(gdip, g, pen, 0, 0, 4, 4, 0, 90);
+      drawing.gdipDrawArcI(gdip, g, pen, 0, 0, 4, 4, 0, 90);
+      drawing.gdipDrawBezier(gdip, g, pen, 0, 0, 1, 2, 3, 4, 5, 6);
+      drawing.gdipDrawBezierI(gdip, g, pen, 0, 0, 1, 2, 3, 4, 5, 6);
+      drawing.gdipDrawRectangle(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawRectangleI(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawEllipse(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawEllipseI(gdip, g, pen, 0, 0, 4, 4);
+      drawing.gdipDrawPie(gdip, g, pen, 0, 0, 4, 4, 0, 90);
+      drawing.gdipDrawPieI(gdip, g, pen, 0, 0, 4, 4, 0, 90);
+      drawing.gdipDrawImage(gdip, g, bmp.bitmap, 0, 0);
+      drawing.gdipDrawImageI(gdip, g, bmp.bitmap, 0, 0);
+      drawing.gdipDrawImageRect(gdip, g, bmp.bitmap, 0, 0, 4, 4);
+      drawing.gdipDrawImageRectI(gdip, g, bmp.bitmap, 0, 0, 4, 4);
+      drawing.gdipDrawImagePointRect(gdip, g, bmp.bitmap, 0, 0, 0, 0, 4, 4, 2);
+      drawing.gdipDrawImagePointRectI(gdip, g, bmp.bitmap, 0, 0, 0, 0, 4, 4, 2);
+      // @ts-expect-error GpPen is not a GpGraphics
+      drawing.gdipGraphicsClear(gdip, pen, 0);
+      // @ts-expect-error GpPen is not a GpImage
+      drawing.gdipGetImageGraphicsContext(gdip, pen);
+      // @ts-expect-error blits require an image
+      drawing.gdipDrawImageI(gdip, g, pen, 0, 0);
+    }
+    g?.close();
+    pen?.close();
     gdipDisposeImage(gdip, bmp.bitmap);
     void w;
   }

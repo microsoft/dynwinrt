@@ -1892,6 +1892,166 @@ fn protected_handle_close_failure_can_be_retried_without_losing_ownership() {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
+fn graphics_retains_image_through_close_consumption_and_drop() {
+    let context_plan = image_graphics_plan();
+    let consume = |entry: &str, cleanup| {
+        unsafe {
+            CallPlan::new(CallPlanSpec {
+                dll: "gdiplus.dll".into(),
+                entry_point: entry.into(),
+                parameters: vec![Parameter {
+                    resource_cleanup: cleanup,
+                    consumes_resource: true,
+                    ..Parameter::input(Type::Handle, false)
+                }],
+                parameter_aggregates: vec![None],
+                return_type: Some(Type::I32),
+                return_cleanup: Cleanup::None,
+                success_rule: SuccessRule::ReturnZero,
+                capture_last_error: false,
+                calling_convention: CallingConvention::System,
+                return_aggregate: None,
+            })
+        }
+        .unwrap()
+    };
+    let dispose = consume("GdipDisposeImage", Cleanup::GdipDisposeImage);
+    let delete = consume("GdipDeleteGraphics", Cleanup::GdipDeleteGraphics);
+    for close_by_call in [false, true] {
+        let (image, _context) = allocated_resource_with_context(Cleanup::GdipDisposeImage);
+        let input = Value::Resource(image.clone());
+        let result = unsafe { context_plan.invoke(std::slice::from_ref(&input)) }.unwrap();
+        let Value::Resource(graphics) = &result.outputs[0] else {
+            panic!("expected graphics")
+        };
+        assert!(image.close().unwrap_err().message().contains("dependent"));
+        assert!(
+            unsafe { dispose.invoke(std::slice::from_ref(&input)) }
+                .unwrap_err()
+                .message()
+                .contains("dependent")
+        );
+        assert_eq!(
+            image.lease(Cleanup::GdipDisposeImage).unwrap().raw(),
+            image.raw()
+        );
+        if close_by_call {
+            assert!(
+                unsafe { delete.invoke(&[Value::Resource(graphics.clone())]) }
+                    .unwrap()
+                    .succeeded
+            );
+        } else {
+            graphics.close().unwrap();
+        }
+        image.close().unwrap();
+        assert!(unsafe { context_plan.invoke(&[input]) }.is_err());
+    }
+
+    let (image, context) = allocated_resource_with_context(Cleanup::GdipDisposeImage);
+    let image_raw = image.raw();
+    let result = unsafe { context_plan.invoke(&[Value::Resource(image.clone())]) }.unwrap();
+    let Value::Resource(graphics) = &result.outputs[0] else {
+        panic!("expected graphics")
+    };
+    let graphics_raw = graphics.raw();
+    context
+        .as_ref()
+        .unwrap()
+        ._subsystem
+        .as_ref()
+        .unwrap()
+        .close()
+        .unwrap();
+    reset();
+    drop(image);
+    assert!(cleanups().is_empty());
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 2);
+    drop(result);
+    assert_eq!(
+        cleanups(),
+        vec![
+            CleanupCall {
+                kind: Cleanup::GdipDeleteGraphics,
+                value: graphics_raw,
+                succeeded: true
+            },
+            CleanupCall {
+                kind: Cleanup::GdipDisposeImage,
+                value: image_raw,
+                succeeded: true
+            },
+        ]
+    );
+    assert_eq!(subsystem::lease_count(subsystem::SubsystemKind::GdiPlus), 0);
+}
+
+#[cfg(target_pointer_width = "64")]
+fn image_graphics_plan() -> Arc<CallPlan> {
+    let spec = CallPlanSpec {
+        dll: "gdiplus.dll".into(),
+        entry_point: "GdipGetImageGraphicsContext".into(),
+        parameters: vec![
+            Parameter {
+                resource_cleanup: Cleanup::GdipDisposeImage,
+                ..Parameter::input(Type::Handle, false)
+            },
+            Parameter::output(Type::Handle, Cleanup::GdipDeleteGraphics),
+        ],
+        parameter_aggregates: vec![None, None],
+        return_type: Some(Type::I32),
+        return_cleanup: Cleanup::None,
+        success_rule: SuccessRule::ReturnZero,
+        capture_last_error: false,
+        calling_convention: CallingConvention::System,
+        return_aggregate: None,
+    };
+    let mut contract = contract::resolve(&spec, &CallContract::default()).unwrap();
+    contract
+        .results
+        .iter_mut()
+        .find(|r| r.target == ResultTarget::Parameter { index: 1 })
+        .unwrap()
+        .on_failure = ResultPolicy::Undefined {};
+    let contract = CallContract::current(
+        contract.results,
+        vec![ResourceEffect::RetainParent {
+            output_parameter: 1,
+            parent_parameter: 0,
+        }],
+    );
+    unsafe { CallPlan::new_with_contract(spec, contract) }.unwrap()
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn failed_or_null_graphics_output_never_retains_parent() {
+    unsafe extern "system" fn fail(_: *mut c_void, out: *mut *mut c_void) -> i32 {
+        DISPATCHES.set(DISPATCHES.get() + 1);
+        unsafe { *out = std::ptr::dangling_mut() };
+        2
+    }
+    unsafe extern "system" fn null(_: *mut c_void, out: *mut *mut c_void) -> i32 {
+        DISPATCHES.set(DISPATCHES.get() + 1);
+        unsafe { *out = std::ptr::null_mut() };
+        0
+    }
+    for function in [fail, null] {
+        let mut plan = Arc::try_unwrap(image_graphics_plan()).unwrap();
+        plan.function = function as *const () as usize;
+        let (image, _context) = allocated_resource_with_context(Cleanup::GdipDisposeImage);
+        DISPATCHES.set(0);
+        assert!(unsafe { plan.invoke(&[Value::Handle(image.raw())]) }.is_err());
+        let result = unsafe { plan.invoke(&[Value::Resource(image.clone())]) }.unwrap();
+        assert!(!matches!(result.outputs[0], Value::Resource(_)));
+        image.close().unwrap();
+        assert!(unsafe { plan.invoke(&[Value::Resource(image)]) }.is_err());
+        assert_eq!(DISPATCHES.get(), 1);
+    }
+}
+
+#[test]
 fn gdiplus_resource_retains_subsystem_until_closed_after_context_close() {
     let _gdip_lock = GDIPLUS_TEST_LOCK
         .lock()
