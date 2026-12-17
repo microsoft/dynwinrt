@@ -100,8 +100,6 @@ async function run(seconds) {
   process.on("SIGINT", stop);
   try {
     taskbarCreated = win.registerWindowMessage("TaskbarCreated");
-    win.subscribe(CALLBACK);
-    win.subscribe(taskbarCreated);
     demoPopupMenu();
     const stock = check("LoadIconW", loadIconW(null, `#${IDI_INFORMATION}`));
     const icon = check("CopyIcon", copyIcon(stock));
@@ -118,6 +116,8 @@ async function run(seconds) {
         dwInfoFlags: NIIF_INFO,
       });
       version = createNotifyIconDataW({ ...identity, uVersion: NOTIFYICON_VERSION_4 });
+      win.subscribe(CALLBACK);
+      win.subscribe(taskbarCreated);
       let timer;
       try {
         if (!addIcon(data, version) || seconds === 0) return;
