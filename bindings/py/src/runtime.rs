@@ -409,6 +409,7 @@ pub fn shutdown_python_callbacks(py: Python<'_>) -> PyResult<()> {
         crate::async_runtime::DEFAULT_CANCEL_DRAIN_TIMEOUT,
     )?;
     close_native_callback_gate()?;
+    crate::win32_io::_shutdown_io_relay(py);
     crate::async_runtime::deactivate_all_async_gates();
     crate::com_completion::shutdown_live_completions(py);
     clear_deferred_terminal_notifications();

@@ -435,6 +435,31 @@ struct NativeOperation {
 // terminal packet (or verified synchronous completion without a packet).
 unsafe impl Send for NativeOperation {}
 
+// Walk FILE_NOTIFY_INFORMATION only within the IOCP completion, never the
+// allocation's unused tail. Zero bytes signals overflow and requires a rescan.
+fn validate_directory_changes(buffer: &[u8], transferred: u32) -> IoResult<u32> {
+    let invalid = || IoError::new("Invalid ReadDirectoryChangesW completion records");
+    let mut rest = buffer.get(..transferred as usize).ok_or_else(invalid)?;
+    if rest.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        let header = rest.first_chunk::<12>().ok_or_else(invalid)?;
+        let next = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
+        let name_len = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
+        if name_len == 0 || name_len % 2 != 0 || name_len > rest.len() - header.len() {
+            return Err(invalid());
+        }
+        if next == 0 {
+            return Ok(transferred);
+        }
+        if next % 4 != 0 || next < header.len() + name_len {
+            return Err(invalid());
+        }
+        rest = rest.get(next..).ok_or_else(invalid)?;
+    }
+}
+
 impl NativeOperation {
     fn deactivate(&mut self) {
         self.cancellation.0.deactivate();
@@ -453,6 +478,9 @@ impl NativeOperation {
                 },
                 error,
             )),
+            None if self.storage.kind == IoKind::ReadDirectoryChanges => {
+                validate_directory_changes(self.storage.buffer.as_slice(), transferred)
+            }
             None => Ok(transferred),
         };
         let Self {

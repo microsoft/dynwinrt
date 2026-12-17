@@ -1787,6 +1787,24 @@ async def roundtrip(path: str) -> bytes:
         return bytes(out[:n])
 ```
 
+For managed overlapped handles, `await connect_named_pipe_async(pipe)` returns
+`None` on connection. `await read_directory_changes_w_async(directory, buffer,
+watch_subtree, notify_filter)` returns `(bytes_transferred, overflow)`. Read
+only the validated `FILE_NOTIFY_INFORMATION` prefix of the writable buffer;
+rescan on overflow.
+
+For all four overlapped operations, direct `await` and the generated async
+helpers wait for the cancelled operation to release its handle lease before
+propagating `CancelledError` or a `wait_for` timeout. Other operations on the
+same handle still prevent closing it. Cancelling a low-level `op.to_future()`
+instead cancels the Future immediately and requests native cancellation
+asynchronously.
+
+If `shutdown_python_callbacks()` closes the callback gate with pending
+overlapped I/O, it requests cancellation and wakes the affected tasks. Keep
+the loop running until those tasks finish so they can confirm native cleanup
+before you close their handles.
+
 When a call fails and cannot retire an owned native result, the runtime raises
 `DynWin32CallError` (an `OSError` subclass) whose `.cleanup_failures` tuple
 exposes each failed cleanup target and retained `DynWin32Resource`; call

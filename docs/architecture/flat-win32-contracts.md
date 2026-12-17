@@ -42,9 +42,9 @@ Built-in contracts are validated against
 `B64EE4818A7ED9F9D135038D58C51BD08369184D4D5ED428F20E9DE55DF8121D`.
 
 The measured deterministic `win32-census` inventory contains 18,321 eligible
-exports and 9,473 complete projections (51.71%): 9,471 synchronous functions
-and 2 asynchronous helpers. Across 182 supported namespaces, codegen emits
-522 typed POD structs, 71,626 constants, and 84,633 public exports including
+exports and 9,476 complete projections (51.72%): 9,472 synchronous functions
+and 4 asynchronous helpers. Across 182 supported namespaces, codegen emits
+522 typed POD structs, 71,626 constants, and 84,636 public exports including
 Unicode aliases, constants, POD wrappers, builders, enums, and helper functions
 with full JS/TS and Python parity. These are generation counts, not a claim
 that every API has been exercised against a live system.
@@ -57,7 +57,7 @@ that every API has been exercised against a live system.
 | Resources | 32 native cleanups in `crates/dynwinrt/src/win32.rs`: 8 foundational (`CloseHandle`, `RegCloseKey`, `LocalFree`, `GlobalFree`, `FreeLibrary`, `CloseServiceHandle`, `CoTaskMemFree`, `CredFree`), 9 Wave 9 Win32 cleanups (`CloseSocket`, `FindClose`, `DestroyWindow`, `DestroyIcon`, `DeleteObject`, `DeleteDC`, `CertCloseStore`, `UnmapViewOfFile`, `NetApiBufferFree`), and 15 lazy GDI+ cleanups (`GdipDelete*`/`GdipDispose*` via `OpaquePointerHandle` with GDI+ subsystem retention and domain-level `requireExplicitFunctionContract: true` in `policy-domains.json` for un-SAL-annotated `Windows.Win32.Graphics.GdiPlus`); synchronized leases and consuming calls. |
 | Native builders | Data-driven builders for `SECURITY_ATTRIBUTES`, `STARTUPINFOA/W` (with `dwFlags`/`wShowWindow`/`lpTitle`/stdio handle leases), `PROCESS_INFORMATION`, `CRYPT_INTEGER_BLOB` (`DATA_BLOB` with `LocalFree` owned bytes extraction), `CRYPTPROTECT_PROMPTSTRUCT`, `WSABUF`, `SHELLEXECUTEINFOA/W` (with explicit `allowedBits` `fMask` flag allowlists), and typed POD wrappers with checked accessors, live nested sub-views, inline UTF-16/ANSI text properties, and Python PEP 688 `__buffer__`. |
 | COM inputs | Exact-IID, borrowed managed interface inputs without changing the WinRT model. |
-| Asynchronous I/O | Generalized pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing JS `ReadFile`/`WriteFile` Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`), with cancellation, EOF, retained storage, detachment checks, and bounded pending work. |
+| Asynchronous I/O | Pure-Rust IOCP runtime (`crates/dynwinrt/src/win32_io.rs`) backing `ReadFile`, `WriteFile`, `ConnectNamedPipe` and `ReadDirectoryChangesW` via JS Promises (`AbortSignal`) and Python `asyncio` awaitables (`DynWin32OverlappedOperation`). |
 | Subsystems | Lazy-loaded Winsock, GDI+, Media Foundation, and explicit unsafe MAPI utility contexts (`crates/dynwinrt/src/win32_subsystem.rs`) with resource-backed subsystem retention. |
 | Tooling | Three-layer entrypoints for both JS (`@microsoft/dynwinrt/win32{,/abi,/unsafe}`) and Python (`dynwinrt.win32{,.abi,.unsafe}`), strict `.d.ts` and `.pyi` declarations, deterministic `win32-census --json`, versioned manifests (`WIN32_MANIFEST_VERSION = 4`, `WIN32_PY_MANIFEST_VERSION = 1`), `--emit-wheel`, examples, and stock-Windows E2E (`-Lang win32` and `-Lang win32-py`). |
 
@@ -303,6 +303,21 @@ can display a native initialization message before returning `E_FAIL`, as
 documented in [MAPI stub registry settings](https://learn.microsoft.com/en-us/previous-versions/windows/desktop/windowsmapi/mapi32-dll-stub-registry-settings).
 The unsafe entrypoint preserves that native behavior; it does not install a
 provider, change mail-client registration, or substitute a successful no-op.
+
+`CreateToolhelp32Snapshot` has a pinned owned-return contract like `CreateFileW`.
+`INVALID_HANDLE_VALUE` produces no resource and preserves the captured last
+error. A valid snapshot owns one `CloseHandle` obligation; enumeration borrows
+it. A `HANDLE` return by itself is not evidence of ownership.
+
+The four IOCP contracts pin parameter roles in native order. Use a managed
+handle opened with `FILE_FLAG_OVERLAPPED`. Pipe connection treats an already
+connected client (`ERROR_PIPE_CONNECTED`) as success. Directory watches also
+require `FILE_FLAG_BACKUP_SEMANTICS` and `FILE_LIST_DIRECTORY`; they reject
+skip-on-success mode. The runtime owns `OVERLAPPED` and DWORD-aligned storage
+and passes a null completion routine. It validates `NextEntryOffset` and
+UTF-16 `FileNameLength` against the completed byte count before copying that
+prefix into the caller's buffer. Zero bytes indicates overflow: rescan the
+directory rather than interpreting stale buffer contents.
 
 The IOCP engine retains native state through terminal completion, including
 cancellation. The limits are 1,024 pending operations, 64 MiB per

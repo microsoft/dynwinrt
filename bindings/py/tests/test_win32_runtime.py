@@ -1146,6 +1146,51 @@ def test_asyncio_iocp_overlapped_named_pipe_roundtrip():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_asyncio_iocp_cancelled_await_retires_read_before_close(timeout):
+    async def run() -> None:
+        server, client = _create_connected_overlapped_pipe_pair()
+        with client, server:
+            buffer = bytearray(b"\xa5" * 64)
+            operation = DynWin32.begin_read_file(server, buffer)
+            task = asyncio.ensure_future(operation)
+            await asyncio.sleep(0)  # Start the read before requesting cancellation.
+            assert operation.started and not task.done()
+            if timeout:
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(task, 0.05)
+            else:
+                # Make data available without letting the loop deliver the read.
+                # Even a queued native success must not copy back after cancel.
+                assert DynWin32.begin_write_file(client, b"late").wait() == 4
+                task.cancel("first")
+                asyncio.get_running_loop().call_soon(task.cancel, "again")
+                with pytest.raises(asyncio.CancelledError, match="first"):
+                    await task
+        assert server.closed and buffer == b"\xa5" * 64
+
+    asyncio.run(run())
+
+
+def test_asyncio_iocp_cancel_does_not_wait_for_another_read():
+    async def run() -> None:
+        server, client = _create_connected_overlapped_pipe_pair()
+        with client, server:
+            other = DynWin32.begin_read_file(server, bytearray(1)).to_future()
+            task = asyncio.ensure_future(DynWin32.begin_read_file(server, bytearray(1)))
+            await asyncio.sleep(0)
+            task.cancel()
+            try:
+                done, _ = await asyncio.wait({task}, timeout=5)
+                assert task in done and task.cancelled()
+                assert server.busy and not other.done()
+            finally:
+                await DynWin32.begin_write_file(client, b"x")
+                assert await other == 1
+
+    asyncio.run(run())
+
+
 def test_asyncio_iocp_overlapped_cancellation_and_cleanup():
     async def run() -> None:
         server, client = _create_connected_overlapped_pipe_pair()
@@ -1561,6 +1606,24 @@ def test_fail_closed_negative_validations():
     # Read-only bytes rejected for begin_read_file
     with pytest.raises((TypeError, BufferError)):
         DynWin32.begin_read_file(ev, b"readonly")  # type: ignore[arg-type]
+    with pytest.raises((TypeError, BufferError)):
+        DynWin32.begin_read_directory_changes(ev, b"readonly", False, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="watch_subtree"):
+        DynWin32.begin_read_directory_changes(ev, bytearray(16), 1, 1)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="notify_filter"):
+        DynWin32.begin_read_directory_changes(ev, bytearray(16), False, True)
+    for invalid_filter in (-1, 2**32):
+        with pytest.raises(OverflowError, match="notify_filter"):
+            DynWin32.begin_read_directory_changes(ev, bytearray(16), False, invalid_filter)
+    assert not ev.busy
+    connect = DynWin32.begin_connect_named_pipe(ev)
+    assert connect.kind == "connectNamedPipe" and ev.busy
+    connect.cancel()
+    assert not ev.busy
+    changes = DynWin32.begin_read_directory_changes(ev, bytearray(16), True, 0xFFFFFFFF)
+    assert changes.kind == "readDirectoryChanges" and ev.busy
+    changes.cancel()
+    assert not ev.busy
     # Managed resource passed to a handle parameter without matching resource_cleanup fails closed
     untyped_set_event = win32_abi.bind(
         {
@@ -2075,6 +2138,10 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
     fut: asyncio.Future[int] = op.to_future(loop=loop)
     n_fut: int = await fut
     n_op: int = await win32.DynWin32.begin_write_file(res_handle, b"ok")
+    n_connect: int = await win32.DynWin32.begin_connect_named_pipe(res_handle)
+    n_changes: int = win32.DynWin32.begin_read_directory_changes(
+        res_handle, buf, False, 1
+    ).wait()
 
     try:
         raise win32.DynWin32CallError("boom", winerror=6)
@@ -2083,7 +2150,7 @@ async def check_async(res_handle: win32.DynWin32Resource) -> int:
             failures: tuple[win32.DynWin32CleanupFailure, ...] = exc.cleanup_failures
             exc.retry_cleanup()
             _ = failures
-    return n_fut + n_op
+    return n_fut + n_op + n_connect + n_changes
 """,
         encoding="utf-8",
     )
@@ -2100,6 +2167,9 @@ win32.DynWin32Function  # type: ignore[attr-defined]
 win32_abi.DynWin32Unsafe  # type: ignore[attr-defined]
 win32.DynWin32.bind_unsafe  # type: ignore[attr-defined]
 win32.DynWin32.writable_data_pointer(b"ro")  # type: ignore[arg-type]
+def invalid_io(handle: win32.DynWin32Resource) -> None:
+    win32.DynWin32.begin_connect_named_pipe(1)  # type: ignore[arg-type]
+    win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # type: ignore[arg-type]
 win32.DynWin32.bool32(1)  # type: ignore[arg-type]
 win32.DynWin32.i32("bad")  # type: ignore[arg-type]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # type: ignore[arg-type]
@@ -2119,6 +2189,9 @@ win32.DynWin32Function  # pyright: ignore[reportAttributeAccessIssue, reportUnkn
 win32_abi.DynWin32Unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.bind_unsafe  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
 win32.DynWin32.writable_data_pointer(b"ro")  # pyright: ignore[reportArgumentType]
+def invalid_io(handle: win32.DynWin32Resource) -> None:
+    win32.DynWin32.begin_connect_named_pipe(1)  # pyright: ignore[reportArgumentType]
+    win32.DynWin32.begin_read_directory_changes(handle, b"ro", False, 1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.bool32(1)  # pyright: ignore[reportArgumentType]
 win32.DynWin32.i32("bad")  # pyright: ignore[reportArgumentType]
 win32.DynWin32NativeStruct("{}").set_counted_buffer_field("p", "n", bytearray(b"mut"))  # pyright: ignore[reportArgumentType]

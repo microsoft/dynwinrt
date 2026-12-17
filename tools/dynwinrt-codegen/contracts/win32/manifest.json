@@ -6,7 +6,7 @@
     },
     {
       "file": "function-contracts.json",
-      "sha256": "D3A3A981375CC9BD6680D3A9A2B3B194D896E300F3BA7C374390CD14A0064CE9"
+      "sha256": "6203DC76835A785802459650CE84F958905F32A3C193545F408AD617FF20EAB8"
     },
     {
       "file": "subsystem-policies.json",
@@ -32,7 +32,7 @@
   },
   "schema": {
     "file": "schema.json",
-    "sha256": "726521847E20253FC0F81C6171CC37D0434AAF6A7855BD13E35E31EC6532F4BA"
+    "sha256": "0DBA1A66541F00F8DD72A4A795E8065D0B7B38BC084FB9B8FECEEEC93CC63786"
   },
   "schemaVersion": 2
 }
