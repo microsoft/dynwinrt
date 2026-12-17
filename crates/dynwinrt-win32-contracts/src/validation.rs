@@ -14,12 +14,12 @@ impl CallContract {
             LEGACY_VERSION if !self.results.is_empty() => {
                 return Err(error("Version 1 cannot contain version 2 result contracts"));
             }
-            SLOT_VERSION | CURRENT_VERSION if !self.outputs.is_empty() => {
+            SLOT_VERSION..=RETENTION_VERSION if !self.outputs.is_empty() => {
                 return Err(error(
                     "Current result contracts cannot contain legacy output actions",
                 ));
             }
-            LEGACY_VERSION | SLOT_VERSION | CURRENT_VERSION => {}
+            LEGACY_VERSION..=RETENTION_VERSION => {}
             _ => {
                 return Err(error(
                     "Unsupported Win32 call contract version; regenerate bindings with a compatible generator",
@@ -88,27 +88,53 @@ impl CallContract {
             }
         }
         let mut resources = BTreeSet::new();
+        let mut children = BTreeSet::new();
         for effect in &self.resource_effects {
-            let ResourceEffect::AddFileCompletionModes {
-                handle_parameter,
-                flags_parameter,
-            } = *effect;
-            if handle_parameter >= MAX_PARAMETERS
-                || flags_parameter >= MAX_PARAMETERS
-                || handle_parameter == flags_parameter
-                || !resources.insert(handle_parameter)
-            {
-                return Err(error(
-                    "Resource effects require distinct parameters and unique state targets",
-                ));
+            match *effect {
+                ResourceEffect::RetainParent {
+                    output_parameter,
+                    parent_parameter,
+                } => {
+                    if self.version != RETENTION_VERSION
+                        || parent_parameter >= MAX_PARAMETERS
+                        || output_parameter == parent_parameter
+                        || !children.insert(output_parameter)
+                        || !matches!(self.result(ResultTarget::Parameter { index: output_parameter }),
+                        Some(ResultContract {
+                            on_success: ResultPolicy::Defined { ownership: ResultOwnership::Owned { .. }, delivery: Delivery::Deliver },
+                            on_failure: ResultPolicy::Undefined {}, overrides, ..
+                        }) if overrides.is_empty())
+                    {
+                        return Err(error(
+                            "Parent retention requires version 4, a distinct input and a unique success-only owned output",
+                        ));
+                    }
+                }
+                ResourceEffect::AddFileCompletionModes {
+                    handle_parameter,
+                    flags_parameter,
+                } => {
+                    if handle_parameter >= MAX_PARAMETERS
+                        || flags_parameter >= MAX_PARAMETERS
+                        || handle_parameter == flags_parameter
+                        || !resources.insert(handle_parameter)
+                    {
+                        return Err(error(
+                            "Resource effects require distinct parameters and unique state targets",
+                        ));
+                    }
+                }
             }
+        }
+        if self.version == RETENTION_VERSION && children.is_empty() {
+            return Err(error("Version 4 requires a parent retention effect"));
         }
         Ok(())
     }
 
     pub fn validate_signature(&self, shape: &SignatureShape) -> Result<()> {
         self.validate_structure()?;
-        if self.version != CURRENT_VERSION {
+        if self.version < CURRENT_VERSION {
             return Err(error(
                 "Legacy contracts must be upgraded before signature validation",
             ));
@@ -152,21 +178,37 @@ impl CallContract {
             }
         }
         for effect in &self.resource_effects {
-            let ResourceEffect::AddFileCompletionModes {
-                handle_parameter,
-                flags_parameter,
-            } = *effect;
-            let handle = shape.parameters.get(handle_parameter);
-            let flags = shape.parameters.get(flags_parameter);
-            if !matches!(handle, Some(parameter) if parameter.typ == NativeType::Handle
+            match *effect {
+                ResourceEffect::RetainParent {
+                    output_parameter,
+                    parent_parameter,
+                } => {
+                    if !matches!(shape.parameters.get(parent_parameter), Some(p) if p.typ == NativeType::Handle && p.direction == Direction::In && !p.consumes_resource && p.resource_cleanup.owns_resource())
+                        || !matches!(shape.parameters.get(output_parameter), Some(p) if p.typ == NativeType::Handle && p.direction == Direction::Out && p.cleanup.owns_resource())
+                        || self.changes_resource(parent_parameter)
+                    {
+                        return Err(error(
+                            "Parent retention requires a borrowed managed input and an owned handle output",
+                        ));
+                    }
+                }
+                ResourceEffect::AddFileCompletionModes {
+                    handle_parameter,
+                    flags_parameter,
+                } => {
+                    let handle = shape.parameters.get(handle_parameter);
+                    let flags = shape.parameters.get(flags_parameter);
+                    if !matches!(handle, Some(parameter) if parameter.typ == NativeType::Handle
                 && parameter.direction == Direction::In && !parameter.consumes_resource
                 && parameter.resource_cleanup == Cleanup::CloseHandle)
-                || !matches!(flags, Some(parameter) if parameter.typ == NativeType::U8
+                        || !matches!(flags, Some(parameter) if parameter.typ == NativeType::U8
                     && parameter.direction == Direction::In)
-            {
-                return Err(error(
-                    "File state effects require a borrowed CloseHandle resource and native U8 flags",
-                ));
+                    {
+                        return Err(error(
+                            "File state effects require a borrowed CloseHandle resource and native U8 flags",
+                        ));
+                    }
+                }
             }
         }
         Ok(())

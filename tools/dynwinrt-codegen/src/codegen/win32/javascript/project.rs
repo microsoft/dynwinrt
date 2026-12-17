@@ -11,8 +11,9 @@ use crate::win32_metadata::{RawApis, RawConstant, RawConstantValue, RawHandleCon
 use super::super::shared::{
     ir::{
         EnumDefinition, EnumUnderlying, FunctionContract, LoweredFunction, LoweredInput,
-        LoweredResultDelivery, NativeAggregateKind, NativeLayout, NativeOutputFieldKind,
-        OmittedFunction, ParameterContract, Scalar, StringEncoding, Subsystem, ValueType,
+        LoweredParameter, LoweredResultDelivery, NativeAggregateKind, NativeLayout,
+        NativeOutputFieldKind, OmittedFunction, ParameterContract, Scalar, StringEncoding,
+        Subsystem, ValueType,
     },
     lower,
     metadata::{
@@ -147,7 +148,7 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
         .enumerate()
         .map(|(surface_index, param)| SurfaceParameter {
             name: unique_name(input_name(&param.raw_name, surface_index), &mut input_names),
-            typ: if param.consumes_resource {
+            typ: if param.requires_managed_resource {
                 SurfaceType::ManagedResource(param.typ.handle_name())
             } else if param.raw_handle_input {
                 SurfaceType::RawHandle(param.typ.handle_name().expect("validated raw handle"))
@@ -170,15 +171,9 @@ fn project_lowered_function(lowered: &LoweredFunction) -> ProjectedFunction {
         .inputs
         .iter()
         .map(|input| match input {
-            LoweredInput::Surface {
-                surface_index,
-                native_parameter_index,
-            } => InputExpression::Surface {
+            LoweredInput::Surface { surface_index, .. } => InputExpression::Surface {
                 parameter_index: *surface_index,
-                conversion: input_conversion(
-                    &contract.parameters[*native_parameter_index],
-                    &contract.enums,
-                ),
+                conversion: input_conversion(&lowered.parameters[*surface_index], &contract.enums),
             },
             LoweredInput::BufferLength {
                 surface_index,
@@ -1046,8 +1041,8 @@ fn project_result(
     }
 }
 
-fn input_conversion(parameter: &ParameterContract, enums: &[EnumDefinition]) -> Conversion {
-    if parameter.consumes_resource {
+fn input_conversion(parameter: &LoweredParameter, enums: &[EnumDefinition]) -> Conversion {
+    if parameter.requires_managed_resource {
         return Conversion::ResourceInput(parameter.resource_cleanup);
     }
     if parameter.null_null_terminated && matches!(parameter.typ, ValueType::StringPointer(_)) {

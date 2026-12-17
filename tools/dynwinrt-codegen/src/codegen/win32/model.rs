@@ -655,34 +655,55 @@ pub(super) fn validate_call_contract(function: &FunctionContract) -> Result<(), 
         }
     }
     for effect in &contract.resource_effects {
-        let ResourceEffect::AddFileCompletionModes {
-            handle_parameter,
-            flags_parameter,
-        } = *effect;
-        let handle = native_parameter(function, handle_parameter)?;
-        let flags = native_parameter(function, flags_parameter)?;
-        if !matches!(handle.typ, ValueType::Handle { .. })
-            || handle.abi != AbiType::Handle
-            || handle.direction != Direction::In
-            || handle.pointer_depth != 0
-            || handle.buffer.is_some()
-            || handle.cleanup != Cleanup::None
-            || handle.consumes_resource
-            || handle.resource_cleanup != Cleanup::CloseHandle
-            || flags.abi != AbiType::U8
-            || flags.direction != Direction::In
-            || flags.pointer_depth != 0
-            || flags.buffer.is_some()
-            || !matches!(
-                flags.typ,
-                ValueType::Scalar(Scalar::U8)
-                    | ValueType::Enum {
-                        underlying: EnumUnderlying::U8,
-                        ..
-                    }
-            )
-        {
-            return Err("win32.contract-shape-conflict: file completion state requires a borrowed CloseHandle resource and native U8 input flags".into());
+        match *effect {
+            ResourceEffect::RetainParent {
+                parent_parameter,
+                output_parameter,
+            } => {
+                let parent = native_parameter(function, parent_parameter)?;
+                let output = native_parameter(function, output_parameter)?;
+                if parent.nullable
+                    || parent.direction != Direction::In
+                    || parent.consumes_resource
+                    || parent.resource_cleanup == Cleanup::None
+                    || parent.abi != AbiType::Handle
+                    || output.direction != Direction::Out
+                    || output.abi != AbiType::Handle
+                    || output.cleanup == Cleanup::None
+                {
+                    return Err("win32.contract-shape-conflict: parent retention requires a non-null borrowed resource and owned output".into());
+                }
+            }
+            ResourceEffect::AddFileCompletionModes {
+                handle_parameter,
+                flags_parameter,
+            } => {
+                let handle = native_parameter(function, handle_parameter)?;
+                let flags = native_parameter(function, flags_parameter)?;
+                if !matches!(handle.typ, ValueType::Handle { .. })
+                    || handle.abi != AbiType::Handle
+                    || handle.direction != Direction::In
+                    || handle.pointer_depth != 0
+                    || handle.buffer.is_some()
+                    || handle.cleanup != Cleanup::None
+                    || handle.consumes_resource
+                    || handle.resource_cleanup != Cleanup::CloseHandle
+                    || flags.abi != AbiType::U8
+                    || flags.direction != Direction::In
+                    || flags.pointer_depth != 0
+                    || flags.buffer.is_some()
+                    || !matches!(
+                        flags.typ,
+                        ValueType::Scalar(Scalar::U8)
+                            | ValueType::Enum {
+                                underlying: EnumUnderlying::U8,
+                                ..
+                            }
+                    )
+                {
+                    return Err("win32.contract-shape-conflict: file completion state requires a borrowed CloseHandle resource and native U8 input flags".into());
+                }
+            }
         }
     }
     Ok(())

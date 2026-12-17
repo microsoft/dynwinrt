@@ -262,6 +262,60 @@ def main() -> None:
     assert gdip_delete_brush(gdiplus, fill_call.brush).status == 0
     assert fill_call.brush.closed is True
 
+    import win32.windows.win32.graphics.gdi_plus as api
+
+    bitmap = gdip_create_bitmap_from_scan0(gdiplus, 32, 32, 128, 0x0026200A).bitmap
+    src = gdip_create_bitmap_from_scan0(gdiplus, 4, 4, 16, 0x0026200A).bitmap
+    pen = gdip_create_pen1(gdiplus, 0xFF0000FF, 1, 2).pen
+    assert bitmap is not None and src is not None and pen is not None
+    for y in range(4):
+        for x in range(4):
+            assert api.gdip_bitmap_set_pixel(gdiplus, src, x, y, 0xFF00FF00).status == 0
+    g = api.gdip_get_image_graphics_context(gdiplus, bitmap).graphics
+    assert g is not None
+    for dispose in (bitmap.close, lambda: api.gdip_dispose_image(gdiplus, bitmap)):
+        try:
+            dispose()
+            raise AssertionError("Disposal with live graphics must fail")
+        except (RuntimeError, ValueError, OSError) as exc:
+            assert "dependent resources" in str(exc)
+    assert not bitmap.closed and gdip_get_image_width(gdiplus, bitmap, 0).width == 32
+    assert api.gdip_set_compositing_mode(gdiplus, g, 0).status == 0
+    assert api.gdip_set_compositing_quality(gdiplus, g, 0).status == 0
+    assert api.gdip_set_smoothing_mode(gdiplus, g, 3).status == 0
+    assert api.gdip_set_pixel_offset_mode(gdiplus, g, 3).status == 0
+    assert api.gdip_set_interpolation_mode(gdiplus, g, 5).status == 0
+    assert api.gdip_graphics_clear(gdiplus, g, 0xFFFF0000).status == 0
+    for suffix, x in (("", 2), ("_i", 16)):
+        def draw(name, *args):
+            assert getattr(api, f"gdip_draw_{name}{suffix}")(gdiplus, g, *args).status == 0
+
+        draw("line", pen, x, 2, x + 10, 2)
+        draw("rectangle", pen, x, 5, 10, 4)
+        draw("ellipse", pen, x, 11, 4, 4)
+        draw("arc", pen, x + 6, 11, 4, 4, 0, 180)
+        draw("bezier", pen, x, 18, x, 20, x + 4, 20, x + 4, 18)
+        draw("pie", pen, x + 6, 18, 4, 4, 0, 90)
+        draw("image", src, x, 25)
+        draw("image_rect", src, x + 5, 25, 4, 4)
+        draw("image_point_rect", src, x + 10, 25, 0, 0, 4, 4, 2)
+    src.close()
+    pen.close()
+    g.close()
+    for x, y, expected in (
+        (31, 31, 0xFFFF0000), (21, 2, 0xFF0000FF), (7, 5, 0xFF0000FF),
+        (3, 26, 0xFF00FF00), (22, 26, 0xFF00FF00), (27, 26, 0xFF00FF00),
+    ):
+        pixel = api.gdip_bitmap_get_pixel(gdiplus, bitmap, x, y, 0)
+        assert pixel.status == 0 and pixel.color == expected, (x, y, pixel)
+    bitmap.close()
+    try:
+        api.gdip_get_image_graphics_context(gdiplus, bitmap)
+        raise AssertionError("Closed image must be rejected")
+    except (RuntimeError, ValueError, OSError) as exc:
+        assert "closed" in str(exc).lower()
+    print("PASS offscreen drawing, exact ARGB pixels and parent retention")
+
     # Subsystem retention: close gdiplus context while Bitmap, Pen, and FontFamily remain live.
     bitmap_call = gdip_create_bitmap_from_scan0(gdiplus, 16, 8, 64, 0x0026200A)
     assert bitmap_call.status == 0 and bitmap_call.bitmap is not None
@@ -272,7 +326,10 @@ def main() -> None:
     font_call = gdip_create_font_family_from_name(gdiplus, "Segoe UI")
     assert font_call.status == 0 and font_call.font_family is not None
 
+    retained = api.gdip_get_image_graphics_context(gdiplus, bitmap_call.bitmap).graphics
+    assert retained is not None
     gdiplus.close()
+    retained.close()
     assert gdiplus.closed is True
     try:
         gdip_get_image_decoders_size(gdiplus)

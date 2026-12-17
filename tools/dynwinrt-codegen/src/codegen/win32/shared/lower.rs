@@ -4,7 +4,7 @@
 //! Language-neutral Flat Win32 function & runtime-plan lowering.
 //!
 //! Converts validated `RawApis` / `FunctionContract` records into
-//! `LoweredApis` / `LoweredFunction` (including `CallContract` v3 upgrade,
+//! `LoweredApis` / `LoweredFunction` (including `CallContract` upgrade,
 //! `count_buffer_relations`, `RuntimePlan`, result-delivery classification,
 //! and OVERLAPPED async I/O detection) with zero language-specific naming or
 //! surface-type concepts.
@@ -267,7 +267,8 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
                 constness: parameter.constness,
                 nullable: parameter.nullable,
                 raw_handle_input: parameter.raw_handle_input,
-                consumes_resource: parameter.consumes_resource,
+                requires_managed_resource: parameter.consumes_resource
+                    || contract.call_contract.retains_input(index),
                 resource_cleanup: parameter.resource_cleanup,
                 null_null_terminated: parameter.null_null_terminated,
                 minimum_bytes,

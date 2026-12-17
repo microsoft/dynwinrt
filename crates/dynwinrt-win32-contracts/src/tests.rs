@@ -39,6 +39,38 @@ fn registry_shape() -> SignatureShape {
 }
 
 #[test]
+fn parent_retention_requires_versioned_borrow_and_success_only_ownership() {
+    let mut shape = registry_shape();
+    let mut contract = CallContract::default().upgrade_metadata(&shape).unwrap();
+    let edge = ResourceEffect::RetainParent {
+        output_parameter: 2,
+        parent_parameter: 0,
+    };
+    contract.resource_effects.push(edge);
+    assert!(contract.validate_structure().is_err());
+    contract.version = RETENTION_VERSION;
+    let encoded = serde_json::to_string(&contract).unwrap();
+    CallContract::decode(&encoded)
+        .unwrap()
+        .validate_signature(&shape)
+        .unwrap();
+    contract.resource_effects.push(edge);
+    assert!(contract.validate_structure().is_err());
+    contract.resource_effects.pop();
+    shape.parameters[0].consumes_resource = true;
+    assert!(contract.validate_signature(&shape).is_err());
+    shape.parameters[0].consumes_resource = false;
+    contract.resource_effects[0] = ResourceEffect::RetainParent {
+        output_parameter: 2,
+        parent_parameter: 1,
+    };
+    assert!(contract.validate_signature(&shape).is_err());
+    contract.resource_effects[0] = edge;
+    contract.results[1].on_failure = contract.results[1].on_success;
+    assert!(contract.validate_structure().is_err());
+}
+
+#[test]
 fn legacy_descriptors_upgrade_to_complete_explicit_result_contracts() {
     let legacy = CallContract::decode(r#"{"outputs":[{"parameter":2,"when":{"inputs":[{"kind":"null-or-empty","parameter":1,"elementWidth":2}]},"action":{"kind":"alias-input","parameter":0}}]}"#).unwrap();
     assert_eq!(legacy.version, LEGACY_VERSION);

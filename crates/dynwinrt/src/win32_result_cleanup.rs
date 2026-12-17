@@ -229,6 +229,7 @@ impl ResultOwners {
         target: ResultTarget,
         value: &AbiValue,
         cleanup: &mut Cleanup,
+        parent: Option<&Arc<OwnedResource>>,
     ) -> Result<()> {
         if !cleanup.owns_resource() {
             return Ok(());
@@ -240,10 +241,13 @@ impl ResultOwners {
         if cleanup.is_invalid_sentinel(bits) {
             return Ok(());
         }
-        let resource = Arc::new(OwnedResource::try_new(bits, *cleanup)?);
+        let mut resource = OwnedResource::try_new(bits, *cleanup)?;
+        if let Some(parent) = parent {
+            resource.retain_borrowed_parent(parent);
+        }
         self.owned.push(OwnedResult {
             target,
-            resource,
+            resource: Arc::new(resource),
             cleanup_error: None,
         });
         *cleanup = Cleanup::None;

@@ -127,6 +127,61 @@ assert.equal(fillColor.color, 0xff112233);
 assert.equal(gdipDeleteBrush(gdiplus, fillCall.brush).status, 0);
 assert.equal(fillCall.brush.closed, true);
 
+const gdi = namespaces[1];
+const { bitmap } = gdipCreateBitmapFromScan0(gdiplus, 32, 32, 128, 0x0026200a);
+const { bitmap: src } = gdipCreateBitmapFromScan0(gdiplus, 4, 4, 16, 0x0026200a);
+const { pen } = gdipCreatePen1(gdiplus, 0xff0000ff, 1, 2);
+assert(bitmap && src && pen);
+const ok = (result) => assert.equal(result.status, 0);
+for (let y = 0; y < 4; y++) {
+  for (let x = 0; x < 4; x++) {
+    ok(gdi.gdipBitmapSetPixel(gdiplus, src, x, y, 0xff00ff00));
+  }
+}
+const { graphics: g } = gdi.gdipGetImageGraphicsContext(gdiplus, bitmap);
+assert(g);
+assert.throws(() => bitmap.close(), /dependent resources/);
+assert.throws(() => gdi.gdipDisposeImage(gdiplus, bitmap), /dependent resources/);
+assert.equal(bitmap.closed, false);
+assert.equal(gdipGetImageWidth(gdiplus, bitmap, 0).width, 32);
+ok(gdi.gdipSetCompositingMode(gdiplus, g, 0));
+ok(gdi.gdipSetCompositingQuality(gdiplus, g, 0));
+ok(gdi.gdipSetSmoothingMode(gdiplus, g, 3));
+ok(gdi.gdipSetPixelOffsetMode(gdiplus, g, 3));
+ok(gdi.gdipSetInterpolationMode(gdiplus, g, 5));
+ok(gdi.gdipGraphicsClear(gdiplus, g, 0xffff0000));
+for (const suffix of ["", "I"]) {
+  const x = suffix ? 16 : 2;
+  ok(gdi[`gdipDrawLine${suffix}`](gdiplus, g, pen, x, 2, x + 10, 2));
+  ok(gdi[`gdipDrawRectangle${suffix}`](gdiplus, g, pen, x, 5, 10, 4));
+  ok(gdi[`gdipDrawEllipse${suffix}`](gdiplus, g, pen, x, 11, 4, 4));
+  ok(gdi[`gdipDrawArc${suffix}`](gdiplus, g, pen, x + 6, 11, 4, 4, 0, 180));
+  ok(gdi[`gdipDrawBezier${suffix}`](gdiplus, g, pen, x, 18, x, 20, x + 4, 20, x + 4, 18));
+  ok(gdi[`gdipDrawPie${suffix}`](gdiplus, g, pen, x + 6, 18, 4, 4, 0, 90));
+  ok(gdi[`gdipDrawImage${suffix}`](gdiplus, g, src, x, 25));
+  ok(gdi[`gdipDrawImageRect${suffix}`](gdiplus, g, src, x + 5, 25, 4, 4));
+  ok(gdi[`gdipDrawImagePointRect${suffix}`](gdiplus, g, src, x + 10, 25, 0, 0, 4, 4, 2));
+}
+src.close();
+pen.close();
+ok(gdi.gdipDeleteGraphics(gdiplus, g));
+assert(g.closed);
+for (const [x, y, expected] of [
+  [31, 31, 0xffff0000],
+  [21, 2, 0xff0000ff],
+  [7, 5, 0xff0000ff],
+  [3, 26, 0xff00ff00],
+  [22, 26, 0xff00ff00],
+  [27, 26, 0xff00ff00],
+]) {
+  const pixel = gdi.gdipBitmapGetPixel(gdiplus, bitmap, x, y, 0);
+  ok(pixel);
+  assert.equal(pixel.color, expected, `pixel (${x}, ${y})`);
+}
+bitmap.close();
+assert.throws(() => gdi.gdipGetImageGraphicsContext(gdiplus, bitmap), /closed/i);
+console.log("PASS offscreen drawing, exact ARGB pixels and parent retention");
+
 // Subsystem retention check: close gdiplus context while self-contained Bitmap,
 // Pen, and FontFamily handles are still live, then verify they close cleanly
 // (GdiplusShutdown waits for all owned GDI+ resources!).
@@ -142,8 +197,12 @@ const fontFamilyCall = gdipCreateFontFamilyFromName(gdiplus, "Segoe UI");
 assert.equal(fontFamilyCall.status, 0);
 assert(fontFamilyCall.fontFamily);
 
+const retained = gdi.gdipGetImageGraphicsContext(gdiplus, bitmapCall.bitmap).graphics;
+assert(retained);
 gdiplus.close();
 assert.throws(() => gdipGetImageDecodersSize(gdiplus), /context is closed/);
+assert.throws(() => bitmapCall.bitmap.close(), /dependent resources/);
+retained.close();
 fontFamilyCall.fontFamily.close();
 assert.equal(fontFamilyCall.fontFamily.closed, true);
 penCall.pen.close();
