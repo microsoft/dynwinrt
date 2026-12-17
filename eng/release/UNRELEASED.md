@@ -1,6 +1,3 @@
 ## Unreleased (next preview)
 
-Potential improvements for the next preview:
-
-- Python Classic COM: generated wrappers, object activation, QueryInterface, and managed reference cleanup.
-- JavaScript/TypeScript: managed COM interface replacement and broader flat Win32 buffer and resource contracts.
+Draft notes for a future release, not part of `v0.1.0-preview.26`. Before tagging the next release, promote applicable entries to `RELEASE_NOTES.md` under the new literal version heading. The release pipeline does not stage this file.
