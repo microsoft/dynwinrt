@@ -611,6 +611,8 @@ fn render_native_builder_pyi(
     let mut params = Vec::new();
     for field in &builder.fields {
         let typ = match &field.kind {
+            NativeBuilderFieldKind::InlineUtf16 => "str | None".to_string(),
+            NativeBuilderFieldKind::Guid => "_GuidLike | None".to_string(),
             NativeBuilderFieldKind::Boolean => "bool".to_string(),
             NativeBuilderFieldKind::U16
             | NativeBuilderFieldKind::I32
@@ -796,6 +798,7 @@ fn pyi_parameter_type(
         PySurfaceType::Float => "float".into(),
         PySurfaceType::Enum(name) => format!("{name} | _dw_SupportsIndex"),
         PySurfaceType::Handle(name) => handle_input_pyi(name, declared_handles),
+        PySurfaceType::RawHandle(name) => exact_handle_pyi(name, declared_handles),
         PySurfaceType::Buffer { writable: true } => "_WritableBuffer".into(),
         PySurfaceType::Buffer { writable: false } => "_Buffer".into(),
         PySurfaceType::String(_) => "str | _Buffer".into(),
@@ -836,7 +839,9 @@ fn pyi_result_type(
         PySurfaceType::Int => "int".into(),
         PySurfaceType::Float => "float".into(),
         PySurfaceType::Enum(name) => name.clone(),
-        PySurfaceType::Handle(name) => exact_handle_pyi(name, declared_handles),
+        PySurfaceType::Handle(name) | PySurfaceType::RawHandle(name) => {
+            exact_handle_pyi(name, declared_handles)
+        }
         PySurfaceType::Buffer { writable: true } => "_WritableBuffer".into(),
         PySurfaceType::Buffer { writable: false } => "_Buffer".into(),
         PySurfaceType::String(_) => "str".into(),

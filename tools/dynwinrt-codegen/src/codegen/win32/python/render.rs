@@ -70,6 +70,7 @@ pub(crate) fn collect_handles(apis: &PyProjectedApis) -> BTreeSet<String> {
     }
     let collect_surface = |typ: &PySurfaceType, out: &mut BTreeSet<String>| match typ {
         PySurfaceType::Handle(name)
+        | PySurfaceType::RawHandle(name)
         | PySurfaceType::ManagedResource(Some(name))
         | PySurfaceType::Resource(Some(name))
         | PySurfaceType::ResourceOrHandle(Some(name)) => {
@@ -1099,6 +1100,12 @@ fn render_native_builder_py(out: &mut String, layout_symbol: &str, builder: &PyN
         let native_lit = py_string_literal(&field.native_name);
         let norm_var = format!("_norm_{field_idx}");
         match &field.kind {
+            NativeBuilderFieldKind::InlineUtf16 => out.push_str(&format!(
+                "    if {local} is not None:\n        _value.write_utf16_field({native_lit}, {local})\n"
+            )),
+            NativeBuilderFieldKind::Guid => out.push_str(&format!(
+                "    if {local} is not None:\n        _value.set_field({native_lit}, {local})\n"
+            )),
             NativeBuilderFieldKind::Boolean => {
                 out.push_str(&format!(
                     "    _value.set_bool32_field({native_lit}, {local})\n"
@@ -1179,8 +1186,9 @@ fn render_native_builder_py(out: &mut String, layout_symbol: &str, builder: &PyN
                     py_string_literal(cleanup_name(*cleanup))
                 };
                 let py_null = py_bool(*nullable);
+                let guard = if field.optional { format!("if {local} is not None:\n        ") } else { String::new() };
                 out.push_str(&format!(
-                    "    if {local} is not None:\n        _value.set_handle_field({native_lit}, {local}, {cleanup_arg}, {py_null})\n"
+                    "    {guard}_value.set_handle_field({native_lit}, {local}, {cleanup_arg}, {py_null})\n"
                 ));
             }
         }

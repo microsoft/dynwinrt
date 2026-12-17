@@ -1204,6 +1204,7 @@ fn cleanup_name(cleanup: Cleanup) -> &'static str {
         Cleanup::FindClose => "findClose",
         Cleanup::DestroyWindow => "destroyWindow",
         Cleanup::DestroyIcon => "destroyIcon",
+        Cleanup::DestroyMenu => "destroyMenu",
         Cleanup::DeleteObject => "deleteObject",
         Cleanup::DeleteDC => "deleteDC",
         Cleanup::CertCloseStore => "certCloseStore",

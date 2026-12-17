@@ -190,6 +190,14 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
             let local = format!("_field_{index}");
             output.push_str(&format!("  const {local} = init.{}\n", field.surface_name));
             match &field.kind {
+                NativeBuilderFieldKind::InlineUtf16 => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.writeNativeStructUtf16Field(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
+                )),
+                NativeBuilderFieldKind::Guid => output.push_str(&format!(
+                    "  if ({local} !== undefined) DynWin32.setNativeStructField(value, _nativeLayout_{layout_symbol}, {:?}, {local})\n",
+                    field.native_name
+                )),
                 NativeBuilderFieldKind::Boolean => output.push_str(&format!(
                     "  DynWin32.setNativeStructBool32(value, _nativeLayout_{layout_symbol}, {:?}, Boolean({local}))\n",
                     field.native_name
@@ -245,8 +253,9 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
                     } else {
                         format!("{:?}", cleanup_name(*cleanup))
                     };
+                    let guard = if field.optional { format!("if ({local} !== undefined) ") } else { String::new() };
                     output.push_str(&format!(
-                        "  if ({local} !== undefined) DynWin32.setNativeStructHandle(value, _nativeLayout_{layout_symbol}, {:?}, {local} ?? null, {cleanup_arg}, {nullable})\n",
+                        "  {guard}DynWin32.setNativeStructHandle(value, _nativeLayout_{layout_symbol}, {:?}, {local} ?? null, {cleanup_arg}, {nullable})\n",
                         field.native_name
                     ));
                 }
@@ -1317,6 +1326,9 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
             output.push_str(&format!("export interface {}Init {{\n", builder.js_name));
             for field in &builder.fields {
                 let typ = match &field.kind {
+                    NativeBuilderFieldKind::InlineUtf16 | NativeBuilderFieldKind::Guid => {
+                        "string".to_string()
+                    }
                     NativeBuilderFieldKind::Boolean => "boolean".to_string(),
                     NativeBuilderFieldKind::U16
                     | NativeBuilderFieldKind::I32
@@ -1358,8 +1370,13 @@ fn render_dts(apis: &ProjectedApis, runtime_import: &str) -> String {
                     typ
                 ));
             }
+            let optional = if builder.fields.iter().all(|f| f.optional) {
+                "?"
+            } else {
+                ""
+            };
             output.push_str(&format!(
-                "}}\nexport type {symbol} = DynWin32BrandedNativeStruct<'{1}.{2}'>\nexport declare function create{0}(init?: {0}Init): {symbol}\n",
+                "}}\nexport type {symbol} = DynWin32BrandedNativeStruct<'{1}.{2}'>\nexport declare function create{0}(init{optional}: {0}Init): {symbol}\n",
                 builder.js_name, layout.namespace, layout.name
             ));
             for field in &builder.outputs {
@@ -1664,6 +1681,7 @@ fn handle_input_dts_type(name: &str) -> String {
 fn collect_handle_alias(typ: &SurfaceType, handles: &mut BTreeSet<String>) {
     match typ {
         SurfaceType::Handle(name)
+        | SurfaceType::RawHandle(name)
         | SurfaceType::ManagedResource(Some(name))
         | SurfaceType::Resource(Some(name))
         | SurfaceType::ResourceOrHandle(Some(name)) => {
@@ -1682,6 +1700,10 @@ fn function_parameter_dts_type(
 ) -> String {
     if let SurfaceType::Handle(name) = typ {
         return handle_input_dts_type(name);
+    }
+    if let SurfaceType::RawHandle(name) = typ {
+        let tags = handle_input_tag_union(name);
+        return format!("Exclude<DynWin32HandleInput<{tags}>, DynWin32Resource<{tags}>>");
     }
     if matches!(
         typ,
@@ -1772,7 +1794,9 @@ fn dts_type(typ: &SurfaceType) -> String {
         SurfaceType::Boolean => "boolean".into(),
         SurfaceType::Number => "number".into(),
         SurfaceType::BigInt => "bigint".into(),
-        SurfaceType::Enum(name) | SurfaceType::Handle(name) => name.clone(),
+        SurfaceType::Enum(name) | SurfaceType::Handle(name) | SurfaceType::RawHandle(name) => {
+            name.clone()
+        }
         SurfaceType::Buffer => "Buffer | Uint8Array".into(),
         SurfaceType::String(StringEncoding::Wide | StringEncoding::Ansi) => {
             "string | Buffer | Uint8Array".into()

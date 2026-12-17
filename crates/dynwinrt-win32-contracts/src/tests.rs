@@ -306,6 +306,7 @@ fn every_cleanup_variant_round_trips_exact_kebab_case_wire_names() {
         (Cleanup::FindClose, "find-close"),
         (Cleanup::DestroyWindow, "destroy-window"),
         (Cleanup::DestroyIcon, "destroy-icon"),
+        (Cleanup::DestroyMenu, "destroy-menu"),
         (Cleanup::DeleteObject, "delete-object"),
         (Cleanup::DeleteDC, "delete-dc"),
         (Cleanup::CertCloseStore, "cert-close-store"),

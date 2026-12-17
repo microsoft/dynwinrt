@@ -266,6 +266,7 @@ pub(crate) fn lower_function(contract: &FunctionContract) -> Result<LoweredFunct
                 direction: parameter.direction,
                 constness: parameter.constness,
                 nullable: parameter.nullable,
+                raw_handle_input: parameter.raw_handle_input,
                 consumes_resource: parameter.consumes_resource,
                 resource_cleanup: parameter.resource_cleanup,
                 null_null_terminated: parameter.null_null_terminated,

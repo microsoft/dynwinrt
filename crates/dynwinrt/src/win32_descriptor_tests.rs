@@ -571,6 +571,7 @@ fn descriptor_parser_recognizes_all_expanded_cleanup_kinds() {
         ("findClose", Cleanup::FindClose),
         ("destroyWindow", Cleanup::DestroyWindow),
         ("destroyIcon", Cleanup::DestroyIcon),
+        ("destroyMenu", Cleanup::DestroyMenu),
         ("deleteObject", Cleanup::DeleteObject),
         ("deleteDC", Cleanup::DeleteDC),
         ("certCloseStore", Cleanup::CertCloseStore),

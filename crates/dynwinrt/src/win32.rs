@@ -291,6 +291,7 @@ pub enum Cleanup {
     FindClose,
     DestroyWindow,
     DestroyIcon,
+    DestroyMenu,
     DeleteObject,
     DeleteDC,
     CertCloseStore,
@@ -392,6 +393,13 @@ fn resolve_destroy_window() -> windows_core::Result<BoolHandleCleanupFn> {
 fn resolve_destroy_icon() -> windows_core::Result<BoolHandleCleanupFn> {
     static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
     resolve_single_export(&API, "user32.dll", c"DestroyIcon", |ptr| unsafe {
+        std::mem::transmute(ptr)
+    })
+}
+
+fn resolve_destroy_menu() -> windows_core::Result<BoolHandleCleanupFn> {
+    static API: OnceLock<BoolHandleCleanupFn> = OnceLock::new();
+    resolve_single_export(&API, "user32.dll", c"DestroyMenu", |ptr| unsafe {
         std::mem::transmute(ptr)
     })
 }
@@ -520,6 +528,7 @@ impl Cleanup {
             Self::CloseSocket => resolve_winsock_cleanup().map(|_| ()),
             Self::DestroyWindow => resolve_destroy_window().map(|_| ()),
             Self::DestroyIcon => resolve_destroy_icon().map(|_| ()),
+            Self::DestroyMenu => resolve_destroy_menu().map(|_| ()),
             Self::DeleteObject => resolve_delete_object().map(|_| ()),
             Self::DeleteDC => resolve_delete_dc().map(|_| ()),
             Self::CertCloseStore => resolve_cert_close_store().map(|_| ()),
@@ -623,6 +632,13 @@ impl Cleanup {
                     Ok(())
                 } else {
                     Err(win32_failure("DestroyIcon failed for an owned HICON"))
+                }
+            }),
+            Self::DestroyMenu => resolve_destroy_menu().and_then(|destroy| {
+                if unsafe { destroy(value as *mut c_void) } != 0 {
+                    Ok(())
+                } else {
+                    Err(win32_failure("DestroyMenu failed for an owned HMENU"))
                 }
             }),
             Self::DeleteObject => resolve_delete_object().and_then(|delete| {
