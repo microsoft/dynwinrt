@@ -26,10 +26,10 @@ Ownerless writes use a temporary hidden window because `EmptyClipboard` after
 (four 5 ms waits). Calls are synchronous; delayed rendering by another app can
 still block. Python releases the GIL. No pointers or allocation handles escape.
 
-Run mutation tests only on a disposable clipboard, one suite at a time.
-Set `DYNWINRT_TEST_CLIPBOARD=1` for JS and Python, or run
-`cargo test -p dynwinrt live_clipboard_round_trip -- --ignored` for Rust.
-Tests restore prior text, not other formats.
+Rust, JS, and Python clipboard mutation tests run automatically on GitHub
+Actions (`GITHUB_ACTIONS=true`). Locally, set `DYNWINRT_TEST_CLIPBOARD=1`
+only on a disposable clipboard and run one suite at a time. Tests restore
+prior text, not other formats.
 
 ## Controlled message windows
 

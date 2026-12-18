@@ -135,7 +135,10 @@ def test_clipboard_rejects_closed_hwnd(clipboard_owner):
         read_clipboard_text(clipboard_owner)
 
 
-@pytest.mark.skipif(os.getenv("DYNWINRT_TEST_CLIPBOARD") != "1", reason="requires a disposable clipboard")
+@pytest.mark.skipif(
+    os.getenv("DYNWINRT_TEST_CLIPBOARD") != "1" and os.getenv("GITHUB_ACTIONS") != "true",
+    reason="requires a disposable clipboard",
+)
 def test_live_clipboard_listener_round_trip(clipboard_owner):
     user = ctypes.WinDLL("user32", use_last_error=True)
     with DynWin32MessageWindow() as window:

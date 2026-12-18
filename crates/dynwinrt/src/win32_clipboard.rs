@@ -60,6 +60,7 @@ impl ClipboardGuard {
     }
 
     fn empty(&self) -> Result<()> {
+        unsafe { SetLastError(Default::default()) };
         if unsafe { (self.0.empty)() } == 0 {
             return Err(win32_failure("EmptyClipboard failed").into());
         }
@@ -85,7 +86,10 @@ struct GlobalLockGuard(&'static Api, Global, *mut u16);
 
 impl GlobalLockGuard {
     fn new(api: &'static Api, handle: Global) -> Result<Self> {
-        let ptr = unsafe { (api.lock)(handle) };
+        let ptr = unsafe {
+            SetLastError(Default::default());
+            (api.lock)(handle)
+        };
         if ptr.is_null() {
             return Err(win32_failure("GlobalLock failed").into());
         }
@@ -106,7 +110,10 @@ pub fn read_clipboard_text(owner_hwnd: Option<usize>) -> Result<Option<Vec<u16>>
     if unsafe { (api.available)(CF_UNICODETEXT) } == 0 {
         return Ok(None);
     }
-    let handle = unsafe { (api.get)(CF_UNICODETEXT) };
+    let handle = unsafe {
+        SetLastError(Default::default());
+        (api.get)(CF_UNICODETEXT)
+    };
     if handle.is_null() {
         return Err(win32_failure("GetClipboardData failed").into());
     }
@@ -149,7 +156,10 @@ pub fn write_clipboard_text(units: &[u16], owner_hwnd: Option<usize>) -> Result<
     }
     let api = api(owner_hwnd)?;
     // Also zero any allocator padding before handing the block to another process.
-    let handle = unsafe { (api.alloc)((GMEM_MOVEABLE | GMEM_ZEROINIT).0, bytes) };
+    let handle = unsafe {
+        SetLastError(Default::default());
+        (api.alloc)((GMEM_MOVEABLE | GMEM_ZEROINIT).0, bytes)
+    };
     if handle.is_null() {
         return Err(win32_failure("GlobalAlloc failed").into());
     }
@@ -173,6 +183,7 @@ pub fn write_clipboard_text(units: &[u16], owner_hwnd: Option<usize>) -> Result<
     };
     let clipboard = ClipboardGuard::open(api, hwnd)?;
     clipboard.empty()?;
+    unsafe { SetLastError(Default::default()) };
     if unsafe { (api.set)(CF_UNICODETEXT, handle) }.is_null() {
         return Err(win32_failure("SetClipboardData failed").into());
     }
@@ -222,8 +233,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a disposable clipboard (replaces all formats)"]
     fn live_clipboard_round_trip() {
+        if std::env::var("DYNWINRT_TEST_CLIPBOARD").as_deref() != Ok("1")
+            && std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+        {
+            return;
+        }
         let _serial = CLIPBOARD.lock().unwrap();
         let saved = read_clipboard_text(None).unwrap();
         let result = std::panic::catch_unwind(|| {

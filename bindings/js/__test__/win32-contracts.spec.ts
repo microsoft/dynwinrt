@@ -59,7 +59,9 @@ test('Win32 clipboard validates text and owners before opening', (t) => {
   }
 })
 
-const liveClipboard = process.env.DYNWINRT_TEST_CLIPBOARD === '1' ? test.serial : test.skip
+const liveClipboard = process.env.DYNWINRT_TEST_CLIPBOARD === '1' || process.env.GITHUB_ACTIONS === 'true'
+  ? test.serial
+  : test.skip
 liveClipboard('Win32 live clipboard round trip on a disposable clipboard', (t) => {
   const win = new safe.DynWin32MessageWindow(() => {})
   t.teardown(() => win.close())
