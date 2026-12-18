@@ -135,12 +135,18 @@ unsafe fn copy_text(api: &'static Api, handle: Global) -> Result<Vec<u16>> {
     if bytes > MAX_BYTES {
         return Err(invalid_argument("clipboard text exceeds 64 MiB"));
     }
-    // The system owns the handle. GlobalLock provides aligned storage until
-    // unlock; ignore an odd trailing byte and never assume a NUL is present.
+    // GlobalSize includes potentially uninitialized padding after the NUL.
+    // Inspect only complete units and never form a slice over the padding.
     let lock = GlobalLockGuard::new(api, handle)?;
-    let units = unsafe { std::slice::from_raw_parts(lock.2, bytes / 2) };
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    Ok(units[..end].to_vec())
+    let mut units = Vec::new();
+    for i in 0..bytes / 2 {
+        let unit = unsafe { lock.2.add(i).read() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    Ok(units)
 }
 
 /// Replace all clipboard formats with a single NUL-terminated Unicode string.
@@ -153,6 +159,11 @@ pub fn write_clipboard_text(units: &[u16], owner_hwnd: Option<usize>) -> Result<
         .ok_or_else(|| invalid_argument("clipboard text exceeds 64 MiB"))?;
     if units.contains(&0) {
         return Err(invalid_argument("clipboard text cannot contain NUL"));
+    }
+    if char::decode_utf16(units.iter().copied()).any(|unit| unit.is_err()) {
+        return Err(invalid_argument(
+            "clipboard text contains ill-formed UTF-16",
+        ));
     }
     let api = api(owner_hwnd)?;
     // Also zero any allocator padding before handing the block to another process.
@@ -206,7 +217,7 @@ mod tests {
     #[test]
     fn bounded_copy_accepts_unterminated_blocks_and_stops_at_first_nul() {
         let api = api(None).unwrap();
-        let handle = unsafe { (api.alloc)(GMEM_MOVEABLE.0, 16) };
+        let handle = unsafe { (api.alloc)((GMEM_MOVEABLE | GMEM_ZEROINIT).0, 16) };
         assert!(!handle.is_null());
         let _allocation = GlobalAllocGuard(api, handle);
         let len = unsafe { (api.size)(handle) } / 2;
@@ -230,6 +241,14 @@ mod tests {
                 .message()
                 .contains("NUL")
         );
+    }
+
+    #[test]
+    fn rejects_unpaired_surrogates_before_open() {
+        for unit in [0xd800, 0xdc00] {
+            let error = write_clipboard_text(&[unit], Some(0)).unwrap_err();
+            assert!(error.message().contains("ill-formed UTF-16"));
+        }
     }
 
     #[test]

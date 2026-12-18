@@ -153,6 +153,8 @@ def test_clipboard_rejects_invalid_text_and_owners(popup_menu):
         write_clipboard_text("bad\0text")
     with pytest.raises(UnicodeError):
         write_clipboard_text("\ud800")
+    with pytest.raises(ValueError, match="64 MiB"):
+        write_clipboard_text("x" * (32 * 1024 * 1024), owner_hwnd=0)
     with pytest.raises(TypeError):
         write_clipboard_text(b"bytes")
     with pytest.raises(ValueError, match="cleanup"):

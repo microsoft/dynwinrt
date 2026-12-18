@@ -608,13 +608,13 @@ fn check_utf16_text(text: &str, name: &str) -> PyResult<Vec<u16>> {
             "{name}: Win32 string input must not contain embedded NUL characters"
         )));
     }
-    let units: Vec<u16> = text.encode_utf16().collect();
-    if units.len() >= MAX_BUFFER_BYTES / 2 {
+    // UTF-8 byte length bounds the UTF-16 unit count, but can overestimate it.
+    if text.len() >= MAX_BUFFER_BYTES / 2 && text.encode_utf16().count() >= MAX_BUFFER_BYTES / 2 {
         return Err(PyValueError::new_err(format!(
             "{name}: Win32 UTF-16 string exceeds the 64 MiB limit"
         )));
     }
-    Ok(units)
+    Ok(text.encode_utf16().collect())
 }
 
 fn push_utf16_units(storage: &mut Vec<u16>, units: &[u16], name: &str) -> PyResult<()> {
@@ -1296,7 +1296,7 @@ fn write_clipboard_text(
     text: &str,
     owner_hwnd: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    let units: Vec<_> = text.encode_utf16().collect();
+    let units = check_utf16_text(text, "write_clipboard_text")?;
     with_clipboard_owner(py, owner_hwnd, |hwnd| {
         dynwinrt::win32::write_clipboard_text(&units, hwnd)
     })
