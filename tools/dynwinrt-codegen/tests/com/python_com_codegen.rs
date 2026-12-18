@@ -308,6 +308,34 @@ fn real_win32_w7_1_2_package_passes_mypy_strict_and_pyright_strict() {
         r#"
 _install_stub_runtime()
 sys.path.insert(0, sys.argv[1])
+import dynwinrt, importlib.util
+def reject_contract(lo, hi, caps):
+    assert (lo, hi, caps) == (1, 2, ("com-projection-support-v1",))
+    raise RuntimeError("missing COM support")
+dynwinrt._require_runtime_contract = reject_contract
+try:
+    import com._com_runtime
+except RuntimeError as error:
+    assert str(error) == "missing COM support"
+else:
+    raise AssertionError("COM runtime contract not enforced")
+assert "dynwinrt.com._projection_v1" not in sys.modules
+dynwinrt._require_runtime_contract = lambda lo, hi, caps: None
+from com import _com_runtime as first
+spec = importlib.util.spec_from_file_location("other.com._com_runtime", first.__file__)
+second = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(second)
+class Sink:
+    @staticmethod
+    def implementation(handlers):
+        return first.create_com_implementation("Sink", "iid1", first.LazyComInterface(object), (), handlers)
+foreign = second.create_com_implementation("Other", "iid2", second.LazyComInterface(object), (), {})
+try:
+    first.implement_com(Sink, None, {}, (foreign,))
+except TypeError as error:
+    assert "Invalid generated COM implementation descriptor" in str(error)
+else:
+    raise AssertionError("accepted descriptor from a different package")
 from com import (
     IClassFactory,
     IDataTransferManagerInterop,
@@ -1658,6 +1686,7 @@ import sys, types
 
 def _install_stub_runtime():
     dyn = types.ModuleType("dynwinrt")
+    dyn._require_runtime_contract = lambda lo, hi, caps: None
     class _FakeGuid:
         def __init__(self, s): self._s = s
         @staticmethod
@@ -1723,6 +1752,7 @@ def _install_stub_runtime():
     sys.modules["dynwinrt"] = dyn
     sys.modules["dynwinrt.com"] = com_mod
     sys.modules["dynwinrt.com.abi"] = abi_mod
+    com_mod.__path__ = ["../../bindings/py/python/dynwinrt/com"]
 "#;
 
 #[test]
