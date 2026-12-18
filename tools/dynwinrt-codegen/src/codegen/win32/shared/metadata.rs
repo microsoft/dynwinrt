@@ -18,6 +18,25 @@ use super::ir::{
     Subsystem, SuccessRule,
 };
 
+/// Assign module-local IDs in first-use order, comparing the exact wire strings.
+pub(crate) fn contract_ids<'a>(
+    plans: impl Iterator<Item = &'a super::ir::RuntimePlan>,
+    mut emit: impl FnMut(usize, &str),
+) -> Vec<usize> {
+    let mut ids = BTreeMap::new();
+    plans
+        .map(|plan| {
+            let json =
+                serde_json::to_string(&plan.call_contract).expect("validated native call contract");
+            let next = ids.len();
+            *ids.entry(json).or_insert_with_key(|descriptor| {
+                emit(next, descriptor);
+                next
+            })
+        })
+        .collect()
+}
+
 pub(crate) type RawStructFieldMap = BTreeMap<(String, String), BTreeMap<String, RawType>>;
 
 pub(crate) fn collect_raw_struct_fields(raw: &RawApis) -> RawStructFieldMap {

@@ -7,12 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::shared::{
-    ir::EnumerationKind,
+    ir::{CallingConvention, EnumerationKind, SuccessRule},
     lower::direct_scalar_return_delivery_guaranteed,
     metadata::{
-        abi_name, calling_convention_name, cleanup_name, direction_name, handle_input_family,
-        layout_contains_pointers, native_layout_descriptor_json, qualified_layout_symbol,
-        scalar_pointer_alignment, scalar_pointer_kind, subsystem_name, success_name,
+        abi_name, calling_convention_name, cleanup_name, contract_ids, direction_name,
+        handle_input_family, layout_contains_pointers, native_layout_descriptor_json,
+        qualified_layout_symbol, scalar_pointer_alignment, scalar_pointer_kind, subsystem_name,
+        success_name,
     },
 };
 use super::ir::{
@@ -391,8 +392,30 @@ fn render_js(apis: &ProjectedApis, abi_runtime_import: &str) -> String {
              }\n\n",
         );
     }
-    for function in &apis.functions {
-        render_function_js(&mut output, function, &native_layouts, &apis.pod_structs);
+    if !apis.functions.is_empty() {
+        // N-API reads named properties, so omitted fields must not inherit defaults from Object.prototype.
+        output.push_str(
+            "function __dynwinrtLazyPlan(create) {\n\
+             \x20 let plan\n\
+             \x20 return () => plan ??= create()\n\
+             }\n\
+             function _p(type, direction = 'in', options) {\n\
+             \x20 return { __proto__: null, type, direction, ...options }\n\
+             }\n\n",
+        );
+    }
+    let contracts = contract_ids(apis.functions.iter().map(|f| &f.runtime), |id, json| {
+        let literal = serde_json::to_string(json).expect("native call descriptor string");
+        output.push_str(&format!("const _cc{id} = {literal}\n"));
+    });
+    for (function, contract) in apis.functions.iter().zip(contracts) {
+        render_function_js(
+            &mut output,
+            function,
+            &native_layouts,
+            &apis.pod_structs,
+            contract,
+        );
         output.push('\n');
     }
     for function in &apis.async_functions {
@@ -761,7 +784,7 @@ fn render_runtime_plan(
     output: &mut String,
     runtime: &RuntimePlan,
     native_layouts: &CollectedNativeLayouts,
-    plan_name: &str,
+    contract: usize,
     bind_name: &str,
     wrap_direct: bool,
 ) {
@@ -772,55 +795,84 @@ fn render_runtime_plan(
     };
     let bind_suffix = if wrap_direct { "}))" } else { "})" };
     output.push_str(&format!(
-        "let {plan_name}\nfunction {bind_name}() {{\n  return {plan_name} ??= {bind_prefix}\n    dll: {:?},\n    entryPoint: {:?},\n    parameters: [\n",
+        "const {bind_name} = __dynwinrtLazyPlan(() => {bind_prefix}\n  __proto__: null, dll: {:?}, entryPoint: {:?},\n  parameters: [",
         runtime.dll, runtime.entry_point
     ));
-    for parameter in &runtime.parameters {
-        let aggregate = parameter
-            .aggregate
-            .as_ref()
-            .map(|layout| format!("_nativeLayout_{}", native_layouts.symbol(layout)))
-            .unwrap_or_else(|| "undefined".into());
-        let pointee = parameter
-            .pointee_aggregate
-            .as_ref()
-            .map(|layout| {
-                format!(
-                    ", pointeeDescriptor: _nativeLayout_{}",
-                    native_layouts.symbol(layout)
-                )
-            })
-            .unwrap_or_default();
+    for (index, parameter) in runtime.parameters.iter().enumerate() {
+        if index != 0 {
+            output.push_str(", ");
+        }
+        let mut options = Vec::new();
+        if parameter.nullable {
+            options.push("nullable: true".into());
+        }
+        if parameter.cleanup != Cleanup::None {
+            options.push(format!("cleanup: {:?}", cleanup_name(parameter.cleanup)));
+        }
+        if parameter.consumes_resource {
+            options.push("consumesResource: true".into());
+        }
+        if parameter.resource_cleanup != Cleanup::None {
+            options.push(format!(
+                "resourceCleanup: {:?}",
+                cleanup_name(parameter.resource_cleanup)
+            ));
+        }
+        if let Some(layout) = &parameter.aggregate {
+            options.push(format!(
+                "aggregateDescriptor: _nativeLayout_{}",
+                native_layouts.symbol(layout)
+            ));
+        }
+        if let Some(layout) = &parameter.pointee_aggregate {
+            options.push(format!(
+                "pointeeDescriptor: _nativeLayout_{}",
+                native_layouts.symbol(layout)
+            ));
+        }
+        output.push_str(&format!("_p({:?}", abi_name(parameter.abi)));
+        if parameter.direction != Direction::In || !options.is_empty() {
+            output.push_str(&format!(", {:?}", direction_name(parameter.direction)));
+        }
+        if !options.is_empty() {
+            output.push_str(&format!(", {{ {} }}", options.join(", ")));
+        }
+        output.push(')');
+    }
+    output.push_str("],\n");
+    if let Some(abi) = runtime.return_abi {
+        output.push_str(&format!("  returnType: {:?},\n", abi_name(abi)));
+    }
+    if runtime.return_cleanup != Cleanup::None {
         output.push_str(&format!(
-            "      {{ type: {:?}, direction: {:?}, nullable: {}, cleanup: {:?}, consumesResource: {}, resourceCleanup: {:?}, aggregateDescriptor: {aggregate}{pointee} }},\n",
-            abi_name(parameter.abi),
-            direction_name(parameter.direction),
-            parameter.nullable,
-            cleanup_name(parameter.cleanup),
-            parameter.consumes_resource,
-            cleanup_name(parameter.resource_cleanup),
+            "  returnCleanup: {:?},\n",
+            cleanup_name(runtime.return_cleanup)
         ));
     }
-    let return_aggregate = runtime
-        .return_aggregate
-        .as_ref()
-        .map(|layout| format!("_nativeLayout_{}", native_layouts.symbol(layout)))
-        .unwrap_or_else(|| "undefined".into());
+    if runtime.success_rule != SuccessRule::Always {
+        output.push_str(&format!(
+            "  successRule: {:?},\n",
+            success_name(runtime.success_rule)
+        ));
+    }
+    if runtime.capture_last_error {
+        output.push_str("  captureLastError: true,\n");
+    }
+    if runtime.calling_convention != CallingConvention::System {
+        output.push_str(&format!(
+            "  callingConvention: {:?},\n",
+            calling_convention_name(runtime.calling_convention)
+        ));
+    }
+    if let Some(layout) = &runtime.return_aggregate {
+        output.push_str(&format!(
+            "  returnAggregateDescriptor: _nativeLayout_{},\n",
+            native_layouts.symbol(layout)
+        ));
+    }
     output.push_str(&format!(
-        "    ],\n    returnType: {:?},\n    returnCleanup: {:?},\n    successRule: {:?},\n    captureLastError: {},\n    callingConvention: {:?},\n    returnAggregateDescriptor: {return_aggregate},\n",
-        runtime.return_abi.map(abi_name).unwrap_or("void"),
-        cleanup_name(runtime.return_cleanup),
-        success_name(runtime.success_rule),
-        runtime.capture_last_error,
-        calling_convention_name(runtime.calling_convention),
+        "  callContractDescriptor: _cc{contract},\n{bind_suffix})\n"
     ));
-    let descriptor =
-        serde_json::to_string(&runtime.call_contract).expect("validated native call contract");
-    output.push_str(&format!(
-        "    callContractDescriptor: {},\n",
-        serde_json::to_string(&descriptor).expect("native call descriptor string")
-    ));
-    output.push_str(&format!("  {bind_suffix}\n}}\n"));
 }
 
 fn direct_scalar_invoke_method(function: &ProjectedFunction) -> Option<&'static str> {
@@ -891,15 +943,15 @@ fn render_function_js(
     function: &ProjectedFunction,
     native_layouts: &CollectedNativeLayouts,
     pod_structs: &BTreeMap<String, ProjectedPodStruct>,
+    contract: usize,
 ) {
-    let plan_name = format!("_{}Plan", function.js_name);
     let bind_name = format!("_bind{}Plan", function.metadata_name);
     let direct_method = direct_scalar_invoke_method(function);
     render_runtime_plan(
         output,
         &function.runtime,
         native_layouts,
-        &plan_name,
+        contract,
         &bind_name,
         direct_method.is_some(),
     );

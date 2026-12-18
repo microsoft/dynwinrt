@@ -404,9 +404,11 @@ mod tests {
         };
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
-        assert!(output.js.contains(
-            r#"type: "handle", direction: "in", nullable: false, cleanup: "none", consumesResource: false, resourceCleanup: "closeHandle", aggregateDescriptor: undefined"#
-        ));
+        assert!(
+            output
+                .js
+                .contains(r#"_p("handle", "in", { resourceCleanup: "closeHandle" })"#)
+        );
         assert!(!output.dts.contains("readonly hFindFile"));
     }
 
@@ -895,7 +897,7 @@ for (const entry of descriptors) {
             "@microsoft/dynwinrt/win32",
         );
         assert!(omitted.is_empty());
-        assert!(output.js.contains("type: \"u8\""));
+        assert!(output.js.contains("_p(\"u8\")"));
         assert!(output.js.contains("DynWin32.bool8(value)"));
         assert!(output.dts.contains("boolean8(value: boolean): boolean"));
     }
@@ -1131,7 +1133,7 @@ for (const entry of descriptors) {
 
         let (output, omitted) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert!(omitted.is_empty());
-        assert!(output.js.contains("returnType: \"void\""));
+        assert!(!output.js.contains("returnType:"));
         assert!(output.js.contains("return undefined"));
         assert!(output.dts.contains("voidNoOutputs(): void"));
         assert!(
@@ -1473,6 +1475,31 @@ for (const entry of descriptors) {
         let first = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         let second = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn repeated_plans_share_contract_strings_but_not_function_bindings() {
+        let raw = RawApis {
+            namespace: "Tests".into(),
+            class_name: "Apis".into(),
+            functions: vec![synthetic_function("First"), synthetic_function("Second")],
+            constants: Vec::new(),
+        };
+        let (js, _) = generate_apis_files(&raw, "@microsoft/dynwinrt/win32");
+        let (py, _) = generate_apis_py_files(&raw);
+        assert_eq!(js.js.matches("const _cc").count(), 1);
+        assert_eq!(js.js.matches("callContractDescriptor: _cc0,").count(), 2);
+        assert_eq!(py.py.matches("_CC0 = ").count(), 1);
+        assert_eq!(
+            py.py.matches("\"call_contract_descriptor\": _CC0,").count(),
+            2
+        );
+        assert!(!js.js.contains("callingConvention: \"system\""));
+        assert!(!py.py.contains("\"calling_convention\": \"system\""));
+        for name in ["First", "Second"] {
+            assert!(js.js.contains(&format!("_bind{name}Plan()")));
+            assert!(py.py.contains(&format!("_bind_{name}_plan()")));
+        }
     }
 
     #[test]
